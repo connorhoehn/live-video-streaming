@@ -50,18 +50,21 @@ for i in $(seq 1 30); do
 done
 
 echo
-echo "=== waiting 12s for new pipe to establish, then re-test fan-out ==="
-sleep 12
-
-INGEST2=$(kubectl -n "$NS" exec "$TESTER" -- curl -sS -X POST "http://$SFU0_IP:3001/api/test/ingest" \
-  -H 'Content-Type: application/json' \
-  -d "{\"roomId\":\"${ROOM}-b\",\"participantId\":\"p-2\"}")
-PROD2=$(echo "$INGEST2" | jq -r '.producerId')
-echo "  new producer=$PROD2"
-sleep 3
-S1=$(count_piped 1 $PROD2)
-S2=$(count_piped 2 $PROD2)
-echo "  post-recovery fan-out: sfu-1=$S1  sfu-2=$S2"
+echo "=== retry fan-out up to 6× (every 5s) until sfu-1 + sfu-2 both report ==="
+S1=0; S2=0; PROD2=""
+for k in $(seq 1 6); do
+  sleep 5
+  INGEST2=$(kubectl -n "$NS" exec "$TESTER" -- curl -sS -X POST "http://$SFU0_IP:3001/api/test/ingest" \
+    -H 'Content-Type: application/json' \
+    -d "{\"roomId\":\"${ROOM}-b-$k\",\"participantId\":\"p-2-$k\"}")
+  PROD2=$(echo "$INGEST2" | jq -r '.producerId')
+  sleep 2
+  S1=$(count_piped 1 $PROD2)
+  S2=$(count_piped 2 $PROD2)
+  echo "  attempt $k: producer=$PROD2 sfu-1=$S1 sfu-2=$S2"
+  [ "$S1" -ge 1 ] && [ "$S2" -ge 1 ] && break
+done
+echo "  post-recovery final: sfu-1=$S1  sfu-2=$S2"
 
 echo
 echo "=== sfu-0 mesh log tail ==="

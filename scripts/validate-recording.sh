@@ -50,7 +50,9 @@ sleep "$CAPTURE_SECS"
 
 echo
 echo "=== 5. stop the sender so producer count drops to 0 ==="
-kubectl -n "$NS" exec "$TESTER" -- /bin/sh -c "pkill -f 'ffmpeg.*testsrc' || true"
+# kubectl exec can return 143 (SIGTERM) when the remote shell is torn down
+# even after pkill succeeds; tolerate that so the script keeps going.
+kubectl -n "$NS" exec "$TESTER" -- /bin/sh -c "pkill -f 'ffmpeg.*testsrc' || true" || true
 
 echo
 echo "=== 6. wait 5s for tick-loop to stopRecording + finalize MP4 ==="

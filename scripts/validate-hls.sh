@@ -71,9 +71,10 @@ echo "PASS: playlist returned #EXTM3U"
 
 echo
 echo "=== 6. GET first segment ==="
-SEG=$(echo "$PLAYLIST" | grep -E '\.ts$' | head -1)
+# Accept both standard HLS (.ts) and LL-HLS / fmp4 (.m4s + init.mp4).
+SEG=$(echo "$PLAYLIST" | grep -E '\.(ts|m4s)$' | head -1)
 if [ -z "$SEG" ]; then
-  echo "FAIL: playlist has no .ts segment yet"
+  echo "FAIL: playlist has no .ts or .m4s segment yet"
   exit 1
 fi
 echo "  segment: $SEG"
