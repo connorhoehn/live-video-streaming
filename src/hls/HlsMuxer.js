@@ -295,12 +295,14 @@ class HlsMuxer {
           });
         } else if (lowLatency) {
           // "Low-latency" HLS using fMP4 + short target duration.
-          // Stock ffmpeg doesn't implement RFC 8216bis partial segments
-          // (-hls_part_target_duration etc.), so we settle for ~2s glass-to-glass
-          // via 1s segments + fMP4 init. Real sub-second LL-HLS needs Shaka
-          // Packager or a custom chunker.
+          // HLS spec requires H.264, so transcode (mediasoup serves VP8 over
+          // WebRTC). Stock ffmpeg doesn't implement RFC 8216bis partial
+          // segments — settle for ~2s glass-to-glass via 1s segments + fMP4
+          // init. Real sub-second LL-HLS needs Shaka Packager.
           ffmpegArgs.push(
-            '-c', 'copy',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency',
+            '-pix_fmt', 'yuv420p', '-profile:v', 'baseline', '-g', '30',
+            '-c:a', 'aac', '-b:a', '96k',
             '-f', 'hls',
             '-hls_time', '1',
             '-hls_init_time', '1',
@@ -312,8 +314,11 @@ class HlsMuxer {
             path.join(dir, 'playlist.m3u8')
           );
         } else {
+          // Single-rendition HLS. HLS requires H.264 + AAC, so transcode.
           ffmpegArgs.push(
-            '-c', 'copy',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency',
+            '-pix_fmt', 'yuv420p', '-profile:v', 'baseline', '-g', '60',
+            '-c:a', 'aac', '-b:a', '96k',
             '-f', 'hls',
             '-hls_time', '2',
             '-hls_list_size', '6',

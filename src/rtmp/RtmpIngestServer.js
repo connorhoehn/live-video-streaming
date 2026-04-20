@@ -68,17 +68,21 @@ class RtmpIngestServer {
       console.warn(`[RTMP] reject ${id}: bad path ${streamPath}`);
       return this._reject(id);
     }
-    try {
+    // Register the session SYNCHRONOUSLY with a pending promise so that
+    // postPublish — which can fire before resolveByKey finishes — can await it.
+    const pending = (async () => {
       const channel = await this.channelStore.resolveByKey(parsed.streamKey);
-      if (!channel) {
-        console.warn(`[RTMP] reject ${id}: unknown streamKey`);
-        return this._reject(id);
-      }
-      // Stash for postPublish.
-      this.sessions.set(streamPath, { channel, sessionId: id, participantId: `rtmp-${Date.now()}` });
-      console.log(`[RTMP] pre-publish OK ${id} channel=${channel.arn}`);
+      if (!channel) throw new Error('unknown streamKey');
+      return { channel, sessionId: id, participantId: `rtmp-${Date.now()}` };
+    })();
+    this.sessions.set(streamPath, { pending });
+    try {
+      const resolved = await pending;
+      this.sessions.set(streamPath, resolved);
+      console.log(`[RTMP] pre-publish OK ${id} channel=${resolved.channel.arn}`);
     } catch (err) {
-      console.error(`[RTMP] pre-publish error ${id}:`, err.message);
+      console.warn(`[RTMP] reject ${id}: ${err.message}`);
+      this.sessions.delete(streamPath);
       this._reject(id);
     }
   }
@@ -91,12 +95,22 @@ class RtmpIngestServer {
   }
 
   async _onPostPublish(id, streamPath) {
-    const ctx = this.sessions.get(streamPath);
-    if (!ctx) return;
+    let ctx = this.sessions.get(streamPath);
+    // If prePublish is still resolving, wait for it.
+    if (ctx && ctx.pending) {
+      try {
+        ctx = await ctx.pending;
+        this.sessions.set(streamPath, ctx);
+      } catch {
+        return;
+      }
+    }
+    if (!ctx) { console.warn(`[RTMP] post-publish: no session for ${streamPath}`); return; }
     const { channel, participantId } = ctx;
     const arn = channel.arn;
 
     try {
+      console.log(`[RTMP] post-publish step 1: ensure room ${arn}`);
       // Ensure channel-as-room exists with a participant entry (mirror WHIP).
       let room = this.roomManager.getRoom(arn) || await this.roomManager.createRoom({ roomId: arn });
       if (!room.participants.has(participantId)) {
@@ -109,6 +123,7 @@ class RtmpIngestServer {
         });
       }
 
+      console.log(`[RTMP] post-publish step 2: create video producer`);
       const video = await this._createPlainProducer({
         kind: 'video',
         mimeType: 'video/VP8',
@@ -118,6 +133,7 @@ class RtmpIngestServer {
         roomId: arn,
         participantId
       });
+      console.log(`[RTMP] post-publish step 3: create audio producer`);
       const audio = await this._createPlainProducer({
         kind: 'audio',
         mimeType: 'audio/opus',
@@ -129,6 +145,7 @@ class RtmpIngestServer {
         participantId
       });
 
+      console.log(`[RTMP] post-publish step 4: spawn ffmpeg bridge`);
       const ffmpeg = this._spawnFfmpeg({
         streamKey: streamPath.split('/').pop(),
         videoPort: video.rtpPort,
