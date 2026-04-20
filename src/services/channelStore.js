@@ -1,8 +1,28 @@
 // Redis-backed Channels store (IVS-shaped resource).
 // Key layout:
-//   channel:<arn>            HASH of {arn, name, streamKey, createdAt, ingestEndpoint, playbackUrl, webhookUrl?}
+//   channel:<arn>            HASH of {arn, name, streamKey, createdAt, ingestEndpoint, playbackUrl, webhookUrl?, recordingConfiguration?}
 //   streamkey:<key>          STRING -> arn (reverse lookup for ingest auth)
+//
+// recordingConfiguration is stored as a JSON string in the hash; decoded on read.
 const crypto = require('crypto');
+
+const DEFAULT_RECORDING_CONFIG = { enabled: false, destination: 'local' };
+
+function decodeRecordingConfig(raw) {
+  if (!raw) return { ...DEFAULT_RECORDING_CONFIG };
+  try {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return { ...DEFAULT_RECORDING_CONFIG, ...parsed };
+  } catch (_) {
+    return { ...DEFAULT_RECORDING_CONFIG };
+  }
+}
+
+function normalizeChannel(data) {
+  if (!data || !data.arn) return null;
+  const { recordingConfiguration, ...rest } = data;
+  return { ...rest, recordingConfiguration: decodeRecordingConfig(recordingConfiguration) };
+}
 
 function newArn() {
   return `arn:local:ivs:channel/${crypto.randomUUID()}`;
@@ -21,10 +41,11 @@ class ChannelStore {
   get connected() { return this.redis && this.redis.connected; }
   get client() { return this.redis.client; }
 
-  async create({ name, webhookUrl }) {
+  async create({ name, webhookUrl, recordingConfiguration }) {
     if (!this.connected) throw new Error('Redis not connected');
     const arn = newArn();
     const streamKey = newStreamKey();
+    const recCfg = decodeRecordingConfig(recordingConfiguration);
     const channel = {
       arn,
       name: name || arn.split('/').pop(),
@@ -32,11 +53,12 @@ class ChannelStore {
       createdAt: new Date().toISOString(),
       ingestEndpoint: `${this.ingestEndpoint}/api/channels/${encodeURIComponent(arn)}/whip`,
       playbackUrl: `${this.playbackBase}/api/channels/${encodeURIComponent(arn)}/whep`,
-      webhookUrl: webhookUrl || ''
+      webhookUrl: webhookUrl || '',
+      recordingConfiguration: JSON.stringify(recCfg)
     };
     await this.client.hSet(`channel:${arn}`, channel);
     await this.client.set(`streamkey:${streamKey}`, arn);
-    return channel;
+    return { ...channel, recordingConfiguration: recCfg };
   }
 
   async setWebhookUrl(arn, url) {
@@ -47,10 +69,19 @@ class ChannelStore {
     return { ...ch, webhookUrl: url || '' };
   }
 
+  async setRecordingConfiguration(arn, config) {
+    if (!this.connected) return null;
+    const ch = await this.get(arn);
+    if (!ch) return null;
+    const recCfg = decodeRecordingConfig(config);
+    await this.client.hSet(`channel:${arn}`, { recordingConfiguration: JSON.stringify(recCfg) });
+    return { ...ch, recordingConfiguration: recCfg };
+  }
+
   async get(arn) {
     if (!this.connected) return null;
     const data = await this.client.hGetAll(`channel:${arn}`);
-    return data && data.arn ? data : null;
+    return normalizeChannel(data);
   }
 
   async list() {
@@ -59,9 +90,10 @@ class ChannelStore {
     const out = [];
     for (const k of keys) {
       const data = await this.client.hGetAll(k);
-      if (data && data.arn) {
+      const ch = normalizeChannel(data);
+      if (ch) {
         // omit streamKey from list view
-        const { streamKey, ...rest } = data;
+        const { streamKey, ...rest } = ch;
         out.push(rest);
       }
     }

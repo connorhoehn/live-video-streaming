@@ -91,9 +91,9 @@ A self-hosted, locally-runnable alternative to AWS IVS — same conceptual surfa
 | HLS / LL-HLS playback                        | ❌     | Phase D2/D3 |
 | Recording to disk/S3                         | ❌     | Phase D4 |
 | ABR / transcoding ladders                    | ❌     | Phase D5 |
-| TURN/STUN for NAT traversal                  | ❌     | Phase E2 |
+| TURN/STUN for NAT traversal                  | ✅     | coturn deployed (Phase E2) |
 | TLS termination at ingress                   | ❌     | Phase E3 |
-| Prometheus + Grafana                         | ❌     | Phase E4 |
+| Prometheus + Grafana                         | ✅     | Phase E4 — see below |
 | Multi-region / failover                      | ❌     | Out of scope |
 | Bit-for-bit AWS SDK wire compatibility       | ❌     | Out of scope |
 
@@ -141,14 +141,22 @@ FFmpeg encode 3 video renditions (1080/720/480) + audio-only. Master playlist wi
 **E1. Pod scale-down handling** (~2 hr)
 Graceful SIGTERM: drain in-flight WHIP sessions, signal peers via reset-broadcast variant, close pipe transports cleanly.
 
-**E2. coturn for TURN/STUN** (~2 hr)
+**E2. coturn for TURN/STUN** ✅
 Deploy coturn alongside; configure mediasoup `iceServers` from env. Required for clients behind symmetric NAT.
+- `k8s/coturn.yaml` — ConfigMap with `turnserver.conf` (lt-cred-mech, realm=`local.ivs`, UDP relay port range 49152–49999), Deployment (single replica, `coturn/coturn:4.6`) that injects `external-ip=$POD_IP` at startup via downward API, and two Services: ClusterIP `coturn` for in-cluster SFU use, plus NodePort `coturn-nodeport` (UDP 30478) so host clients can reach it (colima/k3s has no LoadBalancer).
+- SFU pods (`k8s/sfu.yaml`) pick up the TURN server via `TURN_URL=turn:coturn.live-streaming.svc.cluster.local:3478?transport=udp`, `TURN_USER=turnuser`, `TURN_PASS=turnpass`. `src/app.js::loadIceServers()` builds the iceServers array from these (or from a `ICE_SERVERS_URL` JSON override) and `TransportManager` attaches it to every `WebRtcTransport` plus returns it in the transport-params / SDP-answer path.
+- **Local-dev credentials (hardcoded in ConfigMap):** `turnuser` / `turnpass`, realm `local.ivs`. **Rotate these in production** — move to a Secret, generate per-session ephemeral credentials (HMAC-signed usernames with TTL, per RFC 7635), and re-enable `no-tls`/`no-dtls` = off with a real cert.
 
 **E3. TLS at ingress** (~2 hr)
 cert-manager + traefik (k3s ships traefik by default). Real https URLs so external apps can use the cluster.
 
-**E4. Prometheus + Grafana** (~2 hr)
-Replace ad-hoc `kubectl top` with persistent metrics. Pre-built dashboards for: per-pod CPU/mem, per-channel bitrate, mesh pipe count, fan-out latency.
+**E4. Prometheus + Grafana** ✅
+Replace ad-hoc `kubectl top` with persistent metrics. Deployed in-cluster:
+- `k8s/prometheus.yaml` — Prometheus v2.52.0 (Deployment + ClusterIP Service + ServiceAccount/ClusterRole/Binding). Uses `kubernetes_sd_configs` pod discovery in the `live-streaming` namespace, keeps pods with `app in (sfu, coordinator)`, and relabels to `${podIP}:3001` for SFU and `${podIP}:4001` for the coordinator's sfuApp (the 4000 cluster API doesn't expose `/api/metrics`). Scrapes `/api/metrics` every 10s.
+- `k8s/grafana.yaml` — Grafana 11.0.0 with provisioned Prometheus datasource and an inline "SFU Overview" dashboard (4 panels: total bitrate, packet loss per stream, pipe count per node, producer count per node — using `sfu_node_total_bitrate_bps`, `sfu_stream_packets_lost_total`, `sfu_pipe_count`, `sfu_local_producers`/`sfu_piped_producers` from `QoeCollector`).
+- Local-dev URLs (via Tilt port-forwards):
+  - Prometheus: http://localhost:9090
+  - Grafana:    http://localhost:3000 (admin / admin)
 
 ---
 

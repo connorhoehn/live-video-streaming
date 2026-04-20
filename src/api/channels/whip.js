@@ -47,6 +47,10 @@ module.exports = (deps) => {
         deps.meshPipeManager.fanOutProducer({ producer: live, roomId: arn, participantId })
           .catch(err => console.error('[WHIP] fan-out failed:', err.message));
       }
+      if (deps.recordingManager) {
+        deps.recordingManager.startRecording(arn)
+          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[WHIP] recording start failed:', err.message); });
+      }
       if (deps.webhookDispatcher) {
         deps.webhookDispatcher.emit(arn, 'stream.started', {
           participantId, kind: plan.kind, producerId: p.id

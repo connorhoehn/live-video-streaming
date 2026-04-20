@@ -8,7 +8,7 @@ const PAYLOAD_TYPE = 100;
 const SSRC = 11111111;
 const ANNOUNCED_IP = process.env.MESH_ANNOUNCED_IP || '127.0.0.1';
 
-module.exports = ({ router, roomManager, transportManager, meshPipeManager }) => async (req, res) => {
+module.exports = ({ router, roomManager, transportManager, meshPipeManager, recordingManager }) => async (req, res) => {
   try {
     const { roomId, participantId } = req.body;
     if (!roomId || !participantId) {
@@ -63,6 +63,10 @@ module.exports = ({ router, roomManager, transportManager, meshPipeManager }) =>
     if (meshPipeManager) {
       meshPipeManager.fanOutProducer({ producer, roomId, participantId })
         .catch(err => console.error('[TEST] fan-out failed:', err.message));
+    }
+    if (recordingManager) {
+      recordingManager.startRecording(roomId)
+        .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[TEST] recording start failed:', err.message); });
     }
 
     res.json({

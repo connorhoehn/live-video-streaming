@@ -21,6 +21,7 @@ const QoeCollector = require('./services/qoeCollector');
 const WebhookDispatcher = require('./services/webhookDispatcher');
 const RtmpIngestServer = require('./rtmp/RtmpIngestServer');
 const HlsMuxer = require('./hls/HlsMuxer');
+const RecordingManager = require('./recording/RecordingManager');
 
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
@@ -48,8 +49,36 @@ class Application {
       coordinatorUrl: process.env.COORDINATOR_URL || 'http://localhost:4000',
       signalingUrl: process.env.SIGNALING_SERVER || 'http://localhost:3000',
       mediasoupLogLevel: process.env.DEBUG ? 'debug' : 'warn',
-      mediasoupAnnouncedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1'
+      mediasoupAnnouncedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1',
+      iceServers: this.loadIceServers()
     };
+  }
+
+  /**
+   * Build a mediasoup-compatible iceServers array from env.
+   * Priority:
+   *   1. ICE_SERVERS_URL — full JSON array ([{urls, username, credential}, ...])
+   *   2. TURN_URL + TURN_USER + TURN_PASS — simple single-server shortcut
+   *   3. null (no iceServers configured)
+   */
+  loadIceServers() {
+    const raw = process.env.ICE_SERVERS_URL;
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      } catch (err) {
+        console.warn(`⚠️  ICE_SERVERS_URL is not valid JSON: ${err.message}`);
+      }
+    }
+    const turnUrl = process.env.TURN_URL;
+    if (turnUrl) {
+      const entry = { urls: turnUrl };
+      if (process.env.TURN_USER) entry.username = process.env.TURN_USER;
+      if (process.env.TURN_PASS) entry.credential = process.env.TURN_PASS;
+      return [entry];
+    }
+    return null;
   }
 
   async initialize() {
@@ -139,9 +168,14 @@ class Application {
         minimumAvailableOutgoingBitrate: 600000,
         enableUdp: true,
         enableTcp: true,
-        preferUdp: true
+        preferUdp: true,
+        iceServers: this.config.iceServers || undefined
       }
     };
+
+    if (this.config.iceServers) {
+      console.log(`🧊 iceServers configured (${this.config.iceServers.length} entries) — will be attached to WebRtcTransports`);
+    }
 
     // Create MediaSoup worker
     this.dependencies.worker = await mediasoup.createWorker(mediasoupConfig.worker);
@@ -275,6 +309,20 @@ class Application {
       meshPipeManager: this.dependencies.meshPipeManager,
       outputDir: process.env.HLS_OUTPUT_DIR || '/tmp/hls'
     });
+
+    // Recording manager — per-channel ffmpeg writing fragmented MP4 to disk (and S3 on stop).
+    this.dependencies.recordingManager = new RecordingManager({
+      router: this.dependencies.router,
+      transportManager: this.dependencies.transportManager,
+      channelStore: this.dependencies.channelStore,
+      roomManager: this.dependencies.roomManager,
+      meshPipeManager: this.dependencies.meshPipeManager,
+      webhookDispatcher: this.dependencies.webhookDispatcher,
+      outputDir: process.env.RECORDING_OUTPUT_DIR || '/tmp/recordings'
+    });
+    this.dependencies.recordingManager.startTickLoop(
+      parseInt(process.env.RECORDING_TICK_MS) || 3000
+    );
 
     // QoE collector — periodic poll of producer/consumer getStats() for /metrics.
     this.dependencies.qoeCollector = new QoeCollector({ nodeId: this.config.nodeId });
@@ -441,6 +489,10 @@ class Application {
 
     if (this.dependencies.hlsMuxer) {
       try { await this.dependencies.hlsMuxer.stopAll(); } catch (_) {}
+    }
+
+    if (this.dependencies.recordingManager) {
+      try { await this.dependencies.recordingManager.stopAll(); } catch (_) {}
     }
 
     if (this.dependencies.webhookDispatcher) {

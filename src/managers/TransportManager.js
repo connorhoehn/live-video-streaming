@@ -26,22 +26,39 @@ class TransportManager extends EventEmitter {
       ...config
     };
 
+    // Pull iceServers out of either the flat config or the nested webRtcTransport
+    // block (see src/app.js initializeMediaSoup where the full mediasoup config
+    // object is handed in). Used by createProducer/ConsumerTransport below so
+    // clients behind symmetric NAT can relay through coturn.
+    const nested = config.webRtcTransport || {};
+    this.iceServers = config.iceServers || nested.iceServers || null;
+
     this.transports = new Map();
     this.pipeTransports = new Map();
+  }
+
+  /**
+   * Return the configured iceServers array (or null if none). API layers use
+   * this to surface TURN/STUN to clients in transport params / SDP answers.
+   */
+  getIceServers() {
+    return this.iceServers;
   }
   /**
    * Create WebRTC Producer Transport
    */
   async createProducerTransport(options = {}) {
     try {
-      const transport = await this.router.createWebRtcTransport({
+      const transportOptions = {
         listenIps: this.config.listenIps,
         enableUdp: this.config.enableUdp,
         enableTcp: this.config.enableTcp,
         preferUdp: this.config.preferUdp,
         initialAvailableOutgoingBitrate: this.config.initialAvailableOutgoingBitrate,
         ...options
-      });
+      };
+      if (this.iceServers) transportOptions.iceServers = this.iceServers;
+      const transport = await this.router.createWebRtcTransport(transportOptions);
 
       // Set max incoming bitrate
       if (this.config.maxIncomingBitrate) {
@@ -73,6 +90,7 @@ class TransportManager extends EventEmitter {
         iceParameters: transport.iceParameters,
         iceCandidates: transport.iceCandidates,
         dtlsParameters: transport.dtlsParameters,
+        iceServers: this.iceServers || undefined,
         transport
       };
     } catch (error) {
@@ -86,14 +104,16 @@ class TransportManager extends EventEmitter {
    */
   async createConsumerTransport(options = {}) {
     try {
-      const transport = await this.router.createWebRtcTransport({
+      const transportOptions = {
         listenIps: this.config.listenIps,
         enableUdp: this.config.enableUdp,
         enableTcp: this.config.enableTcp,
         preferUdp: this.config.preferUdp,
         initialAvailableOutgoingBitrate: this.config.initialAvailableOutgoingBitrate,
         ...options
-      });
+      };
+      if (this.iceServers) transportOptions.iceServers = this.iceServers;
+      const transport = await this.router.createWebRtcTransport(transportOptions);
 
       // Set max incoming bitrate
       if (this.config.maxIncomingBitrate) {
@@ -125,6 +145,7 @@ class TransportManager extends EventEmitter {
         iceParameters: transport.iceParameters,
         iceCandidates: transport.iceCandidates,
         dtlsParameters: transport.dtlsParameters,
+        iceServers: this.iceServers || undefined,
         transport
       };
     } catch (error) {

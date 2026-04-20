@@ -6,7 +6,7 @@ const participantTokensHandler = require('./participantTokens');
 const { playlist: hlsPlaylist, segment: hlsSegment } = require('./hls');
 
 module.exports = (deps) => {
-  const { channelStore } = deps;
+  const { channelStore, recordingManager } = deps;
   const r = express.Router();
 
   // WHIP: raw SDP body
@@ -22,9 +22,42 @@ module.exports = (deps) => {
     try {
       const channel = await channelStore.create({
         name: req.body && req.body.name,
-        webhookUrl: req.body && req.body.webhookUrl
+        webhookUrl: req.body && req.body.webhookUrl,
+        recordingConfiguration: req.body && req.body.recordingConfiguration
       });
       res.status(201).json(channel);
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // GET /:arn/recordings — list past recordings for channel
+  r.get('/:arn/recordings', async (req, res) => {
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      if (!recordingManager) return res.json([]);
+      const items = await recordingManager.listRecordings(arn);
+      res.json(items);
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // PUT /:arn/recording-config   Bearer streamKey, body { enabled, destination, s3? }
+  r.put('/:arn/recording-config', async (req, res) => {
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
+      if (!m) return res.status(401).json({ error: 'missing bearer stream key' });
+      const ch = await channelStore.resolveByKey(m[1].trim());
+      if (!ch || ch.arn !== arn) return res.status(403).json({ error: 'invalid stream key' });
+      const { enabled, destination, s3 } = req.body || {};
+      if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'enabled (boolean) required' });
+      const dest = destination === 's3' ? 's3' : 'local';
+      if (dest === 's3' && (!s3 || !s3.bucket || !s3.region)) {
+        return res.status(400).json({ error: 's3 destination requires {bucket, region}' });
+      }
+      const cfg = { enabled, destination: dest };
+      if (dest === 's3') cfg.s3 = s3;
+      const updated = await channelStore.setRecordingConfiguration(arn, cfg);
+      if (!updated) return res.status(404).json({ error: 'not found' });
+      res.json(updated);
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
