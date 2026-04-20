@@ -231,14 +231,8 @@ Replace the need for OBS for casual users — a `/admin/studio` page in the exis
 
 Mirrors what AWS provides in the IVS Console.
 
-### G8. Terraform provider (~1 day, optional)
-Custom Terraform provider `terraform-provider-local-ivs` exposing `local_ivs_channel`, `local_ivs_stage`, `local_ivs_recording_configuration` resources. Maps to our REST endpoints. Lets infra-as-code teams declare channels alongside other resources.
-
-### G9. iOS/Android Broadcast SDK shims (~1 week each, optional, big lift)
-Wrap WHIP + standard mobile WebRTC into Swift Package / Android library mimicking IVS Broadcast SDK API. Significant work; ship only if mobile is in scope.
-
-### G10. CloudFormation custom resource (~half-day, optional)
-For users on AWS who run our cluster on EC2/EKS but use CloudFormation: a Lambda-backed custom resource that proxies channel lifecycle to our cluster.
+### G8. iOS/Android Broadcast SDK shims (~1 week each, optional, big lift)
+Wrap WHIP + standard mobile WebRTC into Swift Package / Android library mimicking IVS Broadcast SDK API. Ship only if mobile is in scope.
 
 ---
 
