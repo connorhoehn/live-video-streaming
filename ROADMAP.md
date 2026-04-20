@@ -187,6 +187,61 @@ Optional npm package `@local-ivs/sdk-shim` exposing the AWS SDK shape (CreateCha
 
 ---
 
+## Phase G — IVS tools compatibility (drop-in replacement)
+
+These make the cluster usable from IVS's standard developer surface so existing apps, scripts, and infra-as-code don't need to be rewritten.
+
+### G1. Web Broadcast SDK shim (~half-day)
+Browser-side npm package `@local-ivs/web-broadcast` mimicking [`@amazon-ivs/web-broadcast`](https://docs.aws.amazon.com/ivs/latest/RealTimeUserGuide/broadcast-web.html). API surface:
+- `Stage` class — `new Stage(token, strategy)`, `.join()`, `.leave()`, `.publish(stream)`, `.unpublish()`.
+- `LocalStageStream` wraps a `MediaStreamTrack`.
+- `StageEvents.STAGE_PARTICIPANT_PUBLISHED / UNPUBLISHED / LEFT`.
+
+Under the hood: WHIP for publish, WHEP for subscribe (one per remote participant, discovered via WebSocket push from F5). Drop-in for IVS hangout apps without changing client code.
+
+### G2. Player SDK shim (~2 hr)
+Browser-side `@local-ivs/player` mimicking [`@amazon-ivs/player`](https://docs.aws.amazon.com/ivs/latest/LowLatencyUserGuide/player-web.html). Internally wraps `hls.js` pointed at our `/api/channels/:arn/hls/playlist.m3u8`. Methods: `attachHTMLVideoElement`, `load(url)`, `play`, `pause`, `setVolume`, `addEventListener('Player.PLAYING' | 'Error' | 'StateChange')`.
+
+### G3. AWS CLI shim (`local-ivs` command) (~2 hr)
+Bash/Node script installable as `local-ivs` that mimics `aws ivs` and `aws ivs-realtime` commands:
+```bash
+local-ivs create-channel --name foo
+local-ivs list-channels
+local-ivs delete-channel --arn arn:local:ivs:channel/...
+local-ivs-realtime create-stage --name foo
+local-ivs-realtime create-participant-token --stage-arn ... --capabilities PUBLISH SUBSCRIBE
+```
+All POSTs to local cluster; outputs AWS-CLI-compatible JSON. Reads endpoint from `~/.local-ivs/config` or env.
+
+### G4. CloudWatch metrics exporter (~3 hr)
+Sidecar (or in-process) that pulls our `/api/metrics` Prometheus output and pushes to a configurable CloudWatch endpoint. Metric names mapped to AWS IVS metric shapes (`IngestVideoBitrate`, `IngestAudioBitrate`, `ConcurrentViews`, `WatchTime`, etc.). Optional — only enabled if `CLOUDWATCH_NAMESPACE` env is set.
+
+### G5. EventBridge envelope for webhooks (~1 hr)
+Webhook payloads currently use our own `{type, channelArn, occurredAt, data}`. Add an env-toggle `WEBHOOK_FORMAT=eventbridge` that wraps in EventBridge's standard envelope (`source: 'aws.ivs', detail-type: 'IVS Stream State Change', detail: {...}`). Lets EventBridge-aware consumers receive events as-is.
+
+### G6. IVS Chat compatibility (~half-day)
+Add `/api/channels/:arn/chat` WebSocket endpoint mimicking the [Amazon IVS Chat](https://docs.aws.amazon.com/ivs/latest/ChatUserGuide/) wire protocol — `SendMessage`, `DeleteMessage`, `DisconnectUser`, message types. Backed by Redis pub/sub. Token: same JWT (additional scope in JWT claim).
+
+### G7. Browser-based broadcast studio (~1 day)
+Replace the need for OBS for casual users — a `/admin/studio` page in the existing dashboard that:
+- Captures local camera/screen via `getUserMedia`/`getDisplayMedia`.
+- Picks a channel to publish to.
+- Sends via WHIP using the shim from G1.
+- Shows preview, live indicator, basic controls.
+
+Mirrors what AWS provides in the IVS Console.
+
+### G8. Terraform provider (~1 day, optional)
+Custom Terraform provider `terraform-provider-local-ivs` exposing `local_ivs_channel`, `local_ivs_stage`, `local_ivs_recording_configuration` resources. Maps to our REST endpoints. Lets infra-as-code teams declare channels alongside other resources.
+
+### G9. iOS/Android Broadcast SDK shims (~1 week each, optional, big lift)
+Wrap WHIP + standard mobile WebRTC into Swift Package / Android library mimicking IVS Broadcast SDK API. Significant work; ship only if mobile is in scope.
+
+### G10. CloudFormation custom resource (~half-day, optional)
+For users on AWS who run our cluster on EC2/EKS but use CloudFormation: a Lambda-backed custom resource that proxies channel lifecycle to our cluster.
+
+---
+
 ## Cost Analysis vs AWS IVS
 
 Rough numbers, assumes us-east-1 prices, public internet egress. **Self-hosted (cloud)** assumes one `t3.large` (~$60/mo on-demand) or equivalent on Hetzner/DO/etc. for ~$20/mo.
