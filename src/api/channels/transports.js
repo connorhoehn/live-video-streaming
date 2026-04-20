@@ -22,7 +22,7 @@ async function ensureRoomParticipant(roomManager, arn, participantId) {
 
 module.exports = (deps) => {
   const r = express.Router({ mergeParams: true });
-  const { router, transportManager, roomManager, meshPipeManager, channelStore, webhookDispatcher } = deps;
+  const { router, transportManager, roomManager, meshPipeManager, channelStore, webhookDispatcher, streamEventsHub } = deps;
   const producerAuth = bearerAuthFactory(channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'publisher' });
 
   r.get('/rtpCapabilities', (req, res) => {
@@ -97,9 +97,25 @@ module.exports = (deps) => {
         meshPipeManager.fanOutProducer({ producer: live, roomId: arn, participantId })
           .catch(err => console.error('[CHAN] fan-out failed:', err.message));
       }
+      if (streamEventsHub) {
+        streamEventsHub.emit(arn, 'producer.added', {
+          producerId: producer.id, kind: producer.kind, participantId, isPiped: false
+        });
+        if (live && live.observer) {
+          live.observer.once('close', () => {
+            streamEventsHub.emit(arn, 'producer.removed', {
+              producerId: producer.id, kind: producer.kind, participantId
+            });
+          });
+        }
+      }
       if (deps.recordingManager) {
         deps.recordingManager.startRecording(arn)
           .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[CHAN] recording start failed:', err.message); });
+      }
+      if (deps.thumbnailManager && producer.kind === 'video') {
+        deps.thumbnailManager.ensureChannel(arn)
+          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[CHAN] thumbnail start failed:', err.message); });
       }
       if (webhookDispatcher) {
         webhookDispatcher.emit(arn, 'stream.started', {

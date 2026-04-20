@@ -51,6 +51,12 @@ Open the test dashboard at:
 
 - http://localhost:2020/index.html
 
+## AWS SDK shim
+
+For a drop-in-style replacement of `@aws-sdk/client-ivs` /
+`@aws-sdk/client-ivs-realtime` that targets this cluster, see
+[`sdk-shim/`](./sdk-shim/) (`@local-ivs/sdk-shim`).
+
 ## License
 
 MIT License - see LICENSE file for details

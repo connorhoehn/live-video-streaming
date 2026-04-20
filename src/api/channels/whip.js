@@ -47,9 +47,25 @@ module.exports = (deps) => {
         deps.meshPipeManager.fanOutProducer({ producer: live, roomId: arn, participantId })
           .catch(err => console.error('[WHIP] fan-out failed:', err.message));
       }
+      if (deps.streamEventsHub) {
+        deps.streamEventsHub.emit(arn, 'producer.added', {
+          producerId: p.id, kind: plan.kind, participantId, isPiped: false
+        });
+        if (live && live.observer) {
+          live.observer.once('close', () => {
+            deps.streamEventsHub.emit(arn, 'producer.removed', {
+              producerId: p.id, kind: plan.kind, participantId
+            });
+          });
+        }
+      }
       if (deps.recordingManager) {
         deps.recordingManager.startRecording(arn)
           .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[WHIP] recording start failed:', err.message); });
+      }
+      if (deps.thumbnailManager && plan.kind === 'video') {
+        deps.thumbnailManager.ensureChannel(arn)
+          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[WHIP] thumbnail start failed:', err.message); });
       }
       if (deps.webhookDispatcher) {
         deps.webhookDispatcher.emit(arn, 'stream.started', {

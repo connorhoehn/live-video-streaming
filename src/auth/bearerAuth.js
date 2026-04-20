@@ -1,7 +1,18 @@
 // Unified Bearer auth — accepts streamKey and/or JWT participant token.
 // Sets req.channel + req.authMode='streamKey', or req.token + req.authMode='jwt'.
+// JWT verification: RS256 (via participantTokens.verify); HS256 fallback when JWT_SECRET is set.
 
+const jwt = require('jsonwebtoken');
 const { verify } = require('./participantTokens');
+
+function verifyAny(tok) {
+  try { return verify(tok); } catch (e) {
+    const secret = process.env.JWT_SECRET;
+    if (!secret) throw e;
+    const decoded = jwt.verify(tok, secret, { algorithms: ['HS256'] });
+    return { arn: decoded.arn, role: decoded.role, exp: decoded.exp };
+  }
+}
 
 module.exports = (channelStore) => ({ allowStreamKey, allowJwt, requireRole } = {}) =>
   async (req, res, next) => {
@@ -22,7 +33,7 @@ module.exports = (channelStore) => ({ allowStreamKey, allowJwt, requireRole } = 
 
       if (allowJwt) {
         try {
-          const decoded = verify(tok);
+          const decoded = verifyAny(tok);
           if (decoded.arn === arn && (!requireRole || decoded.role === requireRole)) {
             req.token = decoded;
             req.authMode = 'jwt';

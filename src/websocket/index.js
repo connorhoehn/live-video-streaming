@@ -18,6 +18,28 @@ class WebSocketHandler {
     this.metricsManager = dependencies.metricsManager;
     this.meshCoordinator = dependencies.meshCoordinator;
     this.router = dependencies.router;
+    this.streamEventsHub = dependencies.streamEventsHub;
+    this.channelStore = dependencies.channelStore;
+  }
+
+  // /api/channels/:arn/producers-shape snapshot built directly from RoomManager.
+  _producerSnapshot(arn) {
+    const out = [];
+    const room = this.roomManager && this.roomManager.getRoom(arn);
+    if (room) {
+      for (const part of room.participants.values()) {
+        for (const p of part.producers.values()) {
+          out.push({
+            id: p.id,
+            kind: p.kind,
+            participantId: part.id,
+            isPiped: !!p.isPiped,
+            sourceNode: p.sourceNode || null
+          });
+        }
+      }
+    }
+    return out;
   }
 
   initialize() {
@@ -68,9 +90,46 @@ class WebSocketHandler {
       this.registerEventHandlers(socket, roomEventHandlers);
       this.registerEventHandlers(socket, webrtcEventHandlers);
 
+      // Per-channel stream event subscription (Phase F5).
+      socket._subscribedArns = new Set();
+      socket.on('subscribe-channel', async (data, cb) => {
+        try {
+          const arn = data && data.arn;
+          if (!arn || !this.streamEventsHub) {
+            const err = { error: 'arn required' };
+            return cb ? cb(err) : socket.emit('error', err);
+          }
+          if (this.channelStore) {
+            const ch = await this.channelStore.get(arn);
+            if (!ch) {
+              const err = { error: 'channel not found', arn };
+              return cb ? cb(err) : socket.emit('error', err);
+            }
+          }
+          this.streamEventsHub.subscribe(arn, socket);
+          socket._subscribedArns.add(arn);
+          const snapshot = this._producerSnapshot(arn);
+          socket.emit('channel-snapshot', { arn, producers: snapshot });
+          if (cb) cb({ ok: true, arn, count: snapshot.length });
+        } catch (err) {
+          if (cb) cb({ error: err.message });
+        }
+      });
+      socket.on('unsubscribe-channel', (data, cb) => {
+        const arn = data && data.arn;
+        if (arn && this.streamEventsHub) {
+          this.streamEventsHub.unsubscribe(arn, socket);
+          socket._subscribedArns.delete(arn);
+        }
+        if (cb) cb({ ok: true });
+      });
+
       // Handle disconnection
       socket.on('disconnect', () => {
         console.log(`🔌 Client disconnected: ${socket.id}`);
+        if (this.streamEventsHub) {
+          this.streamEventsHub.unsubscribeAll(socket);
+        }
         this.handleDisconnect(socket);
       });
 

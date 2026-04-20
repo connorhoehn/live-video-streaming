@@ -1,12 +1,13 @@
 // Redis-backed Channels store (IVS-shaped resource).
 // Key layout:
-//   channel:<arn>            HASH of {arn, name, streamKey, createdAt, ingestEndpoint, playbackUrl, webhookUrl?, recordingConfiguration?}
+//   channel:<arn>            HASH of {arn, name, streamKey, createdAt, ingestEndpoint, playbackUrl, webhookUrl?, recordingConfiguration?, thumbnailConfig?}
 //   streamkey:<key>          STRING -> arn (reverse lookup for ingest auth)
 //
-// recordingConfiguration is stored as a JSON string in the hash; decoded on read.
+// recordingConfiguration / thumbnailConfig are stored as JSON strings; decoded on read.
 const crypto = require('crypto');
 
 const DEFAULT_RECORDING_CONFIG = { enabled: false, destination: 'local' };
+const DEFAULT_THUMBNAIL_CONFIG = { enabled: true, intervalSeconds: 10 };
 
 function decodeRecordingConfig(raw) {
   if (!raw) return { ...DEFAULT_RECORDING_CONFIG };
@@ -18,10 +19,24 @@ function decodeRecordingConfig(raw) {
   }
 }
 
+function decodeThumbnailConfig(raw) {
+  if (!raw) return { ...DEFAULT_THUMBNAIL_CONFIG };
+  try {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return { ...DEFAULT_THUMBNAIL_CONFIG, ...parsed };
+  } catch (_) {
+    return { ...DEFAULT_THUMBNAIL_CONFIG };
+  }
+}
+
 function normalizeChannel(data) {
   if (!data || !data.arn) return null;
-  const { recordingConfiguration, ...rest } = data;
-  return { ...rest, recordingConfiguration: decodeRecordingConfig(recordingConfiguration) };
+  const { recordingConfiguration, thumbnailConfig, ...rest } = data;
+  return {
+    ...rest,
+    recordingConfiguration: decodeRecordingConfig(recordingConfiguration),
+    thumbnailConfig: decodeThumbnailConfig(thumbnailConfig)
+  };
 }
 
 function newArn() {
@@ -41,11 +56,12 @@ class ChannelStore {
   get connected() { return this.redis && this.redis.connected; }
   get client() { return this.redis.client; }
 
-  async create({ name, webhookUrl, recordingConfiguration }) {
+  async create({ name, webhookUrl, recordingConfiguration, thumbnailConfig }) {
     if (!this.connected) throw new Error('Redis not connected');
     const arn = newArn();
     const streamKey = newStreamKey();
     const recCfg = decodeRecordingConfig(recordingConfiguration);
+    const thumbCfg = decodeThumbnailConfig(thumbnailConfig);
     const channel = {
       arn,
       name: name || arn.split('/').pop(),
@@ -54,11 +70,12 @@ class ChannelStore {
       ingestEndpoint: `${this.ingestEndpoint}/api/channels/${encodeURIComponent(arn)}/whip`,
       playbackUrl: `${this.playbackBase}/api/channels/${encodeURIComponent(arn)}/whep`,
       webhookUrl: webhookUrl || '',
-      recordingConfiguration: JSON.stringify(recCfg)
+      recordingConfiguration: JSON.stringify(recCfg),
+      thumbnailConfig: JSON.stringify(thumbCfg)
     };
     await this.client.hSet(`channel:${arn}`, channel);
     await this.client.set(`streamkey:${streamKey}`, arn);
-    return { ...channel, recordingConfiguration: recCfg };
+    return { ...channel, recordingConfiguration: recCfg, thumbnailConfig: thumbCfg };
   }
 
   async setWebhookUrl(arn, url) {
@@ -76,6 +93,15 @@ class ChannelStore {
     const recCfg = decodeRecordingConfig(config);
     await this.client.hSet(`channel:${arn}`, { recordingConfiguration: JSON.stringify(recCfg) });
     return { ...ch, recordingConfiguration: recCfg };
+  }
+
+  async setThumbnailConfig(arn, config) {
+    if (!this.connected) return null;
+    const ch = await this.get(arn);
+    if (!ch) return null;
+    const thumbCfg = decodeThumbnailConfig(config);
+    await this.client.hSet(`channel:${arn}`, { thumbnailConfig: JSON.stringify(thumbCfg) });
+    return { ...ch, thumbnailConfig: thumbCfg };
   }
 
   async get(arn) {

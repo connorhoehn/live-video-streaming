@@ -22,6 +22,9 @@ const WebhookDispatcher = require('./services/webhookDispatcher');
 const RtmpIngestServer = require('./rtmp/RtmpIngestServer');
 const HlsMuxer = require('./hls/HlsMuxer');
 const RecordingManager = require('./recording/RecordingManager');
+const ThumbnailManager = require('./thumbnails/ThumbnailManager');
+const TapManager = require('./taps/TapManager');
+const StreamEventsHub = require('./ws/streamEvents');
 
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
@@ -29,6 +32,7 @@ const MeshCoordinator = require('./mesh/index');
 const MeshPipeManager = require('./mesh/MeshPipeManager');
 const WebSocketHandler = require('./websocket/index');
 const apiRoutes = require('./handlers/api/index');
+const jwksHandler = require('./api/jwks');
 
 class Application {
   constructor() {
@@ -263,6 +267,7 @@ class Application {
       channelStore: this.dependencies.channelStore,
       redisMesh: this.dependencies.redisMesh
     });
+    this.dependencies.streamEventsHub = new StreamEventsHub();
     if (this.dependencies.redisMesh && this.dependencies.redisMesh.connected) {
       this.dependencies.webhookDispatcher.startRetryWorker();
     }
@@ -324,6 +329,30 @@ class Application {
       parseInt(process.env.RECORDING_TICK_MS) || 3000
     );
 
+    // Thumbnail manager (Phase F1) — per-channel ffmpeg writing single overwriting JPEG.
+    this.dependencies.thumbnailManager = new ThumbnailManager({
+      router: this.dependencies.router,
+      transportManager: this.dependencies.transportManager,
+      channelStore: this.dependencies.channelStore,
+      roomManager: this.dependencies.roomManager,
+      meshPipeManager: this.dependencies.meshPipeManager,
+      webhookDispatcher: this.dependencies.webhookDispatcher,
+      outputDir: process.env.THUMBNAIL_OUTPUT_DIR || '/tmp/thumbnails'
+    });
+    this.dependencies.thumbnailManager.startTickLoop(
+      parseInt(process.env.THUMBNAIL_TICK_MS) || 3000
+    );
+
+    // Tap manager (Phase F3) — fan producers out to RTP / webhook-PCM / WHIP.
+    this.dependencies.tapManager = new TapManager({
+      router: this.dependencies.router,
+      transportManager: this.dependencies.transportManager,
+      channelStore: this.dependencies.channelStore,
+      roomManager: this.dependencies.roomManager,
+      meshPipeManager: this.dependencies.meshPipeManager,
+      redisMesh: this.dependencies.redisMesh
+    });
+
     // QoE collector — periodic poll of producer/consumer getStats() for /metrics.
     this.dependencies.qoeCollector = new QoeCollector({ nodeId: this.config.nodeId });
 
@@ -351,7 +380,10 @@ class Application {
     const sfuApp = express();
     sfuApp.use(cors());
     sfuApp.use(express.json());
-    
+
+    // JWKS at well-known path (RFC 7517) — must mount above /api so it's at root.
+    sfuApp.get('/.well-known/jwks.json', jwksHandler(this.dependencies));
+
     // Mount API routes
     sfuApp.use('/api', apiRoutes({
       ...this.dependencies,
@@ -428,6 +460,11 @@ class Application {
           console.log('🔗 MeshPipeManager started');
         }
 
+        if (this.dependencies.tapManager) {
+          this.dependencies.tapManager.restoreFromRedis()
+            .catch(err => console.warn('[TAP] restoreFromRedis failed:', err.message));
+        }
+
         if (this.dependencies.qoeCollector) {
           this.dependencies.qoeCollector.start({
             transportManager: this.dependencies.transportManager,
@@ -493,6 +530,14 @@ class Application {
 
     if (this.dependencies.recordingManager) {
       try { await this.dependencies.recordingManager.stopAll(); } catch (_) {}
+    }
+
+    if (this.dependencies.thumbnailManager) {
+      try { await this.dependencies.thumbnailManager.stopAll(); } catch (_) {}
+    }
+
+    if (this.dependencies.tapManager) {
+      try { await this.dependencies.tapManager.stopAll(); } catch (_) {}
     }
 
     if (this.dependencies.webhookDispatcher) {

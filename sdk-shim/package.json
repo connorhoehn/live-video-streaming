@@ -1,0 +1,30 @@
+{
+  "name": "@local-ivs/sdk-shim",
+  "version": "0.1.0",
+  "description": "AWS-IVS-shaped client that targets a local IVS-compatible cluster.",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "smoke": "node test/smoke.js"
+  },
+  "keywords": [
+    "ivs",
+    "aws",
+    "sdk",
+    "shim",
+    "stages",
+    "channels",
+    "webrtc"
+  ],
+  "license": "MIT"
+}

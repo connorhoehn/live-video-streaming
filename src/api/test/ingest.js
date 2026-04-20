@@ -8,7 +8,7 @@ const PAYLOAD_TYPE = 100;
 const SSRC = 11111111;
 const ANNOUNCED_IP = process.env.MESH_ANNOUNCED_IP || '127.0.0.1';
 
-module.exports = ({ router, roomManager, transportManager, meshPipeManager, recordingManager }) => async (req, res) => {
+module.exports = ({ router, roomManager, transportManager, meshPipeManager, recordingManager, thumbnailManager, streamEventsHub }) => async (req, res) => {
   try {
     const { roomId, participantId } = req.body;
     if (!roomId || !participantId) {
@@ -64,9 +64,25 @@ module.exports = ({ router, roomManager, transportManager, meshPipeManager, reco
       meshPipeManager.fanOutProducer({ producer, roomId, participantId })
         .catch(err => console.error('[TEST] fan-out failed:', err.message));
     }
+    if (streamEventsHub) {
+      streamEventsHub.emit(roomId, 'producer.added', {
+        producerId: producer.id, kind: 'video', participantId, isPiped: false
+      });
+      if (producer.observer) {
+        producer.observer.once('close', () => {
+          streamEventsHub.emit(roomId, 'producer.removed', {
+            producerId: producer.id, kind: 'video', participantId
+          });
+        });
+      }
+    }
     if (recordingManager) {
       recordingManager.startRecording(roomId)
         .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[TEST] recording start failed:', err.message); });
+    }
+    if (thumbnailManager) {
+      thumbnailManager.ensureChannel(roomId)
+        .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[TEST] thumbnail start failed:', err.message); });
     }
 
     res.json({

@@ -202,6 +202,16 @@ module.exports = (dependencies) => {
   // IVS-shaped Channels resource (CRUD + stream keys)
   router.use('/channels', channelsRouter(dependencies));
 
+  // Cluster-wide tap view (Redis-backed). Aggregates all pods.
+  router.get('/taps', async (req, res) => {
+    try {
+      if (!dependencies.tapManager) return res.json([]);
+      const arn = req.query.arn ? decodeURIComponent(req.query.arn) : null;
+      const all = await dependencies.tapManager.listAllFromRedis(arn);
+      res.json(all);
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
   // Room management endpoints
   router.get('/rooms', (req, res) => {
     try {

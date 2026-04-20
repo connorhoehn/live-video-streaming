@@ -1,4 +1,4 @@
-module.exports = ({ meshPipeManager, roomManager, nodeId }) => async (req, res) => {
+module.exports = ({ meshPipeManager, roomManager, streamEventsHub, transportManager, nodeId }) => async (req, res) => {
   try {
     const {
       sourceNodeId, originalProducerId, id, kind, rtpParameters, paused,
@@ -33,6 +33,21 @@ module.exports = ({ meshPipeManager, roomManager, nodeId }) => async (req, res) 
         isPiped: true,
         sourceNode: sourceNodeId
       });
+    }
+
+    if (streamEventsHub && roomId) {
+      streamEventsHub.emit(roomId, 'producer.added', {
+        producerId: result.id, kind, participantId,
+        isPiped: true, sourceNode: sourceNodeId, originalProducerId
+      });
+      const live = transportManager && transportManager.getProducer && transportManager.getProducer(result.id);
+      if (live && live.observer) {
+        live.observer.once('close', () => {
+          streamEventsHub.emit(roomId, 'producer.removed', {
+            producerId: result.id, kind, participantId, isPiped: true, sourceNode: sourceNodeId
+          });
+        });
+      }
     }
 
     res.json(result);
