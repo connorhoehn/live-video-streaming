@@ -32,6 +32,11 @@ k8s_yaml([
     'k8s/wcli.yaml',
     'k8s/prometheus.yaml',
     'k8s/grafana.yaml',
+    # cert-manager.yaml is intentionally NOT here — it's a one-off install via
+    # the install-cert-manager local_resource below. Tilt would otherwise
+    # re-apply the bundled CRDs on every sync.
+    'k8s/cert-issuer.yaml',
+    'k8s/ingress.yaml',
 ])
 
 k8s_resource('redis', port_forwards='6377:6379', labels=['infra'])
@@ -66,6 +71,14 @@ k8s_resource(
 )
 
 local_resource(
+    'install-cert-manager',
+    cmd='kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.14.5/cert-manager.yaml',
+    auto_init=False,
+    trigger_mode=TRIGGER_MODE_MANUAL,
+    labels=['infra'],
+)
+
+local_resource(
     'validate-fanout',
     cmd='./scripts/validate-fanout.sh',
     resource_deps=['sfu'],
@@ -77,6 +90,18 @@ local_resource(
 local_resource(
     'validate-dataplane',
     cmd='./scripts/validate-dataplane.sh',
+    resource_deps=['sfu', 'tester'],
+    auto_init=False,
+    trigger_mode=TRIGGER_MODE_MANUAL,
+    labels=['validate'],
+)
+
+# Phase D5 — flips HLS_ABR_ENABLED on sfu-0, pushes a test stream, asserts
+# master.m3u8 has 3 #EXT-X-STREAM-INF entries + per-rendition playlists/segments.
+# Manual trigger: ABR transcode is CPU-heavy and not needed for most dev work.
+local_resource(
+    'validate-abr',
+    cmd='./scripts/validate-abr.sh',
     resource_deps=['sfu', 'tester'],
     auto_init=False,
     trigger_mode=TRIGGER_MODE_MANUAL,

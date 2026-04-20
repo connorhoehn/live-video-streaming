@@ -1,0 +1,58 @@
+# Standard networking.k8s.io/v1 Ingress for portability.
+# k3s ships with traefik as the default IngressClass, so no controller install
+# is needed; this manifest also works on nginx-ingress, contour, etc.
+#
+# Hostname: local-ivs.test (the .test TLD is reserved by RFC 2606 for local
+# dev). Add to /etc/hosts on the developer's machine:
+#
+#   echo "127.0.0.1 local-ivs.test" | sudo tee -a /etc/hosts
+#
+# All /api/* traffic goes to the sfu Service. The coordinator API is internal
+# (cluster-only) so we don't expose it via Ingress; channel CRUD is also
+# served by every sfu pod, so clients can hit /api/channels/* on the sfu
+# service directly.
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: local-ivs-tls
+  namespace: live-streaming
+spec:
+  secretName: local-ivs-tls
+  duration: 8760h       # 1y for local dev
+  renewBefore: 360h
+  dnsNames:
+    - local-ivs.test
+  issuerRef:
+    name: ca-issuer
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: local-ivs
+  namespace: live-streaming
+  annotations:
+    # Traefik (k3s default) entrypoint hint; harmless on other controllers.
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - local-ivs.test
+      secretName: local-ivs-tls
+  rules:
+    - host: local-ivs.test
+      http:
+        paths:
+          # /api/* — channels CRUD, transports, WHIP, WHEP, HLS, health,
+          # metrics — all served by every sfu pod.
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: sfu
+                port:
+                  number: 3001

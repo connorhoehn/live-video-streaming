@@ -92,7 +92,7 @@ A self-hosted, locally-runnable alternative to AWS IVS — same conceptual surfa
 | Recording to disk/S3                         | ❌     | Phase D4 |
 | ABR / transcoding ladders                    | ❌     | Phase D5 |
 | TURN/STUN for NAT traversal                  | ✅     | coturn deployed (Phase E2) |
-| TLS termination at ingress                   | ❌     | Phase E3 |
+| TLS termination at ingress                   | ✅     | Phase E3 — cert-manager + traefik (k3s default) |
 | Prometheus + Grafana                         | ✅     | Phase E4 — see below |
 | Multi-region / failover                      | ❌     | Out of scope |
 | Bit-for-bit AWS SDK wire compatibility       | ❌     | Out of scope |
@@ -147,8 +147,19 @@ Deploy coturn alongside; configure mediasoup `iceServers` from env. Required for
 - SFU pods (`k8s/sfu.yaml`) pick up the TURN server via `TURN_URL=turn:coturn.live-streaming.svc.cluster.local:3478?transport=udp`, `TURN_USER=turnuser`, `TURN_PASS=turnpass`. `src/app.js::loadIceServers()` builds the iceServers array from these (or from a `ICE_SERVERS_URL` JSON override) and `TransportManager` attaches it to every `WebRtcTransport` plus returns it in the transport-params / SDP-answer path.
 - **Local-dev credentials (hardcoded in ConfigMap):** `turnuser` / `turnpass`, realm `local.ivs`. **Rotate these in production** — move to a Secret, generate per-session ephemeral credentials (HMAC-signed usernames with TTL, per RFC 7635), and re-enable `no-tls`/`no-dtls` = off with a real cert.
 
-**E3. TLS at ingress** (~2 hr)
-cert-manager + traefik (k3s ships traefik by default). Real https URLs so external apps can use the cluster.
+**E3. TLS at ingress** ✅
+cert-manager + traefik (k3s ships traefik by default — no separate install needed). Real https URLs so external apps can use the cluster.
+- `k8s/cert-manager.yaml` — creates only the `cert-manager` namespace; the full bundle is installed out-of-band (one-off, not re-applied by Tilt).
+- `k8s/cert-issuer.yaml` — self-signed CA chain in the `live-streaming` namespace: `selfsigned-bootstrap` Issuer → `local-ivs-ca` Certificate (10y, ECDSA-P256) → `ca-issuer` Issuer that signs serving certs from the resulting CA secret.
+- `k8s/ingress.yaml` — `local-ivs-tls` Certificate (1y, dnsNames: `local-ivs.test`) + standard `networking.k8s.io/v1` Ingress on `local-ivs.test` routing `/api` → `sfu:3001`. Coordinator API stays cluster-internal; channel CRUD is served by every sfu pod, so external clients can hit `/api/channels/*` directly.
+- `Tiltfile` — adds `cert-issuer.yaml` + `ingress.yaml` to `k8s_yaml([...])` and an `install-cert-manager` `local_resource` (manual, one-off) that runs the kubectl apply.
+- **Manual one-off setup** (per dev machine / fresh cluster):
+  ```
+  kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.14.5/cert-manager.yaml
+  echo "127.0.0.1 local-ivs.test" | sudo tee -a /etc/hosts
+  ```
+  Or, in Tilt: trigger the `install-cert-manager` resource once, then add the `/etc/hosts` entry.
+- **Local-dev only**: the CA is self-signed, so browsers will warn. For production, swap `ca-issuer` for an ACME `ClusterIssuer` (Let's Encrypt) — example block is commented at the top of `k8s/cert-issuer.yaml`.
 
 **E4. Prometheus + Grafana** ✅
 Replace ad-hoc `kubectl top` with persistent metrics. Deployed in-cluster:

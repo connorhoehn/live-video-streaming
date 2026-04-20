@@ -1,0 +1,15 @@
+# Install cert-manager once with: kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.14.5/cert-manager.yaml
+#
+# This file intentionally does NOT embed the full cert-manager bundle (it's
+# multi-megabyte and includes CRDs that should not be re-applied on every Tilt
+# sync). Run the kubectl apply above once per cluster, then let Tilt manage
+# only the Issuer / Certificate resources in cert-issuer.yaml + ingress.yaml.
+#
+# This namespace is created up front so the cluster-scoped install lands
+# somewhere predictable; the bundled YAML also creates it (idempotent).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cert-manager
+  labels:
+    name: cert-manager

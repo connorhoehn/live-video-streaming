@@ -1,8 +1,13 @@
 // GET /api/channels/:arn/hls/playlist.m3u8
+// GET /api/channels/:arn/hls/master.m3u8   (ABR; same as playlist.m3u8 when ABR enabled)
 // GET /api/channels/:arn/hls/:segment
 // On playlist request: ensureChannel (idempotent spawn ffmpeg). Stream playlist file.
-// On segment request: stream the .ts file from disk. CORS open; Cache-Control short for
-// playlist, long for segments (segments are immutable once written).
+// When ABR is enabled, playlist.m3u8 transparently serves master.m3u8 and per-rendition
+// playlists (e.g. 1080p.m3u8) flow through the :segment catch-all.
+// On segment request: stream the .ts/.m4s/.mp4/.m3u8 file from disk. CORS open;
+// Cache-Control short for playlists, long for media segments (immutable once written).
+// LL-HLS blocking-playlist support: ?_HLS_msn=N[&_HLS_part=P] → poll until segment N
+// (or partial P of segment N) is present in the playlist file before responding.
 
 const fs = require('fs');
 const path = require('path');
@@ -22,6 +27,50 @@ async function waitForFile(filePath, timeoutMs = 8000, intervalMs = 200) {
   return false;
 }
 
+// Parse #EXT-X-MEDIA-SEQUENCE and walk #EXTINF / #EXT-X-PART entries to compute the
+// highest segment msn and partial index currently present in the playlist text.
+function playlistHas(text, wantMsn, wantPart) {
+  const lines = text.split('\n');
+  let baseMsn = 0;
+  let segIdx = -1;            // index relative to base (each #EXTINF advances segIdx)
+  let partIdxInNext = -1;     // partials accumulate for the *next* upcoming segment
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+      baseMsn = parseInt(line.slice('#EXT-X-MEDIA-SEQUENCE:'.length), 10) || 0;
+    } else if (line.startsWith('#EXTINF')) {
+      segIdx += 1;
+      partIdxInNext = -1; // reset for next segment's partials
+    } else if (line.startsWith('#EXT-X-PART')) {
+      partIdxInNext += 1;
+      if (wantPart != null) {
+        // partial belongs to segment baseMsn + segIdx + 1 (next upcoming)
+        const msnOfThisPart = baseMsn + segIdx + 1;
+        if (msnOfThisPart === wantMsn && partIdxInNext >= wantPart) return true;
+      }
+    }
+  }
+  if (wantPart == null && wantMsn != null) {
+    return baseMsn + segIdx >= wantMsn;
+  }
+  return false;
+}
+
+async function blockUntilReady(playlistPath, wantMsn, wantPart, maxWaitMs = 5000, intervalMs = 100) {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(playlistPath)) {
+      try {
+        const text = fs.readFileSync(playlistPath, 'utf8');
+        if (playlistHas(text, wantMsn, wantPart)) return text;
+      } catch (_) {}
+    }
+    await new Promise(r => setTimeout(r, intervalMs));
+  }
+  // Return whatever we have (best-effort) on timeout.
+  try { return fs.readFileSync(playlistPath, 'utf8'); } catch (_) { return null; }
+}
+
 const playlist = (deps) => async (req, res) => {
   corsHeaders(res);
   try {
@@ -39,13 +88,34 @@ const playlist = (deps) => async (req, res) => {
       throw err;
     }
 
-    const playlistPath = path.join(dir, 'playlist.m3u8');
+    // ABR: master.m3u8 is what HLS clients want to detect renditions. We write it
+    // synchronously in HlsMuxer so it exists as soon as ensureChannel returns; the
+    // per-rendition playlists are then fetched via the :segment catch-all.
+    const abr = typeof deps.hlsMuxer.isAbrEnabled === 'function' && deps.hlsMuxer.isAbrEnabled();
+    const playlistName = abr ? 'master.m3u8' : 'playlist.m3u8';
+    const playlistPath = path.join(dir, playlistName);
     const ready = await waitForFile(playlistPath);
     if (!ready) return res.status(503).type('text/plain').send('playlist not ready yet');
 
+    const msnRaw = req.query._HLS_msn;
+    const partRaw = req.query._HLS_part;
+    const hasBlocking = msnRaw != null;
+    let body = null;
+    if (hasBlocking) {
+      const wantMsn = parseInt(msnRaw, 10);
+      const wantPart = partRaw != null ? parseInt(partRaw, 10) : null;
+      if (Number.isFinite(wantMsn)) {
+        body = await blockUntilReady(playlistPath, wantMsn, wantPart);
+      }
+    }
+
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
-    res.setHeader('Cache-Control', 'public, max-age=1');
-    fs.createReadStream(playlistPath).pipe(res);
+    res.setHeader('Cache-Control', hasBlocking ? 'no-cache' : 'public, max-age=1');
+    if (body != null) {
+      res.send(body);
+    } else {
+      fs.createReadStream(playlistPath).pipe(res);
+    }
   } catch (err) {
     console.error('[HLS] playlist failed:', err);
     res.status(500).type('text/plain').send(err.message);
@@ -57,7 +127,7 @@ const segment = (deps) => async (req, res) => {
   try {
     const arn = decodeURIComponent(req.params.arn);
     const seg = req.params.segment;
-    if (!/^[a-zA-Z0-9._-]+\.ts$/.test(seg)) {
+    if (!/^[a-zA-Z0-9._-]+\.(ts|m4s|mp4|m3u8)$/.test(seg)) {
       return res.status(400).type('text/plain').send('bad segment name');
     }
     const dir = deps.hlsMuxer.channelDir(arn);
@@ -65,8 +135,14 @@ const segment = (deps) => async (req, res) => {
     if (!fs.existsSync(segPath)) {
       return res.status(404).type('text/plain').send('segment not found');
     }
-    res.setHeader('Content-Type', 'video/mp2t');
-    res.setHeader('Cache-Control', 'public, max-age=600');
+    let ctype = 'application/octet-stream';
+    if (seg.endsWith('.ts')) ctype = 'video/mp2t';
+    else if (seg === 'init.mp4') ctype = 'video/mp4';
+    else if (seg.endsWith('.mp4') || seg.endsWith('.m4s')) ctype = 'video/mp4';
+    else if (seg.endsWith('.m3u8')) ctype = 'application/vnd.apple.mpegurl';
+    res.setHeader('Content-Type', ctype);
+    // Playlists are short-lived; segments are immutable.
+    res.setHeader('Cache-Control', seg.endsWith('.m3u8') ? 'public, max-age=1' : 'public, max-age=600');
     fs.createReadStream(segPath).pipe(res);
   } catch (err) {
     console.error('[HLS] segment failed:', err);

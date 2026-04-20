@@ -2,6 +2,10 @@
 // For each active channel, creates: PlainTransport → Consumer → FFmpeg subprocess
 // FFmpeg consumes RTP (described by an SDP file) and writes playlist.m3u8 + .ts segments.
 //
+// ABR (Phase D5): when HLS_ABR_ENABLED=true, FFmpeg transcodes a ladder of N renditions
+// (libx264 video + aac audio) and we write a master.m3u8 with #EXT-X-STREAM-INF entries.
+// Default ladder is 1080p/720p/480p + audio-only; override via HLS_LADDER (JSON).
+//
 // Pattern mirrors src/api/test/egress.js — RTP egress to a local ffmpeg port instead
 // of an external pod. Producer lookup mirrors src/api/channels/whep.js findProducerOfKind.
 
@@ -11,6 +15,99 @@ const { spawn } = require('child_process');
 const net = require('net');
 
 const ANNOUNCED_IP = process.env.MESH_ANNOUNCED_IP || '127.0.0.1';
+
+// Default ABR ladder. Heights/bitrates loosely match IVS basic-channel renditions.
+const DEFAULT_LADDER = [
+  { name: '1080p', height: 1080, width: 1920, bitrate: 4500000, codec: 'avc1.640028' },
+  { name: '720p',  height: 720,  width: 1280, bitrate: 2500000, codec: 'avc1.4d401f' },
+  { name: '480p',  height: 480,  width: 854,  bitrate: 1200000, codec: 'avc1.42c01e' },
+  { name: 'audio', audioOnly: true, bitrate: 96000, codec: 'mp4a.40.2' }
+];
+
+function loadLadder() {
+  const raw = process.env.HLS_LADDER;
+  if (!raw) return DEFAULT_LADDER;
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr) || arr.length === 0) throw new Error('ladder must be non-empty array');
+    return arr;
+  } catch (e) {
+    console.warn(`[HLS] invalid HLS_LADDER, falling back to defaults: ${e.message}`);
+    return DEFAULT_LADDER;
+  }
+}
+
+// Build per-rendition output args appended after the shared `-i sdp` input.
+function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio }) {
+  const args = [];
+  for (const r of ladder) {
+    if (r.audioOnly) {
+      if (!hasAudio) continue;
+      args.push(
+        '-map', '0:a',
+        '-c:a', 'aac',
+        '-b:a', `${Math.round((r.bitrate || 96000) / 1000)}k`,
+        '-hls_time', '2',
+        '-hls_list_size', '6',
+        '-hls_flags', 'delete_segments+independent_segments',
+        '-hls_segment_filename', path.join(dir, `${r.name}_%05d.ts`),
+        '-f', 'hls',
+        path.join(dir, `${r.name}.m3u8`)
+      );
+    } else {
+      if (!hasVideo) continue;
+      const vbk = Math.round(r.bitrate / 1000);
+      const maxk = Math.round(vbk * 1.1);
+      const bufk = vbk * 2;
+      args.push(
+        '-map', '0:v',
+        '-c:v', 'libx264',
+        '-preset', 'veryfast',
+        '-tune', 'zerolatency',
+        '-profile:v', r.height >= 1080 ? 'high' : (r.height >= 720 ? 'main' : 'baseline'),
+        '-b:v', `${vbk}k`,
+        '-maxrate', `${maxk}k`,
+        '-bufsize', `${bufk}k`,
+        '-s', `${r.width}x${r.height}`,
+        '-g', '60',
+        '-keyint_min', '60',
+        '-sc_threshold', '0'
+      );
+      if (hasAudio) {
+        args.push('-map', '0:a', '-c:a', 'aac', '-b:a', '96k');
+      }
+      args.push(
+        '-hls_time', '2',
+        '-hls_list_size', '6',
+        '-hls_flags', 'delete_segments+independent_segments',
+        '-hls_segment_filename', path.join(dir, `${r.name}_%05d.ts`),
+        '-f', 'hls',
+        path.join(dir, `${r.name}.m3u8`)
+      );
+    }
+  }
+  return args;
+}
+
+function writeMasterPlaylist({ ladder, dir, hasVideo, hasAudio }) {
+  const lines = ['#EXTM3U', '#EXT-X-VERSION:6'];
+  for (const r of ladder) {
+    if (r.audioOnly) {
+      if (!hasAudio) continue;
+      lines.push(`#EXT-X-STREAM-INF:BANDWIDTH=${r.bitrate || 96000},CODECS="${r.codec || 'mp4a.40.2'}"`);
+      lines.push(`${r.name}.m3u8`);
+    } else {
+      if (!hasVideo) continue;
+      const vCodec = r.codec || 'avc1.4d401f';
+      const aCodec = hasAudio ? ',mp4a.40.2' : '';
+      lines.push(
+        `#EXT-X-STREAM-INF:BANDWIDTH=${r.bitrate},RESOLUTION=${r.width}x${r.height},CODECS="${vCodec}${aCodec}"`
+      );
+      lines.push(`${r.name}.m3u8`);
+    }
+  }
+  fs.writeFileSync(path.join(dir, 'master.m3u8'), lines.join('\n') + '\n');
+}
 
 function pickFreeUdpPortRange(count) {
   // Reserve `count` consecutive ports by binding TCP sockets briefly.
@@ -89,11 +186,15 @@ class HlsMuxer {
     this.roomManager = roomManager;
     this.meshPipeManager = meshPipeManager;
     this.outputDir = outputDir;
+    this.abrEnabled = String(process.env.HLS_ABR_ENABLED || '').toLowerCase() === 'true';
+    this.ladder = loadLadder();
     // arn -> { dir, transports:[], consumers:[], ffmpegProc, startedAt }
     this.sessions = new Map();
     this.pending = new Map(); // arn -> Promise (dedupe concurrent ensureChannel)
     try { fs.mkdirSync(this.outputDir, { recursive: true }); } catch (_) {}
   }
+
+  isAbrEnabled() { return this.abrEnabled; }
 
   channelDir(arn) {
     // sanitize arn for filesystem use
@@ -172,17 +273,54 @@ class HlsMuxer {
         const sdpPath = path.join(dir, 'input.sdp');
         fs.writeFileSync(sdpPath, sdp);
 
+        const lowLatency = String(process.env.HLS_LOW_LATENCY || '').toLowerCase() === 'true';
+        const abr = this.abrEnabled;
         const ffmpegArgs = [
           '-protocol_whitelist', 'file,udp,rtp',
-          '-i', sdpPath,
-          '-c', 'copy',
-          '-f', 'hls',
-          '-hls_time', '2',
-          '-hls_list_size', '6',
-          '-hls_flags', 'delete_segments+independent_segments',
-          '-hls_segment_filename', path.join(dir, 'seg_%05d.ts'),
-          path.join(dir, 'playlist.m3u8')
+          '-i', sdpPath
         ];
+        if (abr) {
+          // Multi-rendition transcode (CPU-heavy). Ladder is env-tunable.
+          ffmpegArgs.push(...buildAbrOutputs({
+            ladder: this.ladder,
+            dir,
+            hasVideo: !!videoConsumer,
+            hasAudio: !!audioConsumer
+          }));
+          writeMasterPlaylist({
+            ladder: this.ladder,
+            dir,
+            hasVideo: !!videoConsumer,
+            hasAudio: !!audioConsumer
+          });
+        } else if (lowLatency) {
+          // LL-HLS: 1s target duration, fMP4 partials at 200ms, master playlist updates.
+          ffmpegArgs.push(
+            '-c', 'copy',
+            '-f', 'hls',
+            '-hls_time', '1',
+            '-hls_init_time', '1',
+            '-hls_list_size', '6',
+            '-hls_segment_type', 'fmp4',
+            '-hls_fmp4_init_filename', 'init.mp4',
+            '-hls_flags', 'delete_segments+program_date_time+independent_segments+omit_endlist+temp_file',
+            '-hls_part_target_duration', '0.2',
+            '-hls_part_min_duration', '0.2',
+            '-master_pl_publish_rate', '1',
+            '-hls_segment_filename', path.join(dir, 'seg_%05d.m4s'),
+            path.join(dir, 'playlist.m3u8')
+          );
+        } else {
+          ffmpegArgs.push(
+            '-c', 'copy',
+            '-f', 'hls',
+            '-hls_time', '2',
+            '-hls_list_size', '6',
+            '-hls_flags', 'delete_segments+independent_segments',
+            '-hls_segment_filename', path.join(dir, 'seg_%05d.ts'),
+            path.join(dir, 'playlist.m3u8')
+          );
+        }
         const ffmpegProc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
         ffmpegProc.stderr.on('data', d => {
           const s = d.toString().trim();
@@ -199,9 +337,9 @@ class HlsMuxer {
 
         this.sessions.set(arn, {
           dir, transports, consumers, ffmpegProc, startedAt: new Date(),
-          sdpPath, videoPort, audioPort
+          sdpPath, videoPort, audioPort, abr
         });
-        console.log(`[HLS] started arn=${arn} dir=${dir} video=${!!videoConsumer} audio=${!!audioConsumer}`);
+        console.log(`[HLS] started arn=${arn} dir=${dir} video=${!!videoConsumer} audio=${!!audioConsumer} llhls=${lowLatency} abr=${abr}`);
         return dir;
       } catch (err) {
         // Best-effort cleanup on partial init failure.
