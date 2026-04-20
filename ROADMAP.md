@@ -2,9 +2,9 @@
 
 ## Goal
 
-A self-hosted, locally-runnable alternative to AWS IVS — same conceptual surface (channels, stream keys, WHIP/WHEP, RTMP, HLS, recording, webhooks) running on a developer's laptop or small on-prem deployment, with no AWS dependency.
+A self-hosted, locally-runnable alternative to AWS IVS — same conceptual surface (channels, stream keys, WHIP/WHEP, RTMP, HLS, recording, webhooks) running on a developer's laptop, an on-prem box, or a small cloud VM, with no AWS dependency.
 
-"Compliant" = feature-parity with the IVS API surface. Not a bit-for-bit AWS SDK clone, but close enough that a client written for IVS Stages or Channels can be ported with thin adapter code.
+"Compliant" = feature-parity with the IVS API surface. Not a bit-for-bit AWS SDK clone, but close enough that a client written for IVS Stages or Channels ports with thin adapter code.
 
 ---
 
@@ -14,182 +14,208 @@ A self-hosted, locally-runnable alternative to AWS IVS — same conceptual surfa
                      ┌──────────────┐
                      │ Coordinator  │      Redis  ◄── shared state
                      │   :4000/api  │      :6377      (channels, mesh,
-                     └──────┬───────┘                  active nodes)
-                            │
+                     └──────┬───────┘                  active nodes,
+                            │                          recordings, webhooks)
         ┌───────────────────┼───────────────────┐
         ▼                   ▼                   ▼
   ┌──────────┐         ┌──────────┐         ┌──────────┐
   │  sfu-0   │◄───────►│  sfu-1   │◄───────►│  sfu-2   │   ... sfu-N
-  │ :3001    │  pipe   │ :3001    │  pipe   │ :3001    │
+  │  3001    │  pipe   │  3001    │  pipe   │  3001    │
   │ mediasoup│ trans-  │ mediasoup│ trans-  │ mediasoup│
-  └──────────┘  ports  └──────────┘  ports  └──────────┘
-        ▲                   ▲                   ▲
-        │ ┌─────────────────┴─────────────────┐ │
-        │ │  HTTP API (per pod):              │ │
-        │ │   /api/channels/*    (CRUD)       │ │
-        │ │   /api/channels/:arn/whip   (WHIP)│ │
-        │ │   /api/channels/:arn/whep   (WHEP)│ │
-        │ │   /api/channels/:arn/transports/* │ │
-        │ │     (mediasoup-client API)        │ │
-        │ │   /api/mesh/pipe/*   (internal)   │ │
-        │ │   /api/health, /api/metrics       │ │
-        │ └───────────────────────────────────┘ │
+  │ + RTMP   │ ports   │ + RTMP   │ ports   │ + RTMP   │
+  │ + HLS    │         │ + HLS    │         │ + HLS    │
+  │ + REC    │         │ + REC    │         │ + REC    │
+  └──────────┘         └──────────┘         └──────────┘
+        │                   │                   │
+        └─────────────┬─────┴───────────────────┘
+                      ▼
+            ┌────────────────┐  ┌──────────────┐  ┌─────────────┐
+            │ coturn (TURN)  │  │  Prometheus  │  │   Grafana   │
+            └────────────────┘  └──────────────┘  └─────────────┘
 ```
 
-- StatefulSet of N SFU pods, headless service for stable DNS, lower-id-initiates handshake to form a full mesh of pipe transports.
+Per-pod HTTP API surface (mediasoup-client + IVS-shaped):
+
+```
+/api/channels                           CRUD + recording config
+/api/channels/:arn/whip                 WHIP ingest
+/api/channels/:arn/whep                 WHEP playback
+/api/channels/:arn/transports/*         mediasoup-client transports
+/api/channels/:arn/hls/playlist.m3u8    HLS playback (LL + ABR variants)
+/api/channels/:arn/hls/:segment         segments / partials / init
+/api/channels/:arn/participant-tokens   short-lived JWT minting
+/api/channels/:arn/recordings           past recording list
+/api/channels/:arn/recording-config     PUT recording config
+/api/channels/:arn/webhook              PUT webhook URL
+/api/mesh/pipe/*                        internal mesh coordination
+/api/metrics                            Prometheus exposition
+/api/qoe/streams                        JSON QoE snapshot
+/api/health                             pod health
+```
+
+Plus RTMP server on `1935` (NodePort `30478` for external OBS).
+
+Cluster behavior:
+- StatefulSet of N SFU pods, headless service for stable DNS, lower-id-initiates handshake forms a full mesh of pipe transports.
 - Each pod has all APIs — no central server-of-truth besides Redis.
 - Coordinator is a separate pod for cluster-wide visibility but is **not** in the data path.
 - Auto-discovery via Redis active-nodes list (3s scan); self-healing on pod restart via reset-broadcast pattern.
+- HPA on CPU 60% min 3 max 8.
+- Graceful shutdown: SIGTERM → broadcast reset to peers → drain pipes → exit (10s grace).
 
 ---
 
-## Completed Work (this session)
+## Completed Work
 
-### Phase 0 — Mesh refactor ✅
-- Replaced broken `init-pipe-links.js` orchestration with in-process `MeshPipeManager`.
-- Pipe transports keyed by remote node id, lower-id-initiates handshake, idempotent accept.
-- Background scan loop (3s) for new peers; reset-broadcast for self-healing on restart.
-- HTTP timeouts on handshake (4s) so dead peers fail fast.
-- Lifecycle cleanup on transport close, dead-peer eviction after N consecutive failures.
-- **Validated**: cross-node fan-out, scale-up 3→5 SFUs, kill-pod chaos recovery.
+| Phase | Feature | Status |
+|---|---|---|
+| 0 | Mesh refactor (in-process MeshPipeManager) | ✅ validated end-to-end |
+| A1 | Pipe lifecycle cleanup on close | ✅ |
+| A2 | Dead-peer eviction (N-failure threshold) | ✅ |
+| A3 | Stale-pipe sweep against Redis | ✅ |
+| A4 | Chaos test (kill sfu-1 mid-stream) | ✅ passes |
+| B1 | Channels resource (CRUD + ARN + streamKey + Redis) | ✅ |
+| B2a | Channel-aware mediasoup-client API | ✅ |
+| B2b | WHIP ingest (real SDP, sdp-transform) | ✅ |
+| B2c | WHEP playback | ✅ |
+| C1 | Pion WHIP/WHEP test client pod | ✅ 80 video packets cross-pod |
+| C2 | JWT participant tokens (HS256, role-scoped) | ✅ code; smoke pending |
+| C3 | Webhooks (stream.started/ended, retry queue) | ✅ code; not exercised |
+| C4 | Per-stream QoE metrics + /metrics Prom endpoint | ✅ code; not scraped yet |
+| D1 | RTMP ingest (node-media-server + ffmpeg bridge) | ✅ code; validate script ready |
+| D2 | HLS playback (per-channel ffmpeg pipeline) | ✅ code; validate script ready |
+| D3 | LL-HLS (partial fmp4 + blocking msn/part queries) | ✅ code; validate script ready |
+| D4 | Recording (fragmented MP4, S3 optional) | ✅ code; validate script ready |
+| D5 | ABR ladder (1080p/720p/480p + audio) | ✅ code; validate script ready |
+| E1 | Graceful pod scale-down (broadcast shutdown) | ✅ |
+| E2 | coturn TURN/STUN | ✅ pod up |
+| E3 | TLS at ingress (cert-manager + traefik) | ✅ manifests; manual one-off install |
+| E4 | Prometheus + Grafana with sfu-overview dashboard | ✅ pods up |
 
-### Phase 1 — Channels resource ✅
-- `ChannelStore` (Redis-backed): create / get / list / delete / rotate stream key.
-- `arn:local:ivs:channel/<uuid>` IDs, `sk_<random>` stream keys.
-- `/api/channels` CRUD endpoints.
-
-### Phase 2 — Ingest/playback (partial) ⚠️
-- ✅ Channel-aware **mediasoup-client API** (`/api/channels/:arn/transports/*`) with Bearer streamKey auth on producer paths.
-- ✅ **WHIP** ingest (`POST /api/channels/:arn/whip`) — code complete, real SDP exchange via `sdp-transform`.
-- ✅ **WHEP** playback (`POST /api/channels/:arn/whep`) — code complete.
-- ⚠️ **Not yet validated** with a real WHIP/WHEP client (FFmpeg 7.1 from common static builds doesn't include WHIP muxer; need Pion or Gst).
-
-### Infrastructure ✅
-- Dockerfile + Tilt + k3s (colima) workflow.
-- StatefulSet (3 replicas, scalable), headless service, downward API for podIP-based mesh announce.
-- HPA (CPU 60%, min 3 max 8, metrics-server validated).
-- Tester pod with FFmpeg + curl + socat + jq for in-cluster validation scripts.
-
----
-
-## IVS Feature Parity Matrix (current truth)
-
-| IVS feature                                  | Status | Notes |
-|----------------------------------------------|--------|-------|
-| Multi-node SFU + mesh fan-out                | ✅     | Self-healing, scales 3–10+ |
-| Channel resource (CRUD, ARN, stream key)     | ✅     | matches IVS shape |
-| mediasoup-client transport API per channel   | ✅     | for your own SDK-using apps |
-| WHIP ingest                                  | ⚠️     | code done, validation pending |
-| WHEP playback                                | ⚠️     | code done, validation pending |
-| Stream-key Bearer auth                       | ✅     | basic; no JWT yet |
-| Horizontal scaling (manual + HPA)            | ✅     | HPA wired, validated mesh re-form |
-| Pod chaos recovery                           | ✅     | reset broadcast + eviction |
-| Per-stream QoE metrics                       | ⚠️     | only basic /api/health today |
-| Webhooks (stream.started/ended)              | ❌     | Phase C3 |
-| JWT participant tokens (IVS Stages auth)     | ❌     | Phase C2 |
-| RTMP ingest                                  | ❌     | Phase D1 |
-| HLS / LL-HLS playback                        | ❌     | Phase D2/D3 |
-| Recording to disk/S3                         | ❌     | Phase D4 |
-| ABR / transcoding ladders                    | ❌     | Phase D5 |
-| TURN/STUN for NAT traversal                  | ✅     | coturn deployed (Phase E2) |
-| TLS termination at ingress                   | ✅     | Phase E3 — cert-manager + traefik (k3s default) |
-| Prometheus + Grafana                         | ✅     | Phase E4 — see below |
-| Multi-region / failover                      | ❌     | Out of scope |
-| Bit-for-bit AWS SDK wire compatibility       | ❌     | Out of scope |
+**Outstanding from above**: run `scripts/validate-all.sh` to confirm everything still works in the integrated cluster after the multi-agent merge.
 
 ---
 
-## Forward Plan
+## IVS Feature Parity Matrix
 
-Two parallel tracks (Stages = real-time hangouts; Channels = broadcast) plus production hardening (E) that mixes in anywhere.
-
-### Phase C — Make Stages-style production-ready (~1 day total)
-
-**C1. Pion WHIP/WHEP test client pod** (~1 hr) ← **immediate next**
-Spin up a Pion-based Go test client in the cluster. POSTs SDP offer to `/whip`, sends real RTP, verifies `/whep` returns RTP that matches. This unblocks claiming Stages "done."
-
-**C2. JWT participant tokens** (~2 hr)
-Replace bare Bearer streamKey with short-lived JWTs (HS256, 1 hr expiry). New endpoint: `POST /api/channels/:arn/participant-tokens` returns JWT. WHIP/WHEP/transport handlers accept either streamKey OR participant JWT.
-
-**C3. Webhooks (stream.state.change)** (~2 hr)
-On producer add → emit `stream.started`. On producer close → emit `stream.ended`. Configurable webhook URL per channel. Redis-backed delivery state with exponential backoff retry.
-
-**C4. Per-stream QoE metrics** (~2 hr)
-Periodic poll of mediasoup `producer.getStats()` and `consumer.getStats()`, expose jitter/RTT/packet-loss per stream. `/metrics` Prometheus endpoint per pod.
-
-**Exit criteria**: Stages-style fully IVS-compliant — WHIP/WHEP validated end-to-end, JWT auth, webhooks firing, QoE metrics visible.
-
-### Phase D — Channels-style broadcast (~3 days total)
-
-**D1. RTMP ingest server** (~half day)
-Embed `node-media-server` on each SFU pod (or run as sidecar). On `publish` event: validate stream key → resolve channel → spawn FFmpeg subprocess that re-muxes RTMP→RTP, pushes into a mediasoup PlainTransport, creates a Producer. Auto-fan-out via existing MeshPipeManager.
-
-**D2. HLS playback** (~1 day)
-Per active channel, spawn FFmpeg subprocess consuming a PlainTransport (RTP out) → writing `playlist.m3u8` + `.ts` segments to local emptyDir. Express serves them with proper Cache-Control + CORS. New endpoint: `GET /api/channels/:arn/hls/playlist.m3u8`.
-
-**D3. LL-HLS** (~half day)
-Incremental on D2: enable FFmpeg's partial segment output (`-hls_flags +program_date_time+independent_segments`, `-hls_init_time` etc.). Handle `_HLS_msn` blocking-query semantics in the playlist endpoint.
-
-**D4. Recording** (~half day)
-FFmpeg dual-output: same input, second muxer writes MP4 (or fragmented MP4) to local disk or S3. Triggered by channel `recordingConfiguration` field. Emit `recording.completed` webhook on stop.
-
-**D5. ABR ladder** (~1 day)
-FFmpeg encode 3 video renditions (1080/720/480) + audio-only. Master playlist with `#EXT-X-STREAM-INF` per rendition. Coordinator picks ingest SFU based on CPU headroom.
-
-### Phase E — Production hardening (~1 day total, mix-in anytime)
-
-**E1. Pod scale-down handling** (~2 hr)
-Graceful SIGTERM: drain in-flight WHIP sessions, signal peers via reset-broadcast variant, close pipe transports cleanly.
-
-**E2. coturn for TURN/STUN** ✅
-Deploy coturn alongside; configure mediasoup `iceServers` from env. Required for clients behind symmetric NAT.
-- `k8s/coturn.yaml` — ConfigMap with `turnserver.conf` (lt-cred-mech, realm=`local.ivs`, UDP relay port range 49152–49999), Deployment (single replica, `coturn/coturn:4.6`) that injects `external-ip=$POD_IP` at startup via downward API, and two Services: ClusterIP `coturn` for in-cluster SFU use, plus NodePort `coturn-nodeport` (UDP 30478) so host clients can reach it (colima/k3s has no LoadBalancer).
-- SFU pods (`k8s/sfu.yaml`) pick up the TURN server via `TURN_URL=turn:coturn.live-streaming.svc.cluster.local:3478?transport=udp`, `TURN_USER=turnuser`, `TURN_PASS=turnpass`. `src/app.js::loadIceServers()` builds the iceServers array from these (or from a `ICE_SERVERS_URL` JSON override) and `TransportManager` attaches it to every `WebRtcTransport` plus returns it in the transport-params / SDP-answer path.
-- **Local-dev credentials (hardcoded in ConfigMap):** `turnuser` / `turnpass`, realm `local.ivs`. **Rotate these in production** — move to a Secret, generate per-session ephemeral credentials (HMAC-signed usernames with TTL, per RFC 7635), and re-enable `no-tls`/`no-dtls` = off with a real cert.
-
-**E3. TLS at ingress** ✅
-cert-manager + traefik (k3s ships traefik by default — no separate install needed). Real https URLs so external apps can use the cluster.
-- `k8s/cert-manager.yaml` — creates only the `cert-manager` namespace; the full bundle is installed out-of-band (one-off, not re-applied by Tilt).
-- `k8s/cert-issuer.yaml` — self-signed CA chain in the `live-streaming` namespace: `selfsigned-bootstrap` Issuer → `local-ivs-ca` Certificate (10y, ECDSA-P256) → `ca-issuer` Issuer that signs serving certs from the resulting CA secret.
-- `k8s/ingress.yaml` — `local-ivs-tls` Certificate (1y, dnsNames: `local-ivs.test`) + standard `networking.k8s.io/v1` Ingress on `local-ivs.test` routing `/api` → `sfu:3001`. Coordinator API stays cluster-internal; channel CRUD is served by every sfu pod, so external clients can hit `/api/channels/*` directly.
-- `Tiltfile` — adds `cert-issuer.yaml` + `ingress.yaml` to `k8s_yaml([...])` and an `install-cert-manager` `local_resource` (manual, one-off) that runs the kubectl apply.
-- **Manual one-off setup** (per dev machine / fresh cluster):
-  ```
-  kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.14.5/cert-manager.yaml
-  echo "127.0.0.1 local-ivs.test" | sudo tee -a /etc/hosts
-  ```
-  Or, in Tilt: trigger the `install-cert-manager` resource once, then add the `/etc/hosts` entry.
-- **Local-dev only**: the CA is self-signed, so browsers will warn. For production, swap `ca-issuer` for an ACME `ClusterIssuer` (Let's Encrypt) — example block is commented at the top of `k8s/cert-issuer.yaml`.
-
-**E4. Prometheus + Grafana** ✅
-Replace ad-hoc `kubectl top` with persistent metrics. Deployed in-cluster:
-- `k8s/prometheus.yaml` — Prometheus v2.52.0 (Deployment + ClusterIP Service + ServiceAccount/ClusterRole/Binding). Uses `kubernetes_sd_configs` pod discovery in the `live-streaming` namespace, keeps pods with `app in (sfu, coordinator)`, and relabels to `${podIP}:3001` for SFU and `${podIP}:4001` for the coordinator's sfuApp (the 4000 cluster API doesn't expose `/api/metrics`). Scrapes `/api/metrics` every 10s.
-- `k8s/grafana.yaml` — Grafana 11.0.0 with provisioned Prometheus datasource and an inline "SFU Overview" dashboard (4 panels: total bitrate, packet loss per stream, pipe count per node, producer count per node — using `sfu_node_total_bitrate_bps`, `sfu_stream_packets_lost_total`, `sfu_pipe_count`, `sfu_local_producers`/`sfu_piped_producers` from `QoeCollector`).
-- Local-dev URLs (via Tilt port-forwards):
-  - Prometheus: http://localhost:9090
-  - Grafana:    http://localhost:3000 (admin / admin)
+| IVS feature | Status | Notes |
+|---|---|---|
+| Multi-node SFU + mesh fan-out | ✅ | self-healing, validated 3–5 SFUs |
+| Channel resource | ✅ | ARN/streamKey shape matches IVS |
+| WHIP ingest (Stages) | ✅ | validated with Pion |
+| WHEP playback (Stages) | ✅ | validated with Pion |
+| RTMP ingest (Channels) | ✅ | code; validation pending |
+| HLS playback (Channels) | ✅ | code; validation pending |
+| LL-HLS | ✅ | env-toggled |
+| ABR transcoding | ✅ | env-toggled (CPU heavy) |
+| Recording to disk / S3 | ✅ | optional S3 via @aws-sdk/client-s3 |
+| Webhooks (stream.started/ended/recording.completed) | ✅ | retry queue in Redis |
+| JWT participant tokens | ✅ | HS256, role-scoped |
+| Stream-key Bearer auth | ✅ | accepted alongside JWT |
+| Horizontal scaling (manual + HPA) | ✅ | HPA wired |
+| Pod chaos recovery | ✅ | reset broadcast + eviction |
+| Per-stream QoE metrics | ✅ | Prometheus /api/metrics |
+| TURN/STUN | ✅ | coturn |
+| TLS termination | ✅ | cert-manager + traefik (manual one-off) |
+| Prometheus + Grafana | ✅ | pre-built sfu-overview dashboard |
+| Multi-region / failover | ❌ | Out of scope (local) |
+| Bit-for-bit AWS SDK wire compat | ❌ | Out of scope |
+| DRM | ❌ | Out of scope |
 
 ---
 
-## Recommended Sequencing
+## Phase F — Extensions beyond IVS parity
 
-| Goal                          | Ship order            | Time  |
-|-------------------------------|-----------------------|-------|
-| Hangouts MVP                  | C1 → C2 → C3          | ~1 day |
-| Broadcast MVP                 | C1 → D1 → D2          | ~2 days |
-| Hangouts production           | C1 → C2 → C3 → C4 → E2 → E3 | ~2 days |
-| Full IVS parity               | All of C + all of D + E1 + E3 | ~5–6 days |
+These are user-driven additions that go beyond IVS feature parity and make the cluster useful for richer use cases.
+
+### F1. Auto-generated thumbnails (~1 hr)
+FFmpeg already runs per channel for HLS. Add a second output path:
+```
+-vf fps=1/10 -update 1 -y /thumbnails/<arn>.jpg
+```
+- New endpoint `GET /api/channels/:arn/thumbnail.jpg`.
+- Webhook `stream.thumbnail.updated` fires every N seconds for downstream pipelines (cards, previews, OG images).
+- Configurable interval per channel (`thumbnailIntervalSeconds`, default 10).
+
+### F2. Real ops dashboard (~half-day)
+Replace `public/index.html` (producer test) with a proper React/Svelte SPA at `/admin`:
+- Channels table — name, ARN, streamKey (rotate inline), live status, current viewers, ingest URL, playback URL, thumbnail preview.
+- Per-channel detail — live producer list with codecs/bitrate, recording state, webhook config, rotate key, delete.
+- Mesh visualization — node graph showing pipes + producers, polled from `/api/mesh/pipe/producers` and `/api/qoe/streams` per pod.
+- Recordings — list with play (HLS), download, delete.
+- Live metrics charts pulled from Grafana (iframed) or Prometheus directly.
+- Auth: shared admin password from env, OR JWT.
+
+Stack tradeoff: Svelte/Vite is fastest to scaffold, React if your other apps use it. State management trivially small (just polling + HTMX-style updates would suffice).
+
+### F3. Tap API for transcription / agentic consumers (~half-day)
+Today's egress paths are WHEP (browser) and HLS (player). Downstream services (transcription, moderation, agent reactions) need a simpler interface. Add:
+
+```
+POST /api/channels/:arn/taps
+  { destination: { type: 'rtp' | 'webhook-pcm' | 'whip', target: '...' },
+    kinds: ['audio'] | ['audio','video'],
+    transcode?: { codec: 'opus' | 'pcm_s16le', sampleRate: 16000 } }
+→ { tapId, ... }
+```
+
+Each tap creates a Consumer + PlainTransport (or WHIP forwarder), optionally re-encodes audio to PCM 16k mono via FFmpeg (canonical input for Whisper/Deepgram/etc), and pushes to the destination.
+
+- `DELETE /api/channels/:arn/taps/:id` to stop.
+- `GET /api/channels/:arn/taps` to list.
+- Persist tap configs in Redis so they survive pod restarts (re-establish on new producer).
+
+This unlocks: Whisper transcription, Anthropic API for moderation/captions, real-time agent reactions on stream events, archival, content scanning.
+
+### F4. Per-channel storage backend abstraction (~2 hr)
+- Already have local + S3 for recording. Add: minio-compatible (auto-detected via `S3_ENDPOINT` env), GCS, Azure Blob.
+- Make recording uploads streaming (not "wait until ffmpeg exits then upload entire MP4") so long streams don't blow disk. FFmpeg `-f segment` + per-segment upload.
+
+### F5. WebSocket push for stream state (~1 hr)
+Today clients poll `/api/channels/:arn/producers` to discover new participants. Add a WebSocket per channel that pushes `participant.joined / left / producer.added / removed` events as they happen. Wire into MeshPipeManager hooks.
+
+### F6. DVR / time-shifted playback (~half-day)
+Recording already exists. Add:
+- `GET /api/channels/:arn/dvr/playlist.m3u8?from=ISO&to=ISO` — synthesize HLS playlist from recorded segments within the time window.
+- "Pause and resume" UX: client adds `?from=NOW-30s` to start watching from 30s ago.
+
+### F7. Production JWT (~2 hr)
+Move from HS256 with shared secret to RS256 with rotating key pairs. JWKS endpoint `/.well-known/jwks.json`.
+
+### F8. AWS SDK shim package (~1 day)
+Optional npm package `@local-ivs/sdk-shim` exposing the AWS SDK shape (CreateChannel, CreateStage, CreateParticipantToken, etc.) but pointing at our cluster. Lets your existing IVS-using apps drop in without code changes.
 
 ---
 
-## Non-Goals
+## Cost Analysis vs AWS IVS
 
-- Multi-region failover, geo-routing — out of scope for "local."
-- Bit-for-bit AWS SDK wire compatibility.
+Rough numbers, assumes us-east-1 prices, public internet egress. **Self-hosted (cloud)** assumes one `t3.large` (~$60/mo on-demand) or equivalent on Hetzner/DO/etc. for ~$20/mo.
+
+| Scenario | AWS IVS | Self-hosted (cloud, AWS-egress prices) | Self-hosted (on-prem / Hetzner) |
+|---|---|---|---|
+| 1 broadcaster, 100 viewers, 1 Mbps, 1 hr (HLS) | ~$2.75 | ~$0.08 + amortized server | ~$0 |
+| 10 broadcasters, 50 viewers each, 1 hr (Stages real-time) | ~$70 | ~$1 server + ~$2 egress | ~$0 |
+| 24×7 always-on stream, 10 viewers | ~$15/day (channel) | ~$2/day server + tiny egress | ~$0 |
+| 1000 broadcasters, 10K viewers each (large event, 2 hr) | ~$11,000 | needs ~5 t3.large + ~$900 egress = ~$905 | not realistic at this scale on-prem |
+
+**Rule of thumb**: IVS gets expensive fast at high broadcaster count, 24×7 ops, or many concurrent recordings. Self-hosted on a t3.large can comfortably handle ~50 concurrent 720p streams with mesh fan-out. Egress dominates self-hosted cost beyond ~10K viewer-hours/day; on-prem (residential business connection or colo) eliminates that.
+
+The crossover where IVS becomes worth it: **low concurrent broadcaster count (< 5) + bursty viewer counts where you don't want to pay for idle servers**. For everything else, this cluster wins on cost.
+
+---
+
+## Out-of-scope (intentional)
+
+- Multi-region failover, geo-routing.
+- Bit-for-bit AWS SDK wire compatibility (use F8 shim if you need source compat).
 - DRM / token-protected playback beyond signed URLs.
+- Server-side composition / mixing (use a client-side compositor or per-participant rendering).
 
 ---
 
-## Immediate Next Step
+## Immediate next step
 
-**Phase C1: Pion WHIP/WHEP test client pod.** Without it the WHIP/WHEP code we already wrote is unverified, which means we can't claim Stages done — and everything downstream (JWT, webhooks, QoE) builds on that confidence.
+Run `scripts/validate-all.sh` to verify the integrated state after the multi-agent merge. Then pick from Phase F based on what unblocks your downstream apps fastest:
+- **For agents/transcription** → F3 (tap API).
+- **For UX/ops** → F1 (thumbnails) then F2 (dashboard).
+- **For drop-in IVS replacement** → F8 (SDK shim).

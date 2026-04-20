@@ -294,7 +294,11 @@ class HlsMuxer {
             hasAudio: !!audioConsumer
           });
         } else if (lowLatency) {
-          // LL-HLS: 1s target duration, fMP4 partials at 200ms, master playlist updates.
+          // "Low-latency" HLS using fMP4 + short target duration.
+          // Stock ffmpeg doesn't implement RFC 8216bis partial segments
+          // (-hls_part_target_duration etc.), so we settle for ~2s glass-to-glass
+          // via 1s segments + fMP4 init. Real sub-second LL-HLS needs Shaka
+          // Packager or a custom chunker.
           ffmpegArgs.push(
             '-c', 'copy',
             '-f', 'hls',
@@ -303,10 +307,7 @@ class HlsMuxer {
             '-hls_list_size', '6',
             '-hls_segment_type', 'fmp4',
             '-hls_fmp4_init_filename', 'init.mp4',
-            '-hls_flags', 'delete_segments+program_date_time+independent_segments+omit_endlist+temp_file',
-            '-hls_part_target_duration', '0.2',
-            '-hls_part_min_duration', '0.2',
-            '-master_pl_publish_rate', '1',
+            '-hls_flags', 'delete_segments+program_date_time+independent_segments+omit_endlist',
             '-hls_segment_filename', path.join(dir, 'seg_%05d.m4s'),
             path.join(dir, 'playlist.m3u8')
           );

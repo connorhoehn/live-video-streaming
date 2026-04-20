@@ -173,17 +173,11 @@ class MeshPipeManager {
    * We are the responder: create our local pipe transport, connect to remote.
    */
   async handleHandshake({ sourceNodeId, ip, port, srtpParameters }) {
+    // A fresh handshake from a peer means they (re)started with potentially a
+    // new pod IP / mediasoup transport. Drop any existing pipe and rebuild
+    // — returning the stale one would leave us connected to a dead UDP tuple.
     if (this.pipes.has(sourceNodeId)) {
-      // Idempotent: return existing local transport info.
-      const existing = this.pipes.get(sourceNodeId);
-      const info = this.transportManager.getPipeTransport(existing.localTransportId);
-      const t = info.transport;
-      return {
-        transportId: t.id,
-        ip: this.announcedIp,
-        port: t.tuple.localPort,
-        srtpParameters: t.srtpParameters
-      };
+      this.evictPipe(sourceNodeId, `replaced by fresh handshake from ${sourceNodeId}`);
     }
 
     const local = await this.transportManager.createPipeTransport({
@@ -268,8 +262,34 @@ class MeshPipeManager {
       } catch (err) {
         pipe.failures = (pipe.failures || 0) + 1;
         console.error(`[MESH] Fan-out to ${remote.id} failed (${pipe.failures}/${MAX_PIPE_FAILURES}):`, err.message);
-        if (pipe.failures >= MAX_PIPE_FAILURES) {
-          this.evictPipe(remote.id, `${pipe.failures} consecutive fan-out failures`);
+        // "No pipe from <self>" means peer evicted their side; our pipe is
+        // half-broken — evict + re-handshake immediately, retry once inline.
+        const peerEvicted = /No pipe from /.test(err.message);
+        if (peerEvicted || pipe.failures >= MAX_PIPE_FAILURES) {
+          this.evictPipe(remote.id, peerEvicted ? 'peer reports no pipe' : `${pipe.failures} consecutive failures`);
+          if (peerEvicted && this.nodeId < remote.id) {
+            try {
+              await this.ensurePipe(remote);
+              const fresh = this.pipes.get(remote.id);
+              if (fresh) {
+                const info2 = this.transportManager.getPipeTransport(fresh.localTransportId);
+                const pipeConsumer = await info2.transport.consume({ producerId: producer.id });
+                await makeHttpRequest({
+                  hostname: remote.host, port: remote.port,
+                  path: '/api/mesh/pipe/produce', method: 'POST', timeout: 4000,
+                  headers: { 'Content-Type': 'application/json' }
+                }, {
+                  sourceNodeId: this.nodeId, originalProducerId: producer.id,
+                  id: pipeConsumer.id, kind: pipeConsumer.kind,
+                  rtpParameters: pipeConsumer.rtpParameters,
+                  paused: pipeConsumer.producerPaused, roomId, participantId
+                });
+                console.log(`[MESH] Recovered fan-out to ${remote.id} after re-handshake`);
+              }
+            } catch (e) {
+              console.error(`[MESH] Inline recovery to ${remote.id} failed:`, e.message);
+            }
+          }
         }
       }
     }
@@ -326,6 +346,24 @@ class MeshPipeManager {
       try { info.transport.close(); } catch (_) {}
     }
     this.transportManager.pipeTransports.delete(pipe.localTransportId);
+    // Tell the peer to drop its side too. Otherwise the lower-id node keeps a
+    // phantom pipe and the higher-id node (us) waits forever for re-handshake.
+    this._sendResetTo(remoteNodeId).catch(() => {});
+  }
+
+  async _sendResetTo(remoteNodeId) {
+    if (!this.redisMesh || !this.redisMesh.connected) return;
+    const nodes = await this.redisMesh.getActiveNodes();
+    const remote = nodes.find(n => n.id === remoteNodeId);
+    if (!remote) return;
+    makeHttpRequest({
+      hostname: remote.host,
+      port: remote.port,
+      path: '/api/mesh/pipe/reset',
+      method: 'POST',
+      timeout: 2000,
+      headers: { 'Content-Type': 'application/json' }
+    }, { sourceNodeId: this.nodeId }).catch(() => {});
   }
 }
 

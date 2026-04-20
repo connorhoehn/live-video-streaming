@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run every validator in parallel and aggregate pass/fail.
+# Run validators serially (parallel storm overwhelms shared tester+kubectl-exec).
 set -uo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -12,20 +12,23 @@ run() {
     echo "SKIP   $name (no $script)"
     return
   fi
-  ( "$DIR/$script" >"$LOG/$name.log" 2>&1 ; echo $? >"$LOG/$name.exit" ) &
+  echo
+  echo "== $name =="
+  "$DIR/$script" >"$LOG/$name.log" 2>&1
+  local rc=$?
+  echo $rc >"$LOG/$name.exit"
+  if [ $rc -eq 0 ]; then echo "  ✅ PASS ($name)"; else echo "  ❌ FAIL ($name) exit=$rc — $LOG/$name.log"; fi
 }
 
-echo "== Launching validators in parallel =="
+run fanout         validate-fanout.sh
 run pion           validate-pion.sh
+run dataplane      validate-dataplane.sh
 run rtmp           validate-rtmp.sh
 run hls            validate-hls.sh
 run llhls          validate-llhls.sh
 run abr            validate-abr.sh
 run recording      validate-recording.sh
-run dataplane      validate-dataplane.sh
-run fanout         validate-fanout.sh
 run chaos          validate-chaos.sh
-wait
 
 echo
 echo "== Results =="
