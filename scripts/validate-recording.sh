@@ -55,8 +55,14 @@ echo "=== 5. stop the sender so producer count drops to 0 ==="
 kubectl -n "$NS" exec "$TESTER" -- /bin/sh -c "pkill -f 'ffmpeg.*testsrc' || true" || true
 
 echo
-echo "=== 6. wait 5s for tick-loop to stopRecording + finalize MP4 ==="
-sleep 5
+echo "=== 6. wait up to 20s for tick-loop to stopRecording + finalize MP4 ==="
+# Tick loop checks every 3s, then ffmpeg needs to flush + close the segment.
+for w in $(seq 1 10); do
+  sleep 2
+  S=$(kubectl -n "$NS" exec "$SFU0" -- /bin/sh -c "stat -c '%s' /tmp/recordings/$ARN_SAFE/*/recording_*.mp4 2>/dev/null | head -1" || echo 0)
+  [ "${S:-0}" -gt 0 ] && break
+  echo "  wait $((w*2))s: file size=$S"
+done
 
 echo
 echo "=== 7. assert MP4 segment(s) on sfu-0 under /tmp/recordings/$ARN_SAFE/ ==="

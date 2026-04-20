@@ -17,6 +17,23 @@
   --green: #3fb950;
   --red: #f85149;
   --yellow: #d29922;
+  --row-hover: #20262f;
+  --kbd-bg: #1c222b;
+}
+html[data-theme="light"] {
+  --bg: #f6f8fa;
+  --panel: #ffffff;
+  --panel2: #f0f3f6;
+  --border: #d0d7de;
+  --text: #1f2328;
+  --muted: #59636e;
+  --accent: #0969da;
+  --accent2: #0969da;
+  --green: #1a7f37;
+  --red: #cf222e;
+  --yellow: #9a6700;
+  --row-hover: #eaeef2;
+  --kbd-bg: #f0f3f6;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
@@ -24,7 +41,7 @@ a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 header {
   background: var(--panel); border-bottom: 1px solid var(--border);
-  padding: 10px 20px; display: flex; align-items: center; gap: 24px;
+  padding: 10px 20px; display: flex; align-items: center; gap: 16px;
 }
 header h1 { margin: 0; font-size: 16px; font-weight: 600; }
 nav { display: flex; gap: 4px; }
@@ -34,8 +51,13 @@ nav a {
 }
 nav a:hover { color: var(--text); text-decoration: none; }
 nav a.active { color: var(--text); background: var(--panel2); border-color: var(--border); }
+.icon-btn {
+  background: transparent; border: 1px solid transparent; color: var(--muted);
+  padding: 4px 8px; border-radius: 6px; cursor: pointer; font: inherit; font-size: 14px;
+}
+.icon-btn:hover { color: var(--text); background: var(--panel2); border-color: var(--border); }
 main { padding: 20px; max-width: 1200px; margin: 0 auto; display: grid; grid-template-columns: 360px 1fr; gap: 20px; }
-@media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; padding: 12px; gap: 12px; } header { flex-wrap: wrap; gap: 8px; } }
 .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 14px; }
 .panel h2 { margin: 0 0 10px 0; font-size: 13px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
 label { display: block; color: var(--muted); font-size: 12px; margin: 8px 0 4px; }
@@ -43,30 +65,109 @@ select, input[type=text], input[type=password] {
   width: 100%; background: var(--panel2); border: 1px solid var(--border); color: var(--text);
   padding: 6px 8px; border-radius: 5px; font: inherit; font-size: 13px;
 }
+select:focus, input:focus { outline: none; border-color: var(--accent); }
+input.invalid { border-color: var(--red); }
 .btn {
   background: var(--panel2); border: 1px solid var(--border); color: var(--text);
   padding: 6px 12px; border-radius: 5px; cursor: pointer; font: inherit; font-size: 12px;
+  display: inline-flex; align-items: center; gap: 6px;
 }
-.btn:hover { background: #20262f; border-color: #3a414d; }
+.btn:hover:not(:disabled) { background: var(--row-hover); border-color: #3a414d; }
 .btn.primary { background: var(--accent2); border-color: var(--accent2); color: #fff; }
-.btn.primary:hover { background: #2a7eef; }
+.btn.primary:hover:not(:disabled) { background: #2a7eef; }
 .btn.danger { background: transparent; color: var(--red); border-color: #5c2222; }
-.btn.danger:hover { background: #2c1414; }
-.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+html[data-theme="light"] .btn.danger { border-color: #ffb3ad; }
+.btn.danger:hover:not(:disabled) { background: #2c1414; }
+html[data-theme="light"] .btn.danger:hover:not(:disabled) { background: #ffeceb; }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn.active { background: var(--accent2); border-color: var(--accent2); color: #fff; }
+.spinner {
+  width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; animation: spin 0.7s linear infinite; display: inline-block;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
 .source-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 4px; }
-.actions { display: flex; gap: 8px; margin-top: 14px; }
-video { width: 100%; aspect-ratio: 16/9; background: #000; border: 1px solid var(--border); border-radius: 6px; }
-.status { display: grid; grid-template-columns: 120px 1fr; gap: 4px 12px; font-size: 13px; margin-top: 10px; }
+.actions { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+.preview-wrap { position: relative; }
+video { width: 100%; aspect-ratio: 16/9; background: #000; border: 1px solid var(--border); border-radius: 6px; display: block; }
+.video-overlay {
+  position: absolute; left: 8px; bottom: 12px;
+  background: rgba(0,0,0,0.65); color: #fff; padding: 4px 8px; border-radius: 4px;
+  font: 12px ui-monospace, "SF Mono", Menlo, monospace;
+  display: none; backdrop-filter: blur(2px);
+}
+.video-overlay.show { display: block; }
+.video-overlay .pause-badge { color: var(--yellow); margin-left: 6px; }
+.netq-overlay {
+  position: absolute; right: 8px; top: 8px;
+  background: rgba(0,0,0,0.65); color: #fff; padding: 3px 8px; border-radius: 4px;
+  font-size: 11px; display: none; align-items: center; gap: 6px;
+}
+.netq-overlay.show { display: inline-flex; }
+.netq-bars { display: inline-flex; gap: 2px; align-items: end; height: 12px; }
+.netq-bars span { width: 3px; background: #4a5260; border-radius: 1px; }
+.netq-bars span:nth-child(1) { height: 4px; }
+.netq-bars span:nth-child(2) { height: 7px; }
+.netq-bars span:nth-child(3) { height: 10px; }
+.netq-bars span:nth-child(4) { height: 12px; }
+.netq.good   .netq-bars span:nth-child(-n+4) { background: var(--green); }
+.netq.medium .netq-bars span:nth-child(-n+3) { background: var(--yellow); }
+.netq.poor   .netq-bars span:nth-child(-n+2) { background: var(--red); }
+.netq.dead   .netq-bars span:nth-child(-n+1) { background: var(--red); }
+.status { display: grid; grid-template-columns: 130px 1fr; gap: 4px 12px; font-size: 13px; margin-top: 10px; }
 .status .k { color: var(--muted); }
 .status .v { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; background: #4a5260; }
-.dot.live { background: var(--green); box-shadow: 0 0 8px var(--green); }
-.dot.warn { background: var(--yellow); }
+.dot.live { background: var(--green); box-shadow: 0 0 8px var(--green); animation: pulse 1.6s ease-in-out infinite; }
+.dot.warn { background: var(--yellow); animation: pulseY 1.4s ease-in-out infinite; }
 .dot.err { background: var(--red); }
-.errors { margin-top: 10px; padding: 8px 10px; background: #2c1414; border: 1px solid #5c2222; border-radius: 5px; color: #f5b8b8; font-size: 12px; font-family: ui-monospace, "SF Mono", Menlo, monospace; white-space: pre-wrap; word-break: break-word; }
+.dot.checking { background: var(--accent); animation: pulseB 1.0s ease-in-out infinite; }
+@keyframes pulse  { 0% { box-shadow: 0 0 0 0 rgba(63,185,80,0.7); } 70% { box-shadow: 0 0 0 6px rgba(63,185,80,0); } 100% { box-shadow: 0 0 0 0 rgba(63,185,80,0); } }
+@keyframes pulseY { 0% { box-shadow: 0 0 0 0 rgba(210,153,34,0.6); } 70% { box-shadow: 0 0 0 6px rgba(210,153,34,0); } 100% { box-shadow: 0 0 0 0 rgba(210,153,34,0); } }
+@keyframes pulseB { 0% { box-shadow: 0 0 0 0 rgba(88,166,255,0.7); } 70% { box-shadow: 0 0 0 6px rgba(88,166,255,0); } 100% { box-shadow: 0 0 0 0 rgba(88,166,255,0); } }
+.errors {
+  margin-top: 10px; padding: 10px 12px;
+  background: #2c1414; border: 1px solid #5c2222; border-radius: 5px; color: #f5b8b8;
+  font-size: 12px; white-space: pre-wrap; word-break: break-word;
+}
+html[data-theme="light"] .errors { background: #ffeceb; border-color: #ffb3ad; color: #82071e; }
 .errors.hidden { display: none; }
+.errors .err-actions { margin-top: 8px; display: flex; gap: 6px; }
 .muted { color: var(--muted); font-size: 12px; }
+.error-text { color: var(--red); font-size: 12px; min-height: 14px; }
+
+/* Toasts */
+#toast-container {
+  position: fixed; top: 16px; right: 16px; z-index: 300;
+  display: flex; flex-direction: column; gap: 8px; max-width: 380px;
+  pointer-events: none;
+}
+.toast {
+  background: var(--panel2); border: 1px solid var(--border); padding: 10px 14px;
+  border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,0.45);
+  display: flex; align-items: flex-start; gap: 10px;
+  animation: slidein 0.18s ease-out; pointer-events: auto;
+  font-size: 13px; word-break: break-word;
+}
+.toast.fade { opacity: 0; transition: opacity 0.25s; }
+.toast.success { border-left: 3px solid var(--green); }
+.toast.error   { border-left: 3px solid var(--red); }
+.toast.info    { border-left: 3px solid var(--accent); }
+.toast .body { flex: 1; }
+.toast .title { font-weight: 600; margin-bottom: 2px; }
+.toast .close { background: transparent; border: 0; color: var(--muted); cursor: pointer; padding: 0 0 0 4px; font-size: 14px; line-height: 1; }
+@keyframes slidein { from { transform: translateX(20px); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
+
+/* Confirmation modal */
+.modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: none; align-items: flex-start; justify-content: center; padding: 40px 20px; overflow-y: auto; z-index: 100; }
+.modal-bg.show { display: flex; }
+.modal {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+  width: 100%; max-width: 440px; padding: 20px; box-shadow: 0 16px 48px rgba(0,0,0,0.5);
+}
+.modal h2 { margin: 0 0 8px 0; font-size: 18px; }
+.modal p { margin: 0 0 18px 0; }
+.modal .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 0; }
 </style>
 </head>
 <body>
@@ -77,6 +178,7 @@ video { width: 100%; aspect-ratio: 16/9; background: #000; border: 1px solid var
     <a href="/admin/studio.html" class="active">Studio</a>
   </nav>
   <span style="margin-left:auto" class="muted" id="status-line">idle</span>
+  <button class="icon-btn" id="theme-toggle" title="Toggle theme">&#9788;</button>
 </header>
 
 <main>
@@ -84,11 +186,12 @@ video { width: 100%; aspect-ratio: 16/9; background: #000; border: 1px solid var
     <h2>Studio Controls</h2>
 
     <label for="channel-select">Channel</label>
-    <select id="channel-select"><option>loading…</option></select>
+    <select id="channel-select"><option>loading&hellip;</option></select>
 
     <label for="stream-key">Stream Key</label>
-    <input id="stream-key" type="password" placeholder="sk_…" autocomplete="off" />
+    <input id="stream-key" type="password" placeholder="sk_&hellip;" autocomplete="off" />
     <div class="muted" style="margin-top: 4px">Cached locally per channel ARN.</div>
+    <div class="error-text" id="key-err"></div>
 
     <label>Source</label>
     <div class="source-row">
@@ -100,15 +203,29 @@ video { width: 100%; aspect-ratio: 16/9; background: #000; border: 1px solid var
 
     <div class="actions">
       <button class="btn primary" id="btn-start">Start Streaming</button>
+      <button class="btn" id="btn-pause" disabled>Pause</button>
       <button class="btn danger" id="btn-stop" disabled>Stop</button>
     </div>
 
-    <div class="errors hidden" id="errors"></div>
+    <div class="errors hidden" id="errors">
+      <div id="err-msg"></div>
+      <div class="err-actions" id="err-actions"></div>
+    </div>
   </section>
 
   <section class="panel">
     <h2>Preview</h2>
-    <video id="preview" autoplay muted playsinline></video>
+    <div class="preview-wrap">
+      <video id="preview" autoplay muted playsinline></video>
+      <div class="video-overlay" id="stats-overlay">
+        <span id="stats-text">&mdash;</span>
+        <span id="pause-badge" class="pause-badge" style="display:none">PAUSED</span>
+      </div>
+      <div class="netq-overlay" id="netq-overlay">
+        <span class="netq-bars"><span></span><span></span><span></span><span></span></span>
+        <span id="netq-label">&mdash;</span>
+      </div>
+    </div>
 
     <div class="status">
       <div class="k">Connection</div>
@@ -118,15 +235,46 @@ video { width: 100%; aspect-ratio: 16/9; background: #000; border: 1px solid var
       <div class="k">Publish</div>
       <div class="v"><span class="dot" id="dot-pub"></span><span id="pub-state">not-published</span></div>
       <div class="k">Tracks</div>
-      <div class="v" id="tracks-info">–</div>
+      <div class="v" id="tracks-info">&ndash;</div>
       <div class="k">WHIP resource</div>
-      <div class="v" id="whip-resource">–</div>
+      <div class="v" id="whip-resource">&ndash;</div>
     </div>
   </section>
 </main>
 
+<!-- Confirm modal -->
+<div class="modal-bg" id="confirm-bg">
+  <div class="modal">
+    <h2 id="confirm-title">Are you sure?</h2>
+    <p id="confirm-body" class="muted"></p>
+    <div class="actions">
+      <button class="btn" id="confirm-cancel">Cancel</button>
+      <button class="btn danger" id="confirm-ok">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast-container" aria-live="polite"></div>
+
 <script type="module">
-// --- auth (admin token, used only to list channels) ---
+/* =========================================================================
+   Theme
+   ========================================================================= */
+const THEME_KEY = 'admin-theme';
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  document.getElementById('theme-toggle').textContent = (t === 'light') ? '\u263E' : '\u2600';
+}
+applyTheme(localStorage.getItem(THEME_KEY) || 'dark');
+document.getElementById('theme-toggle').addEventListener('click', () => {
+  const next = (document.documentElement.dataset.theme === 'light') ? 'dark' : 'light';
+  localStorage.setItem(THEME_KEY, next);
+  applyTheme(next);
+});
+
+/* =========================================================================
+   Auth & key cache (shared with dashboard)
+   ========================================================================= */
 const TOKEN_KEY = 'admin-bearer';
 function getToken() {
   let t = localStorage.getItem(TOKEN_KEY);
@@ -138,7 +286,6 @@ function getToken() {
 }
 function clearToken() { localStorage.removeItem(TOKEN_KEY); }
 
-// --- per-channel streamKey cache (shared with dashboard) ---
 const KEYS_KEY = 'admin-channel-keys';
 function loadKeys() { try { return JSON.parse(localStorage.getItem(KEYS_KEY) || '{}'); } catch { return {}; } }
 function saveKey(arn, key) { const m = loadKeys(); m[arn] = key; localStorage.setItem(KEYS_KEY, JSON.stringify(m)); }
@@ -146,41 +293,131 @@ function getKey(arn) { return loadKeys()[arn] || null; }
 
 function setStatus(s) { document.getElementById('status-line').textContent = s; }
 function arnEnc(a) { return encodeURIComponent(a); }
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
-function showError(msg) {
+/* =========================================================================
+   Notifications
+   ========================================================================= */
+function notify(msg, type = 'info', opts = {}) {
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  const title = opts.title || ({ success: 'Success', error: 'Error', info: '' }[type] || '');
+  el.innerHTML = `
+    <div class="body">
+      ${title ? `<div class="title">${esc(title)}</div>` : ''}
+      <div>${esc(msg)}</div>
+    </div>
+    <button class="close" aria-label="Dismiss">&times;</button>`;
+  const dismiss = () => { el.classList.add('fade'); setTimeout(() => el.remove(), 250); };
+  el.querySelector('.close').addEventListener('click', dismiss);
+  document.getElementById('toast-container').appendChild(el);
+  if (type !== 'error') setTimeout(dismiss, opts.duration ?? 4000);
+  return el;
+}
+
+function setLoading(button, isLoading) {
+  if (!button) return;
+  if (isLoading) {
+    if (!button.dataset.origText) button.dataset.origText = button.innerHTML;
+    button.disabled = true;
+    button.innerHTML = `<span class="spinner"></span><span>${esc(button.dataset.origText.replace(/<[^>]+>/g, '').trim() || 'Working')}</span>`;
+  } else {
+    if (button.dataset.origText) { button.innerHTML = button.dataset.origText; delete button.dataset.origText; }
+    button.disabled = false;
+  }
+}
+
+/* =========================================================================
+   Inline persistent errors (for camera permission etc.)
+   ========================================================================= */
+function showError(msg, actions = []) {
   const el = document.getElementById('errors');
-  el.textContent = msg;
+  document.getElementById('err-msg').textContent = msg;
+  const aw = document.getElementById('err-actions');
+  aw.innerHTML = '';
+  actions.forEach(a => {
+    const b = document.createElement('button');
+    b.className = 'btn ' + (a.primary ? 'primary' : '');
+    b.textContent = a.label;
+    b.addEventListener('click', a.onClick);
+    aw.appendChild(b);
+  });
   el.classList.remove('hidden');
 }
 function clearError() {
   const el = document.getElementById('errors');
-  el.textContent = '';
+  document.getElementById('err-msg').textContent = '';
+  document.getElementById('err-actions').innerHTML = '';
   el.classList.add('hidden');
 }
 
-// --- state ---
-let pc = null;
-let localStream = null;
-let whipResource = null;
-let selectedSource = 'cam-mic';
+/* =========================================================================
+   Confirm dialog
+   ========================================================================= */
+function confirmAction({ title = 'Are you sure?', body = '', confirmText = 'Confirm', destructive = true }) {
+  return new Promise(resolve => {
+    document.getElementById('confirm-title').textContent = title;
+    document.getElementById('confirm-body').textContent = body;
+    const okBtn = document.getElementById('confirm-ok');
+    okBtn.textContent = confirmText;
+    okBtn.className = 'btn ' + (destructive ? 'danger' : 'primary');
+    const bg = document.getElementById('confirm-bg');
+    bg.classList.add('show');
+    okBtn.focus();
+    const cleanup = (val) => {
+      bg.classList.remove('show');
+      okBtn.removeEventListener('click', onOk);
+      document.getElementById('confirm-cancel').removeEventListener('click', onCancel);
+      bg.removeEventListener('click', onBg);
+      document.removeEventListener('keydown', onKey);
+      resolve(val);
+    };
+    const onOk = () => cleanup(true);
+    const onCancel = () => cleanup(false);
+    const onBg = e => { if (e.target.id === 'confirm-bg') cleanup(false); };
+    const onKey = e => { if (e.key === 'Escape') cleanup(false); else if (e.key === 'Enter') cleanup(true); };
+    okBtn.addEventListener('click', onOk);
+    document.getElementById('confirm-cancel').addEventListener('click', onCancel);
+    bg.addEventListener('click', onBg);
+    document.addEventListener('keydown', onKey);
+  });
+}
 
-// --- source buttons ---
+/* =========================================================================
+   State
+   ========================================================================= */
+const state = {
+  pc: null,
+  localStream: null,
+  whipResource: null,
+  selectedSource: 'cam-mic',
+  publishing: false,
+  paused: false,
+  statsTimer: null,
+  lastStats: null,
+};
+
+/* =========================================================================
+   Source buttons
+   ========================================================================= */
 document.querySelectorAll('button[data-source]').forEach(b => {
   b.addEventListener('click', () => {
-    selectedSource = b.dataset.source;
+    state.selectedSource = b.dataset.source;
     document.querySelectorAll('button[data-source]').forEach(x => x.classList.toggle('active', x === b));
   });
 });
 document.querySelector('button[data-source="cam-mic"]').classList.add('active');
 
-// --- channel list ---
+/* =========================================================================
+   Channel list
+   ========================================================================= */
 async function loadChannels() {
   const sel = document.getElementById('channel-select');
   try {
     const r = await fetch('/api/channels', { headers: { Authorization: 'Bearer ' + getToken() } });
     if (!r.ok) {
       if (r.status === 401) { clearToken(); return loadChannels(); }
-      throw new Error(`${r.status} ${await r.text()}`);
+      throw new Error(`${r.status}: ${(await r.text()).slice(0, 200)}`);
     }
     const chs = await r.json();
     if (!chs.length) {
@@ -188,11 +425,12 @@ async function loadChannels() {
       return;
     }
     sel.innerHTML = chs.map(c =>
-      `<option value="${c.arn}">${c.name || c.arn.split('/').pop()}</option>`
+      `<option value="${esc(c.arn)}">${esc(c.name || c.arn.split('/').pop())}</option>`
     ).join('');
     onChannelChange();
   } catch (e) {
-    sel.innerHTML = `<option value="">(failed to load: ${e.message})</option>`;
+    sel.innerHTML = `<option value="">(failed to load: ${esc(e.message)})</option>`;
+    notify(`Failed to load channels: ${e.message}`, 'error');
   }
 }
 
@@ -200,20 +438,39 @@ function onChannelChange() {
   const arn = document.getElementById('channel-select').value;
   const cached = arn ? getKey(arn) : null;
   document.getElementById('stream-key').value = cached || '';
+  validateForm();
 }
 document.getElementById('channel-select').addEventListener('change', onChannelChange);
-document.getElementById('stream-key').addEventListener('change', () => {
+
+const keyInput = document.getElementById('stream-key');
+keyInput.addEventListener('input', validateForm);
+keyInput.addEventListener('change', () => {
   const arn = document.getElementById('channel-select').value;
-  const v = document.getElementById('stream-key').value.trim();
+  const v = keyInput.value.trim();
   if (arn && v) saveKey(arn, v);
 });
 
-// --- media capture ---
+function validateForm() {
+  const arn = document.getElementById('channel-select').value;
+  const key = keyInput.value.trim();
+  const errEl = document.getElementById('key-err');
+  let ok = true;
+  if (!arn) { ok = false; errEl.textContent = 'Select a channel.'; }
+  else if (!key) { ok = false; errEl.textContent = 'Stream key required.'; }
+  else if (key.length < 6) { ok = false; errEl.textContent = 'Stream key looks too short.'; }
+  else { errEl.textContent = ''; }
+  keyInput.classList.toggle('invalid', !ok && !!arn);
+  if (!state.publishing) document.getElementById('btn-start').disabled = !ok;
+  return ok;
+}
+
+/* =========================================================================
+   Media capture
+   ========================================================================= */
 async function captureMedia(kind) {
   const wantCam = kind === 'cam-mic' || kind === 'cam';
   const wantScreen = kind === 'screen-mic' || kind === 'screen';
   const wantMic = kind === 'cam-mic' || kind === 'screen-mic' || kind === 'cam';
-  // For "cam" alone we still grab mic (most useful default); for "screen" alone we don't.
   let video = null, audio = null;
 
   if (wantCam) {
@@ -239,52 +496,129 @@ async function captureMedia(kind) {
   return out;
 }
 
-// --- start / stop ---
+function isPermissionDenied(err) {
+  return err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError'
+    || /denied|permission/i.test(err.message || ''));
+}
+
+/* =========================================================================
+   ICE/connection state UI
+   ========================================================================= */
+function setIceUi(s) {
+  document.getElementById('ice-state').textContent = s;
+  const dot = document.getElementById('dot-ice');
+  dot.className = 'dot';
+  if (s === 'connected' || s === 'completed') dot.classList.add('live');
+  else if (s === 'checking' || s === 'new') dot.classList.add('checking');
+  else if (s === 'failed' || s === 'disconnected' || s === 'closed') dot.classList.add('err');
+}
+function setConnUi(s) {
+  document.getElementById('conn-state').textContent = s;
+  const dot = document.getElementById('dot-conn');
+  dot.className = 'dot';
+  if (s === 'connected') dot.classList.add('live');
+  else if (s === 'connecting' || s === 'new') dot.classList.add('checking');
+  else if (s === 'failed' || s === 'disconnected' || s === 'closed') dot.classList.add('err');
+}
+
+/* =========================================================================
+   getStats() polling — bitrate, fps, packet loss
+   ========================================================================= */
+function startStatsPolling() {
+  stopStatsPolling();
+  document.getElementById('stats-overlay').classList.add('show');
+  document.getElementById('netq-overlay').classList.add('show');
+  state.lastStats = { bytes: 0, packets: 0, lost: 0, ts: 0 };
+  state.statsTimer = setInterval(pollStats, 1000);
+}
+function stopStatsPolling() {
+  if (state.statsTimer) { clearInterval(state.statsTimer); state.statsTimer = null; }
+  document.getElementById('stats-overlay').classList.remove('show');
+  document.getElementById('netq-overlay').classList.remove('show');
+}
+async function pollStats() {
+  if (!state.pc) return;
+  try {
+    const stats = await state.pc.getStats();
+    let bytes = 0, packets = 0, lost = 0, fps = null;
+    stats.forEach(r => {
+      if (r.type === 'outbound-rtp' && !r.isRemote) {
+        bytes += r.bytesSent || 0;
+        packets += r.packetsSent || 0;
+        if (r.framesPerSecond != null && fps == null) fps = r.framesPerSecond;
+      }
+      if (r.type === 'remote-inbound-rtp') {
+        lost += r.packetsLost || 0;
+      }
+    });
+    const now = performance.now();
+    const last = state.lastStats;
+    let bitrateBps = 0, lossPct = 0;
+    if (last.ts > 0) {
+      const dt = (now - last.ts) / 1000;
+      bitrateBps = Math.max(0, ((bytes - last.bytes) * 8) / dt);
+      const dPackets = Math.max(1, packets - last.packets);
+      const dLost = Math.max(0, lost - last.lost);
+      lossPct = (dLost / (dPackets + dLost)) * 100;
+    }
+    state.lastStats = { bytes, packets, lost, ts: now };
+
+    const bitrateLabel = bitrateBps >= 1_000_000
+      ? `${(bitrateBps / 1_000_000).toFixed(2)} Mbps`
+      : `${(bitrateBps / 1000).toFixed(0)} kbps`;
+    const fpsLabel = fps != null ? ` \u00b7 ${Math.round(fps)} fps` : '';
+    const lossLabel = ` \u00b7 loss ${lossPct.toFixed(1)}%`;
+    document.getElementById('stats-text').textContent = `${bitrateLabel}${fpsLabel}${lossLabel}`;
+
+    // Network quality
+    const overlay = document.getElementById('netq-overlay');
+    const label = document.getElementById('netq-label');
+    overlay.className = 'netq-overlay show';
+    if (bitrateBps === 0 && state.pc.connectionState === 'connected') {
+      overlay.classList.add('netq', 'dead'); label.textContent = 'no data';
+    } else if (lossPct < 2) {
+      overlay.classList.add('netq', 'good'); label.textContent = 'good';
+    } else if (lossPct < 5) {
+      overlay.classList.add('netq', 'medium'); label.textContent = 'fair';
+    } else {
+      overlay.classList.add('netq', 'poor'); label.textContent = 'poor';
+    }
+  } catch (_) { /* ignore */ }
+}
+
+/* =========================================================================
+   Start / Stop / Pause
+   ========================================================================= */
 async function start() {
   clearError();
+  if (!validateForm()) return;
   const arn = document.getElementById('channel-select').value;
-  const streamKey = document.getElementById('stream-key').value.trim();
-  if (!arn) { showError('No channel selected.'); return; }
-  if (!streamKey) { showError('Stream key required.'); return; }
+  const streamKey = keyInput.value.trim();
   saveKey(arn, streamKey);
 
-  document.getElementById('btn-start').disabled = true;
+  const startBtn = document.getElementById('btn-start');
+  setLoading(startBtn, true);
+  state.publishing = true;
 
   try {
-    setStatus('capturing media…');
-    localStream = await captureMedia(selectedSource);
-    document.getElementById('preview').srcObject = localStream;
+    setStatus('capturing media\u2026');
+    state.localStream = await captureMedia(state.selectedSource);
+    document.getElementById('preview').srcObject = state.localStream;
     document.getElementById('tracks-info').textContent =
-      localStream.getTracks().map(t => `${t.kind}:${t.label || '(unlabeled)'}`).join(', ') || '(none)';
+      state.localStream.getTracks().map(t => `${t.kind}:${t.label || '(unlabeled)'}`).join(', ') || '(none)';
 
-    setStatus('negotiating WHIP…');
-    pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-    pc.addEventListener('connectionstatechange', () => {
-      const s = pc.connectionState;
-      document.getElementById('conn-state').textContent = s;
-      const dot = document.getElementById('dot-conn');
-      dot.classList.remove('live','warn','err');
-      if (s === 'connected') dot.classList.add('live');
-      else if (s === 'connecting' || s === 'new') dot.classList.add('warn');
-      else if (s === 'failed' || s === 'disconnected' || s === 'closed') dot.classList.add('err');
-    });
-    pc.addEventListener('iceconnectionstatechange', () => {
-      const s = pc.iceConnectionState;
-      document.getElementById('ice-state').textContent = s;
-      const dot = document.getElementById('dot-ice');
-      dot.classList.remove('live','warn','err');
-      if (s === 'connected' || s === 'completed') dot.classList.add('live');
-      else if (s === 'checking' || s === 'new') dot.classList.add('warn');
-      else if (s === 'failed' || s === 'disconnected' || s === 'closed') dot.classList.add('err');
-    });
+    setStatus('negotiating WHIP\u2026');
+    state.pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    state.pc.addEventListener('connectionstatechange', () => setConnUi(state.pc.connectionState));
+    state.pc.addEventListener('iceconnectionstatechange', () => setIceUi(state.pc.iceConnectionState));
 
-    for (const t of localStream.getTracks()) pc.addTrack(t, localStream);
+    for (const t of state.localStream.getTracks()) state.pc.addTrack(t, state.localStream);
 
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    await waitForIceGather(pc);
+    const offer = await state.pc.createOffer();
+    await state.pc.setLocalDescription(offer);
+    await waitForIceGather(state.pc);
 
-    const sdp = pc.localDescription && pc.localDescription.sdp;
+    const sdp = state.pc.localDescription && state.pc.localDescription.sdp;
     if (!sdp) throw new Error('failed to generate local SDP');
 
     const res = await fetch(`/api/channels/${arnEnc(arn)}/whip`, {
@@ -295,51 +629,104 @@ async function start() {
       },
       body: sdp
     });
+    if (!res.ok) throw new Error(`WHIP ${res.status}: ${(await res.text()).slice(0, 240)}`);
 
-    if (!res.ok) throw new Error(`WHIP ${res.status}: ${await res.text()}`);
     const answerSdp = await res.text();
-    whipResource = res.headers.get('Location') || null;
-    document.getElementById('whip-resource').textContent = whipResource || '(none)';
+    state.whipResource = res.headers.get('Location') || null;
+    document.getElementById('whip-resource').textContent = state.whipResource || '(none)';
 
-    await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+    await state.pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
 
     document.getElementById('pub-state').textContent = 'published';
-    document.getElementById('dot-pub').classList.add('live');
+    document.getElementById('dot-pub').className = 'dot live';
     document.getElementById('btn-stop').disabled = false;
+    document.getElementById('btn-pause').disabled = false;
     setStatus('publishing');
+    notify('Stream published', 'success');
+    startStatsPolling();
   } catch (e) {
-    showError(e.message || String(e));
     setStatus('error');
     document.getElementById('pub-state').textContent = 'publish-error';
-    document.getElementById('dot-pub').classList.add('err');
-    await stop().catch(() => {});
-    document.getElementById('btn-start').disabled = false;
+    document.getElementById('dot-pub').className = 'dot err';
+
+    if (isPermissionDenied(e)) {
+      showError(
+        'Camera/microphone permission denied. Grant access in your browser site settings, or fall back to screen sharing.',
+        [
+          { label: 'Try Again', primary: true, onClick: () => { clearError(); setLoading(startBtn, false); state.publishing = false; start(); } },
+          { label: 'Use Screen Share Instead', onClick: () => {
+              clearError();
+              state.selectedSource = (state.selectedSource === 'cam') ? 'screen' : 'screen-mic';
+              document.querySelectorAll('button[data-source]').forEach(x => x.classList.toggle('active', x.dataset.source === state.selectedSource));
+              setLoading(startBtn, false); state.publishing = false; start();
+            } }
+        ]
+      );
+      notify('Camera permission denied', 'error');
+    } else {
+      showError(e.message || String(e), [
+        { label: 'Dismiss', onClick: clearError }
+      ]);
+      notify(e.message || String(e), 'error', { title: 'Publish failed' });
+    }
+    await stop({ silent: true }).catch(() => {});
+  } finally {
+    setLoading(startBtn, false);
+    state.publishing = false;
+    validateForm();
   }
 }
 
-async function stop() {
-  if (whipResource) {
+async function stop({ silent = false } = {}) {
+  if (state.publishing && !silent) {
+    const ok = await confirmAction({
+      title: 'Stop streaming?',
+      body: 'This ends the live publish and disconnects all viewers.',
+      confirmText: 'Stop Stream',
+      destructive: true,
+    });
+    if (!ok) return;
+  }
+  stopStatsPolling();
+  if (state.whipResource) {
     try {
-      const streamKey = document.getElementById('stream-key').value.trim();
-      await fetch(whipResource, {
+      const streamKey = keyInput.value.trim();
+      await fetch(state.whipResource, {
         method: 'DELETE',
         headers: streamKey ? { 'Authorization': 'Bearer ' + streamKey } : {}
       });
     } catch (_) { /* best-effort */ }
   }
-  if (pc) { try { pc.close(); } catch (_) {} pc = null; }
-  if (localStream) {
-    for (const t of localStream.getTracks()) { try { t.stop(); } catch (_) {} }
-    localStream = null;
+  if (state.pc) { try { state.pc.close(); } catch (_) {} state.pc = null; }
+  if (state.localStream) {
+    for (const t of state.localStream.getTracks()) { try { t.stop(); } catch (_) {} }
+    state.localStream = null;
   }
   document.getElementById('preview').srcObject = null;
-  whipResource = null;
-  document.getElementById('whip-resource').textContent = '–';
+  state.whipResource = null;
+  state.paused = false;
+  document.getElementById('pause-badge').style.display = 'none';
+  document.getElementById('btn-pause').textContent = 'Pause';
+  document.getElementById('whip-resource').textContent = '\u2013';
   document.getElementById('pub-state').textContent = 'not-published';
-  document.getElementById('dot-pub').classList.remove('live','warn','err');
+  document.getElementById('dot-pub').className = 'dot';
+  setIceUi('new');
+  setConnUi('new');
   document.getElementById('btn-start').disabled = false;
   document.getElementById('btn-stop').disabled = true;
+  document.getElementById('btn-pause').disabled = true;
   setStatus('idle');
+  if (!silent) notify('Stream stopped', 'info');
+}
+
+function togglePause() {
+  if (!state.localStream) return;
+  state.paused = !state.paused;
+  state.localStream.getTracks().forEach(t => { t.enabled = !state.paused; });
+  document.getElementById('btn-pause').textContent = state.paused ? 'Resume' : 'Pause';
+  document.getElementById('btn-pause').classList.toggle('primary', state.paused);
+  document.getElementById('pause-badge').style.display = state.paused ? '' : 'none';
+  notify(state.paused ? 'Stream paused' : 'Stream resumed', 'info');
 }
 
 function waitForIceGather(pc, timeoutMs = 3000) {
@@ -352,13 +739,26 @@ function waitForIceGather(pc, timeoutMs = 3000) {
   });
 }
 
-// --- bootstrap ---
+/* =========================================================================
+   Bootstrap
+   ========================================================================= */
 document.getElementById('btn-start').addEventListener('click', start);
-document.getElementById('btn-stop').addEventListener('click', stop);
-window.addEventListener('beforeunload', () => { try { stop(); } catch (_) {} });
+document.getElementById('btn-stop').addEventListener('click', () => stop());
+document.getElementById('btn-pause').addEventListener('click', togglePause);
+window.addEventListener('beforeunload', () => { try { stop({ silent: true }); } catch (_) {} });
+window.addEventListener('error', e => notify(e.message || 'Uncaught error', 'error'));
+window.addEventListener('unhandledrejection', e => notify(String((e.reason && e.reason.message) || e.reason || 'unhandled rejection'), 'error'));
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && document.getElementById('confirm-bg').classList.contains('show')) return;
+  const tag = (e.target.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
+  if (e.key === 'p' && !document.getElementById('btn-pause').disabled) { e.preventDefault(); togglePause(); }
+});
 
 getToken();
 loadChannels();
+validateForm();
 </script>
 </body>
 </html>

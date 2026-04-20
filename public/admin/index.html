@@ -17,6 +17,23 @@
   --green: #3fb950;
   --red: #f85149;
   --yellow: #d29922;
+  --row-hover: #20262f;
+  --kbd-bg: #1c222b;
+}
+html[data-theme="light"] {
+  --bg: #f6f8fa;
+  --panel: #ffffff;
+  --panel2: #f0f3f6;
+  --border: #d0d7de;
+  --text: #1f2328;
+  --muted: #59636e;
+  --accent: #0969da;
+  --accent2: #0969da;
+  --green: #1a7f37;
+  --red: #cf222e;
+  --yellow: #9a6700;
+  --row-hover: #eaeef2;
+  --kbd-bg: #f0f3f6;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
@@ -24,7 +41,7 @@ a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 header {
   background: var(--panel); border-bottom: 1px solid var(--border);
-  padding: 10px 20px; display: flex; align-items: center; gap: 24px;
+  padding: 10px 20px; display: flex; align-items: center; gap: 16px;
 }
 header h1 { margin: 0; font-size: 16px; font-weight: 600; }
 nav { display: flex; gap: 4px; }
@@ -34,6 +51,11 @@ nav button {
 }
 nav button:hover { color: var(--text); }
 nav button.active { color: var(--text); background: var(--panel2); border-color: var(--border); }
+.icon-btn {
+  background: transparent; border: 1px solid transparent; color: var(--muted);
+  padding: 4px 8px; border-radius: 6px; cursor: pointer; font: inherit; font-size: 14px;
+}
+.icon-btn:hover { color: var(--text); background: var(--panel2); border-color: var(--border); }
 main { padding: 20px; max-width: 1400px; margin: 0 auto; }
 .tab { display: none; }
 .tab.active { display: block; }
@@ -41,22 +63,46 @@ table { width: 100%; border-collapse: collapse; background: var(--panel); border
 th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; }
 th { background: var(--panel2); font-weight: 600; font-size: 12px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
 tbody tr:nth-child(even) { background: var(--panel2); }
-tbody tr:hover { background: #20262f; }
+tbody tr:hover { background: var(--row-hover); }
 tbody tr:last-child td { border-bottom: 0; }
+tbody tr.optimistic { opacity: 0.55; }
+tbody tr.removing { opacity: 0.3; transition: opacity 0.2s; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
-.dot.live { background: var(--green); box-shadow: 0 0 8px var(--green); }
+.dot.live { background: var(--green); box-shadow: 0 0 8px var(--green); animation: pulse 1.6s ease-in-out infinite; }
 .dot.idle { background: #4a5260; }
+.dot.error { background: var(--red); box-shadow: 0 0 8px var(--red); }
+.dot.warn  { background: var(--yellow); }
+@keyframes pulse {
+  0%   { box-shadow: 0 0 0 0 rgba(63, 185, 80, 0.7); }
+  70%  { box-shadow: 0 0 0 6px rgba(63, 185, 80, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(63, 185, 80, 0); }
+}
 .muted { color: var(--muted); font-size: 12px; }
 .btn {
   background: var(--panel2); border: 1px solid var(--border); color: var(--text);
   padding: 4px 10px; border-radius: 5px; cursor: pointer; font: inherit; font-size: 12px;
+  display: inline-flex; align-items: center; gap: 6px;
 }
-.btn:hover { background: #20262f; border-color: #3a414d; }
+.btn:hover:not(:disabled) { background: var(--row-hover); border-color: #3a414d; }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn.primary { background: var(--accent2); border-color: var(--accent2); color: #fff; }
-.btn.primary:hover { background: #2a7eef; }
+.btn.primary:hover:not(:disabled) { background: #2a7eef; }
 .btn.danger { background: transparent; color: var(--red); border-color: #5c2222; }
-.btn.danger:hover { background: #2c1414; }
+html[data-theme="light"] .btn.danger { border-color: #ffb3ad; }
+.btn.danger:hover:not(:disabled) { background: #2c1414; }
+html[data-theme="light"] .btn.danger:hover:not(:disabled) { background: #ffeceb; }
 .btn-row { display: flex; gap: 4px; flex-wrap: wrap; }
+.spinner {
+  width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; animation: spin 0.7s linear infinite; display: inline-block;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.skeleton {
+  background: linear-gradient(90deg, var(--panel2) 0%, var(--row-hover) 50%, var(--panel2) 100%);
+  background-size: 200% 100%; animation: shimmer 1.4s linear infinite;
+  border-radius: 4px; color: transparent !important;
+}
+@keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
 code, .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
 .thumb {
   width: 80px; height: 45px; object-fit: cover; background: #000; border: 1px solid var(--border); border-radius: 3px;
@@ -64,9 +110,20 @@ code, .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size:
 .thumb.empty { display: inline-block; color: var(--muted); text-align: center; line-height: 45px; font-size: 10px; }
 .copy { cursor: pointer; }
 .copy:hover { color: var(--accent); }
-.toolbar { display: flex; gap: 8px; margin-bottom: 12px; align-items: center; }
-.toolbar input { background: var(--panel); border: 1px solid var(--border); color: var(--text); padding: 6px 10px; border-radius: 5px; font: inherit; }
-.empty-state { padding: 40px; text-align: center; color: var(--muted); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; }
+.toolbar { display: flex; gap: 8px; margin-bottom: 12px; align-items: center; flex-wrap: wrap; }
+.toolbar input, .toolbar select {
+  background: var(--panel); border: 1px solid var(--border); color: var(--text);
+  padding: 6px 10px; border-radius: 5px; font: inherit;
+}
+.toolbar input:focus, .toolbar select:focus { outline: none; border-color: var(--accent); }
+.search-wrap { position: relative; flex: 0 0 auto; }
+.search-wrap .kbd { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); pointer-events: none; }
+.empty-state {
+  padding: 40px 20px; text-align: center; color: var(--muted);
+  background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+}
+.empty-state h3 { margin: 0 0 6px 0; color: var(--text); font-size: 16px; font-weight: 600; }
+.empty-state p { margin: 0 0 14px 0; }
 
 /* Modal */
 .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: none; align-items: flex-start; justify-content: center; padding: 40px 20px; overflow-y: auto; z-index: 100; }
@@ -79,15 +136,21 @@ code, .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size:
 .modal h3 { margin: 20px 0 8px 0; font-size: 13px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
 .modal .close { float: right; background: transparent; border: 0; color: var(--muted); font-size: 22px; cursor: pointer; line-height: 1; }
 .modal .close:hover { color: var(--text); }
+.confirm-modal { max-width: 440px; }
+.confirm-modal p { margin: 8px 0 18px 0; color: var(--text); }
+.confirm-modal .actions { display: flex; gap: 8px; justify-content: flex-end; }
 .kv { display: grid; grid-template-columns: 160px 1fr; gap: 6px 12px; align-items: center; font-size: 13px; }
 .kv label { color: var(--muted); }
 .kv input, .kv select {
   background: var(--panel); border: 1px solid var(--border); color: var(--text);
   padding: 4px 8px; border-radius: 4px; font: inherit; font-size: 13px; width: 100%;
 }
+.kv input:focus, .kv select:focus { outline: none; border-color: var(--accent); }
+.kv input.invalid { border-color: var(--red); }
 .field-row { display: flex; gap: 6px; align-items: center; }
 .field-row > * { flex: 1; }
 .field-row .btn { flex: 0 0 auto; }
+.error-text { color: var(--red); font-size: 12px; min-height: 14px; }
 .list { background: var(--panel); border: 1px solid var(--border); border-radius: 5px; }
 .list-item { padding: 6px 10px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .list-item:last-child { border-bottom: 0; }
@@ -102,8 +165,61 @@ code, .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size:
 .card .stat { display: flex; justify-content: space-between; padding: 2px 0; font-size: 13px; }
 .card .stat span:first-child { color: var(--muted); }
 iframe { width: 100%; height: 80vh; border: 1px solid var(--border); border-radius: 6px; background: #fff; }
-.toast { position: fixed; bottom: 20px; right: 20px; background: var(--panel2); border: 1px solid var(--border); padding: 10px 16px; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,0.4); transition: opacity 0.3s; z-index: 200; }
-.toast.fade { opacity: 0; }
+
+/* Toasts */
+#toast-container {
+  position: fixed; top: 16px; right: 16px; z-index: 300;
+  display: flex; flex-direction: column; gap: 8px; max-width: 380px;
+  pointer-events: none;
+}
+.toast {
+  background: var(--panel2); border: 1px solid var(--border); padding: 10px 14px;
+  border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,0.45);
+  display: flex; align-items: flex-start; gap: 10px;
+  animation: slidein 0.18s ease-out; pointer-events: auto;
+  font-size: 13px; word-break: break-word;
+}
+.toast.fade { opacity: 0; transition: opacity 0.25s; }
+.toast.success { border-left: 3px solid var(--green); }
+.toast.error   { border-left: 3px solid var(--red); }
+.toast.info    { border-left: 3px solid var(--accent); }
+.toast .body { flex: 1; }
+.toast .title { font-weight: 600; margin-bottom: 2px; }
+.toast .close { background: transparent; border: 0; color: var(--muted); cursor: pointer; padding: 0 0 0 4px; font-size: 14px; line-height: 1; }
+.toast .close:hover { color: var(--text); }
+@keyframes slidein { from { transform: translateX(20px); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
+
+/* Keyboard shortcuts overlay */
+.kbd {
+  display: inline-block; padding: 1px 6px; background: var(--kbd-bg); border: 1px solid var(--border);
+  border-bottom-width: 2px; border-radius: 4px; font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 11px; color: var(--muted);
+}
+.shortcuts-table { width: 100%; }
+.shortcuts-table td { padding: 6px 4px; border-bottom: 1px solid var(--border); }
+.shortcuts-table td:first-child { width: 110px; }
+
+/* Cards on narrow screens */
+.mobile-cards { display: none; flex-direction: column; gap: 10px; }
+.mobile-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 12px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.mobile-card .row { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; }
+.mobile-card .row .label { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+
+@media (max-width: 760px) {
+  main { padding: 12px; }
+  header { padding: 8px 12px; gap: 8px; flex-wrap: wrap; }
+  header h1 { font-size: 14px; }
+  nav { flex: 1 1 100%; order: 3; overflow-x: auto; }
+  table.channels-table { display: none; }
+  .mobile-cards { display: flex; }
+  .toolbar { gap: 6px; }
+  .toolbar input { flex: 1; min-width: 120px; }
+  .kv { grid-template-columns: 1fr; }
+  .kv label { margin-top: 6px; }
+}
 </style>
 </head>
 <body>
@@ -113,17 +229,30 @@ iframe { width: 100%; height: 80vh; border: 1px solid var(--border); border-radi
     <button data-tab="channels" class="active">Channels</button>
     <button data-tab="mesh">Mesh</button>
     <button data-tab="metrics">Metrics</button>
-    <a href="/admin/studio.html" target="_blank" style="padding:6px 12px;border-radius:6px;color:var(--muted);border:1px solid transparent">Studio ↗</a>
+    <a href="/admin/studio.html" target="_blank" style="padding:6px 12px;border-radius:6px;color:var(--muted);border:1px solid transparent">Studio &#8599;</a>
   </nav>
-  <span style="margin-left:auto" class="muted" id="status-line">connecting…</span>
+  <span style="margin-left:auto" class="muted" id="status-line">connecting&hellip;</span>
+  <button class="icon-btn" id="theme-toggle" title="Toggle theme (t)">&#9788;</button>
+  <button class="icon-btn" id="help-btn" title="Keyboard shortcuts (?)">?</button>
 </header>
 
 <main>
   <!-- Channels tab -->
   <section id="tab-channels" class="tab active">
     <div class="toolbar">
-      <button class="btn primary" id="new-channel">+ New Channel</button>
-      <input id="new-channel-name" placeholder="channel name" />
+      <button class="btn primary" id="new-channel-btn" title="Create channel (n)">+ New Channel</button>
+      <input id="new-channel-name" placeholder="channel name" maxlength="80" />
+      <span class="muted" id="new-channel-error"></span>
+      <span style="flex:1"></span>
+      <div class="search-wrap">
+        <input id="search-box" placeholder="search name or ARN" style="width: 240px; padding-right: 36px" />
+        <span class="kbd">/</span>
+      </div>
+      <select id="status-filter">
+        <option value="all">All statuses</option>
+        <option value="live">Live only</option>
+        <option value="idle">Idle only</option>
+      </select>
       <span class="muted" id="channel-count"></span>
     </div>
     <div id="channels-area"></div>
@@ -140,7 +269,7 @@ iframe { width: 100%; height: 80vh; border: 1px solid var(--border); border-radi
   <!-- Metrics tab -->
   <section id="tab-metrics" class="tab">
     <div class="toolbar">
-      <span class="muted">Grafana — sfu-overview dashboard (port-forwarded by Tilt to :3000).</span>
+      <span class="muted">Grafana &mdash; sfu-overview dashboard (port-forwarded by Tilt to :3000).</span>
     </div>
     <iframe src="http://localhost:3000/d/sfu-overview/sfu-overview?orgId=1&kiosk" loading="lazy"></iframe>
   </section>
@@ -151,10 +280,58 @@ iframe { width: 100%; height: 80vh; border: 1px solid var(--border); border-radi
   <div class="modal" id="modal"></div>
 </div>
 
-<div id="toast-container"></div>
+<!-- Generic confirmation modal -->
+<div class="modal-bg" id="confirm-bg">
+  <div class="modal confirm-modal" id="confirm">
+    <h2 id="confirm-title">Are you sure?</h2>
+    <p id="confirm-body" class="muted"></p>
+    <div class="actions">
+      <button class="btn" id="confirm-cancel">Cancel</button>
+      <button class="btn danger" id="confirm-ok">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<!-- Shortcuts overlay -->
+<div class="modal-bg" id="shortcuts-bg">
+  <div class="modal confirm-modal">
+    <button class="close" id="shortcuts-close" style="float:right;background:transparent;border:0;color:var(--muted);font-size:22px;cursor:pointer;line-height:1">&times;</button>
+    <h2>Keyboard Shortcuts</h2>
+    <table class="shortcuts-table">
+      <tbody>
+        <tr><td><span class="kbd">?</span></td><td>Show this overlay</td></tr>
+        <tr><td><span class="kbd">n</span></td><td>Focus new-channel input</td></tr>
+        <tr><td><span class="kbd">/</span></td><td>Focus search</td></tr>
+        <tr><td><span class="kbd">t</span></td><td>Toggle theme</td></tr>
+        <tr><td><span class="kbd">Esc</span></td><td>Close modal / clear search</td></tr>
+        <tr><td><span class="kbd">g</span> <span class="kbd">c</span></td><td>Go to Channels</td></tr>
+        <tr><td><span class="kbd">g</span> <span class="kbd">m</span></td><td>Go to Mesh</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div id="toast-container" aria-live="polite"></div>
 
 <script type="module">
-// --- auth ---
+/* ============================================================================
+   Theme
+   ============================================================================ */
+const THEME_KEY = 'admin-theme';
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  document.getElementById('theme-toggle').textContent = (t === 'light') ? '\u263E' : '\u2600';
+}
+applyTheme(localStorage.getItem(THEME_KEY) || 'dark');
+document.getElementById('theme-toggle').addEventListener('click', () => {
+  const next = (document.documentElement.dataset.theme === 'light') ? 'dark' : 'light';
+  localStorage.setItem(THEME_KEY, next);
+  applyTheme(next);
+});
+
+/* ============================================================================
+   Auth & key cache
+   ============================================================================ */
 const TOKEN_KEY = 'admin-bearer';
 function getToken() {
   let t = localStorage.getItem(TOKEN_KEY);
@@ -164,198 +341,506 @@ function getToken() {
   }
   return t;
 }
-function setToken(v) { localStorage.setItem(TOKEN_KEY, v); }
 function clearToken() { localStorage.removeItem(TOKEN_KEY); }
 
-// per-channel streamKey cache (so rotate/delete/PUT works for keys we've seen)
 const KEYS_KEY = 'admin-channel-keys';
 function loadKeys() { try { return JSON.parse(localStorage.getItem(KEYS_KEY) || '{}'); } catch { return {}; } }
-function saveKey(arn, key) {
-  const m = loadKeys(); m[arn] = key; localStorage.setItem(KEYS_KEY, JSON.stringify(m));
-}
+function saveKey(arn, key) { const m = loadKeys(); m[arn] = key; localStorage.setItem(KEYS_KEY, JSON.stringify(m)); }
 function getKey(arn) { return loadKeys()[arn] || null; }
 function deleteKey(arn) { const m = loadKeys(); delete m[arn]; localStorage.setItem(KEYS_KEY, JSON.stringify(m)); }
 
-// --- helpers ---
-function authHeaders(extra) {
-  return Object.assign({ Authorization: 'Bearer ' + getToken() }, extra || {});
+/* ============================================================================
+   Toast notification system
+   ============================================================================ */
+function notify(msg, type = 'info', opts = {}) {
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  const title = opts.title || ({ success: 'Success', error: 'Error', info: '' }[type] || '');
+  el.innerHTML = `
+    <div class="body">
+      ${title ? `<div class="title">${esc(title)}</div>` : ''}
+      <div>${esc(msg)}</div>
+    </div>
+    <button class="close" aria-label="Dismiss">&times;</button>`;
+  const dismiss = () => {
+    el.classList.add('fade');
+    setTimeout(() => el.remove(), 250);
+  };
+  el.querySelector('.close').addEventListener('click', dismiss);
+  document.getElementById('toast-container').appendChild(el);
+  if (type !== 'error') {
+    const ms = opts.duration ?? 4000;
+    setTimeout(dismiss, ms);
+  }
+  return el;
 }
-function streamKeyHeaders(arn) {
-  const k = getKey(arn);
-  if (!k) throw new Error('No streamKey cached for this channel — rotate the key once or recreate.');
-  return { Authorization: 'Bearer ' + k, 'Content-Type': 'application/json' };
+
+/* ============================================================================
+   Loading helper
+   ============================================================================ */
+function setLoading(button, isLoading) {
+  if (!button) return;
+  if (isLoading) {
+    if (!button.dataset.origText) button.dataset.origText = button.innerHTML;
+    button.disabled = true;
+    button.innerHTML = `<span class="spinner"></span><span>${esc(button.dataset.origText.replace(/<[^>]+>/g, '').trim() || 'Working')}</span>`;
+  } else {
+    if (button.dataset.origText) {
+      button.innerHTML = button.dataset.origText;
+      delete button.dataset.origText;
+    }
+    button.disabled = false;
+  }
 }
-async function api(path, opts) {
-  opts = opts || {};
-  opts.headers = Object.assign(authHeaders(), opts.headers || {});
+
+/* ============================================================================
+   Fetch wrapper with error reporting
+   ============================================================================ */
+async function api(path, opts = {}) {
+  opts.headers = Object.assign({ Authorization: 'Bearer ' + getToken() }, opts.headers || {});
   if (opts.body && typeof opts.body !== 'string') {
     opts.body = JSON.stringify(opts.body);
-    opts.headers['Content-Type'] = 'Content-Type' in opts.headers ? opts.headers['Content-Type'] : 'application/json';
+    if (!opts.headers['Content-Type']) opts.headers['Content-Type'] = 'application/json';
   }
-  const r = await fetch(path, opts);
-  if (!r.ok) throw new Error(`${r.status} ${path}: ${await r.text()}`);
-  const ct = r.headers.get('content-type') || '';
+  let r;
+  try {
+    r = await fetch(path, opts);
+  } catch (netErr) {
+    throw new ApiError(`Network error: ${netErr.message}`, 0, path);
+  }
+  if (!r.ok) {
+    let body = '';
+    try { body = await r.text(); } catch (_) {}
+    if (r.status === 401) { clearToken(); }
+    throw new ApiError(`${r.status} ${r.statusText || ''}`.trim() + (body ? ` — ${body.slice(0, 200)}` : ''), r.status, path);
+  }
   if (r.status === 204) return null;
+  const ct = r.headers.get('content-type') || '';
+  if (ct.includes('application/json')) {
+    try { return await r.json(); } catch (e) { throw new ApiError(`Invalid JSON from ${path}: ${e.message}`, r.status, path); }
+  }
+  return r.text();
+}
+class ApiError extends Error {
+  constructor(msg, status, path) { super(msg); this.status = status; this.path = path; }
+}
+
+async function streamKeyApi(arn, path, opts = {}) {
+  const k = getKey(arn);
+  if (!k) throw new ApiError('No streamKey cached for this channel — rotate the key once or recreate.', 0, path);
+  opts.headers = Object.assign({ Authorization: 'Bearer ' + k }, opts.headers || {});
+  if (opts.body && typeof opts.body !== 'string') {
+    opts.body = JSON.stringify(opts.body);
+    if (!opts.headers['Content-Type']) opts.headers['Content-Type'] = 'application/json';
+  }
+  let r;
+  try { r = await fetch(path, opts); }
+  catch (e) { throw new ApiError(`Network error: ${e.message}`, 0, path); }
+  if (!r.ok) {
+    let body = '';
+    try { body = await r.text(); } catch (_) {}
+    throw new ApiError(`${r.status} ${r.statusText || ''}`.trim() + (body ? ` — ${body.slice(0, 200)}` : ''), r.status, path);
+  }
+  if (r.status === 204) return null;
+  const ct = r.headers.get('content-type') || '';
   return ct.includes('application/json') ? r.json() : r.text();
 }
+
+function reportError(prefix, err) {
+  const msg = err instanceof ApiError ? err.message : (err.message || String(err));
+  notify(`${prefix}: ${msg}`, 'error');
+  state.errors.push({ at: Date.now(), prefix, msg });
+  if (state.errors.length > 50) state.errors.shift();
+}
+
+/* ============================================================================
+   Util
+   ============================================================================ */
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function arnEnc(a) { return encodeURIComponent(a); }
 function shortArn(a) { return (a || '').split('/').pop() || ''; }
-function toast(msg, ms) {
-  const el = document.createElement('div');
-  el.className = 'toast'; el.textContent = msg;
-  document.getElementById('toast-container').appendChild(el);
-  setTimeout(() => el.classList.add('fade'), (ms || 1800));
-  setTimeout(() => el.remove(), (ms || 1800) + 350);
-}
 async function copy(text) {
-  try { await navigator.clipboard.writeText(text); toast('Copied'); }
-  catch { toast('Copy failed'); }
+  try { await navigator.clipboard.writeText(text); notify('Copied to clipboard', 'success'); }
+  catch { notify('Copy failed — clipboard API unavailable', 'error'); }
 }
 function setStatus(s) { document.getElementById('status-line').textContent = s; }
 
-// --- tabs ---
+/* ============================================================================
+   State (single source of truth)
+   ============================================================================ */
+const state = {
+  channels: new Map(),     // arn -> channel
+  producers: [],
+  selectedArn: null,
+  polling: false,
+  errors: [],
+  search: '',
+  statusFilter: 'all',
+};
+
+function dispatchChannels(list) {
+  const seen = new Set();
+  list.forEach(ch => { state.channels.set(ch.arn, Object.assign(state.channels.get(ch.arn) || {}, ch, { _optimistic: false })); seen.add(ch.arn); });
+  // Drop channels that the server no longer reports (unless they're optimistic)
+  for (const arn of [...state.channels.keys()]) {
+    if (!seen.has(arn) && !state.channels.get(arn)._optimistic) state.channels.delete(arn);
+  }
+}
+
+/* ============================================================================
+   Confirmation modal
+   ============================================================================ */
+function confirmAction({ title = 'Are you sure?', body = '', confirmText = 'Confirm', destructive = true }) {
+  return new Promise(resolve => {
+    document.getElementById('confirm-title').textContent = title;
+    document.getElementById('confirm-body').textContent = body;
+    const okBtn = document.getElementById('confirm-ok');
+    okBtn.textContent = confirmText;
+    okBtn.className = 'btn ' + (destructive ? 'danger' : 'primary');
+    const bg = document.getElementById('confirm-bg');
+    bg.classList.add('show');
+    okBtn.focus();
+    const cleanup = (val) => {
+      bg.classList.remove('show');
+      okBtn.removeEventListener('click', onOk);
+      document.getElementById('confirm-cancel').removeEventListener('click', onCancel);
+      bg.removeEventListener('click', onBg);
+      document.removeEventListener('keydown', onKey);
+      resolve(val);
+    };
+    const onOk = () => cleanup(true);
+    const onCancel = () => cleanup(false);
+    const onBg = (e) => { if (e.target.id === 'confirm-bg') cleanup(false); };
+    const onKey = (e) => { if (e.key === 'Escape') cleanup(false); else if (e.key === 'Enter') cleanup(true); };
+    okBtn.addEventListener('click', onOk);
+    document.getElementById('confirm-cancel').addEventListener('click', onCancel);
+    bg.addEventListener('click', onBg);
+    document.addEventListener('keydown', onKey);
+  });
+}
+
+/* ============================================================================
+   Tabs
+   ============================================================================ */
 let currentTab = 'channels';
 document.querySelectorAll('nav button').forEach(b => {
-  b.addEventListener('click', () => {
-    currentTab = b.dataset.tab;
-    document.querySelectorAll('nav button').forEach(x => x.classList.toggle('active', x === b));
-    document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.id === 'tab-' + currentTab));
-    if (currentTab === 'mesh') refreshMesh();
-  });
+  b.addEventListener('click', () => switchTab(b.dataset.tab));
 });
+function switchTab(name) {
+  currentTab = name;
+  document.querySelectorAll('nav button').forEach(x => x.classList.toggle('active', x.dataset.tab === name));
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.id === 'tab-' + name));
+  if (name === 'mesh') refreshMesh();
+}
 
-// --- channels list ---
-let channelsCache = [];
-let producersCache = []; // local-pod producers (best-effort, for live indicator)
-let pollChannels = null;
+/* ============================================================================
+   Channels
+   ============================================================================ */
+function producersForArn(arn) {
+  return state.producers.filter(p => p.roomId === arn);
+}
+function channelStatus(ch) {
+  if (ch._error) return 'error';
+  if (ch._optimistic) return 'pending';
+  return producersForArn(ch.arn).length > 0 ? 'live' : 'idle';
+}
 
-async function refreshChannels() {
+function filteredChannels() {
+  const q = state.search.trim().toLowerCase();
+  const f = state.statusFilter;
+  return [...state.channels.values()].filter(ch => {
+    if (q) {
+      const hay = `${ch.name || ''} ${ch.arn || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    if (f !== 'all') {
+      const s = channelStatus(ch);
+      if (f === 'live' && s !== 'live') return false;
+      if (f === 'idle' && (s === 'live' || s === 'pending')) return false;
+    }
+    return true;
+  });
+}
+
+async function refreshChannels(showSkeleton = false) {
+  if (showSkeleton && state.channels.size === 0) renderSkeletonRows();
+  state.polling = true;
   try {
     const [chs, prods] = await Promise.all([
       api('/api/channels'),
       api('/api/producers').catch(() => [])
     ]);
-    channelsCache = chs || [];
-    producersCache = prods || [];
-    setStatus(`${channelsCache.length} channel(s) — last poll ${new Date().toLocaleTimeString()}`);
+    dispatchChannels(chs || []);
+    state.producers = prods || [];
+    setStatus(`${state.channels.size} channel(s) — last poll ${new Date().toLocaleTimeString()}`);
     renderChannels();
   } catch (e) {
     setStatus('error: ' + e.message);
-    if (String(e.message).startsWith('401')) {
-      clearToken(); getToken(); refreshChannels();
+    if (e.status === 401) {
+      clearToken(); getToken(); return refreshChannels();
     }
+    reportError('Refresh failed', e);
+  } finally {
+    state.polling = false;
   }
 }
 
-function producersForArn(arn) {
-  // /api/producers exposes roomId === arn (channels resource uses arn as roomId).
-  return producersCache.filter(p => p.roomId === arn);
+function renderSkeletonRows() {
+  const area = document.getElementById('channels-area');
+  const rows = Array.from({ length: 3 }, () => `
+    <tr>
+      <td><div class="skeleton" style="width:80px;height:45px"></div></td>
+      <td><div class="skeleton" style="width:160px;height:14px"></div><div class="skeleton" style="width:200px;height:11px;margin-top:4px"></div></td>
+      <td><div class="skeleton" style="width:60px;height:14px"></div></td>
+      <td><div class="skeleton" style="width:90px;height:14px"></div></td>
+      <td><div class="skeleton" style="width:80px;height:14px"></div></td>
+      <td><div class="skeleton" style="width:80px;height:14px"></div></td>
+      <td><div class="skeleton" style="width:160px;height:22px"></div></td>
+    </tr>`).join('');
+  area.innerHTML = `<table class="channels-table"><thead><tr>
+    <th>Preview</th><th>Name / ARN</th><th>Status</th><th>Stream Key</th>
+    <th>Ingest</th><th>Playback</th><th>Actions</th>
+  </tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function statusBadge(s, count) {
+  if (s === 'live')    return `<span class="dot live"></span>live${count != null ? ` <span class="muted">(${count})</span>` : ''}`;
+  if (s === 'error')   return `<span class="dot error"></span>error`;
+  if (s === 'pending') return `<span class="dot warn"></span><span class="spinner"></span> pending`;
+  return `<span class="dot idle"></span>idle`;
+}
+
+function renderChannelRow(ch, ts) {
+  const prods = producersForArn(ch.arn);
+  const haveKey = !!getKey(ch.arn);
+  const s = channelStatus(ch);
+  const optClass = ch._optimistic ? ' class="optimistic"' : '';
+  return `
+    <tr data-arn="${esc(ch.arn)}"${optClass}>
+      <td>
+        ${ch._optimistic
+          ? '<div class="thumb empty">pending</div>'
+          : `<img class="thumb" src="/api/channels/${arnEnc(ch.arn)}/thumbnail.jpg?t=${ts}"
+                 onerror="this.style.display='none'; this.nextElementSibling.style.display='inline-block'">
+             <span class="thumb empty" style="display:none">no preview</span>`}
+      </td>
+      <td><strong>${esc(ch.name)}</strong><br><span class="muted mono">${esc(shortArn(ch.arn))}</span></td>
+      <td>${statusBadge(s, s === 'live' ? prods.length : null)}</td>
+      <td>${haveKey ? `<code class="copy" data-copy="${esc(getKey(ch.arn))}">sk_&bull;&bull;&bull;${esc(getKey(ch.arn).slice(-6))}</code>` : '<span class="muted">unknown</span>'}</td>
+      <td>${ch.ingestEndpoint ? `<span class="muted mono copy" data-copy="${esc(ch.ingestEndpoint)}" title="${esc(ch.ingestEndpoint)}">ingest URL</span>` : '<span class="muted">&mdash;</span>'}</td>
+      <td>${ch.playbackUrl ? `<span class="muted mono copy" data-copy="${esc(ch.playbackUrl)}" title="${esc(ch.playbackUrl)}">playback URL</span>` : '<span class="muted">&mdash;</span>'}</td>
+      <td>
+        <div class="btn-row">
+          <button class="btn" data-act="open" ${ch._optimistic ? 'disabled' : ''}>Configure</button>
+          <button class="btn" data-act="rotate" ${ch._optimistic ? 'disabled' : ''}>Rotate Key</button>
+          <button class="btn danger" data-act="delete">Delete</button>
+        </div>
+      </td>
+    </tr>`;
+}
+
+function renderChannelCard(ch) {
+  const prods = producersForArn(ch.arn);
+  const s = channelStatus(ch);
+  return `
+    <div class="mobile-card" data-arn="${esc(ch.arn)}">
+      <div class="row"><strong>${esc(ch.name)}</strong>${statusBadge(s, s === 'live' ? prods.length : null)}</div>
+      <div class="row"><span class="label mono">${esc(shortArn(ch.arn))}</span></div>
+      <div class="btn-row">
+        <button class="btn" data-act="open" ${ch._optimistic ? 'disabled' : ''}>Configure</button>
+        <button class="btn" data-act="rotate" ${ch._optimistic ? 'disabled' : ''}>Rotate</button>
+        <button class="btn danger" data-act="delete">Delete</button>
+      </div>
+    </div>`;
 }
 
 function renderChannels() {
   const area = document.getElementById('channels-area');
-  document.getElementById('channel-count').textContent = `${channelsCache.length} channel(s)`;
-  if (!channelsCache.length) {
-    area.innerHTML = '<div class="empty-state">No channels yet. Click "+ New Channel" to create one.</div>';
+  const total = state.channels.size;
+  const list = filteredChannels();
+  document.getElementById('channel-count').textContent = total === list.length
+    ? `${total} channel(s)`
+    : `${list.length} of ${total} channel(s)`;
+
+  if (total === 0) {
+    area.innerHTML = `
+      <div class="empty-state">
+        <h3>No channels yet</h3>
+        <p>Click "+ New Channel" to create one and get an ingest URL + stream key.</p>
+        <button class="btn primary" id="empty-cta">+ New Channel</button>
+      </div>`;
+    document.getElementById('empty-cta').addEventListener('click', () => {
+      document.getElementById('new-channel-name').focus();
+    });
     return;
   }
+
+  if (list.length === 0) {
+    area.innerHTML = `
+      <div class="empty-state">
+        <h3>No matches</h3>
+        <p>No channels match the current search/filter.</p>
+        <button class="btn" id="clear-filters">Clear filters</button>
+      </div>`;
+    document.getElementById('clear-filters').addEventListener('click', () => {
+      state.search = ''; state.statusFilter = 'all';
+      document.getElementById('search-box').value = '';
+      document.getElementById('status-filter').value = 'all';
+      renderChannels();
+    });
+    return;
+  }
+
   const ts = Date.now();
-  const rows = channelsCache.map(ch => {
-    const prods = producersForArn(ch.arn);
-    const isLive = prods.length > 0;
-    const haveKey = !!getKey(ch.arn);
-    return `
-      <tr data-arn="${esc(ch.arn)}">
-        <td>
-          <img class="thumb" src="/api/channels/${arnEnc(ch.arn)}/thumbnail.jpg?t=${ts}"
-               onerror="this.style.display='none'; this.nextElementSibling.style.display='inline-block'">
-          <span class="thumb empty" style="display:none">no preview</span>
-        </td>
-        <td><strong>${esc(ch.name)}</strong><br><span class="muted mono">${esc(shortArn(ch.arn))}</span></td>
-        <td><span class="dot ${isLive ? 'live' : 'idle'}"></span>${isLive ? 'live' : 'idle'}<br><span class="muted">${prods.length} producer(s)</span></td>
-        <td>${haveKey ? `<code class="copy" data-copy="${esc(getKey(ch.arn))}">sk_•••${esc(getKey(ch.arn).slice(-6))}</code>` : '<span class="muted">unknown</span>'}</td>
-        <td><span class="muted mono copy" data-copy="${esc(ch.ingestEndpoint)}" title="${esc(ch.ingestEndpoint)}">ingest URL</span></td>
-        <td><span class="muted mono copy" data-copy="${esc(ch.playbackUrl)}" title="${esc(ch.playbackUrl)}">playback URL</span></td>
-        <td>
-          <div class="btn-row">
-            <button class="btn" data-act="open">Configure</button>
-            <button class="btn" data-act="rotate">Rotate Key</button>
-            <button class="btn danger" data-act="delete">Delete</button>
-          </div>
-        </td>
-      </tr>`;
-  }).join('');
+  const rows = list.map(ch => renderChannelRow(ch, ts)).join('');
+  const cards = list.map(renderChannelCard).join('');
   area.innerHTML = `
-    <table>
+    <table class="channels-table">
       <thead><tr>
         <th>Preview</th><th>Name / ARN</th><th>Status</th><th>Stream Key</th>
         <th>Ingest</th><th>Playback</th><th>Actions</th>
       </tr></thead>
       <tbody>${rows}</tbody>
-    </table>`;
+    </table>
+    <div class="mobile-cards">${cards}</div>`;
 
   area.querySelectorAll('[data-copy]').forEach(el => el.addEventListener('click', () => copy(el.dataset.copy)));
-  area.querySelectorAll('tbody tr').forEach(tr => {
-    const arn = tr.dataset.arn;
-    tr.querySelectorAll('button[data-act]').forEach(btn => {
+  area.querySelectorAll('[data-arn]').forEach(container => {
+    const arn = container.dataset.arn;
+    container.querySelectorAll('button[data-act]').forEach(btn => {
       btn.addEventListener('click', e => {
         e.stopPropagation();
         const act = btn.dataset.act;
         if (act === 'open') openChannelModal(arn);
-        else if (act === 'rotate') rotateKey(arn);
-        else if (act === 'delete') deleteChannel(arn);
+        else if (act === 'rotate') rotateKey(arn, btn);
+        else if (act === 'delete') deleteChannel(arn, btn);
       });
     });
   });
 }
 
+/* ----- New channel form validation ----- */
+const newNameInput = document.getElementById('new-channel-name');
+const newBtn = document.getElementById('new-channel-btn');
+const newErr = document.getElementById('new-channel-error');
+function validateNewChannel() {
+  const v = newNameInput.value.trim();
+  // Empty name is allowed (server generates one), but if non-empty enforce limits.
+  if (v.length > 0 && v.length < 1) { newErr.textContent = 'Name too short'; newBtn.disabled = true; return false; }
+  if (/[\s/\\]/.test(v) && v.length > 0) {
+    // Don't actually block — names can contain spaces — just warn on slashes.
+  }
+  newErr.textContent = ''; newBtn.disabled = false; return true;
+}
+newNameInput.addEventListener('input', validateNewChannel);
+
 async function createChannel() {
-  const name = document.getElementById('new-channel-name').value.trim();
+  if (!validateNewChannel()) return;
+  const name = newNameInput.value.trim();
+  const tempArn = `__pending__/${Date.now()}`;
+  // Optimistic insert
+  state.channels.set(tempArn, { arn: tempArn, name: name || 'new channel…', _optimistic: true });
+  renderChannels();
+  setLoading(newBtn, true);
   try {
     const ch = await api('/api/channels', { method: 'POST', body: { name: name || undefined } });
+    state.channels.delete(tempArn);
     if (ch.streamKey) saveKey(ch.arn, ch.streamKey);
-    document.getElementById('new-channel-name').value = '';
-    toast('Channel created');
+    state.channels.set(ch.arn, Object.assign({}, ch, { _optimistic: false }));
+    newNameInput.value = '';
+    notify(`Channel "${ch.name}" created`, 'success');
+    renderChannels();
+    // Refresh in background to pull fresh producer list
     refreshChannels();
-  } catch (e) { alert('Create failed: ' + e.message); }
+  } catch (e) {
+    state.channels.delete(tempArn);
+    renderChannels();
+    reportError('Create channel failed', e);
+  } finally {
+    setLoading(newBtn, false);
+  }
 }
 
-async function rotateKey(arn) {
-  if (!confirm('Rotate stream key? Existing publishers will be disconnected.')) return;
+async function rotateKey(arn, btn) {
+  const ok = await confirmAction({
+    title: 'Rotate stream key?',
+    body: `Existing publishers using the old key for "${state.channels.get(arn)?.name || shortArn(arn)}" will be disconnected immediately.`,
+    confirmText: 'Rotate Key',
+    destructive: true,
+  });
+  if (!ok) return;
+  setLoading(btn, true);
   try {
     const ch = await api(`/api/channels/${arnEnc(arn)}/keys/rotate`, { method: 'POST' });
     if (ch.streamKey) saveKey(arn, ch.streamKey);
-    toast('Key rotated');
+    notify('Stream key rotated', 'success');
+    renderChannels();
     refreshChannels();
-  } catch (e) { alert('Rotate failed: ' + e.message); }
+  } catch (e) {
+    reportError('Rotate failed', e);
+  } finally {
+    setLoading(btn, false);
+  }
 }
 
-async function deleteChannel(arn) {
-  if (!confirm(`Delete channel ${shortArn(arn)}?`)) return;
+async function deleteChannel(arn, btn) {
+  const ch = state.channels.get(arn);
+  const ok = await confirmAction({
+    title: 'Delete channel?',
+    body: `"${ch?.name || shortArn(arn)}" and any active publishers will be terminated. This cannot be undone.`,
+    confirmText: 'Delete',
+    destructive: true,
+  });
+  if (!ok) return;
+  // Optimistic remove
+  const snapshot = ch;
+  state.channels.delete(arn);
+  renderChannels();
+  setLoading(btn, true);
   try {
     await api(`/api/channels/${arnEnc(arn)}`, { method: 'DELETE' });
     deleteKey(arn);
-    toast('Deleted');
-    refreshChannels();
-  } catch (e) { alert('Delete failed: ' + e.message); }
+    notify('Channel deleted', 'success');
+  } catch (e) {
+    // Rollback
+    if (snapshot) state.channels.set(arn, snapshot);
+    renderChannels();
+    reportError('Delete failed', e);
+  } finally {
+    setLoading(btn, false);
+  }
 }
 
-// --- channel detail modal ---
+/* ============================================================================
+   Channel detail modal
+   ============================================================================ */
 let modalArn = null;
 let modalPoll = null;
 
 async function openChannelModal(arn) {
   modalArn = arn;
+  state.selectedArn = arn;
   document.getElementById('modal-bg').classList.add('show');
+  document.getElementById('modal').innerHTML = `
+    <button class="close" id="m-close">&times;</button>
+    <h2>Loading&hellip;</h2>
+    <div class="skeleton" style="width:60%;height:14px;margin-top:6px"></div>
+    <div class="skeleton" style="width:80%;height:14px;margin-top:8px"></div>
+    <div class="skeleton" style="width:40%;height:14px;margin-top:8px"></div>`;
+  document.getElementById('m-close').addEventListener('click', closeModal);
   await renderModal();
   if (modalPoll) clearInterval(modalPoll);
-  modalPoll = setInterval(renderModal, 2000);
+  modalPoll = setInterval(renderModal, 2500);
 }
 function closeModal() {
   modalArn = null;
+  state.selectedArn = null;
   if (modalPoll) { clearInterval(modalPoll); modalPoll = null; }
   document.getElementById('modal-bg').classList.remove('show');
+}
+
+function isHttpUrl(u) {
+  return /^https?:\/\/\S+/i.test((u || '').trim());
 }
 
 async function renderModal() {
@@ -370,8 +855,9 @@ async function renderModal() {
     ]);
   } catch (e) {
     document.getElementById('modal').innerHTML =
-      `<button class="close" onclick="window.__closeModal()">×</button>
-       <h2>Channel</h2><p class="muted">Failed to load: ${esc(e.message)}</p>`;
+      `<button class="close" id="m-close">&times;</button>
+       <h2>Channel</h2><p class="error-text">Failed to load: ${esc(e.message)}</p>`;
+    document.getElementById('m-close').addEventListener('click', closeModal);
     return;
   }
   const prods = producersForArn(arn);
@@ -381,8 +867,8 @@ async function renderModal() {
   const s3 = rec.s3 || { bucket: '', region: '' };
 
   document.getElementById('modal').innerHTML = `
-    <button class="close" id="m-close">×</button>
-    <h2>${esc(ch.name)}</h2>
+    <button class="close" id="m-close">&times;</button>
+    <h2>${esc(ch.name)} ${prods.length ? '<span class="tag green">live</span>' : '<span class="tag">idle</span>'}</h2>
     <div class="muted mono" style="margin-bottom: 8px">${esc(ch.arn)}</div>
 
     <h3>Stream Keys</h3>
@@ -398,9 +884,12 @@ async function renderModal() {
     <h3>Webhook</h3>
     <div class="kv">
       <label>URL</label>
-      <div class="field-row">
-        <input id="m-webhook" value="${esc(ch.webhookUrl || '')}" placeholder="https://example.com/hook" />
-        <button class="btn primary" id="m-save-webhook">Save</button>
+      <div>
+        <div class="field-row">
+          <input id="m-webhook" value="${esc(ch.webhookUrl || '')}" placeholder="https://example.com/hook" />
+          <button class="btn primary" id="m-save-webhook" disabled>Save</button>
+        </div>
+        <div class="error-text" id="m-webhook-err"></div>
       </div>
     </div>
 
@@ -418,7 +907,10 @@ async function renderModal() {
       <label>S3 region</label>
       <input id="m-rec-region" value="${esc(s3.region)}" placeholder="us-east-1" />
       <label></label>
-      <div><button class="btn primary" id="m-save-rec">Save Recording Config</button></div>
+      <div>
+        <button class="btn primary" id="m-save-rec">Save Recording Config</button>
+        <div class="error-text" id="m-rec-err"></div>
+      </div>
     </div>
 
     <h3>Thumbnail Config</h3>
@@ -427,31 +919,33 @@ async function renderModal() {
       <div><input type="checkbox" id="m-thumb-enabled" ${thumb.enabled !== false ? 'checked' : ''}></div>
       <label>Interval (seconds)</label>
       <div class="field-row">
-        <input id="m-thumb-interval" type="number" min="1" value="${esc(thumb.intervalSeconds || 10)}" />
+        <input id="m-thumb-interval" type="number" min="1" max="3600" value="${esc(thumb.intervalSeconds || 10)}" />
         <button class="btn primary" id="m-save-thumb">Save</button>
       </div>
     </div>
 
     <h3>Live Producers (${prods.length})</h3>
     <div class="list">
-      ${prods.length === 0 ? '<div class="list-empty">no active producers on this pod</div>' :
-        prods.map(p => `<div class="list-item">
-          <div><span class="tag green">${esc(p.kind)}</span> <code>${esc(p.id)}</code></div>
-          <div class="muted">participant: ${esc(p.participantId)} · node: ${esc(p.nodeId)}</div>
-        </div>`).join('')}
+      ${prods.length === 0
+        ? '<div class="list-empty">No active producers on this pod yet — start publishing from the Studio page or your encoder.</div>'
+        : prods.map(p => `<div class="list-item">
+            <div><span class="tag green">${esc(p.kind)}</span> <code>${esc(p.id)}</code></div>
+            <div class="muted">participant: ${esc(p.participantId)} · node: ${esc(p.nodeId)}</div>
+          </div>`).join('')}
     </div>
 
     <h3>Active Taps (${taps.length})</h3>
     <div class="list">
-      ${taps.length === 0 ? '<div class="list-empty">no active taps</div>' :
-        taps.map(t => `<div class="list-item">
-          <div>
-            <code>${esc(t.id || t.tapId || '')}</code>
-            <span class="tag">${esc((t.destination && t.destination.type) || '?')}</span>
-            <span class="muted mono">${esc((t.destination && (t.destination.target || t.destination.url)) || '')}</span>
-          </div>
-          <button class="btn danger" data-tap-del="${esc(t.id || t.tapId)}">Delete</button>
-        </div>`).join('')}
+      ${taps.length === 0
+        ? '<div class="list-empty">No active taps. Add one below to forward this channel to RTP / WHIP / a webhook.</div>'
+        : taps.map(t => `<div class="list-item">
+            <div>
+              <code>${esc(t.id || t.tapId || '')}</code>
+              <span class="tag">${esc((t.destination && t.destination.type) || '?')}</span>
+              <span class="muted mono">${esc((t.destination && (t.destination.target || t.destination.url)) || '')}</span>
+            </div>
+            <button class="btn danger" data-tap-del="${esc(t.id || t.tapId)}">Delete</button>
+          </div>`).join('')}
     </div>
 
     <h3>Add Tap</h3>
@@ -463,164 +957,267 @@ async function renderModal() {
         <option value="whip">whip</option>
       </select>
       <label>Target / URL</label>
-      <div class="field-row">
-        <input id="m-tap-target" placeholder="host:port  or  https://..." />
-        <button class="btn primary" id="m-add-tap">Add Tap</button>
+      <div>
+        <div class="field-row">
+          <input id="m-tap-target" placeholder="host:port  or  https://..." />
+          <button class="btn primary" id="m-add-tap" disabled>Add Tap</button>
+        </div>
+        <div class="error-text" id="m-tap-err"></div>
       </div>
     </div>
 
     <h3>Recordings (${recs.length})</h3>
     <div class="list">
-      ${recs.length === 0 ? '<div class="list-empty">no past recordings</div>' :
-        recs.map(r => {
-          const url = r.url || r.path || r.location || '';
-          const id = r.id || r.recordingId || (url.split('/').pop() || '');
-          return `<div class="list-item">
-            <div><code>${esc(id)}</code> <span class="muted">${esc(r.startedAt || r.createdAt || '')}</span></div>
-            <div class="btn-row">
-              ${url ? `<a class="btn" href="${esc(url)}" target="_blank">Open</a>` : ''}
-              ${url ? `<a class="btn" href="${esc(url)}" download>Download</a>` : ''}
-            </div>
-          </div>`;
-        }).join('')}
+      ${recs.length === 0
+        ? '<div class="list-empty">No past recordings. Enable recording above to start capturing.</div>'
+        : recs.map(r => {
+            const url = r.url || r.path || r.location || '';
+            const id = r.id || r.recordingId || (url.split('/').pop() || '');
+            return `<div class="list-item">
+              <div><code>${esc(id)}</code> <span class="muted">${esc(r.startedAt || r.createdAt || '')}</span></div>
+              <div class="btn-row">
+                ${url ? `<a class="btn" href="${esc(url)}" target="_blank">Open</a>` : ''}
+                ${url ? `<a class="btn" href="${esc(url)}" download>Download</a>` : ''}
+              </div>
+            </div>`;
+          }).join('')}
     </div>
   `;
 
   document.getElementById('m-close').addEventListener('click', closeModal);
   if (haveKey) document.getElementById('m-copy-key').addEventListener('click', () => copy(getKey(arn)));
-  document.getElementById('m-rotate').addEventListener('click', () => rotateKey(arn).then(renderModal));
-  document.getElementById('m-save-webhook').addEventListener('click', async () => {
+
+  document.getElementById('m-rotate').addEventListener('click', e => rotateKey(arn, e.currentTarget).then(() => renderModal()));
+
+  /* webhook validation */
+  const webhookInput = document.getElementById('m-webhook');
+  const webhookBtn = document.getElementById('m-save-webhook');
+  const webhookErr = document.getElementById('m-webhook-err');
+  function validateWebhook() {
+    const v = webhookInput.value.trim();
+    if (v.length === 0) { webhookErr.textContent = ''; webhookInput.classList.remove('invalid'); webhookBtn.disabled = false; return true; }
+    if (!isHttpUrl(v)) { webhookErr.textContent = 'Must be http(s):// URL'; webhookInput.classList.add('invalid'); webhookBtn.disabled = true; return false; }
+    webhookErr.textContent = ''; webhookInput.classList.remove('invalid'); webhookBtn.disabled = false; return true;
+  }
+  webhookInput.addEventListener('input', validateWebhook);
+  validateWebhook();
+
+  webhookBtn.addEventListener('click', async (e) => {
+    if (!validateWebhook()) return;
+    setLoading(e.currentTarget, true);
     try {
-      await fetch(`/api/channels/${arnEnc(arn)}/webhook`, {
-        method: 'PUT', headers: streamKeyHeaders(arn),
-        body: JSON.stringify({ url: document.getElementById('m-webhook').value })
-      }).then(checkOk);
-      toast('Webhook saved');
-    } catch (e) { alert('Save failed: ' + e.message); }
+      await streamKeyApi(arn, `/api/channels/${arnEnc(arn)}/webhook`, {
+        method: 'PUT', body: { url: webhookInput.value.trim() }
+      });
+      notify('Webhook saved', 'success');
+    } catch (err) { reportError('Save webhook', err); }
+    finally { setLoading(e.currentTarget, false); }
   });
-  document.getElementById('m-save-rec').addEventListener('click', async () => {
+
+  document.getElementById('m-save-rec').addEventListener('click', async (e) => {
+    const dest = document.getElementById('m-rec-dest').value;
+    const recErr = document.getElementById('m-rec-err');
+    recErr.textContent = '';
+    const body = {
+      enabled: document.getElementById('m-rec-enabled').checked,
+      destination: dest
+    };
+    if (dest === 's3') {
+      const bucket = document.getElementById('m-rec-bucket').value.trim();
+      const region = document.getElementById('m-rec-region').value.trim();
+      if (!bucket || !region) { recErr.textContent = 'S3 destination requires bucket and region'; return; }
+      body.s3 = { bucket, region };
+    }
+    setLoading(e.currentTarget, true);
     try {
-      const dest = document.getElementById('m-rec-dest').value;
-      const body = {
-        enabled: document.getElementById('m-rec-enabled').checked,
-        destination: dest
-      };
-      if (dest === 's3') {
-        body.s3 = {
-          bucket: document.getElementById('m-rec-bucket').value,
-          region: document.getElementById('m-rec-region').value
-        };
-      }
-      await fetch(`/api/channels/${arnEnc(arn)}/recording-config`, {
-        method: 'PUT', headers: streamKeyHeaders(arn), body: JSON.stringify(body)
-      }).then(checkOk);
-      toast('Recording config saved');
-    } catch (e) { alert('Save failed: ' + e.message); }
+      await streamKeyApi(arn, `/api/channels/${arnEnc(arn)}/recording-config`, {
+        method: 'PUT', body
+      });
+      notify('Recording config saved', 'success');
+    } catch (err) { reportError('Save recording config', err); }
+    finally { setLoading(e.currentTarget, false); }
   });
-  document.getElementById('m-save-thumb').addEventListener('click', async () => {
+
+  document.getElementById('m-save-thumb').addEventListener('click', async (e) => {
+    const interval = parseInt(document.getElementById('m-thumb-interval').value, 10) || 10;
+    setLoading(e.currentTarget, true);
     try {
-      await fetch(`/api/channels/${arnEnc(arn)}/thumbnail-config`, {
-        method: 'PUT', headers: streamKeyHeaders(arn),
-        body: JSON.stringify({
-          enabled: document.getElementById('m-thumb-enabled').checked,
-          intervalSeconds: parseInt(document.getElementById('m-thumb-interval').value, 10) || 10
-        })
-      }).then(checkOk);
-      toast('Thumbnail config saved');
-    } catch (e) { alert('Save failed: ' + e.message); }
+      await streamKeyApi(arn, `/api/channels/${arnEnc(arn)}/thumbnail-config`, {
+        method: 'PUT',
+        body: { enabled: document.getElementById('m-thumb-enabled').checked, intervalSeconds: interval }
+      });
+      notify('Thumbnail config saved', 'success');
+    } catch (err) { reportError('Save thumbnail', err); }
+    finally { setLoading(e.currentTarget, false); }
   });
-  document.getElementById('m-add-tap').addEventListener('click', async () => {
-    const type = document.getElementById('m-tap-type').value;
-    const target = document.getElementById('m-tap-target').value.trim();
-    if (!target) return alert('Target required');
+
+  /* tap form validation */
+  const tapInput = document.getElementById('m-tap-target');
+  const tapBtn = document.getElementById('m-add-tap');
+  const tapType = document.getElementById('m-tap-type');
+  const tapErr = document.getElementById('m-tap-err');
+  function validateTap() {
+    const v = tapInput.value.trim();
+    if (!v) { tapErr.textContent = ''; tapInput.classList.remove('invalid'); tapBtn.disabled = true; return false; }
+    if ((tapType.value === 'webhook-pcm' || tapType.value === 'whip') && !isHttpUrl(v)) {
+      tapErr.textContent = 'webhook-pcm / whip require http(s):// URL';
+      tapInput.classList.add('invalid'); tapBtn.disabled = true; return false;
+    }
+    if (tapType.value === 'rtp' && !/^[\w.-]+:\d+$/.test(v)) {
+      tapErr.textContent = 'rtp requires host:port';
+      tapInput.classList.add('invalid'); tapBtn.disabled = true; return false;
+    }
+    tapErr.textContent = ''; tapInput.classList.remove('invalid'); tapBtn.disabled = false; return true;
+  }
+  tapInput.addEventListener('input', validateTap);
+  tapType.addEventListener('change', validateTap);
+
+  tapBtn.addEventListener('click', async (e) => {
+    if (!validateTap()) return;
+    const type = tapType.value;
+    const target = tapInput.value.trim();
     const dest = (type === 'webhook-pcm' || type === 'whip') ? { type, url: target } : { type, target };
+    setLoading(e.currentTarget, true);
     try {
-      await fetch(`/api/channels/${arnEnc(arn)}/taps`, {
-        method: 'POST', headers: streamKeyHeaders(arn),
-        body: JSON.stringify({ destination: dest })
-      }).then(checkOk);
-      document.getElementById('m-tap-target').value = '';
-      toast('Tap created');
+      await streamKeyApi(arn, `/api/channels/${arnEnc(arn)}/taps`, {
+        method: 'POST', body: { destination: dest }
+      });
+      tapInput.value = '';
+      tapBtn.disabled = true;
+      notify('Tap created', 'success');
       renderModal();
-    } catch (e) { alert('Add tap failed: ' + e.message); }
+    } catch (err) { reportError('Add tap', err); }
+    finally { setLoading(e.currentTarget, false); }
   });
+
   document.querySelectorAll('[data-tap-del]').forEach(btn => {
     btn.addEventListener('click', async () => {
-      if (!confirm('Delete this tap?')) return;
+      const ok = await confirmAction({
+        title: 'Delete tap?',
+        body: 'This stops forwarding to the destination immediately.',
+        confirmText: 'Delete Tap',
+        destructive: true,
+      });
+      if (!ok) return;
+      setLoading(btn, true);
       try {
-        await fetch(`/api/channels/${arnEnc(arn)}/taps/${encodeURIComponent(btn.dataset.tapDel)}`, {
-          method: 'DELETE', headers: streamKeyHeaders(arn)
-        }).then(checkOk);
-        toast('Tap deleted');
+        await streamKeyApi(arn, `/api/channels/${arnEnc(arn)}/taps/${encodeURIComponent(btn.dataset.tapDel)}`, {
+          method: 'DELETE'
+        });
+        notify('Tap deleted', 'success');
         renderModal();
-      } catch (e) { alert('Delete failed: ' + e.message); }
+      } catch (err) { reportError('Delete tap', err); }
+      finally { setLoading(btn, false); }
     });
   });
 }
 
-async function checkOk(r) {
-  if (!r.ok) throw new Error(`${r.status}: ${await r.text()}`);
-  return r;
-}
-
-window.__closeModal = closeModal;
 document.getElementById('modal-bg').addEventListener('click', e => {
   if (e.target.id === 'modal-bg') closeModal();
 });
 
-// --- mesh tab ---
-let pollMesh = null;
+/* ============================================================================
+   Mesh tab
+   ============================================================================ */
 async function refreshMesh() {
   const area = document.getElementById('mesh-area');
   let nodes = [];
-  try { nodes = await api('/api/nodes'); } catch (e) {
-    area.innerHTML = `<div class="empty-state">Failed to discover nodes: ${esc(e.message)}</div>`;
+  try { nodes = await api('/api/nodes'); }
+  catch (e) {
+    area.innerHTML = `<div class="empty-state"><h3>Discovery failed</h3><p>${esc(e.message)}</p></div>`;
     return;
   }
   if (!nodes.length) {
-    area.innerHTML = '<div class="empty-state">No SFU nodes discovered.</div>';
+    area.innerHTML = '<div class="empty-state"><h3>No SFU nodes discovered</h3><p>Cluster may still be starting up.</p></div>';
     return;
   }
-  // Each node card pulls its own /api/health and /api/mesh/pipe/producers.
-  // Browser likely can't reach pod IPs directly, so we go through this pod's /api proxy
-  // for the local node and best-effort for the rest (will show "unreachable" if not).
   const cards = await Promise.all(nodes.map(async n => {
     const id = n.id || n.nodeId || 'unknown';
     const host = n.host || n.address || 'unknown';
     const port = n.port || 3001;
     const base = (host === 'localhost' || host === '127.0.0.1') ? '' : `http://${host}:${port}`;
-    let health = null, pipes = null, err = null;
+    let health = null, pipes = null;
     try {
       const [h, p] = await Promise.all([
         fetch(base + '/api/health').then(r => r.ok ? r.json() : null).catch(() => null),
         fetch(base + '/api/mesh/pipe/producers').then(r => r.ok ? r.json() : null).catch(() => null)
       ]);
       health = h; pipes = p;
-    } catch (e) { err = e.message; }
+    } catch (_) {}
     const t = (health && health.transports) || {};
     const pipeCount = Array.isArray(pipes) ? pipes.length : (pipes && pipes.producers ? pipes.producers.length : 0);
     return `<div class="card">
       <h4>${esc(id)} <span class="tag ${health ? 'green' : 'yellow'}">${health ? 'up' : 'unreachable'}</span></h4>
       <div class="muted mono" style="margin-bottom:6px">${esc(host)}:${esc(port)}</div>
-      <div class="stat"><span>producers</span><span>${esc(t.producers ?? '–')}</span></div>
-      <div class="stat"><span>consumers</span><span>${esc(t.consumers ?? '–')}</span></div>
-      <div class="stat"><span>transports</span><span>${esc(t.transports ?? '–')}</span></div>
+      <div class="stat"><span>producers</span><span>${esc(t.producers ?? '\u2013')}</span></div>
+      <div class="stat"><span>consumers</span><span>${esc(t.consumers ?? '\u2013')}</span></div>
+      <div class="stat"><span>transports</span><span>${esc(t.transports ?? '\u2013')}</span></div>
       <div class="stat"><span>pipe producers</span><span>${esc(pipeCount)}</span></div>
-      <div class="stat"><span>cpu</span><span>${esc(health ? health.cpu : '–')}</span></div>
-      <div class="stat"><span>memory</span><span>${esc(health ? health.memory : '–')}</span></div>
+      <div class="stat"><span>cpu</span><span>${esc(health ? health.cpu : '\u2013')}</span></div>
+      <div class="stat"><span>memory</span><span>${esc(health ? health.memory : '\u2013')}</span></div>
     </div>`;
   }));
   area.innerHTML = cards.join('');
 }
 
-// --- bootstrap ---
-document.getElementById('new-channel').addEventListener('click', createChannel);
-document.getElementById('new-channel-name').addEventListener('keydown', e => { if (e.key === 'Enter') createChannel(); });
+/* ============================================================================
+   Search & filter
+   ============================================================================ */
+const searchBox = document.getElementById('search-box');
+searchBox.addEventListener('input', () => { state.search = searchBox.value; renderChannels(); });
+const statusFilter = document.getElementById('status-filter');
+statusFilter.addEventListener('change', () => { state.statusFilter = statusFilter.value; renderChannels(); });
+
+/* ============================================================================
+   Keyboard shortcuts
+   ============================================================================ */
+let chord = null;
+function isTyping(e) {
+  const tag = (e.target.tagName || '').toLowerCase();
+  return tag === 'input' || tag === 'textarea' || tag === 'select' || e.target.isContentEditable;
+}
+document.addEventListener('keydown', e => {
+  // Esc closes any open modal
+  if (e.key === 'Escape') {
+    if (document.getElementById('modal-bg').classList.contains('show')) { closeModal(); return; }
+    if (document.getElementById('shortcuts-bg').classList.contains('show')) { document.getElementById('shortcuts-bg').classList.remove('show'); return; }
+    if (document.activeElement === searchBox) { searchBox.value = ''; state.search = ''; searchBox.blur(); renderChannels(); return; }
+  }
+  if (isTyping(e)) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+  if (chord === 'g') {
+    chord = null;
+    if (e.key === 'c') { switchTab('channels'); return; }
+    if (e.key === 'm') { switchTab('mesh'); return; }
+    return;
+  }
+  switch (e.key) {
+    case '?': document.getElementById('shortcuts-bg').classList.add('show'); break;
+    case '/': e.preventDefault(); searchBox.focus(); searchBox.select(); break;
+    case 'n': e.preventDefault(); switchTab('channels'); newNameInput.focus(); break;
+    case 't': document.getElementById('theme-toggle').click(); break;
+    case 'g': chord = 'g'; setTimeout(() => { chord = null; }, 1200); break;
+  }
+});
+
+document.getElementById('help-btn').addEventListener('click', () => document.getElementById('shortcuts-bg').classList.add('show'));
+document.getElementById('shortcuts-close').addEventListener('click', () => document.getElementById('shortcuts-bg').classList.remove('show'));
+document.getElementById('shortcuts-bg').addEventListener('click', e => { if (e.target.id === 'shortcuts-bg') e.currentTarget.classList.remove('show'); });
+
+/* ============================================================================
+   Bootstrap
+   ============================================================================ */
+document.getElementById('new-channel-btn').addEventListener('click', createChannel);
+newNameInput.addEventListener('keydown', e => { if (e.key === 'Enter') createChannel(); });
+
+window.addEventListener('error', e => reportError('Uncaught error', e.error || new Error(e.message)));
+window.addEventListener('unhandledrejection', e => reportError('Unhandled promise rejection', e.reason || new Error(String(e.reason))));
 
 getToken();
-refreshChannels();
-pollChannels = setInterval(() => { if (currentTab === 'channels') refreshChannels(); }, 5000);
-pollMesh = setInterval(() => { if (currentTab === 'mesh') refreshMesh(); }, 3000);
+refreshChannels(true);
+setInterval(() => { if (currentTab === 'channels') refreshChannels(); }, 5000);
+setInterval(() => { if (currentTab === 'mesh') refreshMesh(); }, 3000);
 </script>
 </body>
 </html>
