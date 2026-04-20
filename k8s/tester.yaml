@@ -1,0 +1,25 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tester
+  namespace: live-streaming
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tester
+  template:
+    metadata:
+      labels:
+        app: tester
+    spec:
+      containers:
+        - name: tester
+          image: live-streaming/tester
+          imagePullPolicy: IfNotPresent
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "ffmpeg -muxers 2>/dev/null | grep -q whip"]
+            initialDelaySeconds: 3
+            periodSeconds: 3
+            failureThreshold: 20

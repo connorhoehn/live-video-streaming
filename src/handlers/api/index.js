@@ -17,6 +17,16 @@ const consumePipe = require('../../api/pipe-transports/consume');
 const pipeProducePipe = require('../../api/pipe-transports/pipe-produce');
 const cleanupPipe = require('../../api/pipe-transports/cleanup');
 
+const meshHandshake = require('../../api/mesh/handshake');
+const meshProduce = require('../../api/mesh/produce');
+const meshList = require('../../api/mesh/list');
+const meshReset = require('../../api/mesh/reset');
+
+const testIngest = require('../../api/test/ingest');
+const testEgress = require('../../api/test/egress');
+
+const channelsRouter = require('../../api/channels');
+
 const createRoom = require('../../api/rooms/createRoom');
 const joinRoom = require('../../api/rooms/joinRoom');
 const getRoomInfo = require('../../api/rooms/getRoomInfo');
@@ -175,6 +185,19 @@ module.exports = (dependencies) => {
   router.post('/pipe-transports/:transportId/produce', producePipe(dependencies.transportManager));
   router.post('/pipe-transports/:transportId/consume', consumePipe(dependencies));
   router.post('/pipe-transports/:transportId/pipe-produce', pipeProducePipe(dependencies));
+
+  // Mesh pipe coordination (cross-node piping between SFU processes)
+  router.post('/mesh/pipe/handshake', meshHandshake(dependencies));
+  router.post('/mesh/pipe/produce', meshProduce(dependencies));
+  router.post('/mesh/pipe/reset', meshReset(dependencies));
+  router.get('/mesh/pipe/producers', meshList(dependencies));
+
+  // Data-plane test endpoints (PlainTransport ingress/egress for ffmpeg)
+  router.post('/test/ingest', testIngest(dependencies));
+  router.post('/test/egress', testEgress(dependencies));
+
+  // IVS-shaped Channels resource (CRUD + stream keys)
+  router.use('/channels', channelsRouter(dependencies));
 
   // Room management endpoints
   router.get('/rooms', (req, res) => {

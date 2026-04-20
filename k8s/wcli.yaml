@@ -1,0 +1,25 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wcli
+  namespace: live-streaming
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: wcli
+  template:
+    metadata:
+      labels:
+        app: wcli
+    spec:
+      containers:
+        - name: wcli
+          image: live-streaming/wcli
+          imagePullPolicy: IfNotPresent
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "command -v wcli && command -v ffmpeg"]
+            initialDelaySeconds: 3
+            periodSeconds: 3
+            failureThreshold: 20

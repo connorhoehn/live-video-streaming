@@ -145,13 +145,16 @@ exports.makeHttpRequest = (urlOrOptions, bodyOrOptions = {}) => {
       );
     }
 
+    const timeoutMs = (typeof urlOrOptions === 'string')
+      ? (bodyOrOptions.timeout || 0)
+      : (urlOrOptions.timeout || 0);
+
     const req = httpModule.request(requestOptions, (res) => {
       let data = '';
       res.on('data', (chunk) => (data += chunk));
       res.on('end', () => {
 
         try {
-          // Return raw data for compatibility with mesh code
           circuitBreaker.recordSuccess(circuitKey);
           resolve(data);
         } catch (e) {
@@ -161,7 +164,6 @@ exports.makeHttpRequest = (urlOrOptions, bodyOrOptions = {}) => {
       });
     });
 
-    // Request timeout
     req.setTimeout(timeout, () => {
       req.destroy();
       circuitBreaker.recordFailure(circuitKey);

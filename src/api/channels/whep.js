@@ -1,0 +1,106 @@
+// POST /api/channels/:arn/whep   Content-Type: application/sdp
+// Body = SDP offer (recvonly). Returns 201 with SDP answer body and Location header.
+// V1: consumes the first available producer of each kind in the channel.
+// Multi-stream consumption = open multiple WHEP sessions (one per producer).
+
+const sdpTransform = require('sdp-transform');
+const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
+
+function findProducerOfKind(deps, arn, kind) {
+  const room = deps.roomManager.getRoom(arn);
+  if (room) {
+    for (const part of room.participants.values()) {
+      for (const p of part.producers.values()) {
+        if (p.kind === kind) return p.id;
+      }
+    }
+  }
+  // Fallback: piped producers from other nodes (registered in meshPipeManager).
+  if (deps.meshPipeManager) {
+    for (const [id, info] of deps.meshPipeManager.pipedProducers) {
+      if (info.roomId === arn && info.kind === kind) return id;
+    }
+  }
+  return null;
+}
+
+module.exports = (deps) => async (req, res) => {
+  try {
+    const arn = decodeURIComponent(req.params.arn);
+    const ch = await deps.channelStore.get(arn);
+    if (!ch) return res.status(404).type('text/plain').send('channel not found');
+
+    const sdp = req.body;
+    if (typeof sdp !== 'string' || !sdp.includes('v=0')) {
+      return res.status(415).type('text/plain').send('expected application/sdp body');
+    }
+
+    const { parsed, dtlsParameters } = parseOffer(sdp);
+
+    const tInfo = await deps.transportManager.createConsumerTransport({
+      roomId: arn, participantId: `whep-${Date.now()}`
+    });
+    await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
+
+    // For each m-line in the offer, find a matching producer and consume.
+    const consumers = [];
+    const producerSurrogates = []; // shape buildAnswer expects
+    for (const m of parsed.media) {
+      if (m.type !== 'audio' && m.type !== 'video') continue;
+      const producerId = findProducerOfKind(deps, arn, m.type);
+      if (!producerId) {
+        producerSurrogates.push(null);
+        continue;
+      }
+      if (!deps.transportManager.canConsume(tInfo.id, {
+        producerId, rtpCapabilities: deps.router.rtpCapabilities
+      })) {
+        producerSurrogates.push(null);
+        continue;
+      }
+      const c = await deps.transportManager.createConsumer(tInfo.id, {
+        producerId,
+        rtpCapabilities: deps.router.rtpCapabilities,
+        paused: false
+      });
+      consumers.push(c.consumer);
+      // Surrogate "producer-shaped" object so buildAnswer renders the m-line
+      producerSurrogates.push({
+        rtpParameters: {
+          mid: c.consumer.rtpParameters.mid || String(producerSurrogates.length - 1),
+          codecs: c.consumer.rtpParameters.codecs,
+          headerExtensions: c.consumer.rtpParameters.headerExtensions,
+          encodings: c.consumer.rtpParameters.encodings,
+          rtcp: c.consumer.rtpParameters.rtcp
+        }
+      });
+    }
+
+    if (consumers.length === 0) {
+      return res.status(409).type('text/plain').send('no producers available in channel');
+    }
+
+    // Filter parsed offer to only m-lines we answered (drop nulls)
+    const offerForAnswer = {
+      ...parsed,
+      media: parsed.media.filter((_, i) => producerSurrogates[i])
+    };
+    const compactProducers = producerSurrogates.filter(Boolean);
+    // Patch direction in answer to sendonly via post-process below
+    let answerSdp = buildAnswer({
+      transport: tInfo,
+      producers: compactProducers,
+      parsedOffer: offerForAnswer
+    });
+    // sdpUtils marks recvonly (it was built for WHIP); flip to sendonly for WHEP.
+    answerSdp = answerSdp.replace(/a=recvonly/g, 'a=sendonly');
+
+    res.status(201)
+      .set('Content-Type', 'application/sdp')
+      .set('Location', `/api/channels/${encodeURIComponent(arn)}/whep/${tInfo.id}`)
+      .send(answerSdp);
+  } catch (err) {
+    console.error('[WHEP] failed:', err);
+    res.status(500).type('text/plain').send(err.message);
+  }
+};

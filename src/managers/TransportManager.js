@@ -155,12 +155,16 @@ class TransportManager extends EventEmitter {
       });
       
       // Create pipe transport using proper Mediasoup v3 API
+      const listenInfo = {
+        protocol: 'udp',
+        ip: options.listenIp || this.config.listenIps[0].ip,
+        port: options.port
+      };
+      if (options.announcedIp) {
+        listenInfo.announcedAddress = options.announcedIp;
+      }
       const pipeTransportOptions = {
-        listenInfo: {
-          protocol: 'udp',
-          ip: options.listenIp || this.config.listenIps[0].ip,
-          port: options.port
-        },
+        listenInfo,
         enableSctp: options.enableSctp !== undefined ? options.enableSctp : true,
         numSctpStreams: options.numSctpStreams || { OS: 1024, MIS: 1024 },
         enableRtx: options.enableRtx || false,
@@ -189,7 +193,7 @@ class TransportManager extends EventEmitter {
 
       return {
         id: transport.id,
-        ip: transport.tuple.localIp,
+        ip: options.announcedIp || transport.tuple.localIp,
         port: transport.tuple.localPort,
         srtpParameters: transport.srtpParameters,
         transport
@@ -638,20 +642,10 @@ class TransportManager extends EventEmitter {
   canConsume(transportId, { producerId, rtpCapabilities }) {
     const transport = this.getTransport(transportId);
     if (!transport) return false;
-    
-    // Get producer
-    const producer = this.getProducer(producerId);
-    if (!producer) {
-      console.error(`❌ Producer ${producerId} not found for canConsume check`);
-      return false;
-    }
-    
-    // Check if router can consume
+    // Delegate directly to the router — it tracks all producers including
+    // piped ones from MeshPipeManager that aren't in any transport.appData.
     try {
-      return this.router.canConsume({
-        producerId,
-        rtpCapabilities
-      });
+      return this.router.canConsume({ producerId, rtpCapabilities });
     } catch (error) {
       console.error(`❌ Router canConsume failed:`, error);
       return false;

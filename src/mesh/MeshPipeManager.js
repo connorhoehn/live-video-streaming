@@ -1,0 +1,300 @@
+const { makeHttpRequest } = require('../utils/http');
+
+const SCAN_INTERVAL_MS = 3000;
+const MAX_PIPE_FAILURES = 3;
+
+class MeshPipeManager {
+  constructor({ nodeId, router, transportManager, redisMesh, listenIp, announcedIp }) {
+    this.nodeId = nodeId;
+    this.router = router;
+    this.transportManager = transportManager;
+    this.redisMesh = redisMesh;
+    this.listenIp = listenIp || process.env.MESH_LISTEN_IP || '127.0.0.1';
+    this.announcedIp = announcedIp || process.env.MESH_ANNOUNCED_IP || this.listenIp;
+
+    // remoteNodeId -> { localTransportId, remoteHost, remotePort }
+    this.pipes = new Map();
+    // remoteNodeId -> Promise (in-flight handshake dedupe)
+    this.inflight = new Map();
+    // pipedProducerId -> { sourceNodeId, originalProducerId, kind, roomId, participantId }
+    this.pipedProducers = new Map();
+
+    this._scanTimer = null;
+  }
+
+  start() {
+    if (this._scanTimer) return;
+    this._scanTimer = setInterval(() => this._scan().catch(err => {
+      console.error('[MESH] scan error:', err.message);
+    }), SCAN_INTERVAL_MS);
+    this._scan().catch(() => {});
+    // Broadcast aliveness so any peer holding a stale pipe to us drops it.
+    this._broadcastReset().catch(err => {
+      console.error('[MESH] initial reset broadcast failed:', err.message);
+    });
+  }
+
+  async _broadcastReset() {
+    if (!this.redisMesh || !this.redisMesh.connected) return;
+    const nodes = await this.redisMesh.getActiveNodes();
+    for (const remote of nodes) {
+      if (remote.id === this.nodeId) continue;
+      makeHttpRequest({
+        hostname: remote.host,
+        port: remote.port,
+        path: '/api/mesh/pipe/reset',
+        method: 'POST',
+        timeout: 4000,
+        headers: { 'Content-Type': 'application/json' }
+      }, { sourceNodeId: this.nodeId })
+        .catch(err => console.warn(`[MESH] reset broadcast to ${remote.id} failed:`, err.message));
+    }
+  }
+
+  stop() {
+    if (this._scanTimer) {
+      clearInterval(this._scanTimer);
+      this._scanTimer = null;
+    }
+  }
+
+  async _scan() {
+    if (!this.redisMesh || !this.redisMesh.connected) return;
+    const nodes = await this.redisMesh.getActiveNodes();
+    const activeIds = new Set(nodes.map(n => n.id));
+
+    // Evict pipes whose remote is no longer in Redis active set (peer crashed/timed out).
+    for (const remoteId of [...this.pipes.keys()]) {
+      if (!activeIds.has(remoteId)) {
+        this.evictPipe(remoteId, 'peer no longer active in Redis');
+      }
+    }
+
+    for (const remote of nodes) {
+      if (remote.id === this.nodeId) continue;
+      if (this.pipes.has(remote.id)) continue;
+      // Lower-id side initiates; higher-id side waits passively for handshake.
+      if (this.nodeId < remote.id) {
+        this.ensurePipe(remote).catch(err => {
+          console.error(`[MESH] ensurePipe to ${remote.id} failed:`, err.message);
+        });
+      }
+    }
+  }
+
+  ensurePipe(remote) {
+    if (this.pipes.has(remote.id)) return Promise.resolve(this.pipes.get(remote.id));
+    if (this.inflight.has(remote.id)) return this.inflight.get(remote.id);
+
+    const promise = (async () => {
+      const local = await this.transportManager.createPipeTransport({
+        router: this.router,
+        listenIp: this.listenIp,
+        announcedIp: this.announcedIp,
+        enableSrtp: false,
+        sourceNode: this.nodeId,
+        destinationNode: remote.id
+      });
+
+      const responseBody = await makeHttpRequest({
+        hostname: remote.host,
+        port: remote.port,
+        path: '/api/mesh/pipe/handshake',
+        method: 'POST',
+        timeout: 4000,
+        headers: { 'Content-Type': 'application/json' }
+      }, {
+        sourceNodeId: this.nodeId,
+        ip: local.ip,
+        port: local.port,
+        srtpParameters: local.srtpParameters
+      });
+      const remoteSide = JSON.parse(responseBody);
+      if (remoteSide.error) throw new Error(remoteSide.error);
+
+      await this.transportManager.connectPipeTransport(local.id, {
+        ip: remoteSide.ip,
+        port: remoteSide.port,
+        srtpParameters: remoteSide.srtpParameters
+      });
+
+      const pipe = {
+        localTransportId: local.id,
+        remoteHost: remote.host,
+        remotePort: remote.port,
+        failures: 0
+      };
+      this.pipes.set(remote.id, pipe);
+      this._attachLifecycle(local, remote.id);
+      console.log(`[MESH] Pipe established: ${this.nodeId} -> ${remote.id} (transport ${local.id})`);
+      return pipe;
+    })().finally(() => {
+      this.inflight.delete(remote.id);
+    });
+
+    this.inflight.set(remote.id, promise);
+    return promise;
+  }
+
+  /**
+   * Called when a remote node POSTs to /api/mesh/pipe/handshake.
+   * We are the responder: create our local pipe transport, connect to remote.
+   */
+  async handleHandshake({ sourceNodeId, ip, port, srtpParameters }) {
+    if (this.pipes.has(sourceNodeId)) {
+      // Idempotent: return existing local transport info.
+      const existing = this.pipes.get(sourceNodeId);
+      const info = this.transportManager.getPipeTransport(existing.localTransportId);
+      const t = info.transport;
+      return {
+        transportId: t.id,
+        ip: this.announcedIp,
+        port: t.tuple.localPort,
+        srtpParameters: t.srtpParameters
+      };
+    }
+
+    const local = await this.transportManager.createPipeTransport({
+      router: this.router,
+      listenIp: this.listenIp,
+      announcedIp: this.announcedIp,
+      enableSrtp: false,
+      sourceNode: this.nodeId,
+      destinationNode: sourceNodeId
+    });
+
+    await this.transportManager.connectPipeTransport(local.id, { ip, port, srtpParameters });
+
+    this.pipes.set(sourceNodeId, {
+      localTransportId: local.id,
+      remoteHost: null,
+      remotePort: null,
+      failures: 0
+    });
+    this._attachLifecycle(local, sourceNodeId);
+    console.log(`[MESH] Pipe accepted from ${sourceNodeId} (transport ${local.id})`);
+
+    return {
+      transportId: local.id,
+      ip: local.ip,
+      port: local.port,
+      srtpParameters: local.srtpParameters
+    };
+  }
+
+  /**
+   * Source side: consume from the local producer, push it across each pipe,
+   * tell each remote to call pipeTransport.produce on its end.
+   */
+  async fanOutProducer({ producer, roomId, participantId }) {
+    const nodes = (await this.redisMesh.getActiveNodes()).filter(n => n.id !== this.nodeId);
+    for (const remote of nodes) {
+      let pipe = this.pipes.get(remote.id);
+      if (!pipe && this.nodeId < remote.id) {
+        try {
+          await this.ensurePipe(remote);
+          pipe = this.pipes.get(remote.id);
+        } catch (err) {
+          console.warn(`[MESH] inline ensurePipe to ${remote.id} failed:`, err.message);
+        }
+      }
+      if (!pipe) {
+        console.warn(`[MESH] No pipe to ${remote.id} yet, skipping fan-out for ${producer.id}`);
+        continue;
+      }
+      try {
+        const info = this.transportManager.getPipeTransport(pipe.localTransportId);
+        if (!info) {
+          console.error(`[MESH] Local pipe transport ${pipe.localTransportId} missing`);
+          this.evictPipe(remote.id, 'local transport missing');
+          continue;
+        }
+        const pipeConsumer = await info.transport.consume({ producerId: producer.id });
+
+        const responseBody = await makeHttpRequest({
+          hostname: remote.host,
+          port: remote.port,
+          path: '/api/mesh/pipe/produce',
+          method: 'POST',
+          timeout: 4000,
+          headers: { 'Content-Type': 'application/json' }
+        }, {
+          sourceNodeId: this.nodeId,
+          originalProducerId: producer.id,
+          id: pipeConsumer.id,
+          kind: pipeConsumer.kind,
+          rtpParameters: pipeConsumer.rtpParameters,
+          paused: pipeConsumer.producerPaused,
+          roomId,
+          participantId
+        });
+        const result = JSON.parse(responseBody);
+        if (result.error) throw new Error(result.error);
+
+        pipe.failures = 0;
+        console.log(`[MESH] Fanned out ${producer.id} to ${remote.id} (remote producer ${result.id})`);
+      } catch (err) {
+        pipe.failures = (pipe.failures || 0) + 1;
+        console.error(`[MESH] Fan-out to ${remote.id} failed (${pipe.failures}/${MAX_PIPE_FAILURES}):`, err.message);
+        if (pipe.failures >= MAX_PIPE_FAILURES) {
+          this.evictPipe(remote.id, `${pipe.failures} consecutive fan-out failures`);
+        }
+      }
+    }
+  }
+
+  /**
+   * Target side: receive RTP on the pipe and republish as a local producer.
+   */
+  async handleRemoteProduce({
+    sourceNodeId, originalProducerId, id, kind, rtpParameters, paused,
+    roomId, participantId
+  }) {
+    const pipe = this.pipes.get(sourceNodeId);
+    if (!pipe) throw new Error(`No pipe from ${sourceNodeId}`);
+    const info = this.transportManager.getPipeTransport(pipe.localTransportId);
+    if (!info) throw new Error(`Local pipe transport for ${sourceNodeId} missing`);
+
+    const pipedProducer = await info.transport.produce({
+      id, kind, rtpParameters, paused,
+      appData: { originalProducerId, sourceNodeId, isPiped: true }
+    });
+
+    this.pipedProducers.set(pipedProducer.id, {
+      sourceNodeId, originalProducerId, kind, roomId, participantId
+    });
+    pipedProducer.observer.once('close', () => {
+      this.pipedProducers.delete(pipedProducer.id);
+    });
+
+    return { id: pipedProducer.id };
+  }
+
+  _attachLifecycle(local, remoteNodeId) {
+    const info = this.transportManager.getPipeTransport(local.id);
+    if (!info) return;
+    const t = info.transport;
+    t.observer.once('close', () => {
+      const current = this.pipes.get(remoteNodeId);
+      if (current && current.localTransportId === local.id) {
+        this.pipes.delete(remoteNodeId);
+        console.log(`[MESH] Pipe to ${remoteNodeId} closed; evicted (transport ${local.id})`);
+      }
+      this.transportManager.pipeTransports.delete(local.id);
+    });
+  }
+
+  evictPipe(remoteNodeId, reason) {
+    const pipe = this.pipes.get(remoteNodeId);
+    if (!pipe) return;
+    this.pipes.delete(remoteNodeId);
+    console.log(`[MESH] Evicting pipe to ${remoteNodeId} (${reason}) transport=${pipe.localTransportId}`);
+    const info = this.transportManager.getPipeTransport(pipe.localTransportId);
+    if (info && info.transport && !info.transport.closed) {
+      try { info.transport.close(); } catch (_) {}
+    }
+    this.transportManager.pipeTransports.delete(pipe.localTransportId);
+  }
+}
+
+module.exports = MeshPipeManager;

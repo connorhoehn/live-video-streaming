@@ -1,0 +1,278 @@
+// Minimal SDP <-> mediasoup translation for WHIP/WHEP.
+// Supports single audio (opus) + single video (VP8/H264) m-lines.
+// Not a generic implementation — assumes one ssrc per m-line (+ optional rtx),
+// rtcp-mux, BUNDLE, and DTLS-SRTP.
+
+const sdpTransform = require('sdp-transform');
+
+function pickFingerprint(parsed) {
+  if (parsed.fingerprint) return parsed.fingerprint;
+  for (const m of parsed.media || []) {
+    if (m.fingerprint) return m.fingerprint;
+  }
+  return null;
+}
+
+function pickIce(media) {
+  // ufrag/pwd may be at session or media level.
+  return {
+    ufrag: media.iceUfrag,
+    pwd: media.icePwd
+  };
+}
+
+// Map SDP a=setup to mediasoup DTLS role.
+//   offer: active   → we wait → mediasoup 'server'
+//   offer: passive  → we initiate → mediasoup 'client'
+//   offer: actpass  → either; we pick 'server' (let peer initiate)
+function dtlsRoleFromOffer(setup) {
+  if (setup === 'active') return 'server';
+  if (setup === 'passive') return 'client';
+  return 'server';
+}
+
+// Extract DTLS parameters from offer for transport.connect()
+function extractDtlsParameters(parsed) {
+  const fp = pickFingerprint(parsed);
+  if (!fp) throw new Error('no DTLS fingerprint in offer');
+  let setup = parsed.setup;
+  if (!setup && parsed.media && parsed.media[0]) setup = parsed.media[0].setup;
+  return {
+    role: dtlsRoleFromOffer(setup),
+    fingerprints: [{ algorithm: fp.type, value: fp.hash }]
+  };
+}
+
+// Build mediasoup rtpParameters for one m-line (one producer per kind)
+function buildRtpParameters(media, mid) {
+  const codecs = [];
+  const rtpToCodec = new Map();
+  for (const r of media.rtp || []) rtpToCodec.set(r.payload, r);
+  const fmtpByPt = new Map();
+  for (const f of media.fmtp || []) fmtpByPt.set(f.payload, f.config);
+  const fbByPt = new Map();
+  for (const f of media.rtcpFb || []) {
+    if (!fbByPt.has(f.payload)) fbByPt.set(f.payload, []);
+    fbByPt.get(f.payload).push({ type: f.type, parameter: f.subtype || '' });
+  }
+
+  // Pick the first non-rtx media codec, plus its rtx if any.
+  let mainPt = null;
+  let rtxPt = null;
+  for (const r of media.rtp || []) {
+    if (/rtx/i.test(r.codec)) continue;
+    mainPt = r.payload;
+    break;
+  }
+  if (mainPt == null) throw new Error('no usable codec in m-line');
+  for (const r of media.rtp || []) {
+    if (/rtx/i.test(r.codec)) {
+      const cfg = fmtpByPt.get(r.payload) || '';
+      if (cfg.includes(`apt=${mainPt}`)) { rtxPt = r.payload; break; }
+    }
+  }
+
+  const mainRtp = rtpToCodec.get(mainPt);
+  const main = {
+    mimeType: `${media.type}/${mainRtp.codec}`,
+    payloadType: mainPt,
+    clockRate: mainRtp.rate,
+    parameters: parseFmtp(fmtpByPt.get(mainPt) || ''),
+    rtcpFeedback: fbByPt.get(mainPt) || []
+  };
+  if (media.type === 'audio' && mainRtp.encoding) main.channels = Number(mainRtp.encoding);
+  codecs.push(main);
+
+  if (rtxPt != null) {
+    codecs.push({
+      mimeType: `${media.type}/rtx`,
+      payloadType: rtxPt,
+      clockRate: mainRtp.rate,
+      parameters: { apt: mainPt },
+      rtcpFeedback: []
+    });
+  }
+
+  // SSRCs
+  const ssrcMap = new Map();
+  for (const s of media.ssrcs || []) {
+    if (!ssrcMap.has(s.id)) ssrcMap.set(s.id, {});
+    if (s.attribute === 'cname') ssrcMap.get(s.id).cname = s.value;
+  }
+  let primarySsrc = null;
+  let rtxSsrc = null;
+  for (const g of media.ssrcGroups || []) {
+    if (g.semantics === 'FID') {
+      const [a, b] = g.ssrcs.split(' ').map(Number);
+      primarySsrc = a; rtxSsrc = b; break;
+    }
+  }
+  if (!primarySsrc) {
+    primarySsrc = [...ssrcMap.keys()][0];
+  }
+  const cname = (ssrcMap.get(primarySsrc) || {}).cname || `cname-${primarySsrc}`;
+
+  const encoding = { ssrc: primarySsrc };
+  if (rtxSsrc) encoding.rtx = { ssrc: rtxSsrc };
+
+  // Header extensions
+  const headerExtensions = (media.ext || []).map(e => ({
+    uri: e.uri, id: e.value, encrypt: false, parameters: {}
+  }));
+
+  return {
+    mid: String(mid),
+    codecs,
+    headerExtensions,
+    encodings: [encoding],
+    rtcp: { cname, reducedSize: true }
+  };
+}
+
+function parseFmtp(line) {
+  const out = {};
+  if (!line) return out;
+  for (const kv of line.split(';')) {
+    const t = kv.trim();
+    if (!t) continue;
+    const idx = t.indexOf('=');
+    if (idx < 0) { out[t] = true; continue; }
+    const k = t.slice(0, idx).trim();
+    const v = t.slice(idx + 1).trim();
+    out[k] = isNaN(Number(v)) ? v : Number(v);
+  }
+  return out;
+}
+
+function fmtpString(params) {
+  return Object.entries(params || {})
+    .map(([k, v]) => v === true ? k : `${k}=${v}`)
+    .join(';');
+}
+
+// Parse a WHIP offer. Returns { dtlsParameters, mediaPlans: [{ kind, mid, rtpParameters }] }
+function parseOffer(sdp) {
+  const parsed = sdpTransform.parse(sdp);
+  const dtlsParameters = extractDtlsParameters(parsed);
+  const iceParameters = pickIce(parsed.media[0] || {});
+  const mediaPlans = [];
+  let midCounter = 0;
+  for (const m of parsed.media || []) {
+    if (m.type !== 'audio' && m.type !== 'video') continue;
+    const mid = m.mid != null ? String(m.mid) : String(midCounter);
+    midCounter += 1;
+    mediaPlans.push({
+      kind: m.type,
+      mid,
+      rtpParameters: buildRtpParameters(m, mid),
+      payloads: (m.payloads || '').toString()
+    });
+  }
+  return { parsed, dtlsParameters, iceParameters, mediaPlans };
+}
+
+// Build a WHIP answer SDP given the transport's local params and the producers we created.
+function buildAnswer({ transport, producers, parsedOffer }) {
+  const {
+    iceParameters,
+    iceCandidates,
+    dtlsParameters
+  } = transport;
+
+  const mediaSections = [];
+
+  for (let i = 0; i < parsedOffer.media.length; i++) {
+    const offerM = parsedOffer.media[i];
+    const producer = producers[i];
+    if (!producer) continue;
+    const mainCodec = producer.rtpParameters.codecs.find(c => !/rtx/i.test(c.mimeType));
+    const rtxCodec = producer.rtpParameters.codecs.find(c => /rtx/i.test(c.mimeType));
+
+    const rtp = [{
+      payload: mainCodec.payloadType,
+      codec: mainCodec.mimeType.split('/')[1],
+      rate: mainCodec.clockRate,
+      encoding: mainCodec.channels || undefined
+    }];
+    if (rtxCodec) rtp.push({
+      payload: rtxCodec.payloadType,
+      codec: 'rtx',
+      rate: mainCodec.clockRate
+    });
+
+    const fmtp = [];
+    if (mainCodec.parameters && Object.keys(mainCodec.parameters).length) {
+      fmtp.push({ payload: mainCodec.payloadType, config: fmtpString(mainCodec.parameters) });
+    }
+    if (rtxCodec) {
+      fmtp.push({ payload: rtxCodec.payloadType, config: `apt=${mainCodec.payloadType}` });
+    }
+
+    const rtcpFb = (mainCodec.rtcpFeedback || []).map(f => ({
+      payload: mainCodec.payloadType,
+      type: f.type,
+      subtype: f.parameter || undefined
+    }));
+
+    const ext = (producer.rtpParameters.headerExtensions || []).map(e => ({
+      value: e.id,
+      uri: e.uri
+    }));
+
+    const payloads = rtp.map(r => r.payload).join(' ');
+
+    const mediaSection = {
+      type: offerM.type,
+      port: 9, // dummy, ICE handles the real port
+      protocol: offerM.protocol || 'UDP/TLS/RTP/SAVPF',
+      payloads,
+      connection: { version: 4, ip: '0.0.0.0' },
+      rtcp: { port: 9, netType: 'IN', ipVer: 4, address: '0.0.0.0' },
+      iceUfrag: iceParameters.usernameFragment,
+      icePwd: iceParameters.password,
+      candidates: iceCandidates.map(c => ({
+        foundation: c.foundation,
+        component: c.component || 1,
+        transport: c.protocol,
+        priority: c.priority,
+        ip: c.ip,
+        port: c.port,
+        type: c.type,
+        // generation: 0,
+      })),
+      endOfCandidates: 'end-of-candidates',
+      fingerprint: { type: dtlsParameters.fingerprints[0].algorithm, hash: dtlsParameters.fingerprints[0].value },
+      setup: dtlsParameters.role === 'client' ? 'active' : 'passive',
+      mid: producer.rtpParameters.mid,
+      direction: 'recvonly',
+      rtcpMux: 'rtcp-mux',
+      rtcpRsize: 'rtcp-rsize',
+      rtp,
+      fmtp,
+      rtcpFb,
+      ext
+    };
+    mediaSections.push(mediaSection);
+  }
+
+  const answer = {
+    version: 0,
+    origin: {
+      username: '-',
+      sessionId: Date.now(),
+      sessionVersion: 0,
+      netType: 'IN',
+      ipVer: 4,
+      address: '0.0.0.0'
+    },
+    name: '-',
+    timing: { start: 0, stop: 0 },
+    groups: [{ type: 'BUNDLE', mids: mediaSections.map(m => m.mid).join(' ') }],
+    msidSemantic: { semantic: 'WMS', token: '*' },
+    media: mediaSections
+  };
+
+  return sdpTransform.write(answer);
+}
+
+module.exports = { parseOffer, buildAnswer };

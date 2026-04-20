@@ -16,10 +16,12 @@ const RouterManager = require('./managers/RouterManager');
 
 // Services
 const RedisMeshState = require('./services/redis-mesh-state');
+const ChannelStore = require('./services/channelStore');
 
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
 const MeshCoordinator = require('./mesh/index');
+const MeshPipeManager = require('./mesh/MeshPipeManager');
 const WebSocketHandler = require('./websocket/index');
 const apiRoutes = require('./handlers/api/index');
 
@@ -37,7 +39,8 @@ class Application {
       sfuPort: parseInt(process.env.PORT) || 3001,
       webPort: parseInt(process.env.WEB_PORT) || 2020,
       coordinatorPort: parseInt(process.env.COORDINATOR_PORT) || 4000,
-      host: process.env.HOST || 'localhost',
+      host: process.env.MESH_HOST || process.env.HOST || 'localhost',
+      redisUrl: process.env.REDIS_URL || 'redis://localhost:6377',
       coordinatorUrl: process.env.COORDINATOR_URL || 'http://localhost:4000',
       signalingUrl: process.env.SIGNALING_SERVER || 'http://localhost:3000',
       mediasoupLogLevel: process.env.DEBUG ? 'debug' : 'warn',
@@ -202,7 +205,7 @@ class Application {
     // Initialize Redis mesh state
     this.dependencies.redisMesh = new RedisMeshState({
       nodeId: this.config.nodeId,
-      redisUrl: 'redis://localhost:6377'
+      redisUrl: this.config.redisUrl
     });
     
     try {
@@ -215,6 +218,9 @@ class Application {
     }
     
     this.dependencies.roomManager = new RoomManager();
+    this.dependencies.channelStore = new ChannelStore({
+      redisMesh: this.dependencies.redisMesh
+    });
     this.dependencies.transportManager = new TransportManager(
       this.dependencies.router,
       this.dependencies.mediasoupConfig
@@ -239,7 +245,16 @@ class Application {
       this.config.coordinatorUrl,
       this.config.signalingUrl
     );
-    
+
+    if (this.config.nodeId !== 'coordinator' && process.env.IS_COORDINATOR !== 'true') {
+      this.dependencies.meshPipeManager = new MeshPipeManager({
+        nodeId: this.config.nodeId,
+        router: this.dependencies.router,
+        transportManager: this.dependencies.transportManager,
+        redisMesh: this.dependencies.redisMesh
+      });
+    }
+
     console.log('🌐 Mesh coordination initialized');
   }
 
@@ -319,7 +334,12 @@ class Application {
         
         // Start periodic stats reporting
         this.startStatsReporting();
-        
+
+        if (this.dependencies.meshPipeManager) {
+          this.dependencies.meshPipeManager.start();
+          console.log('🔗 MeshPipeManager started');
+        }
+
       } catch (error) {
         console.warn('⚠️ Failed to register with cluster:', error.message);
       }
@@ -362,10 +382,13 @@ class Application {
 
   async shutdown() {
     console.log('🛑 Shutting down application...');
-    
-    // Stop timeout enforcement
+
     if (this.dependencies.clusterCoordinator) {
       this.dependencies.clusterCoordinator.stopTimeoutEnforcement();
+    }
+
+    if (this.dependencies.meshPipeManager) {
+      this.dependencies.meshPipeManager.stop();
     }
 
     // Disconnect from Redis
