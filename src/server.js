@@ -4,17 +4,31 @@ const Application = require('./app');
 const app = new Application();
 
 // Handle graceful shutdown
-process.on('SIGINT', async () => {
-  console.log('\n🛑 Received SIGINT, shutting down gracefully...');
-  await app.shutdown();
-  process.exit(0);
-});
+let shuttingDown = false;
+async function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n🛑 Received ${signal}, shutting down gracefully...`);
 
-process.on('SIGTERM', async () => {
-  console.log('\n🛑 Received SIGTERM, shutting down gracefully...');
-  await app.shutdown();
+  // Force-exit safety net: if shutdown hangs (e.g. stuck HTTP keep-alive,
+  // hung Redis call), kill the process after 5s so k8s doesn't have to SIGKILL.
+  const forceExit = setTimeout(() => {
+    console.error('⏱️  Shutdown exceeded 5s, forcing exit');
+    process.exit(1);
+  }, 5000);
+  forceExit.unref();
+
+  try {
+    await app.shutdown();
+  } catch (err) {
+    console.error('❌ Error during shutdown:', err);
+  }
+  clearTimeout(forceExit);
   process.exit(0);
-});
+}
+
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 
 // Handle uncaught exceptions
 process.on('uncaughtException', async (error) => {

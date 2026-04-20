@@ -1,0 +1,119 @@
+// Webhook dispatcher for stream.state.change events.
+// Emits stream.started / stream.ended JSON POSTs to the channel's webhookUrl.
+// Failed deliveries are queued in Redis (webhook:retry:<arn>) and retried with
+// exponential backoff (5s, 15s, 60s, 300s) up to 5 attempts total.
+const crypto = require('crypto');
+const { URL } = require('url');
+const { makeHttpRequest } = require('../utils/http');
+
+const BACKOFF_MS = [5000, 15000, 60000, 300000];
+const MAX_ATTEMPTS = 5;
+const WORKER_TICK_MS = 2000;
+const POST_TIMEOUT_MS = 4000;
+
+function retryKey(arn) { return `webhook:retry:${arn}`; }
+
+class WebhookDispatcher {
+  constructor({ channelStore, redisMesh }) {
+    this.channelStore = channelStore;
+    this.redisMesh = redisMesh;
+    this._workerTimer = null;
+  }
+
+  get connected() { return this.redisMesh && this.redisMesh.connected; }
+  get client() { return this.redisMesh && this.redisMesh.client; }
+
+  async emit(channelArn, eventType, payload) {
+    try {
+      const ch = await this.channelStore.get(channelArn);
+      if (!ch || !ch.webhookUrl) return;
+      const event = {
+        id: crypto.randomUUID(),
+        type: eventType,
+        channelArn,
+        occurredAt: new Date().toISOString(),
+        data: payload || {}
+      };
+      await this._deliver(ch.webhookUrl, event, 1, channelArn);
+    } catch (err) {
+      console.error('[WEBHOOK] emit failed:', err.message);
+    }
+  }
+
+  async _deliver(url, event, attempt, channelArn) {
+    try {
+      const u = new URL(url);
+      const body = JSON.stringify(event);
+      await makeHttpRequest({
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        path: u.pathname + u.search,
+        method: 'POST',
+        timeout: POST_TIMEOUT_MS,
+        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
+      }, body);
+      console.log(`[WEBHOOK] delivered ${event.type} for ${channelArn} (attempt ${attempt})`);
+    } catch (err) {
+      console.warn(`[WEBHOOK] delivery failed (attempt ${attempt}/${MAX_ATTEMPTS}) for ${channelArn}: ${err.message}`);
+      await this._enqueueRetry(channelArn, url, event, attempt);
+    }
+  }
+
+  async _enqueueRetry(channelArn, url, event, attempt) {
+    if (!this.connected) return;
+    if (attempt >= MAX_ATTEMPTS) {
+      console.error(`[WEBHOOK] giving up on ${event.type} for ${channelArn} after ${attempt} attempts`);
+      return;
+    }
+    const nextAttempt = attempt + 1;
+    const delay = BACKOFF_MS[Math.min(attempt - 1, BACKOFF_MS.length - 1)];
+    const item = JSON.stringify({
+      url, event, attempt: nextAttempt,
+      notBefore: Date.now() + delay
+    });
+    try {
+      await this.client.rPush(retryKey(channelArn), item);
+    } catch (err) {
+      console.error('[WEBHOOK] enqueue retry failed:', err.message);
+    }
+  }
+
+  startRetryWorker() {
+    if (this._workerTimer) return;
+    this._workerTimer = setInterval(() => this._drain().catch(err => {
+      console.error('[WEBHOOK] retry worker error:', err.message);
+    }), WORKER_TICK_MS);
+    console.log('[WEBHOOK] retry worker started');
+  }
+
+  stop() {
+    if (this._workerTimer) {
+      clearInterval(this._workerTimer);
+      this._workerTimer = null;
+    }
+  }
+
+  async _drain() {
+    if (!this.connected) return;
+    const keys = await this.client.keys('webhook:retry:*');
+    for (const key of keys) {
+      const arn = key.substring('webhook:retry:'.length);
+      const len = await this.client.lLen(key);
+      for (let i = 0; i < len; i++) {
+        const raw = await this.client.lPop(key);
+        if (!raw) break;
+        let item;
+        try { item = JSON.parse(raw); } catch { continue; }
+        if (item.notBefore && item.notBefore > Date.now()) {
+          // Not ready; put back at tail.
+          await this.client.rPush(key, raw);
+          continue;
+        }
+        await this._deliver(item.url, item.event, item.attempt, arn);
+      }
+    }
+  }
+}
+
+module.exports = WebhookDispatcher;

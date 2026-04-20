@@ -28,6 +28,7 @@ spec:
       labels:
         app: sfu
     spec:
+      terminationGracePeriodSeconds: 10
       containers:
         - name: sfu
           image: live-streaming/sfu
@@ -64,6 +65,9 @@ spec:
           ports:
             - name: http
               containerPort: 3001
+            - name: rtmp
+              containerPort: 1935
+              protocol: TCP
           resources:
             requests:
               cpu: 50m

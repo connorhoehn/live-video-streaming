@@ -39,6 +39,9 @@ const getStreams = require('../../api/streams/getStreams');
 
 const getProducers = require('../../api/producers/index');
 
+const metricsHandler = require('../../api/metrics');
+const qoeStreamsHandler = require('../../api/qoeStreams');
+
 // Import signaling API handler
 const signalingApi = require('./signaling');
 
@@ -249,6 +252,10 @@ module.exports = (dependencies) => {
       timestamp: new Date().toISOString()
     });
   });
+
+  // Prometheus metrics + QoE JSON snapshot (Phase C4)
+  router.get('/metrics', metricsHandler(dependencies));
+  router.get('/qoe/streams', qoeStreamsHandler(dependencies));
 
   // Stream management endpoints
   router.post('/streams/create', createStream(dependencies.streams, dependencies.metricsManager));

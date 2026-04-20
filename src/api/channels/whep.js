@@ -5,6 +5,7 @@
 
 const sdpTransform = require('sdp-transform');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
+const bearerAuthFactory = require('../../auth/bearerAuth');
 
 function findProducerOfKind(deps, arn, kind) {
   const room = deps.roomManager.getRoom(arn);
@@ -24,7 +25,12 @@ function findProducerOfKind(deps, arn, kind) {
   return null;
 }
 
-module.exports = (deps) => async (req, res) => {
+module.exports = (deps) => {
+  const requireAuth = process.env.WHEP_REQUIRE_AUTH === 'true';
+  const auth = requireAuth
+    ? bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'subscriber' })
+    : (req, res, next) => next();
+  return [auth, async (req, res) => {
   try {
     const arn = decodeURIComponent(req.params.arn);
     const ch = await deps.channelStore.get(arn);
@@ -103,4 +109,5 @@ module.exports = (deps) => async (req, res) => {
     console.error('[WHEP] failed:', err);
     res.status(500).type('text/plain').send(err.message);
   }
+  }];
 };

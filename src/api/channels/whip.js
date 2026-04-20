@@ -3,14 +3,13 @@
 // Implements minimum-viable WHIP (RFC 9725 / draft-ietf-wish-whip).
 
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
+const bearerAuthFactory = require('../../auth/bearerAuth');
 
-module.exports = (deps) => async (req, res) => {
+module.exports = (deps) => {
+  const auth = bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'publisher' });
+  return [auth, async (req, res) => {
   try {
     const arn = decodeURIComponent(req.params.arn);
-    const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
-    if (!m) return res.status(401).type('text/plain').send('missing bearer stream key');
-    const ch = await deps.channelStore.resolveByKey(m[1].trim());
-    if (!ch || ch.arn !== arn) return res.status(403).type('text/plain').send('invalid stream key');
 
     const sdp = req.body;
     if (typeof sdp !== 'string' || !sdp.includes('v=0')) {
@@ -48,6 +47,18 @@ module.exports = (deps) => async (req, res) => {
         deps.meshPipeManager.fanOutProducer({ producer: live, roomId: arn, participantId })
           .catch(err => console.error('[WHIP] fan-out failed:', err.message));
       }
+      if (deps.webhookDispatcher) {
+        deps.webhookDispatcher.emit(arn, 'stream.started', {
+          participantId, kind: plan.kind, producerId: p.id
+        }).catch(() => {});
+        if (live && live.observer) {
+          live.observer.once('close', () => {
+            deps.webhookDispatcher.emit(arn, 'stream.ended', {
+              participantId, kind: plan.kind, producerId: p.id
+            }).catch(() => {});
+          });
+        }
+      }
     }
 
     const answerSdp = buildAnswer({ transport: tInfo, producers, parsedOffer: parsed });
@@ -60,4 +71,5 @@ module.exports = (deps) => async (req, res) => {
     console.error('[WHIP] failed:', err);
     res.status(500).type('text/plain').send(err.message);
   }
+  }];
 };

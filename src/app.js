@@ -17,6 +17,10 @@ const RouterManager = require('./managers/RouterManager');
 // Services
 const RedisMeshState = require('./services/redis-mesh-state');
 const ChannelStore = require('./services/channelStore');
+const QoeCollector = require('./services/qoeCollector');
+const WebhookDispatcher = require('./services/webhookDispatcher');
+const RtmpIngestServer = require('./rtmp/RtmpIngestServer');
+const HlsMuxer = require('./hls/HlsMuxer');
 
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
@@ -221,6 +225,13 @@ class Application {
     this.dependencies.channelStore = new ChannelStore({
       redisMesh: this.dependencies.redisMesh
     });
+    this.dependencies.webhookDispatcher = new WebhookDispatcher({
+      channelStore: this.dependencies.channelStore,
+      redisMesh: this.dependencies.redisMesh
+    });
+    if (this.dependencies.redisMesh && this.dependencies.redisMesh.connected) {
+      this.dependencies.webhookDispatcher.startRetryWorker();
+    }
     this.dependencies.transportManager = new TransportManager(
       this.dependencies.router,
       this.dependencies.mediasoupConfig
@@ -253,6 +264,35 @@ class Application {
         transportManager: this.dependencies.transportManager,
         redisMesh: this.dependencies.redisMesh
       });
+    }
+
+    // HLS muxer — per-channel ffmpeg pipeline producing playlist.m3u8 + .ts segments.
+    this.dependencies.hlsMuxer = new HlsMuxer({
+      router: this.dependencies.router,
+      transportManager: this.dependencies.transportManager,
+      channelStore: this.dependencies.channelStore,
+      roomManager: this.dependencies.roomManager,
+      meshPipeManager: this.dependencies.meshPipeManager,
+      outputDir: process.env.HLS_OUTPUT_DIR || '/tmp/hls'
+    });
+
+    // QoE collector — periodic poll of producer/consumer getStats() for /metrics.
+    this.dependencies.qoeCollector = new QoeCollector({ nodeId: this.config.nodeId });
+
+    // RTMP ingest — skip on coordinator and when explicitly disabled.
+    const isCoordinator = this.config.nodeId === 'coordinator' || process.env.IS_COORDINATOR === 'true';
+    if (!isCoordinator && process.env.RTMP_ENABLED !== 'false') {
+      this.dependencies.rtmpServer = new RtmpIngestServer({
+        port: parseInt(process.env.RTMP_PORT) || 1935,
+        router: this.dependencies.router,
+        transportManager: this.dependencies.transportManager,
+        channelStore: this.dependencies.channelStore,
+        roomManager: this.dependencies.roomManager,
+        meshPipeManager: this.dependencies.meshPipeManager,
+        nodeId: this.config.nodeId,
+        announcedIp: this.config.mediasoupAnnouncedIp
+      });
+      this.dependencies.rtmpServer.start();
     }
 
     console.log('🌐 Mesh coordination initialized');
@@ -340,6 +380,14 @@ class Application {
           console.log('🔗 MeshPipeManager started');
         }
 
+        if (this.dependencies.qoeCollector) {
+          this.dependencies.qoeCollector.start({
+            transportManager: this.dependencies.transportManager,
+            meshPipeManager: this.dependencies.meshPipeManager,
+            intervalMs: parseInt(process.env.QOE_INTERVAL_MS) || 5000
+          });
+        }
+
       } catch (error) {
         console.warn('⚠️ Failed to register with cluster:', error.message);
       }
@@ -387,8 +435,39 @@ class Application {
       this.dependencies.clusterCoordinator.stopTimeoutEnforcement();
     }
 
+    if (this.dependencies.rtmpServer) {
+      this.dependencies.rtmpServer.stop();
+    }
+
+    if (this.dependencies.hlsMuxer) {
+      try { await this.dependencies.hlsMuxer.stopAll(); } catch (_) {}
+    }
+
+    if (this.dependencies.webhookDispatcher) {
+      this.dependencies.webhookDispatcher.stop();
+    }
+
+    if (this.dependencies.qoeCollector) {
+      this.dependencies.qoeCollector.stop();
+    }
+
     if (this.dependencies.meshPipeManager) {
+      try {
+        await this.dependencies.meshPipeManager.broadcastShutdown();
+      } catch (err) {
+        console.warn('⚠️  broadcastShutdown failed:', err.message);
+      }
       this.dependencies.meshPipeManager.stop();
+    }
+
+    // Remove this node from Redis so peer scans treat us as gone immediately,
+    // rather than waiting for the 30s lastSeen cutoff in getActiveNodes().
+    if (this.dependencies.redisMesh && this.dependencies.redisMesh.connected) {
+      try {
+        await this.dependencies.redisMesh.client.del(`node:${this.config.nodeId}`);
+      } catch (err) {
+        console.warn(`⚠️  Failed to delete node:${this.config.nodeId} from Redis:`, err.message);
+      }
     }
 
     // Disconnect from Redis

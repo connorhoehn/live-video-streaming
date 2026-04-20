@@ -1,0 +1,17 @@
+// Prometheus /metrics endpoint. Emits text format from QoeCollector.
+const QoeCollector = require('../services/qoeCollector');
+
+module.exports = (dependencies) => (req, res) => {
+  try {
+    const collector = dependencies.qoeCollector;
+    if (!collector) {
+      res.status(503).type('text/plain').send('# qoeCollector not initialized\n');
+      return;
+    }
+    res.set('Content-Type', QoeCollector.PROM_CONTENT_TYPE);
+    res.send(collector.formatPrometheus());
+  } catch (error) {
+    console.error('❌ /metrics error:', error);
+    res.status(500).type('text/plain').send(`# error: ${error.message}\n`);
+  }
+};

@@ -3,20 +3,7 @@
 // Stream-key Bearer auth required on producer paths; consumer paths are open.
 
 const express = require('express');
-
-function bearerStreamKey(channelStore) {
-  return async (req, res, next) => {
-    try {
-      const arn = decodeURIComponent(req.params.arn);
-      const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
-      if (!m) return res.status(401).json({ error: 'missing bearer stream key' });
-      const ch = await channelStore.resolveByKey(m[1].trim());
-      if (!ch || ch.arn !== arn) return res.status(403).json({ error: 'invalid stream key' });
-      req.channel = ch;
-      next();
-    } catch (e) { res.status(500).json({ error: e.message }); }
-  };
-}
+const bearerAuthFactory = require('../../auth/bearerAuth');
 
 async function ensureRoomParticipant(roomManager, arn, participantId) {
   let room = roomManager.getRoom(arn);
@@ -35,7 +22,8 @@ async function ensureRoomParticipant(roomManager, arn, participantId) {
 
 module.exports = (deps) => {
   const r = express.Router({ mergeParams: true });
-  const { router, transportManager, roomManager, meshPipeManager, channelStore } = deps;
+  const { router, transportManager, roomManager, meshPipeManager, channelStore, webhookDispatcher } = deps;
+  const producerAuth = bearerAuthFactory(channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'publisher' });
 
   r.get('/rtpCapabilities', (req, res) => {
     res.json(router.rtpCapabilities);
@@ -65,7 +53,7 @@ module.exports = (deps) => {
   r.post('/transports', async (req, res, next) => {
     const role = (req.body && req.body.role) || (req.query.role || 'consumer').toString();
     if (role === 'producer') {
-      return bearerStreamKey(channelStore)(req, res, () => createTransport(req, res, role));
+      return producerAuth(req, res, () => createTransport(req, res, role));
     }
     return createTransport(req, res, role);
   });
@@ -96,7 +84,7 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  r.post('/transports/:tid/produce', bearerStreamKey(channelStore), async (req, res) => {
+  r.post('/transports/:tid/produce', producerAuth, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
       const { kind, rtpParameters, participantId } = req.body;
@@ -104,10 +92,22 @@ module.exports = (deps) => {
       if (participantId) {
         await roomManager.addProducerToParticipant(arn, participantId, producer.id, { kind });
       }
+      const live = transportManager.getProducer(producer.id);
       if (meshPipeManager) {
-        const live = transportManager.getProducer(producer.id);
         meshPipeManager.fanOutProducer({ producer: live, roomId: arn, participantId })
           .catch(err => console.error('[CHAN] fan-out failed:', err.message));
+      }
+      if (webhookDispatcher) {
+        webhookDispatcher.emit(arn, 'stream.started', {
+          participantId, kind: producer.kind, producerId: producer.id
+        }).catch(() => {});
+        if (live && live.observer) {
+          live.observer.once('close', () => {
+            webhookDispatcher.emit(arn, 'stream.ended', {
+              participantId, kind: producer.kind, producerId: producer.id
+            }).catch(() => {});
+          });
+        }
       }
       res.json({ id: producer.id, kind: producer.kind });
     } catch (e) { res.status(500).json({ error: e.message }); }

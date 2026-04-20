@@ -1,6 +1,6 @@
 // Redis-backed Channels store (IVS-shaped resource).
 // Key layout:
-//   channel:<arn>            HASH of {arn, name, streamKey, createdAt, ingestEndpoint, playbackUrl}
+//   channel:<arn>            HASH of {arn, name, streamKey, createdAt, ingestEndpoint, playbackUrl, webhookUrl?}
 //   streamkey:<key>          STRING -> arn (reverse lookup for ingest auth)
 const crypto = require('crypto');
 
@@ -21,7 +21,7 @@ class ChannelStore {
   get connected() { return this.redis && this.redis.connected; }
   get client() { return this.redis.client; }
 
-  async create({ name }) {
+  async create({ name, webhookUrl }) {
     if (!this.connected) throw new Error('Redis not connected');
     const arn = newArn();
     const streamKey = newStreamKey();
@@ -31,11 +31,20 @@ class ChannelStore {
       streamKey,
       createdAt: new Date().toISOString(),
       ingestEndpoint: `${this.ingestEndpoint}/api/channels/${encodeURIComponent(arn)}/whip`,
-      playbackUrl: `${this.playbackBase}/api/channels/${encodeURIComponent(arn)}/whep`
+      playbackUrl: `${this.playbackBase}/api/channels/${encodeURIComponent(arn)}/whep`,
+      webhookUrl: webhookUrl || ''
     };
     await this.client.hSet(`channel:${arn}`, channel);
     await this.client.set(`streamkey:${streamKey}`, arn);
     return channel;
+  }
+
+  async setWebhookUrl(arn, url) {
+    if (!this.connected) return null;
+    const ch = await this.get(arn);
+    if (!ch) return null;
+    await this.client.hSet(`channel:${arn}`, { webhookUrl: url || '' });
+    return { ...ch, webhookUrl: url || '' };
   }
 
   async get(arn) {

@@ -51,6 +51,38 @@ class MeshPipeManager {
     }
   }
 
+  async broadcastShutdown() {
+    if (!this.redisMesh || !this.redisMesh.connected) return;
+    let nodes = [];
+    try {
+      nodes = await this.redisMesh.getActiveNodes();
+    } catch (err) {
+      console.warn('[MESH] broadcastShutdown getActiveNodes failed:', err.message);
+      return;
+    }
+    const targets = nodes.filter(n => n.id !== this.nodeId);
+    if (targets.length === 0) return;
+
+    const requests = targets.map(remote =>
+      makeHttpRequest({
+        hostname: remote.host,
+        port: remote.port,
+        path: '/api/mesh/pipe/reset',
+        method: 'POST',
+        timeout: 1500,
+        headers: { 'Content-Type': 'application/json' }
+      }, { sourceNodeId: this.nodeId })
+        .catch(err => {
+          console.warn(`[MESH] shutdown reset to ${remote.id} failed:`, err.message);
+        })
+    );
+
+    const overall = Promise.allSettled(requests);
+    const timeout = new Promise(resolve => setTimeout(resolve, 2000));
+    await Promise.race([overall, timeout]);
+    console.log(`[MESH] broadcastShutdown notified ${targets.length} peer(s)`);
+  }
+
   stop() {
     if (this._scanTimer) {
       clearInterval(this._scanTimer);
