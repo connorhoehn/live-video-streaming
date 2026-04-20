@@ -25,6 +25,7 @@ const RecordingManager = require('./recording/RecordingManager');
 const ThumbnailManager = require('./thumbnails/ThumbnailManager');
 const TapManager = require('./taps/TapManager');
 const StreamEventsHub = require('./ws/streamEvents');
+const CloudWatchExporter = require('./exporters/CloudWatchExporter');
 
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
@@ -360,6 +361,18 @@ class Application {
     // QoE collector — periodic poll of producer/consumer getStats() for /metrics.
     this.dependencies.qoeCollector = new QoeCollector({ nodeId: this.config.nodeId });
 
+    // CloudWatch exporter (Phase G4) — only active if CLOUDWATCH_NAMESPACE env is set.
+    if (process.env.CLOUDWATCH_NAMESPACE) {
+      this.dependencies.cloudWatchExporter = new CloudWatchExporter({
+        qoeCollector: this.dependencies.qoeCollector,
+        namespace: process.env.CLOUDWATCH_NAMESPACE,
+        region: process.env.AWS_REGION || process.env.CLOUDWATCH_REGION
+      });
+      this.dependencies.cloudWatchExporter.start({
+        intervalMs: parseInt(process.env.CLOUDWATCH_INTERVAL_MS) || 60000
+      });
+    }
+
     // RTMP ingest — skip on coordinator and when explicitly disabled.
     const isCoordinator = this.config.nodeId === 'coordinator' || process.env.IS_COORDINATOR === 'true';
     if (!isCoordinator && process.env.RTMP_ENABLED !== 'false') {
@@ -387,7 +400,13 @@ class Application {
 
     // Ops dashboard SPA (Phase F2) — also served from each SFU pod so
     // port-forwarding sfu-N:3001 works without going through the coordinator.
+    // Includes /admin/studio.html (Phase G7) — browser-based broadcast studio.
     sfuApp.use('/admin', express.static(path.join(__dirname, '..', 'public', 'admin')));
+
+    // SDK shims (Phase G7) — let the studio page (or any other in-cluster
+    // browser app) import the same shims used by tests / docs.
+    sfuApp.use('/sdk/web-broadcast', express.static(path.join(__dirname, '..', 'web-broadcast-shim', 'src')));
+    sfuApp.use('/sdk/player', express.static(path.join(__dirname, '..', 'player-shim', 'src')));
 
     // JWKS at well-known path (RFC 7517) — must mount above /api so it's at root.
     sfuApp.get('/.well-known/jwks.json', jwksHandler(this.dependencies));
@@ -560,6 +579,10 @@ class Application {
 
     if (this.dependencies.qoeCollector) {
       this.dependencies.qoeCollector.stop();
+    }
+
+    if (this.dependencies.cloudWatchExporter) {
+      this.dependencies.cloudWatchExporter.stop();
     }
 
     if (this.dependencies.meshPipeManager) {

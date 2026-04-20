@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ops Dashboard — Studio</title>
+<style>
+:root {
+  --bg: #0e1116;
+  --panel: #161b22;
+  --panel2: #1c222b;
+  --border: #2a313c;
+  --text: #d0d7de;
+  --muted: #7d8590;
+  --accent: #58a6ff;
+  --accent2: #1f6feb;
+  --green: #3fb950;
+  --red: #f85149;
+  --yellow: #d29922;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+header {
+  background: var(--panel); border-bottom: 1px solid var(--border);
+  padding: 10px 20px; display: flex; align-items: center; gap: 24px;
+}
+header h1 { margin: 0; font-size: 16px; font-weight: 600; }
+nav { display: flex; gap: 4px; }
+nav a {
+  background: transparent; border: 1px solid transparent; color: var(--muted);
+  padding: 6px 12px; border-radius: 6px; font: inherit;
+}
+nav a:hover { color: var(--text); text-decoration: none; }
+nav a.active { color: var(--text); background: var(--panel2); border-color: var(--border); }
+main { padding: 20px; max-width: 1200px; margin: 0 auto; display: grid; grid-template-columns: 360px 1fr; gap: 20px; }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+.panel { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 14px; }
+.panel h2 { margin: 0 0 10px 0; font-size: 13px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+label { display: block; color: var(--muted); font-size: 12px; margin: 8px 0 4px; }
+select, input[type=text], input[type=password] {
+  width: 100%; background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+  padding: 6px 8px; border-radius: 5px; font: inherit; font-size: 13px;
+}
+.btn {
+  background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+  padding: 6px 12px; border-radius: 5px; cursor: pointer; font: inherit; font-size: 12px;
+}
+.btn:hover { background: #20262f; border-color: #3a414d; }
+.btn.primary { background: var(--accent2); border-color: var(--accent2); color: #fff; }
+.btn.primary:hover { background: #2a7eef; }
+.btn.danger { background: transparent; color: var(--red); border-color: #5c2222; }
+.btn.danger:hover { background: #2c1414; }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn.active { background: var(--accent2); border-color: var(--accent2); color: #fff; }
+.source-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 4px; }
+.actions { display: flex; gap: 8px; margin-top: 14px; }
+video { width: 100%; aspect-ratio: 16/9; background: #000; border: 1px solid var(--border); border-radius: 6px; }
+.status { display: grid; grid-template-columns: 120px 1fr; gap: 4px 12px; font-size: 13px; margin-top: 10px; }
+.status .k { color: var(--muted); }
+.status .v { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; background: #4a5260; }
+.dot.live { background: var(--green); box-shadow: 0 0 8px var(--green); }
+.dot.warn { background: var(--yellow); }
+.dot.err { background: var(--red); }
+.errors { margin-top: 10px; padding: 8px 10px; background: #2c1414; border: 1px solid #5c2222; border-radius: 5px; color: #f5b8b8; font-size: 12px; font-family: ui-monospace, "SF Mono", Menlo, monospace; white-space: pre-wrap; word-break: break-word; }
+.errors.hidden { display: none; }
+.muted { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Ops Dashboard</h1>
+  <nav>
+    <a href="/admin/">Channels</a>
+    <a href="/admin/studio.html" class="active">Studio</a>
+  </nav>
+  <span style="margin-left:auto" class="muted" id="status-line">idle</span>
+</header>
+
+<main>
+  <section class="panel">
+    <h2>Studio Controls</h2>
+
+    <label for="channel-select">Channel</label>
+    <select id="channel-select"><option>loading…</option></select>
+
+    <label for="stream-key">Stream Key</label>
+    <input id="stream-key" type="password" placeholder="sk_…" autocomplete="off" />
+    <div class="muted" style="margin-top: 4px">Cached locally per channel ARN.</div>
+
+    <label>Source</label>
+    <div class="source-row">
+      <button class="btn" data-source="cam-mic">Camera + Mic</button>
+      <button class="btn" data-source="screen-mic">Screen + Mic</button>
+      <button class="btn" data-source="cam">Camera only</button>
+      <button class="btn" data-source="screen">Screen only</button>
+    </div>
+
+    <div class="actions">
+      <button class="btn primary" id="btn-start">Start Streaming</button>
+      <button class="btn danger" id="btn-stop" disabled>Stop</button>
+    </div>
+
+    <div class="errors hidden" id="errors"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Preview</h2>
+    <video id="preview" autoplay muted playsinline></video>
+
+    <div class="status">
+      <div class="k">Connection</div>
+      <div class="v"><span class="dot" id="dot-conn"></span><span id="conn-state">new</span></div>
+      <div class="k">ICE</div>
+      <div class="v"><span class="dot" id="dot-ice"></span><span id="ice-state">new</span></div>
+      <div class="k">Publish</div>
+      <div class="v"><span class="dot" id="dot-pub"></span><span id="pub-state">not-published</span></div>
+      <div class="k">Tracks</div>
+      <div class="v" id="tracks-info">–</div>
+      <div class="k">WHIP resource</div>
+      <div class="v" id="whip-resource">–</div>
+    </div>
+  </section>
+</main>
+
+<script type="module">
+// --- auth (admin token, used only to list channels) ---
+const TOKEN_KEY = 'admin-bearer';
+function getToken() {
+  let t = localStorage.getItem(TOKEN_KEY);
+  if (!t) {
+    t = prompt('Admin password (default: admin)') || 'admin';
+    localStorage.setItem(TOKEN_KEY, t);
+  }
+  return t;
+}
+function clearToken() { localStorage.removeItem(TOKEN_KEY); }
+
+// --- per-channel streamKey cache (shared with dashboard) ---
+const KEYS_KEY = 'admin-channel-keys';
+function loadKeys() { try { return JSON.parse(localStorage.getItem(KEYS_KEY) || '{}'); } catch { return {}; } }
+function saveKey(arn, key) { const m = loadKeys(); m[arn] = key; localStorage.setItem(KEYS_KEY, JSON.stringify(m)); }
+function getKey(arn) { return loadKeys()[arn] || null; }
+
+function setStatus(s) { document.getElementById('status-line').textContent = s; }
+function arnEnc(a) { return encodeURIComponent(a); }
+
+function showError(msg) {
+  const el = document.getElementById('errors');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+}
+function clearError() {
+  const el = document.getElementById('errors');
+  el.textContent = '';
+  el.classList.add('hidden');
+}
+
+// --- state ---
+let pc = null;
+let localStream = null;
+let whipResource = null;
+let selectedSource = 'cam-mic';
+
+// --- source buttons ---
+document.querySelectorAll('button[data-source]').forEach(b => {
+  b.addEventListener('click', () => {
+    selectedSource = b.dataset.source;
+    document.querySelectorAll('button[data-source]').forEach(x => x.classList.toggle('active', x === b));
+  });
+});
+document.querySelector('button[data-source="cam-mic"]').classList.add('active');
+
+// --- channel list ---
+async function loadChannels() {
+  const sel = document.getElementById('channel-select');
+  try {
+    const r = await fetch('/api/channels', { headers: { Authorization: 'Bearer ' + getToken() } });
+    if (!r.ok) {
+      if (r.status === 401) { clearToken(); return loadChannels(); }
+      throw new Error(`${r.status} ${await r.text()}`);
+    }
+    const chs = await r.json();
+    if (!chs.length) {
+      sel.innerHTML = '<option value="">(no channels — create one in Channels tab)</option>';
+      return;
+    }
+    sel.innerHTML = chs.map(c =>
+      `<option value="${c.arn}">${c.name || c.arn.split('/').pop()}</option>`
+    ).join('');
+    onChannelChange();
+  } catch (e) {
+    sel.innerHTML = `<option value="">(failed to load: ${e.message})</option>`;
+  }
+}
+
+function onChannelChange() {
+  const arn = document.getElementById('channel-select').value;
+  const cached = arn ? getKey(arn) : null;
+  document.getElementById('stream-key').value = cached || '';
+}
+document.getElementById('channel-select').addEventListener('change', onChannelChange);
+document.getElementById('stream-key').addEventListener('change', () => {
+  const arn = document.getElementById('channel-select').value;
+  const v = document.getElementById('stream-key').value.trim();
+  if (arn && v) saveKey(arn, v);
+});
+
+// --- media capture ---
+async function captureMedia(kind) {
+  const wantCam = kind === 'cam-mic' || kind === 'cam';
+  const wantScreen = kind === 'screen-mic' || kind === 'screen';
+  const wantMic = kind === 'cam-mic' || kind === 'screen-mic' || kind === 'cam';
+  // For "cam" alone we still grab mic (most useful default); for "screen" alone we don't.
+  let video = null, audio = null;
+
+  if (wantCam) {
+    const ms = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: wantMic
+    });
+    video = ms.getVideoTracks()[0] || null;
+    audio = ms.getAudioTracks()[0] || null;
+  }
+  if (wantScreen) {
+    const ds = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+    video = ds.getVideoTracks()[0] || null;
+    if (kind === 'screen-mic') {
+      const ms = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audio = ms.getAudioTracks()[0] || null;
+    }
+  }
+
+  const out = new MediaStream();
+  if (video) out.addTrack(video);
+  if (audio) out.addTrack(audio);
+  return out;
+}
+
+// --- start / stop ---
+async function start() {
+  clearError();
+  const arn = document.getElementById('channel-select').value;
+  const streamKey = document.getElementById('stream-key').value.trim();
+  if (!arn) { showError('No channel selected.'); return; }
+  if (!streamKey) { showError('Stream key required.'); return; }
+  saveKey(arn, streamKey);
+
+  document.getElementById('btn-start').disabled = true;
+
+  try {
+    setStatus('capturing media…');
+    localStream = await captureMedia(selectedSource);
+    document.getElementById('preview').srcObject = localStream;
+    document.getElementById('tracks-info').textContent =
+      localStream.getTracks().map(t => `${t.kind}:${t.label || '(unlabeled)'}`).join(', ') || '(none)';
+
+    setStatus('negotiating WHIP…');
+    pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    pc.addEventListener('connectionstatechange', () => {
+      const s = pc.connectionState;
+      document.getElementById('conn-state').textContent = s;
+      const dot = document.getElementById('dot-conn');
+      dot.classList.remove('live','warn','err');
+      if (s === 'connected') dot.classList.add('live');
+      else if (s === 'connecting' || s === 'new') dot.classList.add('warn');
+      else if (s === 'failed' || s === 'disconnected' || s === 'closed') dot.classList.add('err');
+    });
+    pc.addEventListener('iceconnectionstatechange', () => {
+      const s = pc.iceConnectionState;
+      document.getElementById('ice-state').textContent = s;
+      const dot = document.getElementById('dot-ice');
+      dot.classList.remove('live','warn','err');
+      if (s === 'connected' || s === 'completed') dot.classList.add('live');
+      else if (s === 'checking' || s === 'new') dot.classList.add('warn');
+      else if (s === 'failed' || s === 'disconnected' || s === 'closed') dot.classList.add('err');
+    });
+
+    for (const t of localStream.getTracks()) pc.addTrack(t, localStream);
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await waitForIceGather(pc);
+
+    const sdp = pc.localDescription && pc.localDescription.sdp;
+    if (!sdp) throw new Error('failed to generate local SDP');
+
+    const res = await fetch(`/api/channels/${arnEnc(arn)}/whip`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/sdp',
+        'Authorization': 'Bearer ' + streamKey
+      },
+      body: sdp
+    });
+
+    if (!res.ok) throw new Error(`WHIP ${res.status}: ${await res.text()}`);
+    const answerSdp = await res.text();
+    whipResource = res.headers.get('Location') || null;
+    document.getElementById('whip-resource').textContent = whipResource || '(none)';
+
+    await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+
+    document.getElementById('pub-state').textContent = 'published';
+    document.getElementById('dot-pub').classList.add('live');
+    document.getElementById('btn-stop').disabled = false;
+    setStatus('publishing');
+  } catch (e) {
+    showError(e.message || String(e));
+    setStatus('error');
+    document.getElementById('pub-state').textContent = 'publish-error';
+    document.getElementById('dot-pub').classList.add('err');
+    await stop().catch(() => {});
+    document.getElementById('btn-start').disabled = false;
+  }
+}
+
+async function stop() {
+  if (whipResource) {
+    try {
+      const streamKey = document.getElementById('stream-key').value.trim();
+      await fetch(whipResource, {
+        method: 'DELETE',
+        headers: streamKey ? { 'Authorization': 'Bearer ' + streamKey } : {}
+      });
+    } catch (_) { /* best-effort */ }
+  }
+  if (pc) { try { pc.close(); } catch (_) {} pc = null; }
+  if (localStream) {
+    for (const t of localStream.getTracks()) { try { t.stop(); } catch (_) {} }
+    localStream = null;
+  }
+  document.getElementById('preview').srcObject = null;
+  whipResource = null;
+  document.getElementById('whip-resource').textContent = '–';
+  document.getElementById('pub-state').textContent = 'not-published';
+  document.getElementById('dot-pub').classList.remove('live','warn','err');
+  document.getElementById('btn-start').disabled = false;
+  document.getElementById('btn-stop').disabled = true;
+  setStatus('idle');
+}
+
+function waitForIceGather(pc, timeoutMs = 3000) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => { pc.removeEventListener('icegatheringstatechange', onChange); resolve(); };
+    const onChange = () => { if (pc.iceGatheringState === 'complete') done(); };
+    pc.addEventListener('icegatheringstatechange', onChange);
+    setTimeout(done, timeoutMs);
+  });
+}
+
+// --- bootstrap ---
+document.getElementById('btn-start').addEventListener('click', start);
+document.getElementById('btn-stop').addEventListener('click', stop);
+window.addEventListener('beforeunload', () => { try { stop(); } catch (_) {} });
+
+getToken();
+loadChannels();
+</script>
+</body>
+</html>

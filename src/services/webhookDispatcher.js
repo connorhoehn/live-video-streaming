@@ -10,8 +10,35 @@ const BACKOFF_MS = [5000, 15000, 60000, 300000];
 const MAX_ATTEMPTS = 5;
 const WORKER_TICK_MS = 2000;
 const POST_TIMEOUT_MS = 4000;
+const WEBHOOK_FORMAT = (process.env.WEBHOOK_FORMAT || 'native').toLowerCase();
 
 function retryKey(arn) { return `webhook:retry:${arn}`; }
+
+const EB_DETAIL_TYPES = {
+  'stream.started': 'IVS Stream State Change',
+  'stream.ended': 'IVS Stream State Change',
+  'recording.started': 'IVS Recording State Change',
+  'recording.completed': 'IVS Recording State Change',
+  'stream.thumbnail.updated': 'IVS Stream Thumbnail Update'
+};
+
+function buildEventBridgePayload(eventType, channelArn, channel, data) {
+  return {
+    version: '0',
+    id: crypto.randomUUID(),
+    'detail-type': EB_DETAIL_TYPES[eventType] || 'IVS Custom Event',
+    source: 'aws.ivs',
+    account: 'local',
+    time: new Date().toISOString(),
+    region: 'us-east-1',
+    resources: [channelArn],
+    detail: {
+      event_name: eventType,
+      stream_id: channelArn,
+      ...(data || {})
+    }
+  };
+}
 
 class WebhookDispatcher {
   constructor({ channelStore, redisMesh }) {
@@ -27,13 +54,19 @@ class WebhookDispatcher {
     try {
       const ch = await this.channelStore.get(channelArn);
       if (!ch || !ch.webhookUrl) return;
-      const event = {
-        id: crypto.randomUUID(),
-        type: eventType,
-        channelArn,
-        occurredAt: new Date().toISOString(),
-        data: payload || {}
-      };
+      let event;
+      if (WEBHOOK_FORMAT === 'eventbridge') {
+        event = buildEventBridgePayload(eventType, channelArn, ch, payload);
+        Object.defineProperty(event, 'type', { value: eventType, enumerable: false });
+      } else {
+        event = {
+          id: crypto.randomUUID(),
+          type: eventType,
+          channelArn,
+          occurredAt: new Date().toISOString(),
+          data: payload || {}
+        };
+      }
       await this._deliver(ch.webhookUrl, event, 1, channelArn);
     } catch (err) {
       console.error('[WEBHOOK] emit failed:', err.message);
@@ -117,3 +150,4 @@ class WebhookDispatcher {
 }
 
 module.exports = WebhookDispatcher;
+module.exports.buildEventBridgePayload = buildEventBridgePayload;
