@@ -1,0 +1,136 @@
+// DVR playlist synthesizer (Phase F6).
+// Builds a VOD-style HLS m3u8 from past recordings overlapping a [from, to] window.
+//
+// Two recording shapes are tolerated:
+//   1) Single fragmented MP4 per recording (current RecordingManager). Each recording
+//      becomes one #EXTINF entry with duration = endedAt - startedAt (or window cap).
+//      Most HLS players treat this as a single-segment VOD.
+//   2) Segmented MP4 (Phase F4) — when a recording.path is a directory, every .m4s/.mp4
+//      file inside becomes its own #EXTINF line ordered by mtime.
+//
+// Ongoing recordings (no endedAt) are also picked up by listing files in
+// recordingDir/<arn-safe>/ that were modified inside the window.
+//
+// Returns: { body, segments } where segments[i] = { path, durationSec } so the route
+// handler can serve `/dvr/segments/:idx` from disk.
+
+const fs = require('fs');
+const path = require('path');
+
+function arnSafe(arn) {
+  return arn.replace(/[^a-zA-Z0-9._-]/g, '_');
+}
+
+function parseIso(s, fallback) {
+  if (!s) return fallback;
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? new Date(t) : fallback;
+}
+
+function overlaps(aStart, aEnd, bStart, bEnd) {
+  return aStart <= bEnd && bStart <= aEnd;
+}
+
+// Walk recordingDir/<arnSafe>/ for any .mp4/.m4s file mtime-inside the window
+// that wasn't already represented by a Redis recordings entry (path match).
+function discoverFiles({ recordingDir, arn, fromMs, toMs, knownPaths }) {
+  if (!recordingDir) return [];
+  const root = path.join(recordingDir, arnSafe(arn));
+  // Layout (Phase F4): root/<recordingId>/recording_NNNNN.mp4 — walk one level.
+  // Legacy layout: root/<recordingId>.mp4 — also tolerated.
+  const out = [];
+  function visit(dir) {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        visit(full);
+        continue;
+      }
+      if (!/\.(mp4|m4s)$/.test(e.name)) continue;
+      if (knownPaths.has(full)) continue;
+      let stat;
+      try { stat = fs.statSync(full); } catch (_) { continue; }
+      if (stat.size <= 0) continue;
+      const mtime = stat.mtimeMs;
+      if (mtime >= fromMs && mtime <= toMs + 60_000) {
+        out.push({ path: full, mtime, size: stat.size });
+      }
+    }
+  }
+  visit(root);
+  out.sort((a, b) => a.mtime - b.mtime);
+  return out;
+}
+
+async function synthesize({ arn, fromIso, toIso, channelStore, recordingDir }) {
+  const now = new Date();
+  const from = parseIso(fromIso, new Date(now.getTime() - 60 * 60 * 1000));
+  const to = parseIso(toIso, now);
+  if (from > to) {
+    const err = new Error('from must be <= to');
+    err.code = 'BAD_RANGE';
+    throw err;
+  }
+  const fromMs = from.getTime();
+  const toMs = to.getTime();
+
+  // 1. Pull persisted recordings from Redis.
+  const redis = channelStore && channelStore.redis;
+  let raw = [];
+  if (redis && redis.connected) {
+    try {
+      raw = await redis.client.lRange(`recordings:${arn}`, 0, -1);
+    } catch (_) {}
+  }
+  const known = new Set();
+  const segments = [];
+  for (const item of raw) {
+    let rec;
+    try { rec = JSON.parse(item); } catch (_) { continue; }
+    if (!rec || !rec.path) continue;
+    known.add(rec.path);
+    const start = rec.startedAt ? Date.parse(rec.startedAt) : null;
+    const end = rec.endedAt ? Date.parse(rec.endedAt) : toMs; // ongoing → now
+    if (start == null || !Number.isFinite(start)) continue;
+    if (!overlaps(start, end, fromMs, toMs)) continue;
+    let size = 0;
+    try { size = fs.statSync(rec.path).size; } catch (_) { continue; }
+    if (size <= 0) continue;
+    const durationSec = Math.max(1, Math.round((end - start) / 1000));
+    segments.push({ path: rec.path, durationSec, startedAt: start });
+  }
+
+  // 2. Discover any in-flight files not yet persisted to Redis.
+  const discovered = discoverFiles({ recordingDir, arn, fromMs, toMs, knownPaths: known });
+  for (const f of discovered) {
+    segments.push({ path: f.path, durationSec: 10, startedAt: f.mtime });
+  }
+
+  segments.sort((a, b) => a.startedAt - b.startedAt);
+
+  if (segments.length === 0) {
+    const err = new Error('no recordings overlap the requested window');
+    err.code = 'NO_SEGMENTS';
+    throw err;
+  }
+
+  const targetDuration = segments.reduce((m, s) => Math.max(m, s.durationSec), 1);
+  const lines = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXT-X-PLAYLIST-TYPE:VOD',
+    `#EXT-X-TARGETDURATION:${targetDuration}`,
+    '#EXT-X-MEDIA-SEQUENCE:0'
+  ];
+  segments.forEach((s, i) => {
+    lines.push(`#EXTINF:${s.durationSec.toFixed(3)},`);
+    lines.push(`segments/${i}`);
+  });
+  lines.push('#EXT-X-ENDLIST');
+
+  return { body: lines.join('\n') + '\n', segments };
+}
+
+module.exports = { synthesize, arnSafe };

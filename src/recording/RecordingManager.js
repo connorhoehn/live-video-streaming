@@ -1,16 +1,18 @@
 // Per-channel recording pipeline manager.
-// Mirrors HlsMuxer pattern: Consumer → PlainTransport → FFmpeg, but FFmpeg writes
-// a fragmented MP4 file to local disk (and optionally uploads to S3 on stop).
-// Triggered by channel.recordingConfiguration.enabled when a producer is added.
-// Stop-when-empty is handled by tick() polling — or explicit stopRecording(arn).
+// FFmpeg writes a series of fragmented MP4 segments via `-f segment`. As each
+// segment is closed by ffmpeg, a fs.watch hook detects the new file and uploads
+// it to the configured storage backend (local | s3 | gcs | azure).
+// On stopRecording(arn) we SIGTERM ffmpeg, wait for the last segment to flush,
+// upload anything remaining, then emit recording.completed.
 
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const net = require('net');
+const { createBackend } = require('../storage');
 
-const ANNOUNCED_IP = process.env.MESH_ANNOUNCED_IP || '127.0.0.1';
+const SEGMENT_TIME_SEC = parseInt(process.env.RECORDING_SEGMENT_SECONDS, 10) || 30;
 
 function pickFreeUdpPort() {
   return new Promise((resolve, reject) => {
@@ -101,8 +103,7 @@ class RecordingManager {
     this.roomManager = roomManager;
     this.meshPipeManager = meshPipeManager;
     this.webhookDispatcher = webhookDispatcher;
-    this.outputDir = outputDir;
-    // arn -> { ffmpegProc, outputPath, startedAt, transports, consumers, recordingId, config }
+    this.outputDir = outputDir; // local scratch dir; ffmpeg always writes here first
     this.activeRecordings = new Map();
     this.pending = new Map();
     this._tickTimer = null;
@@ -116,6 +117,16 @@ class RecordingManager {
   isRunning(arn) {
     const s = this.activeRecordings.get(arn);
     return !!(s && s.ffmpegProc && !s.ffmpegProc.killed);
+  }
+
+  _backendFor(cfg) {
+    return createBackend({
+      destination: cfg.destination || 'local',
+      outputDir: this.outputDir,
+      s3: cfg.s3,
+      gcs: cfg.gcs,
+      azure: cfg.azure
+    });
   }
 
   // Idempotent: if already recording, returns the existing session info.
@@ -143,7 +154,16 @@ class RecordingManager {
       const startedAt = new Date();
       const ts = startedAt.toISOString().replace(/[:.]/g, '-');
       const recordingId = `${ts}-${crypto.randomBytes(4).toString('hex')}`;
-      const outputPath = path.join(dir, `${recordingId}.mp4`);
+      const segDir = path.join(dir, recordingId);
+      fs.mkdirSync(segDir, { recursive: true });
+
+      // Build the storage backend (lazy: per-recording so config changes take effect).
+      let backend;
+      try { backend = this._backendFor(cfg); }
+      catch (err) {
+        console.error(`[REC] backend init failed arn=${arn}: ${err.message}`);
+        throw err;
+      }
 
       const transports = [];
       const consumers = [];
@@ -193,40 +213,58 @@ class RecordingManager {
         }
 
         const sdp = buildSdp({ videoConsumer, videoPort, audioConsumer, audioPort });
-        const sdpPath = path.join(dir, `${recordingId}.sdp`);
+        const sdpPath = path.join(segDir, 'input.sdp');
         fs.writeFileSync(sdpPath, sdp);
 
-        // Fragmented MP4: empty_moov + default_base_moof allow graceful termination
-        // if ffmpeg is killed before it writes the moov atom at the tail.
+        // Segment muxer: fragmented MP4, one file every SEGMENT_TIME_SEC.
+        // %05d → recording_00000.mp4, recording_00001.mp4, ...
+        const segPattern = path.join(segDir, 'recording_%05d.mp4');
         const ffmpegArgs = [
           '-protocol_whitelist', 'file,udp,rtp',
           '-i', sdpPath,
           '-c', 'copy',
-          '-movflags', '+faststart+frag_keyframe+empty_moov+default_base_moof',
-          '-f', 'mp4',
-          outputPath
+          '-f', 'segment',
+          '-segment_time', String(SEGMENT_TIME_SEC),
+          '-reset_timestamps', '1',
+          '-segment_format', 'mp4',
+          '-segment_format_options', 'movflags=+faststart+frag_keyframe+empty_moov+default_base_moof',
+          segPattern
         ];
         const ffmpegProc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
         ffmpegProc.stderr.on('data', d => {
           const s = d.toString().trim();
           if (s) console.log(`[REC:${arn}] ${s.split('\n').pop()}`);
         });
+
+        const session = {
+          recordingId, segDir, sdpPath, startedAt,
+          transports, consumers, ffmpegProc, config: cfg,
+          backend,
+          // per-segment upload tracking
+          segments: [],            // [{ key, url, size, file }] — completed uploads
+          uploadInFlight: new Map(), // file -> Promise
+          seenFiles: new Set(),
+          _stopping: false
+        };
+
+        // Watch for new segments. ffmpeg closes the previous segment when it
+        // opens a new one — so when we see file N appear, file N-1 is finalized.
+        session.watcher = fs.watch(segDir, (event, filename) => {
+          if (!filename || !/^recording_\d+\.mp4$/.test(filename)) return;
+          this._onSegmentEvent(arn, session, filename).catch(e => {
+            console.error(`[REC] segment handler failed arn=${arn} f=${filename}: ${e.message}`);
+          });
+        });
+
         ffmpegProc.on('exit', (code, sig) => {
           console.log(`[REC] ffmpeg exited arn=${arn} code=${code} sig=${sig}`);
-          const s = this.activeRecordings.get(arn);
-          if (s && s.ffmpegProc === ffmpegProc && !s._stopping) {
-            // Self-cleanup if ffmpeg exited on its own (e.g., input ended).
+          if (!session._stopping) {
             this.stopRecording(arn).catch(e => console.error('[REC] cleanup failed:', e.message));
           }
         });
 
-        const session = {
-          recordingId, outputPath, sdpPath, startedAt,
-          transports, consumers, ffmpegProc, config: cfg,
-          _stopping: false
-        };
         this.activeRecordings.set(arn, session);
-        console.log(`[REC] started arn=${arn} id=${recordingId} path=${outputPath} dest=${cfg.destination || 'local'}`);
+        console.log(`[REC] started arn=${arn} id=${recordingId} segDir=${segDir} dest=${cfg.destination || 'local'}`);
 
         if (this.webhookDispatcher) {
           this.webhookDispatcher.emit(arn, 'recording.started', {
@@ -251,6 +289,48 @@ class RecordingManager {
     return promise;
   }
 
+  // Called when fs.watch fires for a file in the segment dir.
+  // Strategy: when ffmpeg opens segment N, the previous segment (N-1) is fully
+  // written. We track which files have been "seen" and upload the predecessor.
+  async _onSegmentEvent(arn, session, filename) {
+    if (session.seenFiles.has(filename)) return;
+    session.seenFiles.add(filename);
+    const m = filename.match(/^recording_(\d+)\.mp4$/);
+    if (!m) return;
+    const n = parseInt(m[1], 10);
+    if (n === 0) return; // wait until 0 is closed (when 1 appears)
+    const prev = `recording_${String(n - 1).padStart(5, '0')}.mp4`;
+    await this._uploadSegment(arn, session, prev);
+  }
+
+  async _uploadSegment(arn, session, filename) {
+    if (session.uploadInFlight.has(filename)) return session.uploadInFlight.get(filename);
+    if (session.segments.find(s => s.file === filename)) return; // already done
+    const local = path.join(session.segDir, filename);
+    if (!fs.existsSync(local)) return;
+
+    const cfg = session.config || {};
+    const prefix = (cfg.s3 && cfg.s3.prefix) ? cfg.s3.prefix.replace(/^\/|\/$/g, '') : arnSafe(arn);
+    const key = `${prefix}/${session.recordingId}/${filename}`;
+
+    const p = (async () => {
+      try {
+        const { url, size } = await session.backend.putFile(key, local, 'video/mp4');
+        const entry = { key, url, size, file: filename };
+        session.segments.push(entry);
+        console.log(`[REC] segment uploaded arn=${arn} ${filename} -> ${url} (${size}B)`);
+        return entry;
+      } catch (err) {
+        console.error(`[REC] segment upload failed arn=${arn} ${filename}: ${err.message}`);
+        throw err;
+      } finally {
+        session.uploadInFlight.delete(filename);
+      }
+    })();
+    session.uploadInFlight.set(filename, p);
+    return p;
+  }
+
   async stopRecording(arn) {
     const s = this.activeRecordings.get(arn);
     if (!s) return null;
@@ -258,7 +338,7 @@ class RecordingManager {
     s._stopping = true;
     this.activeRecordings.delete(arn);
 
-    // SIGTERM → ffmpeg writes trailer. Wait briefly for flush.
+    // SIGTERM → ffmpeg flushes the final segment.
     if (s.ffmpegProc && !s.ffmpegProc.killed) {
       try { s.ffmpegProc.kill('SIGTERM'); } catch (_) {}
       await new Promise(resolve => {
@@ -269,67 +349,61 @@ class RecordingManager {
       });
     }
 
+    if (s.watcher) { try { s.watcher.close(); } catch (_) {} }
+
     for (const c of s.consumers) { try { c.close(); } catch (_) {} }
     for (const t of s.transports) {
       try { this.transportManager.transports.delete(t.id); } catch (_) {}
       try { t.close(); } catch (_) {}
     }
 
-    const endedAt = new Date();
-    let sizeBytes = 0;
-    try { sizeBytes = fs.statSync(s.outputPath).size; } catch (_) {}
+    // Drain any in-flight uploads, then upload anything we haven't yet.
+    try { await Promise.all([...s.uploadInFlight.values()]); } catch (_) {}
 
-    let s3Url;
-    if (s.config && s.config.destination === 's3' && s.config.s3 && sizeBytes > 0) {
-      try {
-        s3Url = await this._uploadToS3(s.config.s3, s.outputPath, s.recordingId);
-      } catch (err) {
-        console.error(`[REC] s3 upload failed arn=${arn}: ${err.message}`);
-      }
+    let entries = [];
+    try { entries = fs.readdirSync(s.segDir).filter(f => /^recording_\d+\.mp4$/.test(f)).sort(); }
+    catch (_) {}
+    for (const f of entries) {
+      if (s.segments.find(seg => seg.file === f)) continue;
+      try { await this._uploadSegment(arn, s, f); }
+      catch (err) { console.error(`[REC] final upload failed arn=${arn} ${f}: ${err.message}`); }
     }
+    try { await Promise.all([...s.uploadInFlight.values()]); } catch (_) {}
+
+    const endedAt = new Date();
+    const totalSize = s.segments.reduce((acc, seg) => acc + (seg.size || 0), 0);
+    const durationMs = endedAt.getTime() - s.startedAt.getTime();
 
     const record = {
       recordingId: s.recordingId,
       startedAt: s.startedAt.toISOString(),
       endedAt: endedAt.toISOString(),
-      durationMs: endedAt.getTime() - s.startedAt.getTime(),
-      path: s.outputPath,
-      sizeBytes,
-      s3Url: s3Url || null,
-      destination: (s.config && s.config.destination) || 'local'
+      durationMs,
+      destination: (s.config && s.config.destination) || 'local',
+      segments: s.segments.map(seg => ({ key: seg.key, url: seg.url, size: seg.size })),
+      totalSize,
+      // back-compat fields (single-file callers used to read these)
+      path: s.segDir,
+      sizeBytes: totalSize,
+      s3Url: s.segments[0] ? s.segments[0].url : null
     };
 
     await this._persistRecord(arn, record);
 
     if (this.webhookDispatcher) {
-      this.webhookDispatcher.emit(arn, 'recording.completed', record).catch(() => {});
+      this.webhookDispatcher.emit(arn, 'recording.completed', {
+        recordingId: record.recordingId,
+        segments: record.segments,
+        totalSize: record.totalSize,
+        durationMs: record.durationMs,
+        destination: record.destination
+      }).catch(() => {});
     }
 
-    // Best-effort cleanup of sdp scratch file.
     try { fs.unlinkSync(s.sdpPath); } catch (_) {}
 
-    console.log(`[REC] stopped arn=${arn} id=${s.recordingId} size=${sizeBytes} s3=${!!s3Url}`);
+    console.log(`[REC] stopped arn=${arn} id=${s.recordingId} segments=${s.segments.length} totalSize=${totalSize}`);
     return record;
-  }
-
-  async _uploadToS3(s3Cfg, filePath, recordingId) {
-    // Lazy-require so the SDK is only loaded when actually needed.
-    let S3Client, PutObjectCommand;
-    try {
-      ({ S3Client, PutObjectCommand } = require('@aws-sdk/client-s3'));
-    } catch (err) {
-      throw new Error('@aws-sdk/client-s3 not installed');
-    }
-    const client = new S3Client({
-      region: s3Cfg.region,
-      credentials: s3Cfg.accessKey && s3Cfg.secretKey
-        ? { accessKeyId: s3Cfg.accessKey, secretAccessKey: s3Cfg.secretKey }
-        : undefined
-    });
-    const key = `${(s3Cfg.prefix || '').replace(/^\/|\/$/g, '')}/${recordingId}.mp4`.replace(/^\/+/, '');
-    const Body = fs.createReadStream(filePath);
-    await client.send(new PutObjectCommand({ Bucket: s3Cfg.bucket, Key: key, Body, ContentType: 'video/mp4' }));
-    return `s3://${s3Cfg.bucket}/${key}`;
   }
 
   async _persistRecord(arn, record) {

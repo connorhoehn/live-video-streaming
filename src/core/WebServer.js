@@ -36,6 +36,10 @@ class WebServer {
   }
 
   setupRoutes() {
+    // Ops dashboard SPA (Phase F2). Mount explicitly so the catch-all SPA route below
+    // doesn't shadow it and so it works even when accessed via /admin (no trailing slash).
+    this.app.use('/admin', express.static(path.join(__dirname, '../../public/admin')));
+
     // Serve public files directly (without /public prefix)
     this.app.use(express.static(path.join(__dirname, '../../public')));
     

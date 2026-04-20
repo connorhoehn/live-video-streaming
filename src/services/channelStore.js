@@ -6,14 +6,22 @@
 // recordingConfiguration / thumbnailConfig are stored as JSON strings; decoded on read.
 const crypto = require('crypto');
 
+// destination: 'local' | 's3' | 'gcs' | 'azure'
+// Backend-specific config lives under matching keys (s3/gcs/azure); each is an
+// opaque passthrough object handed to the storage backend factory.
 const DEFAULT_RECORDING_CONFIG = { enabled: false, destination: 'local' };
+const ALLOWED_RECORDING_KEYS = ['enabled', 'destination', 's3', 'gcs', 'azure'];
 const DEFAULT_THUMBNAIL_CONFIG = { enabled: true, intervalSeconds: 10 };
 
 function decodeRecordingConfig(raw) {
   if (!raw) return { ...DEFAULT_RECORDING_CONFIG };
   try {
     const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    return { ...DEFAULT_RECORDING_CONFIG, ...parsed };
+    const out = { ...DEFAULT_RECORDING_CONFIG };
+    for (const k of ALLOWED_RECORDING_KEYS) {
+      if (parsed[k] !== undefined) out[k] = parsed[k];
+    }
+    return out;
   } catch (_) {
     return { ...DEFAULT_RECORDING_CONFIG };
   }

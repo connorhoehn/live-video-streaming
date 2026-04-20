@@ -1,0 +1,625 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ops Dashboard — Channels</title>
+<style>
+:root {
+  --bg: #0e1116;
+  --panel: #161b22;
+  --panel2: #1c222b;
+  --border: #2a313c;
+  --text: #d0d7de;
+  --muted: #7d8590;
+  --accent: #58a6ff;
+  --accent2: #1f6feb;
+  --green: #3fb950;
+  --red: #f85149;
+  --yellow: #d29922;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+header {
+  background: var(--panel); border-bottom: 1px solid var(--border);
+  padding: 10px 20px; display: flex; align-items: center; gap: 24px;
+}
+header h1 { margin: 0; font-size: 16px; font-weight: 600; }
+nav { display: flex; gap: 4px; }
+nav button {
+  background: transparent; border: 1px solid transparent; color: var(--muted);
+  padding: 6px 12px; border-radius: 6px; cursor: pointer; font: inherit;
+}
+nav button:hover { color: var(--text); }
+nav button.active { color: var(--text); background: var(--panel2); border-color: var(--border); }
+main { padding: 20px; max-width: 1400px; margin: 0 auto; }
+.tab { display: none; }
+.tab.active { display: block; }
+table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: middle; }
+th { background: var(--panel2); font-weight: 600; font-size: 12px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
+tbody tr:nth-child(even) { background: var(--panel2); }
+tbody tr:hover { background: #20262f; }
+tbody tr:last-child td { border-bottom: 0; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+.dot.live { background: var(--green); box-shadow: 0 0 8px var(--green); }
+.dot.idle { background: #4a5260; }
+.muted { color: var(--muted); font-size: 12px; }
+.btn {
+  background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+  padding: 4px 10px; border-radius: 5px; cursor: pointer; font: inherit; font-size: 12px;
+}
+.btn:hover { background: #20262f; border-color: #3a414d; }
+.btn.primary { background: var(--accent2); border-color: var(--accent2); color: #fff; }
+.btn.primary:hover { background: #2a7eef; }
+.btn.danger { background: transparent; color: var(--red); border-color: #5c2222; }
+.btn.danger:hover { background: #2c1414; }
+.btn-row { display: flex; gap: 4px; flex-wrap: wrap; }
+code, .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
+.thumb {
+  width: 80px; height: 45px; object-fit: cover; background: #000; border: 1px solid var(--border); border-radius: 3px;
+}
+.thumb.empty { display: inline-block; color: var(--muted); text-align: center; line-height: 45px; font-size: 10px; }
+.copy { cursor: pointer; }
+.copy:hover { color: var(--accent); }
+.toolbar { display: flex; gap: 8px; margin-bottom: 12px; align-items: center; }
+.toolbar input { background: var(--panel); border: 1px solid var(--border); color: var(--text); padding: 6px 10px; border-radius: 5px; font: inherit; }
+.empty-state { padding: 40px; text-align: center; color: var(--muted); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; }
+
+/* Modal */
+.modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: none; align-items: flex-start; justify-content: center; padding: 40px 20px; overflow-y: auto; z-index: 100; }
+.modal-bg.show { display: flex; }
+.modal {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+  width: 100%; max-width: 900px; padding: 20px; box-shadow: 0 16px 48px rgba(0,0,0,0.5);
+}
+.modal h2 { margin: 0 0 4px 0; font-size: 18px; }
+.modal h3 { margin: 20px 0 8px 0; font-size: 13px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+.modal .close { float: right; background: transparent; border: 0; color: var(--muted); font-size: 22px; cursor: pointer; line-height: 1; }
+.modal .close:hover { color: var(--text); }
+.kv { display: grid; grid-template-columns: 160px 1fr; gap: 6px 12px; align-items: center; font-size: 13px; }
+.kv label { color: var(--muted); }
+.kv input, .kv select {
+  background: var(--panel); border: 1px solid var(--border); color: var(--text);
+  padding: 4px 8px; border-radius: 4px; font: inherit; font-size: 13px; width: 100%;
+}
+.field-row { display: flex; gap: 6px; align-items: center; }
+.field-row > * { flex: 1; }
+.field-row .btn { flex: 0 0 auto; }
+.list { background: var(--panel); border: 1px solid var(--border); border-radius: 5px; }
+.list-item { padding: 6px 10px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.list-item:last-child { border-bottom: 0; }
+.list-empty { padding: 12px; color: var(--muted); text-align: center; font-size: 12px; }
+.flex { display: flex; gap: 8px; align-items: center; }
+.tag { display: inline-block; padding: 1px 6px; background: var(--panel2); border: 1px solid var(--border); border-radius: 3px; font-size: 11px; color: var(--muted); }
+.tag.green { color: var(--green); border-color: #1d4029; }
+.tag.yellow { color: var(--yellow); border-color: #5a4310; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 12px; }
+.card h4 { margin: 0 0 8px 0; font-size: 14px; }
+.card .stat { display: flex; justify-content: space-between; padding: 2px 0; font-size: 13px; }
+.card .stat span:first-child { color: var(--muted); }
+iframe { width: 100%; height: 80vh; border: 1px solid var(--border); border-radius: 6px; background: #fff; }
+.toast { position: fixed; bottom: 20px; right: 20px; background: var(--panel2); border: 1px solid var(--border); padding: 10px 16px; border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,0.4); transition: opacity 0.3s; z-index: 200; }
+.toast.fade { opacity: 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Ops Dashboard</h1>
+  <nav>
+    <button data-tab="channels" class="active">Channels</button>
+    <button data-tab="mesh">Mesh</button>
+    <button data-tab="metrics">Metrics</button>
+  </nav>
+  <span style="margin-left:auto" class="muted" id="status-line">connecting…</span>
+</header>
+
+<main>
+  <!-- Channels tab -->
+  <section id="tab-channels" class="tab active">
+    <div class="toolbar">
+      <button class="btn primary" id="new-channel">+ New Channel</button>
+      <input id="new-channel-name" placeholder="channel name" />
+      <span class="muted" id="channel-count"></span>
+    </div>
+    <div id="channels-area"></div>
+  </section>
+
+  <!-- Mesh tab -->
+  <section id="tab-mesh" class="tab">
+    <div class="toolbar">
+      <span class="muted">Polled every 3s from each pod's /api/health and /api/mesh/pipe/producers.</span>
+    </div>
+    <div id="mesh-area" class="cards"></div>
+  </section>
+
+  <!-- Metrics tab -->
+  <section id="tab-metrics" class="tab">
+    <div class="toolbar">
+      <span class="muted">Grafana — sfu-overview dashboard (port-forwarded by Tilt to :3000).</span>
+    </div>
+    <iframe src="http://localhost:3000/d/sfu-overview/sfu-overview?orgId=1&kiosk" loading="lazy"></iframe>
+  </section>
+</main>
+
+<!-- Channel detail modal -->
+<div class="modal-bg" id="modal-bg">
+  <div class="modal" id="modal"></div>
+</div>
+
+<div id="toast-container"></div>
+
+<script type="module">
+// --- auth ---
+const TOKEN_KEY = 'admin-bearer';
+function getToken() {
+  let t = localStorage.getItem(TOKEN_KEY);
+  if (!t) {
+    t = prompt('Admin password (default: admin)') || 'admin';
+    localStorage.setItem(TOKEN_KEY, t);
+  }
+  return t;
+}
+function setToken(v) { localStorage.setItem(TOKEN_KEY, v); }
+function clearToken() { localStorage.removeItem(TOKEN_KEY); }
+
+// per-channel streamKey cache (so rotate/delete/PUT works for keys we've seen)
+const KEYS_KEY = 'admin-channel-keys';
+function loadKeys() { try { return JSON.parse(localStorage.getItem(KEYS_KEY) || '{}'); } catch { return {}; } }
+function saveKey(arn, key) {
+  const m = loadKeys(); m[arn] = key; localStorage.setItem(KEYS_KEY, JSON.stringify(m));
+}
+function getKey(arn) { return loadKeys()[arn] || null; }
+function deleteKey(arn) { const m = loadKeys(); delete m[arn]; localStorage.setItem(KEYS_KEY, JSON.stringify(m)); }
+
+// --- helpers ---
+function authHeaders(extra) {
+  return Object.assign({ Authorization: 'Bearer ' + getToken() }, extra || {});
+}
+function streamKeyHeaders(arn) {
+  const k = getKey(arn);
+  if (!k) throw new Error('No streamKey cached for this channel — rotate the key once or recreate.');
+  return { Authorization: 'Bearer ' + k, 'Content-Type': 'application/json' };
+}
+async function api(path, opts) {
+  opts = opts || {};
+  opts.headers = Object.assign(authHeaders(), opts.headers || {});
+  if (opts.body && typeof opts.body !== 'string') {
+    opts.body = JSON.stringify(opts.body);
+    opts.headers['Content-Type'] = 'Content-Type' in opts.headers ? opts.headers['Content-Type'] : 'application/json';
+  }
+  const r = await fetch(path, opts);
+  if (!r.ok) throw new Error(`${r.status} ${path}: ${await r.text()}`);
+  const ct = r.headers.get('content-type') || '';
+  if (r.status === 204) return null;
+  return ct.includes('application/json') ? r.json() : r.text();
+}
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function arnEnc(a) { return encodeURIComponent(a); }
+function shortArn(a) { return (a || '').split('/').pop() || ''; }
+function toast(msg, ms) {
+  const el = document.createElement('div');
+  el.className = 'toast'; el.textContent = msg;
+  document.getElementById('toast-container').appendChild(el);
+  setTimeout(() => el.classList.add('fade'), (ms || 1800));
+  setTimeout(() => el.remove(), (ms || 1800) + 350);
+}
+async function copy(text) {
+  try { await navigator.clipboard.writeText(text); toast('Copied'); }
+  catch { toast('Copy failed'); }
+}
+function setStatus(s) { document.getElementById('status-line').textContent = s; }
+
+// --- tabs ---
+let currentTab = 'channels';
+document.querySelectorAll('nav button').forEach(b => {
+  b.addEventListener('click', () => {
+    currentTab = b.dataset.tab;
+    document.querySelectorAll('nav button').forEach(x => x.classList.toggle('active', x === b));
+    document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.id === 'tab-' + currentTab));
+    if (currentTab === 'mesh') refreshMesh();
+  });
+});
+
+// --- channels list ---
+let channelsCache = [];
+let producersCache = []; // local-pod producers (best-effort, for live indicator)
+let pollChannels = null;
+
+async function refreshChannels() {
+  try {
+    const [chs, prods] = await Promise.all([
+      api('/api/channels'),
+      api('/api/producers').catch(() => [])
+    ]);
+    channelsCache = chs || [];
+    producersCache = prods || [];
+    setStatus(`${channelsCache.length} channel(s) — last poll ${new Date().toLocaleTimeString()}`);
+    renderChannels();
+  } catch (e) {
+    setStatus('error: ' + e.message);
+    if (String(e.message).startsWith('401')) {
+      clearToken(); getToken(); refreshChannels();
+    }
+  }
+}
+
+function producersForArn(arn) {
+  // /api/producers exposes roomId === arn (channels resource uses arn as roomId).
+  return producersCache.filter(p => p.roomId === arn);
+}
+
+function renderChannels() {
+  const area = document.getElementById('channels-area');
+  document.getElementById('channel-count').textContent = `${channelsCache.length} channel(s)`;
+  if (!channelsCache.length) {
+    area.innerHTML = '<div class="empty-state">No channels yet. Click "+ New Channel" to create one.</div>';
+    return;
+  }
+  const ts = Date.now();
+  const rows = channelsCache.map(ch => {
+    const prods = producersForArn(ch.arn);
+    const isLive = prods.length > 0;
+    const haveKey = !!getKey(ch.arn);
+    return `
+      <tr data-arn="${esc(ch.arn)}">
+        <td>
+          <img class="thumb" src="/api/channels/${arnEnc(ch.arn)}/thumbnail.jpg?t=${ts}"
+               onerror="this.style.display='none'; this.nextElementSibling.style.display='inline-block'">
+          <span class="thumb empty" style="display:none">no preview</span>
+        </td>
+        <td><strong>${esc(ch.name)}</strong><br><span class="muted mono">${esc(shortArn(ch.arn))}</span></td>
+        <td><span class="dot ${isLive ? 'live' : 'idle'}"></span>${isLive ? 'live' : 'idle'}<br><span class="muted">${prods.length} producer(s)</span></td>
+        <td>${haveKey ? `<code class="copy" data-copy="${esc(getKey(ch.arn))}">sk_•••${esc(getKey(ch.arn).slice(-6))}</code>` : '<span class="muted">unknown</span>'}</td>
+        <td><span class="muted mono copy" data-copy="${esc(ch.ingestEndpoint)}" title="${esc(ch.ingestEndpoint)}">ingest URL</span></td>
+        <td><span class="muted mono copy" data-copy="${esc(ch.playbackUrl)}" title="${esc(ch.playbackUrl)}">playback URL</span></td>
+        <td>
+          <div class="btn-row">
+            <button class="btn" data-act="open">Configure</button>
+            <button class="btn" data-act="rotate">Rotate Key</button>
+            <button class="btn danger" data-act="delete">Delete</button>
+          </div>
+        </td>
+      </tr>`;
+  }).join('');
+  area.innerHTML = `
+    <table>
+      <thead><tr>
+        <th>Preview</th><th>Name / ARN</th><th>Status</th><th>Stream Key</th>
+        <th>Ingest</th><th>Playback</th><th>Actions</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+
+  area.querySelectorAll('[data-copy]').forEach(el => el.addEventListener('click', () => copy(el.dataset.copy)));
+  area.querySelectorAll('tbody tr').forEach(tr => {
+    const arn = tr.dataset.arn;
+    tr.querySelectorAll('button[data-act]').forEach(btn => {
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        const act = btn.dataset.act;
+        if (act === 'open') openChannelModal(arn);
+        else if (act === 'rotate') rotateKey(arn);
+        else if (act === 'delete') deleteChannel(arn);
+      });
+    });
+  });
+}
+
+async function createChannel() {
+  const name = document.getElementById('new-channel-name').value.trim();
+  try {
+    const ch = await api('/api/channels', { method: 'POST', body: { name: name || undefined } });
+    if (ch.streamKey) saveKey(ch.arn, ch.streamKey);
+    document.getElementById('new-channel-name').value = '';
+    toast('Channel created');
+    refreshChannels();
+  } catch (e) { alert('Create failed: ' + e.message); }
+}
+
+async function rotateKey(arn) {
+  if (!confirm('Rotate stream key? Existing publishers will be disconnected.')) return;
+  try {
+    const ch = await api(`/api/channels/${arnEnc(arn)}/keys/rotate`, { method: 'POST' });
+    if (ch.streamKey) saveKey(arn, ch.streamKey);
+    toast('Key rotated');
+    refreshChannels();
+  } catch (e) { alert('Rotate failed: ' + e.message); }
+}
+
+async function deleteChannel(arn) {
+  if (!confirm(`Delete channel ${shortArn(arn)}?`)) return;
+  try {
+    await api(`/api/channels/${arnEnc(arn)}`, { method: 'DELETE' });
+    deleteKey(arn);
+    toast('Deleted');
+    refreshChannels();
+  } catch (e) { alert('Delete failed: ' + e.message); }
+}
+
+// --- channel detail modal ---
+let modalArn = null;
+let modalPoll = null;
+
+async function openChannelModal(arn) {
+  modalArn = arn;
+  document.getElementById('modal-bg').classList.add('show');
+  await renderModal();
+  if (modalPoll) clearInterval(modalPoll);
+  modalPoll = setInterval(renderModal, 2000);
+}
+function closeModal() {
+  modalArn = null;
+  if (modalPoll) { clearInterval(modalPoll); modalPoll = null; }
+  document.getElementById('modal-bg').classList.remove('show');
+}
+
+async function renderModal() {
+  if (!modalArn) return;
+  const arn = modalArn;
+  let ch, taps = [], recs = [];
+  try {
+    [ch, taps, recs] = await Promise.all([
+      api(`/api/channels/${arnEnc(arn)}`),
+      api(`/api/channels/${arnEnc(arn)}/taps`).catch(() => []),
+      api(`/api/channels/${arnEnc(arn)}/recordings`).catch(() => [])
+    ]);
+  } catch (e) {
+    document.getElementById('modal').innerHTML =
+      `<button class="close" onclick="window.__closeModal()">×</button>
+       <h2>Channel</h2><p class="muted">Failed to load: ${esc(e.message)}</p>`;
+    return;
+  }
+  const prods = producersForArn(arn);
+  const haveKey = !!getKey(arn);
+  const rec = ch.recordingConfiguration || { enabled: false, destination: 'local' };
+  const thumb = ch.thumbnailConfig || { enabled: true, intervalSeconds: 10 };
+  const s3 = rec.s3 || { bucket: '', region: '' };
+
+  document.getElementById('modal').innerHTML = `
+    <button class="close" id="m-close">×</button>
+    <h2>${esc(ch.name)}</h2>
+    <div class="muted mono" style="margin-bottom: 8px">${esc(ch.arn)}</div>
+
+    <h3>Stream Keys</h3>
+    <div class="kv">
+      <label>Current key</label>
+      <div class="field-row">
+        <input id="m-key" readonly value="${haveKey ? esc(getKey(arn)) : '(not cached locally — rotate to reveal)'}" />
+        ${haveKey ? '<button class="btn" id="m-copy-key">Copy</button>' : ''}
+        <button class="btn" id="m-rotate">Rotate</button>
+      </div>
+    </div>
+
+    <h3>Webhook</h3>
+    <div class="kv">
+      <label>URL</label>
+      <div class="field-row">
+        <input id="m-webhook" value="${esc(ch.webhookUrl || '')}" placeholder="https://example.com/hook" />
+        <button class="btn primary" id="m-save-webhook">Save</button>
+      </div>
+    </div>
+
+    <h3>Recording Config</h3>
+    <div class="kv">
+      <label>Enabled</label>
+      <div><input type="checkbox" id="m-rec-enabled" ${rec.enabled ? 'checked' : ''}></div>
+      <label>Destination</label>
+      <select id="m-rec-dest">
+        <option value="local" ${rec.destination === 'local' ? 'selected' : ''}>local</option>
+        <option value="s3" ${rec.destination === 's3' ? 'selected' : ''}>s3</option>
+      </select>
+      <label>S3 bucket</label>
+      <input id="m-rec-bucket" value="${esc(s3.bucket)}" placeholder="my-bucket" />
+      <label>S3 region</label>
+      <input id="m-rec-region" value="${esc(s3.region)}" placeholder="us-east-1" />
+      <label></label>
+      <div><button class="btn primary" id="m-save-rec">Save Recording Config</button></div>
+    </div>
+
+    <h3>Thumbnail Config</h3>
+    <div class="kv">
+      <label>Enabled</label>
+      <div><input type="checkbox" id="m-thumb-enabled" ${thumb.enabled !== false ? 'checked' : ''}></div>
+      <label>Interval (seconds)</label>
+      <div class="field-row">
+        <input id="m-thumb-interval" type="number" min="1" value="${esc(thumb.intervalSeconds || 10)}" />
+        <button class="btn primary" id="m-save-thumb">Save</button>
+      </div>
+    </div>
+
+    <h3>Live Producers (${prods.length})</h3>
+    <div class="list">
+      ${prods.length === 0 ? '<div class="list-empty">no active producers on this pod</div>' :
+        prods.map(p => `<div class="list-item">
+          <div><span class="tag green">${esc(p.kind)}</span> <code>${esc(p.id)}</code></div>
+          <div class="muted">participant: ${esc(p.participantId)} · node: ${esc(p.nodeId)}</div>
+        </div>`).join('')}
+    </div>
+
+    <h3>Active Taps (${taps.length})</h3>
+    <div class="list">
+      ${taps.length === 0 ? '<div class="list-empty">no active taps</div>' :
+        taps.map(t => `<div class="list-item">
+          <div>
+            <code>${esc(t.id || t.tapId || '')}</code>
+            <span class="tag">${esc((t.destination && t.destination.type) || '?')}</span>
+            <span class="muted mono">${esc((t.destination && (t.destination.target || t.destination.url)) || '')}</span>
+          </div>
+          <button class="btn danger" data-tap-del="${esc(t.id || t.tapId)}">Delete</button>
+        </div>`).join('')}
+    </div>
+
+    <h3>Add Tap</h3>
+    <div class="kv">
+      <label>Destination type</label>
+      <select id="m-tap-type">
+        <option value="rtp">rtp</option>
+        <option value="webhook-pcm">webhook-pcm</option>
+        <option value="whip">whip</option>
+      </select>
+      <label>Target / URL</label>
+      <div class="field-row">
+        <input id="m-tap-target" placeholder="host:port  or  https://..." />
+        <button class="btn primary" id="m-add-tap">Add Tap</button>
+      </div>
+    </div>
+
+    <h3>Recordings (${recs.length})</h3>
+    <div class="list">
+      ${recs.length === 0 ? '<div class="list-empty">no past recordings</div>' :
+        recs.map(r => {
+          const url = r.url || r.path || r.location || '';
+          const id = r.id || r.recordingId || (url.split('/').pop() || '');
+          return `<div class="list-item">
+            <div><code>${esc(id)}</code> <span class="muted">${esc(r.startedAt || r.createdAt || '')}</span></div>
+            <div class="btn-row">
+              ${url ? `<a class="btn" href="${esc(url)}" target="_blank">Open</a>` : ''}
+              ${url ? `<a class="btn" href="${esc(url)}" download>Download</a>` : ''}
+            </div>
+          </div>`;
+        }).join('')}
+    </div>
+  `;
+
+  document.getElementById('m-close').addEventListener('click', closeModal);
+  if (haveKey) document.getElementById('m-copy-key').addEventListener('click', () => copy(getKey(arn)));
+  document.getElementById('m-rotate').addEventListener('click', () => rotateKey(arn).then(renderModal));
+  document.getElementById('m-save-webhook').addEventListener('click', async () => {
+    try {
+      await fetch(`/api/channels/${arnEnc(arn)}/webhook`, {
+        method: 'PUT', headers: streamKeyHeaders(arn),
+        body: JSON.stringify({ url: document.getElementById('m-webhook').value })
+      }).then(checkOk);
+      toast('Webhook saved');
+    } catch (e) { alert('Save failed: ' + e.message); }
+  });
+  document.getElementById('m-save-rec').addEventListener('click', async () => {
+    try {
+      const dest = document.getElementById('m-rec-dest').value;
+      const body = {
+        enabled: document.getElementById('m-rec-enabled').checked,
+        destination: dest
+      };
+      if (dest === 's3') {
+        body.s3 = {
+          bucket: document.getElementById('m-rec-bucket').value,
+          region: document.getElementById('m-rec-region').value
+        };
+      }
+      await fetch(`/api/channels/${arnEnc(arn)}/recording-config`, {
+        method: 'PUT', headers: streamKeyHeaders(arn), body: JSON.stringify(body)
+      }).then(checkOk);
+      toast('Recording config saved');
+    } catch (e) { alert('Save failed: ' + e.message); }
+  });
+  document.getElementById('m-save-thumb').addEventListener('click', async () => {
+    try {
+      await fetch(`/api/channels/${arnEnc(arn)}/thumbnail-config`, {
+        method: 'PUT', headers: streamKeyHeaders(arn),
+        body: JSON.stringify({
+          enabled: document.getElementById('m-thumb-enabled').checked,
+          intervalSeconds: parseInt(document.getElementById('m-thumb-interval').value, 10) || 10
+        })
+      }).then(checkOk);
+      toast('Thumbnail config saved');
+    } catch (e) { alert('Save failed: ' + e.message); }
+  });
+  document.getElementById('m-add-tap').addEventListener('click', async () => {
+    const type = document.getElementById('m-tap-type').value;
+    const target = document.getElementById('m-tap-target').value.trim();
+    if (!target) return alert('Target required');
+    const dest = (type === 'webhook-pcm' || type === 'whip') ? { type, url: target } : { type, target };
+    try {
+      await fetch(`/api/channels/${arnEnc(arn)}/taps`, {
+        method: 'POST', headers: streamKeyHeaders(arn),
+        body: JSON.stringify({ destination: dest })
+      }).then(checkOk);
+      document.getElementById('m-tap-target').value = '';
+      toast('Tap created');
+      renderModal();
+    } catch (e) { alert('Add tap failed: ' + e.message); }
+  });
+  document.querySelectorAll('[data-tap-del]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      if (!confirm('Delete this tap?')) return;
+      try {
+        await fetch(`/api/channels/${arnEnc(arn)}/taps/${encodeURIComponent(btn.dataset.tapDel)}`, {
+          method: 'DELETE', headers: streamKeyHeaders(arn)
+        }).then(checkOk);
+        toast('Tap deleted');
+        renderModal();
+      } catch (e) { alert('Delete failed: ' + e.message); }
+    });
+  });
+}
+
+async function checkOk(r) {
+  if (!r.ok) throw new Error(`${r.status}: ${await r.text()}`);
+  return r;
+}
+
+window.__closeModal = closeModal;
+document.getElementById('modal-bg').addEventListener('click', e => {
+  if (e.target.id === 'modal-bg') closeModal();
+});
+
+// --- mesh tab ---
+let pollMesh = null;
+async function refreshMesh() {
+  const area = document.getElementById('mesh-area');
+  let nodes = [];
+  try { nodes = await api('/api/nodes'); } catch (e) {
+    area.innerHTML = `<div class="empty-state">Failed to discover nodes: ${esc(e.message)}</div>`;
+    return;
+  }
+  if (!nodes.length) {
+    area.innerHTML = '<div class="empty-state">No SFU nodes discovered.</div>';
+    return;
+  }
+  // Each node card pulls its own /api/health and /api/mesh/pipe/producers.
+  // Browser likely can't reach pod IPs directly, so we go through this pod's /api proxy
+  // for the local node and best-effort for the rest (will show "unreachable" if not).
+  const cards = await Promise.all(nodes.map(async n => {
+    const id = n.id || n.nodeId || 'unknown';
+    const host = n.host || n.address || 'unknown';
+    const port = n.port || 3001;
+    const base = (host === 'localhost' || host === '127.0.0.1') ? '' : `http://${host}:${port}`;
+    let health = null, pipes = null, err = null;
+    try {
+      const [h, p] = await Promise.all([
+        fetch(base + '/api/health').then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch(base + '/api/mesh/pipe/producers').then(r => r.ok ? r.json() : null).catch(() => null)
+      ]);
+      health = h; pipes = p;
+    } catch (e) { err = e.message; }
+    const t = (health && health.transports) || {};
+    const pipeCount = Array.isArray(pipes) ? pipes.length : (pipes && pipes.producers ? pipes.producers.length : 0);
+    return `<div class="card">
+      <h4>${esc(id)} <span class="tag ${health ? 'green' : 'yellow'}">${health ? 'up' : 'unreachable'}</span></h4>
+      <div class="muted mono" style="margin-bottom:6px">${esc(host)}:${esc(port)}</div>
+      <div class="stat"><span>producers</span><span>${esc(t.producers ?? '–')}</span></div>
+      <div class="stat"><span>consumers</span><span>${esc(t.consumers ?? '–')}</span></div>
+      <div class="stat"><span>transports</span><span>${esc(t.transports ?? '–')}</span></div>
+      <div class="stat"><span>pipe producers</span><span>${esc(pipeCount)}</span></div>
+      <div class="stat"><span>cpu</span><span>${esc(health ? health.cpu : '–')}</span></div>
+      <div class="stat"><span>memory</span><span>${esc(health ? health.memory : '–')}</span></div>
+    </div>`;
+  }));
+  area.innerHTML = cards.join('');
+}
+
+// --- bootstrap ---
+document.getElementById('new-channel').addEventListener('click', createChannel);
+document.getElementById('new-channel-name').addEventListener('keydown', e => { if (e.key === 'Enter') createChannel(); });
+
+getToken();
+refreshChannels();
+pollChannels = setInterval(() => { if (currentTab === 'channels') refreshChannels(); }, 5000);
+pollMesh = setInterval(() => { if (currentTab === 'mesh') refreshMesh(); }, 3000);
+</script>
+</body>
+</html>

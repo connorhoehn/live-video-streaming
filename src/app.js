@@ -316,6 +316,7 @@ class Application {
     });
 
     // Recording manager — per-channel ffmpeg writing fragmented MP4 to disk (and S3 on stop).
+    this.dependencies.recordingDir = process.env.RECORDING_OUTPUT_DIR || '/tmp/recordings';
     this.dependencies.recordingManager = new RecordingManager({
       router: this.dependencies.router,
       transportManager: this.dependencies.transportManager,
@@ -323,7 +324,7 @@ class Application {
       roomManager: this.dependencies.roomManager,
       meshPipeManager: this.dependencies.meshPipeManager,
       webhookDispatcher: this.dependencies.webhookDispatcher,
-      outputDir: process.env.RECORDING_OUTPUT_DIR || '/tmp/recordings'
+      outputDir: this.dependencies.recordingDir
     });
     this.dependencies.recordingManager.startTickLoop(
       parseInt(process.env.RECORDING_TICK_MS) || 3000
@@ -380,6 +381,10 @@ class Application {
     const sfuApp = express();
     sfuApp.use(cors());
     sfuApp.use(express.json());
+
+    // Ops dashboard SPA (Phase F2) — also served from each SFU pod so
+    // port-forwarding sfu-N:3001 works without going through the coordinator.
+    sfuApp.use('/admin', express.static(path.join(__dirname, '..', 'public', 'admin')));
 
     // JWKS at well-known path (RFC 7517) — must mount above /api so it's at root.
     sfuApp.get('/.well-known/jwks.json', jwksHandler(this.dependencies));

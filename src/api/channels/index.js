@@ -1,13 +1,57 @@
 const express = require('express');
 const fs = require('fs');
+const path = require('path');
 const channelTransports = require('./transports');
 const whipHandler = require('./whip');
 const whepHandler = require('./whep');
 const participantTokensHandler = require('./participantTokens');
 const { playlist: hlsPlaylist, segment: hlsSegment } = require('./hls');
+const DvrPlaylist = require('../../dvr/DvrPlaylist');
+
+function dvrCors(res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+}
+
+// Range-aware file streamer for DVR segment serving. Supports a single
+// `bytes=start-end` range (sufficient for HLS players + curl).
+function serveFileRange(req, res, filePath, contentType) {
+  let stat;
+  try { stat = fs.statSync(filePath); } catch (_) {
+    return res.status(404).type('text/plain').send('segment not found');
+  }
+  const total = stat.size;
+  const range = req.headers.range;
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'public, max-age=600');
+  if (!range) {
+    res.setHeader('Content-Length', total);
+    return fs.createReadStream(filePath).pipe(res);
+  }
+  const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+  if (!m) {
+    res.setHeader('Content-Length', total);
+    return fs.createReadStream(filePath).pipe(res);
+  }
+  let start = m[1] === '' ? null : parseInt(m[1], 10);
+  let end = m[2] === '' ? null : parseInt(m[2], 10);
+  if (start == null && end != null) { start = total - end; end = total - 1; }
+  if (start == null) start = 0;
+  if (end == null) end = total - 1;
+  if (start >= total || end >= total || start > end) {
+    res.status(416).setHeader('Content-Range', `bytes */${total}`);
+    return res.end();
+  }
+  res.status(206);
+  res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+  res.setHeader('Content-Length', end - start + 1);
+  fs.createReadStream(filePath, { start, end }).pipe(res);
+}
 
 module.exports = (deps) => {
-  const { channelStore, recordingManager, thumbnailManager, tapManager } = deps;
+  const { channelStore, recordingManager, thumbnailManager, tapManager, recordingDir } = deps;
   const r = express.Router();
 
   // WHIP: raw SDP body
@@ -18,6 +62,74 @@ module.exports = (deps) => {
   // HLS playback (per-channel ffmpeg muxer; idempotent ensure on first playlist hit)
   r.get('/:arn/hls/playlist.m3u8', hlsPlaylist(deps));
   r.get('/:arn/hls/:segment', hlsSegment(deps));
+
+  // DVR / time-shifted playback (Phase F6) — synthesize HLS m3u8 from past
+  // recordings overlapping [from, to]. Defaults: from = now-1h, to = now.
+  r.get('/:arn/dvr/playlist.m3u8', async (req, res) => {
+    dvrCors(res);
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      const ch = await channelStore.get(arn);
+      if (!ch) return res.status(404).type('text/plain').send('channel not found');
+      const now = new Date();
+      const fromIso = req.query.from || new Date(now.getTime() - 3600 * 1000).toISOString();
+      const toIso = req.query.to || now.toISOString();
+      let result;
+      try {
+        result = await DvrPlaylist.synthesize({
+          arn, fromIso, toIso, channelStore,
+          recordingDir: recordingDir || (recordingManager && recordingManager.outputDir)
+        });
+      } catch (err) {
+        if (err.code === 'NO_SEGMENTS') {
+          return res.status(404).type('text/plain').send('no recordings overlap [from, to]');
+        }
+        if (err.code === 'BAD_RANGE') {
+          return res.status(400).type('text/plain').send(err.message);
+        }
+        throw err;
+      }
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.send(result.body);
+    } catch (e) {
+      console.error('[DVR] playlist failed:', e);
+      res.status(500).type('text/plain').send(e.message);
+    }
+  });
+
+  // DVR segment by index — re-synthesizes (cheap) to map idx -> path, then streams.
+  r.get('/:arn/dvr/segments/:idx', async (req, res) => {
+    dvrCors(res);
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      const idx = parseInt(req.params.idx, 10);
+      if (!Number.isInteger(idx) || idx < 0) {
+        return res.status(400).type('text/plain').send('bad segment index');
+      }
+      const now = new Date();
+      const fromIso = req.query.from || new Date(now.getTime() - 3600 * 1000).toISOString();
+      const toIso = req.query.to || now.toISOString();
+      let result;
+      try {
+        result = await DvrPlaylist.synthesize({
+          arn, fromIso, toIso, channelStore,
+          recordingDir: recordingDir || (recordingManager && recordingManager.outputDir)
+        });
+      } catch (err) {
+        if (err.code === 'NO_SEGMENTS') return res.status(404).type('text/plain').send('no segments');
+        throw err;
+      }
+      const seg = result.segments[idx];
+      if (!seg) return res.status(404).type('text/plain').send('segment index out of range');
+      const ext = path.extname(seg.path).toLowerCase();
+      const ctype = ext === '.m4s' || ext === '.mp4' ? 'video/mp4' : 'application/octet-stream';
+      serveFileRange(req, res, seg.path, ctype);
+    } catch (e) {
+      console.error('[DVR] segment failed:', e);
+      res.status(500).type('text/plain').send(e.message);
+    }
+  });
 
   r.post('/', async (req, res) => {
     try {
@@ -99,7 +211,8 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  // PUT /:arn/recording-config   Bearer streamKey, body { enabled, destination, s3? }
+  // PUT /:arn/recording-config   Bearer streamKey
+  // body { enabled, destination: 'local'|'s3'|'gcs'|'azure', s3?, gcs?, azure? }
   r.put('/:arn/recording-config', async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
@@ -107,14 +220,16 @@ module.exports = (deps) => {
       if (!m) return res.status(401).json({ error: 'missing bearer stream key' });
       const ch = await channelStore.resolveByKey(m[1].trim());
       if (!ch || ch.arn !== arn) return res.status(403).json({ error: 'invalid stream key' });
-      const { enabled, destination, s3 } = req.body || {};
+      const { enabled, destination, s3, gcs, azure } = req.body || {};
       if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'enabled (boolean) required' });
-      const dest = destination === 's3' ? 's3' : 'local';
+      const dest = ['s3', 'gcs', 'azure', 'local'].includes(destination) ? destination : 'local';
       if (dest === 's3' && (!s3 || !s3.bucket || !s3.region)) {
         return res.status(400).json({ error: 's3 destination requires {bucket, region}' });
       }
       const cfg = { enabled, destination: dest };
-      if (dest === 's3') cfg.s3 = s3;
+      if (s3) cfg.s3 = s3;
+      if (gcs) cfg.gcs = gcs;
+      if (azure) cfg.azure = azure;
       const updated = await channelStore.setRecordingConfiguration(arn, cfg);
       if (!updated) return res.status(404).json({ error: 'not found' });
       res.json(updated);
