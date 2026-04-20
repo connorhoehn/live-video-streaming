@@ -1,0 +1,21 @@
+{
+  "name": "@local-ivs/cli",
+  "version": "0.1.0",
+  "description": "AWS-CLI-compatible local-ivs and local-ivs-realtime command-line tools for the local IVS-style cluster.",
+  "type": "module",
+  "bin": {
+    "local-ivs": "src/local-ivs.js",
+    "local-ivs-realtime": "src/local-ivs-realtime.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "dependencies": {
+    "@local-ivs/sdk-shim": "file:../sdk-shim"
+  },
+  "license": "MIT"
+}

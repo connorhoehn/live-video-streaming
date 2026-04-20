@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>@local-ivs/player smoke test</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        max-width: 900px;
+        margin: 2rem auto;
+        padding: 0 1rem;
+        color: #1a1a1a;
+      }
+      video {
+        width: 100%;
+        max-height: 60vh;
+        background: #000;
+        border-radius: 8px;
+      }
+      .row {
+        display: flex;
+        gap: 0.5rem;
+        margin: 0.75rem 0;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      input[type="text"] {
+        flex: 1 1 320px;
+        padding: 0.5rem;
+        font: inherit;
+      }
+      button,
+      select {
+        padding: 0.5rem 0.9rem;
+        font: inherit;
+        cursor: pointer;
+      }
+      #log {
+        background: #0d1117;
+        color: #c9d1d9;
+        font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace;
+        padding: 0.75rem;
+        border-radius: 6px;
+        height: 220px;
+        overflow: auto;
+        white-space: pre-wrap;
+      }
+      .badge {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #eee;
+        font-size: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>@local-ivs/player smoke test</h1>
+    <p>
+      State: <span id="state" class="badge">IDLE</span>
+      &nbsp; Supported:
+      <span id="support" class="badge">?</span>
+    </p>
+
+    <video id="video" controls playsinline muted></video>
+
+    <div class="row">
+      <input
+        id="url"
+        type="text"
+        value="http://localhost:3001/api/channels/arn:local:channel/local/demo-channel/hls/playlist.m3u8"
+      />
+      <button id="loadBtn">Load &amp; play</button>
+      <button id="playBtn">Play</button>
+      <button id="pauseBtn">Pause</button>
+      <button id="muteBtn">Toggle mute</button>
+    </div>
+
+    <div class="row">
+      <label for="quality">Quality:</label>
+      <select id="quality">
+        <option value="auto">auto</option>
+      </select>
+      <label>Volume:</label>
+      <input
+        id="volume"
+        type="range"
+        min="0"
+        max="1"
+        step="0.05"
+        value="1"
+      />
+    </div>
+
+    <pre id="log"></pre>
+
+    <!-- hls.js from CDN so this page works without bundling. -->
+    <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js"></script>
+
+    <script type="module">
+      import {
+        MediaPlayer,
+        PlayerEventType,
+        PlayerState,
+      } from "../src/index.js";
+
+      const $ = (id) => document.getElementById(id);
+      const log = (...args) => {
+        const line = args
+          .map((a) => (typeof a === "string" ? a : JSON.stringify(a)))
+          .join(" ");
+        $("log").textContent += line + "\n";
+        $("log").scrollTop = $("log").scrollHeight;
+        // eslint-disable-next-line no-console
+        console.log("[smoke]", ...args);
+      };
+
+      const params = new URLSearchParams(location.search);
+      if (params.get("url")) $("url").value = params.get("url");
+
+      $("support").textContent = MediaPlayer.isPlayerSupported ? "yes" : "no";
+
+      const video = $("video");
+      const player = new MediaPlayer();
+      player.attachHTMLVideoElement(video);
+      window.player = player; // expose for poking in devtools
+
+      player.addEventListener(PlayerEventType.STATE_CHANGED, ({ state }) => {
+        $("state").textContent = state;
+        log("state ->", state);
+      });
+      player.addEventListener(PlayerEventType.ERROR, (err) => {
+        log("ERROR", err);
+      });
+      player.addEventListener(PlayerEventType.QUALITY_CHANGED, (q) => {
+        log("quality ->", q && q.name);
+      });
+
+      $("loadBtn").addEventListener("click", async () => {
+        const url = $("url").value.trim();
+        if (!url) return;
+        log("load", url);
+        try {
+          await player.load(url);
+          // Once levels are parsed, populate the dropdown.
+          setTimeout(() => {
+            const sel = $("quality");
+            sel.innerHTML = '<option value="auto">auto</option>';
+            for (const q of player.getQualities()) {
+              const o = document.createElement("option");
+              o.value = String(q.index);
+              o.textContent = `${q.name} (${q.bitrate}bps)`;
+              sel.appendChild(o);
+            }
+          }, 500);
+          await player.play();
+        } catch (e) {
+          log("load/play failed", e && e.message);
+        }
+      });
+
+      $("playBtn").addEventListener("click", () => player.play());
+      $("pauseBtn").addEventListener("click", () => player.pause());
+      $("muteBtn").addEventListener("click", () => {
+        player.setMuted(!player.isMuted());
+        log("muted ->", player.isMuted());
+      });
+      $("quality").addEventListener("change", (e) => {
+        const v = e.target.value;
+        player.setQuality(v === "auto" ? "auto" : Number(v));
+      });
+      $("volume").addEventListener("input", (e) => {
+        player.setVolume(Number(e.target.value));
+      });
+    </script>
+  </body>
+</html>

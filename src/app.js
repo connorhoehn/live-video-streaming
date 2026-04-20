@@ -33,6 +33,8 @@ const MeshPipeManager = require('./mesh/MeshPipeManager');
 const WebSocketHandler = require('./websocket/index');
 const apiRoutes = require('./handlers/api/index');
 const jwksHandler = require('./api/jwks');
+const ChatHub = require('./chat/ChatHub');
+const chatWsServer = require('./chat/chatWsServer');
 
 class Application {
   constructor() {
@@ -268,6 +270,7 @@ class Application {
       redisMesh: this.dependencies.redisMesh
     });
     this.dependencies.streamEventsHub = new StreamEventsHub();
+    this.dependencies.chatHub = new ChatHub({ redisMesh: this.dependencies.redisMesh });
     if (this.dependencies.redisMesh && this.dependencies.redisMesh.connected) {
       this.dependencies.webhookDispatcher.startRetryWorker();
     }
@@ -408,7 +411,13 @@ class Application {
       this.dependencies
     );
     this.dependencies.webSocketHandler.initialize();
-    
+
+    // IVS-compatible chat WebSocket on the same HTTP server (Phase G6).
+    this.servers.chatWss = chatWsServer.attach(this.servers.sfuServer, {
+      chatHub: this.dependencies.chatHub
+    });
+    console.log('💬 Chat WS attached at /api/channels/:arn/chat/socket');
+
     // Create web server only on coordinator node
     if (this.config.nodeId === 'coordinator' || process.env.IS_COORDINATOR === 'true') {
       // Start node timeout enforcement (60s timeout from config.json)

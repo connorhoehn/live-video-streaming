@@ -1,0 +1,34 @@
+{
+  "name": "@local-ivs/player",
+  "version": "0.1.0",
+  "description": "Browser-side SDK that mimics the AWS @amazon-ivs/player API, backed by hls.js and native HLS playback.",
+  "type": "module",
+  "main": "src/index.js",
+  "module": "src/index.js",
+  "exports": {
+    ".": {
+      "import": "./src/index.js",
+      "default": "./src/index.js"
+    }
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "hls.js": "^1.5.0"
+  },
+  "peerDependenciesMeta": {
+    "hls.js": {
+      "optional": true
+    }
+  },
+  "keywords": [
+    "ivs",
+    "hls",
+    "player",
+    "live",
+    "streaming"
+  ],
+  "license": "MIT"
+}

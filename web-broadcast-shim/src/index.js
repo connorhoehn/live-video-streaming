@@ -1,0 +1,692 @@
+/**
+ * @local-ivs/web-broadcast
+ *
+ * Browser-side SDK that mimics the surface of `@amazon-ivs/web-broadcast`'s
+ * `Stage` API but talks to a local IVS-compatible cluster using:
+ *  - WHIP (POST SDP, get SDP answer) for publishing.
+ *  - WHEP (POST SDP, get SDP answer) for subscribing.
+ *  - WebSocket for participant discovery (producer.added / producer.removed).
+ *
+ * No build tooling, no deps. Browser-native APIs only:
+ *   RTCPeerConnection, fetch, WebSocket.
+ */
+
+// ----------------------------------------------------------------------------
+// Enums
+// ----------------------------------------------------------------------------
+
+export const StageEvents = Object.freeze({
+  STAGE_PARTICIPANT_PUBLISHED: 'stageParticipantPublished',
+  STAGE_PARTICIPANT_UNPUBLISHED: 'stageParticipantUnpublished',
+  STAGE_PARTICIPANT_LEFT: 'stageParticipantLeft',
+  STAGE_CONNECTION_STATE_CHANGED: 'stageConnectionStateChanged',
+  STAGE_PARTICIPANT_STREAMS_ADDED: 'stageParticipantStreamsAdded',
+  STAGE_PARTICIPANT_STREAMS_REMOVED: 'stageParticipantStreamsRemoved',
+});
+
+export const StageConnectionState = Object.freeze({
+  DISCONNECTED: 'disconnected',
+  CONNECTING: 'connecting',
+  CONNECTED: 'connected',
+  DISCONNECTING: 'disconnecting',
+});
+
+export const SubscribeType = Object.freeze({
+  NONE: 'none',
+  AUDIO_ONLY: 'audio-only',
+  AUDIO_VIDEO: 'audio-video',
+});
+
+export const StageParticipantPublishState = Object.freeze({
+  NOT_PUBLISHED: 'not-published',
+  ATTEMPTING_PUBLISH: 'attempting-publish',
+  PUBLISHED: 'published',
+  PUBLISH_ERROR: 'publish-error',
+});
+
+export const StageParticipantSubscribeState = Object.freeze({
+  NOT_SUBSCRIBED: 'not-subscribed',
+  ATTEMPTING_SUBSCRIBE: 'attempting-subscribe',
+  SUBSCRIBED: 'subscribed',
+  SUBSCRIBE_ERROR: 'subscribe-error',
+});
+
+// ----------------------------------------------------------------------------
+// JWT decode helper (no validation)
+// ----------------------------------------------------------------------------
+
+/**
+ * Best-effort JWT decode. Returns the payload object, or null if undecodable.
+ * No signature verification — use only to extract claims (e.g. `arn`).
+ */
+export function decodeJwt(token) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length < 2) return null;
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '==='.slice((b64.length + 3) % 4);
+    const json = (typeof atob === 'function')
+      ? atob(padded)
+      : Buffer.from(padded, 'base64').toString('utf8');
+    return JSON.parse(json);
+  } catch (_e) {
+    return null;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// LocalStageStream
+// ----------------------------------------------------------------------------
+
+/**
+ * Wraps a single MediaStreamTrack for publishing through a Stage.
+ *
+ * @example
+ *   const cam = new LocalStageStream(videoTrack);
+ *   cam.setMuted(true);
+ */
+export class LocalStageStream {
+  constructor(mediaStreamTrack, config = {}) {
+    if (!mediaStreamTrack) {
+      throw new Error('LocalStageStream requires a MediaStreamTrack');
+    }
+    this._track = mediaStreamTrack;
+    this._config = config || {};
+    this._muted = !mediaStreamTrack.enabled ? true : false;
+  }
+
+  getMediaStreamTrack() {
+    return this._track;
+  }
+
+  setMuted(muted) {
+    this._muted = !!muted;
+    if (this._track) {
+      this._track.enabled = !this._muted;
+    }
+  }
+
+  get isMuted() {
+    return this._muted;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Tiny EventTarget-like base
+// ----------------------------------------------------------------------------
+
+class Emitter {
+  constructor() {
+    this._listeners = new Map(); // type -> Set<handler>
+  }
+
+  addEventListener(type, handler) {
+    if (typeof handler !== 'function') return;
+    let set = this._listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this._listeners.set(type, set);
+    }
+    set.add(handler);
+  }
+
+  removeEventListener(type, handler) {
+    const set = this._listeners.get(type);
+    if (set) set.delete(handler);
+  }
+
+  _emit(type, ...args) {
+    const set = this._listeners.get(type);
+    if (!set) return;
+    for (const h of [...set]) {
+      try {
+        h(...args);
+      } catch (e) {
+        // Don't let one bad listener break the rest.
+        // eslint-disable-next-line no-console
+        console.error(`[local-ivs] listener for "${type}" threw:`, e);
+      }
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Stage
+// ----------------------------------------------------------------------------
+
+/**
+ * Mirrors the AWS `Stage` class surface. Construct with a token + strategy,
+ * then call `await stage.join({ endpoint })`.
+ *
+ * Strategy shape (compatible with AWS):
+ *   {
+ *     stageStreamsToPublish?: () => LocalStageStream[],
+ *     shouldPublishParticipant: (participant) => boolean,
+ *     shouldSubscribeToParticipant: (participant) => SubscribeType | boolean,
+ *   }
+ */
+export class Stage extends Emitter {
+  constructor(token, strategy) {
+    super();
+    this._token = token || '';
+    this._strategy = strategy || {};
+    this._tokenClaims = decodeJwt(this._token) || {};
+
+    this._endpoint = null;        // base URL given to join()
+    this._httpBase = null;        // normalized https?://host
+    this._wsUrl = null;           // ws(s)://host/...
+
+    this._ws = null;
+    this._wsReconnectTimer = null;
+
+    this._connectionState = StageConnectionState.DISCONNECTED;
+
+    this._localStream = null;     // MediaStream we are publishing
+    this._publisherPc = null;     // RTCPeerConnection for WHIP
+    this._publisherResource = null; // Location URL returned by WHIP (if any)
+    this._publishState = StageParticipantPublishState.NOT_PUBLISHED;
+
+    // participantId -> { pc, stream, info, subscribeState }
+    this._subscribers = new Map();
+
+    // participantId -> info object (own + remote)
+    this._participants = new Map();
+
+    // The local participant identity (best-effort from the JWT).
+    this._localParticipant = {
+      id: this._tokenClaims.participantId
+        || this._tokenClaims.sub
+        || this._tokenClaims.arn
+        || `local-${Math.random().toString(36).slice(2, 10)}`,
+      arn: this._tokenClaims.arn || null,
+      attributes: this._tokenClaims.attributes || {},
+      isLocal: true,
+    };
+  }
+
+  // -------------------- public API --------------------
+
+  /**
+   * Join the stage. `endpoint` is the base URL of your local cluster
+   * (e.g. https://your-cluster.local).
+   */
+  async join({ endpoint } = {}) {
+    if (!endpoint) throw new Error('Stage.join requires { endpoint }');
+    if (
+      this._connectionState === StageConnectionState.CONNECTED
+      || this._connectionState === StageConnectionState.CONNECTING
+    ) {
+      return;
+    }
+
+    this._endpoint = endpoint;
+    this._httpBase = normalizeHttp(endpoint);
+    this._wsUrl = httpToWs(this._httpBase) + '/ws';
+
+    this._setConnectionState(StageConnectionState.CONNECTING);
+
+    try {
+      // 1) Open WS for participant discovery.
+      await this._openWebSocket();
+
+      // 2) If strategy says we should publish, kick off WHIP using the
+      //    streams returned by stageStreamsToPublish().
+      if (this._shouldPublishLocal()) {
+        const streams = this._collectLocalStreams();
+        if (streams && streams.length > 0) {
+          const ms = streamsToMediaStream(streams);
+          await this.publish(ms);
+        }
+      }
+
+      this._setConnectionState(StageConnectionState.CONNECTED);
+    } catch (err) {
+      this._setConnectionState(StageConnectionState.DISCONNECTED);
+      throw err;
+    }
+  }
+
+  /**
+   * Leave the stage: close all peer connections + WS.
+   */
+  async leave() {
+    if (this._connectionState === StageConnectionState.DISCONNECTED) return;
+    this._setConnectionState(StageConnectionState.DISCONNECTING);
+
+    // Stop publishing.
+    try { await this.unpublish(); } catch (_e) { /* swallow */ }
+
+    // Tear down all subscribers.
+    for (const [pid, sub] of [...this._subscribers]) {
+      this._teardownSubscriber(pid, sub);
+    }
+    this._subscribers.clear();
+
+    // Close WS.
+    if (this._ws) {
+      try { this._ws.close(); } catch (_e) { /* */ }
+      this._ws = null;
+    }
+    if (this._wsReconnectTimer) {
+      clearTimeout(this._wsReconnectTimer);
+      this._wsReconnectTimer = null;
+    }
+
+    this._participants.clear();
+    this._setConnectionState(StageConnectionState.DISCONNECTED);
+  }
+
+  /**
+   * Start publishing the given MediaStream over WHIP.
+   * If we are already publishing, this is a no-op.
+   */
+  async publish(localStream) {
+    if (this._publisherPc) return; // already publishing
+    if (!localStream) throw new Error('publish() requires a MediaStream');
+
+    this._localStream = localStream;
+    this._publishState = StageParticipantPublishState.ATTEMPTING_PUBLISH;
+
+    const pc = new RTCPeerConnection({
+      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+    });
+    this._publisherPc = pc;
+
+    // Add tracks.
+    for (const track of localStream.getTracks()) {
+      pc.addTrack(track, localStream);
+    }
+
+    // Create offer + wait for ICE gather.
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await waitForIceGather(pc);
+
+    const sdp = pc.localDescription && pc.localDescription.sdp;
+    if (!sdp) throw new Error('Failed to generate local SDP');
+
+    // POST WHIP.
+    const whipUrl = this._buildUrl('/whip');
+    let res;
+    try {
+      res = await fetch(whipUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/sdp',
+          'Authorization': `Bearer ${this._token}`,
+        },
+        body: sdp,
+      });
+    } catch (err) {
+      this._publishState = StageParticipantPublishState.PUBLISH_ERROR;
+      throw err;
+    }
+
+    if (!res.ok) {
+      this._publishState = StageParticipantPublishState.PUBLISH_ERROR;
+      throw new Error(`WHIP failed: ${res.status} ${res.statusText}`);
+    }
+
+    const answerSdp = await res.text();
+    this._publisherResource = res.headers.get('Location') || null;
+
+    await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+
+    this._publishState = StageParticipantPublishState.PUBLISHED;
+
+    // Treat the local participant as "published" for event purposes.
+    const local = this._localParticipant;
+    this._participants.set(local.id, local);
+    this._emit(StageEvents.STAGE_PARTICIPANT_PUBLISHED, local);
+    this._emit(
+      StageEvents.STAGE_PARTICIPANT_STREAMS_ADDED,
+      local,
+      [localStream]
+    );
+  }
+
+  /**
+   * Stop publishing. Closes the publisher RTCPeerConnection and notifies the
+   * server (DELETE on the WHIP resource) when possible.
+   */
+  async unpublish() {
+    if (!this._publisherPc) return;
+
+    // Tell server to drop the resource (best-effort).
+    if (this._publisherResource) {
+      try {
+        const url = absoluteUrl(this._publisherResource, this._httpBase);
+        await fetch(url, {
+          method: 'DELETE',
+          headers: { 'Authorization': `Bearer ${this._token}` },
+        });
+      } catch (_e) { /* swallow */ }
+    }
+
+    try { this._publisherPc.close(); } catch (_e) { /* */ }
+    this._publisherPc = null;
+    this._publisherResource = null;
+    this._publishState = StageParticipantPublishState.NOT_PUBLISHED;
+
+    const local = this._localParticipant;
+    this._emit(StageEvents.STAGE_PARTICIPANT_UNPUBLISHED, local);
+
+    if (this._localStream) {
+      this._emit(
+        StageEvents.STAGE_PARTICIPANT_STREAMS_REMOVED,
+        local,
+        [this._localStream]
+      );
+    }
+  }
+
+  // -------------------- internals: WS --------------------
+
+  async _openWebSocket() {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const ws = new WebSocket(this._wsUrl);
+      this._ws = ws;
+
+      ws.onopen = () => {
+        // subscribe-channel: tell the server which channel/stage we want
+        // updates for.
+        const channelArn = this._localParticipant.arn
+          || this._tokenClaims.channelArn
+          || this._tokenClaims.stageArn
+          || null;
+
+        try {
+          ws.send(JSON.stringify({
+            type: 'subscribe-channel',
+            channelArn,
+            participantId: this._localParticipant.id,
+            token: this._token,
+          }));
+        } catch (_e) { /* */ }
+
+        if (!settled) { settled = true; resolve(); }
+      };
+
+      ws.onmessage = (ev) => {
+        let msg = null;
+        try { msg = JSON.parse(ev.data); } catch (_e) { return; }
+        this._handleWsMessage(msg);
+      };
+
+      ws.onerror = (err) => {
+        if (!settled) { settled = true; reject(err); }
+      };
+
+      ws.onclose = () => {
+        // Auto-reconnect if we didn't explicitly leave.
+        if (this._connectionState === StageConnectionState.CONNECTED) {
+          this._wsReconnectTimer = setTimeout(() => {
+            this._openWebSocket().catch(() => { /* swallow */ });
+          }, 1000);
+        }
+      };
+    });
+  }
+
+  _handleWsMessage(msg) {
+    if (!msg || typeof msg !== 'object') return;
+
+    switch (msg.type) {
+      case 'producer.added':
+      case 'participant.published': {
+        const info = normalizeParticipant(msg);
+        if (!info || info.id === this._localParticipant.id) return;
+        this._participants.set(info.id, info);
+        this._emit(StageEvents.STAGE_PARTICIPANT_PUBLISHED, info);
+        // Auto-subscribe based on strategy.
+        const sub = this._shouldSubscribeTo(info);
+        if (sub && sub !== SubscribeType.NONE) {
+          this._subscribeToParticipant(info, sub).catch((err) => {
+            // eslint-disable-next-line no-console
+            console.error('[local-ivs] subscribe failed:', err);
+          });
+        }
+        break;
+      }
+
+      case 'producer.removed':
+      case 'participant.unpublished': {
+        const info = normalizeParticipant(msg);
+        if (!info) return;
+        this._emit(StageEvents.STAGE_PARTICIPANT_UNPUBLISHED, info);
+        const sub = this._subscribers.get(info.id);
+        if (sub) {
+          this._teardownSubscriber(info.id, sub);
+          this._subscribers.delete(info.id);
+        }
+        break;
+      }
+
+      case 'participant.left': {
+        const info = normalizeParticipant(msg);
+        if (!info) return;
+        const sub = this._subscribers.get(info.id);
+        if (sub) {
+          this._teardownSubscriber(info.id, sub);
+          this._subscribers.delete(info.id);
+        }
+        this._participants.delete(info.id);
+        this._emit(StageEvents.STAGE_PARTICIPANT_LEFT, info);
+        break;
+      }
+
+      default:
+        // Unknown / ignored for now.
+        break;
+    }
+  }
+
+  // -------------------- internals: subscribe (WHEP) --------------------
+
+  async _subscribeToParticipant(participant, subscribeType) {
+    if (this._subscribers.has(participant.id)) return;
+
+    const pc = new RTCPeerConnection({
+      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+    });
+    const remoteStream = new MediaStream();
+
+    // Recv-only transceivers.
+    const wantVideo = subscribeType === SubscribeType.AUDIO_VIDEO;
+    const wantAudio = subscribeType === SubscribeType.AUDIO_VIDEO
+      || subscribeType === SubscribeType.AUDIO_ONLY;
+
+    if (wantAudio) pc.addTransceiver('audio', { direction: 'recvonly' });
+    if (wantVideo) pc.addTransceiver('video', { direction: 'recvonly' });
+
+    pc.ontrack = (ev) => {
+      remoteStream.addTrack(ev.track);
+      // Re-emit each time so consumers can re-render.
+      this._emit(
+        StageEvents.STAGE_PARTICIPANT_STREAMS_ADDED,
+        participant,
+        [remoteStream]
+      );
+    };
+
+    const subscriber = {
+      pc,
+      stream: remoteStream,
+      info: participant,
+      subscribeState: StageParticipantSubscribeState.ATTEMPTING_SUBSCRIBE,
+      resource: null,
+    };
+    this._subscribers.set(participant.id, subscriber);
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await waitForIceGather(pc);
+
+    const sdp = pc.localDescription && pc.localDescription.sdp;
+    if (!sdp) throw new Error('Failed to generate WHEP local SDP');
+
+    const whepUrl = this._buildUrl('/whep')
+      + '?participantId=' + encodeURIComponent(participant.id);
+
+    const res = await fetch(whepUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/sdp',
+        'Authorization': `Bearer ${this._token}`,
+      },
+      body: sdp,
+    });
+
+    if (!res.ok) {
+      subscriber.subscribeState = StageParticipantSubscribeState.SUBSCRIBE_ERROR;
+      this._teardownSubscriber(participant.id, subscriber);
+      this._subscribers.delete(participant.id);
+      throw new Error(`WHEP failed: ${res.status} ${res.statusText}`);
+    }
+
+    const answerSdp = await res.text();
+    subscriber.resource = res.headers.get('Location') || null;
+    await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+
+    subscriber.subscribeState = StageParticipantSubscribeState.SUBSCRIBED;
+  }
+
+  _teardownSubscriber(_pid, sub) {
+    if (!sub) return;
+    if (sub.resource) {
+      try {
+        const url = absoluteUrl(sub.resource, this._httpBase);
+        // Best-effort. Don't await — we're tearing down.
+        fetch(url, {
+          method: 'DELETE',
+          headers: { 'Authorization': `Bearer ${this._token}` },
+        }).catch(() => {});
+      } catch (_e) { /* */ }
+    }
+    try { sub.pc && sub.pc.close(); } catch (_e) { /* */ }
+    if (sub.stream && sub.info) {
+      this._emit(
+        StageEvents.STAGE_PARTICIPANT_STREAMS_REMOVED,
+        sub.info,
+        [sub.stream]
+      );
+    }
+  }
+
+  // -------------------- internals: misc --------------------
+
+  _setConnectionState(next) {
+    if (next === this._connectionState) return;
+    this._connectionState = next;
+    this._emit(StageEvents.STAGE_CONNECTION_STATE_CHANGED, next);
+  }
+
+  _buildUrl(path) {
+    return this._httpBase + path;
+  }
+
+  _shouldPublishLocal() {
+    const fn = this._strategy && this._strategy.shouldPublishParticipant;
+    if (typeof fn !== 'function') return true;
+    try { return !!fn(this._localParticipant); }
+    catch (_e) { return false; }
+  }
+
+  _shouldSubscribeTo(participant) {
+    const fn = this._strategy && this._strategy.shouldSubscribeToParticipant;
+    if (typeof fn !== 'function') return SubscribeType.AUDIO_VIDEO;
+    let result;
+    try { result = fn(participant); }
+    catch (_e) { return SubscribeType.NONE; }
+    if (result === true) return SubscribeType.AUDIO_VIDEO;
+    if (result === false) return SubscribeType.NONE;
+    return result;
+  }
+
+  _collectLocalStreams() {
+    const fn = this._strategy && this._strategy.stageStreamsToPublish;
+    if (typeof fn !== 'function') return [];
+    try {
+      const out = fn();
+      return Array.isArray(out) ? out : [];
+    } catch (_e) { return []; }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Helpers
+// ----------------------------------------------------------------------------
+
+function normalizeHttp(endpoint) {
+  let s = String(endpoint).trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(s)) s = 'https://' + s;
+  return s;
+}
+
+function httpToWs(httpUrl) {
+  return httpUrl.replace(/^http/i, (m) => (m.toLowerCase() === 'https' ? 'wss' : 'ws'));
+}
+
+function absoluteUrl(maybeRelative, base) {
+  if (/^https?:\/\//i.test(maybeRelative)) return maybeRelative;
+  if (maybeRelative.startsWith('/')) return base + maybeRelative;
+  return base + '/' + maybeRelative;
+}
+
+function waitForIceGather(pc, timeoutMs = 3000) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      pc.removeEventListener('icegatheringstatechange', onChange);
+      resolve();
+    };
+    const onChange = () => {
+      if (pc.iceGatheringState === 'complete') done();
+    };
+    pc.addEventListener('icegatheringstatechange', onChange);
+    setTimeout(done, timeoutMs);
+  });
+}
+
+function streamsToMediaStream(localStageStreams) {
+  const ms = new MediaStream();
+  for (const s of localStageStreams) {
+    const t = (s && typeof s.getMediaStreamTrack === 'function')
+      ? s.getMediaStreamTrack()
+      : (s && s.mediaStreamTrack)
+        || null;
+    if (t) ms.addTrack(t);
+  }
+  return ms;
+}
+
+function normalizeParticipant(msg) {
+  if (!msg) return null;
+  const p = msg.participant || msg.producer || msg;
+  const id = p.participantId || p.id || p.producerId || msg.participantId
+    || msg.producerId || msg.id;
+  if (!id) return null;
+  return {
+    id,
+    arn: p.arn || msg.arn || null,
+    attributes: p.attributes || {},
+    isLocal: false,
+  };
+}
+
+// ----------------------------------------------------------------------------
+// Default export — convenience for `import shim from ...` usage.
+// ----------------------------------------------------------------------------
+
+export default {
+  Stage,
+  LocalStageStream,
+  StageEvents,
+  StageConnectionState,
+  SubscribeType,
+  StageParticipantPublishState,
+  StageParticipantSubscribeState,
+  decodeJwt,
+};

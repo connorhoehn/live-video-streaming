@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>@local-ivs/web-broadcast — smoke test</title>
+  <style>
+    :root {
+      --bg: #0e1116;
+      --fg: #e6e6e6;
+      --muted: #8a8f98;
+      --accent: #4ea1ff;
+      --bad: #ff6b6b;
+      --good: #4eff9f;
+      --panel: #161b22;
+      --border: #30363d;
+    }
+    html, body {
+      margin: 0; padding: 0;
+      background: var(--bg); color: var(--fg);
+      font: 14px/1.4 system-ui, -apple-system, Segoe UI, sans-serif;
+      min-height: 100vh;
+    }
+    header {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    }
+    header h1 { margin: 0; font-size: 16px; font-weight: 600; }
+    header .pill {
+      padding: 2px 8px; border-radius: 999px; font-size: 12px;
+      background: var(--panel); border: 1px solid var(--border); color: var(--muted);
+    }
+    main {
+      display: grid; grid-template-columns: 360px 1fr; gap: 18px;
+      padding: 18px; align-items: start;
+    }
+    @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+    }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+    input[type="text"] {
+      width: 100%; box-sizing: border-box;
+      background: #0b0f15; color: var(--fg);
+      border: 1px solid var(--border); border-radius: 6px;
+      padding: 8px 10px; font: inherit;
+    }
+    button {
+      background: var(--accent); color: #0b0f15; font-weight: 600;
+      border: 0; border-radius: 6px; padding: 8px 12px; cursor: pointer;
+      margin-right: 6px; margin-top: 8px;
+    }
+    button.secondary { background: var(--panel); color: var(--fg); border: 1px solid var(--border); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    video {
+      width: 100%; max-width: 320px; aspect-ratio: 16/9; background: #000;
+      border-radius: 6px; border: 1px solid var(--border);
+    }
+    pre#log {
+      background: #0b0f15; color: var(--fg);
+      border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px; margin: 0;
+      max-height: 60vh; overflow: auto;
+      white-space: pre-wrap; word-break: break-word;
+      font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .state {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 2px 8px; border-radius: 999px; font-size: 12px;
+      background: #0b0f15; border: 1px solid var(--border); color: var(--muted);
+    }
+    .state .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .state.connected .dot { background: var(--good); }
+    .state.connecting .dot, .state.disconnecting .dot { background: var(--accent); }
+    .state.disconnected .dot { background: var(--bad); }
+    h2 { margin: 0 0 8px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+    .remotes { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
+    .remote { display: flex; flex-direction: column; gap: 4px; }
+    .remote .label { font-size: 11px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>@local-ivs/web-broadcast smoke test</h1>
+    <span class="pill">Phase G1</span>
+    <span id="state" class="state disconnected"><span class="dot"></span><span id="stateText">disconnected</span></span>
+  </header>
+
+  <main>
+    <section class="panel">
+      <h2>Config</h2>
+      <label for="endpoint">Endpoint</label>
+      <input id="endpoint" type="text" value="https://localhost:2020" />
+      <label for="token">Token (JWT or stream key)</label>
+      <input id="token" type="text" value="dev-token" />
+
+      <div class="row">
+        <button id="btnStart">Get camera + Join</button>
+        <button id="btnLeave" class="secondary" disabled>Leave</button>
+      </div>
+
+      <h2 style="margin-top:18px">Local</h2>
+      <video id="local" autoplay muted playsinline></video>
+
+      <h2 style="margin-top:18px">Remotes</h2>
+      <div id="remotes" class="remotes"></div>
+    </section>
+
+    <section class="panel">
+      <h2>Event log</h2>
+      <pre id="log"></pre>
+    </section>
+  </main>
+
+  <script type="module">
+    import {
+      Stage,
+      LocalStageStream,
+      StageEvents,
+      StageConnectionState,
+      SubscribeType,
+    } from '../src/index.js';
+
+    const $ = (id) => document.getElementById(id);
+    const logEl   = $('log');
+    const stateEl = $('state');
+    const stateText = $('stateText');
+    const remotesEl = $('remotes');
+    const localVideo = $('local');
+
+    let stage = null;
+    let localStream = null;
+    const remoteVideos = new Map(); // participantId -> <video>
+
+    function log(...args) {
+      const line = args.map(toLogString).join(' ');
+      const ts = new Date().toISOString().substring(11, 23);
+      logEl.textContent += `[${ts}] ${line}\n`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function toLogString(v) {
+      if (v === null || v === undefined) return String(v);
+      if (typeof v === 'string') return v;
+      try { return JSON.stringify(v, replacer); } catch { return String(v); }
+    }
+
+    function replacer(_k, v) {
+      if (v instanceof MediaStream) {
+        return {
+          _type: 'MediaStream',
+          id: v.id,
+          tracks: v.getTracks().map((t) => ({ kind: t.kind, id: t.id, label: t.label })),
+        };
+      }
+      if (v instanceof MediaStreamTrack) {
+        return { _type: 'MediaStreamTrack', kind: v.kind, id: v.id };
+      }
+      return v;
+    }
+
+    function setState(state) {
+      stateEl.classList.remove('connected', 'connecting', 'disconnecting', 'disconnected');
+      stateEl.classList.add(state);
+      stateText.textContent = state;
+    }
+
+    function ensureRemoteVideo(participant) {
+      let el = remoteVideos.get(participant.id);
+      if (el) return el;
+      const wrap = document.createElement('div');
+      wrap.className = 'remote';
+      const label = document.createElement('div');
+      label.className = 'label';
+      label.textContent = participant.id;
+      el = document.createElement('video');
+      el.autoplay = true; el.playsInline = true;
+      wrap.appendChild(el); wrap.appendChild(label);
+      remotesEl.appendChild(wrap);
+      remoteVideos.set(participant.id, el);
+      return el;
+    }
+
+    function dropRemoteVideo(participant) {
+      const el = remoteVideos.get(participant.id);
+      if (!el) return;
+      const wrap = el.parentElement;
+      if (wrap && wrap.parentElement) wrap.parentElement.removeChild(wrap);
+      remoteVideos.delete(participant.id);
+    }
+
+    $('btnStart').addEventListener('click', async () => {
+      $('btnStart').disabled = true;
+      try {
+        log('Requesting getUserMedia...');
+        localStream = await navigator.mediaDevices.getUserMedia({
+          audio: true, video: true,
+        });
+        localVideo.srcObject = localStream;
+
+        const camera = new LocalStageStream(localStream.getVideoTracks()[0]);
+        const mic    = new LocalStageStream(localStream.getAudioTracks()[0]);
+
+        const strategy = {
+          stageStreamsToPublish:        () => [camera, mic],
+          shouldPublishParticipant:     (_p) => true,
+          shouldSubscribeToParticipant: (_p) => SubscribeType.AUDIO_VIDEO,
+        };
+
+        stage = new Stage($('token').value.trim(), strategy);
+
+        stage.addEventListener(StageEvents.STAGE_CONNECTION_STATE_CHANGED, (s) => {
+          log('STAGE_CONNECTION_STATE_CHANGED', s);
+          setState(s);
+          $('btnLeave').disabled = (s !== StageConnectionState.CONNECTED);
+        });
+        stage.addEventListener(StageEvents.STAGE_PARTICIPANT_PUBLISHED, (p) => {
+          log('STAGE_PARTICIPANT_PUBLISHED', p);
+        });
+        stage.addEventListener(StageEvents.STAGE_PARTICIPANT_UNPUBLISHED, (p) => {
+          log('STAGE_PARTICIPANT_UNPUBLISHED', p);
+        });
+        stage.addEventListener(StageEvents.STAGE_PARTICIPANT_LEFT, (p) => {
+          log('STAGE_PARTICIPANT_LEFT', p);
+          dropRemoteVideo(p);
+        });
+        stage.addEventListener(StageEvents.STAGE_PARTICIPANT_STREAMS_ADDED, (p, streams) => {
+          log('STAGE_PARTICIPANT_STREAMS_ADDED', p, streams);
+          if (p.isLocal) return;
+          const v = ensureRemoteVideo(p);
+          v.srcObject = streams[0] || null;
+        });
+        stage.addEventListener(StageEvents.STAGE_PARTICIPANT_STREAMS_REMOVED, (p, streams) => {
+          log('STAGE_PARTICIPANT_STREAMS_REMOVED', p, streams);
+          if (!p.isLocal) dropRemoteVideo(p);
+        });
+
+        log('Joining stage...', { endpoint: $('endpoint').value });
+        await stage.join({ endpoint: $('endpoint').value.trim() });
+        log('Joined.');
+      } catch (err) {
+        log('ERROR', String(err && err.message || err));
+        $('btnStart').disabled = false;
+      }
+    });
+
+    $('btnLeave').addEventListener('click', async () => {
+      $('btnLeave').disabled = true;
+      try {
+        if (stage) {
+          log('Leaving stage...');
+          await stage.leave();
+          stage = null;
+        }
+        if (localStream) {
+          for (const t of localStream.getTracks()) t.stop();
+          localStream = null;
+          localVideo.srcObject = null;
+        }
+        for (const [pid] of [...remoteVideos]) {
+          dropRemoteVideo({ id: pid });
+        }
+      } finally {
+        $('btnStart').disabled = false;
+      }
+    });
+
+    log('Smoke test ready. Click "Get camera + Join" to begin.');
+  </script>
+</body>
+</html>

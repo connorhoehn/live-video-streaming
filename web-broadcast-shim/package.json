@@ -1,0 +1,14 @@
+{
+  "name": "@local-ivs/web-broadcast",
+  "version": "0.1.0",
+  "description": "Browser-side SDK that mimics @amazon-ivs/web-broadcast for the local IVS-compatible cluster.",
+  "type": "module",
+  "exports": "./src/index.js",
+  "main": "./src/index.js",
+  "module": "./src/index.js",
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "license": "MIT"
+}
