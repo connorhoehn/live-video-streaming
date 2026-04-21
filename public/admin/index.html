@@ -1135,7 +1135,9 @@ async function refreshMesh() {
     const id = n.id || n.nodeId || 'unknown';
     const host = n.host || n.address || 'unknown';
     const port = n.port || 3001;
-    const base = (host === 'localhost' || host === '127.0.0.1') ? '' : `http://${host}:${port}`;
+    // Pod IPs aren't browser-reachable. Always proxy via the SFU we're
+    // already connected to (which has Redis + can reach all peer pods).
+    const base = `/api/proxy/${encodeURIComponent(id)}`;
     let health = null, pipes = null;
     try {
       const [h, p] = await Promise.all([

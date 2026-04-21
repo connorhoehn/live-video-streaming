@@ -17,6 +17,7 @@ const consumePipe = require('../../api/pipe-transports/consume');
 const pipeProducePipe = require('../../api/pipe-transports/pipe-produce');
 const cleanupPipe = require('../../api/pipe-transports/cleanup');
 
+const proxyHandler = require('../../api/proxy');
 const meshHandshake = require('../../api/mesh/handshake');
 const meshProduce = require('../../api/mesh/produce');
 const meshList = require('../../api/mesh/list');
@@ -273,6 +274,11 @@ module.exports = (dependencies) => {
 
   // Producer management endpoints
   router.get('/producers', getProducers(dependencies));
+
+  // Browser-facing proxy: forwards GETs to peer SFUs by node id (resolved
+  // via Redis). Lets the dashboard run inside one pod's port-forward and
+  // still probe peers without exposing every pod IP to the host.
+  router.get('/proxy/:nodeId/*', proxyHandler(dependencies));
 
   // Cluster coordinator endpoints (moved from cluster-coordinator.js).
   // Prefer Redis (works on every SFU pod, not just the coordinator).
