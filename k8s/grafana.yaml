@@ -171,6 +171,10 @@ spec:
               value: "Viewer"
             - name: GF_USERS_ALLOW_SIGN_UP
               value: "false"
+            - name: GF_SECURITY_ALLOW_EMBEDDING
+              value: "true"
+            - name: GF_AUTH_ANONYMOUS_ORG_NAME
+              value: "Main Org."
           ports:
             - name: http
               containerPort: 3000
