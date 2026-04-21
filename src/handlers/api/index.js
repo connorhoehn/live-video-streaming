@@ -274,12 +274,21 @@ module.exports = (dependencies) => {
   // Producer management endpoints
   router.get('/producers', getProducers(dependencies));
 
-  // Cluster coordinator endpoints (moved from cluster-coordinator.js)
-  router.get('/nodes', (req, res) => {
-    const nodes = dependencies.clusterCoordinator ? 
-      dependencies.clusterCoordinator.getNodes() : 
-      dependencies.metricsManager.getAllSfuNodes();
-    res.json(nodes);
+  // Cluster coordinator endpoints (moved from cluster-coordinator.js).
+  // Prefer Redis (works on every SFU pod, not just the coordinator).
+  router.get('/nodes', async (req, res) => {
+    try {
+      if (dependencies.redisMesh && dependencies.redisMesh.connected) {
+        const nodes = await dependencies.redisMesh.getActiveNodes();
+        return res.json(nodes);
+      }
+      const nodes = dependencies.clusterCoordinator
+        ? dependencies.clusterCoordinator.getNodes()
+        : dependencies.metricsManager.getAllSfuNodes();
+      res.json(nodes);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
   });
 
   // WebSocket client count
