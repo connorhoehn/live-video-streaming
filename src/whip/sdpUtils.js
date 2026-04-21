@@ -115,10 +115,26 @@ function buildRtpParameters(media, mid) {
   const encoding = { ssrc: primarySsrc };
   if (rtxSsrc) encoding.rtx = { ssrc: rtxSsrc };
 
-  // Header extensions
-  const headerExtensions = (media.ext || []).map(e => ({
-    uri: e.uri, id: e.value, encrypt: false, parameters: {}
-  }));
+  // Header extensions — mediasoup only accepts a known allowlist; Chrome/Pion
+  // offer extras like video-content-type, video-timing, color-space that
+  // mediasoup rejects with "invalid RtpHeaderExtensionUri". Filter to the set
+  // mediasoup recognizes (mediasoup/worker/include/RTC/RtpDictionaries.hpp).
+  const SUPPORTED_HDR_EXTS = new Set([
+    'urn:ietf:params:rtp-hdrext:sdes:mid',
+    'urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id',
+    'urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id',
+    'http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time',
+    'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01',
+    'http://www.ietf.org/id/draft-ietf-avtext-framemarking-07',
+    'urn:ietf:params:rtp-hdrext:framemarking',
+    'urn:3gpp:video-orientation',
+    'urn:ietf:params:rtp-hdrext:toffset',
+    'http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time',
+    'urn:ietf:params:rtp-hdrext:ssrc-audio-level'
+  ]);
+  const headerExtensions = (media.ext || [])
+    .filter(e => SUPPORTED_HDR_EXTS.has(e.uri))
+    .map(e => ({ uri: e.uri, id: e.value, encrypt: false, parameters: {} }));
 
   return {
     mid: String(mid),
