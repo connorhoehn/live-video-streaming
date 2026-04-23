@@ -8,6 +8,20 @@ const participantTokensHandler = require('./participantTokens');
 const { playlist: hlsPlaylist, segment: hlsSegment } = require('./hls');
 const DvrPlaylist = require('../../dvr/DvrPlaylist');
 
+// Returns the channel if the Bearer token is either a valid stream key for the
+// given ARN or matches the admin token. Returns null if auth fails.
+async function resolveChannelAuth(channelStore, arn, authHeader) {
+  const m = (authHeader || '').match(/^Bearer\s+(.+)$/);
+  if (!m) return null;
+  const tok = m[1].trim();
+  const adminToken = process.env.ADMIN_TOKEN || 'admin';
+  if (tok === adminToken) {
+    return channelStore.get(arn);
+  }
+  const ch = await channelStore.resolveByKey(tok);
+  return (ch && ch.arn === arn) ? ch : null;
+}
+
 function dvrCors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', '*');
@@ -177,14 +191,13 @@ module.exports = (deps) => {
     }
   });
 
-  // PUT /:arn/thumbnail-config  Bearer streamKey, body { enabled, intervalSeconds }
+  // PUT /:arn/thumbnail-config  Bearer streamKey or admin token, body { enabled, intervalSeconds }
   r.put('/:arn/thumbnail-config', async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
-      const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
-      if (!m) return res.status(401).json({ error: 'missing bearer stream key' });
-      const ch = await channelStore.resolveByKey(m[1].trim());
-      if (!ch || ch.arn !== arn) return res.status(403).json({ error: 'invalid stream key' });
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
+      const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
+      if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       const { enabled, intervalSeconds } = req.body || {};
       if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'enabled (boolean) required' });
       const interval = parseInt(intervalSeconds, 10);
@@ -211,15 +224,14 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  // PUT /:arn/recording-config   Bearer streamKey
+  // PUT /:arn/recording-config   Bearer streamKey or admin token
   // body { enabled, destination: 'local'|'s3'|'gcs'|'azure', s3?, gcs?, azure? }
   r.put('/:arn/recording-config', async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
-      const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
-      if (!m) return res.status(401).json({ error: 'missing bearer stream key' });
-      const ch = await channelStore.resolveByKey(m[1].trim());
-      if (!ch || ch.arn !== arn) return res.status(403).json({ error: 'invalid stream key' });
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
+      const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
+      if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       const { enabled, destination, s3, gcs, azure } = req.body || {};
       if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'enabled (boolean) required' });
       const dest = ['s3', 'gcs', 'azure', 'local'].includes(destination) ? destination : 'local';
@@ -236,14 +248,13 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  // PUT /:arn/webhook  Bearer streamKey, body { url }
+  // PUT /:arn/webhook  Bearer streamKey or admin token, body { url }
   r.put('/:arn/webhook', async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
-      const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
-      if (!m) return res.status(401).json({ error: 'missing bearer stream key' });
-      const ch = await channelStore.resolveByKey(m[1].trim());
-      if (!ch || ch.arn !== arn) return res.status(403).json({ error: 'invalid stream key' });
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
+      const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
+      if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       const url = req.body && req.body.url;
       if (typeof url !== 'string') return res.status(400).json({ error: 'url required' });
       const updated = await channelStore.setWebhookUrl(arn, url);
@@ -284,15 +295,14 @@ module.exports = (deps) => {
   });
 
   // Tap API (Phase F3) — fan-out producers to RTP / webhook-PCM / WHIP sinks.
-  // POST /:arn/taps   Bearer streamKey, body { destination, kinds?, transcode? }
+  // POST /:arn/taps   Bearer streamKey or admin token, body { destination, kinds?, transcode? }
   r.post('/:arn/taps', async (req, res) => {
     try {
       if (!tapManager) return res.status(503).json({ error: 'tap manager not available' });
       const arn = decodeURIComponent(req.params.arn);
-      const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
-      if (!m) return res.status(401).json({ error: 'missing bearer stream key' });
-      const ch = await channelStore.resolveByKey(m[1].trim());
-      if (!ch || ch.arn !== arn) return res.status(403).json({ error: 'invalid stream key' });
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
+      const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
+      if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       const { destination, kinds, transcode } = req.body || {};
       if (!destination || !destination.type) return res.status(400).json({ error: 'destination.type required' });
       try {
@@ -314,15 +324,14 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  // DELETE /:arn/taps/:id   Bearer streamKey
+  // DELETE /:arn/taps/:id   Bearer streamKey or admin token
   r.delete('/:arn/taps/:id', async (req, res) => {
     try {
       if (!tapManager) return res.status(503).json({ error: 'tap manager not available' });
       const arn = decodeURIComponent(req.params.arn);
-      const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
-      if (!m) return res.status(401).json({ error: 'missing bearer stream key' });
-      const ch = await channelStore.resolveByKey(m[1].trim());
-      if (!ch || ch.arn !== arn) return res.status(403).json({ error: 'invalid stream key' });
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
+      const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
+      if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       const ok = await tapManager.deleteTap(req.params.id);
       if (!ok) return res.status(404).json({ error: 'not found' });
       res.status(204).end();

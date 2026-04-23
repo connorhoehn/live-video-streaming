@@ -426,8 +426,7 @@ class ApiError extends Error {
 }
 
 async function streamKeyApi(arn, path, opts = {}) {
-  const k = getKey(arn);
-  if (!k) throw new ApiError('No streamKey cached for this channel — rotate the key once or recreate.', 0, path);
+  const k = getKey(arn) || getToken();
   opts.headers = Object.assign({ Authorization: 'Bearer ' + k }, opts.headers || {});
   if (opts.body && typeof opts.body !== 'string') {
     opts.body = JSON.stringify(opts.body);
