@@ -6,6 +6,9 @@ class ClusterCoordinator {
     this.routerRegistry = new Map();
     this.streamRoutes = new Map();
     this.pipeConnections = new Map();
+    this.onNodeTimeout = null;
+    this.nodeTimeout = null;
+    this.timeoutInterval = null;
   }
 
   // Load balancing helper
@@ -297,6 +300,44 @@ class ClusterCoordinator {
       nodes: this.clusterNodes.size, 
       rooms: this.roomAssignments.size 
     };
+  }
+
+  // Node timeout enforcement
+  startTimeoutEnforcement(timeoutMs = 60000) {
+    this.nodeTimeout = timeoutMs;
+    this.timeoutInterval = setInterval(() => this.enforceNodeTimeouts(), 15000);
+    console.log(`Node timeout enforcement started (timeout: ${timeoutMs}ms, check interval: 15s)`);
+  }
+
+  enforceNodeTimeouts() {
+    const now = Date.now();
+    const timedOutNodes = [];
+
+    for (const [nodeId, stats] of this.nodeStats) {
+      if (stats.lastUpdated && (now - stats.lastUpdated.getTime()) > this.nodeTimeout) {
+        timedOutNodes.push(nodeId);
+      }
+    }
+
+    for (const nodeId of timedOutNodes) {
+      console.warn(`Node ${nodeId} timed out (no stats update for >${this.nodeTimeout}ms)`);
+      if (typeof this.onNodeTimeout === 'function') {
+        this.onNodeTimeout(nodeId);
+      }
+      this.cleanupNode(nodeId);
+    }
+
+    if (timedOutNodes.length > 0) {
+      console.log(`Timeout enforcement cleaned up ${timedOutNodes.length} node(s): ${timedOutNodes.join(', ')}`);
+    }
+  }
+
+  stopTimeoutEnforcement() {
+    if (this.timeoutInterval) {
+      clearInterval(this.timeoutInterval);
+      this.timeoutInterval = null;
+      console.log('Node timeout enforcement stopped');
+    }
   }
 
   // Clean up disconnected nodes

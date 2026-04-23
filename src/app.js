@@ -138,15 +138,53 @@ class Application {
 
     // Create MediaSoup worker
     this.dependencies.worker = await mediasoup.createWorker(mediasoupConfig.worker);
-    
+
+    // Attach crash detection handler
+    this.dependencies.worker.on('died', () => {
+      console.error(`MediaSoup worker died [pid:${this.dependencies.worker.pid}]`);
+      this.restartWorker();
+    });
+
     // Create router
     this.dependencies.router = await this.dependencies.worker.createRouter({
       mediaCodecs: mediasoupConfig.router.mediaCodecs
     });
-    
+
     this.dependencies.mediasoupConfig = mediasoupConfig;
-    
+
     console.log(`📡 MediaSoup worker and router created for ${this.config.nodeId}`);
+  }
+
+  async restartWorker() {
+    try {
+      console.log('Restarting MediaSoup worker...');
+
+      const newWorker = await mediasoup.createWorker(this.dependencies.mediasoupConfig.worker);
+
+      newWorker.on('died', () => {
+        console.error(`MediaSoup worker died [pid:${newWorker.pid}]`);
+        this.restartWorker();
+      });
+
+      const newRouter = await newWorker.createRouter({
+        mediaCodecs: this.dependencies.mediasoupConfig.router.mediaCodecs
+      });
+
+      this.dependencies.worker = newWorker;
+      this.dependencies.router = newRouter;
+
+      await this.dependencies.routerManager.addRouter(newRouter, {
+        isDefault: true,
+        workerId: newWorker.pid
+      });
+
+      this.dependencies.transportManager.router = newRouter;
+
+      console.log(`MediaSoup worker restarted successfully [pid:${newWorker.pid}]`);
+    } catch (error) {
+      console.error('Failed to restart MediaSoup worker:', error);
+      setTimeout(() => this.restartWorker(), 5000);
+    }
   }
 
   initializeManagers() {
@@ -233,6 +271,9 @@ class Application {
     
     // Create web server only on coordinator node
     if (this.config.nodeId === 'coordinator' || process.env.IS_COORDINATOR === 'true') {
+      // Start node timeout enforcement (60s timeout from config.json)
+      this.dependencies.clusterCoordinator.startTimeoutEnforcement(60000);
+
       this.servers.webServer = new WebServer({
         port: this.config.webPort,
         coordinatorUrl: this.config.coordinatorUrl
@@ -305,6 +346,13 @@ class Application {
             rooms: stats.rooms,
             participants: stats.participants
           });
+
+          // Reconcile: prune stale Redis pipe entries that no longer
+          // correspond to live in-memory pipe transports on this node
+          if (this.dependencies.transportManager) {
+            const validIds = Array.from(this.dependencies.transportManager.pipeTransports.keys());
+            await this.dependencies.redisMesh.validatePipeTransports(this.config.nodeId, validIds);
+          }
         }
       } catch (error) {
         console.error('❌ Failed to report stats:', error.message);
@@ -315,6 +363,11 @@ class Application {
   async shutdown() {
     console.log('🛑 Shutting down application...');
     
+    // Stop timeout enforcement
+    if (this.dependencies.clusterCoordinator) {
+      this.dependencies.clusterCoordinator.stopTimeoutEnforcement();
+    }
+
     // Disconnect from Redis
     if (this.dependencies.redisMesh) {
       await this.dependencies.redisMesh.disconnect();

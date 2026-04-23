@@ -1,6 +1,19 @@
+const { makeHttpRequest } = require('../utils/http');
+
 class MetricsManager {
   constructor(nodeId) {
     this.nodeId = nodeId;
+    this.thresholds = {
+      scaleUpLoad: 75,
+      scaleDownLoad: 20,
+      criticalLoad: 90,
+      maxConnections: 100,
+    };
+    this.listeners = new Map();
+    this.lastAlertState = null;
+    this.scalingCooldown = 60000;
+    this.lastScalingEvent = 0;
+    this.webhooks = [];
     this.metrics = {
       nodeStats: {
         load: 0,
@@ -38,6 +51,106 @@ class MetricsManager {
         discoveredNodes: new Map()
       }
     };
+  }
+
+  on(event, callback) {
+    if (!this.listeners.has(event)) {
+      this.listeners.set(event, []);
+    }
+    this.listeners.get(event).push(callback);
+  }
+
+  emit(event, data) {
+    const callbacks = this.listeners.get(event);
+    if (callbacks) {
+      for (const cb of callbacks) {
+        try {
+          cb(data);
+        } catch (err) {
+          console.error(`[METRICS] Error in listener for '${event}':`, err.message);
+        }
+      }
+    }
+    // Fire webhooks for scaling/alert events
+    for (const url of this.webhooks) {
+      makeHttpRequest(url, {
+        method: 'POST',
+        body: { event, ...data },
+      }).catch(() => {});
+    }
+  }
+
+  checkThresholds(load) {
+    let currentState;
+    if (load >= this.thresholds.criticalLoad) {
+      currentState = 'critical';
+    } else if (load >= this.thresholds.scaleUpLoad) {
+      currentState = 'scale-up';
+    } else if (load <= this.thresholds.scaleDownLoad) {
+      currentState = 'scale-down';
+    } else {
+      currentState = 'normal';
+    }
+
+    if (currentState === this.lastAlertState) {
+      return;
+    }
+
+    const now = Date.now();
+    const timestamp = now;
+
+    if (currentState === 'critical') {
+      this.lastAlertState = currentState;
+      console.log(`[METRICS] Critical load on ${this.nodeId}: ${load}%`);
+      this.emit('critical-load', {
+        nodeId: this.nodeId,
+        load,
+        threshold: this.thresholds.criticalLoad,
+        timestamp,
+      });
+    } else if (currentState === 'scale-up') {
+      if (now - this.lastScalingEvent < this.scalingCooldown) {
+        return;
+      }
+      this.lastAlertState = currentState;
+      this.lastScalingEvent = now;
+      console.log(`[METRICS] Scale-up triggered on ${this.nodeId}: ${load}%`);
+      this.emit('scale-up', {
+        nodeId: this.nodeId,
+        load,
+        threshold: this.thresholds.scaleUpLoad,
+        timestamp,
+      });
+    } else if (currentState === 'scale-down') {
+      if (now - this.lastScalingEvent < this.scalingCooldown) {
+        return;
+      }
+      this.lastAlertState = currentState;
+      this.lastScalingEvent = now;
+      console.log(`[METRICS] Scale-down triggered on ${this.nodeId}: ${load}%`);
+      this.emit('scale-down', {
+        nodeId: this.nodeId,
+        load,
+        threshold: this.thresholds.scaleDownLoad,
+        timestamp,
+      });
+    } else {
+      this.lastAlertState = currentState;
+      console.log(`[METRICS] Load normal on ${this.nodeId}: ${load}%`);
+      this.emit('load-normal', {
+        nodeId: this.nodeId,
+        load,
+        timestamp,
+      });
+    }
+  }
+
+  setThresholds(newThresholds) {
+    this.thresholds = { ...this.thresholds, ...newThresholds };
+  }
+
+  registerWebhook(url) {
+    this.webhooks.push(url);
   }
 
   setCapabilities(capabilities) {
@@ -284,7 +397,15 @@ class MetricsManager {
     // Update uptime
     this.metrics.nodeStats.uptime = Date.now() - this.metrics.meshData.nodeInfo.startTime.getTime();
     this.metrics.nodeStats.lastUpdated = Date.now();
-    
+
+    const currentLoad = this.calculateLoad(
+      this.metrics.transportStats.webRtcTransports,
+      this.metrics.transportStats.producers,
+      this.metrics.transportStats.consumers,
+      this.metrics.nodeStats.participants
+    );
+    this.checkThresholds(currentLoad);
+
     return this.metrics;
   }
 }
