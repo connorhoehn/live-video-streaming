@@ -14,6 +14,7 @@ const createPipeTransport = require('../../api/pipe-transports/create');
 const connectPipeTransport = require('../../api/pipe-transports/connect');
 const producePipe = require('../../api/pipe-transports/produce');
 const consumePipe = require('../../api/pipe-transports/consume');
+const pipeProducePipe = require('../../api/pipe-transports/pipe-produce');
 
 const createRoom = require('../../api/rooms/createRoom');
 const joinRoom = require('../../api/rooms/joinRoom');
@@ -171,6 +172,7 @@ module.exports = (dependencies) => {
   router.post('/pipe-transports/:transportId/connect', connectPipeTransport(dependencies.transportManager));
   router.post('/pipe-transports/:transportId/produce', producePipe(dependencies.transportManager));
   router.post('/pipe-transports/:transportId/consume', consumePipe(dependencies));
+  router.post('/pipe-transports/:transportId/pipe-produce', pipeProducePipe(dependencies));
 
   // Room management endpoints
   router.get('/rooms', (req, res) => {

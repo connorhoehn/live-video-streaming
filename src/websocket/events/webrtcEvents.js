@@ -263,13 +263,18 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
 };
 
 /**
- * Perform mesh/fan-out when a producer is created
- * This pipes the producer to other SFU nodes for mesh distribution using Redis coordination
+ * Perform mesh/fan-out when a producer is created.
+ *
+ * MediaSoup v3 cross-process pipe pattern:
+ *   SOURCE node: pipeTransport.consume({ producerId }) -> sends RTP out
+ *   TARGET node: pipeTransport.produce({ kind, rtpParameters }) -> receives RTP, creates local Producer
+ *
+ * Pipe transports are created on-demand if they don't already exist.
  */
 async function performMeshFanOut(producerId, roomId, participantId, kind, dependencies, transportManager, routerManager) {
   try {
     const { meshCoordinator, nodeId, redisMesh } = dependencies;
-    
+
     if (!meshCoordinator) {
       console.log(`⚠️  [MESH] No mesh coordinator available for fan-out`);
       return;
@@ -279,145 +284,159 @@ async function performMeshFanOut(producerId, roomId, participantId, kind, depend
       console.log(`⚠️  [MESH] No Redis mesh state available for fan-out`);
       return;
     }
-    
-    console.log(`🌐 [MESH] Starting Redis-coordinated fan-out for producer ${producerId} (${kind}) in room ${roomId}`);
-    
+
+    console.log(`🌐 [MESH] Starting fan-out for producer ${producerId} (${kind}) in room ${roomId}`);
+
     // 1. Get active nodes from Redis
     const allNodes = await redisMesh.getActiveNodes();
     const targetNodes = allNodes.filter(node => node.id !== nodeId);
-    
+
     if (targetNodes.length === 0) {
       console.log(`📡 [MESH] No other active nodes found for fan-out`);
       return;
     }
-    
+
     console.log(`🔍 [MESH] Found ${targetNodes.length} target nodes for fan-out:`, targetNodes.map(n => n.id));
-     // 2. Use existing pipe transports for each target node
+
+    // 2. For each target node, ensure pipe transports exist and pipe the producer
     for (const targetNode of targetNodes) {
       try {
         console.log(`🔄 [MESH] Piping to node ${targetNode.id} for producer ${producerId}`);
-        
-        // Get existing pipe transport from Redis
-        const existingPipeTransport = await redisMesh.getPipeTransport(nodeId, targetNode.id);
-        if (!existingPipeTransport) {
-          console.error(`❌ [MESH] No existing pipe transport found: ${nodeId} -> ${targetNode.id}`);
-          continue;
+
+        // --- Ensure bidirectional pipe transports exist (create on-demand) ---
+        let sourcePipeInfo = await redisMesh.getPipeTransport(nodeId, targetNode.id);
+        let targetPipeInfo = await redisMesh.getPipeTransport(targetNode.id, nodeId);
+
+        if (!sourcePipeInfo || !targetPipeInfo ||
+            !transportManager.getPipeTransport(sourcePipeInfo?.id)) {
+          console.log(`🔧 [MESH] Creating on-demand pipe transports: ${nodeId} <-> ${targetNode.id}`);
+
+          // Create pipe transport on source (this node)
+          const defaultRouter = routerManager.getDefaultRouter();
+          const sourceTransport = await transportManager.createPipeTransport({
+            router: defaultRouter
+          });
+
+          // Create pipe transport on target (via HTTP)
+          const targetCreateResp = await makeHttpRequest({
+            hostname: targetNode.host,
+            port: targetNode.port,
+            path: '/api/pipe-transports/create',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' }
+          }, { targetNodeId: nodeId });
+
+          const targetTransport = JSON.parse(targetCreateResp);
+          if (targetTransport.error) {
+            throw new Error(`Target create failed: ${targetTransport.error}`);
+          }
+
+          // Cross-connect: source -> target
+          await transportManager.connectPipeTransport(sourceTransport.id, {
+            ip: targetTransport.ip,
+            port: targetTransport.port,
+            srtpParameters: targetTransport.srtpParameters
+          });
+
+          // Cross-connect: target -> source (via HTTP)
+          await makeHttpRequest({
+            hostname: targetNode.host,
+            port: targetNode.port,
+            path: `/api/pipe-transports/${targetTransport.id}/connect`,
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' }
+          }, {
+            ip: sourceTransport.ip,
+            port: sourceTransport.port,
+            srtpParameters: sourceTransport.srtpParameters
+          });
+
+          // Cache in Redis for reuse
+          await redisMesh.storePipeTransport(nodeId, targetNode.id, sourceTransport);
+          await redisMesh.storePipeTransport(targetNode.id, nodeId, targetTransport);
+
+          sourcePipeInfo = { id: sourceTransport.id };
+          targetPipeInfo = { id: targetTransport.id };
+
+          console.log(`✅ [MESH] On-demand pipe transports created: ${sourceTransport.id} <-> ${targetTransport.id}`);
         }
 
-        console.log(`✅ [MESH] Found existing pipe transport: ${existingPipeTransport.id} (${nodeId} -> ${targetNode.id})`);
-        
-        // Get the local pipe transport from TransportManager
-        const localPipeTransport = transportManager.getPipeTransport(existingPipeTransport.id);
+        // --- Source side: CONSUME the local producer onto the pipe ---
+        const localPipeTransport = transportManager.getPipeTransport(sourcePipeInfo.id);
         if (!localPipeTransport) {
-          console.error(`❌ [MESH] Local pipe transport ${existingPipeTransport.id} not found in TransportManager`);
+          console.error(`❌ [MESH] Local pipe transport ${sourcePipeInfo.id} not found in TransportManager`);
           continue;
         }
 
-        // Get original producer
-        const originalProducer = transportManager.getProducer(producerId);
-        if (!originalProducer) {
-          console.error(`❌ [MESH] Original producer ${producerId} not found`);
-          continue;
-        }
+        console.log(`📤 [MESH] Source consuming producer ${producerId} onto pipe transport ${sourcePipeInfo.id}`);
+        const pipeConsumer = await localPipeTransport.transport.consume({ producerId });
 
-        // Create pipe producer using TransportManager
-        const pipeProducerResult = await transportManager.createPipeProducer(existingPipeTransport.id, {
-          kind: originalProducer.kind,
-          rtpParameters: originalProducer.rtpParameters
-        });
-        
-        console.log(`� [MESH] Pipe producer created: ${pipeProducerResult.id} -> ${targetNode.id}`);
-        
-        // Store pipe producer info in Redis
+        console.log(`✅ [MESH] PipeConsumer created: ${pipeConsumer.id} (${pipeConsumer.kind}), sending RTP to ${targetNode.id}`);
+
+        // Store pipe info in Redis
         await redisMesh.storePipeProducer({
-          pipeProducerId: pipeProducerResult.id,
+          pipeProducerId: pipeConsumer.id,
           originalProducerId: producerId,
           sourceNode: nodeId,
           targetNode: targetNode.id,
-          transportId: existingPipeTransport.id,
+          transportId: sourcePipeInfo.id,
           kind: kind,
           roomId: roomId,
           participantId: participantId
         });
 
-        // Get target pipe transport info from Redis (the transport on the target node that receives from source)
-        const targetPipeTransport = await redisMesh.getPipeTransport(targetNode.id, nodeId);
-        if (!targetPipeTransport) {
-          console.error(`❌ [MESH] No target pipe transport found: ${targetNode.id} -> ${nodeId}`);
-          continue;
-        }
-        
-        // Wait for pipe producer to be established and propagated to target router
-        await new Promise(resolve => setTimeout(resolve, 1000));
-
-        // Prepare request payload
-        const requestPayload = {
-          producerId: pipeProducerResult.id,
-          streamId: `${roomId}_${participantId}`,
-          streamName: `${participantId}'s stream`,
-          participantId: participantId,
-          roomId: roomId,
-          originalProducerId: originalProducer.id  // Keep track of the original producer ID
-        };
-        
-        console.log(`🔍 [MESH] Sending pipe consume request to ${targetNode.id}:`, {
-          url: `http://${targetNode.host}:${targetNode.port}/api/pipe-transports/${targetPipeTransport.id}/consume`,
-          payload: requestPayload
-        });
-        
-        // Create pipe consumer on target node using the correct transport
-        const pipeConsumerResponse = await makeHttpRequest({
+        // --- Target side: PRODUCE a local Producer from the incoming RTP ---
+        console.log(`📥 [MESH] Sending pipe-produce request to ${targetNode.id}`);
+        const pipeProduceResponse = await makeHttpRequest({
           hostname: targetNode.host,
           port: targetNode.port,
-          path: `/api/pipe-transports/${targetPipeTransport.id}/consume`,
+          path: `/api/pipe-transports/${targetPipeInfo.id}/pipe-produce`,
           method: 'POST',
           headers: { 'Content-Type': 'application/json' }
-        }, requestPayload);
-        
-        console.log(`📥 [MESH] Raw pipe consumer response from ${targetNode.id}:`, pipeConsumerResponse);
-        
-        console.log(`📥 [MESH] Raw pipe consumer response from ${targetNode.id}:`, pipeConsumerResponse);
-        
-        let pipeConsumerData;
+        }, {
+          kind: pipeConsumer.kind,
+          rtpParameters: pipeConsumer.rtpParameters,
+          originalProducerId: producerId,
+          roomId: roomId,
+          participantId: participantId,
+          sourceNode: nodeId
+        });
+
+        let pipeProduceData;
         try {
-          pipeConsumerData = JSON.parse(pipeConsumerResponse);
-          console.log(`📥 [MESH] Parsed pipe consumer data from ${targetNode.id}:`, pipeConsumerData);
+          pipeProduceData = JSON.parse(pipeProduceResponse);
         } catch (parseError) {
-          console.error(`❌ [MESH] Failed to parse pipe consumer response from ${targetNode.id}:`, parseError.message);
-          console.error(`❌ [MESH] Raw response that failed to parse:`, pipeConsumerResponse);
-          throw new Error(`Failed to parse pipe consumer response: ${parseError.message}`);
+          console.error(`❌ [MESH] Failed to parse pipe-produce response from ${targetNode.id}:`, pipeProduceResponse);
+          throw new Error(`Failed to parse pipe-produce response: ${parseError.message}`);
         }
-        
-        if (pipeConsumerData.error) {
-          console.error(`❌ [MESH] Pipe consumer creation failed on ${targetNode.id}:`, pipeConsumerData.error);
-          throw new Error(`Pipe consumer creation failed: ${pipeConsumerData.error}`);
+
+        if (pipeProduceData.error) {
+          throw new Error(`Pipe-produce failed on ${targetNode.id}: ${pipeProduceData.error}`);
         }
-        
-        console.log(`📥 [MESH] Pipe consumer created: ${pipeConsumerData.id} on ${targetNode.id}`);
-        
+
+        console.log(`✅ [MESH] Target producer created: ${pipeProduceData.id} on ${targetNode.id}`);
+
         // Report pipe connection to coordinator
         await meshCoordinator.reportPipeConnection({
-          sourceRouterId: localPipeTransport.transport.router?.id || 'unknown',
-          targetRouterId: targetPipeTransport.routerId || 'default',
           sourceNodeId: nodeId,
           targetNodeId: targetNode.id,
           producerId: producerId,
-          pipeProducerId: pipeProducerResult.id,
-          pipeConsumerId: pipeConsumerData.id,
+          pipeConsumerId: pipeConsumer.id,
+          targetProducerId: pipeProduceData.id,
           roomId: roomId,
           participantId: participantId,
           kind: kind
         });
-        
+
         console.log(`✅ [MESH] Successfully piped producer ${producerId} to node ${targetNode.id}`);
-        
+
       } catch (error) {
         console.error(`❌ [MESH] Failed to pipe producer ${producerId} to node ${targetNode.id}:`, error.message);
       }
     }
-    
+
     console.log(`🌐 [MESH] Fan-out completed for producer ${producerId}`);
-    
+
   } catch (error) {
     console.error(`❌ [MESH] Fan-out failed for producer ${producerId}:`, error.message);
   }

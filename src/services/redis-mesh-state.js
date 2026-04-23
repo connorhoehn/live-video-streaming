@@ -336,23 +336,23 @@ class RedisMeshState {
     }
 
     try {
-      // Clear all pipe transport keys for this node
+      // Clear outbound pipe transport keys for this node only.
+      // Do NOT delete reverse keys (pipe:*:nodeId) — those belong to other nodes
+      // and deleting them would break their pipe references.
       const keys = await this.client.keys(`pipe:${this.nodeId}:*`);
-      const reverseKeys = await this.client.keys(`pipe:*:${this.nodeId}`);
-      const allKeys = [...keys, ...reverseKeys];
-      
-      if (allKeys.length > 0) {
-        await this.client.del(allKeys);
-        console.log(`🧹 [REDIS] Cleared ${allKeys.length} old pipe transport keys for node ${this.nodeId}`);
+
+      if (keys.length > 0) {
+        await this.client.del(keys);
+        console.log(`🧹 [REDIS] Cleared ${keys.length} old outbound pipe transport keys for node ${this.nodeId}`);
       }
-      
-      // Clear old producer state for this node
-      const producerKeys = await this.client.keys(`producer:${this.nodeId}:*`);
+
+      // Clear old producer state where this node is the source
+      const producerKeys = await this.client.keys(`producer:*:${this.nodeId}`);
       if (producerKeys.length > 0) {
         await this.client.del(producerKeys);
-        console.log(`🧹 [REDIS] Cleared ${producerKeys.length} old producer keys for node ${this.nodeId}`);
+        console.log(`🧹 [REDIS] Cleared ${producerKeys.length} old producer keys targeting node ${this.nodeId}`);
       }
-      
+
     } catch (error) {
       console.error('❌ [REDIS] Failed to clear node state:', error);
       throw error;
