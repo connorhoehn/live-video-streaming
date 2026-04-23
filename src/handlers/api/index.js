@@ -24,6 +24,7 @@ const meshList = require('../../api/mesh/list');
 const meshReset = require('../../api/mesh/reset');
 
 const testIngest = require('../../api/test/ingest');
+const testIngestTeardown = require('../../api/test/ingest-teardown');
 const testEgress = require('../../api/test/egress');
 
 const channelsRouter = require('../../api/channels');
@@ -198,6 +199,7 @@ module.exports = (dependencies) => {
 
   // Data-plane test endpoints (PlainTransport ingress/egress for ffmpeg)
   router.post('/test/ingest', testIngest(dependencies));
+  router.post('/test/ingest-teardown', testIngestTeardown(dependencies));
   router.post('/test/egress', testEgress(dependencies));
 
   // IVS-shaped Channels resource (CRUD + stream keys)

@@ -35,6 +35,7 @@ INGEST=$(kubectl -n "$NS" exec "$TESTER" -- curl -sS -X POST "http://$SFU0_IP:30
   -d "{\"roomId\":\"$ARN\",\"participantId\":\"$PARTICIPANT_ID\"}")
 echo "  $INGEST"
 INGEST_PORT=$(echo "$INGEST" | jq -r '.rtpPort')
+PRODUCER_ID=$(echo "$INGEST" | jq -r '.producerId')
 
 echo
 echo "=== 3. start ffmpeg sender on tester (${CAPTURE_SECS}s cap) → sfu-0:$INGEST_PORT ==="
@@ -49,18 +50,27 @@ echo "=== 4. wait ${CAPTURE_SECS}s for capture (need >=1 segment boundary) ==="
 sleep "$CAPTURE_SECS"
 
 echo
-echo "=== 5. stop the sender so producer count drops to 0 ==="
-# kubectl exec can return 143 (SIGTERM) when the remote shell is torn down
-# even after pkill succeeds; tolerate that so the script keeps going.
+echo "=== 5. stop the sender and tear down ingest so producer count drops to 0 ==="
+# Kill the test ffmpeg sender.
 kubectl -n "$NS" exec "$TESTER" -- /bin/sh -c "pkill -f 'ffmpeg.*testsrc' || true" || true
+# Explicitly close the SFU-side producer via teardown API so the tick loop sees 0 producers.
+kubectl -n "$NS" exec "$TESTER" -- curl -sS -X POST "http://$SFU0_IP:3001/api/test/ingest-teardown" \
+  -H 'Content-Type: application/json' \
+  -d "{\"producerId\":\"$PRODUCER_ID\",\"roomId\":\"$ARN\",\"participantId\":\"$PARTICIPANT_ID\"}" || true
 
 echo
-echo "=== 6. wait up to 20s for tick-loop to stopRecording + finalize MP4 ==="
-# Tick loop checks every 3s, then ffmpeg needs to flush + close the segment.
-for w in $(seq 1 10); do
+echo "=== 6. wait up to 40s for tick-loop to stopRecording + finalize MP4 ==="
+# delay_moov writes data progressively; file size > 0 only means ffmpeg started,
+# not that it finished. We wait for the file size to STABILIZE (same value twice)
+# and for record.json to appear, which _persistRecord writes after ffmpeg exits.
+PREV_S=0
+for w in $(seq 1 20); do
   sleep 2
   S=$(kubectl -n "$NS" exec "$SFU0" -- /bin/sh -c "stat -c '%s' /tmp/recordings/$ARN_SAFE/*/recording_*.mp4 2>/dev/null | head -1" || echo 0)
-  [ "${S:-0}" -gt 0 ] && break
+  REC_JSON=$(kubectl -n "$NS" exec "$SFU0" -- /bin/sh -c "ls /tmp/recordings/$ARN_SAFE/*/record.json 2>/dev/null | head -1" || true)
+  [ -n "$REC_JSON" ] && break
+  [ "${S:-0}" -gt 0 ] && [ "${S:-0}" -eq "${PREV_S:-0}" ] && break
+  PREV_S="${S:-0}"
   echo "  wait $((w*2))s: file size=$S"
 done
 
@@ -74,7 +84,12 @@ SEG_COUNT=$(kubectl -n "$NS" exec "$SFU0" -- /bin/sh -c "ls /tmp/recordings/$ARN
 
 echo
 echo "=== 8. recordings list from API ==="
-kubectl -n "$NS" exec "$TESTER" -- curl -sS "http://$SFU0_IP:3001/api/channels/$ARN_ENC/recordings" | jq . || true
+RECORDINGS=$(kubectl -n "$NS" exec "$TESTER" -- curl -sS "http://$SFU0_IP:3001/api/channels/$ARN_ENC/recordings" || echo '[]')
+echo "$RECORDINGS" | jq . || echo "$RECORDINGS"
+REC_COUNT=$(echo "$RECORDINGS" | jq 'length' 2>/dev/null || echo 0)
+if [ "${REC_COUNT:-0}" -lt 1 ]; then
+  echo "WARN: recordings list API returned 0 entries (record.json may not be written yet)"
+fi
 
 echo
 echo "=== sfu-0 [REC] logs ==="

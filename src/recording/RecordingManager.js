@@ -216,19 +216,18 @@ class RecordingManager {
         const sdpPath = path.join(segDir, 'input.sdp');
         fs.writeFileSync(sdpPath, sdp);
 
-        // Segment muxer: fragmented MP4, one file every SEGMENT_TIME_SEC.
-        // %05d → recording_00000.mp4, recording_00001.mp4, ...
-        const segPattern = path.join(segDir, 'recording_%05d.mp4');
+        // Single-file MP4. Transcode to H.264/AAC for universal compatibility.
+        // -movflags +delay_moov defers the moov atom until ffmpeg exits (SIGTERM flush),
+        // so encoding can start before any codec parameters are known.
+        const outFile = path.join(segDir, 'recording_00000.mp4');
         const ffmpegArgs = [
           '-protocol_whitelist', 'file,udp,rtp',
           '-i', sdpPath,
-          '-c', 'copy',
-          '-f', 'segment',
-          '-segment_time', String(SEGMENT_TIME_SEC),
-          '-reset_timestamps', '1',
-          '-segment_format', 'mp4',
-          '-segment_format_options', 'movflags=+faststart+frag_keyframe+empty_moov+default_base_moof',
-          segPattern
+          '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23',
+          '-c:a', 'aac',
+          '-movflags', '+delay_moov',
+          '-f', 'mp4',
+          outFile
         ];
         const ffmpegProc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
         ffmpegProc.stderr.on('data', d => {
@@ -240,21 +239,10 @@ class RecordingManager {
           recordingId, segDir, sdpPath, startedAt,
           transports, consumers, ffmpegProc, config: cfg,
           backend,
-          // per-segment upload tracking
-          segments: [],            // [{ key, url, size, file }] — completed uploads
-          uploadInFlight: new Map(), // file -> Promise
-          seenFiles: new Set(),
+          segments: [],
+          uploadInFlight: new Map(),
           _stopping: false
         };
-
-        // Watch for new segments. ffmpeg closes the previous segment when it
-        // opens a new one — so when we see file N appear, file N-1 is finalized.
-        session.watcher = fs.watch(segDir, (event, filename) => {
-          if (!filename || !/^recording_\d+\.mp4$/.test(filename)) return;
-          this._onSegmentEvent(arn, session, filename).catch(e => {
-            console.error(`[REC] segment handler failed arn=${arn} f=${filename}: ${e.message}`);
-          });
-        });
 
         ffmpegProc.on('exit', (code, sig) => {
           console.log(`[REC] ffmpeg exited arn=${arn} code=${code} sig=${sig}`);
@@ -349,8 +337,6 @@ class RecordingManager {
       });
     }
 
-    if (s.watcher) { try { s.watcher.close(); } catch (_) {} }
-
     for (const c of s.consumers) { try { c.close(); } catch (_) {} }
     for (const t of s.transports) {
       try { this.transportManager.transports.delete(t.id); } catch (_) {}
@@ -407,6 +393,10 @@ class RecordingManager {
   }
 
   async _persistRecord(arn, record) {
+    // Always write a record.json alongside the recording files as a durable fallback.
+    if (record.path) {
+      try { fs.writeFileSync(path.join(record.path, 'record.json'), JSON.stringify(record)); } catch (_) {}
+    }
     const redis = this.channelStore && this.channelStore.redis;
     if (!redis || !redis.connected) return;
     try {
@@ -418,12 +408,29 @@ class RecordingManager {
 
   async listRecordings(arn) {
     const redis = this.channelStore && this.channelStore.redis;
-    if (!redis || !redis.connected) return [];
+    if (redis && redis.connected) {
+      try {
+        const items = await redis.client.lRange(`recordings:${arn}`, 0, -1);
+        return items.map(it => { try { return JSON.parse(it); } catch { return null; } }).filter(Boolean);
+      } catch (err) {
+        console.error(`[REC] list failed arn=${arn}: ${err.message}`);
+      }
+    }
+    // Filesystem fallback: scan channelDir for record.json files written by _persistRecord.
     try {
-      const items = await redis.client.lRange(`recordings:${arn}`, 0, -1);
-      return items.map(it => { try { return JSON.parse(it); } catch { return null; } }).filter(Boolean);
+      const dir = this.channelDir(arn);
+      if (!fs.existsSync(dir)) return [];
+      const results = [];
+      for (const entry of fs.readdirSync(dir)) {
+        const jsonPath = path.join(dir, entry, 'record.json');
+        try {
+          const raw = fs.readFileSync(jsonPath, 'utf8');
+          results.push(JSON.parse(raw));
+        } catch (_) {}
+      }
+      return results.sort((a, b) => (a.startedAt < b.startedAt ? -1 : 1));
     } catch (err) {
-      console.error(`[REC] list failed arn=${arn}: ${err.message}`);
+      console.error(`[REC] fs list failed arn=${arn}: ${err.message}`);
       return [];
     }
   }
