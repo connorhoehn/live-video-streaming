@@ -15,6 +15,7 @@ const connectPipeTransport = require('../../api/pipe-transports/connect');
 const producePipe = require('../../api/pipe-transports/produce');
 const consumePipe = require('../../api/pipe-transports/consume');
 const pipeProducePipe = require('../../api/pipe-transports/pipe-produce');
+const cleanupPipe = require('../../api/pipe-transports/cleanup');
 
 const createRoom = require('../../api/rooms/createRoom');
 const joinRoom = require('../../api/rooms/joinRoom');
@@ -167,8 +168,9 @@ module.exports = (dependencies) => {
   router.post('/transports/produce', produce(dependencies));
   router.post('/transports/consume', consume(dependencies));
 
-  // Pipe transport endpoints
+  // Pipe transport endpoints (static paths before parameterized paths to avoid :transportId capturing "create"/"cleanup")
   router.post('/pipe-transports/create', createPipeTransport(dependencies.transportManager, dependencies.routerManager));
+  router.post('/pipe-transports/cleanup', cleanupPipe(dependencies));
   router.post('/pipe-transports/:transportId/connect', connectPipeTransport(dependencies.transportManager));
   router.post('/pipe-transports/:transportId/produce', producePipe(dependencies.transportManager));
   router.post('/pipe-transports/:transportId/consume', consumePipe(dependencies));

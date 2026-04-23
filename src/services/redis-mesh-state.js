@@ -359,6 +359,135 @@ class RedisMeshState {
     }
   }
 
+  /**
+   * Validate pipe transports for a node against its actual in-memory transport IDs.
+   * Removes any Redis pipe entries where this node is the source but the transportId
+   * no longer exists in the node's live transport map (e.g. after a restart).
+   *
+   * @param {string} nodeId - The node whose outbound pipes to validate
+   * @param {string[]} validTransportIds - Array of transport IDs that actually exist in memory
+   * @returns {number} Count of stale entries removed
+   */
+  async validatePipeTransports(nodeId, validTransportIds) {
+    if (!this.connected) return 0;
+
+    try {
+      const keys = await this.client.keys(`pipe:${nodeId}:*`);
+      if (keys.length === 0) return 0;
+
+      const validSet = new Set(validTransportIds);
+      let removedCount = 0;
+
+      for (const key of keys) {
+        const data = await this.client.hGetAll(key);
+        if (data && data.transportId && !validSet.has(data.transportId)) {
+          await this.client.del(key);
+          removedCount++;
+          console.log(`🧹 [REDIS] Removed stale pipe transport key ${key} (transportId ${data.transportId} no longer valid on ${nodeId})`);
+        }
+      }
+
+      if (removedCount > 0) {
+        console.log(`🧹 [REDIS] validatePipeTransports: cleaned ${removedCount} stale entries for node ${nodeId}`);
+      }
+
+      return removedCount;
+    } catch (error) {
+      console.error('❌ [REDIS] Failed to validate pipe transports:', error);
+      return 0;
+    }
+  }
+
+  /**
+   * Clean up all pipe keys involving a remote node that has restarted.
+   * Deletes keys where the stale node appears as source or target AND the
+   * other side of the pair is this node (the local node calling this method).
+   *
+   * @param {string} nodeId - The remote node that restarted
+   * @returns {number} Count of cleaned entries
+   */
+  async cleanupStaleNodePipes(nodeId) {
+    if (!this.connected) return 0;
+
+    try {
+      let removedCount = 0;
+
+      // Keys where the restarted node is the source and this node is the target
+      const outboundKeys = await this.client.keys(`pipe:${nodeId}:${this.nodeId}`);
+      // Keys where this node is the source and the restarted node is the target
+      const inboundKeys = await this.client.keys(`pipe:${this.nodeId}:${nodeId}`);
+
+      const keysToDelete = [...outboundKeys, ...inboundKeys];
+
+      if (keysToDelete.length > 0) {
+        await this.client.del(keysToDelete);
+        removedCount = keysToDelete.length;
+        console.log(`🧹 [REDIS] cleanupStaleNodePipes: removed ${removedCount} pipe keys involving restarted node ${nodeId}`);
+      }
+
+      return removedCount;
+    } catch (error) {
+      console.error('❌ [REDIS] Failed to cleanup stale node pipes:', error);
+      return 0;
+    }
+  }
+
+  /**
+   * Remove a pipe producer entry from Redis.
+   * Key format mirrors storePipeProducer: producer:{originalProducerId}:{targetNode}
+   */
+  async removePipeProducer(originalProducerId, targetNode) {
+    if (!this.connected) return false;
+
+    try {
+      const key = `producer:${originalProducerId}:${targetNode}`;
+      const deleted = await this.client.del(key);
+      if (deleted) {
+        console.log(`🧹 [REDIS] Removed pipe producer key: ${key}`);
+      }
+      return deleted > 0;
+    } catch (error) {
+      console.error('❌ [REDIS] Failed to remove pipe producer:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Get all pipe producers where the given node is the source.
+   * Scans all producer:* keys and filters by the sourceNode field.
+   */
+  async getPipeProducersBySource(sourceNodeId) {
+    if (!this.connected) return [];
+
+    try {
+      const keys = await this.client.keys('producer:*');
+      const results = [];
+
+      for (const key of keys) {
+        const data = await this.client.hGetAll(key);
+        if (data && data.sourceNode === sourceNodeId) {
+          results.push({
+            pipeProducerId: data.pipeProducerId,
+            originalProducerId: data.originalProducerId,
+            sourceNode: data.sourceNode,
+            targetNode: data.targetNode,
+            transportId: data.transportId,
+            kind: data.kind,
+            roomId: data.roomId,
+            participantId: data.participantId,
+            createdAt: data.createdAt,
+            redisKey: key
+          });
+        }
+      }
+
+      return results;
+    } catch (error) {
+      console.error('❌ [REDIS] Failed to get pipe producers by source:', error);
+      return [];
+    }
+  }
+
   // Cleanup methods
   async cleanupExpiredData() {
     if (!this.connected) return;

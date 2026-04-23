@@ -42,28 +42,34 @@ module.exports = (dependencies) => async (req, res) => {
     if (roomId && participantId && roomManager) {
       let room = roomManager.getRoom(roomId);
       if (!room) {
-        room = roomManager.createRoom(roomId);
+        room = await roomManager.createRoom({
+          roomId: roomId,
+          metadata: { name: roomId }
+        });
         console.log(`🏠 [PIPE-PRODUCE] Created room ${roomId}`);
       }
 
       if (!room.participants.has(participantId)) {
-        room.participants.set(participantId, {
-          id: participantId,
-          transports: new Map(),
-          producers: new Map(),
-          consumers: new Map(),
-          metadata: {
-            username: participantId,
-            isPiped: true,
-            sourceNode: req.body.sourceNode || 'unknown'
-          }
-        });
+        // Use joinRoom() so that participantToRoom and room.producers/consumers
+        // are set up correctly, allowing getRoomProducers() to find piped producers.
+        try {
+          await roomManager.joinRoom(roomId, participantId, {
+            metadata: {
+              username: participantId,
+              isPiped: true,
+              sourceNode: req.body.sourceNode || 'unknown'
+            }
+          });
+        } catch (joinErr) {
+          // If the participant was already added concurrently, log and continue
+          console.warn(`⚠️ [PIPE-PRODUCE] joinRoom for piped participant ${participantId}: ${joinErr.message}`);
+        }
         console.log(`👤 [PIPE-PRODUCE] Added piped participant ${participantId} to room ${roomId}`);
       }
 
-      const participant = room.participants.get(participantId);
-      participant.producers.set(producer.id, {
-        id: producer.id,
+      // Use addProducerToParticipant() so both room.producers and participant.producers
+      // stay in sync, which is what getRoomProducers() iterates.
+      await roomManager.addProducerToParticipant(roomId, participantId, producer.id, {
         kind: producer.kind,
         originalProducerId,
         isPiped: true,
