@@ -40,11 +40,18 @@ docker_build(
     # output doesn't bloat the build context.
     ignore=['node_modules', '.git', '*.log', 'k8s', '.claude',
             'ui/node_modules', 'ui/dist'],
+    # NOTE: restart_container() was deprecated for k8s resources in Tilt
+    # 0.27+. We dropped it in favor of full image rebuild on Dockerfile/
+    # package*.json changes (handled by fall_back_on) plus naive sync for
+    # src/ + public/ changes. The synced files require an in-process
+    # SIGHUP/restart to take effect — we restart pods manually via
+    # `kubectl rollout restart statefulset/sfu -n live-streaming` when
+    # we want code changes to apply without a full rebuild. Future:
+    # adopt the restart_process extension if we want hot reload again.
     live_update=[
         fall_back_on(['Dockerfile', 'package.json', 'package-lock.json']),
         sync('./src', '/app/src'),
         sync('./public', '/app/public'),
-        restart_container(),
     ],
 )
 
