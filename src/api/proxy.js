@@ -1,17 +1,17 @@
-// GET /api/proxy/:nodeId/*  — forwards a GET to the named SFU pod via Redis-known
+// GET /api/proxy/:nodeId/*  — forwards a GET to the named SFU pod via cluster-known
 // host:port. Lets the dashboard probe peer SFUs without needing browser routes
-// to k8s pod IPs.
+// to k8s pod IPs. Goes through the coordination façade so the membership
+// backend can be swapped (see src/cluster/coordination.js).
 const http = require('http');
 
-module.exports = ({ redisMesh }) => async (req, res) => {
+module.exports = ({ coordination }) => async (req, res) => {
   try {
-    if (!redisMesh || !redisMesh.connected) {
-      return res.status(503).json({ error: 'redis unavailable' });
+    if (!coordination || !coordination.isConnected()) {
+      return res.status(503).json({ error: 'cluster coordination unavailable' });
     }
     const { nodeId } = req.params;
     const subPath = req.params[0] || '';
-    const nodes = await redisMesh.getActiveNodes();
-    const node = nodes.find(n => n.id === nodeId);
+    const node = await coordination.getMember(nodeId);
     if (!node) return res.status(404).json({ error: `unknown node ${nodeId}` });
 
     const upstream = http.request({

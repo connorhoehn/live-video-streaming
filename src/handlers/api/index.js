@@ -236,11 +236,13 @@ module.exports = (dependencies) => {
   router.get('/admin/flags', adminFlags());
 
   // Cluster coordinator endpoints (moved from cluster-coordinator.js).
-  // Prefer Redis (works on every SFU pod, not just the coordinator).
+  // Prefer the coordination façade (works on every SFU pod, not just the
+  // coordinator). Falls back to in-process state if the façade has no
+  // backend connected (dev / single-pod).
   router.get('/nodes', async (req, res) => {
     try {
-      if (dependencies.redisMesh && dependencies.redisMesh.connected) {
-        const nodes = await dependencies.redisMesh.getActiveNodes();
+      if (dependencies.coordination && dependencies.coordination.isConnected()) {
+        const nodes = await dependencies.coordination.getMembers();
         return res.json(nodes);
       }
       const nodes = dependencies.clusterCoordinator

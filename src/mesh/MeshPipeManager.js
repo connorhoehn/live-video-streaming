@@ -3,12 +3,34 @@ const { makeHttpRequest } = require('../utils/http');
 const SCAN_INTERVAL_MS = 3000;
 const MAX_PIPE_FAILURES = 3;
 
+// Adapter for callers that haven't been migrated to the coordination façade
+// yet (constructed with `redisMesh` only). Mirrors the membership subset of
+// `src/cluster/coordination.js` so the rest of this class can be uniform.
+function makeRedisMeshShim(redisMesh) {
+  return {
+    isConnected() { return Boolean(redisMesh && redisMesh.connected); },
+    async getMembers() {
+      if (!redisMesh || !redisMesh.connected) return [];
+      return redisMesh.getActiveNodes();
+    },
+    async getMember(id) {
+      if (!id) return null;
+      const nodes = await this.getMembers();
+      return nodes.find((n) => n.id === id) || null;
+    }
+  };
+}
+
 class MeshPipeManager {
-  constructor({ nodeId, router, transportManager, redisMesh, listenIp, announcedIp }) {
+  constructor({ nodeId, router, transportManager, redisMesh, coordination, listenIp, announcedIp }) {
     this.nodeId = nodeId;
     this.router = router;
     this.transportManager = transportManager;
     this.redisMesh = redisMesh;
+    // Coordination façade — preferred path for membership queries. If the
+    // caller didn't pass one (e.g. older test rig), fall back to a thin
+    // shim over redisMesh so behaviour matches the pre-façade code.
+    this.coordination = coordination || makeRedisMeshShim(redisMesh);
     this.listenIp = listenIp || process.env.MESH_LISTEN_IP || '127.0.0.1';
     this.announcedIp = announcedIp || process.env.MESH_ANNOUNCED_IP || this.listenIp;
 
@@ -35,8 +57,8 @@ class MeshPipeManager {
   }
 
   async _broadcastReset() {
-    if (!this.redisMesh || !this.redisMesh.connected) return;
-    const nodes = await this.redisMesh.getActiveNodes();
+    if (!this.coordination.isConnected()) return;
+    const nodes = await this.coordination.getMembers();
     for (const remote of nodes) {
       if (remote.id === this.nodeId) continue;
       makeHttpRequest({
@@ -52,12 +74,12 @@ class MeshPipeManager {
   }
 
   async broadcastShutdown() {
-    if (!this.redisMesh || !this.redisMesh.connected) return;
+    if (!this.coordination.isConnected()) return;
     let nodes = [];
     try {
-      nodes = await this.redisMesh.getActiveNodes();
+      nodes = await this.coordination.getMembers();
     } catch (err) {
-      console.warn('[MESH] broadcastShutdown getActiveNodes failed:', err.message);
+      console.warn('[MESH] broadcastShutdown getMembers failed:', err.message);
       return;
     }
     const targets = nodes.filter(n => n.id !== this.nodeId);
@@ -91,8 +113,8 @@ class MeshPipeManager {
   }
 
   async _scan() {
-    if (!this.redisMesh || !this.redisMesh.connected) return;
-    const nodes = await this.redisMesh.getActiveNodes();
+    if (!this.coordination.isConnected()) return;
+    const nodes = await this.coordination.getMembers();
     const activeIds = new Set(nodes.map(n => n.id));
 
     // Evict pipes whose remote is no longer in Redis active set (peer crashed/timed out).
@@ -213,7 +235,7 @@ class MeshPipeManager {
    * tell each remote to call pipeTransport.produce on its end.
    */
   async fanOutProducer({ producer, roomId, participantId }) {
-    const nodes = (await this.redisMesh.getActiveNodes()).filter(n => n.id !== this.nodeId);
+    const nodes = (await this.coordination.getMembers()).filter(n => n.id !== this.nodeId);
     for (const remote of nodes) {
       let pipe = this.pipes.get(remote.id);
       if (!pipe && this.nodeId < remote.id) {
@@ -352,9 +374,8 @@ class MeshPipeManager {
   }
 
   async _sendResetTo(remoteNodeId) {
-    if (!this.redisMesh || !this.redisMesh.connected) return;
-    const nodes = await this.redisMesh.getActiveNodes();
-    const remote = nodes.find(n => n.id === remoteNodeId);
+    if (!this.coordination.isConnected()) return;
+    const remote = await this.coordination.getMember(remoteNodeId);
     if (!remote) return;
     makeHttpRequest({
       hostname: remote.host,
