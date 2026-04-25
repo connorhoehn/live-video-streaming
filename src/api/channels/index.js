@@ -36,7 +36,11 @@ function makeWhipHandler(deps) {
       }
       // Phase 3: claim ownership BEFORE parsing/creating transport so any
       // concurrent request on another pod resolves the redirect target.
-      if (deps.channelOwnership) {
+      // Prefer the coordination façade when wired; fall back to direct
+      // channelOwnership for backwards compat with older test rigs.
+      if (deps.coordination) {
+        deps.coordination.claimChannel(arn).catch(() => {});
+      } else if (deps.channelOwnership) {
         deps.channelOwnership.claim(arn).catch(() => {});
       }
       const { parsed, dtlsParameters, mediaPlans } = parseOffer(sdp);
@@ -210,7 +214,11 @@ module.exports = (deps) => {
       if (!firstSeg) return next();
       let arn;
       try { arn = decodeURIComponent(firstSeg); } catch (_) { return next(); }
-      const owner = await channelOwnership.resolve(arn);
+      // Prefer the coordination façade if wired; otherwise fall back to the
+      // direct channelOwnership service (return shape is identical today).
+      const owner = deps.coordination
+        ? await deps.coordination.routeChannel(arn).catch(() => null)
+        : await channelOwnership.resolve(arn);
       if (!owner || !owner.nodeId || owner.nodeId === nodeId) return next();
       // Build proxy URL: /api/proxy/<nodeId>/api/channels/<encodedArn>/<rest>
       const originalUrl = req.originalUrl || req.url;
@@ -252,7 +260,9 @@ module.exports = (deps) => {
       try { entry.transport.close(); } catch (_) {}
       transportManager.transports.delete(transportId);
       // Phase 3: release ownership so another pod can claim on next publish.
-      if (deps.channelOwnership) {
+      if (deps.coordination) {
+        deps.coordination.releaseChannel(arn).catch(() => {});
+      } else if (deps.channelOwnership) {
         deps.channelOwnership.release(arn).catch(() => {});
       }
       console.log(`[WHIP] DELETE arn=${arn} transport=${transportId} participant=${participantId}`);
