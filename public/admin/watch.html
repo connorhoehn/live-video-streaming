@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Watch — Ops Dashboard</title>
+  <style>
+    /* Shared admin design tokens (mirrors index.html / studio.html) */
+    :root {
+      --bg: #0d1117; --panel: #161b22; --panel2: #1c222b; --border: #30363d;
+      --text: #d0d7de; --muted: #7d8590; --accent: #58a6ff; --accent2: #1f6feb;
+      --green: #3fb950; --red: #f85149; --yellow: #d29922;
+    }
+    html[data-theme="light"] {
+      --bg: #f6f8fa; --panel: #ffffff; --panel2: #f0f3f6; --border: #d0d7de;
+      --text: #1f2328; --muted: #59636e; --accent: #0969da;
+      --green: #1a7f37; --red: #cf222e; --yellow: #9a6700;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text);
+                 font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    header { display: flex; align-items: center; gap: 24px; padding: 10px 20px;
+             border-bottom: 1px solid var(--border); background: var(--panel); }
+    header h1 { font-size: 16px; font-weight: 600; margin: 0; }
+    header nav { display: flex; gap: 4px; }
+    header nav a { color: var(--muted); padding: 6px 12px; border-radius: 6px;
+                   border: 1px solid transparent; }
+    header nav a.active { color: var(--text); background: var(--panel2); border-color: var(--border); }
+    header nav a:hover { color: var(--text); text-decoration: none; }
+    main { padding: 20px; }
+    .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+    .toolbar input, .toolbar select {
+      background: var(--panel); border: 1px solid var(--border); color: var(--text);
+      padding: 6px 10px; border-radius: 5px; font: inherit; min-width: 260px;
+    }
+    .toolbar select:focus, .toolbar input:focus { outline: none; border-color: var(--accent); }
+    .btn {
+      background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+      padding: 6px 12px; border-radius: 5px; cursor: pointer; font: inherit;
+    }
+    .btn:hover:not(:disabled) { background: var(--row-hover); }
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn.primary { background: var(--accent2); border-color: var(--accent2); color: #fff; }
+    .btn.danger  { background: var(--red); border-color: var(--red); color: #fff; }
+    .player-wrap {
+      position: relative; background: #000; border: 1px solid var(--border);
+      border-radius: 6px; overflow: hidden; display: flex; align-items: center;
+      justify-content: center; aspect-ratio: 16 / 9; max-height: 75vh;
+    }
+    video { width: 100%; height: 100%; }
+    .overlay {
+      position: absolute; top: 12px; left: 12px; background: rgba(0,0,0,0.7);
+      padding: 5px 10px; border-radius: 4px; font: 12px/1.3 ui-monospace, "SF Mono", Menlo, monospace;
+      color: #fff;
+    }
+    .overlay.err { background: rgba(115, 0, 0, 0.85); color: #ffb4b4; }
+    .empty { text-align: center; color: var(--muted); font-size: 13px;
+             padding: 40px 20px; }
+
+    .details {
+      margin-top: 16px; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 12px; }
+    .card h4 { margin: 0 0 8px 0; font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat { display: flex; justify-content: space-between; padding: 2px 0; font-size: 13px; }
+    .stat code { color: var(--accent); font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+
+    #log {
+      margin-top: 12px; max-height: 200px; overflow: auto; background: var(--panel);
+      border: 1px solid var(--border); border-radius: 6px; padding: 10px;
+      font: 12px/1.5 ui-monospace, "SF Mono", Menlo, monospace;
+    }
+    #log .row { padding: 1px 0; }
+    #log .row.err { color: var(--red); }
+    #log .row.warn { color: var(--yellow); }
+    #log .row.info { color: var(--muted); }
+    #log .row.ok { color: var(--green); }
+
+    .tag { display: inline-block; padding: 1px 6px; background: var(--panel2);
+           border: 1px solid var(--border); border-radius: 3px; font-size: 11px; color: var(--muted); }
+    .tag.green { color: var(--green); border-color: #1d4029; }
+    .tag.yellow { color: var(--yellow); border-color: #5a4310; }
+    .tag.red { color: var(--red); border-color: #5a1014; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Ops Dashboard</h1>
+    <nav>
+      <a href="/admin/">Channels</a>
+      <a href="/admin/studio.html">Studio</a>
+      <a href="/admin/watch.html" class="active">Watch</a>
+    </nav>
+    <span style="margin-left:auto" class="muted" id="status-pill"></span>
+    <button class="btn" id="theme-toggle" title="Toggle theme">☀</button>
+  </header>
+
+  <main>
+    <div class="toolbar">
+      <label for="channel-sel" class="muted">Channel:</label>
+      <select id="channel-sel"><option value="">loading…</option></select>
+      <button class="btn primary" id="watch-btn" disabled>Watch</button>
+      <button class="btn danger"  id="stop-btn"  style="display:none">Stop</button>
+      <span style="flex:1"></span>
+      <span class="muted" id="arn-display" style="font: 12px/1 ui-monospace,Menlo,monospace"></span>
+    </div>
+
+    <div class="player-wrap">
+      <video id="video" autoplay playsinline controls></video>
+      <div id="overlay" class="overlay">idle</div>
+    </div>
+
+    <div class="details">
+      <div class="card">
+        <h4>Connection</h4>
+        <div class="stat"><span>ICE</span>    <code id="ice-state">new</code></div>
+        <div class="stat"><span>DTLS</span>   <code id="dtls-state">new</code></div>
+        <div class="stat"><span>Peer</span>   <code id="conn-state">new</code></div>
+      </div>
+      <div class="card">
+        <h4>Media</h4>
+        <div class="stat"><span>Bitrate</span><code id="bitrate">—</code></div>
+        <div class="stat"><span>FPS</span>    <code id="fps">—</code></div>
+        <div class="stat"><span>Bytes</span>  <code id="bytes">0</code></div>
+        <div class="stat"><span>Packets lost</span><code id="lost">0</code></div>
+      </div>
+      <div class="card">
+        <h4>Pod</h4>
+        <div class="stat"><span>Serving</span><code id="serving-pod">—</code></div>
+        <div class="stat"><span>WHEP endpoint</span><code id="whep-url" style="font-size:10px">—</code></div>
+      </div>
+    </div>
+
+    <div id="log"></div>
+  </main>
+
+<script type="module">
+/*
+ * WHEP viewer. Connects to /api/channels/:arn/whep, plays the returned tracks.
+ * Uses /api/ice-servers + /api/endpoints like the Studio, so multi-pod pinning
+ * + TURN/direct-TCP all work the same. Debug log is always on.
+ */
+
+const $ = (id) => document.getElementById(id);
+const sel       = $('channel-sel');
+const watchBtn  = $('watch-btn');
+const stopBtn   = $('stop-btn');
+const video     = $('video');
+const overlay   = $('overlay');
+const arnDisp   = $('arn-display');
+const statusPill = $('status-pill');
+
+let pc = null;
+let whepResource = null;
+let statsTimer = null;
+
+// --- tiny log ring ---
+function log(msg, level = 'info') {
+  const el = $('log');
+  const row = document.createElement('div');
+  row.className = 'row ' + level;
+  const ts = new Date().toLocaleTimeString();
+  row.textContent = `[${ts}] ${msg}`;
+  el.appendChild(row);
+  el.scrollTop = el.scrollHeight;
+  if (level === 'err')  console.error('[watch]', msg);
+  else if (level === 'warn') console.warn('[watch]', msg);
+  else                  console.log('[watch]',  msg);
+}
+function setStatus(text, klass = '') {
+  overlay.textContent = text;
+  overlay.className = 'overlay ' + klass;
+  statusPill.innerHTML = klass === 'err'
+    ? `<span class="tag red">${text}</span>`
+    : klass === 'ok'
+      ? `<span class="tag green">${text}</span>`
+      : `<span class="tag">${text}</span>`;
+}
+
+// --- theme ---
+const T_KEY = 'admin-theme';
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  $('theme-toggle').textContent = t === 'light' ? '☾' : '☀';
+}
+applyTheme(localStorage.getItem(T_KEY) || 'dark');
+$('theme-toggle').addEventListener('click', () => {
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  localStorage.setItem(T_KEY, next);
+  applyTheme(next);
+});
+
+// --- channel list ---
+async function loadChannels() {
+  try {
+    const r = await fetch('/api/channels', { headers: { Authorization: 'Bearer admin' } });
+    if (!r.ok) throw new Error(`/api/channels returned ${r.status}`);
+    const chs = await r.json();
+    if (!chs.length) {
+      sel.innerHTML = '<option value="">(no channels — create one first)</option>';
+      log('no channels found', 'warn');
+      return;
+    }
+    sel.innerHTML = '<option value="">— select a channel —</option>' +
+      chs.map(c => `<option value="${c.arn}">${c.name || c.arn.split('/').pop()}</option>`).join('');
+    log(`loaded ${chs.length} channel(s)`, 'ok');
+    const preselect = new URLSearchParams(location.search).get('arn');
+    if (preselect && chs.some(c => c.arn === preselect)) {
+      sel.value = preselect;
+      watchBtn.disabled = false;
+      arnDisp.textContent = preselect;
+      log(`pre-selecting from ?arn=: ${preselect}`);
+      watch();
+    }
+  } catch (e) {
+    log('failed to load channels: ' + e.message, 'err');
+    setStatus('error loading channels', 'err');
+  }
+}
+
+sel.addEventListener('change', () => {
+  watchBtn.disabled = !sel.value;
+  arnDisp.textContent = sel.value;
+  history.replaceState(null, '', sel.value ? `?arn=${encodeURIComponent(sel.value)}` : location.pathname);
+});
+
+// --- ICE config ---
+async function fetchIceConfig() {
+  try {
+    const r = await fetch('/api/ice-servers');
+    if (!r.ok) throw new Error(`/api/ice-servers ${r.status}`);
+    const cfg = await r.json();
+    const out = { iceServers: cfg.iceServers || [{ urls: 'stun:stun.l.google.com:19302' }] };
+    if (cfg.iceTransportPolicy) out.iceTransportPolicy = cfg.iceTransportPolicy;
+    log(`ICE config: ${out.iceServers.length} servers, policy=${out.iceTransportPolicy || 'all'}`);
+    return out;
+  } catch (e) {
+    log('fetchIceConfig failed: ' + e.message + ' — falling back to Google STUN', 'warn');
+    return { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+  }
+}
+
+// --- pick pod via /api/endpoints (matches Studio's behaviour) ---
+async function whepUrl(arn) {
+  const enc = encodeURIComponent(arn);
+  const fallback = `/api/channels/${enc}/whep`;
+  try {
+    const r = await fetch('/api/endpoints');
+    if (!r.ok) return fallback;
+    const list = await r.json();
+    if (!Array.isArray(list) || !list.length) return fallback;
+    // Pick least-loaded healthy pod, preferring `self` to avoid a proxy hop.
+    const healthy = list.filter(n => n.healthy);
+    if (!healthy.length) { log('no healthy endpoints, using same-origin', 'warn'); return fallback; }
+    healthy.sort((a, b) => (a.connections ?? 0) - (b.connections ?? 0));
+    const pick = healthy.find(n => n.self) || healthy[0];
+    log(`picked pod ${pick.nodeId} (${pick.connections ?? '?'} conns, self=${!!pick.self})`);
+    $('serving-pod').textContent = pick.nodeId;
+    const base = pick.url && pick.url !== window.location.origin ? pick.url : '';
+    return `${base}/api/channels/${enc}/whep`;
+  } catch (e) {
+    log('endpoint discovery failed: ' + e.message + ' — using same-origin', 'warn');
+    return fallback;
+  }
+}
+
+// --- watch ---
+async function watch() {
+  const arn = sel.value;
+  if (!arn) return;
+  watchBtn.disabled = true;
+  setStatus('connecting', 'info');
+  log('=== start ===');
+
+  try {
+    const rtcConfig = await fetchIceConfig();
+    pc = new RTCPeerConnection(rtcConfig);
+
+    // WHEP is recvonly — add two transceivers so the SFU knows which kinds we want.
+    pc.addTransceiver('video', { direction: 'recvonly' });
+    pc.addTransceiver('audio', { direction: 'recvonly' });
+
+    pc.addEventListener('track', ev => {
+      if (!video.srcObject) video.srcObject = new MediaStream();
+      video.srcObject.addTrack(ev.track);
+      log(`track received: ${ev.track.kind} (${ev.track.label || 'unlabeled'})`, 'ok');
+    });
+    pc.addEventListener('iceconnectionstatechange', () => {
+      $('ice-state').textContent = pc.iceConnectionState;
+      log(`iceConnectionState → ${pc.iceConnectionState}`,
+        pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected' ? 'err' : 'info');
+      if (pc.iceConnectionState === 'failed') setStatus('ICE failed', 'err');
+    });
+    pc.addEventListener('connectionstatechange', () => {
+      $('conn-state').textContent = pc.connectionState;
+      log(`connectionState → ${pc.connectionState}`, pc.connectionState === 'failed' ? 'err' : 'info');
+      if (pc.connectionState === 'connected') setStatus('● live', 'ok');
+      if (pc.connectionState === 'failed')    setStatus('peer failed', 'err');
+    });
+    pc.addEventListener('icecandidate', ev => {
+      if (ev.candidate) log(`local candidate: ${ev.candidate.type} ${ev.candidate.protocol} ${ev.candidate.address}:${ev.candidate.port}`);
+    });
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await waitForIce(pc, 3000);
+
+    const url = await whepUrl(arn);
+    $('whep-url').textContent = url;
+    log(`POST ${url}`);
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/sdp',
+        'Authorization': 'Bearer admin',
+      },
+      body: pc.localDescription.sdp,
+      redirect: 'follow',
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      throw new Error(`WHEP ${res.status} ${res.statusText}${body ? ` — ${body.slice(0, 200)}` : ''}`);
+    }
+    whepResource = res.headers.get('Location') || null;
+    log(`WHEP 201 (resource=${whepResource || 'none'})`, 'ok');
+    const answerSdp = await res.text();
+    await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+
+    watchBtn.style.display = 'none';
+    stopBtn.style.display = '';
+    watchBtn.disabled = false;
+
+    startStats();
+  } catch (e) {
+    log('watch failed: ' + e.message, 'err');
+    setStatus(e.message.slice(0, 80), 'err');
+    watchBtn.disabled = !sel.value;
+  }
+}
+
+async function stop() {
+  stopBtn.style.display = 'none';
+  watchBtn.style.display = '';
+  watchBtn.disabled = !sel.value;
+  if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+  if (whepResource) {
+    try { await fetch(whepResource, { method: 'DELETE', headers: { Authorization: 'Bearer admin' } }); }
+    catch {}
+    whepResource = null;
+  }
+  if (pc) { try { pc.close(); } catch {} pc = null; }
+  video.srcObject = null;
+  setStatus('idle');
+  $('ice-state').textContent = 'new';
+  $('dtls-state').textContent = 'new';
+  $('conn-state').textContent = 'new';
+  $('bitrate').textContent = '—';
+  $('fps').textContent = '—';
+  $('bytes').textContent = '0';
+  $('lost').textContent = '0';
+  log('stopped');
+}
+
+function startStats() {
+  let lastBytes = 0, lastTs = 0;
+  statsTimer = setInterval(async () => {
+    if (!pc) return;
+    const stats = await pc.getStats();
+    let bytes = 0, lost = 0, fps = 0, dtls = '?';
+    stats.forEach(r => {
+      if (r.type === 'inbound-rtp' && !r.isRemote) {
+        bytes += r.bytesReceived || 0;
+        lost  += r.packetsLost   || 0;
+        if (r.framesPerSecond != null) fps = Math.max(fps, r.framesPerSecond);
+      }
+      if (r.type === 'transport') dtls = r.dtlsState || dtls;
+    });
+    const now = performance.now();
+    if (lastTs > 0) {
+      const dt = (now - lastTs) / 1000;
+      const bps = ((bytes - lastBytes) * 8) / dt;
+      $('bitrate').textContent = bps >= 1e6
+        ? `${(bps / 1e6).toFixed(2)} Mbps`
+        : `${(bps / 1e3).toFixed(0)} kbps`;
+    }
+    lastBytes = bytes;
+    lastTs = now;
+    $('bytes').textContent = bytes.toLocaleString();
+    $('lost').textContent  = lost;
+    $('fps').textContent   = Math.round(fps) || '—';
+    $('dtls-state').textContent = dtls;
+  }, 1000);
+}
+
+function waitForIce(pc, timeoutMs) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise(resolve => {
+    const done = () => { pc.removeEventListener('icegatheringstatechange', onChange); resolve(); };
+    const onChange = () => { if (pc.iceGatheringState === 'complete') done(); };
+    pc.addEventListener('icegatheringstatechange', onChange);
+    setTimeout(done, timeoutMs);
+  });
+}
+
+watchBtn.addEventListener('click', watch);
+stopBtn.addEventListener('click', stop);
+window.addEventListener('beforeunload', () => { try { stop(); } catch {} });
+
+setStatus('idle');
+loadChannels();
+log('ready — pick a channel');
+</script>
+</body>
+</html>

@@ -1,0 +1,248 @@
+// Thin fetch wrapper + typed endpoint helpers. Mirrors the contract from
+// public/admin/shared/api.js so we can swap the vanilla Studio for this SPA
+// without server-side changes.
+
+export class ApiError extends Error {
+  constructor(public msg: string, public status: number, public path: string) {
+    super(`${msg} @ ${path} (${status})`);
+  }
+}
+
+function getToken() {
+  return localStorage.getItem('admin-bearer') || 'admin';
+}
+function clearToken() {
+  localStorage.removeItem('admin-bearer');
+}
+
+interface CallOpts extends Omit<RequestInit, 'body'> {
+  body?: unknown;
+}
+
+async function call<T = unknown>(path: string, opts: CallOpts = {}, auth?: string): Promise<T> {
+  const headers = new Headers(opts.headers);
+  headers.set('Authorization', `Bearer ${auth ?? getToken()}`);
+  let body: BodyInit | undefined;
+  if (opts.body !== undefined) {
+    if (typeof opts.body === 'string' || opts.body instanceof FormData || opts.body instanceof Blob) {
+      body = opts.body as BodyInit;
+    } else {
+      headers.set('Content-Type', 'application/json');
+      body = JSON.stringify(opts.body);
+    }
+  }
+  let r: Response;
+  try { r = await fetch(path, { ...opts, headers, body }); }
+  catch (e) { throw new ApiError(`Network error: ${(e as Error).message}`, 0, path); }
+  if (r.status === 401 && !auth) {
+    clearToken();
+    // retry once with the default token (mirrors vanilla api()'s behavior)
+    return call<T>(path, opts, getToken());
+  }
+  if (!r.ok) {
+    const text = await r.text().catch(() => '');
+    throw new ApiError(`${r.status} ${r.statusText}`.trim() + (text ? ` — ${text.slice(0, 200)}` : ''), r.status, path);
+  }
+  if (r.status === 204) return null as T;
+  const ct = r.headers.get('content-type') || '';
+  return (ct.includes('application/json') ? r.json() : r.text()) as Promise<T>;
+}
+
+// Stream-key auth variant — for endpoints scoped to a channel where the
+// caller proves possession of the channel's stream key (e.g. webhook config,
+// recording config, taps). Falls back to admin token when no key is cached.
+import { getKey } from './storage';
+async function streamKeyCall<T = unknown>(arn: string, path: string, opts: CallOpts = {}): Promise<T> {
+  const k = getKey(arn);
+  return call<T>(path, opts, k || undefined);
+}
+
+// ---- typed endpoints ----
+
+export interface Channel {
+  arn: string;
+  name: string;
+  streamKey?: string;
+  ingestEndpoint?: string;
+  playbackUrl?: string;
+  webhookUrl?: string;
+  recordingConfiguration?: {
+    enabled: boolean;
+    destination: string;
+    s3?: { bucket: string; region: string };
+  };
+  thumbnailConfig?: { enabled: boolean; intervalSeconds: number };
+  _optimistic?: boolean;
+  _error?: boolean;
+}
+
+export interface Endpoint {
+  nodeId: string;
+  url: string;
+  connections?: number;
+  cpu?: number;
+  healthy: boolean;
+  self?: boolean;
+}
+
+export interface IceConfig {
+  iceServers: RTCIceServer[];
+  iceTransportPolicy?: RTCIceTransportPolicy;
+}
+
+export interface Producer {
+  id: string;
+  kind: string;
+  roomId: string;
+  participantId: string;
+  nodeId: string;
+}
+
+export interface Tap {
+  id?: string;
+  tapId?: string;
+  destination?: { type: string; target?: string; url?: string };
+}
+
+export interface RecordingSegment {
+  url: string;
+  size?: number;
+}
+export interface Recording {
+  id?: string;
+  recordingId?: string;
+  startedAt?: string;
+  endedAt?: string;
+  createdAt?: string;
+  durationMs?: number;
+  sizeBytes?: number;
+  destination?: string;
+  url?: string;
+  path?: string;
+  location?: string;
+  segments?: RecordingSegment[];
+}
+
+export interface NodeInfo {
+  id?: string;
+  nodeId?: string;
+  host?: string;
+  address?: string;
+  port?: number;
+}
+
+export interface NodeHealth {
+  nodeId?: string;
+  status?: string;
+  cpu?: number | string;
+  memory?: number | string;
+  transports?: { producers?: number; consumers?: number; transports?: number };
+}
+
+export interface CleanupReport {
+  stale_nodes?: { removed: { nodeId: string; ageSec: number }[]; kept: unknown[] };
+  nodes?: { removed: { nodeId: string }[] };
+  orphan_recordings?: { arn?: string; recordingId?: string }[];
+  recordings?: { removed: { arn?: string; recordingId?: string }[] };
+}
+
+export const api = {
+  listChannels:   ()             => call<Channel[]>('/api/channels'),
+  getChannel:     (arn: string)  => call<Channel>(`/api/channels/${encodeURIComponent(arn)}`),
+  createChannel:  (name?: string) => call<Channel>('/api/channels', { method: 'POST', body: { name } }),
+  deleteChannel:  (arn: string)  => call<unknown>(`/api/channels/${encodeURIComponent(arn)}`, { method: 'DELETE' }),
+  rotateKey:      (arn: string)  => call<Channel>(`/api/channels/${encodeURIComponent(arn)}/keys/rotate`, { method: 'POST' }),
+  listEndpoints:  ()             => call<Endpoint[]>('/api/endpoints'),
+  iceServers:     ()             => call<IceConfig>('/api/ice-servers'),
+  health:         ()             => call<{ nodeId: string; status: string }>('/api/health'),
+
+  // dashboard-only
+  listProducers:  ()             => call<Producer[]>('/api/producers'),
+  listTaps:       (arn: string)  => call<Tap[]>(`/api/channels/${encodeURIComponent(arn)}/taps`),
+  listRecordings: (arn: string)  => call<Recording[]>(`/api/channels/${encodeURIComponent(arn)}/recordings`),
+  listNodes:      ()             => call<NodeInfo[]>('/api/nodes'),
+  probeNode:      (nodeId: string) => call<{ port: number; source: string }>(`/api/nodes/probe?nodeId=${encodeURIComponent(nodeId)}`),
+  registerSfu:    (nodeId: string, port: number) => call<unknown>('/api/register-sfu', {
+    method: 'POST',
+    body: { nodeId, port, capabilities: {} },
+  }),
+  cleanupDryRun:  ()             => call<CleanupReport>('/api/admin/cleanup/dry-run'),
+  cleanupAll:     ()             => call<CleanupReport>('/api/admin/cleanup/all', { method: 'POST' }),
+
+  // Channel-scoped (stream-key auth)
+  saveWebhook:    (arn: string, url: string) =>
+    streamKeyCall<unknown>(arn, `/api/channels/${encodeURIComponent(arn)}/webhook`, { method: 'PUT', body: { url } }),
+  saveRecordingConfig: (arn: string, body: { enabled: boolean; destination: string; s3?: { bucket: string; region: string } }) =>
+    streamKeyCall<unknown>(arn, `/api/channels/${encodeURIComponent(arn)}/recording-config`, { method: 'PUT', body }),
+  saveThumbnailConfig: (arn: string, body: { enabled: boolean; intervalSeconds: number }) =>
+    streamKeyCall<unknown>(arn, `/api/channels/${encodeURIComponent(arn)}/thumbnail-config`, { method: 'PUT', body }),
+  addTap:         (arn: string, destination: { type: string; target?: string; url?: string }) =>
+    streamKeyCall<Tap>(arn, `/api/channels/${encodeURIComponent(arn)}/taps`, { method: 'POST', body: { destination } }),
+  deleteTap:      (arn: string, tapId: string) =>
+    streamKeyCall<unknown>(arn, `/api/channels/${encodeURIComponent(arn)}/taps/${encodeURIComponent(tapId)}`, { method: 'DELETE' }),
+};
+
+// Mesh proxy fetcher — pod IPs are not browser-reachable, so we proxy through
+// the SFU we're already connected to.
+export async function proxyFetch<T>(nodeId: string, path: string): Promise<T | null> {
+  try {
+    const r = await fetch(`/api/proxy/${encodeURIComponent(nodeId)}${path}`, {
+      headers: { Authorization: `Bearer ${getToken()}` },
+    });
+    if (!r.ok) return null;
+    return r.json() as Promise<T>;
+  } catch { return null; }
+}
+
+// WHIP — raw fetch because Content-Type must be application/sdp and the
+// response body is the answer SDP (text), not JSON.
+export async function whipPublish(arn: string, offerSdp: string, streamKey?: string) {
+  const url = `/api/channels/${encodeURIComponent(arn)}/whip`;
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/sdp',
+      Authorization: `Bearer ${streamKey ?? getToken()}`,
+    },
+    body: offerSdp,
+  });
+  if (!r.ok) throw new ApiError(`${r.status}: ${(await r.text()).slice(0, 240)}`, r.status, url);
+  return { answerSdp: await r.text(), location: r.headers.get('Location') };
+}
+
+export async function whipTeardown(resourceUrl: string, streamKey?: string) {
+  await fetch(resourceUrl, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${streamKey ?? getToken()}` },
+  });
+}
+
+// WHEP — receive-only counterpart to WHIP. The viewer POSTs an offer SDP
+// (with two recvonly transceivers) and gets the answer SDP back as text.
+// We allow the caller to pass an explicit URL because /api/endpoints may
+// pin viewers to a specific pod (different origin) — see lib/endpoints.ts.
+export async function whepPublish(url: string, offerSdp: string): Promise<{ answerSdp: string; location: string | null }> {
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/sdp',
+      Authorization: `Bearer ${getToken()}`,
+    },
+    body: offerSdp,
+    redirect: 'follow',
+  });
+  if (!r.ok) {
+    const body = await r.text().catch(() => '');
+    throw new ApiError(`${r.status} ${r.statusText}`.trim() + (body ? ` — ${body.slice(0, 200)}` : ''), r.status, url);
+  }
+  return { answerSdp: await r.text(), location: r.headers.get('Location') };
+}
+
+export async function whepTeardown(resourceUrl: string): Promise<void> {
+  try {
+    await fetch(resourceUrl, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${getToken()}` },
+    });
+  } catch { /* swallow — teardown is best-effort */ }
+}

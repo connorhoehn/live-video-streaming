@@ -1,0 +1,113 @@
+// Watch — React/TypeScript port of /public/admin/watch.html. WHEP viewer with
+// channel picker, status overlay, debug log, stats card and pod card.
+
+import { useEffect, useMemo, useState } from 'react';
+import { api, type Channel } from '../lib/api';
+import { useWhep } from '../hooks/useWhep';
+import { DebugLog } from './watch/DebugLog';
+import { StatsCard } from './watch/StatsCard';
+import { VideoPlayer } from './watch/VideoPlayer';
+
+const T_KEY = 'admin-theme';
+
+export function Watch() {
+  const [channels, setChannels] = useState<Channel[]>([]);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [arn, setArn] = useState('');
+
+  // Debug gating: always on for localhost; otherwise require ?debug=1.
+  const debugEnabled = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    const isLocal = ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname);
+    if (isLocal) return true;
+    return new URLSearchParams(window.location.search).get('debug') === '1';
+  }, []);
+
+  const whep = useWhep({ debug: debugEnabled });
+
+  // Theme toggle (mirrors vanilla pages — localStorage 'admin-theme').
+  // TODO: replace with shared <ThemeToggle> when components/ exists.
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    if (typeof window === 'undefined') return 'dark';
+    const stored = window.localStorage.getItem(T_KEY);
+    return stored === 'light' ? 'light' : 'dark';
+  });
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    window.localStorage.setItem(T_KEY, theme);
+  }, [theme]);
+
+  // Load channels — auto-start if ?arn= matches.
+  useEffect(() => {
+    let cancelled = false;
+    api.listChannels().then(list => {
+      if (cancelled) return;
+      setChannels(list);
+      const preselect = new URLSearchParams(window.location.search).get('arn');
+      if (preselect && list.some(c => c.arn === preselect)) {
+        setArn(preselect);
+        // Defer to next tick so `arn` is committed before `start` reads it.
+        window.setTimeout(() => { void whep.start(preselect); }, 0);
+      }
+    }).catch((e: Error) => {
+      if (!cancelled) setLoadErr(e.message);
+    });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function onChannelChange(next: string) {
+    setArn(next);
+    const u = new URL(window.location.href);
+    if (next) u.searchParams.set('arn', next);
+    else u.searchParams.delete('arn');
+    window.history.replaceState(null, '', u.toString());
+  }
+
+  const isLive = whep.phase === 'live' || whep.phase === 'connecting';
+
+  return (
+    <div className="watch">
+      {/* TODO: replace with shared <ThemeToggle> + admin header when components/ exists. */}
+      <div className="watch-toolbar">
+        <label htmlFor="watch-channel" className="muted">Channel:</label>
+        <select
+          id="watch-channel"
+          value={arn}
+          onChange={e => onChannelChange(e.target.value)}
+          disabled={isLive}
+        >
+          <option value="">— select a channel —</option>
+          {channels.map(c => (
+            <option key={c.arn} value={c.arn}>
+              {c.name || c.arn.split('/').pop()}
+            </option>
+          ))}
+        </select>
+        {isLive
+          ? <button className="btn stop" onClick={() => { void whep.stop(); }}>Stop</button>
+          : <button className="btn primary" disabled={!arn} onClick={() => { void whep.start(arn); }}>Watch</button>}
+        <span style={{ flex: 1 }} />
+        <span className="watch-arn-display muted">{arn}</span>
+        <button
+          className="icon-btn"
+          title="Toggle theme"
+          onClick={() => setTheme(t => (t === 'light' ? 'dark' : 'light'))}
+        >
+          {theme === 'light' ? '☾' : '☀'}
+        </button>
+      </div>
+
+      {loadErr && (
+        // TODO: replace with shared <ErrorBanner> when components/ exists.
+        <div className="errors">failed to load channels: {loadErr}</div>
+      )}
+
+      <VideoPlayer ref={whep.videoRef} phase={whep.phase} error={whep.error} />
+
+      <StatsCard conn={whep.connState} stats={whep.stats} pod={whep.pod} />
+
+      {debugEnabled && <DebugLog entries={whep.log} />}
+    </div>
+  );
+}

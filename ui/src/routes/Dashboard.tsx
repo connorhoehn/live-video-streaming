@@ -1,0 +1,120 @@
+// Ops Dashboard — ported from public/admin/index.html.
+// Tab switcher (Channels / Recordings / Nodes / Metrics) + keyboard
+// shortcuts (`c`/`r`/`n`/`m`/`t`/`?`). Channel state lives in useChannels
+// so the Recordings dropdown can reuse it.
+
+import { useEffect, useState } from 'react';
+import { useChannels } from '../hooks/useChannels';
+import { usePolling } from '../hooks/usePolling';
+import { Channels } from './dashboard/Channels';
+import { Recordings } from './dashboard/Recordings';
+import { Nodes } from './dashboard/Nodes';
+import { Metrics } from './dashboard/Metrics';
+import { getTheme, setTheme } from '../lib/storage';
+
+type Tab = 'channels' | 'recordings' | 'nodes' | 'metrics';
+
+const TAB_KEYS: Record<string, Tab> = {
+  c: 'channels',
+  r: 'recordings',
+  n: 'nodes',
+  m: 'metrics',
+};
+
+export function Dashboard() {
+  const [tab, setTab] = useState<Tab>('channels');
+  const [search, setSearch] = useState('');
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [theme, setThemeState] = useState(getTheme());
+  const channels = useChannels();
+
+  // Apply theme to <html>.
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    setTheme(theme);
+  }, [theme]);
+
+  // Channels: poll every 5s while channels tab is visible.
+  // Always refresh once on mount (so Recordings dropdown is populated).
+  usePolling(channels.refresh, tab === 'channels' ? 5000 : 30000, [tab]);
+
+  // Keyboard shortcuts.
+  useEffect(() => {
+    const isTyping = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (!el) return false;
+      const tag = el.tagName.toLowerCase();
+      return tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable;
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (shortcutsOpen) { setShortcutsOpen(false); return; }
+      }
+      if (isTyping(e)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === '?') { setShortcutsOpen(true); return; }
+      if (e.key === '/') {
+        e.preventDefault();
+        const el = document.getElementById('search-box') as HTMLInputElement | null;
+        el?.focus(); el?.select();
+        return;
+      }
+      if (e.key === 't') { setThemeState(t => t === 'light' ? 'dark' : 'light'); return; }
+      const next = TAB_KEYS[e.key];
+      if (next) { setTab(next); return; }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [shortcutsOpen]);
+
+  const lastPolled = channels.lastPolledAt
+    ? `last poll ${new Date(channels.lastPolledAt).toLocaleTimeString()}`
+    : 'connecting…';
+
+  return (
+    <div className="dash">
+      <div className="topnav" style={{ marginBottom: 16 }}>
+        <h1 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>Ops Dashboard</h1>
+        <div className="dash-tabs">
+          <button className={tab === 'channels' ? 'active' : ''} onClick={() => setTab('channels')}>Channels</button>
+          <button className={tab === 'recordings' ? 'active' : ''} onClick={() => setTab('recordings')}>Recordings</button>
+          <button className={tab === 'nodes' ? 'active' : ''} onClick={() => setTab('nodes')}>Nodes</button>
+          <button className={tab === 'metrics' ? 'active' : ''} onClick={() => setTab('metrics')}>Metrics</button>
+        </div>
+        <span style={{ marginLeft: 'auto' }} className="muted">
+          {channels.error ? `error: ${channels.error}` : `${channels.channels.length} channel(s) — ${lastPolled}`}
+        </span>
+        <button className="icon-btn" title="Toggle theme (t)" onClick={() => setThemeState(t => t === 'light' ? 'dark' : 'light')}>
+          {theme === 'light' ? '☽' : '☀'}
+        </button>
+        <button className="icon-btn" title="Keyboard shortcuts (?)" onClick={() => setShortcutsOpen(true)}>?</button>
+      </div>
+
+      {tab === 'channels'   ? <Channels channels={channels} search={search} onSearch={setSearch} /> : null}
+      {tab === 'recordings' ? <Recordings channels={channels} /> : null}
+      {tab === 'nodes'      ? <Nodes /> : null}
+      {tab === 'metrics'    ? <Metrics /> : null}
+
+      {shortcutsOpen ? (
+        <div className="dash-modal-bg" onClick={e => { if (e.target === e.currentTarget) setShortcutsOpen(false); }}>
+          <div className="dash-modal" style={{ maxWidth: 440 }}>
+            <button className="close" onClick={() => setShortcutsOpen(false)}>&times;</button>
+            <h2>Keyboard Shortcuts</h2>
+            <table className="shortcuts-table">
+              <tbody>
+                <tr><td><span className="kbd">?</span></td><td>Show this overlay</td></tr>
+                <tr><td><span className="kbd">/</span></td><td>Focus search</td></tr>
+                <tr><td><span className="kbd">t</span></td><td>Toggle theme</td></tr>
+                <tr><td><span className="kbd">Esc</span></td><td>Close modal</td></tr>
+                <tr><td><span className="kbd">c</span></td><td>Channels tab</td></tr>
+                <tr><td><span className="kbd">r</span></td><td>Recordings tab</td></tr>
+                <tr><td><span className="kbd">n</span></td><td>Nodes tab</td></tr>
+                <tr><td><span className="kbd">m</span></td><td>Metrics tab</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
