@@ -37,6 +37,7 @@ const jwksHandler = require('./api/jwks');
 const ChatHub = require('./chat/ChatHub');
 const chatWsServer = require('./chat/chatWsServer');
 const lifecycle = require('./cluster/lifecycle');
+const buildCoordination = require('./cluster/coordination');
 
 class Application {
   constructor() {
@@ -290,7 +291,12 @@ class Application {
       isDefault: true,
       workerId: this.dependencies.worker.pid
     });
-    
+
+    // Coordination façade — single seam for cluster-state reads/writes.
+    // See docs/proposals/distributed-core-integration/MIGRATION-READINESS.md §1.
+    // Initialized last so it can read every other service in deps.
+    this.dependencies.coordination = buildCoordination(this.dependencies);
+
     console.log('🔧 Services initialized');
   }
 
@@ -306,7 +312,8 @@ class Application {
         nodeId: this.config.nodeId,
         router: this.dependencies.router,
         transportManager: this.dependencies.transportManager,
-        redisMesh: this.dependencies.redisMesh
+        redisMesh: this.dependencies.redisMesh,
+        coordination: this.dependencies.coordination
       });
     }
 
