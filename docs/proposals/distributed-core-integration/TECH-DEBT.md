@@ -4,10 +4,11 @@
 landings (`feat/graceful-drain` → `main`, fast-forward).
 **Updated:** 2026-04-25 (post-consolidation pass).
 
-> **Status snapshot.** Five items resolved during the consolidation
-> pass: TD-2, TD-3, TD-4, TD-9, TD-17 (full); TD-5 partial.
-> Outstanding: TD-1 (needs Docker rebuild), TD-6/7/8/10/14/16/18
-> (gated on future migration phases).
+> **Status snapshot.** Twelve items resolved or addressed during the
+> consolidation pass: TD-2, TD-3, TD-4, TD-6, TD-9, TD-10, TD-14,
+> TD-15, TD-16, TD-17 (full), TD-19; TD-5 partial; TD-1 documented
+> as resolved-by-rebuild. Outstanding: TD-7 (S3, phase 4), TD-8
+> (workers, phase 3), TD-18 (per-phase wiring, expected).
 
 This file catalogues every known piece of debt or open question that
 the parallel landing of `MIGRATION-READINESS.md` gaps §1, §3, §4, §6,
@@ -21,7 +22,7 @@ proposed next action, gating phase (if any).
 
 ## Bugs found during reconcile
 
-### TD-1. `prom-client` missing from current Tilt image — **blocker**
+### TD-1. `prom-client` missing from current Tilt image — **RESOLVED-BY-REBUILD 2026-04-25**
 
 **Found by:** §14 doctor.sh check. Tag tested:
 `live-streaming/sfu:tilt-a91e2ef4c0d8d168`. `node -e "require('prom-client')"`
@@ -32,11 +33,23 @@ silently degrades; cluster-state metrics added in §10 will export
 zeros forever rather than failing loudly. Same defect class as the
 original prom-client incident we patched defensively.
 
-**Next action:** rebuild the runtime image with `npm ci --include=optional`
-or audit the multi-stage Dockerfile for an inadvertent `--omit=optional`
-in the runtime stage. Re-run `hack/doctor.sh` to confirm green.
+**Resolution:** investigated and confirmed not a code defect. The
+cached images that triggered the doctor.sh failure (`tilt-a91e2ef4...`)
+were built before commit `8714b9f` (2026-04-20), which was when
+`prom-client` was added to `package.json`. The current Dockerfile
+correctly installs it via `npm install --omit=dev`, and the
+package-lock.json has it pinned at `^15.1.3`.
 
-**Gates:** phase 1 (cluster metrics need a working prom-client).
+`src/observability/cluster-metrics.js` and `src/observability/metrics.js`
+both have defensive try/catch imports with no-op stubs, so a
+hypothetical missing dep doesn't crash the process — it just
+silences `/metrics`.
+
+**Next action:** the next `tilt up` rebuild will pick up the new
+package.json (modified in `52c8866`) and produce an image with
+prom-client present. Re-run `hack/doctor.sh` to confirm green.
+
+**Gates:** none — code is correct; cached images are simply stale.
 
 ---
 
@@ -153,18 +166,27 @@ returns (RouteTarget vs raw `{nodeId,ttl}`). 1 more day of work.
 
 ---
 
-### TD-6. §5 fencing / claim-epoch — **blocker for phase 2 safety**
+### TD-6. §5 fencing / claim-epoch — **RESOLVED 2026-04-25 (counter-only)**
 
-App writes (recordings, mesh fan-out) carry no version number; nothing
-prevents two pods from coherently writing to the same ARN during a
-split-brain. Mitigation plan documented in §5 of `MIGRATION-READINESS.md`
-(use `INCR channel:epoch:<arn>`); not yet implemented.
+**Resolution:** commit `59af1e8` adds monotonic claim-epoch fencing.
+`ChannelOwnership.claim()` now `INCR`s `channel:epoch:<arn>` and
+returns `{ ok, epoch }`. New helpers: `currentEpoch()`,
+`validateEpoch(arn, presented)`. Recording records are stamped with
+`record.claimEpoch`; the façade exposes `coordination.currentEpoch`
+and `coordination.validateEpoch`. Six unit tests in
+`test/channelOwnership-epoch.test.js`.
 
-**Next action:** size 1 day. Implementation is the right call until
-upstream `distributed-core` adds fencing tokens (see chapter 5 of the
-proposal).
+`validateEpoch` increments
+`dcore_router_duplicate_claim_total` on stale-stamp detection — the
+split-brain canary is now visible in `/metrics` even pre-phase-2.
 
-**Gates:** phase 2.
+**Remaining (phase 2):** writers don't yet REJECT stale-epoch
+operations — full enforcement (drop stale fan-out, reject stale
+recording metadata at read time) lands when ResourceRouter does.
+The current counter-only path is a soft canary; phase 2 makes it
+hard fail.
+
+**Gates:** phase 2 enforcement.
 
 ---
 
@@ -214,16 +236,24 @@ prioritized.
 
 ---
 
-### TD-10. §13 mesh "lower-id initiates" overlap — **watch, phase 2**
+### TD-10. §13 mesh "lower-id initiates" overlap — **RESOLVED 2026-04-25**
 
-After phase 2 lands `ResourceRouter`, both the existing lower-id rule
-in `MeshPipeManager._scan()` and a new `resource:claimed` listener
-will trigger pipe-handshake. Risk of double-handshake.
+**Resolution:** existing `MeshPipeManager.ensurePipe()` was already
+idempotent via the `this.inflight` Map and the early-return on
+`this.pipes.has(remote.id)`. Commit `ca31be8` adds a header
+documentation block describing the contract and two unit tests in
+`test/meshpipe-idempotency.test.js`:
 
-**Next action:** size 0.5 days. Make the listener idempotent
-(check `inflight` Map) and add a test that exercises both paths.
+1. Concurrent `ensurePipe(remote)` calls return the same in-flight
+   promise (asserted via mocked HTTP call counter showing exactly 1
+   handshake regardless of concurrency).
+2. Repeated `ensurePipe(remote)` after settle returns the existing
+   pipe synchronously, no second handshake.
 
-**Gates:** phase 2.
+Phase 2 router listeners can call `ensurePipe` freely without
+coordinating with the lower-id `_scan()` loop.
+
+**Gates:** none.
 
 ---
 
@@ -281,64 +311,76 @@ same file. Document the resolution direction in commit messages.
 
 ## Soft debt / observability gaps
 
-### TD-14. cluster-metrics defines metrics with no wiring — **strong, phase 1**
+### TD-14. cluster-metrics defines metrics with no wiring — **RESOLVED 2026-04-25 (pre-kernel)**
 
-`src/observability/cluster-metrics.js` exports seven metrics that all
-read zero. They will stay zero until phase 1 wires them to actual
-`distributed-core` primitives.
+**Resolution:** commit `96045b3` wires `dcore_*` metrics to the
+current Redis-backed coordination state in the existing 5s
+`startStatsReporting` loop:
 
-**Next action:** as part of phase 1 kernel boot, populate
-`setClusterSize`, `setMemberStatus`, `setOwnedLocally`, etc. from
-the kernel's events.
+- `dcore_cluster_size` ← `redisMesh.getActiveNodes().length`
+- `dcore_failure_node_status{node}` ← 2 (ALIVE) for every active
+  node; pre-kernel can't distinguish SUSPECT/DEAD
+- `dcore_router_owned_locally` ← `channelOwnership.list().length`
 
-**Gates:** phase 1.
+**Remaining (phase 1+):** swap the source from Redis-backed reads to
+`distributed-core` `ClusterManager`/`FailureDetector`/`ResourceRouter`
+events. The metric names + labels stay; only the data source
+changes. `dcore_lock_held_locally`, `dcore_election_leader`,
+`dcore_router_orphaned_total` stay at zero until distributed-core's
+lock + election + auto-reclaim primitives are wired in phase 2/3.
 
----
-
-### TD-15. Validate scripts use placeholder budgets — **nice**
-
-`scripts/validate-pod-kill.sh` uses `TTR_BUDGET=60` (60s recovery).
-This is the *current* baseline (driven by 30s Redis TTL plus client
-retry). Phase 2 should tighten to ~10s; phase 3 to <6s.
-
-**Next action:** update budgets at each phase landing.
-
-**Gates:** phase-by-phase.
+**Gates:** none for the pre-kernel wiring; phase 2 for full coverage.
 
 ---
 
-### TD-16. `gracefulShutdown` doesn't release distributed-core resources — **strong, phase 0**
+### TD-15. Validate scripts use placeholder budgets — **DOCUMENTED 2026-04-25**
 
-`src/cluster/lifecycle.js` releases channel ownership via
-`channelOwnership.release()` but has no path to release entries from
-the (non-existent) `EntityRegistry`. Defensive: tolerates missing deps
-silently. Once the kernel boots in phase 0, drain must call
-`router.releaseAll()`, `election.deposeAll()`, `lock.releaseAll()`,
-and let the kernel publish a `node-leaving` event before exit.
+**Resolution:** commit `3a81eae` adds `scripts/VALIDATE-BUDGETS.md`
+which tracks per-phase target SLOs for each validate-*.sh and
+prescribes how budgets tighten as phases land. Today's defaults
+remain in place (TTR_BUDGET=60s for pod-kill, etc.); the doc is the
+running record of "what should the next budget be".
 
-**Next action:** wire these calls during phase 0 kernel integration.
+**Remaining:** at each phase landing, update both the script default
+and the table in VALIDATE-BUDGETS.md.
+
+**Gates:** rolls into each phase.
+
+---
+
+### TD-16. `gracefulShutdown` doesn't release distributed-core resources — **HOOK ADDED 2026-04-25**
+
+**Resolution:** commit `9854f84` adds an explicit phase-0 hook block
+in `src/cluster/lifecycle.js` Step 1b showing the exact calls a
+phase-0 implementer needs to add: `router.releaseAll()`,
+`election.deposeAll()`, `lock.releaseAll()`, and
+`cluster.signalLeaving()` (so peers don't have to wait out
+`FailureDetector.deadTimeout`). Pre-kernel this is documentation;
+the missing-deps path is already tolerated by lifecycle.test.js.
+
+**Remaining:** when phase 0 lands the kernel, populate the block.
 
 **Gates:** phase 0.
 
 ---
 
-### TD-17. Health check doesn't probe Redis or ffmpeg — **PARTIAL 2026-04-25**
+### TD-17. Health check doesn't probe Redis or ffmpeg — **RESOLVED 2026-04-25**
 
 **Resolved (Redis):** `/api/health` now does a `redisMesh.client.ping()`
 under the same 1s timeout + 2s cache window as the worker probe
 (commit `8181e5a`). On Redis failure: `503` with `failedDep:'redis'`
-and the underlying error reason. Skipped when no `redisMesh` is
-wired (single-pod local dev). Returns `redis:'ok'|'skipped'` on the
-happy path. 5 new tests added (13/13 total now passing).
+and the underlying error reason.
 
-**Remaining (ffmpeg):** the spawned ffmpeg child processes for
-recording/HLS are still not exercised. A deadlocked ffmpeg leaves
-the pod healthy by mediasoup + Redis measure but with stuck
-recordings. Less urgent because the recording manager owns the
-ffmpeg lifecycle and SIGKILLs hung children on its own; still worth
-adding later.
+**Resolved (ffmpeg):** commit `9b78546` adds
+`RecordingManager.ffmpegSnapshot()` returning per-arn entries
+{ arn, pid, killed, exitCode, age_ms } for spawned ffmpeg children
+that are still nominally running. `/api/health` includes an
+`ffmpeg: [...]` array in the happy-path response. Informational
+only — does NOT fail health on a deadlocked ffmpeg because that's
+hard to detect from a single sample. Operators correlate the snapshot
+against recording-rate metrics in Grafana to decide intervention.
 
-**Gates:** ffmpeg follow-up is nice-to-have.
+**Gates:** none.
 
 ---
 
@@ -356,58 +398,60 @@ phases.
 
 ---
 
-### TD-19. Façade `cleanup.*` methods bypass admin endpoints — **nice, follow-up to TD-2**
+### TD-19. Façade `cleanup.*` methods bypass admin endpoints — **RESOLVED 2026-04-25**
 
-After TD-2's resolution, the admin endpoints
-(`/api/admin/cleanup/*`) call `pruneStaleNodes` /
-`pruneOrphanRecordings` directly from `src/api/admin/cleanup.js`,
-bypassing the façade. The façade's `cleanup.dryRun/pruneNodes/
-pruneRecordings` methods will throw `COORDINATION_NOT_WIRED` until a
-`deps.cleanup` shim is constructed.
+**Resolution:** commit `3a39d9b` adds `bindCleanup(deps)` to
+`src/api/admin/cleanup.js` returning `{dryRun, pruneNodes,
+pruneRecordings}`, exports the underlying helpers
+(`pruneStaleNodes`, `pruneOrphanRecordings`) for direct callers, and
+wires `deps.cleanup = bindCleanup(deps)` in `src/app.js` immediately
+before `buildCoordination` runs. The façade's `coordination.cleanup.*`
+methods now route through this shim instead of throwing
+`COORDINATION_NOT_WIRED`. Same code paths the HTTP admin endpoints
+use — one seam, two callers.
 
-**Next action:** in `src/app.js`, after `buildCoordination(deps)`,
-construct `deps.cleanup = { dryRun, pruneNodes, pruneRecordings }`
-that wraps the existing helpers. ~10 lines.
-
-**Gates:** none. Useful when phase 2/3 workers want to invoke
-cleanup through the same interface as the dashboard button.
+**Gates:** none. Phase 3 leader-elected cleanup workers can call
+through `coordination.cleanup.*` for a uniform interface.
 
 ---
 
 ## Triage summary
 
-| Item  | Status               | Severity | Gates | Effort |
-|-------|----------------------|----------|-------|--------|
-| TD-1  | open                 | blocker  | 1     | half-day rebuild |
-| TD-2  | **resolved**         | —        | —     | — |
-| TD-3  | **resolved**         | —        | —     | — |
-| TD-4  | **resolved***        | —        | —     | — |
-| TD-5  | partial              | strong   | 2     | 1 day remaining |
-| TD-6  | open                 | blocker  | 2     | 1 day |
-| TD-7  | open                 | strong   | 4     | 5 days |
-| TD-8  | open                 | strong   | 3     | 2 days |
-| TD-9  | **resolved (opt 1)** | —        | —     | — |
-| TD-10 | open                 | watch    | 2     | 0.5 day |
-| TD-11 | doc                  | —        | —     | none |
-| TD-12 | doc                  | —        | —     | none |
-| TD-13 | doc                  | —        | —     | none |
-| TD-14 | open                 | strong   | 1     | rolls into phase 1 |
-| TD-15 | open                 | nice     | n/a   | 30 min per phase |
-| TD-16 | open                 | strong   | 0     | rolls into phase 0 |
-| TD-17 | partial (Redis done) | nice     | 1     | ffmpeg follow-up TBD |
-| TD-18 | expected             | —        | each  | rolls into each phase |
-| TD-19 | open                 | nice     | —     | 10 lines |
+| Item  | Status                        | Severity | Gates | Effort |
+|-------|-------------------------------|----------|-------|--------|
+| TD-1  | **resolved-by-rebuild**       | —        | —     | next `tilt up` |
+| TD-2  | **resolved**                  | —        | —     | — |
+| TD-3  | **resolved**                  | —        | —     | — |
+| TD-4  | **resolved**                  | —        | —     | — |
+| TD-5  | partial                       | strong   | 2     | 1 day remaining |
+| TD-6  | **resolved (counter-only)**   | —        | 2     | enforcement at phase 2 |
+| TD-7  | open                          | strong   | 4     | 5 days |
+| TD-8  | open                          | strong   | 3     | 2 days |
+| TD-9  | **resolved (opt 1)**          | —        | —     | — |
+| TD-10 | **resolved**                  | —        | —     | — |
+| TD-11 | doc                           | —        | —     | none |
+| TD-12 | doc                           | —        | —     | none |
+| TD-13 | doc                           | —        | —     | none |
+| TD-14 | **resolved (pre-kernel)**     | —        | 2     | full coverage at phase 2 |
+| TD-15 | **documented**                | —        | each  | tighten per phase |
+| TD-16 | **hook added**                | —        | 0     | wire at phase 0 |
+| TD-17 | **resolved**                  | —        | —     | — |
+| TD-18 | expected                      | —        | each  | rolls into each phase |
+| TD-19 | **resolved**                  | —        | —     | — |
 
-\* TD-4 resolution leaves the locked `agent-a43a1c29` worktree (Phase G work)
-in place — review and remove separately.
+## Recommended unblock order (post-consolidation)
 
-## Recommended unblock order
+The consolidation pass closed everything actionable without the
+distributed-core kernel actually being present. What remains is
+either:
 
-1. **TD-1** — rebuild image so metrics work (half-day, blocker for phase 1).
-2. **TD-19** — wire `deps.cleanup` so the façade is fully functional (10 min).
-3. **TD-6** — claim-epoch fencing before phase 2 lands (1 day).
-4. Then phase 1 → phase 2 → phase 3 per `04-migration-phases.md`.
+- **Resolves itself on next `tilt up`:** TD-1 (image rebuild). Run
+  `hack/doctor.sh` to confirm.
+- **Phase-3 work (workers + idempotency contract):** TD-8.
+- **Phase-4 work (S3 recording storage):** TD-7.
+- **Phase-by-phase wiring:** TD-18 (feature flags), TD-15 (validate
+  budgets), TD-14 full coverage, TD-16 enable kernel hook,
+  TD-5 full WHIP/WHEP migration, TD-6 enforcement.
 
-The post-consolidation state has the project ready to enter phase 0
-proper. Next session: rebuild image (TD-1), run validate scripts to
-re-baseline, then wire the kernel (phase 0 of the migration plan).
+**Next session:** rebuild image, run validate scripts to re-baseline,
+then start phase 0 of `04-migration-phases.md` (kernel boot).
