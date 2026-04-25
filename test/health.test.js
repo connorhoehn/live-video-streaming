@@ -9,7 +9,20 @@
  */
 
 const assert = require('assert');
-const { createHealthHandler, probeWorkers } = require('../src/api/health');
+const { createHealthHandler, probeWorkers, probeRedis } = require('../src/api/health');
+
+function mockRedisMesh({ pingError, pingHangs = false, connected = true } = {}) {
+  return {
+    connected,
+    client: {
+      ping() {
+        if (pingError) return Promise.reject(pingError);
+        if (pingHangs) return new Promise(() => {});
+        return Promise.resolve('PONG');
+      },
+    },
+  };
+}
 
 // ── Test doubles ─────────────────────────────────────────────────────────────
 
@@ -160,6 +173,50 @@ async function testFailClosedOnSyncThrow() {
   console.log('  [PASS]');
 }
 
+async function testRedisProbeSkippedWhenAbsent() {
+  console.log('  Healthy — no redisMesh in deps → redis probe skipped');
+  const probe = await probeRedis({});
+  assert.deepStrictEqual(probe, { ok: true, skipped: true });
+  console.log('  [PASS]');
+}
+
+async function testRedisProbeOk() {
+  console.log('  Healthy — redis ping resolves');
+  const probe = await probeRedis({ redisMesh: mockRedisMesh() });
+  assert.strictEqual(probe.ok, true);
+  console.log('  [PASS]');
+}
+
+async function testRedisProbeRejection() {
+  console.log('  Unhealthy — redis ping rejects');
+  const probe = await probeRedis({ redisMesh: mockRedisMesh({ pingError: new Error('ECONNREFUSED') }) });
+  assert.strictEqual(probe.ok, false);
+  assert.match(probe.reason, /ECONNREFUSED/);
+  console.log('  [PASS]');
+}
+
+async function testRedisProbeHang() {
+  console.log('  Unhealthy — redis ping hangs and times out');
+  const probe = await probeRedis({ redisMesh: mockRedisMesh({ pingHangs: true }) });
+  assert.strictEqual(probe.ok, false);
+  assert.match(probe.reason, /timed out/);
+  console.log('  [PASS]');
+}
+
+async function testRedisProbeFailsHandler() {
+  console.log('  503 — handler returns failedDep:redis when ping rejects');
+  const handler = createHealthHandler({
+    workers: [mockWorker({ pid: 1 })],
+    redisMesh: mockRedisMesh({ pingError: new Error('boom') }),
+  });
+  const res = makeRes();
+  await handler({}, res);
+  assert.strictEqual(res.statusCode, 503);
+  assert.strictEqual(res.body.failedDep, 'redis');
+  assert.match(res.body.reason, /boom/);
+  console.log('  [PASS]');
+}
+
 async function testProbeWorkersDirect() {
   console.log('  probeWorkers() exported helper — direct call');
   const ok = await probeWorkers({ workers: [mockWorker({ pid: 1 })] });
@@ -187,6 +244,11 @@ async function main() {
     ['Caching within bucket', testCachingWithinBucket],
     ['Fail-closed on sync throw', testFailClosedOnSyncThrow],
     ['probeWorkers helper', testProbeWorkersDirect],
+    ['Redis probe skipped when absent', testRedisProbeSkippedWhenAbsent],
+    ['Redis probe ok when ping resolves', testRedisProbeOk],
+    ['Redis probe rejects', testRedisProbeRejection],
+    ['Redis probe hangs', testRedisProbeHang],
+    ['Handler 503s on redis failure', testRedisProbeFailsHandler],
   ];
 
   let failed = 0;

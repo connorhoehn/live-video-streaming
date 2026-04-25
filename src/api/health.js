@@ -1,18 +1,23 @@
 /**
- * Health probe that exercises mediasoup workers, not just the event loop.
+ * Health probe that exercises mediasoup workers AND the Redis coordination
+ * client, not just the event loop.
  *
  * Why: a wedged event loop or hung worker can leave Express responsive while
  * real SFU work is failing (the zombie-ffmpeg incident proved this). The
  * coordinator's failure detector — and the distributed-core failure detector
  * coming in phase 1 — both inherit /api/health as their liveness signal, so
- * we have to actually round-trip through each worker here.
+ * we have to actually round-trip through each worker here. Same logic for
+ * Redis: a hung Redis client masquerades as alive until something actually
+ * tries to use it.
  *
  * Strategy:
  *   - For each worker in deps, call worker.getResourceUsage() (returns a
  *     Promise; cheap; round-trips to the worker subprocess).
- *   - Wrap each in a 1s timeout. Any reject or timeout → 503 unhealthy.
+ *   - Issue redisMesh.client.ping() with the same 1s timeout if a
+ *     RedisMeshState instance is wired into deps.
+ *   - Any reject, timeout, or closed worker → 503 unhealthy.
  *   - Cache the verdict for 2 seconds keyed on (Date.now() / 2000 | 0) so
- *     a burst of probes doesn't hammer the workers.
+ *     a burst of probes doesn't hammer the workers or Redis.
  *   - Fail closed: any unexpected exception → 503, never 200 or 500.
  */
 
@@ -68,9 +73,33 @@ function withTimeout(promise, ms, label) {
 }
 
 /**
- * Probe every worker once. Resolves to:
- *   { healthy: true,  workers: N }
+ * Probe Redis. Resolves to {ok, reason?}. If no Redis is wired up, returns
+ * {ok: true, skipped: true} — many local dev setups run without Redis.
+ */
+async function probeRedis(deps) {
+  const rms = deps && deps.redisMesh;
+  if (!rms || !rms.client) return { ok: true, skipped: true };
+  if (rms.connected === false) {
+    return { ok: false, reason: 'redisMesh.connected === false' };
+  }
+  let p;
+  try {
+    p = rms.client.ping();
+  } catch (err) {
+    return { ok: false, reason: err && err.message ? err.message : String(err) };
+  }
+  const result = await withTimeout(p, PROBE_TIMEOUT_MS, 'redis.ping');
+  if (!result.ok) {
+    return { ok: false, reason: result.error && result.error.message ? result.error.message : String(result.error) };
+  }
+  return { ok: true };
+}
+
+/**
+ * Probe every worker + Redis once. Resolves to:
+ *   { healthy: true,  workers: N, redis: 'ok'|'skipped' }
  *   { healthy: false, failedWorker: <pid|index>, reason: <message> }
+ *   { healthy: false, failedDep: 'redis', reason: <message> }
  */
 async function probeWorkers(deps) {
   const workers = collectWorkers(deps);
@@ -111,7 +140,16 @@ async function probeWorkers(deps) {
     }
   }
 
-  return { healthy: true, workers: workers.length };
+  const redis = await probeRedis(deps);
+  if (!redis.ok) {
+    return { healthy: false, failedDep: 'redis', reason: redis.reason };
+  }
+
+  return {
+    healthy: true,
+    workers: workers.length,
+    redis: redis.skipped ? 'skipped' : 'ok',
+  };
 }
 
 /**
@@ -160,7 +198,8 @@ function createHealthHandler(dependencies) {
       return res.status(503).json({
         nodeId,
         status: 'unhealthy',
-        failedWorker: probe.failedWorker,
+        failedWorker: probe.failedWorker !== undefined ? probe.failedWorker : null,
+        failedDep: probe.failedDep || null,
         reason: probe.reason,
         timestamp: new Date().toISOString(),
       });
@@ -205,6 +244,7 @@ function createHealthHandler(dependencies) {
         router: routerInfo,
         transports: transportCounts,
         workers: probe.workers,
+        redis: probe.redis || 'skipped',
         system: {
           platform: process.platform,
           version: process.version,
@@ -229,6 +269,7 @@ function createHealthHandler(dependencies) {
 module.exports = {
   createHealthHandler,
   probeWorkers,
+  probeRedis,
   collectWorkers,
   PROBE_TIMEOUT_MS,
   CACHE_BUCKET_MS,
