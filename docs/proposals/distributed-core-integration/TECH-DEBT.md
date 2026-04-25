@@ -398,6 +398,37 @@ phases.
 
 ---
 
+### TD-20. `peerLoadProvider` for upstream `RebalancePolicy` — **strong, phase 3**
+
+**Origin:** cross-team round trip with the `distributed-core` agent
+on 2026-04-25. The new upstream `RebalancePolicy` requires a caller-
+provided `peerLoadProvider()` that returns a `Map<nodeId, totalLoad>`
+for cluster-mean computation. Without it, the policy degrades to a
+no-op + warning.
+
+**Why this matters:** phase 3 of the migration plan flips the default
+placement to `HashPlacement` and turns on `RebalancePolicy`. Without
+`peerLoadProvider` wired, rebalancing is silently disabled — the
+metric-mean comparison literally cannot run.
+
+**Proposed wiring:**
+
+1. Each pod writes `peer-load:<nodeId>` HASH to Redis every 5s with
+   fields `{egressBps, channelCount, cpuPct, ts}`. Reuse the
+   existing `startStatsReporting` loop in `src/app.js`.
+2. `peerLoadProvider()` reads all `peer-load:*` keys, filters by
+   `now - ts < 30s`, returns `Map<nodeId, totalLoad>` where
+   `totalLoad = egressBps`.
+3. `loadFn(arn)` is the per-resource cost: sum of consumer bitrates
+   for that ARN from `transportManager.getProducerStats()`.
+
+**Effort:** ~0.5 day. Two new functions plus a Redis hash schema;
+no kernel-level changes needed.
+
+**Gates:** phase 3.
+
+---
+
 ### TD-19. Façade `cleanup.*` methods bypass admin endpoints — **RESOLVED 2026-04-25**
 
 **Resolution:** commit `3a39d9b` adds `bindCleanup(deps)` to
@@ -438,6 +469,7 @@ through `coordination.cleanup.*` for a uniform interface.
 | TD-17 | **resolved**                  | —        | —     | — |
 | TD-18 | expected                      | —        | each  | rolls into each phase |
 | TD-19 | **resolved**                  | —        | —     | — |
+| TD-20 | open                          | strong   | 3     | 0.5 day |
 
 ## Recommended unblock order (post-consolidation)
 

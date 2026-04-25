@@ -13,7 +13,18 @@ need the core team to drive.
 
 ---
 
-## 5.1 Fencing tokens for locks and leader election — **Blocker**
+## 5.1 Fencing tokens for locks and leader election — **LANDED UPSTREAM (awaiting publish)**
+
+> **Status (2026-04-25):** implemented and tested in-band on the
+> `distributed-core` side. Fence sidecars are auto-exempt from CRDT
+> compaction — a library invariant, not a config flag, so consumers
+> on CRDT registries can't accidentally break monotonicity by setting
+> `tombstoneTTLMs`. Doesn't affect us directly (we're memory→WAL),
+> but unblocks any downstream consumer that picks CRDT.
+> Awaiting `npm` bump before we can adopt; until then our app-layer
+> fence (TD-6, commit `59af1e8`) carries the load.
+
+
 
 **File this against:** `src/cluster/locks/`,
 `src/cluster/locks/ClusterLeaderElection.ts`
@@ -52,7 +63,21 @@ partition-scenario example.
 
 ---
 
-## 5.2 Automatic rebalancing on node join — **Strong**
+## 5.2 Automatic rebalancing on node join — **LANDED UPSTREAM (awaiting publish)**
+
+> **Status (2026-04-25):** `RebalancePolicy` implemented per the
+> formula we converged on with the upstream agent —
+> cluster-mean-relative, asymmetric (only above mean), P95-dampened
+> over a 60s window, parameterized `loadFn` + `peerLoadProvider`.
+> Default `thresholdAboveMean: 0.20`; we'll override to `0.30` for
+> our broadcast-shaped traffic (rationale recorded in chapter 6 §6.4).
+>
+> Phase 3 wiring needs us to provide a `peerLoadProvider` —
+> sample/gossip per-pod aggregate load. Easiest source: every pod
+> writes `peer-load:<nodeId>` to Redis every 5s; the policy reads
+> the hash. Tracked as a follow-up TD item in `TECH-DEBT.md`.
+
+
 
 **File this against:** `src/routing/ResourceRouter.ts`,
 `src/routing/PlacementStrategy.ts`
@@ -130,7 +155,16 @@ the documentation of the partition-safety tradeoff.
 
 ---
 
-## 5.4 A `RedisPubSubManager` implementation — **Strong**
+## 5.4 A `RedisPubSubManager` implementation — **LANDED UPSTREAM (awaiting publish)**
+
+> **Status (2026-04-25):** first-party in the library via
+> `transport: { type: 'redis', url }` on `Cluster.create()`. We
+> can drop the planned `src/cluster/pubsub-redis.js` from phase 0
+> entirely — `RedisMeshState.duplicateForPubSub()` (TD-4) stays for
+> direct-Redis subscribers (chat, taps), but the kernel transport
+> is library-managed.
+
+
 
 **File this against:** new file `src/gateway/pubsub/RedisPubSubManager.ts`
 or a companion `@distributed-core/redis` package.
@@ -164,7 +198,17 @@ well-factored we can donate it upstream.
 
 ---
 
-## 5.5 A facade for 5-object boilerplate — **Nice**
+## 5.5 A facade for 5-object boilerplate — **LANDED UPSTREAM (awaiting publish)**
+
+> **Status (2026-04-25):** `Cluster.create({...})` shipped. Our
+> `src/cluster/kernel.js` collapses from the ~150-line factory we
+> planned to a ~25-line wrapper around `Cluster.create`. Defaults
+> match what we asked for: failureDetection `{1s, 6s, activeProbing}`,
+> AutoReclaim `{500ms jitter}` default-on, `LocalPlacement` default
+> (we override to `HashPlacement`). Concrete shape lives in
+> chapter 4 step 2.
+
+
 
 **File this against:** new `src/Cluster.ts` top-level export.
 
@@ -304,20 +348,29 @@ We can PR. We need these numbers for capacity planning anyway.
 
 For our integration:
 
-| # | Request | Our need | Phase gated |
-|---|---|---|---|
-| 5.1 | Fencing tokens | Blocker | Phase 2 safety |
-| 5.4 | RedisPubSubManager | Strong (we'll write it ourselves otherwise) | Phase 0 |
-| 5.2 | Auto-rebalance | Strong | Phase 3 scale-out |
-| 5.3 | CRDT tombstone TTL | Strong (long-run memory) | Phase 4 |
-| 5.5 | Facade | Nice | any |
-| 5.7 | ESM build | Nice | any |
-| 5.6 | Streaming EventBus replay | Nice (we avoid EventBus until) | — |
-| 5.8 | Fan-out benchmarks | Nice | Phase 3 capacity planning |
+| #   | Request                   | Status (2026-04-25)        | Phase gated     |
+|-----|---------------------------|----------------------------|-----------------|
+| 5.1 | Fencing tokens            | landed upstream, await pub | Phase 2 safety  |
+| 5.2 | Auto-rebalance            | landed upstream, await pub | Phase 3 scale-out |
+| 5.3 | CRDT tombstone TTL        | open                       | Phase 4 (we may not adopt CRDT) |
+| 5.4 | RedisPubSubManager        | landed upstream, await pub | Phase 0         |
+| 5.5 | Cluster facade            | landed upstream, await pub | any             |
+| 5.6 | Streaming EventBus replay | open                       | — (we avoid EventBus until) |
+| 5.7 | ESM build                 | open                       | any             |
+| 5.8 | Fan-out benchmarks        | open                       | Phase 3 capacity planning |
 
-We'd ideally send all eight as separate tickets with the blocker
-(5.1) flagged first. We can PR 5.3, 5.4, 5.7, 5.8 ourselves; the
-others need core-team alignment.
+Four of eight (5.1, 5.2, 5.4, 5.5) closed in a single upstream batch
+during the cross-team round trip on 2026-04-25. The remaining four
+are nice-to-haves that don't block our migration. **We pause our
+parallel work on §5.4 (RedisPubSubManager) and §5.5 (facade) — those
+are now upstream-owned.** We still keep §5.3 and §5.7 on our PR
+backlog as low-cost contributions if/when convenient.
+
+We do **not** `npm install distributed-core` against the current
+published main — the upstream batch is committed in-band but waiting
+on a parallel codemod to land cleanly before publishing. Wait for
+the next version bump, then update `package.json` and unblock
+phase 0.
 
 ---
 

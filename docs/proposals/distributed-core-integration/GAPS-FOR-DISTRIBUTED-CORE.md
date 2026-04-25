@@ -4,7 +4,11 @@
 [`distributed-core`](https://github.com/connorhoehn/distributed-core).
 **Author:** an external integrator evaluating the library as the
 coordination backbone for a Node.js cluster service.
-**Status:** unsolicited feedback — share, ignore, or use as-is.
+**Status:** *partially absorbed upstream as of 2026-04-25.*
+Items §1, §2, §4, §5 implemented + tested in-band on the
+distributed-core side, awaiting publish. See per-item resolution
+notes inline. The remaining four (§3, §6, §7, §8) stay open as
+described.
 **Repo state examined:** working tree at `2026-04-24`, branch `main`.
 
 This document is **project-agnostic** — every gap is described in
@@ -37,7 +41,13 @@ Three items are deep-dived (§1, §2, §3); the rest are shorter (§4–§8).
 
 ---
 
-## 1. Fencing tokens for locks and leader election — **blocker**
+## 1. Fencing tokens for locks and leader election — **LANDED 2026-04-25**
+
+> Implemented and tested upstream. CRDT fence sidecars
+> (`__fence__:*`) are auto-exempt from `tombstoneTTLMs` and
+> `updateLogRetentionMs` sweeps as a library invariant.
+
+
 
 ### Locus
 - `src/cluster/locks/DistributedLock.ts`
@@ -122,7 +132,13 @@ afterward.
 
 ---
 
-## 2. Automatic rebalancing on node join — **strong**
+## 2. Automatic rebalancing on node join — **LANDED 2026-04-25**
+
+> `RebalancePolicy` shipped with cluster-mean-relative + asymmetric
+> + P95-dampened formula. Caller wires `loadFn` and
+> `peerLoadProvider`. Default `thresholdAboveMean: 0.20`.
+
+
 
 ### Locus
 - `src/routing/ResourceRouter.ts`
@@ -284,7 +300,12 @@ is now part of the public guarantee.
 
 ---
 
-## 4. A first-class `RedisPubSubManager` — **strong**
+## 4. A first-class `RedisPubSubManager` — **LANDED 2026-04-25**
+
+> First-party in the library: `transport: { type: 'redis', url }`
+> on `Cluster.create()`. Handles dual connections, dedup, reconnect.
+
+
 
 ### Locus
 - `src/gateway/pubsub/PubSubManager.ts` (interface)
@@ -326,7 +347,14 @@ subscriber. Implements:
 
 ---
 
-## 5. Facade for the 5-object boilerplate — **nice**
+## 5. Facade for the 5-object boilerplate — **LANDED 2026-04-25**
+
+> `Cluster.create({...})` shipped with the proposed shape. Defaults
+> as documented (failureDetection 1s/6s/active, autoReclaim 500ms,
+> LocalPlacement). `transport` is required (no default — explicit
+> per upstream note).
+
+
 
 ### Locus
 - New top-level export: `Cluster`.
@@ -490,20 +518,21 @@ Output goes to a new `docs/PERFORMANCE.md`.
 
 ## Suggested triage table
 
-| § | Item | Severity | Effort | External PR? |
-|---|---|---|---|---|
-| 1 | Fencing tokens | blocker | high | needs direction |
-| 2 | Auto-rebalance | strong | medium | yes |
-| 3 | CRDT tombstone TTL | strong | low | yes |
-| 4 | RedisPubSubManager | strong | medium | yes |
-| 5 | Facade | nice | low | needs direction |
-| 6 | Streaming EventBus replay | nice | low | yes |
-| 7 | Dual ESM/CJS build | nice | low | yes |
-| 8 | Cluster-wide benchmarks | nice | low | yes |
+| § | Item                       | Status (2026-04-25)      | Severity | External PR? |
+|---|----------------------------|--------------------------|----------|--------------|
+| 1 | Fencing tokens             | **landed, awaiting pub** | —        | —            |
+| 2 | Auto-rebalance             | **landed, awaiting pub** | —        | —            |
+| 3 | CRDT tombstone TTL         | open                     | strong   | yes          |
+| 4 | RedisPubSubManager         | **landed, awaiting pub** | —        | —            |
+| 5 | Facade                     | **landed, awaiting pub** | —        | —            |
+| 6 | Streaming EventBus replay  | open                     | nice     | yes          |
+| 7 | Dual ESM/CJS build         | open                     | nice     | yes          |
+| 8 | Cluster-wide benchmarks    | open                     | nice     | yes          |
 
-If only one item ships, **§1 (fencing tokens)** is the highest-impact
-one for any production integrator. If only two, add **§3 (tombstone
-TTL)** because long-running clusters cannot route around it.
+The four landed items closed in a single upstream batch during a
+cross-team round trip. Of the remaining four, **§3 (CRDT tombstone
+TTL)** stays the highest-priority for any production integrator on
+the CRDT registry path.
 
 ---
 

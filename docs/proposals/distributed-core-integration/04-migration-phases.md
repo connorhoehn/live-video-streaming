@@ -12,24 +12,50 @@ list in chapter 5 is *ambition*, not a prerequisite.
 kernel boots on every pod; nothing uses it yet.
 
 ### Steps
-1. `npm install distributed-core` (points at a local
-   `file:../distributed-core` initially; becomes a published version
-   later).
-2. Add `src/cluster/kernel.js` — a factory that constructs
-   `ClusterManager`, `FailureDetector`, `EntityRegistry` (InMemory
-   variant at this phase), `EntityRegistrySyncAdapter`,
-   `ResourceRouter`, `AutoReclaimPolicy`. Exports `start()` / `stop()`.
-3. Add `src/cluster/pubsub-redis.js` — a `PubSubManager`
-   implementation that uses `redis.duplicate()` for SUBSCRIBE +
-   publishes on a dedicated topic channel.
+1. `npm install distributed-core` against the version that ships the
+   `Cluster.create({...})` facade (upstream §5 — implemented and
+   tested in-band as of 2026-04-25, awaiting publish; do **not**
+   `npm i` the current main, wait for the next bump).
+2. Add `src/cluster/kernel.js` — collapses to ~25 lines now that
+   the facade exists:
+
+   ```js
+   const { Cluster, HashPlacement } = require('distributed-core');
+   module.exports = async function buildKernel(config) {
+     return Cluster.create({
+       nodeId: config.nodeId,
+       topic: 'live-video:cluster',
+       transport: { type: 'redis', url: config.redisUrl },
+       registry: { type: 'memory' },         // → wal at phase 4
+       placement: new HashPlacement(),       // override the LocalPlacement default
+       // failureDetection {1s, 6s, activeProbing} are the upstream defaults
+       // autoReclaim {500ms jitter} is default-on
+       metrics: config.metricsRegistry,      // src/observability/cluster-metrics adapter
+       logger: config.logger,
+     });
+   };
+   ```
+
+   The transport, AutoReclaim, and FailureDetector defaults match
+   the spec we converged on with the upstream agent — no overrides
+   needed unless we tune.
+3. **Skip** the standalone `src/cluster/pubsub-redis.js` —
+   `transport: { type: 'redis' }` is now first-party in the library
+   (upstream §4 first-party `RedisPubSubManager`). Our
+   `RedisMeshState.duplicateForPubSub()` from TD-4 is no longer the
+   PubSub seam; it stays for direct-Redis subscribe paths
+   (chat, taps).
 4. Wire `kernel.start()` into `src/app.js` startup. No other code
    reads from it yet.
 5. Add Prometheus bridge: `src/cluster/metrics-prom.js` adapts the
    `MetricsRegistry` interface to `prom-client` gauges/counters/
-   histograms.
-6. Add a smoke test: three in-process `kernel` instances on a shared
-   fake PubSub, verify `node-joined` fires three times and
-   `EntityRegistrySyncAdapter` propagates an entity.
+   histograms. The existing `src/observability/cluster-metrics.js`
+   metric definitions become the *targets* — kernel events drive
+   their `set/inc` calls.
+6. Add a smoke test: three in-process `Cluster.create()` instances on
+   a shared in-memory transport (`type: 'memory'`), verify
+   `member-joined` fires three times and `EntityRegistrySyncAdapter`
+   propagates an entity.
 
 ### Definition of done
 - Three pods in Tilt show each other as ALIVE in a new (hidden) admin

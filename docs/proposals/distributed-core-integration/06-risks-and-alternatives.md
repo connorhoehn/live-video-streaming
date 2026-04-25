@@ -209,7 +209,99 @@ In parallel, file the eight upstream tickets in chapter 5. The first
 two (5.1 fencing, 5.4 RedisPubSubManager) we'll try to carry
 ourselves. The rest await core-team direction.
 
-## 6.4 Success criteria (6 months post-phase-3)
+## 6.4 RebalancePolicy load formula — converged design
+
+After the cross-team round trip with the `distributed-core` agent, the
+auto-rebalance load formula (originally framed as `(localLoad -
+idealLoad) / max(localLoad, 1)` in §2 of `GAPS-FOR-DISTRIBUTED-CORE.md`)
+landed as **cluster-mean-relative + asymmetric + P95-dampened + caller-
+parameterized**. Recording the rationale here so future agents
+approaching this fresh don't relitigate.
+
+### Why not local-relative
+
+`(localLoad - idealLoad) / max(localLoad, 1)` measures how far *this
+node* is from where the placement strategy says it should be. That
+works when every resource has uniform cost, but **SFU loads are
+heterogeneous**: one 8 Mbps publisher equals roughly 8× 1 Mbps
+publishers in CPU/network. The "ideal" isn't a count; it's an
+aggregate. Local-relative also can't tell whether the cluster is
+balanced — every node could be off-ideal symmetrically and no
+rebalance is warranted.
+
+### The chosen formula
+
+```
+shouldRebalance(localLoad, clusterMean, p95Window) =
+  localLoad / clusterMean > 1 + thresholdAboveMean   AND
+  p95(window) / clusterMean > 1 + (thresholdAboveMean - 0.05)
+```
+
+with default `thresholdAboveMean = 0.30` (we picked the upper end of
+the 25–30% range for our broadcast-heavy traffic shape; the upstream
+default is 0.20 for less-bursty consumers).
+
+Three properties matter:
+
+1. **Cluster-mean-relative.** Compares against `mean(peerLoads)` so
+   "balance" is measured cluster-wide. Single-node spikes don't
+   trigger rebalances if everyone is equally loaded.
+2. **Asymmetric (only above mean).** A pod *below* mean does not
+   rebalance — moving work TO an underloaded pod is fine, but pulling
+   work FROM that pod just pushes the underload elsewhere. The
+   policy only fires from the loaded side.
+3. **P95 over a 60s window.** Bursty WebRTC traffic (publishers
+   joining + leaving) creates short-lived load spikes. Without
+   dampening, the policy flaps. P95 of the window must also exceed
+   threshold — a single spike doesn't trigger.
+
+### Caller wires `loadFn` and `peerLoadProvider`
+
+The library can't compute load itself — it doesn't know what a
+"resource" costs in the consumer's domain. Two callbacks must be
+wired:
+
+- **`loadFn(resourceId)`** — application returns a number representing
+  the cost of one resource. For our SFU: `sumEgressBpsForResource(arn)`
+  derived from `transportManager.getProducerStats()` aggregates.
+- **`peerLoadProvider()`** — application returns `Map<nodeId, totalLoad>`
+  for cluster-mean computation. For us: scrape from
+  `/api/proxy/<peer>/api/health` (which already returns transport
+  counts), or read a gossiped Redis hash (`peer-load:<nodeId>`)
+  populated by each pod every 5s. **Without `peerLoadProvider`, the
+  policy degrades to no-op + warning** — there's no defensible
+  cluster-wide comparison without sampled peer state.
+
+### What the wiring looks like
+
+```js
+new RebalancePolicy(router, {
+  loadFn:               (arn)  => sumEgressBpsForResource(arn),
+  peerLoadProvider:     async ()  => readPeerLoadFromRedis(),
+  thresholdAboveMean:   0.30,           // 30% above mean for our workload
+  dampeningWindowMs:    60_000,         // default
+  dampeningPercentile:  0.95,           // default
+  jitterMs:             2000,           // mirror AutoReclaimPolicy
+  maxTransfersPerSecond: 5,             // throttle stampede
+});
+```
+
+Phase 3 of the migration plan (chapter 4) is where this gets wired —
+between leader-elected workers landing (so we have a peer-load
+collector to gossip from) and `HashPlacement` becoming the default.
+
+### Soft debt: heterogeneous loadFn samples
+
+For us specifically, `sumEgressBpsForResource` is straightforward
+(consumer count × consumer bitrate). But it's a *snapshot*, not a
+moving average. Two pods sampling at different millisecond offsets
+can disagree on instantaneous load by 10-20%. We accept this as
+noise; the P95 dampener absorbs it. If the noise dominates, the next
+step is to gossip 30s-EWMA load instead of raw sums.
+
+---
+
+## 6.5 Success criteria (6 months post-phase-3)
 
 - Ghost-node incidents: 0 (vs. current ~1/week).
 - Median channel recovery time after pod loss: <10s (vs. current ~30s).
