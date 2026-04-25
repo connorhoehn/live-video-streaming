@@ -51,6 +51,24 @@ class RedisMeshState {
     }
   }
 
+  /**
+   * Return a fresh subscriber connection cloned from the main client.
+   * The Redis protocol forbids issuing commands on a connection that is in
+   * SUBSCRIBE mode, so PubSub work needs its own connection.
+   *
+   * The duplicate inherits this client's options but is its own connection;
+   * the caller is responsible for calling .connect() on it before use and
+   * .quit()/.disconnect() when done.
+   *
+   * Throws if this manager has not yet been connected.
+   */
+  duplicateForPubSub() {
+    if (!this.client || !this.connected) {
+      throw new Error('redis-mesh-state: not connected; cannot duplicate for pubsub');
+    }
+    return this.client.duplicate();
+  }
+
   // Pipe Transport Management
   async storePipeTransport(sourceNodeId, targetNodeId, transportData) {
     if (!this.connected) return false;
