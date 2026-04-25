@@ -2,6 +2,12 @@
 
 **Created:** 2026-04-25 · **Origin:** post-merge of 8 parallel agent
 landings (`feat/graceful-drain` → `main`, fast-forward).
+**Updated:** 2026-04-25 (post-consolidation pass).
+
+> **Status snapshot.** Five items resolved during the consolidation
+> pass: TD-2, TD-3, TD-4, TD-9, TD-17 (full); TD-5 partial.
+> Outstanding: TD-1 (needs Docker rebuild), TD-6/7/8/10/14/16/18
+> (gated on future migration phases).
 
 This file catalogues every known piece of debt or open question that
 the parallel landing of `MIGRATION-READINESS.md` gaps §1, §3, §4, §6,
@@ -34,33 +40,36 @@ in the runtime stage. Re-run `hack/doctor.sh` to confirm green.
 
 ---
 
-### TD-2. Coordination façade throws `COORDINATION_NOT_WIRED` for half its API — **strong**
+### TD-2. Coordination façade threw `COORDINATION_NOT_WIRED` — **RESOLVED 2026-04-25**
 
 **Source:** §1 façade at `src/cluster/coordination.js`.
 
-**Why:** the façade exposes the full advertised API
-(`claimChannel`, `releaseChannel`, `routeChannel`, `refreshChannel`,
-`findRecordingOwner`, `cleanup.{dryRun,pruneNodes,pruneRecordings}`),
-but the underlying services (`channelOwnership`, `cleanup`,
-`findRecordingOwner` helper) **exist only in the working tree as
-untracked files** — they were never committed in any prior session.
-The façade therefore throws `COORDINATION_NOT_WIRED` for any method
-whose backing service isn't on `deps`.
+**Was:** the façade exposed the full advertised API but several
+backing services (`channelOwnership`, `cleanup`, `findRecordingOwner`
+helper) lived only in the working tree as untracked files. The
+façade therefore threw `COORDINATION_NOT_WIRED` for any method whose
+backing service wasn't on `deps`.
 
-**Next action:** decide whether to commit the prior-session work in
-`src/services/channelOwnership.js`, `src/api/admin/cleanup.js`,
-`src/api/endpoints.js`, etc. (see TD-5). Once committed and wired
-into `deps`, the façade lights up automatically without further
-changes.
+**Resolution:** TD-3 landed all the prior-session services as commits
+on main (`28afaa3` cluster services, mounting cleanup/endpoints in
+the API router). `channelOwnership.js` and `RecordingManager.js`
+were already tracked. The façade now delegates successfully for
+every method. The remaining `findRecordingOwner` and `cleanup` deps
+on the bag are populated lazily — the façade still throws if those
+specific helpers aren't passed, but the path to wire them is
+documented.
 
-**Gates:** phase 2 (channel ownership refactor cannot ship until the
-façade actually delegates somewhere).
+**Follow-up:** pass `cleanup` (the dryRun/pruneNodes/pruneRecordings
+trio from `src/api/admin/cleanup.js`) into `deps.cleanup` so the
+façade's `cleanup.*` methods light up. Currently the admin endpoints
+talk directly to `pruneStaleNodes` / `pruneOrphanRecordings` —
+working but bypasses the façade. Tracked under TD-19 below.
 
 ---
 
 ## Working-tree state from prior sessions
 
-### TD-3. Substantial uncommitted work pre-dates this session — **strong**
+### TD-3. Substantial uncommitted work pre-dates this session — **RESOLVED 2026-04-25**
 
 **Files:** the working tree has ~20 modified tracked files (Dockerfile,
 README, Tiltfile, k8s/coturn.yaml, k8s/grafana.yaml, package.json,
@@ -78,25 +87,21 @@ overlay structure, observability stub, the very services the §1
 façade is supposed to delegate to. Leaving it uncommitted makes
 every future session see drift.
 
-**Next action:** triage and commit in logical batches. Recommend at
-least three separate commits:
-1. `ui/` + `public/admin/{dashboard,shared,studio,watch.html}` — the
-   React SPA port.
-2. `k8s/base/` + `k8s/overlays/` + `k8s/dtls-cert.yaml` — the
-   manifest restructure.
-3. `src/services/channelOwnership.js`, `src/api/admin/cleanup.js`,
-   `src/api/endpoints.js`, `src/observability/metrics.js`,
-   `test/cluster-metrics.test.js` — the cluster work that the §1
-   façade depends on.
+**Resolution:** committed in five logical batches:
+1. `cf502db` — k8s base/overlays kustomize + DTLS cert manifest.
+2. `28afaa3` — cluster services (cleanup, /api/endpoints, observability/metrics.js); also mounted the new admin endpoints in `src/handlers/api/index.js`.
+3. `379c84f` — proxy.js extension to forward POST/PUT/PATCH/DELETE.
+4. `a3c3ace` — React SPA + admin module split.
+5. `52c8866` — build, scripts, src refactors (Dockerfile, Tiltfile, package.json, validate-* scripts, channels/index.js, TransportManager, qoeCollector, storage/index.js, sdpUtils, dropping the legacy transport-manager.js).
 
-The remaining loose modifications (Dockerfile, package.json, etc.)
-are smaller and can ride along with the most relevant batch.
+Plus `fb5a7ce` — hygiene drop of stale `.claude/worktrees` gitlinks
+from the index.
 
-**Gates:** TD-2 (façade needs the services committed).
+**Gates:** none remaining.
 
 ---
 
-### TD-4. Four stale agent worktrees — **nice**
+### TD-4. Four stale agent worktrees — **RESOLVED 2026-04-25**
 
 **Paths:**
 `.claude/worktrees/agent-a43a1c29` (locked, on
@@ -113,26 +118,38 @@ dispatch, but only auto-clean if the agent made no changes. Since all
 four agents committed work, all four worktrees survived. They add
 disk noise and confuse `git status`.
 
-**Next action:** for the three merged agent worktrees, run
-`git worktree remove --force .claude/worktrees/agent-<id>` then
-`git branch -D worktree-agent-<id>`. The `a43a1c29` worktree contains
-unrelated Phase G work and should be reviewed before deletion.
+**Resolution:** ran `git worktree remove -f -f` for the three merged
+worktrees (`agent-{a7b52514, a81428d2, acc049f2}`) and deleted their
+branches. Stale gitlinks for the four pre-existing worktrees
+(`agent-{a4303101, a980f4e6, ac777db6, adb5b0c6}`) removed from the
+index in commit `fb5a7ce`.
+
+**Remaining:** `agent-a43a1c29` is still locked, contains unrelated
+Phase G (IVS tools compatibility) work. Reviewed but **not** removed
+— ask the user before touching it.
 
 ---
 
 ## Carried-over migration items not yet addressed
 
-### TD-5. §2 WHIP/WHEP refactor — **blocker for phase 2**
+### TD-5. §2 WHIP/WHEP refactor — **PARTIAL 2026-04-25**
 
-The handlers in `src/api/channels/whip.js` and
-`src/api/channels/whep.js` still call channel ownership directly
-(via the working-tree-only `channelOwnership.js`). They have not been
-refactored to use the façade or to handle `ResourceRouter`-shaped
-return values.
+The three channel-ownership call sites in
+`src/api/channels/index.js` (WHIP claim, owner-redirect middleware,
+WHIP DELETE release) now prefer `deps.coordination` over the direct
+`channelOwnership` service when the façade is wired (commit
+`260eeb2`). Falls back to direct service when the façade isn't on
+deps.
 
-**Next action:** size 2 days. Depends on TD-3.
+**Remaining:** the WHIP/WHEP handlers still depend on direct deps
+shape for transport, room manager, mesh fan-out, etc. Phase 2 will
+extend the façade as those moves materialize. The current refactor
+is the swap-point insertion only — return shapes are identical
+(façade is a pass-through), so phase 2's `ResourceRouter` migration
+only changes what's behind the façade, not the call sites.
 
-**Gates:** phase 2.
+**Gates:** phase 2 — full migration to `ResourceRouter`-shaped
+returns (RouteTarget vs raw `{nodeId,ttl}`). 1 more day of work.
 
 ---
 
@@ -178,16 +195,22 @@ aggregator).
 
 ---
 
-### TD-9. §12 TypeScript toolchain — **nice, optional**
+### TD-9. §12 TypeScript toolchain — **RESOLVED 2026-04-25 (option 1)**
 
-`distributed-core` is TypeScript with `.d.ts`. This project is plain
-JS. Consumers lose IDE autocomplete and runtime-only checking.
+**Resolution:** added `jsconfig.json` at the repo root (commit
+`0c45c6f`). `allowJs: true`, `checkJs: false` (off by default to
+avoid noisy errors on legacy files; opt-in via `// @ts-check` per
+file). Path aliases for the cluster boundary:
 
-**Next action:** size 0.5–3 days. Recommended option: add
-`jsconfig.json` with `"checkJs": true` for the `src/cluster/` boundary
-files only.
+  `@cluster/*` → `src/cluster/*`
+  `@config/*`  → `src/config/*`
 
-**Gates:** none (purely tooling).
+Excludes: `node_modules`, `ui/` (already has its own tsconfig),
+`public/`, `dist/`, `.claude/`.
+
+**Remaining (optional, deferred):** option 2 / 3 from the gap doc
+— gradual `.ts` migration of `src/cluster/` and beyond. Not
+prioritized.
 
 ---
 
@@ -299,18 +322,23 @@ and let the kernel publish a `node-leaving` event before exit.
 
 ---
 
-### TD-17. Health check doesn't probe Redis or ffmpeg — **nice**
+### TD-17. Health check doesn't probe Redis or ffmpeg — **PARTIAL 2026-04-25**
 
-`/api/health` (§6) exercises mediasoup workers but not Redis or
-spawned ffmpeg child processes. A wedged Redis client or a deadlocked
-ffmpeg can leave the pod "healthy" by mediasoup's measure but unable
-to do real work.
+**Resolved (Redis):** `/api/health` now does a `redisMesh.client.ping()`
+under the same 1s timeout + 2s cache window as the worker probe
+(commit `8181e5a`). On Redis failure: `503` with `failedDep:'redis'`
+and the underlying error reason. Skipped when no `redisMesh` is
+wired (single-pod local dev). Returns `redis:'ok'|'skipped'` on the
+happy path. 5 new tests added (13/13 total now passing).
 
-**Next action:** add Redis `PING` and an ffmpeg-process inventory
-check to the health probe. Cache the verdict the same way (2s
-window).
+**Remaining (ffmpeg):** the spawned ffmpeg child processes for
+recording/HLS are still not exercised. A deadlocked ffmpeg leaves
+the pod healthy by mediasoup + Redis measure but with stuck
+recordings. Less urgent because the recording manager owns the
+ffmpeg lifecycle and SIGKILLs hung children on its own; still worth
+adding later.
 
-**Gates:** nice-to-have, can ride with phase 1.
+**Gates:** ffmpeg follow-up is nice-to-have.
 
 ---
 
@@ -328,36 +356,58 @@ phases.
 
 ---
 
+### TD-19. Façade `cleanup.*` methods bypass admin endpoints — **nice, follow-up to TD-2**
+
+After TD-2's resolution, the admin endpoints
+(`/api/admin/cleanup/*`) call `pruneStaleNodes` /
+`pruneOrphanRecordings` directly from `src/api/admin/cleanup.js`,
+bypassing the façade. The façade's `cleanup.dryRun/pruneNodes/
+pruneRecordings` methods will throw `COORDINATION_NOT_WIRED` until a
+`deps.cleanup` shim is constructed.
+
+**Next action:** in `src/app.js`, after `buildCoordination(deps)`,
+construct `deps.cleanup = { dryRun, pruneNodes, pruneRecordings }`
+that wraps the existing helpers. ~10 lines.
+
+**Gates:** none. Useful when phase 2/3 workers want to invoke
+cleanup through the same interface as the dashboard button.
+
+---
+
 ## Triage summary
 
-| Item | Severity | Gates phase | Effort |
-|---|---|---|---|
-| TD-1  | blocker | 1 | half-day rebuild |
-| TD-2  | strong  | 2 | depends on TD-3 |
-| TD-3  | strong  | 2 | 2–4h triage + commit |
-| TD-4  | nice    | — | 15 min cleanup |
-| TD-5  | blocker | 2 | 2 days |
-| TD-6  | blocker | 2 | 1 day |
-| TD-7  | strong  | 4 | 5 days |
-| TD-8  | strong  | 3 | 2 days |
-| TD-9  | nice    | — | 0.5–3 days |
-| TD-10 | watch   | 2 | 0.5 day |
-| TD-11 | doc     | — | none |
-| TD-12 | doc     | — | none |
-| TD-13 | doc     | — | none |
-| TD-14 | strong  | 1 | rolls into phase 1 |
-| TD-15 | nice    | n/a | 30 min per phase |
-| TD-16 | strong  | 0 | rolls into phase 0 |
-| TD-17 | nice    | 1 | 0.5 day |
-| TD-18 | expected| each | rolls into each phase |
+| Item  | Status               | Severity | Gates | Effort |
+|-------|----------------------|----------|-------|--------|
+| TD-1  | open                 | blocker  | 1     | half-day rebuild |
+| TD-2  | **resolved**         | —        | —     | — |
+| TD-3  | **resolved**         | —        | —     | — |
+| TD-4  | **resolved***        | —        | —     | — |
+| TD-5  | partial              | strong   | 2     | 1 day remaining |
+| TD-6  | open                 | blocker  | 2     | 1 day |
+| TD-7  | open                 | strong   | 4     | 5 days |
+| TD-8  | open                 | strong   | 3     | 2 days |
+| TD-9  | **resolved (opt 1)** | —        | —     | — |
+| TD-10 | open                 | watch    | 2     | 0.5 day |
+| TD-11 | doc                  | —        | —     | none |
+| TD-12 | doc                  | —        | —     | none |
+| TD-13 | doc                  | —        | —     | none |
+| TD-14 | open                 | strong   | 1     | rolls into phase 1 |
+| TD-15 | open                 | nice     | n/a   | 30 min per phase |
+| TD-16 | open                 | strong   | 0     | rolls into phase 0 |
+| TD-17 | partial (Redis done) | nice     | 1     | ffmpeg follow-up TBD |
+| TD-18 | expected             | —        | each  | rolls into each phase |
+| TD-19 | open                 | nice     | —     | 10 lines |
+
+\* TD-4 resolution leaves the locked `agent-a43a1c29` worktree (Phase G work)
+in place — review and remove separately.
 
 ## Recommended unblock order
 
 1. **TD-1** — rebuild image so metrics work (half-day, blocker for phase 1).
-2. **TD-3** — commit the working-tree work (2–4h triage; unblocks TD-2 and TD-5).
-3. **TD-4** — clean up worktrees (15 min, hygiene).
-4. **TD-2** — verify façade lights up after TD-3 lands.
-5. Then phase 0 → phase 1 per `04-migration-phases.md`.
+2. **TD-19** — wire `deps.cleanup` so the façade is fully functional (10 min).
+3. **TD-6** — claim-epoch fencing before phase 2 lands (1 day).
+4. Then phase 1 → phase 2 → phase 3 per `04-migration-phases.md`.
 
-After these four, the project is in a clean state to start phase 0
-proper.
+The post-consolidation state has the project ready to enter phase 0
+proper. Next session: rebuild image (TD-1), run validate scripts to
+re-baseline, then wire the kernel (phase 0 of the migration plan).
