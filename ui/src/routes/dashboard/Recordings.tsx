@@ -3,7 +3,7 @@
 // the explicit Refresh button.
 
 import { useEffect, useState } from 'react';
-import { api, type Recording, type RecordingSegment } from '../../lib/api';
+import { api, type Recording } from '../../lib/api';
 import type { UseChannelsResult } from '../../hooks/useChannels';
 
 const shortArn = (a: string) => a.split('/').slice(-2).join('/');
