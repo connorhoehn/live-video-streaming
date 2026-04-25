@@ -43,6 +43,9 @@ than this project forking primitives it needs.
    project-neutral hand-off document for the **other** team; safe
    to share verbatim. Mirrors chapter 5 but reads cold (no
    live-video-streaming context).
+9. [Tech-debt ledger](TECH-DEBT.md) — running list of debt items
+   surfaced after the phase 0 reconcile (TD-1 through TD-18).
+   Recommended unblock order at the bottom.
 
 ## TL;DR
 
