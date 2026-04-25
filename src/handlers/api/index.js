@@ -47,6 +47,10 @@ const { createHealthHandler } = require('../../api/health');
 
 // Admin endpoints
 const adminFlags = require('../../api/admin/flags');
+const adminCleanup = require('../../api/admin/cleanup');
+
+// Browser-facing pod discovery
+const endpointsHandler = require('../../api/endpoints');
 
 // Import signaling API handler
 const signalingApi = require('./signaling');
@@ -234,6 +238,12 @@ module.exports = (dependencies) => {
 
   // Admin: read-only feature-flag state for this pod
   router.get('/admin/flags', adminFlags());
+
+  // Admin: lifecycle cleanup (dry-run + nodes/recordings/all). Bearer-auth'd.
+  router.use('/admin/cleanup', adminCleanup(dependencies));
+
+  // Browser-facing pod discovery — drives the dashboard's WHIP target picker.
+  router.get('/endpoints', endpointsHandler(dependencies));
 
   // Cluster coordinator endpoints (moved from cluster-coordinator.js).
   // Prefer the coordination façade (works on every SFU pod, not just the
