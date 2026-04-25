@@ -292,6 +292,16 @@ class Application {
       workerId: this.dependencies.worker.pid
     });
 
+    // Bind admin cleanup helpers onto deps so the coordination façade's
+    // cleanup.* methods work (TD-19). Same code paths the HTTP admin
+    // endpoints use; one seam, two callers.
+    try {
+      const { bindCleanup } = require('./api/admin/cleanup');
+      this.dependencies.cleanup = bindCleanup(this.dependencies);
+    } catch (err) {
+      console.warn('[app] cleanup helpers not available:', err.message);
+    }
+
     // Coordination façade — single seam for cluster-state reads/writes.
     // See docs/proposals/distributed-core-integration/MIGRATION-READINESS.md §1.
     // Initialized last so it can read every other service in deps.
