@@ -1,7 +1,14 @@
-// GET /api/proxy/:nodeId/*  — forwards a GET to the named SFU pod via cluster-known
-// host:port. Lets the dashboard probe peer SFUs without needing browser routes
-// to k8s pod IPs. Goes through the coordination façade so the membership
-// backend can be swapped (see src/cluster/coordination.js).
+// /api/proxy/:nodeId/*  — forwards a request to the named SFU pod via cluster-
+// known host:port. Lets the dashboard probe peer SFUs and lets 307-redirected
+// ARN-scoped requests reach the owning pod without exposing every pod IP to
+// the browser.
+//
+// Goes through the coordination façade so the membership backend can be
+// swapped (see src/cluster/coordination.js).
+//
+// Forwards all methods + bodies + content-type and authorization headers.
+// Adds X-Sfu-Proxied: 1 so the destination pod's owner-redirect middleware
+// knows not to loop.
 const http = require('http');
 
 module.exports = ({ coordination }) => async (req, res) => {
@@ -14,19 +21,55 @@ module.exports = ({ coordination }) => async (req, res) => {
     const node = await coordination.getMember(nodeId);
     if (!node) return res.status(404).json({ error: `unknown node ${nodeId}` });
 
-    const upstream = http.request({
-      host: node.host, port: node.port, path: '/' + subPath, method: 'GET',
-      timeout: 3000
-    }, (up) => {
-      res.status(up.statusCode || 502);
-      const ct = up.headers['content-type'];
-      if (ct) res.setHeader('Content-Type', ct);
-      up.pipe(res);
+    // Forward original query string too.
+    const qIndex = req.originalUrl.indexOf('?');
+    const qs = qIndex >= 0 ? req.originalUrl.slice(qIndex) : '';
+
+    const headers = {
+      'X-Sfu-Proxied': '1',
+    };
+    if (req.headers['content-type']) headers['Content-Type'] = req.headers['content-type'];
+    if (req.headers['authorization']) headers['Authorization'] = req.headers['authorization'];
+    if (req.headers['range']) headers['Range'] = req.headers['range'];
+
+    const upstream = http.request(
+      {
+        host: node.host,
+        port: node.port,
+        path: '/' + subPath + qs,
+        method: req.method,
+        headers,
+        timeout: 5000,
+      },
+      (up) => {
+        res.status(up.statusCode || 502);
+        // Forward upstream headers except hop-by-hop.
+        for (const [k, v] of Object.entries(up.headers)) {
+          if (k === 'connection' || k === 'transfer-encoding') continue;
+          res.setHeader(k, v);
+        }
+        up.pipe(res);
+      }
+    );
+    upstream.on('timeout', () => {
+      upstream.destroy();
+      if (!res.headersSent) res.status(504).json({ error: 'upstream timeout' });
     });
-    upstream.on('timeout', () => { upstream.destroy(); res.status(504).json({ error: 'upstream timeout' }); });
-    upstream.on('error', (e) => { res.status(502).json({ error: e.message }); });
+    upstream.on('error', (e) => {
+      if (!res.headersSent) res.status(502).json({ error: e.message });
+    });
+
+    // For POST/PUT/PATCH, forward the body. The body may be raw (SDP) or JSON.
+    // Express body-parsers have already consumed the stream; use req.body.
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+      let payload = null;
+      if (typeof req.body === 'string') payload = req.body;
+      else if (Buffer.isBuffer(req.body)) payload = req.body;
+      else if (req.body && Object.keys(req.body).length > 0) payload = JSON.stringify(req.body);
+      if (payload) upstream.write(payload);
+    }
     upstream.end();
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    if (!res.headersSent) res.status(500).json({ error: err.message });
   }
 };
