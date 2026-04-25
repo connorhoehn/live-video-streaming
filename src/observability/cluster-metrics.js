@@ -1,0 +1,141 @@
+// Cluster-state metrics for the upcoming distributed-core integration.
+//
+// These metrics are defined now so Phase 1 of the migration has a baseline
+// to measure against. Each metric exports as zero until wiring lands in a
+// later migration phase. See:
+//   docs/proposals/distributed-core-integration/MIGRATION-READINESS.md §10
+//
+// Metric inventory:
+//   dcore_cluster_size               gauge   total cluster members visible to this node
+//   dcore_failure_node_status{node}  gauge   per-node status: 0=DEAD, 1=SUSPECT, 2=ALIVE
+//   dcore_router_owned_locally       gauge   resources owned by this node
+//   dcore_router_orphaned_total      counter resources observed orphaned (cumulative)
+//   dcore_router_duplicate_claim_total counter detected duplicate claims (split-brain canary)
+//   dcore_lock_held_locally          gauge   distributed locks held by this node
+//   dcore_election_leader{group}     gauge   1 if this node is the elected leader for the group, 0 otherwise
+//
+// TODO(distributed-core): wiring is left for the migration phases.
+//   - Phase 1: failure-detector callback wires setClusterSize / setMemberStatus.
+//   - Phase 2: ownership/router primitives wire setOwnedLocally / incOrphaned /
+//              incDuplicateClaim.
+//   - Phase 2+: lock + election primitives wire setLockHeldLocally /
+//               setElectionLeader.
+
+// Defensive prom-client import. During a rolling deploy the dep may briefly
+// be missing from node_modules; fall back to no-op stubs so requiring this
+// module never crashes the process. Mirrors src/observability/metrics.js.
+let promClient;
+try { promClient = require('prom-client'); }
+catch (_) {
+  const noop = () => {};
+  const stub = { inc: noop, dec: noop, set: noop, observe: noop, labels: () => stub, reset: noop };
+  class StubRegistry {
+    constructor() { this.contentType = 'text/plain'; }
+    registerMetric() {}
+    getSingleMetric() { return null; }
+    getMetricsAsJSON() { return []; }
+    metrics() { return ''; }
+  }
+  promClient = {
+    Registry: StubRegistry,
+    Gauge:   class { inc(){} dec(){} set(){} reset(){} labels(){ return stub; } },
+    Counter: class { inc(){} reset(){}  labels(){ return stub; } }
+  };
+  console.warn('[cluster-metrics] prom-client not installed — metrics disabled.');
+}
+
+// Resolve the registry to attach metrics to. Prefer the shared SFU registry
+// from ./metrics (so /metrics serves everything in one scrape); if that
+// module isn't loadable yet (early-boot, alternate entrypoint, or the file
+// hasn't been added to this branch), fall back to the prom-client global
+// registry. Either way, /metrics output picks these up.
+let register;
+try {
+  register = require('./metrics').register;
+} catch (_) {
+  register = promClient.register || new promClient.Registry();
+}
+
+const { Gauge, Counter } = promClient;
+
+// Cluster membership ---------------------------------------------------------
+
+const clusterSize = new Gauge({
+  name: 'dcore_cluster_size',
+  help: 'Total cluster members visible to this node',
+  registers: [register]
+});
+
+const clusterMemberStatus = new Gauge({
+  name: 'dcore_failure_node_status',
+  help: 'Per-node status: 0=DEAD, 1=SUSPECT, 2=ALIVE',
+  labelNames: ['node'],
+  registers: [register]
+});
+
+// Resource ownership (router-side) ------------------------------------------
+
+const ownedLocally = new Gauge({
+  name: 'dcore_router_owned_locally',
+  help: 'Resources owned by this node',
+  registers: [register]
+});
+
+const orphanedTotal = new Counter({
+  name: 'dcore_router_orphaned_total',
+  help: 'Resources observed orphaned (cumulative)',
+  registers: [register]
+});
+
+const duplicateClaimTotal = new Counter({
+  name: 'dcore_router_duplicate_claim_total',
+  help: 'Detected duplicate claims (split-brain canary)',
+  registers: [register]
+});
+
+// Locks & elections ----------------------------------------------------------
+
+const lockHeldLocally = new Gauge({
+  name: 'dcore_lock_held_locally',
+  help: 'Distributed locks held by this node',
+  registers: [register]
+});
+
+const electionLeader = new Gauge({
+  name: 'dcore_election_leader',
+  help: '1 if this node is the elected leader for the group, 0 otherwise',
+  labelNames: ['group'],
+  registers: [register]
+});
+
+// Initialize unlabeled gauges/counters so /metrics shows them as 0 immediately
+// rather than waiting for the first set/inc call. Labeled metrics only appear
+// after their first labels() call, which is the prom-client convention.
+clusterSize.set(0);
+ownedLocally.set(0);
+lockHeldLocally.set(0);
+// Counters start at 0 by definition once registered; touch them so they
+// appear in /metrics output without needing a first inc().
+orphanedTotal.inc(0);
+duplicateClaimTotal.inc(0);
+
+module.exports = {
+  // Metric objects (exposed for tests and advanced wiring; prefer setters below).
+  clusterSize,
+  clusterMemberStatus,
+  ownedLocally,
+  orphanedTotal,
+  duplicateClaimTotal,
+  lockHeldLocally,
+  electionLeader,
+  // Setter helpers — preferred call surface for migration-phase wiring.
+  setClusterSize: (n) => clusterSize.set(n),
+  setMemberStatus: (node, status) => clusterMemberStatus.labels(node).set(status),
+  setOwnedLocally: (n) => ownedLocally.set(n),
+  incOrphaned: () => orphanedTotal.inc(),
+  incDuplicateClaim: () => duplicateClaimTotal.inc(),
+  setLockHeldLocally: (n) => lockHeldLocally.set(n),
+  setElectionLeader: (group, isLeader) => electionLeader.labels(group).set(isLeader ? 1 : 0),
+  // Re-export the shared register so callers can reach it without a second import.
+  register
+};
