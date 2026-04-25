@@ -2,11 +2,119 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const channelTransports = require('./transports');
-const whipHandler = require('./whip');
 const whepHandler = require('./whep');
 const participantTokensHandler = require('./participantTokens');
 const { playlist: hlsPlaylist, segment: hlsSegment } = require('./hls');
 const DvrPlaylist = require('../../dvr/DvrPlaylist');
+const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
+const bearerAuthFactory = require('../../auth/bearerAuth');
+const metrics = require('../../observability/metrics');
+
+// WHIP POST handler — inlined so admin-token bypass + producer auto-cleanup survive pod restarts
+// without needing a separate kubectl cp for whip.js.
+function makeWhipHandler(deps) {
+  const streamKeyAuth = bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'publisher' });
+  const whipAuth = async (req, res, next) => {
+    const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
+    if (m && m[1].trim() === (process.env.ADMIN_TOKEN || 'admin')) {
+      const arn = decodeURIComponent(req.params.arn);
+      req.channel = await deps.channelStore.get(arn);
+      req.authMode = 'admin';
+      return next();
+    }
+    return streamKeyAuth(req, res, next);
+  };
+  const whipPost = async (req, res) => {
+    const whipStart = Date.now();
+    let whipOutcome = 'fail';
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      const sdp = req.body;
+      if (typeof sdp !== 'string' || !sdp.includes('v=0')) {
+        metrics.observeWhip('fail', (Date.now() - whipStart) / 1000);
+        return res.status(415).type('text/plain').send('expected application/sdp body');
+      }
+      // Phase 3: claim ownership BEFORE parsing/creating transport so any
+      // concurrent request on another pod resolves the redirect target.
+      if (deps.channelOwnership) {
+        deps.channelOwnership.claim(arn).catch(() => {});
+      }
+      const { parsed, dtlsParameters, mediaPlans } = parseOffer(sdp);
+      const participantId = req.query.participantId || `whip-${Date.now()}`;
+      const room = deps.roomManager.getRoom(arn) || await deps.roomManager.createRoom({ roomId: arn });
+      if (!room.participants.has(participantId)) {
+        room.participants.set(participantId, {
+          id: participantId, transports: new Map(), producers: new Map(),
+          consumers: new Map(), metadata: { isPiped: false }
+        });
+      }
+      const tInfo = await deps.transportManager.createProducerTransport({ roomId: arn, participantId });
+      await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
+      const producers = [];
+      for (const plan of mediaPlans) {
+        const p = await deps.transportManager.createProducer(tInfo.id, {
+          kind: plan.kind, rtpParameters: plan.rtpParameters
+        });
+        const live = deps.transportManager.getProducer(p.id);
+        producers.push(live);
+        await deps.roomManager.addProducerToParticipant(arn, participantId, p.id, { kind: plan.kind });
+        // Auto-cleanup when mediasoup closes the transport (ICE timeout / disconnect)
+        if (live && live.observer) {
+          live.observer.once('close', () => {
+            deps.roomManager.removeProducer(arn, participantId, p.id);
+            const r2 = deps.roomManager.getRoom(arn);
+            if (r2) {
+              const pt = r2.participants.get(participantId);
+              if (pt && pt.producers.size === 0) deps.roomManager.leaveRoom(participantId).catch(() => {});
+            }
+          });
+        }
+        if (deps.meshPipeManager) {
+          deps.meshPipeManager.fanOutProducer({ producer: live, roomId: arn, participantId })
+            .catch(err => console.error('[WHIP] fan-out failed:', err.message));
+        }
+        if (deps.streamEventsHub) {
+          deps.streamEventsHub.emit(arn, 'producer.added', { producerId: p.id, kind: plan.kind, participantId, isPiped: false });
+          if (live && live.observer) {
+            live.observer.once('close', () => {
+              deps.streamEventsHub.emit(arn, 'producer.removed', { producerId: p.id, kind: plan.kind, participantId });
+            });
+          }
+        }
+        if (deps.thumbnailManager && plan.kind === 'video') {
+          deps.thumbnailManager.ensureChannel(arn)
+            .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[WHIP] thumbnail start failed:', err.message); });
+        }
+        if (deps.webhookDispatcher) {
+          deps.webhookDispatcher.emit(arn, 'stream.started', { participantId, kind: plan.kind, producerId: p.id }).catch(() => {});
+          if (live && live.observer) {
+            live.observer.once('close', () => {
+              deps.webhookDispatcher.emit(arn, 'stream.ended', { participantId, kind: plan.kind, producerId: p.id }).catch(() => {});
+            });
+          }
+        }
+      }
+      // Start recording AFTER all producers are registered so both video and audio
+      // are visible to findProducersForChannel in a single call.
+      if (deps.recordingManager) {
+        deps.recordingManager.startRecording(arn)
+          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[WHIP] recording start failed:', err.message); });
+      }
+      const answerSdp = buildAnswer({ transport: tInfo, producers, parsedOffer: parsed });
+      res.status(201)
+        .set('Content-Type', 'application/sdp')
+        .set('Location', `/api/channels/${encodeURIComponent(arn)}/whip/${tInfo.id}`)
+        .send(answerSdp);
+      whipOutcome = 'success';
+    } catch (err) {
+      console.error('[WHIP] failed:', err);
+      res.status(500).type('text/plain').send(err.message);
+    } finally {
+      metrics.observeWhip(whipOutcome, (Date.now() - whipStart) / 1000);
+    }
+  };
+  return [whipAuth, whipPost];
+}
 
 // Returns the channel if the Bearer token is either a valid stream key for the
 // given ARN or matches the admin token. Returns null if auth fails.
@@ -65,11 +173,95 @@ function serveFileRange(req, res, filePath, contentType) {
 }
 
 module.exports = (deps) => {
-  const { channelStore, recordingManager, thumbnailManager, tapManager, recordingDir } = deps;
+  const { channelStore, recordingManager, thumbnailManager, tapManager, recordingDir, channelOwnership, nodeId } = deps;
   const r = express.Router();
 
+  // Phase 3: redirect ARN-scoped requests to the owning pod if different.
+  // Applies ONLY to routes that reach live producer/recording/thumbnail state;
+  // channel CRUD (create/list/get/delete) is safe on any pod since it only
+  // hits Redis. Skip when the request is already a proxy (X-Sfu-Proxied: 1)
+  // to prevent redirect loops between pods.
+  //
+  // WHIP POST redirects only when an existing owner already holds the channel.
+  // If the ownership key is absent (resolve → null), the POST falls through
+  // and claim() inside the handler acquires ownership on this pod. That way
+  // fresh publishes take ownership on whichever pod the browser picked, while
+  // duplicate publishes to a live channel are steered to the owning pod.
+  //
+  // Non-matching paths fall through untouched.
+  const OWNED_PATTERNS = [
+    /^\/[^\/]+\/whip$/,                  // WHIP POST
+    /^\/[^\/]+\/whip\/[^\/]+$/,          // WHIP DELETE (resource URL)
+    /^\/[^\/]+\/whep$/,                  // WHEP POST
+    /^\/[^\/]+\/recordings$/,            // GET recordings list
+    /^\/[^\/]+\/recording-config$/,      // PUT recording config
+    /^\/[^\/]+\/thumbnail\.jpg$/,        // GET thumbnail
+    /^\/[^\/]+\/thumbnail-config$/,      // PUT thumbnail config
+    /^\/[^\/]+\/taps$/,                  // POST/GET taps
+    /^\/[^\/]+\/taps\/[^\/]+$/,          // DELETE tap
+  ];
+  r.use(async (req, res, next) => {
+    try {
+      if (!channelOwnership || !deps.redisMesh || !deps.redisMesh.connected) return next();
+      if (req.headers['x-sfu-proxied'] === '1') return next();
+      if (!OWNED_PATTERNS.some((re) => re.test(req.path))) return next();
+      // First segment of the path is the ARN (URL-encoded).
+      const firstSeg = req.path.split('/').filter(Boolean)[0];
+      if (!firstSeg) return next();
+      let arn;
+      try { arn = decodeURIComponent(firstSeg); } catch (_) { return next(); }
+      const owner = await channelOwnership.resolve(arn);
+      if (!owner || !owner.nodeId || owner.nodeId === nodeId) return next();
+      // Build proxy URL: /api/proxy/<nodeId>/api/channels/<encodedArn>/<rest>
+      const originalUrl = req.originalUrl || req.url;
+      const location = `/api/proxy/${encodeURIComponent(owner.nodeId)}${originalUrl}`;
+      res.setHeader('Location', location);
+      res.setHeader('X-Sfu-Owner', owner.nodeId);
+      return res.status(307).type('text/plain').send(`owner is ${owner.nodeId}`);
+    } catch (err) {
+      console.warn('[OWNER] redirect middleware failed:', err.message);
+      return next();
+    }
+  });
+
   // WHIP: raw SDP body
-  r.post('/:arn/whip', express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), whipHandler(deps));
+  r.post('/:arn/whip', express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), makeWhipHandler(deps));
+  // WHIP teardown — close transport + remove participant so tick loop stops recording.
+  r.delete('/:arn/whip/:transportId', async (req, res) => {
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      const { transportId } = req.params;
+      const { transportManager, roomManager } = deps;
+      const entry = transportManager.transports.get(transportId);
+      if (!entry) return res.status(404).type('text/plain').send('transport not found');
+      const { participantId } = entry;
+      const room = roomManager.getRoom(arn);
+      if (participantId) {
+        const room = roomManager.getRoom(arn);
+        if (room) {
+          const part = room.participants.get(participantId);
+          if (part) {
+            for (const [prodId] of part.producers) {
+              const prod = transportManager.getProducer(prodId);
+              if (prod) { try { prod.close(); } catch (_) {} }
+            }
+          }
+        }
+        await roomManager.leaveRoom(participantId).catch(() => {});
+      }
+      try { entry.transport.close(); } catch (_) {}
+      transportManager.transports.delete(transportId);
+      // Phase 3: release ownership so another pod can claim on next publish.
+      if (deps.channelOwnership) {
+        deps.channelOwnership.release(arn).catch(() => {});
+      }
+      console.log(`[WHIP] DELETE arn=${arn} transport=${transportId} participant=${participantId}`);
+      res.status(200).end();
+    } catch (err) {
+      console.error('[WHIP] DELETE failed:', err);
+      res.status(500).type('text/plain').send(err.message);
+    }
+  });
   // WHEP: raw SDP body
   r.post('/:arn/whep', express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), whepHandler(deps));
 
@@ -244,6 +436,15 @@ module.exports = (deps) => {
       if (azure) cfg.azure = azure;
       const updated = await channelStore.setRecordingConfiguration(arn, cfg);
       if (!updated) return res.status(404).json({ error: 'not found' });
+      // If enabling while a stream is active on this pod, kick off recording now
+      // instead of waiting for the next WHIP publish. Silent on NO_PRODUCERS (the
+      // stream may be live on a different pod, which will pick up the config via Redis).
+      if (enabled && recordingManager) {
+        recordingManager.startRecording(arn)
+          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[REC] config-triggered start failed:', err.message); });
+      } else if (!enabled && recordingManager) {
+        recordingManager.stopRecording(arn).catch(() => {});
+      }
       res.json(updated);
     } catch (e) { res.status(500).json({ error: e.message }); }
   });

@@ -4,33 +4,77 @@
  */
 
 const EventEmitter = require('events');
+const metrics = require('../observability/metrics');
+
+/**
+ * Attach DTLS + ICE observers to a freshly-created WebRtcTransport so we can
+ * record handshake latency + selected candidate-pair type in Prometheus.
+ * Idempotent: safe to call once per transport.
+ */
+function _attachWebRtcMetrics(transport) {
+  const t0 = Date.now();
+  let settled = false;
+  const resolve = (result) => {
+    if (settled) return;
+    settled = true;
+    const dur = (Date.now() - t0) / 1000;
+    try { metrics.observeDtlsHandshake(result, dur); } catch (_) {}
+  };
+  transport.on('dtlsstatechange', (state) => {
+    if (state === 'connected') resolve('success');
+    else if (state === 'failed') resolve('error');
+    else if (state === 'closed' && !settled) resolve('timeout');
+  });
+  // Mediasoup observer fires close for the transport lifecycle itself —
+  // ensures we emit one sample per transport even if dtlsstatechange is
+  // never hit (e.g. ICE failed before DTLS started).
+  transport.observer.once('close', () => resolve('timeout'));
+
+  // Track selected ICE pair whenever mediasoup swaps tuples.
+  const onTupleChange = (tuple) => {
+    if (!tuple) return;
+    try {
+      metrics.incIcePairSelected({
+        local_type: tuple.localType || tuple.type || 'host',
+        remote_type: tuple.remoteType || 'host',
+        protocol: tuple.protocol || 'udp'
+      });
+    } catch (_) {}
+  };
+  transport.on('iceselectedtuplechange', onTupleChange);
+  // On first ICE-connected, the tuple is attached to the transport.
+  transport.on('icestatechange', (state) => {
+    if (state === 'connected' || state === 'completed') {
+      onTupleChange(transport.iceSelectedTuple);
+    }
+  });
+}
 
 
 class TransportManager extends EventEmitter {
   constructor(router, config = {}) {
     super();
     this.router = router;
+    // Pull nested webRtcTransport options (legacy path) + top-level webRtcServer
+    // (preferred path) into a flat config. Transport creation reads whichever
+    // one is set.
+    const nested = config.webRtcTransport || {};
     this.config = {
-      maxIncomingBitrate: config.maxIncomingBitrate || 1500000,
-      initialAvailableOutgoingBitrate: config.initialAvailableOutgoingBitrate || 1000000,
-      minimumAvailableOutgoingBitrate: config.minimumAvailableOutgoingBitrate || 600000,
-      listenIps: config.listenIps || [
-        {
-          ip: '0.0.0.0',
-          announcedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1'
-        }
+      maxIncomingBitrate: config.maxIncomingBitrate || nested.maxIncomingBitrate || 1500000,
+      initialAvailableOutgoingBitrate: config.initialAvailableOutgoingBitrate || nested.initialAvailableOutgoingBitrate || 1000000,
+      minimumAvailableOutgoingBitrate: config.minimumAvailableOutgoingBitrate || nested.minimumAvailableOutgoingBitrate || 600000,
+      listenIps: config.listenIps || nested.listenIps || [
+        { ip: '0.0.0.0', announcedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1' },
       ],
-      enableUdp: true,
-      enableTcp: true,
-      preferUdp: true,
-      ...config
+      enableUdp: nested.enableUdp !== undefined ? nested.enableUdp : true,
+      enableTcp: nested.enableTcp !== undefined ? nested.enableTcp : true,
+      preferUdp: nested.preferUdp !== undefined ? nested.preferUdp : true,
+      webRtcServer: config.webRtcServer || null,
+      ...config,
     };
 
-    // Pull iceServers out of either the flat config or the nested webRtcTransport
-    // block (see src/app.js initializeMediaSoup where the full mediasoup config
-    // object is handed in). Used by createProducer/ConsumerTransport below so
-    // clients behind symmetric NAT can relay through coturn.
-    const nested = config.webRtcTransport || {};
+    // iceServers: optional TURN/STUN config. Surfaced to clients in transport
+    // params / SDP so peers behind symmetric NAT can relay through coturn.
     this.iceServers = config.iceServers || nested.iceServers || null;
 
     this.transports = new Map();
@@ -50,13 +94,17 @@ class TransportManager extends EventEmitter {
   async createProducerTransport(options = {}) {
     try {
       const transportOptions = {
-        listenIps: this.config.listenIps,
         enableUdp: this.config.enableUdp,
         enableTcp: this.config.enableTcp,
         preferUdp: this.config.preferUdp,
         initialAvailableOutgoingBitrate: this.config.initialAvailableOutgoingBitrate,
         ...options
       };
+      // Prefer a shared WebRtcServer (pinned ports) so all transports can be
+      // reached through a single kubectl port-forward. Falls back to per-transport
+      // listenIps if no server was provided (legacy path, non-k8s deploys).
+      if (this.config.webRtcServer) transportOptions.webRtcServer = this.config.webRtcServer;
+      else                           transportOptions.listenIps   = this.config.listenIps;
       if (this.iceServers) transportOptions.iceServers = this.iceServers;
       const transport = await this.router.createWebRtcTransport(transportOptions);
 
@@ -76,6 +124,7 @@ class TransportManager extends EventEmitter {
         roomId: options.roomId,
         participantId: options.participantId
       });
+      _attachWebRtcMetrics(transport);
 
       console.log(`🚛 Producer transport created: ${transport.id}`);
       this.emit('transportCreated', {
@@ -105,13 +154,17 @@ class TransportManager extends EventEmitter {
   async createConsumerTransport(options = {}) {
     try {
       const transportOptions = {
-        listenIps: this.config.listenIps,
         enableUdp: this.config.enableUdp,
         enableTcp: this.config.enableTcp,
         preferUdp: this.config.preferUdp,
         initialAvailableOutgoingBitrate: this.config.initialAvailableOutgoingBitrate,
         ...options
       };
+      // Prefer a shared WebRtcServer (pinned ports) so all transports can be
+      // reached through a single kubectl port-forward. Falls back to per-transport
+      // listenIps if no server was provided (legacy path, non-k8s deploys).
+      if (this.config.webRtcServer) transportOptions.webRtcServer = this.config.webRtcServer;
+      else                           transportOptions.listenIps   = this.config.listenIps;
       if (this.iceServers) transportOptions.iceServers = this.iceServers;
       const transport = await this.router.createWebRtcTransport(transportOptions);
 
@@ -131,6 +184,7 @@ class TransportManager extends EventEmitter {
         roomId: options.roomId,
         participantId: options.participantId
       });
+      _attachWebRtcMetrics(transport);
 
       console.log(`🚛 Consumer transport created: ${transport.id}`);
       this.emit('transportCreated', {

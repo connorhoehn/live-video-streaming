@@ -246,18 +246,34 @@ function buildAnswer({ transport, producers, parsedOffer }) {
       rtcp: { port: 9, netType: 'IN', ipVer: 4, address: '0.0.0.0' },
       iceUfrag: iceParameters.usernameFragment,
       icePwd: iceParameters.password,
-      candidates: iceCandidates.map(c => ({
-        foundation: c.foundation,
-        component: c.component || 1,
-        transport: c.protocol,
-        priority: c.priority,
-        ip: c.ip,
-        port: c.port,
-        type: c.type,
-        // generation: 0,
-      })),
+      candidates: iceCandidates.map((c, idx) => {
+        const cand = {
+          // Numeric foundation — Chrome's ICE agent has historical trouble with
+          // alphabetic foundations like "udpcandidate" and may silently drop them.
+          foundation: String(idx + 1),
+          component: c.component || 1,
+          transport: c.protocol,
+          priority: c.priority,
+          ip: c.ip,
+          port: c.port,
+          type: c.type,
+        };
+        // TCP candidates MUST include tcptype (RFC 6544). sdp-transform's key
+        // is lowercase 'tcptype' (not camelCase). mediasoup exposes it as
+        // c.tcpType on the input side; we default to 'passive' for host.
+        if (c.protocol === 'tcp') cand.tcptype = c.tcpType || 'passive';
+        return cand;
+      }),
       endOfCandidates: 'end-of-candidates',
-      fingerprint: { type: dtlsParameters.fingerprints[0].algorithm, hash: dtlsParameters.fingerprints[0].value },
+      fingerprint: (() => {
+        // Chrome rejects SHA-1 DTLS fingerprints (deprecated since ~Chrome 80).
+        // mediasoup exposes multiple algorithms; pick the strongest available so
+        // the browser can validate the peer cert. Priority: sha-512 > sha-384 > sha-256 > sha-1.
+        const fps = dtlsParameters.fingerprints || [];
+        const priority = ['sha-512', 'sha-384', 'sha-256', 'sha-224', 'sha-1'];
+        const chosen = priority.map(p => fps.find(f => f.algorithm === p)).find(Boolean) || fps[0];
+        return { type: chosen.algorithm, hash: chosen.value };
+      })(),
       setup: dtlsParameters.role === 'client' ? 'active' : 'passive',
       mid: producer.rtpParameters.mid,
       direction: 'recvonly',

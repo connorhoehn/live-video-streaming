@@ -28,6 +28,7 @@ run hls            validate-hls.sh
 run llhls          validate-llhls.sh
 run abr            validate-abr.sh
 run recording      validate-recording.sh
+run full-lifecycle validate-full-lifecycle.sh
 run chaos          validate-chaos.sh
 
 echo

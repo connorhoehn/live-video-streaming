@@ -70,17 +70,26 @@ kubectl -n "$NS" exec "$TESTER" -- curl -sS -X POST "http://$SFU0_IP:3001/api/te
   -d "{\"producerId\":\"$PRODUCER_ID\",\"roomId\":\"$ARN\",\"participantId\":\"$PARTICIPANT_ID\"}" || true
 
 echo
-echo "=== 6. wait up to 40s for tick-loop to stopRecording + finalize MP4 ==="
-# delay_moov writes data progressively; file size > 0 only means ffmpeg started,
-# not that it finished. We wait for the file size to STABILIZE (same value twice)
-# and for record.json to appear, which _persistRecord writes after ffmpeg exits.
+echo "=== 6. wait up to 60s for tick-loop to stopRecording + finalize MP4 ==="
+# Wait for record.json (written by _persistRecord after ffmpeg exits and uploads complete).
+# File-size stabilization alone is not enough because record.json is written after upload.
 PREV_S=0
-for w in $(seq 1 20); do
+for w in $(seq 1 30); do
   sleep 2
   S=$(kubectl -n "$NS" exec "$SFU0" -- /bin/sh -c "stat -c '%s' /tmp/recordings/$ARN_SAFE/*/recording_*.mp4 2>/dev/null | head -1" || echo 0)
   REC_JSON=$(kubectl -n "$NS" exec "$SFU0" -- /bin/sh -c "ls /tmp/recordings/$ARN_SAFE/*/record.json 2>/dev/null | head -1" || true)
   [ -n "$REC_JSON" ] && break
-  [ "${S:-0}" -gt 0 ] && [ "${S:-0}" -eq "${PREV_S:-0}" ] && break
+  [ "${S:-0}" -gt 0 ] && [ "${S:-0}" -eq "${PREV_S:-0}" ] && {
+    echo "  file size stable at ${S}B, waiting for record.json..."
+    # File done but record.json not yet — give stopRecording up to 16s more.
+    for extra in $(seq 1 8); do
+      sleep 2
+      REC_JSON=$(kubectl -n "$NS" exec "$SFU0" -- /bin/sh -c "ls /tmp/recordings/$ARN_SAFE/*/record.json 2>/dev/null | head -1" || true)
+      [ -n "$REC_JSON" ] && break
+      echo "  +${extra}x2s waiting for record.json"
+    done
+    break
+  }
   PREV_S="${S:-0}"
   echo "  wait $((w*2))s: file size=$S"
 done
@@ -99,7 +108,12 @@ RECORDINGS=$(kubectl -n "$NS" exec "$TESTER" -- curl -sS "http://$SFU0_IP:3001/a
 echo "$RECORDINGS" | jq . || echo "$RECORDINGS"
 REC_COUNT=$(echo "$RECORDINGS" | jq 'length' 2>/dev/null || echo 0)
 if [ "${REC_COUNT:-0}" -lt 1 ]; then
-  echo "WARN: recordings list API returned 0 entries (record.json may not be written yet)"
+  if [ -n "$REC_JSON" ]; then
+    echo "WARN: recordings list API returned 0 entries but record.json exists (Redis lag or not connected)"
+  else
+    echo "FAIL: recordings list API returned 0 entries and no record.json found"
+    exit 1
+  fi
 fi
 
 echo

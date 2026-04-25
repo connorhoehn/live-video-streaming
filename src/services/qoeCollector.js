@@ -1,12 +1,16 @@
 // Per-stream QoE collector.
 // Periodically polls mediasoup producer/consumer getStats() and aggregates
-// into in-memory maps. Exposes JSON getters and a Prometheus text formatter.
+// into in-memory maps. Exposes JSON getters (for /api/qoe/streams) and
+// pushes the same samples into the central prom-client Registry so the
+// /api/metrics endpoint and Grafana dashboards see fresh values.
 //
 // mediasoup getStats() returns an array of stat entries (one per layer/ssrc
 // for video). We pick the most recent entry (max timestamp) as the canonical
 // per-stream sample, and sum packets/bytes across entries where it makes sense.
 
-const PROM_CONTENT_TYPE = 'text/plain; version=0.0.4; charset=utf-8';
+const metrics = require('../observability/metrics');
+
+const PROM_CONTENT_TYPE = metrics.contentType;
 
 class QoeCollector {
   constructor({ nodeId } = {}) {
@@ -23,6 +27,17 @@ class QoeCollector {
     };
     this._timer = null;
     this._running = false;
+    // Track which per-stream label sets are currently live so we can remove
+    // them from prom-client when the stream ends (otherwise the registry
+    // would grow unbounded across session churn).
+    this._liveStreamLabels = new Set();
+    this._livePipeLabels = new Set();
+    // Track bytes previously reported per pipe stream to compute deltas for
+    // the monotonic sfu_mesh_pipe_bytes_total counter.
+    this._pipeBytesSeen = new Map(); // pipedProducerId -> { remoteNode, bytes }
+    // Same idea for outbound — tracks bytes sent per pipe transport toward
+    // a specific remote node.
+    this._pipeOutBytesSeen = new Map(); // pipeTransportId -> { remoteNode, bytes }
   }
 
   start({ transportManager, meshPipeManager, intervalMs = 5000 }) {
@@ -64,12 +79,18 @@ class QoeCollector {
       let totalProducers = 0;
       let totalConsumers = 0;
       let totalBitrate = 0;
+      let producerTransports = 0;
+      let consumerTransports = 0;
+      let plainRecordingTransports = 0;
 
       const tm = this.transportManager;
       if (tm && tm.transports) {
         for (const [, info] of tm.transports.entries()) {
           const t = info.transport;
           if (!t || t.closed || !t.appData) continue;
+          if (info.type === 'producer') producerTransports++;
+          else if (info.type === 'consumer') consumerTransports++;
+          else if (info.type === 'plain-recording') plainRecordingTransports++;
 
           if (t.appData.producers) {
             for (const [, producer] of t.appData.producers.entries()) {
@@ -140,16 +161,68 @@ class QoeCollector {
           });
           pipeSeen.add(pipedProducerId);
           totalPipedProducers++;
-          if (sample) totalBitrate += sample.bitrate || 0;
+          if (sample) {
+            totalBitrate += sample.bitrate || 0;
+            // Delta-accumulate mesh pipe bytes (counter).
+            const prev = this._pipeBytesSeen.get(pipedProducerId);
+            const prevBytes = prev ? prev.bytes : 0;
+            const delta = Math.max(0, (sample.byteCount || 0) - prevBytes);
+            if (delta > 0) {
+              metrics.incMeshBytes({
+                direction: 'in',
+                remote_node: meta.sourceNodeId || 'unknown',
+                bytes: delta
+              });
+            }
+            this._pipeBytesSeen.set(pipedProducerId, {
+              remoteNode: meta.sourceNodeId || 'unknown',
+              bytes: sample.byteCount || 0
+            });
+          }
         }
       }
 
-      // Evict gone streams.
+      // Sample outbound bytes on pipe transports for each remote peer.
+      if (tm && tm.pipeTransports) {
+        const seenPipeTransports = new Set();
+        for (const [ptId, pinfo] of tm.pipeTransports.entries()) {
+          const pt = pinfo.transport;
+          if (!pt || pt.closed) continue;
+          seenPipeTransports.add(ptId);
+          try {
+            const arr = await pt.getStats();
+            const latest = Array.isArray(arr) && arr.length > 0 ? arr[arr.length - 1] : null;
+            if (!latest) continue;
+            const sent = latest.bytesSent || 0;
+            const remote = pinfo.destinationNode || pinfo.sourceNode || 'unknown';
+            const prev = this._pipeOutBytesSeen.get(ptId);
+            const prevBytes = prev ? prev.bytes : 0;
+            const delta = Math.max(0, sent - prevBytes);
+            if (delta > 0) {
+              metrics.incMeshBytes({ direction: 'out', remote_node: remote, bytes: delta });
+            }
+            this._pipeOutBytesSeen.set(ptId, { remoteNode: remote, bytes: sent });
+          } catch (_) { /* ignore */ }
+        }
+        // Evict closed pipe transports from our tracking map.
+        for (const k of [...this._pipeOutBytesSeen.keys()]) {
+          if (!seenPipeTransports.has(k)) this._pipeOutBytesSeen.delete(k);
+        }
+      }
+
+      // Evict gone streams from both in-memory maps and the prom-client registry.
       for (const id of [...this.streamStats.keys()]) {
-        if (!seen.has(id)) this.streamStats.delete(id);
+        if (!seen.has(id)) {
+          this._removeStreamLabels(id);
+          this.streamStats.delete(id);
+        }
       }
       for (const id of [...this.pipeStats.keys()]) {
-        if (!pipeSeen.has(id)) this.pipeStats.delete(id);
+        if (!pipeSeen.has(id)) {
+          this._removePipeLabels(id);
+          this.pipeStats.delete(id);
+          this._pipeBytesSeen.delete(id);
+        }
       }
 
       this.nodeStats = {
@@ -160,6 +233,14 @@ class QoeCollector {
         totalBitrateBps: totalBitrate,
         lastUpdated: Date.now()
       };
+
+      // Push current state into the prom-client registry.
+      this._publish(totalBitrate, {
+        producerTransports,
+        consumerTransports,
+        pipeTransports: tm && tm.pipeTransports ? tm.pipeTransports.size : 0,
+        plainRecordingTransports
+      });
     } finally {
       this._running = false;
     }
@@ -195,101 +276,80 @@ class QoeCollector {
     }
   }
 
+  // -------- prom-client publishing --------
+
+  _publish(totalBitrate, transportCounts) {
+    const nodeId = this.nodeId;
+    const g = metrics.gauges;
+
+    g.localProducers.labels(nodeId).set(this.nodeStats.totalProducers);
+    g.localConsumers.labels(nodeId).set(this.nodeStats.totalConsumers);
+    g.pipeCount.labels(nodeId).set(this.nodeStats.totalPipeTransports);
+    g.pipedProducers.labels(nodeId).set(this.nodeStats.totalPipedProducers);
+    g.nodeTotalBitrate.labels(nodeId).set(totalBitrate);
+
+    for (const [id, s] of this.streamStats.entries()) {
+      const lbls = {
+        producer_id: id,
+        kind: s.kind || 'unknown',
+        role: s.role || 'unknown',
+        node_id: nodeId
+      };
+      const key = `${id}|${lbls.kind}|${lbls.role}`;
+      this._liveStreamLabels.add(key);
+      g.streamBitrate.set(lbls, s.bitrate || 0);
+      g.streamPacketsLost.set(lbls, s.packetsLost || 0);
+      g.streamPackets.set(lbls, s.packetCount || 0);
+      g.streamBytes.set(lbls, s.byteCount || 0);
+      g.streamJitter.set(lbls, s.jitter || 0);
+      g.streamRtt.set(lbls, s.roundTripTime || 0);
+    }
+
+    for (const [id, s] of this.pipeStats.entries()) {
+      const lbls = {
+        producer_id: id,
+        kind: s.kind || 'unknown',
+        remote_node: s.remoteNode || 'unknown',
+        node_id: nodeId
+      };
+      const key = `${id}|${lbls.kind}|${lbls.remote_node}`;
+      this._livePipeLabels.add(key);
+      g.pipeStreamBitrate.set(lbls, s.bitrate || 0);
+      g.pipeStreamPacketsLost.set(lbls, s.packetsLost || 0);
+    }
+
+    // Active transports breakdown.
+    metrics.setActiveTransports({
+      producer: transportCounts.producerTransports,
+      consumer: transportCounts.consumerTransports,
+      pipe: transportCounts.pipeTransports,
+      plainRecording: transportCounts.plainRecordingTransports
+    });
+  }
+
+  _removeStreamLabels(id) {
+    const g = metrics.gauges;
+    // We don't remember the full label tuple, so match by producer_id only —
+    // prom-client supports partial remove-by-label.
+    try { g.streamBitrate.remove({ producer_id: id }); } catch (_) {}
+    try { g.streamPacketsLost.remove({ producer_id: id }); } catch (_) {}
+    try { g.streamPackets.remove({ producer_id: id }); } catch (_) {}
+    try { g.streamBytes.remove({ producer_id: id }); } catch (_) {}
+    try { g.streamJitter.remove({ producer_id: id }); } catch (_) {}
+    try { g.streamRtt.remove({ producer_id: id }); } catch (_) {}
+  }
+
+  _removePipeLabels(id) {
+    const g = metrics.gauges;
+    try { g.pipeStreamBitrate.remove({ producer_id: id }); } catch (_) {}
+    try { g.pipeStreamPacketsLost.remove({ producer_id: id }); } catch (_) {}
+  }
+
   // -------- Prometheus formatter --------
+  // Serves the full prom-client registry — supersedes hand-written text.
 
-  formatPrometheus() {
-    const lines = [];
-    const nodeId = this._escape(this.nodeId);
-
-    lines.push('# HELP sfu_local_producers Number of active local producers');
-    lines.push('# TYPE sfu_local_producers gauge');
-    lines.push(`sfu_local_producers{node_id="${nodeId}"} ${this.nodeStats.totalProducers}`);
-
-    lines.push('# HELP sfu_local_consumers Number of active local consumers');
-    lines.push('# TYPE sfu_local_consumers gauge');
-    lines.push(`sfu_local_consumers{node_id="${nodeId}"} ${this.nodeStats.totalConsumers}`);
-
-    lines.push('# HELP sfu_pipe_count Number of mesh pipe transports');
-    lines.push('# TYPE sfu_pipe_count gauge');
-    lines.push(`sfu_pipe_count{node_id="${nodeId}"} ${this.nodeStats.totalPipeTransports}`);
-
-    lines.push('# HELP sfu_piped_producers Number of producers piped in from remote nodes');
-    lines.push('# TYPE sfu_piped_producers gauge');
-    lines.push(`sfu_piped_producers{node_id="${nodeId}"} ${this.nodeStats.totalPipedProducers}`);
-
-    lines.push('# HELP sfu_node_total_bitrate_bps Sum of per-stream bitrate on this node');
-    lines.push('# TYPE sfu_node_total_bitrate_bps gauge');
-    lines.push(`sfu_node_total_bitrate_bps{node_id="${nodeId}"} ${this.nodeStats.totalBitrateBps}`);
-
-    // Per-stream gauges.
-    lines.push('# HELP sfu_stream_bitrate_bps Per-stream bitrate (bits per second)');
-    lines.push('# TYPE sfu_stream_bitrate_bps gauge');
-    for (const [id, s] of this.streamStats.entries()) {
-      lines.push(`sfu_stream_bitrate_bps${this._labels(id, s, nodeId)} ${s.bitrate || 0}`);
-    }
-
-    lines.push('# HELP sfu_stream_packets_lost_total Per-stream cumulative lost packets');
-    lines.push('# TYPE sfu_stream_packets_lost_total counter');
-    for (const [id, s] of this.streamStats.entries()) {
-      lines.push(`sfu_stream_packets_lost_total${this._labels(id, s, nodeId)} ${s.packetsLost || 0}`);
-    }
-
-    lines.push('# HELP sfu_stream_packets_total Per-stream cumulative packet count');
-    lines.push('# TYPE sfu_stream_packets_total counter');
-    for (const [id, s] of this.streamStats.entries()) {
-      lines.push(`sfu_stream_packets_total${this._labels(id, s, nodeId)} ${s.packetCount || 0}`);
-    }
-
-    lines.push('# HELP sfu_stream_bytes_total Per-stream cumulative byte count');
-    lines.push('# TYPE sfu_stream_bytes_total counter');
-    for (const [id, s] of this.streamStats.entries()) {
-      lines.push(`sfu_stream_bytes_total${this._labels(id, s, nodeId)} ${s.byteCount || 0}`);
-    }
-
-    lines.push('# HELP sfu_stream_jitter_seconds Per-stream jitter in seconds');
-    lines.push('# TYPE sfu_stream_jitter_seconds gauge');
-    for (const [id, s] of this.streamStats.entries()) {
-      lines.push(`sfu_stream_jitter_seconds${this._labels(id, s, nodeId)} ${s.jitter || 0}`);
-    }
-
-    lines.push('# HELP sfu_stream_rtt_seconds Per-stream round-trip time in seconds');
-    lines.push('# TYPE sfu_stream_rtt_seconds gauge');
-    for (const [id, s] of this.streamStats.entries()) {
-      lines.push(`sfu_stream_rtt_seconds${this._labels(id, s, nodeId)} ${s.roundTripTime || 0}`);
-    }
-
-    // Mesh pipe per-stream metrics.
-    lines.push('# HELP sfu_pipe_stream_bitrate_bps Per-piped-stream bitrate');
-    lines.push('# TYPE sfu_pipe_stream_bitrate_bps gauge');
-    for (const [id, s] of this.pipeStats.entries()) {
-      lines.push(`sfu_pipe_stream_bitrate_bps${this._pipeLabels(id, s, nodeId)} ${s.bitrate || 0}`);
-    }
-
-    lines.push('# HELP sfu_pipe_stream_packets_lost_total Per-piped-stream packets lost');
-    lines.push('# TYPE sfu_pipe_stream_packets_lost_total counter');
-    for (const [id, s] of this.pipeStats.entries()) {
-      lines.push(`sfu_pipe_stream_packets_lost_total${this._pipeLabels(id, s, nodeId)} ${s.packetsLost || 0}`);
-    }
-
-    return lines.join('\n') + '\n';
-  }
-
-  _labels(id, s, nodeId) {
-    const pid = this._escape(id);
-    const kind = this._escape(s.kind || 'unknown');
-    const role = this._escape(s.role || 'unknown');
-    return `{producer_id="${pid}",kind="${kind}",role="${role}",node_id="${nodeId}"}`;
-  }
-
-  _pipeLabels(id, s, nodeId) {
-    const pid = this._escape(id);
-    const kind = this._escape(s.kind || 'unknown');
-    const remote = this._escape(s.remoteNode || 'unknown');
-    return `{producer_id="${pid}",kind="${kind}",remote_node="${remote}",node_id="${nodeId}"}`;
-  }
-
-  _escape(v) {
-    return String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+  async formatPrometheus() {
+    return metrics.register.metrics();
   }
 }
 

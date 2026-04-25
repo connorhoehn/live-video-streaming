@@ -7,8 +7,7 @@
 //   list(prefix)                           -> AsyncIterable<{ key, size, mtime }>
 //
 // Backend selection comes from `config.destination`:
-//   'local' | 's3' | 'gcs' | 'azure'
-// `gcs` and `azure` are stubs — they log and throw on use.
+//   'local' | 's3'
 
 const fs = require('fs');
 const path = require('path');
@@ -164,30 +163,6 @@ class S3Backend {
   }
 }
 
-class GcsBackend {
-  constructor() {
-    console.warn('[storage] GcsBackend not implemented');
-  }
-  _nope() { throw new Error('GcsBackend not implemented'); }
-  async putStream() { this._nope(); }
-  async putFile() { this._nope(); }
-  getReadStream() { this._nope(); }
-  async delete() { this._nope(); }
-  async *list() { this._nope(); }
-}
-
-class AzureBackend {
-  constructor() {
-    console.warn('[storage] AzureBackend not implemented');
-  }
-  _nope() { throw new Error('AzureBackend not implemented'); }
-  async putStream() { this._nope(); }
-  async putFile() { this._nope(); }
-  getReadStream() { this._nope(); }
-  async delete() { this._nope(); }
-  async *list() { this._nope(); }
-}
-
 function createBackend(config = {}) {
   const dest = config.destination || 'local';
   switch (dest) {
@@ -195,13 +170,9 @@ function createBackend(config = {}) {
       return new LocalBackend({ outputDir: config.outputDir || '/tmp/recordings' });
     case 's3':
       return new S3Backend({ s3: config.s3 || {} });
-    case 'gcs':
-      return new GcsBackend({ gcs: config.gcs || {} });
-    case 'azure':
-      return new AzureBackend({ azure: config.azure || {} });
     default:
-      throw new Error(`unknown storage destination: ${dest}`);
+      throw new Error(`unsupported storage destination: ${dest} (supported: local, s3)`);
   }
 }
 
-module.exports = { createBackend, LocalBackend, S3Backend, GcsBackend, AzureBackend };
+module.exports = { createBackend, LocalBackend, S3Backend };

@@ -1,10 +1,51 @@
 allow_k8s_contexts('colima')
 
+# Pinned Tilt UI port so this project doesn't collide with other local Tilt
+# projects on the default 10350. Override with `tilt up --port=NNNN`.
+#
+#   Tilt UI    → http://localhost:10380
+#   Admin UI   → http://localhost:3901/admin/        (legacy vanilla pages)
+#   React UI   → http://localhost:5173/ui/           (DEV — Vite HMR, fast iteration)
+#              → http://localhost:3901/ui/           (PROD-style — served from SFU pod)
+#   SFU API    → http://localhost:3901/api/
+#   ICE-TCP    → localhost:40001 (direct to sfu-0, no TURN)
+#   Coordinator→ http://localhost:4000
+#   Grafana    → http://localhost:3000
+#   Prom       → http://localhost:9090
+#   Redis      → localhost:6377
+#
+# React SPA (ui/) — two modes:
+#   1. Dev: `ui-dev` local_resource runs `npm run dev` at :5173. Vite proxies
+#      /api and /admin to localhost:3901 so the SPA talks to the real SFU pod.
+#      HMR works for .tsx/.ts edits — no Docker rebuild.
+#   2. Prod-style: the Dockerfile's ui-build stage runs `npm run build` and
+#      copies dist/ into /app/public/ui. The SFU's express server mounts it at
+#      /ui/* (see src/app.js). This is what production runs and what `tilt up`
+#      bakes into the SFU image.
+update_settings(max_parallel_updates=4)
+
+# ---------------------------------------------------------------------------
+# Image builds — live_update syncs src/ and public/ into running pods. On
+# code change, Tilt copies the file then restarts the container so Node
+# re-evaluates the require cache. Dockerfile / package.json changes fall back
+# to a full image rebuild.
+# ---------------------------------------------------------------------------
 docker_build(
     'live-streaming/sfu',
     '.',
     dockerfile='Dockerfile',
-    ignore=['node_modules', '.git', '*.log', 'k8s'],
+    # NOTE: 'ui' is intentionally NOT ignored — the Dockerfile's ui-build
+    # stage needs ui/package*.json + ui/src to produce dist/. We do skip
+    # ui/node_modules and ui/dist so a local `npm install` or stale build
+    # output doesn't bloat the build context.
+    ignore=['node_modules', '.git', '*.log', 'k8s', '.claude',
+            'ui/node_modules', 'ui/dist'],
+    live_update=[
+        fall_back_on(['Dockerfile', 'package.json', 'package-lock.json']),
+        sync('./src', '/app/src'),
+        sync('./public', '/app/public'),
+        restart_container(),
+    ],
 )
 
 docker_build(
@@ -21,55 +62,103 @@ docker_build(
     only=['Dockerfile.wcli', 'wcli'],
 )
 
+# ---------------------------------------------------------------------------
+# K8s manifests (order matters only for cross-refs like dtls-cert → sfu)
+#
+# NOTE: kustomize overlays live at k8s/base/ + k8s/overlays/{local,ec2}/.
+# The local overlay reproduces exactly what the flat files below do. To
+# switch, replace this k8s_yaml([...]) call with:
+#
+#     k8s_yaml(kustomize('k8s/overlays/local'))
+#
+# See k8s/README.md for the environment matrix and EC2 deployment notes.
+# ---------------------------------------------------------------------------
 k8s_yaml([
     'k8s/namespace.yaml',
     'k8s/redis.yaml',
     'k8s/coturn.yaml',
     'k8s/coordinator.yaml',
+    'k8s/dtls-cert.yaml',   # Secret — referenced by sfu.yaml
     'k8s/sfu.yaml',
     'k8s/sfu-hpa.yaml',
     'k8s/tester.yaml',
     'k8s/wcli.yaml',
     'k8s/prometheus.yaml',
     'k8s/grafana.yaml',
-    # cert-manager.yaml is intentionally NOT here — it's a one-off install via
-    # the install-cert-manager local_resource below. Tilt would otherwise
-    # re-apply the bundled CRDs on every sync.
+    # cert-manager.yaml is NOT here — it's a one-off install via the
+    # install-cert-manager local_resource below.
     'k8s/cert-issuer.yaml',
     'k8s/ingress.yaml',
 ])
 
-k8s_resource('redis', port_forwards='6377:6379', labels=['infra'])
-k8s_resource('coturn', resource_deps=[], labels=['infra'])
-k8s_resource(
-    'coordinator',
+# ---------------------------------------------------------------------------
+# Infra port-forwards
+# ---------------------------------------------------------------------------
+k8s_resource('redis',    port_forwards='6377:6379',  labels=['infra'])
+k8s_resource('coturn',                                labels=['infra'])   # no pf — local dev uses direct ICE-TCP
+k8s_resource('coordinator',
     port_forwards=['4000:4000', '2020:2020'],
     resource_deps=['redis'],
-    labels=['app'],
-)
-k8s_resource(
-    'sfu',
-    port_forwards=['3001:3001'],
+    labels=['app'])
+
+# ---------------------------------------------------------------------------
+# SFU: do NOT use Tilt's built-in port_forwards for the SFU StatefulSet.
+# Tilt routes those via the Service, which round-robins across the 3 replicas —
+# and our ICE-TCP 40001 candidate is announced as 127.0.0.1:40001 on ONE pod,
+# so HTTP and TCP must target the SAME pod. We pin to pod/sfu-0 via a
+# local_resource that runs `kubectl port-forward pod/sfu-0` directly.
+# ---------------------------------------------------------------------------
+k8s_resource('sfu',
     resource_deps=['coordinator'],
+    labels=['app'])
+k8s_resource('tester', resource_deps=['sfu'], labels=['app'])
+k8s_resource('wcli',   resource_deps=['sfu'], labels=['app'])
+
+# ---------------------------------------------------------------------------
+# React SPA dev-server (Vite, HMR). Independent of the cluster — open
+# http://localhost:5173/ui/ for the fast-iteration path. Vite proxies /api
+# and /admin to localhost:3901, so this depends on sfu-port-forwards being
+# up if you want API calls to work, but the dev-server itself can boot
+# without the cluster (you'll just see fetch errors until the SFU is ready).
+# ---------------------------------------------------------------------------
+local_resource(
+    'ui-dev',
+    serve_cmd='cd ui && npm install --no-audit --no-fund && npm run dev',
+    serve_dir='.',
+    links=['http://localhost:5173/ui/'],
+    labels=['app'],
+    allow_parallel=True,
+)
+
+local_resource(
+    'sfu-port-forwards',
+    # `until` waits for sfu-0 to be Ready, then starts both forwards in the
+    # foreground (Tilt stops them on shutdown). Both target the SAME pod so
+    # HTTP and ICE-TCP can't diverge — the root cause of the mismatched-pod
+    # bugs we kept hitting.
+    serve_cmd='''
+      until kubectl -n live-streaming get pod sfu-0 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null | grep -q True; do
+        sleep 1
+      done
+      echo "sfu-0 Ready, starting forwards"
+      (kubectl port-forward -n live-streaming pod/sfu-0 3901:3001  2>&1 | sed 's/^/[http] /' ) &
+      (kubectl port-forward -n live-streaming pod/sfu-0 40001:40001 2>&1 | sed 's/^/[tcp]  /' ) &
+      wait
+    ''',
+    resource_deps=['sfu'],
+    links=['http://localhost:3901/admin/'],
     labels=['app'],
 )
 
-k8s_resource('tester', resource_deps=['sfu'], labels=['app'])
-k8s_resource('wcli', resource_deps=['sfu'], labels=['app'])
+# ---------------------------------------------------------------------------
+# Observability
+# ---------------------------------------------------------------------------
+k8s_resource('prometheus', port_forwards=['9090:9090'], resource_deps=['sfu'], labels=['observability'])
+k8s_resource('grafana',    port_forwards=['3000:3000'], resource_deps=['prometheus'], labels=['observability'])
 
-k8s_resource(
-    'prometheus',
-    port_forwards=['9090:9090'],
-    resource_deps=['sfu'],
-    labels=['observability'],
-)
-k8s_resource(
-    'grafana',
-    port_forwards=['3000:3000'],
-    resource_deps=['prometheus'],
-    labels=['observability'],
-)
-
+# ---------------------------------------------------------------------------
+# One-off / manual triggers
+# ---------------------------------------------------------------------------
 local_resource(
     'install-cert-manager',
     cmd='kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.14.5/cert-manager.yaml',
@@ -79,31 +168,14 @@ local_resource(
 )
 
 local_resource(
-    'validate-fanout',
-    cmd='./scripts/validate-fanout.sh',
-    resource_deps=['sfu'],
+    'doctor',
+    cmd='./hack/doctor.sh',
     auto_init=False,
     trigger_mode=TRIGGER_MODE_MANUAL,
     labels=['validate'],
 )
 
-local_resource(
-    'validate-dataplane',
-    cmd='./scripts/validate-dataplane.sh',
-    resource_deps=['sfu', 'tester'],
-    auto_init=False,
-    trigger_mode=TRIGGER_MODE_MANUAL,
-    labels=['validate'],
-)
-
-# Phase D5 — flips HLS_ABR_ENABLED on sfu-0, pushes a test stream, asserts
-# master.m3u8 has 3 #EXT-X-STREAM-INF entries + per-rendition playlists/segments.
-# Manual trigger: ABR transcode is CPU-heavy and not needed for most dev work.
-local_resource(
-    'validate-abr',
-    cmd='./scripts/validate-abr.sh',
-    resource_deps=['sfu', 'tester'],
-    auto_init=False,
-    trigger_mode=TRIGGER_MODE_MANUAL,
-    labels=['validate'],
-)
+local_resource('validate-fanout',    cmd='./scripts/validate-fanout.sh',    resource_deps=['sfu'],           auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
+local_resource('validate-dataplane', cmd='./scripts/validate-dataplane.sh', resource_deps=['sfu', 'tester'], auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
+local_resource('validate-abr',       cmd='./scripts/validate-abr.sh',       resource_deps=['sfu', 'tester'], auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
+local_resource('validate-recording', cmd='./scripts/validate-recording.sh', resource_deps=['sfu', 'tester'], auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
