@@ -98,6 +98,22 @@ function buildCoordination(deps) {
     return deps.channelOwnership.refresh(arn);
   }
 
+  // Fencing helpers — writers stamp currentEpoch on persisted state, readers
+  // call validateEpoch to detect stale-leader writes (TD-6 / split-brain).
+  async function currentEpoch(arn) {
+    if (!deps.channelOwnership || typeof deps.channelOwnership.currentEpoch !== 'function') {
+      throw new NotWiredError('currentEpoch', 'channelOwnership.currentEpoch');
+    }
+    return deps.channelOwnership.currentEpoch(arn);
+  }
+
+  async function validateEpoch(arn, presentedEpoch) {
+    if (!deps.channelOwnership || typeof deps.channelOwnership.validateEpoch !== 'function') {
+      throw new NotWiredError('validateEpoch', 'channelOwnership.validateEpoch');
+    }
+    return deps.channelOwnership.validateEpoch(arn, presentedEpoch);
+  }
+
   // ── Recording owner lookup ────────────────────────────────────────────────
   // Today: helper that lives in src/handlers/api/index.js. The façade method
   // delegates to whatever the app wires up (deps.findRecordingOwner) so we
@@ -151,6 +167,8 @@ function buildCoordination(deps) {
     releaseChannel,
     routeChannel,
     refreshChannel,
+    currentEpoch,
+    validateEpoch,
     findRecordingOwner,
     cleanup,
     isConnected

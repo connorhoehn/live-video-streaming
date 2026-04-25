@@ -346,6 +346,7 @@ class Application {
       roomManager: this.dependencies.roomManager,
       meshPipeManager: this.dependencies.meshPipeManager,
       webhookDispatcher: this.dependencies.webhookDispatcher,
+      coordination: this.dependencies.coordination,    // TD-6 epoch stamp source
       outputDir: this.dependencies.recordingDir
     });
     this.dependencies.recordingManager.startTickLoop(

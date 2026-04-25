@@ -1,11 +1,22 @@
 /**
- * ChannelOwnership — Redis-backed ARN → nodeId ownership map with TTL.
+ * ChannelOwnership — Redis-backed ARN → nodeId ownership map with TTL,
+ * plus monotonic claim-epoch fencing (TD-6).
  *
  * Tracks which SFU pod currently owns a channel's live WHIP publish so that
  * other pods can 307-redirect ARN-scoped requests (WHIP DELETE, WHEP POST,
  * recording-config, etc.) to the owning pod.
  *
- * Key layout:  channel:owner:<arn>  STRING = "<nodeId>", EX <ttlSec>
+ * Key layout:
+ *   channel:owner:<arn>  STRING = "<nodeId>",   EX <ttlSec>   ownership claim
+ *   channel:epoch:<arn>  STRING = "<int>",      no-TTL        monotonic epoch
+ *
+ * Every successful claim() does an INCR on the epoch key; the returned
+ * integer is the fencing token for the new claim. Mesh fan-out, recording
+ * stamps, and any other ARN-scoped write should include the epoch in their
+ * persisted state. A reader that observes a stamp with epoch < currentEpoch
+ * has detected a stale-leader write — TD-6 enforcement is rough today
+ * (counter increments via incDuplicateClaim) and tightens in phase 2 once
+ * upstream fencing tokens land.
  *
  * Flow:
  *   - WHIP POST handler calls claim(arn) before creating the producer transport.
@@ -31,20 +42,44 @@ class ChannelOwnership {
     return `channel:owner:${arn}`;
   }
 
+  _epochKey(arn) {
+    return `channel:epoch:${arn}`;
+  }
+
   /**
    * Claim ownership of `arn` for this node and start auto-refreshing.
    * Idempotent: re-calling extends the TTL and restarts the refresh timer.
+   * Returns { ok, epoch } where epoch is the monotonic fencing token for
+   * this claim (INCR'd on every claim across the cluster).
    */
   async claim(arn) {
     const client = this._client();
-    if (!client) return false;
+    if (!client) return { ok: false, epoch: null };
     try {
+      // INCR first so a claim always advances the fence, even if SET fails.
+      const epoch = await client.incr(this._epochKey(arn));
       await client.set(this._key(arn), this.nodeId, { EX: this.ttlSec });
       this._startRefresh(arn);
-      return true;
+      return { ok: true, epoch };
     } catch (err) {
       console.warn(`[OWNER] claim(${arn}) failed:`, err.message);
-      return false;
+      return { ok: false, epoch: null };
+    }
+  }
+
+  /**
+   * Read the current monotonic epoch for `arn`. Returns null if Redis is
+   * unavailable. Returns 0 if no claim has ever been made.
+   */
+  async currentEpoch(arn) {
+    const client = this._client();
+    if (!client) return null;
+    try {
+      const v = await client.get(this._epochKey(arn));
+      return v ? Number(v) : 0;
+    } catch (err) {
+      console.warn(`[OWNER] currentEpoch(${arn}) failed:`, err.message);
+      return null;
     }
   }
 
@@ -86,24 +121,58 @@ class ChannelOwnership {
   }
 
   /**
-   * Resolve current owner. Returns { nodeId, expires } or null if unowned /
-   * Redis unavailable.
+   * Resolve current owner. Returns { nodeId, expires, epoch } or null if
+   * unowned / Redis unavailable. The epoch is the most recently issued
+   * fencing token for this ARN; callers writing ARN-scoped state should
+   * stamp it so stale-leader writes can be detected later.
    */
   async resolve(arn) {
     const client = this._client();
     if (!client) return null;
     try {
-      const [owner, ttl] = await Promise.all([
+      const [owner, ttl, epochStr] = await Promise.all([
         client.get(this._key(arn)),
         client.ttl(this._key(arn)),
+        client.get(this._epochKey(arn)),
       ]);
       if (!owner) return null;
       const expires = ttl > 0 ? Date.now() + ttl * 1000 : null;
-      return { nodeId: owner, expires };
+      const epoch = epochStr ? Number(epochStr) : 0;
+      return { nodeId: owner, expires, epoch };
     } catch (err) {
       console.warn(`[OWNER] resolve(${arn}) failed:`, err.message);
       return null;
     }
+  }
+
+  /**
+   * Validate that a write claiming epoch `presentedEpoch` for `arn` is not
+   * stale. Returns true if the write is current; false if it's stale (and
+   * increments the dcore_router_duplicate_claim_total counter so the
+   * split-brain canary is visible in /metrics).
+   *
+   * Callers (recording lookup, mesh receive, etc.) should call this before
+   * trusting a stamped value. A null `presentedEpoch` means "no epoch
+   * stamped" — treat as stale by default to flush legacy un-stamped data.
+   */
+  async validateEpoch(arn, presentedEpoch) {
+    const current = await this.currentEpoch(arn);
+    if (current == null) return true; // Redis unreachable; cannot judge.
+    const presented = Number(presentedEpoch);
+    if (!Number.isFinite(presented) || presented <= 0) {
+      // No stamp / invalid stamp: not necessarily duplicate, but log so
+      // operators see legacy data. Don't increment the metric — that's
+      // reserved for genuine epoch mismatch.
+      return false;
+    }
+    if (presented < current) {
+      try {
+        const m = require('../observability/cluster-metrics');
+        if (m && typeof m.incDuplicateClaim === 'function') m.incDuplicateClaim();
+      } catch (_) {}
+      return false;
+    }
+    return true;
   }
 
   _startRefresh(arn) {

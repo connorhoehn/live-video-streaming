@@ -96,13 +96,17 @@ function arnSafe(arn) {
 }
 
 class RecordingManager {
-  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, outputDir = '/tmp/recordings' }) {
+  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, coordination, outputDir = '/tmp/recordings' }) {
     this.router = router;
     this.transportManager = transportManager;
     this.channelStore = channelStore;
     this.roomManager = roomManager;
     this.meshPipeManager = meshPipeManager;
     this.webhookDispatcher = webhookDispatcher;
+    // Optional — when present, recording records are stamped with the
+    // current claim epoch (TD-6 fencing). Without it, records carry no
+    // epoch and validateEpoch will treat them as legacy.
+    this.coordination = coordination;
     this.outputDir = outputDir; // local scratch dir; ffmpeg always writes here first
     this.activeRecordings = new Map();
     this.pending = new Map();
@@ -370,6 +374,16 @@ class RecordingManager {
     const totalSize = s.segments.reduce((acc, seg) => acc + (seg.size || 0), 0);
     const durationMs = endedAt.getTime() - s.startedAt.getTime();
 
+    // Stamp with the current claim epoch (TD-6 fencing). If coordination
+    // isn't wired or Redis is down, leave the field undefined — readers
+    // will treat unstamped records as legacy and not increment the
+    // duplicate-claim metric.
+    let claimEpoch;
+    if (this.coordination && typeof this.coordination.currentEpoch === 'function') {
+      try { claimEpoch = await this.coordination.currentEpoch(arn); }
+      catch (_) {}
+    }
+
     const record = {
       recordingId: s.recordingId,
       startedAt: s.startedAt.toISOString(),
@@ -378,6 +392,8 @@ class RecordingManager {
       destination: (s.config && s.config.destination) || 'local',
       segments: s.segments.map(seg => ({ key: seg.key, url: seg.url, size: seg.size })),
       totalSize,
+      nodeId: process.env.NODE_ID || null,
+      claimEpoch: claimEpoch != null ? claimEpoch : null,
       // back-compat fields (single-file callers used to read these)
       path: s.segDir,
       sizeBytes: totalSize,
