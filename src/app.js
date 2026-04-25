@@ -38,6 +38,8 @@ const ChatHub = require('./chat/ChatHub');
 const chatWsServer = require('./chat/chatWsServer');
 const lifecycle = require('./cluster/lifecycle');
 const buildCoordination = require('./cluster/coordination');
+const PeerLoadGossip = require('./cluster/peerLoad');
+const { defaultLoadSampler } = require('./cluster/peerLoad');
 
 class Application {
   constructor() {
@@ -532,6 +534,18 @@ class Application {
   }
 
   startStatsReporting() {
+    // TD-20: per-pod peer-load gossip over Redis. Pre-wires the data source
+    // for upstream `RebalancePolicy({ peerLoadProvider })` without taking a
+    // distributed-core dependency yet. No-op when redisMesh is absent.
+    if (!this.dependencies.peerLoadGossip && this.dependencies.redisMesh) {
+      const gossip = new PeerLoadGossip({
+        redisMesh: this.dependencies.redisMesh,
+        nodeId: this.config.nodeId
+      });
+      gossip.start(defaultLoadSampler.bind(null, this.dependencies));
+      this.dependencies.peerLoadGossip = gossip;
+    }
+
     setInterval(async () => {
       try {
         const stats = {
@@ -591,6 +605,16 @@ class Application {
 
   async shutdown() {
     console.log('🛑 Shutting down application...');
+
+    // TD-20: stop peer-load gossip early so the key is gone from Redis well
+    // before the lastSeen-based reaper would notice the node is down.
+    if (this.dependencies.peerLoadGossip) {
+      try {
+        await this.dependencies.peerLoadGossip.stop();
+      } catch (err) {
+        console.warn('⚠️  peerLoadGossip.stop failed:', err.message);
+      }
+    }
 
     // Drain before teardown: flip the draining flag so WHIP/WHEP POST start
     // returning 503, release every channel ownership claim this pod holds,
