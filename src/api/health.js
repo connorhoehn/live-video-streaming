@@ -230,6 +230,17 @@ function createHealthHandler(dependencies) {
           }
         : {};
 
+      // ffmpeg snapshot — informational, doesn't fail health (TD-17). A
+      // deadlocked ffmpeg is hard to detect from a single sample, so
+      // exposing the children's pid/age lets operators correlate with
+      // /metrics segment-count rates instead of false-positive 503ing.
+      let ffmpeg = null;
+      try {
+        if (dependencies.recordingManager && typeof dependencies.recordingManager.ffmpegSnapshot === 'function') {
+          ffmpeg = dependencies.recordingManager.ffmpegSnapshot();
+        }
+      } catch (_) { /* ignore — we already passed liveness */ }
+
       return res.json({
         nodeId,
         // Existing clients (WebServer.performHealthChecks at line 379, the
@@ -245,6 +256,7 @@ function createHealthHandler(dependencies) {
         transports: transportCounts,
         workers: probe.workers,
         redis: probe.redis || 'skipped',
+        ffmpeg,
         system: {
           platform: process.platform,
           version: process.version,

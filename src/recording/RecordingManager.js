@@ -133,6 +133,34 @@ class RecordingManager {
     return this.activeRecordings.size;
   }
 
+  /**
+   * Snapshot of all spawned ffmpeg children that are still running. Used by
+   * the /api/health probe (TD-17) to surface a deadlocked ffmpeg as a 503
+   * before the next ARN-scoped operation hangs against it.
+   *
+   * Returns an array of { arn, pid, killed, exitCode, age_ms }. A child
+   * with .killed=true OR a non-null .exitCode is considered "stopped" and
+   * is excluded; only "should be running" children appear.
+   */
+  ffmpegSnapshot() {
+    const out = [];
+    const now = Date.now();
+    for (const [arn, s] of this.activeRecordings.entries()) {
+      const p = s && s.ffmpegProc;
+      if (!p) continue;
+      if (p.killed) continue;
+      if (p.exitCode != null) continue;
+      out.push({
+        arn,
+        pid: p.pid,
+        killed: !!p.killed,
+        exitCode: p.exitCode,
+        age_ms: s.startedAt ? now - new Date(s.startedAt).getTime() : null,
+      });
+    }
+    return out;
+  }
+
   _backendFor(cfg) {
     return createBackend({
       destination: cfg.destination || 'local',
