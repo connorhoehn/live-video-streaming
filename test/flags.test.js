@@ -1,0 +1,113 @@
+/**
+ * Unit tests for src/config/flags.js.
+ *
+ * The flags module reads process.env at require-time, so each test must
+ * mutate env vars and then bust the require cache before re-requiring.
+ *
+ * Run with: node test/flags.test.js
+ */
+
+const assert = require('assert');
+const path = require('path');
+
+const FLAGS_PATH = require.resolve(path.join(__dirname, '..', 'src', 'config', 'flags.js'));
+
+// Snapshot env vars we mutate so we can restore them between cases.
+const TOUCHED_VARS = [
+  'COORDINATION_KERNEL',
+  'COORDINATION_MEMBERSHIP',
+  'COORDINATION_OWNERSHIP',
+  'COORDINATION_PLACEMENT',
+  'COORDINATION_WORKERS',
+  'COORDINATION_WAL',
+  'COORDINATION_RECORDINGS_S3',
+];
+const ORIGINAL_ENV = {};
+for (const k of TOUCHED_VARS) ORIGINAL_ENV[k] = process.env[k];
+
+function resetEnv() {
+  for (const k of TOUCHED_VARS) {
+    if (ORIGINAL_ENV[k] === undefined) delete process.env[k];
+    else process.env[k] = ORIGINAL_ENV[k];
+  }
+}
+
+function freshRequire() {
+  delete require.cache[FLAGS_PATH];
+  return require(FLAGS_PATH);
+}
+
+function test(name, fn) {
+  try {
+    fn();
+    console.log(`  ok - ${name}`);
+  } catch (err) {
+    console.error(`  FAIL - ${name}`);
+    console.error(err && err.stack ? err.stack : err);
+    process.exitCode = 1;
+  } finally {
+    resetEnv();
+    delete require.cache[FLAGS_PATH];
+  }
+}
+
+console.log('flags.js');
+
+test('defaults when env is unset', () => {
+  for (const k of TOUCHED_VARS) delete process.env[k];
+  const flags = freshRequire();
+  assert.strictEqual(flags.COORDINATION_KERNEL, false);
+  assert.strictEqual(flags.COORDINATION_MEMBERSHIP, false);
+  assert.strictEqual(flags.COORDINATION_OWNERSHIP, false);
+  assert.strictEqual(flags.COORDINATION_PLACEMENT, 'local');
+  assert.strictEqual(flags.COORDINATION_WORKERS, false);
+  assert.strictEqual(flags.COORDINATION_WAL, false);
+  assert.strictEqual(flags.COORDINATION_RECORDINGS_S3, false);
+});
+
+test('COORDINATION_KERNEL=on parses to true', () => {
+  for (const k of TOUCHED_VARS) delete process.env[k];
+  process.env.COORDINATION_KERNEL = 'on';
+  const flags = freshRequire();
+  assert.strictEqual(flags.COORDINATION_KERNEL, true);
+});
+
+test('boolean flag accepts true/1/yes (case-insensitive)', () => {
+  for (const k of TOUCHED_VARS) delete process.env[k];
+  process.env.COORDINATION_KERNEL = 'TRUE';
+  process.env.COORDINATION_MEMBERSHIP = '1';
+  process.env.COORDINATION_OWNERSHIP = 'YeS';
+  const flags = freshRequire();
+  assert.strictEqual(flags.COORDINATION_KERNEL, true);
+  assert.strictEqual(flags.COORDINATION_MEMBERSHIP, true);
+  assert.strictEqual(flags.COORDINATION_OWNERSHIP, true);
+});
+
+test('boolean flag treats other values as false', () => {
+  for (const k of TOUCHED_VARS) delete process.env[k];
+  process.env.COORDINATION_KERNEL = 'off';
+  process.env.COORDINATION_MEMBERSHIP = 'no';
+  process.env.COORDINATION_OWNERSHIP = '';
+  const flags = freshRequire();
+  assert.strictEqual(flags.COORDINATION_KERNEL, false);
+  assert.strictEqual(flags.COORDINATION_MEMBERSHIP, false);
+  assert.strictEqual(flags.COORDINATION_OWNERSHIP, false);
+});
+
+test('COORDINATION_PLACEMENT accepts allowed values', () => {
+  for (const k of TOUCHED_VARS) delete process.env[k];
+  process.env.COORDINATION_PLACEMENT = 'least-loaded';
+  const flags = freshRequire();
+  assert.strictEqual(flags.COORDINATION_PLACEMENT, 'least-loaded');
+});
+
+test('COORDINATION_PLACEMENT=invalid throws on require', () => {
+  for (const k of TOUCHED_VARS) delete process.env[k];
+  process.env.COORDINATION_PLACEMENT = 'invalid';
+  assert.throws(
+    () => freshRequire(),
+    /COORDINATION_PLACEMENT=invalid not in \[local,hash,least-loaded\]/
+  );
+});
+
+console.log(process.exitCode ? 'flags.js: FAILED' : 'flags.js: passed');

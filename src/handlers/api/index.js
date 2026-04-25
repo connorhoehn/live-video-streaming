@@ -45,6 +45,9 @@ const metricsHandler = require('../../api/metrics');
 const qoeStreamsHandler = require('../../api/qoeStreams');
 const { createHealthHandler } = require('../../api/health');
 
+// Admin endpoints
+const adminFlags = require('../../api/admin/flags');
+
 // Import signaling API handler
 const signalingApi = require('./signaling');
 
@@ -228,6 +231,9 @@ module.exports = (dependencies) => {
   // via Redis). Lets the dashboard run inside one pod's port-forward and
   // still probe peers without exposing every pod IP to the host.
   router.get('/proxy/:nodeId/*', proxyHandler(dependencies));
+
+  // Admin: read-only feature-flag state for this pod
+  router.get('/admin/flags', adminFlags());
 
   // Cluster coordinator endpoints (moved from cluster-coordinator.js).
   // Prefer Redis (works on every SFU pod, not just the coordinator).

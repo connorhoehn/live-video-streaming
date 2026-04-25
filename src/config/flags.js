@@ -1,0 +1,37 @@
+// Centralised feature-flag registry for the distributed-core migration.
+//
+// Today, ad-hoc `process.env.SOMETHING === 'true'` checks are scattered
+// throughout the codebase. The migration plan in
+// docs/proposals/distributed-core-integration introduces seven distinct
+// flags across four phases; this module is the single place where they
+// are parsed and validated.
+//
+// IMPORTANT: this module exposes parsed values at require-time. Tests that
+// flip env vars must `delete require.cache[require.resolve('./flags')]`
+// before re-requiring.
+
+function flag(name, defaultValue) {
+  const v = process.env[name];
+  if (v == null) return defaultValue;
+  const t = String(v).toLowerCase();
+  return t === 'on' || t === 'true' || t === '1' || t === 'yes';
+}
+
+function strFlag(name, defaultValue, allowed) {
+  const v = process.env[name];
+  if (v == null) return defaultValue;
+  if (allowed && !allowed.includes(v)) {
+    throw new Error(`flags: ${name}=${v} not in [${allowed.join(',')}]`);
+  }
+  return v;
+}
+
+module.exports = {
+  COORDINATION_KERNEL:        flag('COORDINATION_KERNEL', false),
+  COORDINATION_MEMBERSHIP:    flag('COORDINATION_MEMBERSHIP', false),
+  COORDINATION_OWNERSHIP:     flag('COORDINATION_OWNERSHIP', false),
+  COORDINATION_PLACEMENT:     strFlag('COORDINATION_PLACEMENT', 'local', ['local','hash','least-loaded']),
+  COORDINATION_WORKERS:       flag('COORDINATION_WORKERS', false),
+  COORDINATION_WAL:           flag('COORDINATION_WAL', false),
+  COORDINATION_RECORDINGS_S3: flag('COORDINATION_RECORDINGS_S3', false),
+};
