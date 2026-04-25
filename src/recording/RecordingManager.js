@@ -119,6 +119,16 @@ class RecordingManager {
     return !!(s && s.ffmpegProc && !s.ffmpegProc.killed);
   }
 
+  /**
+   * Number of recordings still mid-flight on this node. Used by the
+   * graceful-drain hook on SIGTERM: we wait for this to drop to 0
+   * (or DRAIN_TIMEOUT_MS to elapse) before letting the process exit,
+   * so ffmpeg has a chance to flush the trailing MP4 fragment.
+   */
+  activeCount() {
+    return this.activeRecordings.size;
+  }
+
   _backendFor(cfg) {
     return createBackend({
       destination: cfg.destination || 'local',

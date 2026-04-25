@@ -4,10 +4,19 @@
 
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
+const lifecycle = require('../../cluster/lifecycle');
 
 module.exports = (deps) => {
   const auth = bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'publisher' });
   return [auth, async (req, res) => {
+  // Drain guard: once SIGTERM has fired we stop accepting new publishes so
+  // existing recordings can flush. Client should retry against another pod.
+  if (lifecycle.isDraining()) {
+    return res.status(503)
+      .set('Retry-After', '5')
+      .type('application/json')
+      .send(JSON.stringify({ error: 'pod draining', retryAfter: 5 }));
+  }
   try {
     const arn = decodeURIComponent(req.params.arn);
 

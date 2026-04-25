@@ -11,11 +11,16 @@ async function gracefulShutdown(signal) {
   console.log(`\n🛑 Received ${signal}, shutting down gracefully...`);
 
   // Force-exit safety net: if shutdown hangs (e.g. stuck HTTP keep-alive,
-  // hung Redis call), kill the process after 5s so k8s doesn't have to SIGKILL.
+  // hung Redis call), kill the process before k8s sends SIGKILL. The cap
+  // must accommodate the graceful-drain step (DRAIN_TIMEOUT_MS, default 20s)
+  // plus a margin for the rest of teardown — but stay strictly below the
+  // pod's terminationGracePeriodSeconds (k8s/sfu.yaml).
+  const drainBudget = parseInt(process.env.DRAIN_TIMEOUT_MS, 10) || 20000;
+  const forceExitMs = drainBudget + 8000;
   const forceExit = setTimeout(() => {
-    console.error('⏱️  Shutdown exceeded 5s, forcing exit');
+    console.error(`⏱️  Shutdown exceeded ${forceExitMs}ms, forcing exit`);
     process.exit(1);
-  }, 5000);
+  }, forceExitMs);
   forceExit.unref();
 
   try {

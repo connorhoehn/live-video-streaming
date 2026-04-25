@@ -36,6 +36,7 @@ const apiRoutes = require('./handlers/api/index');
 const jwksHandler = require('./api/jwks');
 const ChatHub = require('./chat/ChatHub');
 const chatWsServer = require('./chat/chatWsServer');
+const lifecycle = require('./cluster/lifecycle');
 
 class Application {
   constructor() {
@@ -548,6 +549,16 @@ class Application {
 
   async shutdown() {
     console.log('🛑 Shutting down application...');
+
+    // Drain before teardown: flip the draining flag so WHIP/WHEP POST start
+    // returning 503, release every channel ownership claim this pod holds,
+    // and give active recordings up to DRAIN_TIMEOUT_MS to flush their
+    // trailing MP4 fragment. See src/cluster/lifecycle.js + MIGRATION-READINESS §3.
+    try {
+      await lifecycle.gracefulShutdown(this.dependencies);
+    } catch (err) {
+      console.warn('⚠️  gracefulShutdown drain step failed:', err.message);
+    }
 
     if (this.dependencies.clusterCoordinator) {
       this.dependencies.clusterCoordinator.stopTimeoutEnforcement();

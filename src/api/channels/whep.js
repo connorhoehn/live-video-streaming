@@ -6,6 +6,7 @@
 const sdpTransform = require('sdp-transform');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
+const lifecycle = require('../../cluster/lifecycle');
 
 function findProducerOfKind(deps, arn, kind) {
   const room = deps.roomManager.getRoom(arn);
@@ -31,6 +32,15 @@ module.exports = (deps) => {
     ? bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'subscriber' })
     : (req, res, next) => next();
   return [auth, async (req, res) => {
+  // Drain guard: don't bind new viewers to a pod that's about to exit —
+  // the WHEP session would die seconds later. 503 + Retry-After bumps the
+  // client to whichever pod replaces this one in the StatefulSet.
+  if (lifecycle.isDraining()) {
+    return res.status(503)
+      .set('Retry-After', '5')
+      .type('application/json')
+      .send(JSON.stringify({ error: 'pod draining', retryAfter: 5 }));
+  }
   try {
     const arn = decodeURIComponent(req.params.arn);
     const ch = await deps.channelStore.get(arn);
