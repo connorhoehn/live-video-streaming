@@ -190,14 +190,23 @@ hard fail.
 
 ---
 
-### TD-7. §7 S3 recording storage — **strong, phase 4**
+### TD-7. §7 S3 recording storage — **strong, phase 4 (MinIO chosen 2026-04-25)**
 
 Recordings still pinned to pod-local `/tmp/recordings` (emptyDir).
 `findRecordingOwner` in §1 façade points at the stamped pod; if that
 pod is dead, downloads 404. Phase 4 of the migration plan moves this
 to S3-compatible object storage.
 
-**Next action:** size 5 days. Pick MinIO vs cloud S3 first.
+**Decision:** **MinIO in-cluster.** Operator preference — keeps the
+deployment one-cluster, no IAM/billing dependency, and lets us
+exercise the S3 path against synthetic traffic in Tilt without a
+cloud loop. Manifest goes under `k8s/base/minio.yaml`; `S3Store.js`
+uses `@aws-sdk/client-s3` against a MinIO endpoint URL.
+
+**Next action:** size 5 days. Add `k8s/base/minio.yaml`,
+`src/recording/S3Store.js`, S3-shaped recording-list entries, signed
+URL helper. Migration of existing emptyDir recordings is best-effort
+(declared lossy in the cutover).
 
 **Gates:** phase 4.
 
