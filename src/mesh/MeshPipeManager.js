@@ -1,3 +1,21 @@
+/**
+ * Mesh pipe management — establishes and maintains PipeTransport handshakes
+ * between SFU pods so producers fan out across the cluster.
+ *
+ * Idempotency contract (TD-10):
+ *   - ensurePipe(remote) is safe to call concurrently. If a pipe already
+ *     exists, the existing pipe is returned. If a handshake is in flight,
+ *     the in-flight promise is returned (no second handshake is initiated).
+ *     Phase 2 router listeners (resource:claimed) can call ensurePipe
+ *     freely without coordinating with the lower-id-initiates _scan loop.
+ *   - handleHandshake() is idempotent-by-replace: a fresh inbound handshake
+ *     evicts any existing pipe (by-id) and rebuilds. Latest handshake wins,
+ *     because a peer reissuing handshake means its UDP tuple changed (pod
+ *     restart, IP rotation) and the old tuple is dead.
+ *   - fanOutProducer() walks every remote and calls ensurePipe per peer;
+ *     repeated calls for the same producer are no-ops on already-piped
+ *     remotes.
+ */
 const { makeHttpRequest } = require('../utils/http');
 
 const SCAN_INTERVAL_MS = 3000;
