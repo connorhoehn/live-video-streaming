@@ -28,7 +28,12 @@ spec:
       labels:
         app: sfu
     spec:
-      terminationGracePeriodSeconds: 10
+      # 10s was barely enough for the old "kill it and run" shutdown path.
+      # Graceful drain (src/cluster/lifecycle.js) waits up to DRAIN_TIMEOUT_MS
+      # (default 20000) for active recordings to flush, plus a few seconds
+      # for the rest of the teardown — bump to 30s to give k8s the same
+      # budget our own force-exit timer in server.js relies on.
+      terminationGracePeriodSeconds: 30
       containers:
         - name: sfu
           image: live-streaming/sfu
@@ -56,6 +61,18 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            # WebRtcServer pinned ports so kubectl port-forward can reach them.
+            # TCP candidate is announced as 127.0.0.1 so a browser hitting
+            # localhost via port-forward sees a reachable peer — no TURN needed.
+            # For prod / EC2 override MEDIASOUP_ANNOUNCED_IP_TCP to the real
+            # public IP and (optionally) set TURN_PUBLIC_URL for clients behind
+            # symmetric NAT.
+            - name: MEDIASOUP_RTC_PORT
+              value: "40000"
+            - name: MEDIASOUP_RTC_TCP_PORT
+              value: "40001"
+            - name: MEDIASOUP_ANNOUNCED_IP_TCP
+              value: "127.0.0.1"
             - name: PORT
               value: "3001"
             - name: COORDINATOR_URL
@@ -64,6 +81,15 @@ spec:
               value: redis://redis:6377
             # coturn (Phase E2) — enables NAT traversal for clients behind
             # symmetric NAT. Credentials are local-dev only; rotate for prod.
+            # TURN is OFF by default. Local dev reaches the SFU via the
+            # WebRtcServer TCP candidate (MEDIASOUP_ANNOUNCED_IP_TCP=127.0.0.1 +
+            # kubectl port-forward). To enable TURN for cloud deploys where
+            # clients are behind symmetric NAT, set TURN_PUBLIC_URL /
+            # TURN_PUBLIC_USER / TURN_PUBLIC_PASS and (optionally)
+            # ICE_TRANSPORT_POLICY=relay. /api/ice-servers reads these envs.
+            #
+            # Cluster-internal coturn (for mesh pipes etc.) is still wired in
+            # case any server-side code wants it:
             - name: TURN_URL
               value: turn:coturn.live-streaming.svc.cluster.local:3478?transport=udp
             - name: TURN_USER
@@ -80,11 +106,35 @@ spec:
             #    {"name":"360p","height":360,"width":640,"bitrate":600000,"codec":"avc1.42c01e"}]
             # - name: HLS_LADDER
             #   value: '[]'
+            # Tiny ECDSA DTLS cert mounted from k8s/dtls-cert.yaml. Smaller
+            # handshake flight keeps TURN-TCP paths working (mediasoup #1100).
+            - name: MEDIASOUP_DTLS_CERTIFICATE_FILE
+              value: /app/dtls/cert.pem
+            - name: MEDIASOUP_DTLS_PRIVATE_KEY_FILE
+              value: /app/dtls/key.pem
+          volumeMounts:
+            - name: dtls-cert
+              mountPath: /app/dtls
+              readOnly: true
+            # Recording output: emptyDir so the MP4 survives container restart
+            # (mediasoup crash/restart). Pod delete still wipes it — fine for
+            # dev; prod uses destination=s3 so the source of truth is S3.
+            - name: recordings
+              mountPath: /tmp/recordings
           ports:
             - name: http
               containerPort: 3001
             - name: rtmp
               containerPort: 1935
+              protocol: TCP
+            # WebRTC ICE endpoints (WebRtcServer). Port-forward TCP 40001
+            # locally so the browser's ICE-TCP candidate resolves to a reachable
+            # address — no TURN needed in local dev.
+            - name: rtc-udp
+              containerPort: 40000
+              protocol: UDP
+            - name: rtc-tcp
+              containerPort: 40001
               protocol: TCP
           resources:
             requests:
@@ -99,3 +149,20 @@ spec:
               port: 3001
             initialDelaySeconds: 3
             periodSeconds: 2
+          # /api/health now exercises every mediasoup worker (1s per-worker
+          # timeout, 2s cache), so a hung worker or wedged event loop trips
+          # the kubelet liveness probe and the pod gets restarted instead of
+          # silently feeding a stale endpoint to clients.
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 3001
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 3
+      volumes:
+        - name: dtls-cert
+          secret:
+            secretName: dtls-cert
+        - name: recordings
+          emptyDir: {}

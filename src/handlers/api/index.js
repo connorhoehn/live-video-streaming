@@ -43,6 +43,7 @@ const getProducers = require('../../api/producers/index');
 
 const metricsHandler = require('../../api/metrics');
 const qoeStreamsHandler = require('../../api/qoeStreams');
+const { createHealthHandler } = require('../../api/health');
 
 // Import signaling API handler
 const signalingApi = require('./signaling');
@@ -56,65 +57,11 @@ module.exports = (dependencies) => {
     res.json(dependencies.router.rtpCapabilities);
   });
 
-  // Health check endpoint
-  router.get('/health', (req, res) => {
-    const nodeId = req.nodeId || 'unknown';
-    
-    try {
-      // Get system metrics
-      const cpuUsage = process.cpuUsage();
-      const memUsage = process.memoryUsage();
-      
-      // Calculate CPU percentage (simplified)
-      const cpuPercent = Math.min(100, (cpuUsage.user + cpuUsage.system) / 10000);
-      
-      // Calculate memory percentage
-      const memPercent = (memUsage.heapUsed / memUsage.heapTotal) * 100;
-      
-      // Get connection count from peer manager
-      const connections = dependencies.peerManager ? dependencies.peerManager.getActivePeerCount() : 0;
-      
-      // Get router info
-      const routerInfo = dependencies.router ? {
-        id: dependencies.router.id,
-        closed: dependencies.router.closed
-      } : null;
-      
-      // Get transport counts
-      const transportCounts = dependencies.transportManager ? {
-        producers: dependencies.transportManager.getProducerCount(),
-        consumers: dependencies.transportManager.getConsumerCount(),
-        transports: dependencies.transportManager.getTransportCount()
-      } : {};
-      
-      const healthData = {
-        nodeId,
-        status: 'healthy',
-        timestamp: new Date().toISOString(),
-        uptime: process.uptime(),
-        cpu: Math.round(cpuPercent * 100) / 100,
-        memory: Math.round(memPercent * 100) / 100,
-        connections,
-        router: routerInfo,
-        transports: transportCounts,
-        system: {
-          platform: process.platform,
-          version: process.version,
-          pid: process.pid,
-          memoryUsage: memUsage
-        }
-      };
-      
-      res.json(healthData);
-    } catch (error) {
-      console.error('❌ Health check error:', error);
-      res.status(500).json({
-        status: 'unhealthy',
-        error: error.message,
-        timestamp: new Date().toISOString()
-      });
-    }
-  });
+  // Health check endpoint — actually round-trips through every mediasoup
+  // worker (each call wrapped in a 1s timeout, the verdict cached for 2s) so
+  // a wedged event loop or hung worker shows up as 503 here. See
+  // src/api/health.js for the rationale.
+  router.get('/health', createHealthHandler(dependencies));
 
   // SFU node registration (from signaling server)
   router.post('/register-sfu', (req, res) => {
