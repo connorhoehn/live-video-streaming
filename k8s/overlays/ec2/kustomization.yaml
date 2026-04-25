@@ -1,0 +1,37 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: live-streaming
+
+# EC2 / EKS overlay.
+#   - Replaces coturn hostNetwork with a Service type LoadBalancer (NLB).
+#   - Gives each SFU pod an Elastic IP via an init container (see
+#     sfu-per-pod-eip.yaml). Requires pre-allocated EIPs and IRSA.
+#   - Public ingress at streaming.example.com via ingress-nginx + cert-manager.
+#
+# Prerequisites in the cluster (install separately, NOT in this overlay):
+#   1. EKS cluster (or any EC2-backed k8s with AWS VPC networking).
+#   2. ingress-nginx controller.
+#   3. cert-manager (the LetsEncrypt ClusterIssuer is provided in ingress.yaml).
+#   4. N pre-allocated Elastic IPs — one per StatefulSet ordinal — populated
+#      into ConfigMaps `sfu-eips` and `sfu-eip-addrs` (see sfu-per-pod-eip.yaml
+#      for the exact kubectl commands).
+#   5. IAM role with ec2:AssociateAddress attached via IRSA on SA `sfu-eip`.
+resources:
+  - ../../base
+  - ingress.yaml
+  - sfu-eip-serviceaccount.yaml
+
+patches:
+  - path: coturn-loadbalancer-patch.yaml
+  - path: sfu-per-pod-eip.yaml
+    target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: sfu
+  - path: sfu-env-patch.yaml
+    target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: sfu

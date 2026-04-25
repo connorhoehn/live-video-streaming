@@ -1,0 +1,52 @@
+# Self-signed CA chain for local dev only.
+# For production, swap to ACME (Let's Encrypt) ClusterIssuer:
+#
+#   apiVersion: cert-manager.io/v1
+#   kind: ClusterIssuer
+#   metadata: { name: letsencrypt-prod }
+#   spec:
+#     acme:
+#       server: https://acme-v02.api.letsencrypt.org/directory
+#       email: you@example.com
+#       privateKeySecretRef: { name: letsencrypt-prod-account-key }
+#       solvers:
+#         - http01: { ingress: { class: traefik } }
+#
+# The chain below: selfsigned-bootstrap signs a CA cert; the CA cert backs
+# ca-issuer; ingress.yaml requests its serving cert from ca-issuer.
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: selfsigned-bootstrap
+  namespace: live-streaming
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: local-ivs-ca
+  namespace: live-streaming
+spec:
+  isCA: true
+  commonName: local-ivs-ca
+  secretName: local-ivs-ca-tls
+  duration: 87600h        # 10y for local dev
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: selfsigned-bootstrap
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: ca-issuer
+  namespace: live-streaming
+spec:
+  ca:
+    secretName: local-ivs-ca-tls

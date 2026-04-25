@@ -1,0 +1,139 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: sfu
+  namespace: live-streaming
+spec:
+  clusterIP: None
+  selector:
+    app: sfu
+  ports:
+    - name: http
+      port: 3001
+      targetPort: 3001
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sfu
+  namespace: live-streaming
+spec:
+  serviceName: sfu
+  replicas: 3
+  selector:
+    matchLabels:
+      app: sfu
+  template:
+    metadata:
+      labels:
+        app: sfu
+    spec:
+      # See note in k8s/sfu.yaml: graceful drain (src/cluster/lifecycle.js)
+      # needs DRAIN_TIMEOUT_MS (default 20s) plus teardown budget.
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: sfu
+          image: live-streaming/sfu
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: MESH_HOST
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: MESH_LISTEN_IP
+              value: "0.0.0.0"
+            - name: MESH_ANNOUNCED_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            # Default: announce pod IP. Overlays patch this for EC2 (per-pod EIP).
+            - name: MEDIASOUP_ANNOUNCED_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            # WebRtcServer pinned ports — environment-neutral. Overlays may add
+            # MEDIASOUP_ANNOUNCED_IP_TCP to override the TCP candidate IP.
+            - name: MEDIASOUP_RTC_PORT
+              value: "40000"
+            - name: MEDIASOUP_RTC_TCP_PORT
+              value: "40001"
+            - name: PORT
+              value: "3001"
+            - name: COORDINATOR_URL
+              value: http://coordinator:4000
+            - name: REDIS_URL
+              value: redis://redis:6377
+            # Cluster-internal coturn wired for server-side use (mesh pipes
+            # etc.). Public TURN for browsers is configured via TURN_PUBLIC_URL
+            # in overlays that need it.
+            - name: TURN_URL
+              value: turn:coturn.live-streaming.svc.cluster.local:3478?transport=udp
+            - name: TURN_USER
+              value: turnuser
+            - name: TURN_PASS
+              value: turnpass
+            # HLS ABR (Phase D5): transcodes the ladder via x264 when enabled.
+            # Flip to "true" in cloud overlays (CPU is cheap); local dev keeps
+            # it off to save the Colima VM. Per-channel UI toggle on roadmap.
+            - name: HLS_ABR_ENABLED
+              value: "false"
+            - name: MEDIASOUP_DTLS_CERTIFICATE_FILE
+              value: /app/dtls/cert.pem
+            - name: MEDIASOUP_DTLS_PRIVATE_KEY_FILE
+              value: /app/dtls/key.pem
+          volumeMounts:
+            - name: dtls-cert
+              mountPath: /app/dtls
+              readOnly: true
+            - name: recordings
+              mountPath: /tmp/recordings
+          ports:
+            - name: http
+              containerPort: 3001
+            - name: rtmp
+              containerPort: 1935
+              protocol: TCP
+            - name: rtc-udp
+              containerPort: 40000
+              protocol: UDP
+            - name: rtc-tcp
+              containerPort: 40001
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 3001
+            initialDelaySeconds: 3
+            periodSeconds: 2
+          # /api/health probes every mediasoup worker (1s per-worker timeout,
+          # 2s cache); a hung worker or wedged event loop trips the kubelet
+          # liveness probe and the pod restarts instead of silently serving
+          # a stale endpoint.
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 3001
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 3
+      volumes:
+        - name: dtls-cert
+          secret:
+            secretName: dtls-cert
+        - name: recordings
+          emptyDir: {}

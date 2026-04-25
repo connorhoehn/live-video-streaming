@@ -1,0 +1,126 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coturn-config
+  namespace: live-streaming
+data:
+  turnserver.conf: |
+    # Neutral coturn config. Auth hardening is deferred; credentials
+    # (REPLACED:REPLACED) are hardcoded for now and rotated per environment
+    # via Secret overlay when needed.
+    listening-port=3478
+    tls-listening-port=5349
+    fingerprint
+    lt-cred-mech
+    realm=local.ivs
+    user=REPLACED:REPLACED
+    no-tls
+    no-dtls
+    min-port=49152
+    max-port=49999
+    no-cli
+    no-multicast-peers
+    no-loopback-peers
+    verbose
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coturn
+  namespace: live-streaming
+  labels:
+    app: coturn
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: coturn
+  template:
+    metadata:
+      labels:
+        app: coturn
+    spec:
+      # No hostNetwork here. The local overlay patches this deployment to
+      # re-enable hostNetwork + bind to 127.0.0.1 + host IP. The ec2 overlay
+      # leaves it as a plain pod and exposes it via a LoadBalancer Service.
+      containers:
+        - name: coturn
+          image: coturn/coturn:4.6
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              cp /config/turnserver.conf /tmp/turnserver.conf
+              # By default bind on the pod IP (cluster-internal). Overlays may
+              # add/override listening-ip / relay-ip / external-ip.
+              if [ -n "${EXTERNAL_IP:-}" ]; then
+                echo "listening-ip=0.0.0.0"         >> /tmp/turnserver.conf
+                echo "relay-ip=${POD_IP}"           >> /tmp/turnserver.conf
+                echo "external-ip=${EXTERNAL_IP}"   >> /tmp/turnserver.conf
+              else
+                echo "listening-ip=${POD_IP}"       >> /tmp/turnserver.conf
+                echo "relay-ip=${POD_IP}"           >> /tmp/turnserver.conf
+                echo "external-ip=${POD_IP}"        >> /tmp/turnserver.conf
+              fi
+              exec turnserver -c /tmp/turnserver.conf
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          ports:
+            - name: turn-udp
+              containerPort: 3478
+              protocol: UDP
+            - name: turn-tcp
+              containerPort: 3478
+              protocol: TCP
+            - name: turns-tcp
+              containerPort: 5349
+              protocol: TCP
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: coturn-config
+            items:
+              - key: turnserver.conf
+                path: turnserver.conf
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: coturn
+  namespace: live-streaming
+  labels:
+    app: coturn
+spec:
+  type: ClusterIP
+  selector:
+    app: coturn
+  ports:
+    - name: turn-udp
+      port: 3478
+      targetPort: 3478
+      protocol: UDP
+    - name: turn-tcp
+      port: 3478
+      targetPort: 3478
+      protocol: TCP
+    - name: turns-tcp
+      port: 5349
+      targetPort: 5349
+      protocol: TCP

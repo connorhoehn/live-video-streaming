@@ -1,0 +1,52 @@
+# Public ingress for EC2 / EKS. Exposes Admin UI + /api at
+#   https://streaming.example.com/
+# Prerequisites (install out-of-band in the cluster):
+#   - ingress-nginx controller
+#   - cert-manager + a LetsEncrypt ClusterIssuer named `letsencrypt-prod`
+#
+# Replace `streaming.example.com` with your real hostname before deploy.
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-prod
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: admin@example.com
+    privateKeySecretRef:
+      name: letsencrypt-prod-account-key
+    solvers:
+      - http01:
+          ingress:
+            class: nginx
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: public-ivs
+  namespace: live-streaming
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - streaming.example.com
+      secretName: streaming-tls
+  rules:
+    - host: streaming.example.com
+      http:
+        paths:
+          # Admin UI + SFU-served /api/* (channels, transports, WHIP, WHEP,
+          # HLS, health, metrics). The coordinator API is internal.
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: sfu
+                port:
+                  number: 3001

@@ -32,6 +32,8 @@ metadata:
     app: coturn
 spec:
   replicas: 1
+  strategy:
+    type: Recreate   # hostNetwork pods can't run side-by-side (port conflict)
   selector:
     matchLabels:
       app: coturn
@@ -40,26 +42,42 @@ spec:
       labels:
         app: coturn
     spec:
+      # hostNetwork so coturn binds on the node's IP directly. This is required
+      # for local Colima dev: the cluster's pod network isn't reachable from macOS,
+      # but clients connecting to coturn (via kubectl port-forward TCP) need the
+      # TURN server to hand out relay addresses that SFU pods can reach back on.
+      # With hostNetwork, external-ip=hostIP is in-cluster reachable from SFU pods.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
       containers:
         - name: coturn
           image: coturn/coturn:4.6
           imagePullPolicy: IfNotPresent
-          # Wrap coturn startup so we can inject the pod IP as external-ip.
-          # colima/k3s has no LoadBalancer, so the pod IP is what peers will see
-          # from within the cluster. For external NAT traversal we expose a
-          # NodePort service (see below).
           command: ["/bin/sh", "-c"]
           args:
             - |
               set -eu
               cp /config/turnserver.conf /tmp/turnserver.conf
-              echo "external-ip=${POD_IP}" >> /tmp/turnserver.conf
+              # With hostNetwork the pod sees the VM's many interfaces (docker
+              # bridges, cluster, etc.) and coturn auto-picks one if we don't
+              # tell it which. Bind explicitly on:
+              #   - 127.0.0.1  : so kubectl port-forward's socat-in-pod reaches coturn
+              #   - ${HOST_IP} : so in-cluster SFU pods can reach coturn
+              # CRITICAL: relay-ip pins ALL outbound relay sockets to the node IP.
+              # Without this, allocations from 127.0.0.1 (via port-forward) get
+              # relay addresses on 127.0.0.1 — unreachable from SFU pods since
+              # their 127.0.0.1 is the pod itself.
+              # external-ip advertises the node IP in the TURN allocation response.
+              echo "listening-ip=127.0.0.1" >> /tmp/turnserver.conf
+              echo "listening-ip=${HOST_IP}" >> /tmp/turnserver.conf
+              echo "relay-ip=${HOST_IP}"     >> /tmp/turnserver.conf
+              echo "external-ip=${HOST_IP}"  >> /tmp/turnserver.conf
               exec turnserver -c /tmp/turnserver.conf
           env:
-            - name: POD_IP
+            - name: HOST_IP
               valueFrom:
                 fieldRef:
-                  fieldPath: status.podIP
+                  fieldPath: status.hostIP
           ports:
             - name: turn-udp
               containerPort: 3478

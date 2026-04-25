@@ -1,0 +1,54 @@
+# EC2 / EKS coturn: no hostNetwork. Exposed via the Service patch below
+# (type: LoadBalancer with UDP + TCP ports). The pod reads EXTERNAL_IP from
+# the downward-API-less env var set by the operator when the LB hostname is
+# known — for the simple single-replica case, set EXTERNAL_IP via a ConfigMap
+# or overlay-time patch once the NLB/ELB address is allocated.
+#
+# Note: for a fully automated setup, prefer an AWS NLB with an Elastic IP
+# attached (NLB ingress annotation), then set EXTERNAL_IP to that EIP. This
+# keeps a stable TURN address across pod restarts.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coturn
+  namespace: live-streaming
+spec:
+  template:
+    spec:
+      containers:
+        - name: coturn
+          env:
+            - name: EXTERNAL_IP
+              # Set this to the Elastic IP or NLB IPv4 assigned to the coturn
+              # Service. Kustomize overlays at deploy time can replace this
+              # via a ConfigMap or a further patch.
+              value: "REPLACE_ME_WITH_COTURN_EIP"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: coturn
+  namespace: live-streaming
+  labels:
+    app: coturn
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: "nlb"
+    service.beta.kubernetes.io/aws-load-balancer-scheme: "internet-facing"
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    app: coturn
+  ports:
+    - name: turn-udp
+      port: 3478
+      targetPort: 3478
+      protocol: UDP
+    - name: turn-tcp
+      port: 3478
+      targetPort: 3478
+      protocol: TCP
+    - name: turns-tcp
+      port: 5349
+      targetPort: 5349
+      protocol: TCP

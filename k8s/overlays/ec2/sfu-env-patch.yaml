@@ -1,0 +1,20 @@
+# EC2: no MEDIASOUP_ANNOUNCED_IP_TCP override. If TCP fallback from a browser
+# to the SFU is required, set it to the per-pod EIP (same value as
+# MEDIASOUP_ANNOUNCED_IP) — preferably by extending sfu-per-pod-eip.yaml.
+#
+# This patch ensures the local overlay's 127.0.0.1 value is not present and
+# bumps a few env defaults useful for public deployments (TURN_PUBLIC_URL is
+# supplied out-of-band via a Secret in real deploys).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sfu
+  namespace: live-streaming
+spec:
+  template:
+    spec:
+      containers:
+        - name: sfu
+          env:
+            - name: ICE_TRANSPORT_POLICY
+              value: "all"

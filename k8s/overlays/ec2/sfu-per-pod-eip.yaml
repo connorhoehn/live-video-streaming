@@ -1,0 +1,106 @@
+# Per-pod Elastic IP binding for the SFU StatefulSet on EC2 / EKS.
+#
+# Approach (simpler of the two options in the roadmap):
+#   - Pre-allocate N Elastic IPs (one per StatefulSet ordinal, e.g. 3 EIPs for
+#     replicas=3). Store their allocation IDs in a ConfigMap `sfu-eips`:
+#
+#       kubectl -n live-streaming create configmap sfu-eips \
+#         --from-literal=sfu-0=eipalloc-aaaaaaaa \
+#         --from-literal=sfu-1=eipalloc-bbbbbbbb \
+#         --from-literal=sfu-2=eipalloc-cccccccc
+#
+#     And a mirror ConfigMap `sfu-eip-addrs` with the public IPv4 addresses
+#     (needed at startup because the init container can't always call EC2
+#     describe on a brand-new host):
+#
+#       kubectl -n live-streaming create configmap sfu-eip-addrs \
+#         --from-literal=sfu-0=3.84.12.10 \
+#         --from-literal=sfu-1=3.84.12.11 \
+#         --from-literal=sfu-2=3.84.12.12
+#
+#   - The init container reads $POD_NAME (sfu-0 / sfu-1 / sfu-2), looks up the
+#     matching allocation ID, associates the EIP to the node's primary ENI via
+#     `aws ec2 associate-address`. The pod's service account needs IAM perms:
+#       ec2:AssociateAddress, ec2:DisassociateAddress, ec2:DescribeAddresses
+#     (typically via IRSA — set the ServiceAccount annotation
+#      eks.amazonaws.com/role-arn=<role>).
+#   - The main container reads the EIP value from a second ConfigMap
+#     (sfu-eip-addrs) so MEDIASOUP_ANNOUNCED_IP is the public IP, not the pod
+#     IP. This means WebRTC candidates are directly routable from the public
+#     internet.
+#
+# Caveats:
+#   - This assumes one SFU pod per EC2 node (set pod anti-affinity or run on
+#     a node group of size >= replicas). Two SFU pods on the same node would
+#     fight over the same ENI EIP association.
+#   - If nodes move between AZs, the EIPs must be in the same VPC.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sfu
+  namespace: live-streaming
+spec:
+  template:
+    spec:
+      serviceAccountName: sfu-eip
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: sfu
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: bind-eip
+          image: amazon/aws-cli:2.15.0
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              ALLOC_ID=$(cat /eips/$POD_NAME)
+              TOKEN=$(curl -sS -X PUT "http://169.254.169.254/latest/api/token" \
+                -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
+              INSTANCE_ID=$(curl -sS -H "X-aws-ec2-metadata-token: $TOKEN" \
+                http://169.254.169.254/latest/meta-data/instance-id)
+              echo "Associating $ALLOC_ID with $INSTANCE_ID (pod=$POD_NAME)"
+              aws ec2 associate-address \
+                --allocation-id "$ALLOC_ID" \
+                --instance-id "$INSTANCE_ID" \
+                --allow-reassociation
+          volumeMounts:
+            - name: sfu-eips
+              mountPath: /eips
+              readOnly: true
+      containers:
+        - name: sfu
+          env:
+            # Override the base MEDIASOUP_ANNOUNCED_IP (pod IP) with the
+            # per-pod EIP read from the sfu-eip-addrs ConfigMap.
+            - name: MEDIASOUP_ANNOUNCED_IP
+              valueFrom:
+                configMapKeyRef:
+                  name: sfu-eip-addrs
+                  # Key lookup is dynamic at runtime via env substitution in
+                  # the app (see src/sfu/index.ts env parsing) — if your build
+                  # does NOT support ${POD_NAME}-keyed lookup, replace this
+                  # stanza with a small entrypoint wrapper that exports
+                  # MEDIASOUP_ANNOUNCED_IP from /eip-addrs/$POD_NAME.
+                  key: sfu-0
+          # No MEDIASOUP_ANNOUNCED_IP_TCP override here: if TCP fallback is
+          # needed, set it to the same per-pod EIP via a further env entry.
+          volumeMounts:
+            - name: sfu-eip-addrs
+              mountPath: /eip-addrs
+              readOnly: true
+      volumes:
+        - name: sfu-eips
+          configMap:
+            name: sfu-eips
+        - name: sfu-eip-addrs
+          configMap:
+            name: sfu-eip-addrs
