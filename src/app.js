@@ -40,6 +40,8 @@ const lifecycle = require('./cluster/lifecycle');
 const buildCoordination = require('./cluster/coordination');
 const PeerLoadGossip = require('./cluster/peerLoad');
 const { defaultLoadSampler } = require('./cluster/peerLoad');
+const buildKernel = require('./cluster/kernel');
+const flags = require('./config/flags');
 
 class Application {
   constructor() {
@@ -308,6 +310,25 @@ class Application {
     // See docs/proposals/distributed-core-integration/MIGRATION-READINESS.md §1.
     // Initialized last so it can read every other service in deps.
     this.dependencies.coordination = buildCoordination(this.dependencies);
+
+    // Phase-0: distributed-core kernel boot, gated on COORDINATION_KERNEL flag.
+    // Off by default so the existing Redis-backed coordination remains the
+    // source of truth. When `on`, we construct + start the kernel but no other
+    // code reads from it yet — phase 1 swaps `/api/endpoints` and the cluster
+    // metrics over to it. Failures are logged but do NOT block startup.
+    if (flags.COORDINATION_KERNEL) {
+      try {
+        this.dependencies.kernel = await buildKernel({
+          nodeId: this.config.nodeId,
+          redisUrl: this.config.redisUrl,
+        });
+        await this.dependencies.kernel.start();
+        console.log(`☸️  Cluster kernel started (nodeId=${this.config.nodeId}, topic=live-video:cluster)`);
+      } catch (err) {
+        console.warn('[app] cluster kernel boot failed (continuing without):', err.message);
+        this.dependencies.kernel = null;
+      }
+    }
 
     console.log('🔧 Services initialized');
   }
@@ -624,6 +645,17 @@ class Application {
       await lifecycle.gracefulShutdown(this.dependencies);
     } catch (err) {
       console.warn('⚠️  gracefulShutdown drain step failed:', err.message);
+    }
+
+    // Phase-0: stop the cluster kernel after drain. Releases its members,
+    // resources, and pubsub subscriptions. Safe to call even when the
+    // kernel never started (we null-guard above).
+    if (this.dependencies.kernel) {
+      try {
+        await this.dependencies.kernel.stop();
+      } catch (err) {
+        console.warn('⚠️  cluster kernel stop failed:', err.message);
+      }
     }
 
     if (this.dependencies.clusterCoordinator) {
