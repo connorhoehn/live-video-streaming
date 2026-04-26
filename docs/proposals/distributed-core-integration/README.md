@@ -1,6 +1,16 @@
 # Proposal — Integrate `distributed-core` as the Cluster Coordination Backbone
 
-**Status:** Draft · **Date:** 2026-04-23 · **Author:** claude + connor
+**Status:** Phase 0 mostly done · **Last updated:** 2026-04-26 ·
+**Author:** claude + connor
+
+> **Quick status:** distributed-core installed via local `file:` link
+> (sibling repo at `/Users/dev/Sandbox/distributed-core`); cluster
+> kernel boot wired in `src/app.js` behind `COORDINATION_KERNEL=off`
+> by default; smoke test 3/3 PASS; pre-phase-2 baselines locked in.
+> Awaiting maintainer-credentialed `npm publish` to switch the install
+> from `file:` to `^x.y.z`. Phase 1 (membership swap) is the next
+> milestone. See [TECH-DEBT.md](TECH-DEBT.md) status snapshot for the
+> full picture.
 
 This proposal argues that the `distributed-core` library (sibling repo at
 `/Users/dev/Sandbox/distributed-core`) should replace the ad-hoc

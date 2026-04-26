@@ -8,16 +8,29 @@ list in chapter 5 is *ambition*, not a prerequisite.
 
 ## 4.1 Phase 0 — Land the dependency (1 day)
 
+**Status (2026-04-26): MOSTLY DONE.** Steps 1, 2, 4, 6 shipped on
+`main`. Step 3 retired (no-op — Redis transport is first-party
+upstream). Step 5 (`src/cluster/metrics-prom.js`) is the only
+remaining item; the adapter exists (`27709e0`) but doesn't
+yet bridge the kernel's `MetricsRegistry` events to our existing
+`dcore_*` metric exporters — that wiring lands in phase 1
+alongside the membership swap, since the source-of-truth shift
+happens at the same time. The kernel ships **off by default**
+(`COORDINATION_KERNEL=off`) per the "land but don't activate"
+semantic.
+
 **Goal.** `distributed-core` is importable from this project; the
-kernel boots on every pod; nothing uses it yet.
+kernel boots on every pod when the flag is on; nothing uses it yet.
 
 ### Steps
-1. `npm install distributed-core` against the version that ships the
-   `Cluster.create({...})` facade (upstream §5 — implemented and
-   tested in-band as of 2026-04-25, awaiting publish; do **not**
-   `npm i` the current main, wait for the next bump).
-2. Add `src/cluster/kernel.js` — collapses to ~25 lines now that
-   the facade exists:
+1. **DONE (`d327eae`, 2026-04-26).** Installed via local `file:` link
+   (`npm install file:/Users/dev/Sandbox/distributed-core`) since
+   upstream npm publish is gated on maintainer credentials and not
+   yet shipped. The publish-watcher routine
+   (`trig_01Vq3MfixgGfqiJMv53VsGuf`) tracks for the eventual
+   publish and produces a swap-file:-for-^x.y.z patch when it lands.
+2. **DONE (`27709e0`).** `src/cluster/kernel.js` exists. ~30 lines now
+   that the facade exists:
 
    ```js
    const { Cluster, HashPlacement } = require('distributed-core');
@@ -39,23 +52,26 @@ kernel boots on every pod; nothing uses it yet.
    The transport, AutoReclaim, and FailureDetector defaults match
    the spec we converged on with the upstream agent — no overrides
    needed unless we tune.
-3. **Skip** the standalone `src/cluster/pubsub-redis.js` —
-   `transport: { type: 'redis' }` is now first-party in the library
-   (upstream §4 first-party `RedisPubSubManager`). Our
-   `RedisMeshState.duplicateForPubSub()` from TD-4 is no longer the
-   PubSub seam; it stays for direct-Redis subscribe paths
-   (chat, taps).
-4. Wire `kernel.start()` into `src/app.js` startup. No other code
-   reads from it yet.
-5. Add Prometheus bridge: `src/cluster/metrics-prom.js` adapts the
-   `MetricsRegistry` interface to `prom-client` gauges/counters/
-   histograms. The existing `src/observability/cluster-metrics.js`
-   metric definitions become the *targets* — kernel events drive
-   their `set/inc` calls.
-6. Add a smoke test: three in-process `Cluster.create()` instances on
-   a shared in-memory transport (`type: 'memory'`), verify
-   `member-joined` fires three times and `EntityRegistrySyncAdapter`
-   propagates an entity.
+3. **RETIRED.** `src/cluster/pubsub-redis.js` is no longer needed —
+   `transport: { type: 'redis' }` is first-party in the library
+   (upstream §4 `RedisPubSubManager`). Our
+   `RedisMeshState.duplicateForPubSub()` from TD-4 stays for
+   direct-Redis subscribe paths (chat, taps).
+4. **DONE (`27709e0`).** `src/app.js` boots the kernel after
+   coordination façade init when `flags.COORDINATION_KERNEL` is
+   true. Failures are warned but do NOT block startup. Stop hook
+   tears down the kernel after `gracefulShutdown` drain, before
+   mediasoup teardown. No other code reads from `deps.kernel` yet.
+5. **PARTIAL (`<earlier>`).** `src/cluster/metrics-prom.js` exists as
+   a `PromMetricsRegistry` adapter (Counter/Gauge/Histogram + label
+   mangling + getSnapshot). Phase 1 wires it: kernel events drive
+   the existing `dcore_*` metrics defined in
+   `src/observability/cluster-metrics.js`.
+6. **DONE (`d327eae`).** `test/cluster-kernel-smoke.test.js` runs
+   three in-process `Cluster.create()` instances on the in-memory
+   transport, verifies all three see 3 members, asserts
+   `member-joined` fires twice on each, and exercises entity
+   propagation A → B and C via the sync adapter. **3/3 passing.**
 
 ### Definition of done
 - Three pods in Tilt show each other as ALIVE in a new (hidden) admin

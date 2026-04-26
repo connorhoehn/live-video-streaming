@@ -8,7 +8,19 @@ landings (`feat/graceful-drain` → `main`, fast-forward).
 > consolidation pass: TD-2, TD-3, TD-4, TD-6, TD-9, TD-10, TD-14,
 > TD-15, TD-16, TD-17 (full), TD-19; TD-5 partial; TD-1 documented
 > as resolved-by-rebuild. Outstanding: TD-7 (S3, phase 4), TD-8
-> (workers, phase 3), TD-18 (per-phase wiring, expected).
+> (workers, phase 3 — upstream Tier 1 fixes shipped at `ddfc729`,
+> our wiring pending phase 3), TD-18 (per-phase wiring, expected),
+> TD-20 (peerLoadProvider — landed in `<peer-load>`).
+>
+> **Phase-0 status (2026-04-26):** distributed-core installed via
+> `file:` link (`d327eae`); `src/cluster/kernel.js` + `src/app.js`
+> boot wiring landed (`27709e0`) behind `COORDINATION_KERNEL=off`;
+> smoke test 3/3 passing; pre-phase-2 baselines locked in
+> (`a7c4726`): TTR-after-pod-kill >60s, rolling-restart silent-
+> failure at 17s, scale-up 0/6 placement to new pod. Phase 0 is
+> mostly done — only the kernel-events → `dcore_*` metric bridge
+> remains, and that gets wired in phase 1 alongside the membership
+> swap.
 
 This file catalogues every known piece of debt or open question that
 the parallel landing of `MIGRATION-READINESS.md` gaps §1, §3, §4, §6,
