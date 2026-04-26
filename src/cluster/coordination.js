@@ -18,6 +18,14 @@
  *
  * Once a caller depends on a specific method here, do **not** silently
  * change its return shape — it is the migration contract.
+ *
+ * **Future replacement (upstream Tier 2, post-publish):** when
+ * `distributed-core` ships `cluster.scope('domain')` returning a sealed
+ * { router, lock, election } trio (per the 2026-04-26 cross-team agreement),
+ * this ~150-line façade collapses to ~10 lines wrapping
+ * `cluster.scope('channels')`. We keep the file as the swap point —
+ * callers continue to import `coordination.claimChannel(arn)` etc.,
+ * the body just becomes a one-line delegation per method.
  */
 
 'use strict';

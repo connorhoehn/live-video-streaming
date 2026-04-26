@@ -219,8 +219,32 @@ aggregator, thumbnail GC, recording re-indexer, cleanup scheduler)
 require an idempotency contract written first. See `04-migration-phases.md`
 phase 3.
 
+**Contract clauses agreed with upstream (2026-04-26):**
+
+- Workers register an `async onReclaim(resourceId, lock)` hook on
+  their `AutoReclaimPolicy`. The hook re-acquires any per-worker
+  lock scoped to the reclaimed resource and runs *before*
+  `reclaim:succeeded` fires. Application listeners downstream see a
+  fully-re-owned resource with locks already held — no
+  intermediate "owned but unlocked" state.
+- Hook throw semantics: policy emits `reclaim:failed` (not
+  `reclaim:succeeded`), releases the just-claimed resource, lets
+  the next jittered attempt try.
+- Hook is async; policy awaits before emitting success.
+- Workers MUST construct their `ClusterLeaderElection` with
+  `ownsRouter: false` (or rely on the `Cluster.create()` facade
+  which sets it implicitly). Required to avoid the shared-router
+  shutdown bug where the first election to call `stop()` tears
+  down the router under the others (upstream pin: confirmed code
+  inspection 2026-04-26 at `ClusterLeaderElection.ts:50-63`).
+
+These clauses are upstream Tier 1 fixes ("ship before our phase 2,"
+small additive PRs) and are expected to land in `distributed-core`
+before our publish-watcher fires next.
+
 **Next action:** size 2 days for contract + first worker (metrics
-aggregator).
+aggregator). Fold the two clauses above into the contract doc and
+the example worker.
 
 **Gates:** phase 3.
 
