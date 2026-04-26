@@ -19,11 +19,11 @@ improvements.
 
 ## validate-rolling-restart.sh — does a publish stream survive `kubectl rollout restart statefulset/sfu`
 
-| Phase   | Outcome      | Why |
-|---------|--------------|-----|
-| current | clean-failure | WHIP/WHEP have no migration path; client gets a clean WHIP error and reconnects. |
-| phase 2 | survived     | After ResourceRouter's transfer() and graceful drain, the new owner pod takes over before the old one terminates. |
-| phase 3 | survived (no audible glitch) | Producer/consumer migration with key-frame request makes the gap inaudible. |
+| Phase     | Outcome                    | Measured / Why |
+|-----------|----------------------------|-----|
+| current   | **silent-failure (measured 2026-04-26)** | Run on fresh image `tilt-f1d27755...`. Rollout completed in **17s**, all 3 pods recreated. The wcli `wcli` process kept running with no visible error, but **no producer was registered on the post-rollout pod** — the SFU lost the publish silently. Worst possible failure mode: client thinks it's publishing, no one is consuming. The migration motivation in concrete form. |
+| phase 2   | survived                   | After ResourceRouter's `transfer()` and graceful drain, the new owner pod takes over before the old one terminates. |
+| phase 3   | survived (no audible glitch) | Producer/consumer migration with key-frame request makes the gap inaudible. |
 
 `ROLLOUT_TIMEOUT` env (default 300s) bounds the `kubectl rollout
 status` wait — leave at 300s indefinitely; the cap is "did it
@@ -31,11 +31,15 @@ finish at all", not an SLO target.
 
 ## validate-scale-up.sh — placement of new channels after scale-up
 
-| Phase   | Assertion | Why |
-|---------|-----------|-----|
-| current | ≥1 post-scale channel lands on a NEW pod. | Sufficient to prove WHIP routing reaches new replicas. No balance assertion. |
-| phase 3 | New channels distribute proportionally to capacity (within ±20% of mean). | `HashPlacement` or `LeastLoadedPlacement` is the new default. |
-| phase 3+ | Existing channels rebalance after scale-up (within 60s, ±20% of mean). | Requires upstream `RebalancePolicy` (see chapter 5 of proposal). |
+| Phase     | Assertion                                            | Measured / Why |
+|-----------|------------------------------------------------------|-----|
+| current   | **0/6 post-scale channels reached new pod** (measured 2026-04-26) | Scaled `sfu` 2→4 replicas. New `sfu-3` came Ready, but of 6 post-scale channels created with WHIP requests round-robined across sfu-0..3, NONE landed on sfu-3 (one was "unresolvable" — sfu-3 podIP not yet in DNS at the moment of the script's lookup; the other 5 landed on existing pods). Confirms first-WHIP-wins client-side selection: scale-up is invisible to channel placement until phase 3 lands HashPlacement. |
+| phase 3   | New channels distribute proportionally to capacity (within ±20% of mean). | `HashPlacement` or `LeastLoadedPlacement` is the new default. |
+| phase 3+  | Existing channels rebalance after scale-up (within 60s, ±20% of mean). | Requires upstream `RebalancePolicy` (see chapter 5 of proposal). |
+
+> **Script note**: validate-scale-up.sh originally used bash 4+ `mapfile`,
+> which fails on macOS bash 3.2. Fixed in the same commit as this update
+> with a portable `read`-loop.
 
 `READY_TIMEOUT` env (default 180s) bounds StatefulSet ready-wait —
 leave at 180s; tightening is k8s scheduler latency, unrelated.

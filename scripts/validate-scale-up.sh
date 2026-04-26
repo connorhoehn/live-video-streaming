@@ -213,7 +213,12 @@ note "new pods after scale-up: $NEW_PODS"
 hdr "4. create $CHANNELS_PER_PHASE channels (phase B — post-scale, round-robin WHIP target)"
 # Round-robin WHIP target across all current pods so we exercise
 # "first-WHIP-wins" on every pod, not just sfu-0.
-mapfile -t POST_POD_ARR < <(kubectl -n "$NS" get pods -l app=sfu -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null | grep -v '^$')
+# Bash 3.2 (macOS default) lacks mapfile; use a portable read-loop.
+POST_POD_ARR=()
+while IFS= read -r _line; do
+  [ -z "$_line" ] && continue
+  POST_POD_ARR+=("$_line")
+done < <(kubectl -n "$NS" get pods -l app=sfu -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
 declare -a PHASE_B_OWNERS=()
 for n in $(seq 1 "$CHANNELS_PER_PHASE"); do
   TARGET=${POST_POD_ARR[$(( (n-1) % ${#POST_POD_ARR[@]} ))]}
