@@ -219,28 +219,39 @@ aggregator, thumbnail GC, recording re-indexer, cleanup scheduler)
 require an idempotency contract written first. See `04-migration-phases.md`
 phase 3.
 
-**Contract clauses agreed with upstream (2026-04-26):**
+**Contract clauses — SHIPPED upstream 2026-04-26 (commit `ddfc729`):**
 
-- Workers register an `async onReclaim(resourceId, lock)` hook on
-  their `AutoReclaimPolicy`. The hook re-acquires any per-worker
-  lock scoped to the reclaimed resource and runs *before*
-  `reclaim:succeeded` fires. Application listeners downstream see a
-  fully-re-owned resource with locks already held — no
-  intermediate "owned but unlocked" state.
-- Hook throw semantics: policy emits `reclaim:failed` (not
-  `reclaim:succeeded`), releases the just-claimed resource, lets
-  the next jittered attempt try.
-- Hook is async; policy awaits before emitting success.
-- Workers MUST construct their `ClusterLeaderElection` with
-  `ownsRouter: false` (or rely on the `Cluster.create()` facade
-  which sets it implicitly). Required to avoid the shared-router
-  shutdown bug where the first election to call `stop()` tears
-  down the router under the others (upstream pin: confirmed code
-  inspection 2026-04-26 at `ClusterLeaderElection.ts:50-63`).
+Tier 1 fixes landed in `distributed-core` with all three clauses we
+asked for plus the shared-router fix:
 
-These clauses are upstream Tier 1 fixes ("ship before our phase 2,"
-small additive PRs) and are expected to land in `distributed-core`
-before our publish-watcher fires next.
+- `ClusterLeaderElection.ownsRouter` (default `true` for backward
+  compat). `Cluster.election()` forces `false` so facade-managed
+  elections share the router safely. Resolves the
+  `ClusterLeaderElection.ts:50-63` shutdown bug where the first
+  election to `stop()` tore down the router under the others.
+- `AutoReclaimPolicy.onReclaim` async hook with all three contract
+  clauses we requested:
+  - **Ordering**: hook runs after registry claim, before
+    `reclaim:succeeded` event.
+  - **Throw rollback**: hook throw → `reclaim:failed` emitted, just-
+    claimed resource released, next jittered attempt retries.
+  - **Async**: hook returns Promise; policy awaits before emitting.
+
+7 new upstream tests, 127 suites / 2,122 tests green.
+
+**What this means for us:**
+
+- Phase 3 (4 leader-elected workers — metrics aggregator, thumbnail
+  GC, recording re-indexer, cleanup scheduler) works on a single
+  shared router. No registry proliferation, no shutdown bug.
+- Phase 2 reclaim handlers in `src/mesh/MeshPipeManager.js` and
+  `src/recording/CleanupBridge.js` can drop the planned explicit
+  `lock.acquire()` line — the lock re-acquisition lives in the
+  `onReclaim` hook now.
+
+Awaiting npm publish; the publish-watcher routine
+(`trig_01Vq3MfixgGfqiJMv53VsGuf`) picks up the version on its next
+fire after publish.
 
 **Next action:** size 2 days for contract + first worker (metrics
 aggregator). Fold the two clauses above into the contract doc and
@@ -490,7 +501,7 @@ through `coordination.cleanup.*` for a uniform interface.
 | TD-5  | partial                       | strong   | 2     | 1 day remaining |
 | TD-6  | **resolved (counter-only)**   | —        | 2     | enforcement at phase 2 |
 | TD-7  | open                          | strong   | 4     | 5 days |
-| TD-8  | open                          | strong   | 3     | 2 days |
+| TD-8  | upstream-unblocked, ours pending | strong   | 3     | 2 days (post-publish) |
 | TD-9  | **resolved (opt 1)**          | —        | —     | — |
 | TD-10 | **resolved**                  | —        | —     | — |
 | TD-11 | doc                           | —        | —     | none |
