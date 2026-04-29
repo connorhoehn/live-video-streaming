@@ -2,8 +2,20 @@ module.exports = (dependencies) => {
   return (req, res) => {
     try {
       const { roomId } = req.params;
-      const { roomManager } = dependencies;
-    
+      const { roomManager, clusterAdapter } = dependencies;
+
+    // If distributed-core is active, redirect to owning node if not local
+    if (clusterAdapter && !clusterAdapter.roomScope.isLocal(roomId)) {
+      const entity = clusterAdapter.roomScope.getEntity(roomId);
+      if (entity) {
+        return res.status(307).json({
+          redirect: true,
+          nodeId: entity.ownerNodeId,
+          roomId,
+        });
+      }
+    }
+
     const room = roomManager.getRoom(roomId);
     if (!room) {
       return res.status(404).json({ error: 'Room not found' });

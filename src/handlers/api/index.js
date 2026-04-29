@@ -251,6 +251,10 @@ module.exports = (dependencies) => {
   // backend connected (dev / single-pod).
   router.get('/nodes', async (req, res) => {
     try {
+      // Prefer distributed-core cluster membership when available
+      if (dependencies.clusterAdapter && dependencies.clusterAdapter._started) {
+        return res.json(dependencies.clusterAdapter.getAliveNodes());
+      }
       if (dependencies.coordination && dependencies.coordination.isConnected()) {
         const nodes = await dependencies.coordination.getMembers();
         return res.json(nodes);
