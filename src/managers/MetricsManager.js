@@ -1,8 +1,13 @@
 const { makeHttpRequest } = require('../utils/http');
 
 class MetricsManager {
-  constructor(nodeId) {
+  /**
+   * @param {string} nodeId
+   * @param {import('distributed-core').MetricsRegistry} [dcMetrics] - Optional distributed-core MetricsRegistry
+   */
+  constructor(nodeId, dcMetrics) {
     this.nodeId = nodeId;
+    this._dcMetrics = dcMetrics || null;
     this.thresholds = {
       scaleUpLoad: 75,
       scaleDownLoad: 20,
@@ -404,7 +409,22 @@ class MetricsManager {
       this.metrics.transportStats.consumers,
       this.metrics.nodeStats.participants
     );
+    this.metrics.nodeStats.load = currentLoad;
     this.checkThresholds(currentLoad);
+
+    // Bridge to distributed-core MetricsRegistry if available
+    if (this._dcMetrics) {
+      const labels = { nodeId: this.nodeId };
+      this._dcMetrics.gauge('sfu.transports.webrtc', labels).set(this.metrics.transportStats.webRtcTransports);
+      this._dcMetrics.gauge('sfu.transports.pipe', labels).set(this.metrics.transportStats.pipeTransports);
+      this._dcMetrics.gauge('sfu.producers', labels).set(this.metrics.transportStats.producers);
+      this._dcMetrics.gauge('sfu.consumers', labels).set(this.metrics.transportStats.consumers);
+      this._dcMetrics.gauge('sfu.participants', labels).set(this.metrics.nodeStats.participants);
+      this._dcMetrics.gauge('sfu.rooms', labels).set(this.metrics.nodeStats.rooms);
+      this._dcMetrics.gauge('sfu.node.load', labels).set(currentLoad);
+      this._dcMetrics.gauge('sfu.routers', labels).set(this.metrics.routerStats.routers);
+      this._dcMetrics.gauge('sfu.workers', labels).set(this.metrics.routerStats.workers);
+    }
 
     return this.metrics;
   }

@@ -3,7 +3,7 @@ const cors = require('cors');
 const path = require('path');
 const mediasoup = require('mediasoup');
 
-// Core components
+// Core components (legacy — used only when USE_DISTRIBUTED_CORE is false)
 const ClusterCoordinator = require('./core/ClusterCoordinator');
 const WebServer = require('./core/WebServer');
 
@@ -16,6 +16,8 @@ const RouterManager = require('./managers/RouterManager');
 
 // Services
 const RedisMeshState = require('./services/redis-mesh-state');
+const ClusterAdapter = require('./services/cluster-adapter');
+const EntityRegistryMeshAdapter = require('./services/entity-registry-mesh-adapter');
 
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
@@ -23,25 +25,48 @@ const MeshCoordinator = require('./mesh/index');
 const WebSocketHandler = require('./websocket/index');
 const apiRoutes = require('./handlers/api/index');
 
+// Load cluster config from config.json
+const clusterConfig = (() => {
+  try {
+    return require('../config.json').cluster || {};
+  } catch { return {}; }
+})();
+
 class Application {
   constructor() {
     this.config = this.loadConfig();
     this.dependencies = {};
     this.servers = {};
     this.isInitialized = false;
+    this.useDistributedCore = process.env.USE_DISTRIBUTED_CORE === 'true';
   }
 
   loadConfig() {
+    const nodeId = process.env.NODE_ID || 'sfu1';
+    const sfuPort = parseInt(process.env.PORT) || 3001;
+
+    // Derive cluster port from SFU port offset (sfu1=4101, sfu2=4102, sfu3=4103)
+    const portOffset = sfuPort - 3000;
+    const clusterPort = (clusterConfig.baseClusterPort || 4100) + portOffset;
+
     return {
-      nodeId: process.env.NODE_ID || 'sfu1',
-      sfuPort: parseInt(process.env.PORT) || 3001,
+      nodeId,
+      sfuPort,
       webPort: parseInt(process.env.WEB_PORT) || 2020,
       coordinatorPort: parseInt(process.env.COORDINATOR_PORT) || 4000,
       host: process.env.HOST || 'localhost',
       coordinatorUrl: process.env.COORDINATOR_URL || 'http://localhost:4000',
       signalingUrl: process.env.SIGNALING_SERVER || 'http://localhost:3000',
       mediasoupLogLevel: process.env.DEBUG ? 'debug' : 'warn',
-      mediasoupAnnouncedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1'
+      mediasoupAnnouncedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1',
+      // distributed-core cluster settings
+      clusterPort,
+      redisUrl: clusterConfig.redisUrl || 'redis://localhost:6377',
+      seedNodes: process.env.SEED_NODES
+        ? process.env.SEED_NODES.split(',')
+        : (clusterConfig.seedNodes || []),
+      failureDetection: clusterConfig.failureDetection || {},
+      registryType: clusterConfig.registry || 'crdt',
     };
   }
 
@@ -49,31 +74,42 @@ class Application {
     if (this.isInitialized) return;
 
     try {
-      console.log(`🚀 Initializing application ${this.config.nodeId}...`);
-      
+      const mode = this.useDistributedCore ? 'distributed-core' : 'legacy coordinator';
+      console.log(`Initializing application ${this.config.nodeId} [${mode}]...`);
+
       // Initialize MediaSoup
       await this.initializeMediaSoup();
-      
+
       // Initialize managers
       this.initializeManagers();
-      
+
       // Initialize services
       await this.initializeServices();
-      
-      // Initialize mesh coordination
-      await this.initializeMeshCoordination();
-      
+
+      if (this.useDistributedCore) {
+        // New path: peer-to-peer coordination via distributed-core
+        await this.initializeCluster();
+      } else {
+        // Legacy path: central coordinator
+        await this.initializeMeshCoordination();
+      }
+
       // Initialize servers
       await this.initializeServers();
-      
-      // Register with cluster coordinator
-      await this.registerWithCluster();
-      
+
+      if (this.useDistributedCore) {
+        // Start metrics publishing loop (replaces registerWithCluster + startStatsReporting)
+        this.startMetricsPublishing();
+      } else {
+        // Legacy: register with central coordinator
+        await this.registerWithCluster();
+      }
+
       this.isInitialized = true;
-      console.log(`✅ Application ${this.config.nodeId} initialized successfully`);
-      
+      console.log(`Application ${this.config.nodeId} initialized successfully`);
+
     } catch (error) {
-      console.error('❌ Application initialization failed:', error);
+      console.error('Application initialization failed:', error);
       throw error;
     }
   }
@@ -152,7 +188,7 @@ class Application {
 
     this.dependencies.mediasoupConfig = mediasoupConfig;
 
-    console.log(`📡 MediaSoup worker and router created for ${this.config.nodeId}`);
+    console.log(`MediaSoup worker and router created for ${this.config.nodeId}`);
   }
 
   async restartWorker() {
@@ -189,58 +225,124 @@ class Application {
 
   initializeManagers() {
     this.dependencies.peerManager = new PeerManager();
-    this.dependencies.metricsManager = new MetricsManager(this.config.nodeId);
-    this.dependencies.clusterCoordinator = new ClusterCoordinator();
-    
-    // Initialize streams collection
     this.dependencies.streams = new Map();
-    
-    console.log('📊 Managers initialized');
+
+    if (this.useDistributedCore) {
+      // ClusterAdapter creates its own MetricsRegistry — pass it to MetricsManager
+      // (ClusterAdapter is created later in initializeCluster; MetricsManager gets
+      // the MetricsRegistry bridged in initializeCluster after construction.)
+      this.dependencies.metricsManager = new MetricsManager(this.config.nodeId);
+    } else {
+      this.dependencies.metricsManager = new MetricsManager(this.config.nodeId);
+      this.dependencies.clusterCoordinator = new ClusterCoordinator();
+    }
+
+    console.log('Managers initialized');
   }
 
   async initializeServices() {
-    // Initialize Redis mesh state
-    this.dependencies.redisMesh = new RedisMeshState({
-      nodeId: this.config.nodeId,
-      redisUrl: 'redis://localhost:6377'
-    });
-    
-    try {
-      await this.dependencies.redisMesh.connect();
-      // Clear old state for this node on startup
-      await this.dependencies.redisMesh.clearNodeState();
-      console.log('✅ Redis mesh state connected');
-    } catch (error) {
-      console.warn('⚠️  Redis mesh state connection failed:', error.message);
+    if (!this.useDistributedCore) {
+      // Legacy path: Redis-backed mesh state
+      this.dependencies.redisMesh = new RedisMeshState({
+        nodeId: this.config.nodeId,
+        redisUrl: this.config.redisUrl,
+      });
+
+      try {
+        await this.dependencies.redisMesh.connect();
+        await this.dependencies.redisMesh.clearNodeState();
+        console.log('Redis mesh state connected');
+      } catch (error) {
+        console.warn('Redis mesh state connection failed:', error.message);
+      }
     }
-    
+    // When useDistributedCore is true, redisMesh is wired as
+    // EntityRegistryMeshAdapter in initializeCluster() after the cluster starts.
+
     this.dependencies.roomManager = new RoomManager();
     this.dependencies.transportManager = new TransportManager(
       this.dependencies.router,
       this.dependencies.mediasoupConfig
     );
     this.dependencies.routerManager = new RouterManager(
-      [this.dependencies.worker], // Pass as array
-      this.dependencies.mediasoupConfig
+      [this.dependencies.worker],
+      {
+        nodeId: this.config.nodeId,
+        ...this.dependencies.mediasoupConfig,
+      }
     );
-    
+
     // Register the main router with the RouterManager
     await this.dependencies.routerManager.addRouter(this.dependencies.router, {
       isDefault: true,
       workerId: this.dependencies.worker.pid
     });
-    
-    console.log('🔧 Services initialized');
+
+    console.log('Services initialized');
   }
 
+  /**
+   * New path: initialize distributed-core Cluster for peer-to-peer coordination.
+   * Replaces initializeMeshCoordination + registerWithCluster.
+   */
+  async initializeCluster() {
+    const clusterAdapter = new ClusterAdapter(this.config.nodeId, {
+      redisUrl: this.config.redisUrl,
+      clusterPort: this.config.clusterPort,
+      seedNodes: this.config.seedNodes,
+      failureDetection: this.config.failureDetection,
+      registryType: this.config.registryType,
+    });
+
+    await clusterAdapter.initialize();
+
+    this.dependencies.clusterAdapter = clusterAdapter;
+
+    // Wire EntityRegistryMeshAdapter as the redisMesh drop-in replacement.
+    // All consuming code (webrtcEvents, produce.js, websocket/index.js) reads
+    // dependencies.redisMesh — this adapter routes those calls through
+    // distributed-core's EntityRegistry scopes instead of Redis.
+    this.dependencies.redisMesh = new EntityRegistryMeshAdapter(clusterAdapter);
+
+    // Bridge MetricsManager to distributed-core MetricsRegistry
+    this.dependencies.metricsManager._dcMetrics = clusterAdapter.metrics;
+
+    // Wire RouterManager to use cluster adapter for PubSub and node discovery
+    this.dependencies.routerManager.setClusterAdapter(clusterAdapter);
+
+    // Handle room reclaim after node failure: re-create the room shell so new
+    // participants are routed here. Existing participants on the dead node must
+    // reconnect (MediaSoup transports are not transferable).
+    clusterAdapter.onRoomReclaimed = (roomId, metadata) => {
+      console.log(`[Reclaim] Re-creating room shell: ${roomId}`);
+      const roomManager = this.dependencies.roomManager;
+      if (!roomManager.getRoom(roomId)) {
+        roomManager.createRoom({
+          roomId,
+          metadata: metadata || {},
+        }).catch(err => {
+          console.error(`[Reclaim] Failed to re-create room ${roomId}:`, err.message);
+        });
+      }
+    };
+
+    // Also expose on dependencies for API handlers
+    this.dependencies.nodeId = this.config.nodeId;
+
+    console.log('distributed-core cluster initialized');
+  }
+
+  /**
+   * Legacy path: mesh coordination via central coordinator.
+   */
   async initializeMeshCoordination() {
     this.dependencies.meshCoordinator = new MeshCoordinator(
       this.config.nodeId,
       this.config.coordinatorUrl,
       this.config.signalingUrl
     );
-    
-    console.log('🌐 Mesh coordination initialized');
+
+    console.log('Mesh coordination initialized');
   }
 
   async initializeServers() {
@@ -248,40 +350,54 @@ class Application {
     const sfuApp = express();
     sfuApp.use(cors());
     sfuApp.use(express.json());
-    
+
     // Mount API routes
     sfuApp.use('/api', apiRoutes({
       ...this.dependencies,
       nodeId: this.config.nodeId
     }));
-    
-    // Add dependency injection for routes
+
     this.dependencies.nodeId = this.config.nodeId;
-    
+
     this.servers.sfuServer = sfuApp.listen(this.config.sfuPort, () => {
-      console.log(`🚀 SFU server running on port ${this.config.sfuPort}`);
+      console.log(`SFU server running on port ${this.config.sfuPort}`);
     });
-    
+
     // Initialize WebSocket handler
     this.dependencies.webSocketHandler = new WebSocketHandler(
       this.servers.sfuServer,
       this.dependencies
     );
     this.dependencies.webSocketHandler.initialize();
-    
-    // Create web server only on coordinator node
-    if (this.config.nodeId === 'coordinator' || process.env.IS_COORDINATOR === 'true') {
-      // Start node timeout enforcement (60s timeout from config.json)
-      this.dependencies.clusterCoordinator.startTimeoutEnforcement(60000);
 
-      this.servers.webServer = new WebServer({
-        port: this.config.webPort,
-        coordinatorUrl: this.config.coordinatorUrl
+    if (this.useDistributedCore) {
+      // Every node can serve visualization data — no dedicated coordinator needed
+      sfuApp.get('/api/visualization', (req, res) => {
+        res.json(this.dependencies.clusterAdapter.getVisualizationData());
       });
-      await this.servers.webServer.start();
-      
-      // Create cluster coordinator server
-      await this.startClusterCoordinator();
+
+      // Optionally start the web dashboard server on this node
+      if (process.env.IS_DASHBOARD === 'true') {
+        this.servers.webServer = new WebServer({
+          port: this.config.webPort,
+          // Point dashboard proxy at this node's own SFU API
+          coordinatorUrl: `http://localhost:${this.config.sfuPort}`,
+        });
+        await this.servers.webServer.start();
+      }
+    } else {
+      // Legacy: coordinator-only web server and coordinator HTTP API
+      if (this.config.nodeId === 'coordinator' || process.env.IS_COORDINATOR === 'true') {
+        this.dependencies.clusterCoordinator.startTimeoutEnforcement(60000);
+
+        this.servers.webServer = new WebServer({
+          port: this.config.webPort,
+          coordinatorUrl: this.config.coordinatorUrl
+        });
+        await this.servers.webServer.start();
+
+        await this.startClusterCoordinator();
+      }
     }
   }
 
@@ -289,16 +405,18 @@ class Application {
     const coordinatorApp = express();
     coordinatorApp.use(cors());
     coordinatorApp.use(express.json());
-    
-    // Import and use coordinator API handler
+
     const coordinatorApiHandler = require('./handlers/api/coordinator');
     coordinatorApp.use('/api', coordinatorApiHandler(this.dependencies.clusterCoordinator));
-    
+
     this.servers.coordinatorServer = coordinatorApp.listen(this.config.coordinatorPort, () => {
-      console.log(`🎯 Cluster Coordinator running on port ${this.config.coordinatorPort}`);
+      console.log(`Cluster Coordinator running on port ${this.config.coordinatorPort}`);
     });
   }
 
+  /**
+   * Legacy: register with central coordinator.
+   */
   async registerWithCluster() {
     if (this.config.nodeId !== 'coordinator') {
       try {
@@ -307,7 +425,7 @@ class Application {
           port: this.config.sfuPort,
           capacity: 100
         });
-        
+
         await this.dependencies.meshCoordinator.registerWithSignaling({
           port: this.config.sfuPort,
           capabilities: {
@@ -316,16 +434,18 @@ class Application {
             recording: false
           }
         });
-        
-        // Start periodic stats reporting
+
         this.startStatsReporting();
-        
+
       } catch (error) {
-        console.warn('⚠️ Failed to register with cluster:', error.message);
+        console.warn('Failed to register with cluster:', error.message);
       }
     }
   }
 
+  /**
+   * Legacy: periodic stats reporting to central coordinator.
+   */
   startStatsReporting() {
     setInterval(async () => {
       try {
@@ -334,10 +454,9 @@ class Application {
           rooms: this.dependencies.roomManager.getAllRooms().length,
           participants: this.dependencies.peerManager.getAllPeers().length
         };
-        
+
         await this.dependencies.meshCoordinator.updateStats(stats);
-        
-        // Also update node status in Redis
+
         if (this.dependencies.redisMesh && this.dependencies.redisMesh.connected) {
           await this.dependencies.redisMesh.updateNodeStatus({
             id: this.config.nodeId,
@@ -347,49 +466,71 @@ class Application {
             participants: stats.participants
           });
 
-          // Reconcile: prune stale Redis pipe entries that no longer
-          // correspond to live in-memory pipe transports on this node
           if (this.dependencies.transportManager) {
             const validIds = Array.from(this.dependencies.transportManager.pipeTransports.keys());
             await this.dependencies.redisMesh.validatePipeTransports(this.config.nodeId, validIds);
           }
         }
       } catch (error) {
-        console.error('❌ Failed to report stats:', error.message);
+        console.error('Failed to report stats:', error.message);
+      }
+    }, 5000);
+  }
+
+  /**
+   * New path: periodic metrics publishing via distributed-core PubSub.
+   * Replaces startStatsReporting + registerWithCluster.
+   */
+  startMetricsPublishing() {
+    setInterval(() => {
+      try {
+        // Compute current metrics (also updates MetricsRegistry gauges via bridge)
+        const metrics = this.dependencies.metricsManager.getMetrics();
+        const load = metrics.nodeStats.load;
+
+        // Publish load to cluster so other nodes can make placement decisions
+        this.dependencies.clusterAdapter.publishLoad(load);
+      } catch (error) {
+        console.error('Failed to publish metrics:', error.message);
       }
     }, 5000);
   }
 
   async shutdown() {
-    console.log('🛑 Shutting down application...');
-    
-    // Stop timeout enforcement
+    console.log('Shutting down application...');
+
+    // Stop distributed-core cluster (graceful leave)
+    if (this.dependencies.clusterAdapter) {
+      await this.dependencies.clusterAdapter.shutdown();
+    }
+
+    // Stop legacy coordinator timeout enforcement
     if (this.dependencies.clusterCoordinator) {
       this.dependencies.clusterCoordinator.stopTimeoutEnforcement();
     }
 
-    // Disconnect from Redis
-    if (this.dependencies.redisMesh) {
+    // Disconnect from Redis (legacy path only; EntityRegistryMeshAdapter is a no-op)
+    if (this.dependencies.redisMesh && this.dependencies.redisMesh.disconnect) {
       await this.dependencies.redisMesh.disconnect();
     }
-    
+
     // Close MediaSoup worker
     if (this.dependencies.worker) {
       this.dependencies.worker.close();
     }
-    
+
     // Close servers
     Object.values(this.servers).forEach(server => {
       if (server && server.close) {
         server.close();
       }
     });
-    
+
     if (this.servers.webServer) {
       await this.servers.webServer.stop();
     }
-    
-    console.log('✅ Application shutdown complete');
+
+    console.log('Application shutdown complete');
   }
 
   getDependencies() {

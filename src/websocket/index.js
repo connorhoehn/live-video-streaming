@@ -143,12 +143,12 @@ class WebSocketHandler {
    * Clean up pipe resources across remote nodes when a streamer disconnects.
    *
    * This handles three things:
-   * 1. Queries Redis for pipe producers where this node is the source and
+   * 1. Queries pipe producer state where this node is the source and
    *    the participantId matches the disconnecting peer.
    * 2. Sends an HTTP POST to each target node's /api/pipe-transports/cleanup
    *    endpoint so the target node can remove the piped participant/producer
    *    from its local room.
-   * 3. Deletes the Redis pipe producer keys.
+   * 3. Releases the pipe producer entities.
    */
   async cleanupCrossNodePipes(participantId) {
     const { redisMesh, nodeId } = this.dependencies;
@@ -170,18 +170,18 @@ class WebSocketHandler {
         return;
       }
 
-      console.log(`🧹 [DISCONNECT] Cleaning up ${participantPipes.length} cross-node pipe(s) for participant ${participantId}`);
+      console.log(`[DISCONNECT] Cleaning up ${participantPipes.length} cross-node pipe(s) for participant ${participantId}`);
 
       // Get active nodes so we can resolve target node host/port
       const activeNodes = await redisMesh.getActiveNodes();
-      const nodeMap = new Map(activeNodes.map(n => [n.id, n]));
+      const nodeMap = new Map(activeNodes.map(n => [n.id || n.nodeId, n]));
 
       for (const pipeInfo of participantPipes) {
         try {
           // 1. Notify the target node to clean up its local room state
           const targetNode = nodeMap.get(pipeInfo.targetNode);
           if (targetNode) {
-            console.log(`🧹 [DISCONNECT] Notifying node ${pipeInfo.targetNode} to clean up piped producer (originalProducerId: ${pipeInfo.originalProducerId})`);
+            console.log(`[DISCONNECT] Notifying node ${pipeInfo.targetNode} to clean up piped producer (originalProducerId: ${pipeInfo.originalProducerId})`);
             try {
               await makeHttpRequest({
                 hostname: targetNode.host,
@@ -195,39 +195,36 @@ class WebSocketHandler {
                 roomId: pipeInfo.roomId
               });
             } catch (httpError) {
-              console.error(`❌ [DISCONNECT] Failed to notify node ${pipeInfo.targetNode}:`, httpError.message);
+              console.error(`[DISCONNECT] Failed to notify node ${pipeInfo.targetNode}:`, httpError.message);
             }
           } else {
-            console.warn(`⚠️  [DISCONNECT] Target node ${pipeInfo.targetNode} not found in active nodes, skipping HTTP cleanup`);
+            console.warn(`[DISCONNECT] Target node ${pipeInfo.targetNode} not found in active nodes, skipping HTTP cleanup`);
           }
 
-          // 2. Clean up the Redis pipe producer key
+          // 2. Release the pipe producer entity
           await redisMesh.removePipeProducer(
             pipeInfo.originalProducerId,
             pipeInfo.targetNode
           );
 
-          // 3. Close the local PipeConsumer on the source node's pipe transport
-          //    The pipeProducerId stored in Redis is actually the PipeConsumer ID
-          //    created during fan-out (see performMeshFanOut).
+          // 3. Close the local PipeConsumer on the source node's pipe transport.
+          //    The pipeProducerId is actually the PipeConsumer ID created during
+          //    fan-out. The consumer auto-closes when its producer closes (which
+          //    already happened in cleanupPeerResources). Log for traceability.
           if (pipeInfo.transportId) {
             const pipeTransportInfo = this.transportManager.getPipeTransport(pipeInfo.transportId);
             if (pipeTransportInfo && pipeTransportInfo.transport) {
-              // PipeConsumers live on the transport; closing them stops RTP flow.
-              // mediasoup doesn't expose a direct getConsumer-by-id on transports,
-              // but the consumer auto-closes when its producer closes (which already
-              // happened above in cleanupPeerResources). Log for traceability.
-              console.log(`🧹 [DISCONNECT] Source pipe transport ${pipeInfo.transportId} pipe consumer ${pipeInfo.pipeProducerId} will auto-close (producer gone)`);
+              console.log(`[DISCONNECT] Source pipe transport ${pipeInfo.transportId} pipe consumer ${pipeInfo.pipeProducerId} will auto-close (producer gone)`);
             }
           }
         } catch (pipeError) {
-          console.error(`❌ [DISCONNECT] Failed to clean up pipe for originalProducerId ${pipeInfo.originalProducerId}:`, pipeError.message);
+          console.error(`[DISCONNECT] Failed to clean up pipe for originalProducerId ${pipeInfo.originalProducerId}:`, pipeError.message);
         }
       }
 
-      console.log(`🧹 [DISCONNECT] Cross-node pipe cleanup complete for participant ${participantId}`);
+      console.log(`[DISCONNECT] Cross-node pipe cleanup complete for participant ${participantId}`);
     } catch (error) {
-      console.error(`❌ [DISCONNECT] Cross-node pipe cleanup error:`, error);
+      console.error(`[DISCONNECT] Cross-node pipe cleanup error:`, error);
     }
   }
 

@@ -126,13 +126,33 @@ module.exports = (dependencies) => {
   router.post('/select-sfu-node', (req, res) => {
     try {
       const { streamId, operation, excludeNodes = [] } = req.body;
-      
+
+      // Use distributed-core placement if available
+      if (dependencies.clusterAdapter) {
+        const aliveNodes = dependencies.clusterAdapter.getAliveNodes();
+        const candidates = aliveNodes
+          .filter(n => !excludeNodes.includes(n.nodeId))
+          .sort((a, b) => a.load - b.load);
+
+        if (candidates.length === 0) {
+          return res.status(503).json({ error: 'No SFU nodes available' });
+        }
+
+        const selected = candidates[0];
+        return res.json({
+          nodeId: selected.nodeId,
+          host: selected.host,
+          port: selected.port,
+        });
+      }
+
+      // Legacy: use MetricsManager's discovered nodes
       const selectedNode = dependencies.metricsManager.selectBestSfuNode(excludeNodes);
-      
+
       if (!selectedNode) {
         return res.status(503).json({ error: 'No SFU nodes available' });
       }
-      
+
       res.json({
         nodeId: selectedNode.nodeId,
         host: 'localhost',
@@ -234,10 +254,15 @@ module.exports = (dependencies) => {
   // Producer management endpoints
   router.get('/producers', getProducers(dependencies));
 
-  // Cluster coordinator endpoints (moved from cluster-coordinator.js)
+  // Cluster node discovery
   router.get('/nodes', (req, res) => {
-    const nodes = dependencies.clusterCoordinator ? 
-      dependencies.clusterCoordinator.getNodes() : 
+    // Use distributed-core membership if available
+    if (dependencies.clusterAdapter) {
+      return res.json(dependencies.clusterAdapter.getAliveNodes());
+    }
+    // Legacy: coordinator or metrics discovery
+    const nodes = dependencies.clusterCoordinator ?
+      dependencies.clusterCoordinator.getNodes() :
       dependencies.metricsManager.getAllSfuNodes();
     res.json(nodes);
   });

@@ -25,7 +25,8 @@
     "redis": "^5.6.0",
     "socket.io": "^4.7.2",
     "socket.io-client": "^4.8.1",
-    "ws": "^8.14.2"
+    "ws": "^8.14.2",
+    "distributed-core": "file:../distributed-core"
   },
   "devDependencies": {
     "concurrently": "^8.2.2",
