@@ -1,3 +1,4 @@
+const log = require('../../log').child({ subsystem: 'api-pipe' });
 /**
  * Cleanup endpoint for cross-node pipe resources.
  *
@@ -18,7 +19,7 @@ module.exports = (dependencies) => async (req, res) => {
       });
     }
 
-    console.log(`🧹 [PIPE-CLEANUP] Cleaning up piped producer for participant ${participantId} in room ${roomId} (originalProducerId: ${originalProducerId})`);
+    log.info(`🧹 [PIPE-CLEANUP] Cleaning up piped producer for participant ${participantId} in room ${roomId} (originalProducerId: ${originalProducerId})`);
 
     let producerClosed = false;
     let participantRemoved = false;
@@ -31,7 +32,7 @@ module.exports = (dependencies) => async (req, res) => {
         // Look through the participant's producers for one matching the originalProducerId
         for (const [producerId, producerInfo] of participant.producers.entries()) {
           if (producerInfo.originalProducerId === originalProducerId) {
-            console.log(`🧹 [PIPE-CLEANUP] Removing piped producer ${producerId} from participant ${participantId}`);
+            log.info(`🧹 [PIPE-CLEANUP] Removing piped producer ${producerId} from participant ${participantId}`);
             participant.producers.delete(producerId);
 
             // Also remove from the room-level producers map
@@ -47,7 +48,7 @@ module.exports = (dependencies) => async (req, res) => {
         // If the participant has no more producers and is a piped participant, remove them
         if (participant.producers.size === 0 &&
             participant.metadata && participant.metadata.isPiped) {
-          console.log(`🧹 [PIPE-CLEANUP] Removing piped participant ${participantId} from room ${roomId} (no producers left)`);
+          log.info(`🧹 [PIPE-CLEANUP] Removing piped participant ${participantId} from room ${roomId} (no producers left)`);
           room.participants.delete(participantId);
           room.producers.delete(participantId);
           room.consumers.delete(participantId);
@@ -69,7 +70,7 @@ module.exports = (dependencies) => async (req, res) => {
       // The room-level removal above is the important part for discovery.
     }
 
-    console.log(`🧹 [PIPE-CLEANUP] Done on ${nodeId}: producerClosed=${producerClosed}, participantRemoved=${participantRemoved}`);
+    log.info(`🧹 [PIPE-CLEANUP] Done on ${nodeId}: producerClosed=${producerClosed}, participantRemoved=${participantRemoved}`);
 
     res.status(200).json({
       success: true,
@@ -77,7 +78,7 @@ module.exports = (dependencies) => async (req, res) => {
       participantRemoved
     });
   } catch (error) {
-    console.error(`❌ [PIPE-CLEANUP] Failed:`, error);
+    log.error(`❌ [PIPE-CLEANUP] Failed:`, error);
     res.status(500).json({ error: error.message });
   }
 };

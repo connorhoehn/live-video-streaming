@@ -1,3 +1,4 @@
+const log = require('../../log').child({ subsystem: 'api-channels' });
 // POST /api/channels/:arn/timed-metadata
 //
 // Queues a DATERANGE-style metadata payload for the channel's HLS playlist.
@@ -49,7 +50,7 @@ const post = (deps) => async (req, res) => {
       channelArn: arn,
     });
   } catch (err) {
-    console.error('[timed-metadata] post failed:', err);
+    log.error({ err: err.message }, 'timed-metadata post failed');
     res.status(500).type('text/plain').send(err.message);
   }
 };

@@ -1,3 +1,4 @@
+const log = require('../../log').child({ subsystem: 'api-channels' });
 // Channel-aware mediasoup transport API.
 // Mounts under /api/channels/:arn/* - delegates to TransportManager / MeshPipeManager.
 // Stream-key Bearer auth required on producer paths; consumer paths are open.
@@ -95,7 +96,7 @@ module.exports = (deps) => {
       const live = transportManager.getProducer(producer.id);
       if (meshPipeManager) {
         meshPipeManager.fanOutProducer({ producer: live, roomId: arn, participantId })
-          .catch(err => console.error('[CHAN] fan-out failed:', err.message));
+          .catch(err => log.error({ err: err.message }, 'channel fan-out failed'));
       }
       if (streamEventsHub) {
         streamEventsHub.emit(arn, 'producer.added', {
@@ -111,11 +112,11 @@ module.exports = (deps) => {
       }
       if (deps.recordingManager) {
         deps.recordingManager.startRecording(arn)
-          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[CHAN] recording start failed:', err.message); });
+          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') log.error({ err: err.message }, 'channel recording start failed'); });
       }
       if (deps.thumbnailManager && producer.kind === 'video') {
         deps.thumbnailManager.ensureChannel(arn)
-          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[CHAN] thumbnail start failed:', err.message); });
+          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') log.error({ err: err.message }, 'channel thumbnail start failed'); });
       }
       if (webhookDispatcher) {
         webhookDispatcher.emit(arn, 'stream.started', {

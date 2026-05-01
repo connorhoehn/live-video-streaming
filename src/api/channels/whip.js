@@ -1,3 +1,4 @@
+const log = require('../../log').child({ subsystem: 'api-channels' });
 // POST /api/channels/:arn/whip   Content-Type: application/sdp   Authorization: Bearer <streamKey>
 // Body = SDP offer. Returns 201 with SDP answer body and Location header.
 // Implements minimum-viable WHIP (RFC 9725 / draft-ietf-wish-whip).
@@ -54,7 +55,7 @@ module.exports = (deps) => {
       await deps.roomManager.addProducerToParticipant(arn, participantId, p.id, { kind: plan.kind });
       if (deps.meshPipeManager) {
         deps.meshPipeManager.fanOutProducer({ producer: live, roomId: arn, participantId })
-          .catch(err => console.error('[WHIP] fan-out failed:', err.message));
+          .catch(err => log.error({ err: err.message }, 'WHIP fan-out failed'));
       }
       if (deps.streamEventsHub) {
         deps.streamEventsHub.emit(arn, 'producer.added', {
@@ -70,11 +71,11 @@ module.exports = (deps) => {
       }
       if (deps.recordingManager) {
         deps.recordingManager.startRecording(arn)
-          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[WHIP] recording start failed:', err.message); });
+          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') log.error({ err: err.message }, 'WHIP recording start failed'); });
       }
       if (deps.thumbnailManager && plan.kind === 'video') {
         deps.thumbnailManager.ensureChannel(arn)
-          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[WHIP] thumbnail start failed:', err.message); });
+          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') log.error({ err: err.message }, 'WHIP thumbnail start failed'); });
       }
       if (deps.webhookDispatcher) {
         deps.webhookDispatcher.emit(arn, 'stream.started', {
@@ -97,7 +98,7 @@ module.exports = (deps) => {
       .set('Location', `/api/channels/${encodeURIComponent(arn)}/whip/${tInfo.id}`)
       .send(answerSdp);
   } catch (err) {
-    console.error('[WHIP] failed:', err);
+    log.error({ err: err.message }, 'WHIP failed');
     res.status(500).type('text/plain').send(err.message);
   }
   }];

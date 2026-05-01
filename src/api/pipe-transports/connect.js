@@ -14,10 +14,10 @@ module.exports = (transportManager) => async (req, res) => {
     // Connect pipe transport through manager
     await transportManager.connectPipeTransport(transportId, { ip, port, srtpParameters });
 
-    console.log(`🚇 [PIPE] Connected pipe transport ${transportId} to ${ip}:${port}`);
+    log.info(`🚇 [PIPE] Connected pipe transport ${transportId} to ${ip}:${port}`);
     res.status(200).json({ success: true });
   } catch (error) {
-    console.error('Error connecting pipe transport:', error);
+    log.error('Error connecting pipe transport:', error);
     res.status(500).json({ error: error.message });
   }
 };

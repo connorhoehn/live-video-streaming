@@ -1,3 +1,4 @@
+const log = require('../../log').child({ subsystem: 'api-channels' });
 // POST /api/channels/:arn/participant-tokens
 // Auth: Bearer streamKey (channel owner only).
 // Body: { role: 'publisher'|'subscriber', ttlSeconds?: number }

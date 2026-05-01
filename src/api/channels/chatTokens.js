@@ -1,3 +1,4 @@
+const log = require('../../log').child({ subsystem: 'api-channels' });
 // POST /api/channels/:arn/chat-tokens
 //
 // Mirrors AWS IVS Chat `CreateChatTokenCommand`. Returns a short-lived
@@ -75,7 +76,7 @@ const post = (deps) => async (req, res) => {
       tokenExpirationTime: exp,
     });
   } catch (err) {
-    console.error('[chat-tokens] post failed:', err);
+    log.error({ err: err.message }, 'chat-tokens post failed');
     res.status(500).json({ error: err.message });
   }
 };

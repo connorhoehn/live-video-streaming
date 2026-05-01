@@ -1,3 +1,4 @@
+const log = require('../../log').child({ subsystem: 'api-pipe' });
 /**
  * Ensure a producer is piped to the target router using canonical Mediasoup v3 pattern
  * @param {Object} params - Parameters
@@ -12,24 +13,24 @@ async function ensureProducerPipedToRouter({ producerId, routerManager, targetRo
     throw new Error('Target router is undefined');
   }
 
-  console.log(`🔍 [PIPE] Ensuring producer ${producerId} is piped to router ${targetRouter.id}`);
+  log.info(`🔍 [PIPE] Ensuring producer ${producerId} is piped to router ${targetRouter.id}`);
   
   // First, check if producer is already piped to the target router
   // In Mediasoup, when a producer is piped, it creates a new producer on the target router
   // We need to check if there's already a piped producer for this original producer
   try {
     const targetProducers = targetRouter.getProducers();
-    console.log(`🔍 [PIPE] Target router ${targetRouter.id} has ${targetProducers.length} producers`);
+    log.info(`🔍 [PIPE] Target router ${targetRouter.id} has ${targetProducers.length} producers`);
     
     // Check if any producer has the original producer ID in its appData
     for (const producer of targetProducers) {
       if (producer.appData && producer.appData.originalProducerId === producerId) {
-        console.log(`✅ [PIPE] Producer ${producerId} already piped to router ${targetRouter.id} as ${producer.id}`);
+        log.info(`✅ [PIPE] Producer ${producerId} already piped to router ${targetRouter.id} as ${producer.id}`);
         return producer.id;
       }
     }
   } catch (error) {
-    console.warn(`⚠️ [PIPE] Error checking target router producers: ${error.message}`);
+    log.warn(`⚠️ [PIPE] Error checking target router producers: ${error.message}`);
   }
 
   // Search for the original producer on local routers
@@ -37,15 +38,15 @@ async function ensureProducerPipedToRouter({ producerId, routerManager, targetRo
   let sourceRouter = null;
   let originalProducer = null;
   
-  console.log(`🔍 [PIPE] Searching ${localRouters.length} local routers for producer ${producerId}`);
+  log.info(`🔍 [PIPE] Searching ${localRouters.length} local routers for producer ${producerId}`);
   
   for (const router of localRouters) {
     try {
-      console.log(`🔍 [PIPE] Checking local router ${router.id}`);
+      log.info(`🔍 [PIPE] Checking local router ${router.id}`);
       
       // Check if router has getProducers method
       if (typeof router.getProducers !== 'function') {
-        console.warn(`⚠️ [PIPE] Local router ${router.id} does not have getProducers method`);
+        log.warn(`⚠️ [PIPE] Local router ${router.id} does not have getProducers method`);
         continue;
       }
       
@@ -55,18 +56,18 @@ async function ensureProducerPipedToRouter({ producerId, routerManager, targetRo
       if (found) {
         sourceRouter = router;
         originalProducer = found;
-        console.log(`✅ [PIPE] Found producer ${producerId} on local router ${router.id}`);
+        log.info(`✅ [PIPE] Found producer ${producerId} on local router ${router.id}`);
         break;
       }
     } catch (error) {
-      console.warn(`⚠️ [PIPE] Error checking router ${router.id}: ${error.message}`);
+      log.warn(`⚠️ [PIPE] Error checking router ${router.id}: ${error.message}`);
       continue;
     }
   }
 
   // If found on local router, pipe using canonical Mediasoup v3 pattern
   if (sourceRouter && originalProducer) {
-    console.log(`🔄 [PIPE] Piping producer ${producerId} from router ${sourceRouter.id} to router ${targetRouter.id}`);
+    log.info(`🔄 [PIPE] Piping producer ${producerId} from router ${sourceRouter.id} to router ${targetRouter.id}`);
     
     try {
       // Use the canonical Mediasoup v3 pattern: router1.pipeToRouter({ producerId, router: router2 })
@@ -75,8 +76,8 @@ async function ensureProducerPipedToRouter({ producerId, routerManager, targetRo
         router: targetRouter 
       });
       
-      console.log(`✅ [PIPE] Successfully piped producer ${producerId} from ${sourceRouter.id} to ${targetRouter.id}`);
-      console.log(`🔗 [PIPE] Piped producer result:`, {
+      log.info(`✅ [PIPE] Successfully piped producer ${producerId} from ${sourceRouter.id} to ${targetRouter.id}`);
+      log.info(`🔗 [PIPE] Piped producer result:`, {
         producerId: pipeProducerResult.pipeProducer?.id,
         consumerId: pipeProducerResult.pipeConsumer?.id
       });
@@ -93,7 +94,7 @@ async function ensureProducerPipedToRouter({ producerId, routerManager, targetRo
         throw new Error('Pipe operation succeeded but no pipeProducer returned');
       }
     } catch (error) {
-      console.error(`❌ [PIPE] Failed to pipe producer ${producerId}:`, error);
+      log.error(`❌ [PIPE] Failed to pipe producer ${producerId}:`, error);
       throw new Error(`Failed to pipe producer ${producerId}: ${error.message}`);
     }
   }
@@ -126,7 +127,7 @@ module.exports = (dependencies) => async (req, res) => {
       return res.status(400).json({ error: 'Missing producerId' });
     }
 
-    console.log(`🔍 [PIPE] Consume request: transportId=${transportId}, producerId=${producerId}`);
+    log.info(`🔍 [PIPE] Consume request: transportId=${transportId}, producerId=${producerId}`);
 
     const pipeTransport = await transportManager.getPipeTransport(transportId);
     let pipeConsumer;
@@ -140,7 +141,7 @@ module.exports = (dependencies) => async (req, res) => {
     const targetRouter = pipeTransport.router;
 
     if (!targetRouter) {
-      console.error(`❌ [PIPE] Transport structure:`, {
+      log.error(`❌ [PIPE] Transport structure:`, {
         hasTransport: !!actualTransport,
         transportId: actualTransport?.id,
         transportType: typeof actualTransport,
@@ -150,7 +151,7 @@ module.exports = (dependencies) => async (req, res) => {
       return res.status(500).json({ error: 'Target router is undefined on pipe transport' });
     }
 
-    console.log(`🎯 [PIPE] Found target router ${targetRouter.id} for transport ${transportId}`);
+    log.info(`🎯 [PIPE] Found target router ${targetRouter.id} for transport ${transportId}`);
 
     // Ensure the producer is piped to the target router (same-node, different-router)
     let pipedProducerId;
@@ -161,20 +162,20 @@ module.exports = (dependencies) => async (req, res) => {
         routerManager,
         targetRouter
       });
-      console.log(`✅ [PIPE] Producer ${producerId} piped to router ${targetRouter.id} as ${pipedProducerId}`);
+      log.info(`✅ [PIPE] Producer ${producerId} piped to router ${targetRouter.id} as ${pipedProducerId}`);
     } catch (error) {
-      console.error(`❌ [PIPE] Failed to ensure producer is piped:`, error);
+      log.error(`❌ [PIPE] Failed to ensure producer is piped:`, error);
       return res.status(404).json({ error: `Failed to pipe producer: ${error.message}` });
     }
 
     // Create the pipe consumer using the piped producer ID
-    console.log(`🔄 [PIPE] Creating pipe consumer for piped producer ${pipedProducerId} on transport ${transportId}`);
+    log.info(`🔄 [PIPE] Creating pipe consumer for piped producer ${pipedProducerId} on transport ${transportId}`);
 
     try {
       pipeConsumer = await actualTransport.consume({ producerId: pipedProducerId });
-      console.log(`🚇 [PIPE] Created pipe consumer ${pipeConsumer.id} for piped producer ${pipedProducerId}`);
+      log.info(`🚇 [PIPE] Created pipe consumer ${pipeConsumer.id} for piped producer ${pipedProducerId}`);
     } catch (error) {
-      console.error(`❌ [PIPE] Failed to create pipe consumer:`, error);
+      log.error(`❌ [PIPE] Failed to create pipe consumer:`, error);
       return res.status(500).json({ error: `Failed to create pipe consumer: ${error.message}` });
     }
 
@@ -186,7 +187,7 @@ module.exports = (dependencies) => async (req, res) => {
           roomId: roomId,
           metadata: { name: roomId }
         });
-        console.log(`🏠 [ROOM] Created room ${roomId}`);
+        log.info(`🏠 [ROOM] Created room ${roomId}`);
       }
 
       if (!room.participants.has(participantId)) {
@@ -199,9 +200,9 @@ module.exports = (dependencies) => async (req, res) => {
             }
           });
         } catch (joinErr) {
-          console.warn(`⚠️ [ROOM] joinRoom for piped participant ${participantId}: ${joinErr.message}`);
+          log.warn(`⚠️ [ROOM] joinRoom for piped participant ${participantId}: ${joinErr.message}`);
         }
-        console.log(`👤 [ROOM] Added participant ${participantId} to room ${roomId}`);
+        log.info(`👤 [ROOM] Added participant ${participantId} to room ${roomId}`);
       }
 
       await roomManager.addProducerToParticipant(roomId, participantId, pipeConsumer.id, {
@@ -211,7 +212,7 @@ module.exports = (dependencies) => async (req, res) => {
         sourceNode: nodeId
       });
 
-      console.log(`📤 [STREAM] Registered piped stream ${streamId} for participant ${participantId}`);
+      log.info(`📤 [STREAM] Registered piped stream ${streamId} for participant ${participantId}`);
     }
 
     res.status(200).json({
@@ -222,7 +223,7 @@ module.exports = (dependencies) => async (req, res) => {
       rtpParameters: pipeConsumer.rtpParameters
     });
   } catch (error) {
-    console.error(`❌ [PIPE] Failed to create pipe consumer:`, error);
+    log.error(`❌ [PIPE] Failed to create pipe consumer:`, error);
     res.status(500).json({ error: error.message });
   }
 };

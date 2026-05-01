@@ -1,3 +1,4 @@
+const log = require('../../log').child({ subsystem: 'api-channels' });
 // POST /api/channels/:arn/whep   Content-Type: application/sdp
 // Body = SDP offer (recvonly). Returns 201 with SDP answer body and Location header.
 // V1: consumes the first available producer of each kind in the channel.
@@ -117,7 +118,7 @@ module.exports = (deps) => {
       .set('Location', `/api/channels/${encodeURIComponent(arn)}/whep/${tInfo.id}`)
       .send(answerSdp);
   } catch (err) {
-    console.error('[WHEP] failed:', err);
+    log.error({ err: err.message }, 'WHEP failed');
     res.status(500).type('text/plain').send(err.message);
   }
   }];

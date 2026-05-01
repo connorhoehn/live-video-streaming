@@ -17,7 +17,7 @@ module.exports = (transportManager, routerManager) => async (req, res) => {
       router: targetRouter
     });
 
-    console.log(`🚇 [PIPE] Created pipe transport ${pipeTransportInfo.id} for router ${targetRouter.id}`);
+    log.info(`🚇 [PIPE] Created pipe transport ${pipeTransportInfo.id} for router ${targetRouter.id}`);
     
     res.status(200).json({
       id: pipeTransportInfo.id,
@@ -26,7 +26,7 @@ module.exports = (transportManager, routerManager) => async (req, res) => {
       srtpParameters: pipeTransportInfo.srtpParameters
     });
   } catch (error) {
-    console.error('Error creating pipe transport:', error);
+    log.error('Error creating pipe transport:', error);
     res.status(500).json({ error: error.message });
   }
 };

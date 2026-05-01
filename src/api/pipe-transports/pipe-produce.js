@@ -1,3 +1,4 @@
+const log = require('../../log').child({ subsystem: 'api-pipe' });
 /**
  * Pipe-produce endpoint for cross-node fan-out.
  *
@@ -22,8 +23,8 @@ module.exports = (dependencies) => async (req, res) => {
       return res.status(404).json({ error: `Pipe transport ${transportId} not found` });
     }
 
-    console.log(`🔄 [PIPE-PRODUCE] Creating local producer from inbound RTP on transport ${transportId}`);
-    console.log(`🔄 [PIPE-PRODUCE] kind=${kind}, originalProducerId=${originalProducerId}`);
+    log.info(`🔄 [PIPE-PRODUCE] Creating local producer from inbound RTP on transport ${transportId}`);
+    log.info(`🔄 [PIPE-PRODUCE] kind=${kind}, originalProducerId=${originalProducerId}`);
 
     // produce() on a PipeTransport creates a local Producer from the incoming RTP stream
     const producer = await pipeTransportInfo.transport.produce({
@@ -36,7 +37,7 @@ module.exports = (dependencies) => async (req, res) => {
       }
     });
 
-    console.log(`✅ [PIPE-PRODUCE] Created local producer ${producer.id} (${kind}) from piped stream`);
+    log.info(`✅ [PIPE-PRODUCE] Created local producer ${producer.id} (${kind}) from piped stream`);
 
     // Register the piped producer in the room so local viewers can discover and consume it
     if (roomId && participantId && roomManager) {
@@ -46,7 +47,7 @@ module.exports = (dependencies) => async (req, res) => {
           roomId: roomId,
           metadata: { name: roomId }
         });
-        console.log(`🏠 [PIPE-PRODUCE] Created room ${roomId}`);
+        log.info(`🏠 [PIPE-PRODUCE] Created room ${roomId}`);
       }
 
       if (!room.participants.has(participantId)) {
@@ -62,9 +63,9 @@ module.exports = (dependencies) => async (req, res) => {
           });
         } catch (joinErr) {
           // If the participant was already added concurrently, log and continue
-          console.warn(`⚠️ [PIPE-PRODUCE] joinRoom for piped participant ${participantId}: ${joinErr.message}`);
+          log.warn(`⚠️ [PIPE-PRODUCE] joinRoom for piped participant ${participantId}: ${joinErr.message}`);
         }
-        console.log(`👤 [PIPE-PRODUCE] Added piped participant ${participantId} to room ${roomId}`);
+        log.info(`👤 [PIPE-PRODUCE] Added piped participant ${participantId} to room ${roomId}`);
       }
 
       // Use addProducerToParticipant() so both room.producers and participant.producers
@@ -76,7 +77,7 @@ module.exports = (dependencies) => async (req, res) => {
         sourceNode: req.body.sourceNode || 'unknown'
       });
 
-      console.log(`📤 [PIPE-PRODUCE] Registered piped producer ${producer.id} in room ${roomId}`);
+      log.info(`📤 [PIPE-PRODUCE] Registered piped producer ${producer.id} in room ${roomId}`);
     }
 
     res.status(200).json({
@@ -85,7 +86,7 @@ module.exports = (dependencies) => async (req, res) => {
       originalProducerId
     });
   } catch (error) {
-    console.error(`❌ [PIPE-PRODUCE] Failed:`, error);
+    log.error(`❌ [PIPE-PRODUCE] Failed:`, error);
     res.status(500).json({ error: error.message });
   }
 };

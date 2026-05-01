@@ -23,10 +23,10 @@ module.exports = (transportManager) => async (req, res) => {
     // Create producer through transport manager
     const pipeProducer = await transportManager.createPipeProducer(transportId, { producerId });
 
-    console.log(`🚇 [PIPE] Created pipe producer ${pipeProducer.id} from producer ${producerId}`);
+    log.info(`🚇 [PIPE] Created pipe producer ${pipeProducer.id} from producer ${producerId}`);
     res.status(200).json({ id: pipeProducer.id });
   } catch (error) {
-    console.error('Error creating pipe producer:', error);
+    log.error('Error creating pipe producer:', error);
     res.status(500).json({ error: error.message });
   }
 };

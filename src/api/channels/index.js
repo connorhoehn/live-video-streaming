@@ -1,3 +1,4 @@
+const log = require('../../log').child({ subsystem: 'api-channels' });
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
@@ -77,7 +78,7 @@ function makeWhipHandler(deps) {
         }
         if (deps.meshPipeManager) {
           deps.meshPipeManager.fanOutProducer({ producer: live, roomId: arn, participantId })
-            .catch(err => console.error('[WHIP] fan-out failed:', err.message));
+            .catch(err => log.error({ err: err.message }, 'WHIP fan-out failed'));
         }
         if (deps.streamEventsHub) {
           deps.streamEventsHub.emit(arn, 'producer.added', { producerId: p.id, kind: plan.kind, participantId, isPiped: false });
@@ -89,7 +90,7 @@ function makeWhipHandler(deps) {
         }
         if (deps.thumbnailManager && plan.kind === 'video') {
           deps.thumbnailManager.ensureChannel(arn)
-            .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[WHIP] thumbnail start failed:', err.message); });
+            .catch(err => { if (err && err.code !== 'NO_PRODUCERS') log.error({ err: err.message }, 'WHIP thumbnail start failed'); });
         }
         if (deps.webhookDispatcher) {
           deps.webhookDispatcher.emit(arn, 'stream.started', { participantId, kind: plan.kind, producerId: p.id }).catch(() => {});
@@ -104,7 +105,7 @@ function makeWhipHandler(deps) {
       // are visible to findProducersForChannel in a single call.
       if (deps.recordingManager) {
         deps.recordingManager.startRecording(arn)
-          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[WHIP] recording start failed:', err.message); });
+          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') log.error({ err: err.message }, 'WHIP recording start failed'); });
       }
       const answerSdp = buildAnswer({ transport: tInfo, producers, parsedOffer: parsed });
       res.status(201)
@@ -113,7 +114,7 @@ function makeWhipHandler(deps) {
         .send(answerSdp);
       whipOutcome = 'success';
     } catch (err) {
-      console.error('[WHIP] failed:', err);
+      log.error({ err: err.message }, 'WHIP failed');
       res.status(500).type('text/plain').send(err.message);
     } finally {
       metrics.observeWhip(whipOutcome, (Date.now() - whipStart) / 1000);
@@ -229,7 +230,7 @@ module.exports = (deps) => {
       res.setHeader('X-Sfu-Owner', owner.nodeId);
       return res.status(307).type('text/plain').send(`owner is ${owner.nodeId}`);
     } catch (err) {
-      console.warn('[OWNER] redirect middleware failed:', err.message);
+      log.warn({ err: err.message }, 'redirect middleware failed');
       return next();
     }
   });
@@ -267,10 +268,10 @@ module.exports = (deps) => {
       } else if (deps.channelOwnership) {
         deps.channelOwnership.release(arn).catch(() => {});
       }
-      console.log(`[WHIP] DELETE arn=${arn} transport=${transportId} participant=${participantId}`);
+      log.info({ arn, transportId, participantId }, 'WHIP DELETE');
       res.status(200).end();
     } catch (err) {
-      console.error('[WHIP] DELETE failed:', err);
+      log.error({ err: err.message }, 'WHIP DELETE failed');
       res.status(500).type('text/plain').send(err.message);
     }
   });
@@ -319,7 +320,7 @@ module.exports = (deps) => {
       res.setHeader('Cache-Control', 'no-cache');
       res.send(result.body);
     } catch (e) {
-      console.error('[DVR] playlist failed:', e);
+      log.error({ err: e.message }, 'DVR playlist failed');
       res.status(500).type('text/plain').send(e.message);
     }
   });
@@ -352,7 +353,7 @@ module.exports = (deps) => {
       const ctype = ext === '.m4s' || ext === '.mp4' ? 'video/mp4' : 'application/octet-stream';
       serveFileRange(req, res, seg.path, ctype);
     } catch (e) {
-      console.error('[DVR] segment failed:', e);
+      log.error({ err: e.message }, 'DVR segment failed');
       res.status(500).type('text/plain').send(e.message);
     }
   });
@@ -398,7 +399,7 @@ module.exports = (deps) => {
       res.setHeader('Access-Control-Allow-Origin', '*');
       fs.createReadStream(p).pipe(res);
     } catch (e) {
-      console.error('[THUMB] serve failed:', e);
+      log.error({ err: e.message }, 'thumbnail serve failed');
       res.status(500).type('text/plain').send(e.message);
     }
   });
@@ -461,7 +462,7 @@ module.exports = (deps) => {
       // stream may be live on a different pod, which will pick up the config via Redis).
       if (enabled && recordingManager) {
         recordingManager.startRecording(arn)
-          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') console.error('[REC] config-triggered start failed:', err.message); });
+          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') log.error({ err: err.message }, 'recording config-triggered start failed'); });
       } else if (!enabled && recordingManager) {
         recordingManager.stopRecording(arn).catch(() => {});
       }

@@ -1,3 +1,4 @@
+const log = require('../../log').child({ subsystem: 'api-channels' });
 // GET /api/channels/:arn/hls/playlist.m3u8
 // GET /api/channels/:arn/hls/master.m3u8   (ABR; same as playlist.m3u8 when ABR enabled)
 // GET /api/channels/:arn/hls/:segment
@@ -138,7 +139,7 @@ const playlist = (deps) => async (req, res) => {
       fs.createReadStream(playlistPath).pipe(res);
     }
   } catch (err) {
-    console.error('[HLS] playlist failed:', err);
+    log.error({ err: err.message }, 'HLS playlist failed');
     res.status(500).type('text/plain').send(err.message);
   }
 };
@@ -166,7 +167,7 @@ const segment = (deps) => async (req, res) => {
     res.setHeader('Cache-Control', seg.endsWith('.m3u8') ? 'public, max-age=1' : 'public, max-age=600');
     fs.createReadStream(segPath).pipe(res);
   } catch (err) {
-    console.error('[HLS] segment failed:', err);
+    log.error({ err: err.message }, 'HLS segment failed');
     res.status(500).type('text/plain').send(err.message);
   }
 };

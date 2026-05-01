@@ -13,7 +13,7 @@ module.exports = (dependencies) => {
       let actualProducer = await transportManager.getProducerById(producerId);
 
       if (!actualProducer) {
-        console.warn(`⚠️ Producer ${producerId} not found locally. Checking pipe consumers...`);
+        log.warn({ producerId }, 'producer not found locally, checking pipe consumers');
         const pipeConsumer = await transportManager.getPipeConsumerByOriginalProducerId?.(producerId);
         if (!pipeConsumer) {
           return res.status(404).json({ error: 'Producer not found locally or piped' });
