@@ -260,3 +260,5 @@ local/
 # agent-hub shard transients
 .agent-hub/*.db-wal
 .agent-hub/*.db-shm
+# but DO track the shard itself (overrides earlier *.db rule)
+!.agent-hub/*.db
