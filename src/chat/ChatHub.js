@@ -4,6 +4,7 @@
 // `chat:<arn>:messages` (Redis list, capped at HISTORY_CAP).
 
 const crypto = require('crypto');
+const log = require('../log').child({ subsystem: 'chat-hub' });
 
 const HISTORY_CAP = 100;
 const BUS_NAMESPACE = 'chat-bus:'; // bus channel = `chat-bus:<arn>`
@@ -44,7 +45,7 @@ class ChatHub {
     // peer pods' messages arrive here. Errors are logged once per arn.
     this._ensureBusSubscription(arn).catch((e) => {
       if (!this._busSubscribeWarned) {
-        console.warn('⚠️ [CHAT] bus subscribe failed:', e && e.message);
+        log.warn({ err: e && e.message }, 'bus subscribe failed');
         this._busSubscribeWarned = true;
       }
     });
@@ -150,7 +151,7 @@ class ChatHub {
     } catch (e) {
       // Bus publish failed; local broadcast already happened. The other pods
       // miss the message — better than throwing into the WS path.
-      console.warn('⚠️ [CHAT] bus publish failed:', e && e.message);
+      log.warn({ arn, err: e && e.message }, 'bus publish failed');
     }
   }
 
@@ -161,7 +162,7 @@ class ChatHub {
       await this.redisMesh.client.rPush(key, JSON.stringify(message));
       await this.redisMesh.client.lTrim(key, -HISTORY_CAP, -1);
     } catch (e) {
-      console.warn('⚠️ [CHAT] persist failed:', e.message);
+      log.warn({ arn, err: e.message }, 'persist failed');
     }
   }
 
@@ -173,7 +174,7 @@ class ChatHub {
       const items = await this.redisMesh.client.lRange(key, -n, -1);
       return items.map(s => { try { return JSON.parse(s); } catch { return null; } }).filter(Boolean);
     } catch (e) {
-      console.warn('⚠️ [CHAT] history failed:', e.message);
+      log.warn({ arn, err: e.message }, 'history failed');
       return [];
     }
   }

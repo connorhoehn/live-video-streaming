@@ -2,6 +2,7 @@
 const url = require('url');
 const { WebSocketServer } = require('ws');
 const { verify, hasCapability, hasChatCapability } = require('../auth/participantTokens');
+const log = require('../log').child({ subsystem: 'chat-ws' });
 
 const PATH_RE = /^\/api\/channels\/([^/]+)\/chat\/socket\/?$/;
 
@@ -52,7 +53,7 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50 }) {
       capabilities: payload.capabilities || payload.Capabilities || []
     };
     chatHub.subscribe(arn, ws, userInfo);
-    console.log(`💬 [CHAT] connect arn=${arn} user=${userInfo.userId}`);
+    log.info({ arn, userId: userInfo.userId }, 'connect');
 
     // Send historical messages.
     try {
@@ -61,7 +62,7 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50 }) {
         if (ws.readyState === 1) ws.send(JSON.stringify(m));
       }
     } catch (e) {
-      console.warn('⚠️ [CHAT] history send failed:', e.message);
+      log.warn({ arn, err: e.message }, 'history send failed');
     }
 
     ws.on('message', async (raw) => {
@@ -96,9 +97,9 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50 }) {
 
     ws.on('close', () => {
       chatHub.unsubscribe(arn, ws);
-      console.log(`💬 [CHAT] disconnect arn=${arn} user=${userInfo.userId}`);
+      log.info({ arn, userId: userInfo.userId }, 'disconnect');
     });
-    ws.on('error', (e) => console.error('❌ [CHAT] ws error:', e.message));
+    ws.on('error', (e) => log.error({ arn, err: e.message }, 'ws error'));
   });
 
   return wss;
