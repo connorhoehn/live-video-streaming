@@ -245,6 +245,9 @@ module.exports = (dependencies) => {
   // Browser-facing pod discovery — drives the dashboard's WHIP target picker.
   router.get('/endpoints', endpointsHandler(dependencies));
 
+  // Cluster snapshot — operator-facing JSON view of dcore_* state (hub#133).
+  router.get('/cluster/snapshot', require('../../api/cluster/snapshot')(dependencies));
+
   // Cluster coordinator endpoints (moved from cluster-coordinator.js).
   // Prefer the coordination façade (works on every SFU pod, not just the
   // coordinator). Falls back to in-process state if the façade has no
