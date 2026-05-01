@@ -118,9 +118,10 @@ hardening + distributed-core integration.
 
 **Operator-visibility (P4):**
 
-10. **Surface dcore_* metrics in admin UI** (hub#133). ~150 LOC.
-    Cluster panel in React SPA.
-    Pick-this-if: kernel-events metrics (rank 7) done.
+10. ~~**Surface dcore_* metrics in admin UI**~~ SHIPPED (hub#150, commit
+    81778d9, 2026-04-30). Cluster dashboard tab polls /api/cluster/snapshot
+    every 5s, shows member statuses + 5 metric tiles (owned/orphaned/
+    duplicate-claim/locks).
 
 11. **validate-partition.sh** (multi-pod partition canary) (hub#132).
     ~150–200 LOC. Phase 2 split-brain testing.
