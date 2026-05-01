@@ -1,4 +1,6 @@
 // Create stream endpoint
+const log = require('../../log').child({ subsystem: 'api-streams' });
+
 module.exports = (streams, metricsManager) => async (req, res) => {
   try {
     const { streamName } = req.body;
@@ -22,19 +24,15 @@ module.exports = (streams, metricsManager) => async (req, res) => {
       streamName: stream.name,
       clientIp: clientIp
     });
-    
-    console.log(`🎬 [STREAM CREATE] New stream created:`);
-    console.log(`  📺 Stream ID: ${streamId}`);
-    console.log(`  📝 Name: ${stream.name}`);
-    console.log(`  🌐 Client IP: ${clientIp}`);
-    console.log(`  🏠 SFU Node: ${metricsManager.nodeId}`);
-    
-    res.json({ 
+
+    log.info({ streamId, name: stream.name, clientIp, nodeId: metricsManager.nodeId }, 'stream created');
+
+    res.json({
       streamId: streamId,
       name: stream.name
     });
   } catch (error) {
-    console.error('Error creating stream:', error);
+    log.error({ err: error.message }, 'error creating stream');
     res.status(500).json({ error: error.message });
   }
 };

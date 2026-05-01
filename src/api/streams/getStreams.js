@@ -1,4 +1,6 @@
 // Get streams endpoint
+const log = require('../../log').child({ subsystem: 'api-streams' });
+
 module.exports = (dependencies) => (req, res) => {
   try {
     const { streamManager, roomManager, nodeId } = dependencies;
@@ -72,10 +74,10 @@ module.exports = (dependencies) => (req, res) => {
       });
     }
     
-    console.log(`📊 [API] Returning ${streamList.length} streams from node ${nodeId}`);
+    log.info({ count: streamList.length, nodeId }, 'returning streams');
     res.json(streamList);
   } catch (error) {
-    console.error('Error getting streams:', error);
+    log.error({ err: error.message }, 'error getting streams');
     res.status(500).json({ error: error.message });
   }
 };
