@@ -1,4 +1,5 @@
 const { makeHttpRequest } = require('../utils/http');
+const log = require('../log').child({ subsystem: 'mesh-coordinator' });
 
 class MeshCoordinator {
   constructor(nodeId, coordinatorUrl, signalingUrl) {
@@ -24,10 +25,10 @@ class MeshCoordinator {
       });
       
       const result = JSON.parse(response);
-      console.log(`✅ Registered with coordinator: ${result.nodeId}`);
+      log.info({ nodeId: result.nodeId }, 'registered with coordinator');
       return result;
     } catch (error) {
-      console.error('❌ Failed to register with coordinator:', error.message);
+      log.error({ err: error.message }, 'failed to register with coordinator');
       throw error;
     }
   }
@@ -46,9 +47,9 @@ class MeshCoordinator {
         }
       });
       
-      console.log(`✅ Registered with signaling server as ${this.nodeId}`);
+      log.info({ nodeId: this.nodeId }, 'registered with signaling server');
     } catch (error) {
-      console.error(`❌ Failed to register with signaling server:`, error.message);
+      log.error({ err: error.message }, 'failed to register with signaling server');
     }
   }
 
@@ -58,7 +59,7 @@ class MeshCoordinator {
         const stats = getStatsCallback();
         await this.sendStatsToCoordinator(stats);
       } catch (error) {
-        console.error('Failed to send stats to coordinator:', error.message);
+        log.error({ err: error.message }, 'failed to send stats to coordinator');
       }
     }, 5000);
   }
@@ -69,7 +70,7 @@ class MeshCoordinator {
         const heartbeatData = getHeartbeatDataCallback();
         await this.sendHeartbeatToSignaling(heartbeatData);
       } catch (error) {
-        console.error(`❌ Heartbeat failed:`, error.message);
+        log.error({ err: error.message }, 'heartbeat failed');
       }
     }, 10000);
   }
@@ -89,7 +90,7 @@ class MeshCoordinator {
       body: heartbeatData
     });
     
-    console.log(`💓 Heartbeat sent to signaling server: ${heartbeatData.rooms} rooms, ${heartbeatData.participants} participants`);
+    log.info({ rooms: heartbeatData.rooms, participants: heartbeatData.participants }, 'heartbeat sent to signaling server');
   }
 
   // Stream route management
@@ -103,9 +104,9 @@ class MeshCoordinator {
         }
       });
       
-      console.log(`📊 Stream route reported: ${streamRoute.streamId}`);
+      log.info({ streamId: streamRoute.streamId }, 'stream route reported');
     } catch (error) {
-      console.error('❌ Failed to report stream route:', error.message);
+      log.error({ err: error.message }, 'failed to report stream route');
     }
   }
 
@@ -120,9 +121,9 @@ class MeshCoordinator {
         }
       });
       
-      console.log(`🔄 Pipe connection reported: ${pipeInfo.sourceRouterId} -> ${pipeInfo.targetRouterId}`);
+      log.info({ sourceRouterId: pipeInfo.sourceRouterId, targetRouterId: pipeInfo.targetRouterId }, 'pipe connection reported');
     } catch (error) {
-      console.error('❌ Failed to report pipe connection:', error.message);
+      log.error({ err: error.message }, 'failed to report pipe connection');
     }
   }
 
@@ -137,9 +138,9 @@ class MeshCoordinator {
         }
       });
       
-      console.log(`🔄 Router creation reported: ${routerInfo.routerId}`);
+      log.info({ routerId: routerInfo.routerId }, 'router creation reported');
     } catch (error) {
-      console.error('❌ Failed to report router creation:', error.message);
+      log.error({ err: error.message }, 'failed to report router creation');
     }
   }
 
@@ -153,10 +154,10 @@ class MeshCoordinator {
           this.registeredNodes.set(node.id, node);
         }
       }
-      console.log(`🔍 Discovered ${nodes.length} nodes`);
+      log.info({ count: nodes.length }, 'discovered nodes');
       return nodes;
     } catch (error) {
-      console.error('❌ Failed to discover nodes:', error.message);
+      log.error({ err: error.message }, 'failed to discover nodes');
     }
     return [];
   }
@@ -171,10 +172,10 @@ class MeshCoordinator {
       });
       
       const assignment = JSON.parse(response);
-      console.log(`🏠 Room ${roomId} assigned to node ${assignment.nodeId}`);
+      log.info({ roomId, nodeId: assignment.nodeId }, 'room assigned to node');
       return assignment;
     } catch (error) {
-      console.error('❌ Failed to assign room:', error.message);
+      log.error({ err: error.message }, 'failed to assign room');
     }
     return null;
   }
@@ -186,7 +187,7 @@ class MeshCoordinator {
       const nodeInfo = JSON.parse(response);
       return nodeInfo;
     } catch (error) {
-      console.error('❌ Failed to get room node:', error.message);
+      log.error({ err: error.message }, 'failed to get room node');
     }
     return null;
   }
@@ -205,14 +206,14 @@ class MeshCoordinator {
           const nodeData = JSON.parse(response);
           meshData.set(node.id, nodeData);
         } catch (error) {
-          console.warn(`Failed to sync with node ${node.id}:`, error.message);
+          log.warn({ nodeId: node.id, err: error.message }, 'failed to sync with node');
         }
       }
       
-      console.log(`🌐 [MESH SYNC] Synchronized with ${meshData.size} nodes`);
+      log.info({ count: meshData.size }, 'mesh sync: synchronized with nodes');
       return meshData;
     } catch (error) {
-      console.error('Failed to synchronize mesh data:', error.message);
+      log.error({ err: error.message }, 'failed to synchronize mesh data');
       return new Map();
     }
   }
@@ -231,7 +232,7 @@ class MeshCoordinator {
       // Stats updated successfully, no need to log every time
       return true;
     } catch (error) {
-      console.error('❌ Failed to update stats:', error.message);
+      log.error({ err: error.message }, 'failed to update stats');
       return false;
     }
   }
