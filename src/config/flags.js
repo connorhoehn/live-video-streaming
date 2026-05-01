@@ -38,4 +38,6 @@ module.exports = {
   // here so /api/admin/flags surfaces them alongside the COORDINATION_* set.
   HLS_INBAND_METADATA_ENABLED: flag('HLS_INBAND_METADATA_ENABLED', false),
   RECORDING_GC_ENABLED:        flag('RECORDING_GC_ENABLED', false),
+  WHEP_REQUIRE_AUTH:           flag('WHEP_REQUIRE_AUTH', false),
+  IS_COORDINATOR:              flag('IS_COORDINATOR', false),
 };

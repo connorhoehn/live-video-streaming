@@ -23,6 +23,8 @@ const TOUCHED_VARS = [
   'COORDINATION_RECORDINGS_S3',
   'HLS_INBAND_METADATA_ENABLED',
   'RECORDING_GC_ENABLED',
+  'WHEP_REQUIRE_AUTH',
+  'IS_COORDINATOR',
 ];
 const ORIGINAL_ENV = {};
 for (const k of TOUCHED_VARS) ORIGINAL_ENV[k] = process.env[k];
@@ -67,6 +69,8 @@ test('defaults when env is unset', () => {
   assert.strictEqual(flags.COORDINATION_RECORDINGS_S3, false);
   assert.strictEqual(flags.HLS_INBAND_METADATA_ENABLED, false);
   assert.strictEqual(flags.RECORDING_GC_ENABLED, false);
+  assert.strictEqual(flags.WHEP_REQUIRE_AUTH, false);
+  assert.strictEqual(flags.IS_COORDINATOR, false);
 });
 
 test('non-coordination flags parse via the same flag() helper', () => {

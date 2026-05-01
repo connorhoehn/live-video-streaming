@@ -342,7 +342,7 @@ class Application {
       this.config.signalingUrl
     );
 
-    if (this.config.nodeId !== 'coordinator' && process.env.IS_COORDINATOR !== 'true') {
+    if (this.config.nodeId !== 'coordinator' && !flags.IS_COORDINATOR) {
       this.dependencies.meshPipeManager = new MeshPipeManager({
         nodeId: this.config.nodeId,
         router: this.dependencies.router,
@@ -425,7 +425,7 @@ class Application {
     }
 
     // RTMP ingest — skip on coordinator and when explicitly disabled.
-    const isCoordinator = this.config.nodeId === 'coordinator' || process.env.IS_COORDINATOR === 'true';
+    const isCoordinator = this.config.nodeId === 'coordinator' || flags.IS_COORDINATOR;
     if (!isCoordinator && process.env.RTMP_ENABLED !== 'false') {
       this.dependencies.rtmpServer = new RtmpIngestServer({
         port: parseInt(process.env.RTMP_PORT) || 1935,
@@ -489,7 +489,7 @@ class Application {
     console.log('💬 Chat WS attached at /api/channels/:arn/chat/socket');
 
     // Create web server only on coordinator node
-    if (this.config.nodeId === 'coordinator' || process.env.IS_COORDINATOR === 'true') {
+    if (this.config.nodeId === 'coordinator' || flags.IS_COORDINATOR) {
       // Start node timeout enforcement (60s timeout from config.json)
       this.dependencies.clusterCoordinator.startTimeoutEnforcement(60000);
 
