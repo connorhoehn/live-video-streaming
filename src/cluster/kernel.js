@@ -4,9 +4,10 @@
  * Builds a `Cluster` facade per the canonical
  * `examples/cluster-facade/run.ts` shape, with our project-specific defaults:
  *
- *   - transport: Redis (we have `redis@^5` as a hard dep already; matches our
+ *   - pubsub: Redis (we have `redis@^5` as a hard dep already; matches our
  *     existing single-Redis backplane for chat, recordings, and channel
- *     metadata)
+ *     metadata). The `pubsub` field is the cross-node PubSub fabric
+ *     (renamed from `transport` in distributed-core v0.4.0).
  *   - registry: in-memory at phase 0 (swap to WAL at phase 4 per
  *     `04-migration-phases.md`)
  *   - placement: HashPlacement (deterministic; consistent across pods)
@@ -75,7 +76,7 @@ async function buildKernel(config) {
   return Cluster.create({
     nodeId: config.nodeId,
     topic: config.topic || DEFAULT_TOPIC,
-    transport: { type: 'redis', url: config.redisUrl },
+    pubsub: { type: 'redis', url: config.redisUrl },
     registry: { type: 'memory' },               // phase-4 will flip to 'wal'
     placement: HashPlacement ? new HashPlacement() : undefined,
     metrics: config.metricsRegistry,            // optional — PromMetricsRegistry adapter

@@ -15,7 +15,10 @@
  *
  * API shape — sourced from the canonical example
  * `examples/cluster-facade/run.ts` in the upstream repo:
- *   - Cluster.create({ nodeId, topic, transport, registry, ... }) → cluster
+ *   - Cluster.create({ nodeId, topic, pubsub, registry, ... }) → cluster
+ *     (v0.4.0 renamed `transport` → `pubsub` for the cross-node fabric;
+ *      `transport` is now a separate optional field for the gossip transport
+ *      and defaults to `in-memory`.)
  *   - cluster.start()
  *   - cluster.clusterManager.membership.addMember(...) — pre-seed peers,
  *     because InMemoryAdapter does not auto-discover. In production
@@ -54,7 +57,7 @@ async function spawnNode(nodeId) {
   return Cluster.create({
     nodeId,
     topic: 'live-video:cluster:smoke',
-    transport: { type: 'memory' },
+    pubsub: { type: 'memory' },
     registry: { type: 'memory' },
   });
 }
