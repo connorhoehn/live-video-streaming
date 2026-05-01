@@ -39,6 +39,31 @@ class ClusterAdapter {
     this._started = false;
   }
 
+  /**
+   * Create peerLoadProvider callback for distributed-core RebalancePolicy.
+   * Returns a snapshot of all known nodes' loads from the placement strategy's
+   * cached pubsub data. TD-20 (hub#260).
+   */
+  _createPeerLoadProvider() {
+    return async () => {
+      const loads = new Map();
+      // The placement strategy tracks all published loads via pubsub.
+      // Iterate its internal _nodeLoads Map and extract current values.
+      for (const [nodeId, entry] of this.placement._nodeLoads.entries()) {
+        // Only include non-stale entries (same 30s threshold as placement's getNodeLoad)
+        if (Date.now() - entry.updatedAt <= 30000) {
+          loads.set(nodeId, entry.load);
+        }
+      }
+
+      if (loads.size > 0) {
+        log.debug({ nodeCount: loads.size }, 'peerLoadProvider: returned cluster-wide load snapshot');
+      }
+
+      return loads;
+    };
+  }
+
   async initialize() {
     if (this._started) return;
 
@@ -67,6 +92,7 @@ class ClusterAdapter {
       },
       autoReclaim: { jitterMs: 500 },
       metrics: this.metricsRegistry,
+      peerLoadProvider: this._createPeerLoadProvider(),
     });
 
     await this._cluster.start();
