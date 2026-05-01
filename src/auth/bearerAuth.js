@@ -5,12 +5,32 @@
 const jwt = require('jsonwebtoken');
 const { verify } = require('./participantTokens');
 
+let _metrics;
+function metrics() {
+  if (_metrics !== undefined) return _metrics;
+  try { _metrics = require('../observability/cluster-metrics'); }
+  catch (_) { _metrics = null; }
+  return _metrics;
+}
+
 function verifyAny(tok) {
   try { return verify(tok); } catch (e) {
     const secret = process.env.JWT_SECRET;
     if (!secret) throw e;
-    const decoded = jwt.verify(tok, secret, { algorithms: ['HS256'] });
-    return { arn: decoded.arn, role: decoded.role, exp: decoded.exp };
+    try {
+      const decoded = jwt.verify(tok, secret, { algorithms: ['HS256'] });
+      const m = metrics();
+      if (m && typeof m.incJwtVerified === 'function') {
+        try { m.incJwtVerified('HS256', 'ok'); } catch (_) {}
+      }
+      return { arn: decoded.arn, role: decoded.role, exp: decoded.exp };
+    } catch (hsErr) {
+      const m = metrics();
+      if (m && typeof m.incJwtVerified === 'function') {
+        try { m.incJwtVerified('HS256', 'fail'); } catch (_) {}
+      }
+      throw hsErr;
+    }
   }
 }
 

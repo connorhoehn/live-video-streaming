@@ -108,6 +108,22 @@ const electionLeader = new Gauge({
   registers: [register]
 });
 
+// Auth observability (hub#145). Tracks JWT issue + verify by algorithm so
+// operators can see the HS256→RS256 rollover in flight.
+const jwtSignedTotal = new Counter({
+  name: 'dcore_jwt_signed_total',
+  help: 'JWT participant tokens issued, by algorithm',
+  labelNames: ['alg'],
+  registers: [register]
+});
+
+const jwtVerifiedTotal = new Counter({
+  name: 'dcore_jwt_verified_total',
+  help: 'JWT participant tokens verified, by algorithm and result',
+  labelNames: ['alg', 'result'],
+  registers: [register]
+});
+
 // Initialize unlabeled gauges/counters so /metrics shows them as 0 immediately
 // rather than waiting for the first set/inc call. Labeled metrics only appear
 // after their first labels() call, which is the prom-client convention.
@@ -128,6 +144,8 @@ module.exports = {
   duplicateClaimTotal,
   lockHeldLocally,
   electionLeader,
+  jwtSignedTotal,
+  jwtVerifiedTotal,
   // Setter helpers — preferred call surface for migration-phase wiring.
   setClusterSize: (n) => clusterSize.set(n),
   setMemberStatus: (node, status) => clusterMemberStatus.labels(node).set(status),
@@ -136,6 +154,8 @@ module.exports = {
   incDuplicateClaim: () => duplicateClaimTotal.inc(),
   setLockHeldLocally: (n) => lockHeldLocally.set(n),
   setElectionLeader: (group, isLeader) => electionLeader.labels(group).set(isLeader ? 1 : 0),
+  incJwtSigned: (alg) => jwtSignedTotal.labels(alg).inc(),
+  incJwtVerified: (alg, result) => jwtVerifiedTotal.labels(alg, result).inc(),
   // Re-export the shared register so callers can reach it without a second import.
   register
 };

@@ -4,15 +4,32 @@
 const jwt = require('jsonwebtoken');
 const { activeKey, allPublicKeys } = require('./keys');
 
+// Defensive metric require: cluster-metrics is wired into prom-client at
+// process boot; if it isn't loadable yet (test entrypoints with poisoned
+// require cache), degrade to no-op stubs so sign/verify never throw on a
+// metric write.
+let _metrics;
+function metrics() {
+  if (_metrics !== undefined) return _metrics;
+  try { _metrics = require('../observability/cluster-metrics'); }
+  catch (_) { _metrics = null; }
+  return _metrics;
+}
+
 function sign({ arn, role, ttlSeconds = 3600 }) {
   if (!arn) throw new Error('arn required');
   if (role !== 'publisher' && role !== 'subscriber') throw new Error('invalid role');
   const k = activeKey();
-  return jwt.sign({ arn, role }, k.privateKey, {
+  const tok = jwt.sign({ arn, role }, k.privateKey, {
     algorithm: 'RS256',
     expiresIn: ttlSeconds,
     keyid: k.kid
   });
+  const m = metrics();
+  if (m && typeof m.incJwtSigned === 'function') {
+    try { m.incJwtSigned('RS256'); } catch (_) {}
+  }
+  return tok;
 }
 
 function decodeHeader(token) {
@@ -38,8 +55,16 @@ function verify(token) {
   for (const k of ordered) {
     try {
       const decoded = jwt.verify(token, k.publicKey, { algorithms: ['RS256'] });
+      const m = metrics();
+      if (m && typeof m.incJwtVerified === 'function') {
+        try { m.incJwtVerified('RS256', 'ok'); } catch (_) {}
+      }
       return { arn: decoded.arn, role: decoded.role, exp: decoded.exp, kid: k.kid };
     } catch (e) { lastErr = e; }
+  }
+  const m = metrics();
+  if (m && typeof m.incJwtVerified === 'function') {
+    try { m.incJwtVerified('RS256', 'fail'); } catch (_) {}
   }
   throw lastErr || new Error('no valid key');
 }
