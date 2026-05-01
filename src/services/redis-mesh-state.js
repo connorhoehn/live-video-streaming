@@ -4,6 +4,7 @@
  */
 
 const { createClient } = require('redis');
+const log = require('../log').child({ subsystem: 'redis-mesh' });
 
 class RedisMeshState {
   constructor(options = {}) {
@@ -23,22 +24,22 @@ class RedisMeshState {
       });
 
       this.client.on('error', (err) => {
-        console.error('❌ [REDIS] Connection error:', err);
+        log.error({ err: err.message }, 'connection error');
       });
 
       this.client.on('connect', () => {
-        console.log('🔗 [REDIS] Connected to Redis');
+        log.info('connected to Redis');
       });
 
       this.client.on('reconnecting', () => {
-        console.log('🔄 [REDIS] Reconnecting to Redis...');
+        log.info('reconnecting to Redis');
       });
 
       await this.client.connect();
       this.connected = true;
-      console.log(`✅ [REDIS] Mesh state manager connected for node ${this.nodeId}`);
+      log.info({ nodeId: this.nodeId }, 'mesh state manager connected');
     } catch (error) {
-      console.error('❌ [REDIS] Failed to connect:', error);
+      log.error({ err: error.message }, 'failed to connect');
       this.connected = false;
     }
   }
@@ -47,7 +48,7 @@ class RedisMeshState {
     if (this.client) {
       await this.client.disconnect();
       this.connected = false;
-      console.log('🔌 [REDIS] Disconnected from Redis');
+      log.info('disconnected from Redis');
     }
   }
 
@@ -85,10 +86,10 @@ class RedisMeshState {
         targetNode: targetNodeId
       });
       
-      console.log(`📝 [REDIS] Stored pipe transport: ${sourceNodeId} -> ${targetNodeId} (${transportData.id})`);
+      log.info({ sourceNodeId, targetNodeId, transportId: transportData.id }, 'stored pipe transport');
       return true;
     } catch (error) {
-      console.error('❌ [REDIS] Failed to store pipe transport:', error);
+      log.error({ err: error.message }, 'failed to store pipe transport');
       return false;
     }
   }
@@ -114,7 +115,7 @@ class RedisMeshState {
         targetNode: data.targetNode
       };
     } catch (error) {
-      console.error('❌ [REDIS] Failed to get pipe transport:', error);
+      log.error({ err: error.message }, 'failed to get pipe transport');
       return null;
     }
   }
@@ -144,7 +145,7 @@ class RedisMeshState {
       
       return transports;
     } catch (error) {
-      console.error('❌ [REDIS] Failed to get all pipe transports:', error);
+      log.error({ err: error.message }, 'failed to get all pipe transports');
       return [];
     }
   }
@@ -167,10 +168,10 @@ class RedisMeshState {
         createdAt: new Date().toISOString()
       });
       
-      console.log(`📝 [REDIS] Stored pipe producer: ${pipeProducerData.originalProducerId} -> ${pipeProducerData.pipeProducerId} on ${pipeProducerData.targetNode}`);
+      log.info({ originalProducerId: pipeProducerData.originalProducerId, pipeProducerId: pipeProducerData.pipeProducerId, targetNode: pipeProducerData.targetNode }, 'stored pipe producer');
       return true;
     } catch (error) {
-      console.error('❌ [REDIS] Failed to store pipe producer:', error);
+      log.error({ err: error.message }, 'failed to store pipe producer');
       return false;
     }
   }
@@ -198,7 +199,7 @@ class RedisMeshState {
         createdAt: data.createdAt
       };
     } catch (error) {
-      console.error('❌ [REDIS] Failed to get pipe producer:', error);
+      log.error({ err: error.message }, 'failed to get pipe producer');
       return null;
     }
   }
@@ -223,10 +224,10 @@ class RedisMeshState {
         createdAt: new Date().toISOString()
       });
       
-      console.log(`📝 [REDIS] Stored pipe producer: ${key}`);
+      log.info({ key }, 'stored pipe producer');
       return true;
     } catch (error) {
-      console.error('❌ [REDIS] Failed to store pipe producer:', error);
+      log.error({ err: error.message }, 'failed to store pipe producer');
       return false;
     }
   }
@@ -249,10 +250,10 @@ class RedisMeshState {
         createdAt: new Date().toISOString()
       });
       
-      console.log(`📝 [REDIS] Registered stream: ${streamData.streamId} on ${streamData.sourceNode}`);
+      log.info({ streamId: streamData.streamId, sourceNode: streamData.sourceNode }, 'registered stream');
       return true;
     } catch (error) {
-      console.error('❌ [REDIS] Failed to register stream:', error);
+      log.error({ err: error.message }, 'failed to register stream');
       return false;
     }
   }
@@ -284,7 +285,7 @@ class RedisMeshState {
       
       return streams;
     } catch (error) {
-      console.error('❌ [REDIS] Failed to get active streams:', error);
+      log.error({ err: error.message }, 'failed to get active streams');
       return [];
     }
   }
@@ -306,7 +307,7 @@ class RedisMeshState {
       
       return true;
     } catch (error) {
-      console.error('❌ [REDIS] Failed to update node status:', error);
+      log.error({ err: error.message }, 'failed to update node status');
       return false;
     }
   }
@@ -340,7 +341,7 @@ class RedisMeshState {
       
       return nodes;
     } catch (error) {
-      console.error('❌ [REDIS] Failed to get active nodes:', error);
+      log.error({ err: error.message }, 'failed to get active nodes');
       return [];
     }
   }
@@ -361,18 +362,18 @@ class RedisMeshState {
 
       if (keys.length > 0) {
         await this.client.del(keys);
-        console.log(`🧹 [REDIS] Cleared ${keys.length} old outbound pipe transport keys for node ${this.nodeId}`);
+        log.info({ count: keys.length, nodeId: this.nodeId }, 'cleared old outbound pipe transport keys');
       }
 
       // Clear old producer state where this node is the source
       const producerKeys = await this.client.keys(`producer:*:${this.nodeId}`);
       if (producerKeys.length > 0) {
         await this.client.del(producerKeys);
-        console.log(`🧹 [REDIS] Cleared ${producerKeys.length} old producer keys targeting node ${this.nodeId}`);
+        log.info({ count: producerKeys.length, nodeId: this.nodeId }, 'cleared old producer keys targeting node');
       }
 
     } catch (error) {
-      console.error('❌ [REDIS] Failed to clear node state:', error);
+      log.error({ err: error.message }, 'failed to clear node state');
       throw error;
     }
   }
@@ -401,17 +402,17 @@ class RedisMeshState {
         if (data && data.transportId && !validSet.has(data.transportId)) {
           await this.client.del(key);
           removedCount++;
-          console.log(`🧹 [REDIS] Removed stale pipe transport key ${key} (transportId ${data.transportId} no longer valid on ${nodeId})`);
+          log.info({ key, transportId: data.transportId, nodeId }, 'removed stale pipe transport key');
         }
       }
 
       if (removedCount > 0) {
-        console.log(`🧹 [REDIS] validatePipeTransports: cleaned ${removedCount} stale entries for node ${nodeId}`);
+        log.info({ removedCount, nodeId }, 'validatePipeTransports cleaned stale entries');
       }
 
       return removedCount;
     } catch (error) {
-      console.error('❌ [REDIS] Failed to validate pipe transports:', error);
+      log.error({ err: error.message }, 'failed to validate pipe transports');
       return 0;
     }
   }
@@ -440,12 +441,12 @@ class RedisMeshState {
       if (keysToDelete.length > 0) {
         await this.client.del(keysToDelete);
         removedCount = keysToDelete.length;
-        console.log(`🧹 [REDIS] cleanupStaleNodePipes: removed ${removedCount} pipe keys involving restarted node ${nodeId}`);
+        log.info({ removedCount, nodeId }, 'cleanupStaleNodePipes removed pipe keys');
       }
 
       return removedCount;
     } catch (error) {
-      console.error('❌ [REDIS] Failed to cleanup stale node pipes:', error);
+      log.error({ err: error.message }, 'failed to cleanup stale node pipes');
       return 0;
     }
   }
@@ -461,11 +462,11 @@ class RedisMeshState {
       const key = `producer:${originalProducerId}:${targetNode}`;
       const deleted = await this.client.del(key);
       if (deleted) {
-        console.log(`🧹 [REDIS] Removed pipe producer key: ${key}`);
+        log.info({ key }, 'removed pipe producer key');
       }
       return deleted > 0;
     } catch (error) {
-      console.error('❌ [REDIS] Failed to remove pipe producer:', error);
+      log.error({ err: error.message }, 'failed to remove pipe producer');
       return false;
     }
   }
@@ -501,7 +502,7 @@ class RedisMeshState {
 
       return results;
     } catch (error) {
-      console.error('❌ [REDIS] Failed to get pipe producers by source:', error);
+      log.error({ err: error.message }, 'failed to get pipe producers by source');
       return [];
     }
   }
@@ -521,12 +522,12 @@ class RedisMeshState {
           const lastSeen = new Date(data.lastSeen);
           if (lastSeen < cutoff) {
             await this.client.del(key);
-            console.log(`🧹 [REDIS] Cleaned up expired node: ${key}`);
+            log.info({ key }, 'cleaned up expired node');
           }
         }
       }
     } catch (error) {
-      console.error('❌ [REDIS] Failed to cleanup expired data:', error);
+      log.error({ err: error.message }, 'failed to cleanup expired data');
     }
   }
 }
