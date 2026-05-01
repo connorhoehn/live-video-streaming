@@ -11,6 +11,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { injectDateranges } = require('../../hls/TimedMetadata');
 
 function corsHeaders(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -111,8 +112,24 @@ const playlist = (deps) => async (req, res) => {
 
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
     res.setHeader('Cache-Control', hasBlocking ? 'no-cache' : 'public, max-age=1');
-    if (body != null) {
-      res.send(body);
+
+    // hub#141: inject any pending timed-metadata entries as DATERANGE tags.
+    // For the master playlist (ABR), entries belong on per-rendition playlists,
+    // not on the master — skip injection there. (Per-rendition playlists are
+    // served by the :segment catch-all and don't pass through this handler.)
+    const injectAllowed = playlistName === 'playlist.m3u8' && deps.timedMetadataQueue;
+    let outBody = body;
+    if (outBody == null) {
+      try { outBody = fs.readFileSync(playlistPath, 'utf8'); } catch (_) { outBody = null; }
+    }
+    if (injectAllowed && outBody != null) {
+      const entries = deps.timedMetadataQueue.active(arn);
+      if (entries.length > 0) {
+        outBody = injectDateranges(outBody, entries);
+      }
+    }
+    if (outBody != null) {
+      res.send(outBody);
     } else {
       fs.createReadStream(playlistPath).pipe(res);
     }

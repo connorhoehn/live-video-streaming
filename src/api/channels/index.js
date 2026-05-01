@@ -5,6 +5,7 @@ const channelTransports = require('./transports');
 const whepHandler = require('./whep');
 const participantTokensHandler = require('./participantTokens');
 const { playlist: hlsPlaylist, segment: hlsSegment } = require('./hls');
+const { post: timedMetadataPost } = require('./timedMetadata');
 const DvrPlaylist = require('../../dvr/DvrPlaylist');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
@@ -278,6 +279,10 @@ module.exports = (deps) => {
   // HLS playback (per-channel ffmpeg muxer; idempotent ensure on first playlist hit)
   r.get('/:arn/hls/playlist.m3u8', hlsPlaylist(deps));
   r.get('/:arn/hls/:segment', hlsSegment(deps));
+
+  // Timed-metadata injection (hub#141): payload appears as #EXT-X-DATERANGE on
+  // the next playlist serve. Admin-token gated.
+  r.post('/:arn/timed-metadata', express.json({ limit: '4kb' }), timedMetadataPost(deps));
 
   // DVR / time-shifted playback (Phase F6) — synthesize HLS m3u8 from past
   // recordings overlapping [from, to]. Defaults: from = now-1h, to = now.

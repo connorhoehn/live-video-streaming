@@ -21,6 +21,7 @@ const QoeCollector = require('./services/qoeCollector');
 const WebhookDispatcher = require('./services/webhookDispatcher');
 const RtmpIngestServer = require('./rtmp/RtmpIngestServer');
 const HlsMuxer = require('./hls/HlsMuxer');
+const { TimedMetadataQueue } = require('./hls/TimedMetadata');
 const RecordingManager = require('./recording/RecordingManager');
 const ThumbnailManager = require('./thumbnails/ThumbnailManager');
 const TapManager = require('./taps/TapManager');
@@ -359,6 +360,10 @@ class Application {
       meshPipeManager: this.dependencies.meshPipeManager,
       outputDir: process.env.HLS_OUTPUT_DIR || '/tmp/hls'
     });
+
+    // Timed-metadata queue (hub#141 strategic-refresh deliverable).
+    // Inlined into served HLS playlists as #EXT-X-DATERANGE entries.
+    this.dependencies.timedMetadataQueue = new TimedMetadataQueue();
 
     // Recording manager — per-channel ffmpeg writing fragmented MP4 to disk (and S3 on stop).
     this.dependencies.recordingDir = process.env.RECORDING_OUTPUT_DIR || '/tmp/recordings';
