@@ -64,7 +64,7 @@ All 8 critical IVS-parity gaps shipped (hub#140-146, #235-236):
 VNL can now drop AWS IVS. Current work: production hardening
 (observability via structured logging migration hub#237 complete),
 distributed-core Phase 1 integration (hub#121 smoke regression
-blocks Phase 1 work).
+resolved 2026-05-01; Phase 0 complete pending metrics wiring).
 
 ## Self-driven backlog (ranked by strategic priority)
 
@@ -101,13 +101,12 @@ hardening + distributed-core integration.
 
 **Distributed-core integration (P2–P4):**
 
-6. **Fix phase-0 smoke regression** (hub#121). ~30–80 LOC.
-   PREREQUISITE for Phase 1 — canary red since 2026-04-29.
-   Pick-this-if: this is the blocker preventing Phase 1 work.
+6. ~~**Fix phase-0 smoke regression** (hub#121). RESOLVED 2026-05-01
+   (hub#257) — smoke test green, upstream contract stabilized.~~
 
 7. **Wire kernel-events → dcore_* metrics**. ~80–150 LOC. Phase 0
    completion; gates Phase 1 observability.
-   Pick-this-if: phase-0 smoke is green + Phase 1 starting.
+   Pick-this-if: phase-0 smoke green (✅ as of 2026-05-01) + Phase 1 starting.
 
 8. **TD-20: peerLoadProvider wiring**. ~80–150 LOC. Gates Phase 3
    rebalancing.
