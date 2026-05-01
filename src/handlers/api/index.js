@@ -242,6 +242,23 @@ module.exports = (dependencies) => {
   // Admin: lifecycle cleanup (dry-run + nodes/recordings/all). Bearer-auth'd.
   router.use('/admin/cleanup', adminCleanup(dependencies));
 
+  // Admin: moderation kick endpoints (hub#142).
+  // - DisconnectParticipant (Stages):  DELETE /admin/channels/:arn/participants/:participantId
+  // - DisconnectUser (Chat):           DELETE /admin/channels/:arn/chat-users/:userId
+  {
+    const { disconnectParticipant, disconnectChatUser } = require('../../api/admin/disconnect');
+    router.delete(
+      '/admin/channels/:arn/participants/:participantId',
+      express.json({ limit: '4kb' }),
+      disconnectParticipant(dependencies)
+    );
+    router.delete(
+      '/admin/channels/:arn/chat-users/:userId',
+      express.json({ limit: '4kb' }),
+      disconnectChatUser(dependencies)
+    );
+  }
+
   // Browser-facing pod discovery — drives the dashboard's WHIP target picker.
   router.get('/endpoints', endpointsHandler(dependencies));
 
