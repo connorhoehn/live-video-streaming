@@ -1,4 +1,6 @@
 // Get all producers endpoint
+const log = require('../../log').child({ subsystem: 'api-producers' });
+
 module.exports = (dependencies) => async (req, res) => {
   try {
     const { roomManager, nodeId } = dependencies;
@@ -28,12 +30,12 @@ module.exports = (dependencies) => async (req, res) => {
         }
       }
     }
-    
-    console.log(`📤 [PRODUCERS] Found ${allProducers.length} local producers on node ${nodeId}`);
-    
+
+    log.info({ count: allProducers.length, nodeId }, 'found local producers');
+
     res.status(200).json(allProducers);
   } catch (error) {
-    console.error(`❌ [PRODUCERS] Error getting producers:`, error);
+    log.error({ err: error.message }, 'error getting producers');
     res.status(500).json({ error: error.message });
   }
 };
