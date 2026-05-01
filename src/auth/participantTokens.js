@@ -32,6 +32,56 @@ function sign({ arn, role, ttlSeconds = 3600 }) {
   return tok;
 }
 
+const CHAT_CAPABILITIES = new Set(['SEND_MESSAGE', 'DELETE_MESSAGE', 'DISCONNECT_USER', 'VIEW_MESSAGES']);
+
+/**
+ * IVS-Chat-shaped token (mirrors AWS `CreateChatTokenCommand`).
+ *
+ * @param {object} opts
+ * @param {string} opts.arn - channel arn
+ * @param {string} opts.userId - chat user id (becomes JWT `sub`)
+ * @param {string[]} [opts.capabilities] - subset of SEND_MESSAGE,
+ *   DELETE_MESSAGE, DISCONNECT_USER. VIEW_MESSAGES is implicit.
+ * @param {object} [opts.attributes] - optional public-attributes blob.
+ * @param {number} [opts.ttlSeconds=3600]
+ */
+function signChat({ arn, userId, capabilities = [], attributes, ttlSeconds = 3600 }) {
+  if (!arn) throw new Error('arn required');
+  if (!userId) throw new Error('userId required');
+  const caps = Array.from(new Set(['VIEW_MESSAGES', ...capabilities]))
+    .filter((c) => CHAT_CAPABILITIES.has(c));
+  const k = activeKey();
+  const claims = { arn, sub: String(userId), capabilities: caps };
+  if (attributes && typeof attributes === 'object') claims.attributes = attributes;
+  const tok = jwt.sign(claims, k.privateKey, {
+    algorithm: 'RS256',
+    expiresIn: ttlSeconds,
+    keyid: k.kid,
+  });
+  const m = metrics();
+  if (m && typeof m.incJwtSigned === 'function') {
+    try { m.incJwtSigned('RS256'); } catch (_) {}
+  }
+  return tok;
+}
+
+function hasCapability(payload, name) {
+  if (!payload || !Array.isArray(payload.capabilities)) return false;
+  return payload.capabilities.includes(name);
+}
+
+function hasChatCapability(payload) {
+  if (!payload) return false;
+  if (!Array.isArray(payload.capabilities)) return false;
+  // Any chat-relevant capability flag is enough to permit the WS upgrade.
+  // Capability-specific gates (SEND_MESSAGE, DELETE_MESSAGE, DISCONNECT_USER)
+  // are enforced per-message inside chatWsServer.
+  for (const c of payload.capabilities) {
+    if (CHAT_CAPABILITIES.has(c)) return true;
+  }
+  return false;
+}
+
 function decodeHeader(token) {
   const seg = (token || '').split('.')[0];
   if (!seg) return null;
@@ -41,7 +91,7 @@ function decodeHeader(token) {
   } catch (_) { return null; }
 }
 
-function verify(token) {
+function verify(token, _opts) {
   const header = decodeHeader(token) || {};
   const keys = allPublicKeys();
   const ordered = [];
@@ -59,7 +109,18 @@ function verify(token) {
       if (m && typeof m.incJwtVerified === 'function') {
         try { m.incJwtVerified('RS256', 'ok'); } catch (_) {}
       }
-      return { arn: decoded.arn, role: decoded.role, exp: decoded.exp, kid: k.kid };
+      // Pass through chat-shaped fields (sub, capabilities, attributes)
+      // alongside the stage-shaped ones (role) — chatWsServer + admin
+      // moderation paths read both.
+      return {
+        arn: decoded.arn,
+        role: decoded.role,
+        sub: decoded.sub,
+        capabilities: Array.isArray(decoded.capabilities) ? decoded.capabilities.slice() : [],
+        attributes: decoded.attributes || {},
+        exp: decoded.exp,
+        kid: k.kid,
+      };
     } catch (e) { lastErr = e; }
   }
   const m = metrics();
@@ -69,4 +130,11 @@ function verify(token) {
   throw lastErr || new Error('no valid key');
 }
 
-module.exports = { sign, verify };
+module.exports = {
+  sign,
+  signChat,
+  verify,
+  hasCapability,
+  hasChatCapability,
+  CHAT_CAPABILITIES,
+};

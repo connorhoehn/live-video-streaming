@@ -6,6 +6,7 @@ const whepHandler = require('./whep');
 const participantTokensHandler = require('./participantTokens');
 const { playlist: hlsPlaylist, segment: hlsSegment } = require('./hls');
 const { post: timedMetadataPost } = require('./timedMetadata');
+const { post: chatTokensPost } = require('./chatTokens');
 const DvrPlaylist = require('../../dvr/DvrPlaylist');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
@@ -283,6 +284,10 @@ module.exports = (deps) => {
   // Timed-metadata injection (hub#141): payload appears as #EXT-X-DATERANGE on
   // the next playlist serve. Admin-token gated.
   r.post('/:arn/timed-metadata', express.json({ limit: '4kb' }), timedMetadataPost(deps));
+
+  // Chat tokens (hub#140): mints short-lived RS256 JWTs with chat capabilities
+  // (SEND_MESSAGE/DELETE_MESSAGE/DISCONNECT_USER). Admin-token gated.
+  r.post('/:arn/chat-tokens', express.json({ limit: '4kb' }), chatTokensPost(deps));
 
   // DVR / time-shifted playback (Phase F6) — synthesize HLS m3u8 from past
   // recordings overlapping [from, to]. Defaults: from = now-1h, to = now.
