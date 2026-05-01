@@ -16,6 +16,7 @@
 
 const { spawn } = require('child_process');
 const http = require('http');
+const net = require('net');
 const assert = require('assert');
 const path = require('path');
 
@@ -508,10 +509,56 @@ async function testGracefulShutdown() {
 
 // ── Runner ───────────────────────────────────────────────────────────────────
 
+/**
+ * Skip-on-unavailable probe. The integration test spawns coordinator + SFU
+ * child processes that need Redis on REDIS_URL (default localhost:6377) to
+ * boot. When Redis isn't running — the common case for `node --test
+ * test/*.test.js` against a fresh checkout — the spawned servers fail to
+ * become healthy within 15s and the suite hangs on every developer's
+ * unit-test run.
+ *
+ * Probe Redis up front; if it isn't reachable, log SKIPPED and exit 0 so
+ * the file participates cleanly in `node --test test/*.test.js` without
+ * burning 15s on a hang.
+ */
+function probeTcp(host, port, timeoutMs = 1000) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { socket.destroy(); } catch (_) {}
+      resolve(ok);
+    };
+    const socket = net.createConnection({ host, port });
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+    setTimeout(() => finish(false), timeoutMs);
+  });
+}
+
 async function main() {
   console.log('\n========================================');
   console.log(' Integration Tests — SFU Cluster');
   console.log('========================================');
+
+  // Skip when Redis is unavailable. The SFU spawned by spawnNode() will
+  // fail to come up without it, and we want unit-test runs to stay fast +
+  // green rather than burning 15s on a confusing wait-for-health timeout.
+  const redisUrl = process.env.REDIS_URL || 'redis://localhost:6377';
+  let host = 'localhost', port = 6377;
+  try {
+    const u = new URL(redisUrl);
+    host = u.hostname || host;
+    port = parseInt(u.port, 10) || port;
+  } catch (_) { /* fall through with defaults */ }
+  const ok = await probeTcp(host, port, 1000);
+  if (!ok) {
+    console.log(`SKIPPED — Redis not reachable at ${host}:${port}.`);
+    console.log('  Start Redis first (e.g. `tilt up`, or `redis-server --port 6377`).');
+    console.log('  This is a black-box integration harness, not a unit test.');
+    process.exit(0);
+  }
 
   // Start coordinator
   console.log('\nStarting coordinator...');
