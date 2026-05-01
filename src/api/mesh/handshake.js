@@ -1,3 +1,5 @@
+const log = require('../../log').child({ subsystem: 'api-mesh' });
+
 module.exports = ({ meshPipeManager }) => async (req, res) => {
   try {
     const { sourceNodeId, ip, port, srtpParameters } = req.body;
@@ -9,7 +11,7 @@ module.exports = ({ meshPipeManager }) => async (req, res) => {
     });
     res.json(result);
   } catch (err) {
-    console.error('[MESH] handshake failed:', err);
+    log.error({ err: err.message }, 'handshake failed');
     res.status(500).json({ error: err.message });
   }
 };

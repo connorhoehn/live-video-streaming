@@ -1,5 +1,6 @@
 // Prometheus /metrics endpoint. Emits text format from QoeCollector.
 const QoeCollector = require('../services/qoeCollector');
+const log = require('../log').child({ subsystem: 'api-metrics' });
 
 module.exports = (dependencies) => (req, res) => {
   try {
@@ -11,7 +12,7 @@ module.exports = (dependencies) => (req, res) => {
     res.set('Content-Type', QoeCollector.PROM_CONTENT_TYPE);
     res.send(collector.formatPrometheus());
   } catch (error) {
-    console.error('❌ /metrics error:', error);
+    log.error({ err: error.message }, '/metrics error');
     res.status(500).type('text/plain').send(`# error: ${error.message}\n`);
   }
 };

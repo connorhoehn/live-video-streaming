@@ -1,3 +1,5 @@
+const log = require('../../log').child({ subsystem: 'api-stats' });
+
 module.exports = (dependencies) => {
   return async (req, res) => {
     try {
@@ -60,7 +62,7 @@ module.exports = (dependencies) => {
       lastUpdated: new Date()
     });
   } catch (error) {
-    console.error('Error getting stats:', error);
+    log.error({ err: error.message }, 'error getting stats');
     res.status(500).json({ error: error.message });
   }
   };

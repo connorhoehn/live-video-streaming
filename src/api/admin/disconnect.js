@@ -13,6 +13,8 @@
 
 'use strict';
 
+const log = require('../../log').child({ subsystem: 'api-admin' });
+
 function isAuthorized(req) {
   const expected = process.env.ADMIN_TOKEN || 'admin';
   const auth = req.headers.authorization || '';
@@ -41,7 +43,7 @@ const disconnectParticipant = (deps) => async (req, res) => {
         if (ok) closed += 1;
       } catch (err) {
         // Don't bail — best-effort sweep across multiple transports.
-        console.warn(`[admin/disconnect] close ${t.id} failed: ${err && err.message}`);
+        log.warn({ transportId: t.id, err: err && err.message }, 'close transport failed');
       }
     }
 
@@ -54,7 +56,7 @@ const disconnectParticipant = (deps) => async (req, res) => {
       reason,
     });
   } catch (err) {
-    console.error('[admin/disconnect-participant] failed:', err);
+    log.error({ err: err.message }, 'disconnect participant failed');
     res.status(500).json({ error: err.message });
   }
 };
@@ -74,7 +76,7 @@ const disconnectChatUser = (deps) => async (req, res) => {
     const sent = await hub.disconnectUser({ arn, userId, reason });
     res.status(200).json({ ok: true, arn, userId, broadcast: sent, reason });
   } catch (err) {
-    console.error('[admin/disconnect-chat-user] failed:', err);
+    log.error({ err: err.message }, 'disconnect chat user failed');
     res.status(500).json({ error: err.message });
   }
 };

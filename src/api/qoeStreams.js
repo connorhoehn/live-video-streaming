@@ -1,4 +1,6 @@
 // Human-readable QoE stream snapshot as JSON.
+const log = require('../log').child({ subsystem: 'api-qoe' });
+
 module.exports = (dependencies) => (req, res) => {
   try {
     const collector = dependencies.qoeCollector;
@@ -12,7 +14,7 @@ module.exports = (dependencies) => (req, res) => {
       pipedStreams: collector.getPipeStats()
     });
   } catch (error) {
-    console.error('❌ /api/streams (qoe) error:', error);
+    log.error({ err: error.message }, '/api/streams (qoe) error');
     res.status(500).json({ error: error.message });
   }
 };

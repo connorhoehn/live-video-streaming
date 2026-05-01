@@ -1,3 +1,5 @@
+const log = require('../../log').child({ subsystem: 'api-mesh' });
+
 module.exports = ({ meshPipeManager, roomManager, streamEventsHub, transportManager, nodeId }) => async (req, res) => {
   try {
     const {
@@ -52,7 +54,7 @@ module.exports = ({ meshPipeManager, roomManager, streamEventsHub, transportMana
 
     res.json(result);
   } catch (err) {
-    console.error('[MESH] remote produce failed:', err);
+    log.error({ err: err.message }, 'remote produce failed');
     res.status(500).json({ error: err.message });
   }
 };

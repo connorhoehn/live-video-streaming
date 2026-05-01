@@ -26,6 +26,7 @@
 
 'use strict';
 
+const log = require('../../log').child({ subsystem: 'api-cluster' });
 const STATUS_NUM_TO_STR = { 0: 'DEAD', 1: 'SUSPECT', 2: 'ALIVE' };
 
 function corsHeaders(res) {
@@ -122,7 +123,7 @@ const handler = (deps) => async (req, res) => {
       ts: new Date().toISOString(),
     });
   } catch (err) {
-    console.error('[cluster/snapshot]', err);
+    log.error({ err: err.message }, 'cluster/snapshot failed');
     res.status(500).json({ error: err.message });
   }
 };

@@ -9,6 +9,8 @@
 // Fails soft: if Redis is empty/unavailable, returns a single-entry list
 // describing the responding pod so single-pod dev keeps working.
 
+const log = require('../log').child({ subsystem: 'api-endpoints' });
+
 module.exports = (dependencies) => async (req, res) => {
   try {
     const { redisMesh, nodeId, metricsManager, peerManager } = dependencies;
@@ -64,7 +66,7 @@ module.exports = (dependencies) => async (req, res) => {
 
     res.json(out);
   } catch (err) {
-    console.error('[ENDPOINTS] list failed:', err);
+    log.error({ err: err.message }, 'list failed');
     res.status(500).json({ error: err.message });
   }
 };
