@@ -27,6 +27,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const log = require('../log').child({ subsystem: 'recording-gc' });
 
 const DEFAULT_TTL_DAYS = parseInt(process.env.RECORDING_TTL_DAYS || '30', 10);
 const DEFAULT_TICK_MS = parseInt(process.env.RECORDING_GC_TICK_MS || String(6 * 60 * 60 * 1000), 10);
@@ -90,7 +91,7 @@ class RecordingGc {
         EX: SINGLE_POD_TTL_SEC,
       });
     } catch (err) {
-      console.warn(`[recording-gc] gate acquire failed: ${err && err.message}`);
+      log.warn({ err: err && err.message }, 'gate acquire failed');
       delta.errors += 1;
       this.stats.errors += 1;
       return delta;
@@ -114,7 +115,7 @@ class RecordingGc {
         // succeed, and the worst case (gate already expired) is the
         // same problem this refresher is preventing — no point bailing
         // the sweep over it.
-        console.warn(`[recording-gc] gate refresh failed: ${err && err.message}`);
+        log.warn({ err: err && err.message }, 'gate refresh failed');
       });
     }, SINGLE_POD_REFRESH_MS);
     if (typeof refresher.unref === 'function') refresher.unref();
@@ -126,7 +127,7 @@ class RecordingGc {
         await this._sweepKey(client, key, cutoff, delta);
       }
     } catch (err) {
-      console.error(`[recording-gc] sweep failed: ${err && err.message}`);
+      log.error({ err: err && err.message }, 'sweep failed');
       delta.errors += 1;
     } finally {
       clearInterval(refresher);
@@ -138,9 +139,11 @@ class RecordingGc {
     this.stats.skipped += delta.skipped;
     this.stats.errors += delta.errors;
     if (delta.deleted > 0 || delta.errors > 0) {
-      console.log(
-        `[recording-gc] tick: deleted=${delta.deleted} skipped=${delta.skipped} errors=${delta.errors}`
-      );
+      log.info({
+        deleted: delta.deleted,
+        skipped: delta.skipped,
+        errors: delta.errors,
+      }, 'tick');
     }
     return delta;
   }
@@ -150,7 +153,7 @@ class RecordingGc {
     try {
       items = await client.lRange(key, 0, -1);
     } catch (err) {
-      console.warn(`[recording-gc] lRange ${key} failed: ${err && err.message}`);
+      log.warn({ key, err: err && err.message }, 'lRange failed');
       delta.errors += 1;
       return;
     }
@@ -188,8 +191,9 @@ class RecordingGc {
         mutated = true;
         delta.deleted += 1;
       } catch (err) {
-        console.warn(
-          `[recording-gc] delete failed key=${key} id=${record && record.recordingId}: ${err && err.message}`
+        log.warn(
+          { key, recordingId: record && record.recordingId, err: err && err.message },
+          'delete failed'
         );
         // If file delete fails, don't drop the Redis entry — leave it so
         // the next tick retries.
@@ -206,7 +210,7 @@ class RecordingGc {
           await client.rPush(key, survivors);
         }
       } catch (err) {
-        console.error(`[recording-gc] rewrite ${key} failed: ${err && err.message}`);
+        log.error({ key, err: err && err.message }, 'rewrite failed');
         delta.errors += 1;
       }
     }
@@ -230,7 +234,7 @@ class RecordingGc {
   start() {
     if (this.timer) return;
     if (!this._isReady()) {
-      console.warn('[recording-gc] redisMesh absent — start() is a no-op');
+      log.warn('redisMesh absent — start() is a no-op');
       return;
     }
     // Don't fire immediately — pods need to settle. First tick fires after

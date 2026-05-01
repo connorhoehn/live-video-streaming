@@ -283,7 +283,9 @@ Tracked in detail in `ROADMAP.md`. High-level status:
   recording, taps, thumbnails, DVR), Phase 8 (React SPA scaffold under
   `ui/`).
 - **Open**:
-  - Phase 4 — structured logging (replace ad-hoc `console.log` with a
+  - Phase 4 — structured logging (in progress: pino seam at `src/log.js`,
+    `src/workers/recording-gc.js` migrated; remainder per-subsystem).
+    Original goal: replace ad-hoc `console.log` with a
     JSON-emitting logger, propagate request IDs).
   - Phase 6 — CI (run `scripts/validate-all.sh` against an ephemeral
     cluster on every PR).
