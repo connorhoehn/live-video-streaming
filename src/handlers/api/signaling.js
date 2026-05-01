@@ -1,3 +1,4 @@
+const log = require('../../log').child({ subsystem: 'api-signaling' });
 // Signaling Server API routes
 const express = require('express');
 const router = express.Router();
@@ -16,7 +17,7 @@ module.exports = (dependencies) => {
       status: 'active'
     });
     
-    console.log(`✅ SFU Node registered: ${nodeId} on port ${port}`);
+    log.info({ nodeId, port }, 'SFU node registered');
     
     res.json({ success: true, nodeId });
   });
@@ -58,7 +59,7 @@ module.exports = (dependencies) => {
       });
       
     } catch (error) {
-      console.error('❌ Error selecting SFU node:', error);
+      log.error({ err: error.message }, 'error selecting SFU node');
       res.status(500).json({ error: error.message });
     }
   });

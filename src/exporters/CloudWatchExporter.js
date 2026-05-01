@@ -1,3 +1,4 @@
+const log = require('../log').child({ subsystem: 'cloudwatch-exporter' });
 // CloudWatch metrics exporter (Phase G4).
 // Periodically pulls qoeCollector data and pushes AWS-IVS-shaped metrics to
 // CloudWatch via PutMetricData. Lazy-requires @aws-sdk/client-cloudwatch so
@@ -30,21 +31,21 @@ class CloudWatchExporter {
   start({ intervalMs = 60000 } = {}) {
     if (this._timer) return;
     if (!this.namespace) {
-      console.log('[CW] CLOUDWATCH_NAMESPACE not set — exporter disabled');
+      log.info('CLOUDWATCH_NAMESPACE not set, exporter disabled');
       return;
     }
     let CloudWatchClient, PutMetricDataCommand;
     try {
       ({ CloudWatchClient, PutMetricDataCommand } = require('@aws-sdk/client-cloudwatch'));
     } catch (err) {
-      console.warn('[CW] @aws-sdk/client-cloudwatch not installed — exporter disabled');
+      log.warn('-sdk/client-cloudwatch not installed, exporter disabled');
       return;
     }
     this._client = new CloudWatchClient({ region: this.region });
     this._PutMetricDataCommand = PutMetricDataCommand;
     this.intervalMs = intervalMs;
     this._timer = setInterval(() => this._tick().catch(() => {}), intervalMs);
-    console.log(`[CW] CloudWatch exporter started (namespace=${this.namespace} region=${this.region} interval=${intervalMs}ms)`);
+    log.info({ namespace: this.namespace, region: this.region, intervalMs }, 'CloudWatch exporter started');
   }
 
   stop() {
@@ -119,7 +120,7 @@ class CloudWatchExporter {
             MetricData: batch
           }));
         } catch (err) {
-          console.warn(`[CW] PutMetricData failed: ${err.message}`);
+          log.warn({ err: err.message }, 'PutMetricData failed');
         }
       }
     } finally {

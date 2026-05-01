@@ -1,3 +1,4 @@
+const log = require('../../log').child({ subsystem: 'api-handler' });
 // Central API router that mounts all sub-routers
 const express = require('express');
 const router = express.Router();
@@ -81,7 +82,7 @@ module.exports = (dependencies) => {
       status: 'active'
     });
     
-    console.log(`✅ SFU Node registered: ${nodeId} on port ${port}`);
+    log.info({ nodeId, port }, 'SFU node registered');
     
     // Broadcast to monitoring dashboard if websocket available
     if (dependencies.webSocketHandler) {
@@ -109,7 +110,7 @@ module.exports = (dependencies) => {
         capabilities: selectedNode.capabilities
       });
     } catch (error) {
-      console.error('Error selecting SFU node:', error);
+      log.error({ err: error.message }, 'error selecting SFU node');
       res.status(500).json({ error: error.message });
     }
   });
@@ -175,7 +176,7 @@ module.exports = (dependencies) => {
       const rooms = dependencies.roomManager.getAllRooms();
       res.json(rooms);
     } catch (error) {
-      console.error('Error getting rooms:', error);
+      log.error({ err: error.message }, 'error getting rooms');
       res.status(500).json({ error: error.message });
     }
   });

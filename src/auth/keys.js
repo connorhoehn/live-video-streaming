@@ -1,3 +1,4 @@
+const log = require('../log').child({ subsystem: 'auth' });
 // RS256 keypair loader for JWT participant tokens.
 // Reads /etc/jwt-keys/{private,public}.pem and any private-*.pem (rotation).
 // Falls back to ephemeral in-process keypair when no PEMs are mounted (local dev).
@@ -74,12 +75,12 @@ function load() {
   const fromDisk = loadFromDisk();
   if (fromDisk) {
     cached = fromDisk;
-    console.log(`[auth] RS256 keys loaded from ${KEY_DIR} (active kid=${cached.activeKey.kid}, ${cached.allPublicKeys.length} public)`);
+    log.info({ keyDir: KEY_DIR, activeKid: cached.activeKey.kid, publicKeyCount: cached.allPublicKeys.length }, 'RS256 keys loaded');
     return cached;
   }
   cached = generateEphemeral();
   if (!warned) {
-    console.warn(`[auth] no keys at ${KEY_DIR} — generated ephemeral RS256 keypair (kid=${cached.activeKey.kid}); tokens invalid after restart`);
+    log.warn({ keyDir: KEY_DIR, kid: cached.activeKey.kid }, 'no keys found, generated ephemeral keypair - tokens invalid after restart');
     warned = true;
   }
   return cached;
