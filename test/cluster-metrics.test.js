@@ -101,6 +101,116 @@ async function main() {
     assert.ok(dup >= 1, 'dcore_router_duplicate_claim_total should have incremented');
   }]);
 
+  // ── metrics-bridge: kernel vs Redis source ────────────────────────────────
+
+  tests.push(['metrics-bridge – statusToValue maps ALIVE/SUSPECT/DEAD → 2/1/0', async () => {
+    const { statusToValue } = require('../src/cluster/metrics-bridge');
+    assert.strictEqual(statusToValue('ALIVE'), 2);
+    assert.strictEqual(statusToValue('alive'), 2);
+    assert.strictEqual(statusToValue('SUSPECT'), 1);
+    assert.strictEqual(statusToValue('DEAD'), 0);
+    // Unknown / missing values default to optimistic ALIVE — never emit a
+    // confusing gauge value mid-migration.
+    assert.strictEqual(statusToValue(undefined), 2);
+    assert.strictEqual(statusToValue(''), 2);
+    assert.strictEqual(statusToValue('weird'), 2);
+  }]);
+
+  tests.push(['metrics-bridge – kernel source: SUSPECT/DEAD propagate', async () => {
+    const { updateClusterMetrics } = require('../src/cluster/metrics-bridge');
+    const captured = { sizes: [], statuses: [], owned: [] };
+    const clusterMetrics = {
+      setClusterSize: (n) => captured.sizes.push(n),
+      setMemberStatus: (node, status) => captured.statuses.push({ node, status }),
+      setOwnedLocally: (n) => captured.owned.push(n),
+    };
+    const kernel = {
+      clusterManager: {
+        getMembership: () => new Map([
+          ['A', { id: 'A', status: 'ALIVE' }],
+          ['B', { id: 'B', status: 'SUSPECT' }],
+          ['C', { id: 'C', status: 'DEAD' }],
+        ]),
+      },
+    };
+    const result = await updateClusterMetrics({ kernel, clusterMetrics });
+
+    assert.strictEqual(result.source, 'kernel');
+    assert.strictEqual(result.memberCount, 3);
+    assert.deepStrictEqual(captured.sizes, [3]);
+    const byNode = Object.fromEntries(captured.statuses.map((e) => [e.node, e.status]));
+    assert.strictEqual(byNode.A, 2, 'A should be ALIVE (2)');
+    assert.strictEqual(byNode.B, 1, 'B should be SUSPECT (1)');
+    assert.strictEqual(byNode.C, 0, 'C should be DEAD (0)');
+  }]);
+
+  tests.push(['metrics-bridge – falls back to Redis when kernel absent', async () => {
+    const { updateClusterMetrics } = require('../src/cluster/metrics-bridge');
+    const captured = { sizes: [], statuses: [] };
+    const clusterMetrics = {
+      setClusterSize: (n) => captured.sizes.push(n),
+      setMemberStatus: (node, status) => captured.statuses.push({ node, status }),
+      setOwnedLocally: () => {},
+    };
+    const redisMesh = {
+      getActiveNodes: async () => [{ id: 'sfu1' }, { nodeId: 'sfu2' }],
+    };
+    const result = await updateClusterMetrics({ redisMesh, clusterMetrics });
+
+    assert.strictEqual(result.source, 'redis');
+    assert.strictEqual(result.memberCount, 2);
+    // Redis fallback hardcodes ALIVE (2) — same as the pre-kernel behavior.
+    for (const e of captured.statuses) {
+      assert.strictEqual(e.status, 2, `redis-derived nodes should report ALIVE; got ${e.status} for ${e.node}`);
+    }
+  }]);
+
+  tests.push(['metrics-bridge – kernel preferred over Redis when both present', async () => {
+    const { updateClusterMetrics } = require('../src/cluster/metrics-bridge');
+    let redisCalled = false;
+    const clusterMetrics = {
+      setClusterSize: () => {}, setMemberStatus: () => {}, setOwnedLocally: () => {},
+    };
+    const kernel = {
+      clusterManager: {
+        getMembership: () => new Map([['K', { id: 'K', status: 'ALIVE' }]]),
+      },
+    };
+    const redisMesh = {
+      getActiveNodes: async () => { redisCalled = true; return [{ id: 'R' }]; },
+    };
+    const result = await updateClusterMetrics({ kernel, redisMesh, clusterMetrics });
+    assert.strictEqual(result.source, 'kernel');
+    assert.strictEqual(redisCalled, false, 'redisMesh should not be queried when kernel is present');
+  }]);
+
+  tests.push(['metrics-bridge – channelOwnership.list() count surfaces as setOwnedLocally', async () => {
+    const { updateClusterMetrics } = require('../src/cluster/metrics-bridge');
+    const captured = { owned: [] };
+    const clusterMetrics = {
+      setClusterSize: () => {}, setMemberStatus: () => {},
+      setOwnedLocally: (n) => captured.owned.push(n),
+    };
+    const channelOwnership = { list: () => ['arn1', 'arn2', 'arn3'] };
+    const kernel = {
+      clusterManager: {
+        getMembership: () => new Map([['A', { id: 'A', status: 'ALIVE' }]]),
+      },
+    };
+    await updateClusterMetrics({ kernel, channelOwnership, clusterMetrics });
+    assert.deepStrictEqual(captured.owned, [3]);
+  }]);
+
+  tests.push(['metrics-bridge – no kernel and no redis returns source=none', async () => {
+    const { updateClusterMetrics } = require('../src/cluster/metrics-bridge');
+    const noopMetrics = {
+      setClusterSize: () => {}, setMemberStatus: () => {}, setOwnedLocally: () => {},
+    };
+    const result = await updateClusterMetrics({ clusterMetrics: noopMetrics });
+    assert.strictEqual(result.source, 'none');
+    assert.strictEqual(result.memberCount, 0);
+  }]);
+
   for (const [name, fn] of tests) {
     try {
       console.log(`\n--- ${name} ---`);

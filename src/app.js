@@ -587,22 +587,20 @@ class Application {
             participants: stats.participants
           });
 
-          // TD-14: populate dcore_* cluster-state metrics from the current
-          // Redis-backed view. Pre-kernel; phase 1 will swap the source to
-          // distributed-core's ClusterManager + ResourceRouter events.
+          // TD-14 / hub#128: populate dcore_* cluster-state metrics from the
+          // most authoritative source available. When `COORDINATION_KERNEL=on`
+          // the bridge reads real ALIVE/SUSPECT/DEAD from the kernel's
+          // ClusterManager + FailureDetector; when off it falls back to the
+          // Redis-derived view (which hardcodes ALIVE).
           try {
             const clusterMetrics = require('./observability/cluster-metrics');
-            const nodes = await this.dependencies.redisMesh.getActiveNodes();
-            clusterMetrics.setClusterSize(nodes.length);
-            for (const n of nodes) {
-              // Pre-kernel: every active node is treated as ALIVE (2). Once
-              // FailureDetector lands we get real SUSPECT (1) / DEAD (0).
-              const id = n.id || n.nodeId;
-              if (id) clusterMetrics.setMemberStatus(id, 2);
-            }
-            if (this.dependencies.channelOwnership && typeof this.dependencies.channelOwnership.list === 'function') {
-              clusterMetrics.setOwnedLocally(this.dependencies.channelOwnership.list().length);
-            }
+            const { updateClusterMetrics } = require('./cluster/metrics-bridge');
+            await updateClusterMetrics({
+              kernel: this.dependencies.kernel,
+              redisMesh: this.dependencies.redisMesh,
+              channelOwnership: this.dependencies.channelOwnership,
+              clusterMetrics,
+            });
           } catch (e) {
             // Metrics are best-effort. Log once but don't crash the loop.
             if (!this._clusterMetricsWarned) {
