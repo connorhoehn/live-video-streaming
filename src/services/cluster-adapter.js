@@ -10,6 +10,7 @@ const {
   MetricsRegistry,
   FailureDetectorBridge,
 } = require('distributed-core');
+const log = require('../log').child({ subsystem: 'cluster-adapter' });
 
 const MediaSoupLoadPlacement = require('../placement/MediaSoupLoadPlacement');
 
@@ -94,7 +95,7 @@ class ClusterAdapter {
       const resourceId = handle.resourceId || handle.entityId;
       if (resourceId && resourceId.startsWith('rooms:')) {
         const roomId = resourceId.replace('rooms:', '');
-        console.log(`[ClusterAdapter] Room reclaimed on ${this.nodeId}: ${roomId}`);
+        log.info({ nodeId: this.nodeId, roomId }, 'room reclaimed');
         if (this._onRoomReclaimed) {
           this._onRoomReclaimed(roomId, handle.metadata);
         }
@@ -102,7 +103,7 @@ class ClusterAdapter {
     });
 
     this._started = true;
-    console.log(`[ClusterAdapter] ${this.nodeId} initialized (port ${clusterPort}, seed: [${seedNodes.join(', ')}])`);
+    log.info({ nodeId: this.nodeId, clusterPort, seedNodes }, 'initialized');
   }
 
   async shutdown() {
@@ -117,7 +118,7 @@ class ClusterAdapter {
     }
 
     this._started = false;
-    console.log(`[ClusterAdapter] ${this.nodeId} shut down`);
+    log.info({ nodeId: this.nodeId }, 'shut down');
   }
 
   /**

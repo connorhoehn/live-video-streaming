@@ -11,6 +11,8 @@
  * AutoReclaimPolicy + FailureDetectorBridge handle state cleanup automatically.
  */
 
+const log = require('../log').child({ subsystem: 'entity-mesh' });
+
 class EntityRegistryMeshAdapter {
   /**
    * @param {import('./cluster-adapter')} clusterAdapter
@@ -56,10 +58,10 @@ class EntityRegistryMeshAdapter {
         await scope.claim(entityId, { metadata });
       }
 
-      console.log(`[EntityMesh] Stored pipe transport: ${sourceNodeId} -> ${targetNodeId} (${transportData.id})`);
+      log.info({ sourceNodeId, targetNodeId, transportId: transportData.id }, 'stored pipe transport');
       return true;
     } catch (error) {
-      console.error('[EntityMesh] Failed to store pipe transport:', error.message);
+      log.error({ err: error.message }, 'failed to store pipe transport');
       return false;
     }
   }
@@ -87,7 +89,7 @@ class EntityRegistryMeshAdapter {
         targetNode: m.targetNode,
       };
     } catch (error) {
-      console.error('[EntityMesh] Failed to get pipe transport:', error.message);
+      log.error({ err: error.message }, 'failed to get pipe transport');
       return null;
     }
   }
@@ -115,7 +117,7 @@ class EntityRegistryMeshAdapter {
           };
         });
     } catch (error) {
-      console.error('[EntityMesh] Failed to get all pipe transports:', error.message);
+      log.error({ err: error.message }, 'failed to get all pipe transports');
       return [];
     }
   }
@@ -143,10 +145,10 @@ class EntityRegistryMeshAdapter {
       };
 
       await scope.claim(entityId, { metadata });
-      console.log(`[EntityMesh] Stored pipe producer: ${pipeProducerData.originalProducerId} -> ${pipeProducerData.pipeProducerId} on ${pipeProducerData.targetNode}`);
+      log.info({ originalProducerId: pipeProducerData.originalProducerId, pipeProducerId: pipeProducerData.pipeProducerId, targetNode: pipeProducerData.targetNode }, 'stored pipe producer');
       return true;
     } catch (error) {
-      console.error('[EntityMesh] Failed to store pipe producer:', error.message);
+      log.error({ err: error.message }, 'failed to store pipe producer');
       return false;
     }
   }
@@ -164,7 +166,7 @@ class EntityRegistryMeshAdapter {
       }
       return { ...entity.metadata };
     } catch (error) {
-      console.error('[EntityMesh] Failed to get pipe producer:', error.message);
+      log.error({ err: error.message }, 'failed to get pipe producer');
       return null;
     }
   }
@@ -198,10 +200,10 @@ class EntityRegistryMeshAdapter {
       };
 
       await scope.claim(entityId, { metadata });
-      console.log(`[EntityMesh] Stored pipe producer: ${entityId}`);
+      log.info({ entityId }, 'stored pipe producer');
       return true;
     } catch (error) {
-      console.error('[EntityMesh] Failed to store pipe producer:', error.message);
+      log.error({ err: error.message }, 'failed to store pipe producer');
       return false;
     }
   }
@@ -214,10 +216,10 @@ class EntityRegistryMeshAdapter {
       await this.clusterAdapter.producerScope.release(
         `${originalProducerId}:${targetNode}`
       );
-      console.log(`[EntityMesh] Removed pipe producer: ${originalProducerId}:${targetNode}`);
+      log.info({ originalProducerId, targetNode }, 'removed pipe producer');
       return true;
     } catch (error) {
-      console.error('[EntityMesh] Failed to remove pipe producer:', error.message);
+      log.error({ err: error.message }, 'failed to remove pipe producer');
       return false;
     }
   }
@@ -237,7 +239,7 @@ class EntityRegistryMeshAdapter {
           redisKey: e.entityId,
         }));
     } catch (error) {
-      console.error('[EntityMesh] Failed to get pipe producers by source:', error.message);
+      log.error({ err: error.message }, 'failed to get pipe producers by source');
       return [];
     }
   }
@@ -264,10 +266,10 @@ class EntityRegistryMeshAdapter {
       };
 
       await scope.claim(entityId, { metadata });
-      console.log(`[EntityMesh] Registered stream: ${streamData.streamId} on ${streamData.sourceNode}`);
+      log.info({ streamId: streamData.streamId, sourceNode: streamData.sourceNode }, 'registered stream');
       return true;
     } catch (error) {
-      console.error('[EntityMesh] Failed to register stream:', error.message);
+      log.error({ err: error.message }, 'failed to register stream');
       return false;
     }
   }
@@ -294,7 +296,7 @@ class EntityRegistryMeshAdapter {
           createdAt: e.metadata.createdAt,
         }));
     } catch (error) {
-      console.error('[EntityMesh] Failed to get active streams:', error.message);
+      log.error({ err: error.message }, 'failed to get active streams');
       return [];
     }
   }
@@ -316,7 +318,7 @@ class EntityRegistryMeshAdapter {
     try {
       return this.clusterAdapter.getAliveNodes();
     } catch (error) {
-      console.error('[EntityMesh] Failed to get active nodes:', error.message);
+      log.error({ err: error.message }, 'failed to get active nodes');
       return [];
     }
   }

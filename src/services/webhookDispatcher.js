@@ -5,6 +5,7 @@
 const crypto = require('crypto');
 const { URL } = require('url');
 const { makeHttpRequest } = require('../utils/http');
+const log = require('../log').child({ subsystem: 'webhook' });
 
 const BACKOFF_MS = [5000, 15000, 60000, 300000];
 const MAX_ATTEMPTS = 5;
@@ -69,7 +70,7 @@ class WebhookDispatcher {
       }
       await this._deliver(ch.webhookUrl, event, 1, channelArn);
     } catch (err) {
-      console.error('[WEBHOOK] emit failed:', err.message);
+      log.error({ err: err.message }, 'emit failed');
     }
   }
 
@@ -86,9 +87,9 @@ class WebhookDispatcher {
         timeout: POST_TIMEOUT_MS,
         headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
       }, body);
-      console.log(`[WEBHOOK] delivered ${event.type} for ${channelArn} (attempt ${attempt})`);
+      log.info({ eventType: event.type, channelArn, attempt }, 'delivered');
     } catch (err) {
-      console.warn(`[WEBHOOK] delivery failed (attempt ${attempt}/${MAX_ATTEMPTS}) for ${channelArn}: ${err.message}`);
+      log.warn({ attempt, maxAttempts: MAX_ATTEMPTS, channelArn, err: err.message }, 'delivery failed');
       await this._enqueueRetry(channelArn, url, event, attempt);
     }
   }
@@ -96,7 +97,7 @@ class WebhookDispatcher {
   async _enqueueRetry(channelArn, url, event, attempt) {
     if (!this.connected) return;
     if (attempt >= MAX_ATTEMPTS) {
-      console.error(`[WEBHOOK] giving up on ${event.type} for ${channelArn} after ${attempt} attempts`);
+      log.error({ eventType: event.type, channelArn, attempts: attempt }, 'giving up after max attempts');
       return;
     }
     const nextAttempt = attempt + 1;
@@ -108,16 +109,16 @@ class WebhookDispatcher {
     try {
       await this.client.rPush(retryKey(channelArn), item);
     } catch (err) {
-      console.error('[WEBHOOK] enqueue retry failed:', err.message);
+      log.error({ err: err.message, channelArn }, 'enqueue retry failed');
     }
   }
 
   startRetryWorker() {
     if (this._workerTimer) return;
     this._workerTimer = setInterval(() => this._drain().catch(err => {
-      console.error('[WEBHOOK] retry worker error:', err.message);
+      log.error({ err: err.message }, 'retry worker error');
     }), WORKER_TICK_MS);
-    console.log('[WEBHOOK] retry worker started');
+    log.info('retry worker started');
   }
 
   stop() {

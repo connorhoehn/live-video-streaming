@@ -9,6 +9,7 @@
 // per-stream sample, and sum packets/bytes across entries where it makes sense.
 
 const metrics = require('../observability/metrics');
+const log = require('../log').child({ subsystem: 'qoe-collector' });
 
 const PROM_CONTENT_TYPE = metrics.contentType;
 
@@ -47,7 +48,7 @@ class QoeCollector {
     this.intervalMs = intervalMs;
     this._timer = setInterval(() => this._tick().catch(() => {}), intervalMs);
     this._tick().catch(() => {});
-    console.log(`[QOE] Collector started (interval ${intervalMs}ms)`);
+    log.info({ intervalMs }, 'collector started');
   }
 
   stop() {

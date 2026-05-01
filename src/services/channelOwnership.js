@@ -24,6 +24,8 @@
  *   - WHIP DELETE (or producer close) calls release(arn) + stops the timer.
  *   - A crashed pod's claim auto-expires within ttlSec.
  */
+const log = require('../log').child({ subsystem: 'channel-ownership' });
+
 class ChannelOwnership {
   constructor({ redisMesh, nodeId, ttlSec = 60 }) {
     this.redisMesh = redisMesh;
@@ -62,7 +64,7 @@ class ChannelOwnership {
       this._startRefresh(arn);
       return { ok: true, epoch };
     } catch (err) {
-      console.warn(`[OWNER] claim(${arn}) failed:`, err.message);
+      log.warn({ arn, err: err.message }, 'claim failed');
       return { ok: false, epoch: null };
     }
   }
@@ -78,7 +80,7 @@ class ChannelOwnership {
       const v = await client.get(this._epochKey(arn));
       return v ? Number(v) : 0;
     } catch (err) {
-      console.warn(`[OWNER] currentEpoch(${arn}) failed:`, err.message);
+      log.warn({ arn, err: err.message }, 'currentEpoch failed');
       return null;
     }
   }
@@ -97,7 +99,7 @@ class ChannelOwnership {
       await client.expire(this._key(arn), this.ttlSec);
       return true;
     } catch (err) {
-      console.warn(`[OWNER] refresh(${arn}) failed:`, err.message);
+      log.warn({ arn, err: err.message }, 'refresh failed');
       return false;
     }
   }
@@ -115,7 +117,7 @@ class ChannelOwnership {
       }
       return true;
     } catch (err) {
-      console.warn(`[OWNER] release(${arn}) failed:`, err.message);
+      log.warn({ arn, err: err.message }, 'release failed');
       return false;
     }
   }
@@ -140,7 +142,7 @@ class ChannelOwnership {
       const epoch = epochStr ? Number(epochStr) : 0;
       return { nodeId: owner, expires, epoch };
     } catch (err) {
-      console.warn(`[OWNER] resolve(${arn}) failed:`, err.message);
+      log.warn({ arn, err: err.message }, 'resolve failed');
       return null;
     }
   }
