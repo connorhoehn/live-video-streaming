@@ -21,11 +21,11 @@ module.exports = (dependencies) => {
           metadata: { routerId, createdAt: Date.now(), ...metadata }
         });
       } catch (claimError) {
-        console.warn(`[createRoom] Could not claim room in cluster: ${claimError.message}`);
+        log.warn({ err: claimError.message }, 'could not claim room in cluster');
       }
     }
 
-    console.log(`🏠 Room created: ${room.id}`);
+    log.info({ roomId: room.id }, 'room created');
     
     res.status(201).json({
       roomId: room.id,
@@ -35,7 +35,7 @@ module.exports = (dependencies) => {
       }
     });
   } catch (error) {
-    console.error('Error creating room:', error);
+    log.error({ err: error.message }, 'error creating room');
     res.status(500).json({ error: error.message });
   }
   };

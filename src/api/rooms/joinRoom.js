@@ -43,7 +43,7 @@ module.exports = (dependencies) => {
       return res.status(500).json({ error: 'Router not found for room' });
     }
     
-    console.log(`👤 Participant ${participantId} joined room ${roomId}`);
+    log.info({ participantId, roomId }, 'participant joined room');
     
     res.status(200).json({
       roomId,
@@ -51,7 +51,7 @@ module.exports = (dependencies) => {
       rtpCapabilities: currentRouter.rtpCapabilities
     });
   } catch (error) {
-    console.error('Error joining room:', error);
+    log.error({ err: error.message }, 'error joining room');
     res.status(500).json({ error: error.message });
   }
   };

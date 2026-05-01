@@ -37,7 +37,7 @@ module.exports = (dependencies) => {
       settings: room.settings
     });
   } catch (error) {
-    console.error('Error getting room info:', error);
+    log.error({ err: error.message }, 'error getting room info');
     res.status(500).json({ error: error.message });
   }
   };

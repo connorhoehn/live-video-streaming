@@ -16,15 +16,15 @@ module.exports = (dependencies) => {
       try {
         await clusterAdapter.roomScope.release(roomId);
       } catch (releaseError) {
-        console.warn(`[deleteRoom] Could not release room in cluster: ${releaseError.message}`);
+        log.warn({ err: releaseError.message }, 'could not release room in cluster');
       }
     }
 
-    console.log(`🏠 Room deleted: ${roomId}`);
+    log.info({ roomId }, 'room deleted');
     
     res.status(200).json({ message: 'Room closed successfully' });
   } catch (error) {
-    console.error('Error closing room:', error);
+    log.error({ err: error.message }, 'error closing room');
     res.status(500).json({ error: error.message });
   }
   };

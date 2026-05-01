@@ -3,6 +3,8 @@
 // Closes the PlainTransport producer created by /api/test/ingest and removes it
 // from roomManager so the recording tick loop detects zero producers and stops.
 
+const log = require('../../log').child({ subsystem: 'api-test' });
+
 module.exports = ({ roomManager, transportManager }) => async (req, res) => {
   try {
     const { producerId, roomId, participantId } = req.body;
@@ -36,7 +38,7 @@ module.exports = ({ roomManager, transportManager }) => async (req, res) => {
 
     res.json({ ok: true });
   } catch (err) {
-    console.error('[TEST] ingest teardown failed:', err);
+    log.error({ err: err.message }, 'ingest teardown failed');
     res.status(500).json({ error: err.message });
   }
 };

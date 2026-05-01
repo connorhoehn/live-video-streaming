@@ -5,6 +5,8 @@
 
 const ANNOUNCED_IP = process.env.MESH_ANNOUNCED_IP || '127.0.0.1';
 
+const log = require('../../log').child({ subsystem: 'api-test' });
+
 module.exports = ({ router, transportManager }) => async (req, res) => {
   try {
     const { producerId, targetIp, targetPort } = req.body;
@@ -41,7 +43,7 @@ module.exports = ({ router, transportManager }) => async (req, res) => {
       rtpParameters: consumer.rtpParameters
     });
   } catch (err) {
-    console.error('[TEST] egress failed:', err);
+    log.error({ err: err.message }, 'egress failed');
     res.status(500).json({ error: err.message });
   }
 };
