@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "name": "live-video-streaming",
+  "project_url": "https://github.com/connorhoehn/live-video-streaming",
+  "languages": ["javascript"],
+  "commands": {
+    "install": "npm install",
+    "test": "npm test",
+    "dev": "npm run dev"
+  },
+  "shared_services": ["redis"],
+  "applied_recipes": [],
+  "depends_on_projects": [
+    {
+      "url": "https://github.com/connorhoehn/distributed-core.git",
+      "ref": "main"
+    }
+  ],
+  "mcp_servers": []
+}
