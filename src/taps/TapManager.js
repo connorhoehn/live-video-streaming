@@ -1,3 +1,4 @@
+const log = require('../log').child({ subsystem: 'tap-manager' });
 // Per-channel "tap" manager: fan-out producers to external consumers
 // (transcription, moderation, agentic services, archival, etc.) without
 // involving WHEP/HLS clients.
@@ -151,7 +152,7 @@ class TapManager {
     Object.assign(session, record);
     this.taps.set(tapId, session);
     await this._persist(record);
-    console.log(`[TAP] created ${tapId} arn=${arn} kinds=${kinds.join(',')} dest=${destination.type}`);
+    log.info({ tapId, arn, kinds, destType: destination.type }, 'tap created');
     return record;
   }
 
@@ -257,10 +258,10 @@ class TapManager {
       ffmpegProc = spawn(FFMPEG, ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
       ffmpegProc.stderr.on('data', d => {
         const s = d.toString().trim();
-        if (s) console.log(`[TAP:${tapId}] ${s.split('\n').pop()}`);
+        if (s) log.debug({ tapId, output: s.split('\n').pop() }, 'ffmpeg output');
       });
       ffmpegProc.on('exit', (code, sig) => {
-        console.log(`[TAP] ffmpeg exited tapId=${tapId} code=${code} sig=${sig}`);
+        log.info({ tapId, code, signal: sig }, 'ffmpeg exited');
       });
 
       // Reassemble stdout into fixed-size chunks then POST each.
@@ -278,7 +279,7 @@ class TapManager {
           const out = buf.subarray(0, bytesPerChunk);
           buf = buf.subarray(bytesPerChunk);
           postBinary(destination.url, Buffer.from(out), headers).catch(err => {
-            console.warn(`[TAP:${tapId}] webhook POST failed: ${err.message}`);
+            log.warn({ tapId, err: err.message }, 'webhook POST failed');
           });
         }
       });
@@ -330,7 +331,7 @@ class TapManager {
     }
     if (s.sdpPath) { try { fs.unlinkSync(s.sdpPath); } catch (_) {} }
     await this._unpersist(tapId);
-    console.log(`[TAP] deleted ${tapId}`);
+    log.info({ tapId }, 'tap deleted');
     return true;
   }
 
@@ -389,7 +390,7 @@ class TapManager {
     try {
       await this.redisMesh.client.hSet(`tap:${rec.tapId}`, this._encodeRedis(rec));
     } catch (err) {
-      console.warn(`[TAP] persist failed ${rec.tapId}: ${err.message}`);
+      log.warn({ tapId: rec.tapId, err: err.message }, 'persist failed');
     }
   }
 
@@ -423,10 +424,10 @@ class TapManager {
         await this._unpersist(rec.tapId);
         restored += 1;
       } catch (err) {
-        console.warn(`[TAP] restore ${rec.tapId} failed: ${err.message}`);
+        log.warn({ tapId: rec.tapId, err: err.message }, 'restore failed');
       }
     }
-    if (restored > 0) console.log(`[TAP] restored ${restored} tap(s) from Redis`);
+    if (restored > 0) log.info({ count: restored }, 'restored taps from Redis');
     return restored;
   }
 
