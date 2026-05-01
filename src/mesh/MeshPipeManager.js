@@ -17,6 +17,7 @@
  *     remotes.
  */
 const { makeHttpRequest } = require('../utils/http');
+const log = require('../log').child({ subsystem: 'mesh-pipe' });
 
 const SCAN_INTERVAL_MS = 3000;
 const MAX_PIPE_FAILURES = 3;
@@ -65,12 +66,12 @@ class MeshPipeManager {
   start() {
     if (this._scanTimer) return;
     this._scanTimer = setInterval(() => this._scan().catch(err => {
-      console.error('[MESH] scan error:', err.message);
+      log.error({ err: err.message }, 'scan error');
     }), SCAN_INTERVAL_MS);
     this._scan().catch(() => {});
     // Broadcast aliveness so any peer holding a stale pipe to us drops it.
     this._broadcastReset().catch(err => {
-      console.error('[MESH] initial reset broadcast failed:', err.message);
+      log.error({ err: err.message }, 'initial reset broadcast failed');
     });
   }
 
@@ -87,7 +88,7 @@ class MeshPipeManager {
         timeout: 4000,
         headers: { 'Content-Type': 'application/json' }
       }, { sourceNodeId: this.nodeId })
-        .catch(err => console.warn(`[MESH] reset broadcast to ${remote.id} failed:`, err.message));
+        .catch(err => log.warn({ remoteId: remote.id, err: err.message }, 'reset broadcast failed'));
     }
   }
 
@@ -97,7 +98,7 @@ class MeshPipeManager {
     try {
       nodes = await this.coordination.getMembers();
     } catch (err) {
-      console.warn('[MESH] broadcastShutdown getMembers failed:', err.message);
+      log.warn({ err: err.message }, 'broadcastShutdown getMembers failed');
       return;
     }
     const targets = nodes.filter(n => n.id !== this.nodeId);
@@ -113,14 +114,14 @@ class MeshPipeManager {
         headers: { 'Content-Type': 'application/json' }
       }, { sourceNodeId: this.nodeId })
         .catch(err => {
-          console.warn(`[MESH] shutdown reset to ${remote.id} failed:`, err.message);
+          log.warn({ remoteId: remote.id, err: err.message }, 'shutdown reset failed');
         })
     );
 
     const overall = Promise.allSettled(requests);
     const timeout = new Promise(resolve => setTimeout(resolve, 2000));
     await Promise.race([overall, timeout]);
-    console.log(`[MESH] broadcastShutdown notified ${targets.length} peer(s)`);
+    log.info({ count: targets.length }, 'broadcastShutdown notified peers');
   }
 
   stop() {
@@ -148,7 +149,7 @@ class MeshPipeManager {
       // Lower-id side initiates; higher-id side waits passively for handshake.
       if (this.nodeId < remote.id) {
         this.ensurePipe(remote).catch(err => {
-          console.error(`[MESH] ensurePipe to ${remote.id} failed:`, err.message);
+          log.error({ remoteId: remote.id, err: err.message }, 'ensurePipe failed');
         });
       }
     }
@@ -198,7 +199,7 @@ class MeshPipeManager {
       };
       this.pipes.set(remote.id, pipe);
       this._attachLifecycle(local, remote.id);
-      console.log(`[MESH] Pipe established: ${this.nodeId} -> ${remote.id} (transport ${local.id})`);
+      log.info({ remoteId: remote.id, transportId: local.id }, 'pipe established');
       return pipe;
     })().finally(() => {
       this.inflight.delete(remote.id);
@@ -238,7 +239,7 @@ class MeshPipeManager {
       failures: 0
     });
     this._attachLifecycle(local, sourceNodeId);
-    console.log(`[MESH] Pipe accepted from ${sourceNodeId} (transport ${local.id})`);
+    log.info({ sourceNodeId, transportId: local.id }, 'pipe accepted');
 
     return {
       transportId: local.id,
@@ -261,17 +262,17 @@ class MeshPipeManager {
           await this.ensurePipe(remote);
           pipe = this.pipes.get(remote.id);
         } catch (err) {
-          console.warn(`[MESH] inline ensurePipe to ${remote.id} failed:`, err.message);
+          log.warn({ remoteId: remote.id, err: err.message }, 'inline ensurePipe failed');
         }
       }
       if (!pipe) {
-        console.warn(`[MESH] No pipe to ${remote.id} yet, skipping fan-out for ${producer.id}`);
+        log.warn({ remoteId: remote.id, producerId: producer.id }, 'no pipe yet, skipping fan-out');
         continue;
       }
       try {
         const info = this.transportManager.getPipeTransport(pipe.localTransportId);
         if (!info) {
-          console.error(`[MESH] Local pipe transport ${pipe.localTransportId} missing`);
+          log.error({ transportId: pipe.localTransportId }, 'local pipe transport missing');
           this.evictPipe(remote.id, 'local transport missing');
           continue;
         }
@@ -298,10 +299,10 @@ class MeshPipeManager {
         if (result.error) throw new Error(result.error);
 
         pipe.failures = 0;
-        console.log(`[MESH] Fanned out ${producer.id} to ${remote.id} (remote producer ${result.id})`);
+        log.info({ producerId: producer.id, remoteId: remote.id, remoteProducerId: result.id }, 'fanned out producer');
       } catch (err) {
         pipe.failures = (pipe.failures || 0) + 1;
-        console.error(`[MESH] Fan-out to ${remote.id} failed (${pipe.failures}/${MAX_PIPE_FAILURES}):`, err.message);
+        log.error({ remoteId: remote.id, failures: pipe.failures, maxFailures: MAX_PIPE_FAILURES, err: err.message }, 'fan-out failed');
         // "No pipe from <self>" means peer evicted their side; our pipe is
         // half-broken — evict + re-handshake immediately, retry once inline.
         const peerEvicted = /No pipe from /.test(err.message);
@@ -324,10 +325,10 @@ class MeshPipeManager {
                   rtpParameters: pipeConsumer.rtpParameters,
                   paused: pipeConsumer.producerPaused, roomId, participantId
                 });
-                console.log(`[MESH] Recovered fan-out to ${remote.id} after re-handshake`);
+                log.info({ remoteId: remote.id }, 'recovered fan-out after re-handshake');
               }
             } catch (e) {
-              console.error(`[MESH] Inline recovery to ${remote.id} failed:`, e.message);
+              log.error({ remoteId: remote.id, err: e.message }, 'inline recovery failed');
             }
           }
         }
@@ -370,7 +371,7 @@ class MeshPipeManager {
       const current = this.pipes.get(remoteNodeId);
       if (current && current.localTransportId === local.id) {
         this.pipes.delete(remoteNodeId);
-        console.log(`[MESH] Pipe to ${remoteNodeId} closed; evicted (transport ${local.id})`);
+        log.info({ remoteNodeId, transportId: local.id }, 'pipe closed; evicted');
       }
       this.transportManager.pipeTransports.delete(local.id);
     });
@@ -380,7 +381,7 @@ class MeshPipeManager {
     const pipe = this.pipes.get(remoteNodeId);
     if (!pipe) return;
     this.pipes.delete(remoteNodeId);
-    console.log(`[MESH] Evicting pipe to ${remoteNodeId} (${reason}) transport=${pipe.localTransportId}`);
+    log.info({ remoteNodeId, reason, transportId: pipe.localTransportId }, 'evicting pipe');
     const info = this.transportManager.getPipeTransport(pipe.localTransportId);
     if (info && info.transport && !info.transport.closed) {
       try { info.transport.close(); } catch (_) {}
