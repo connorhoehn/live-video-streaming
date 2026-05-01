@@ -22,12 +22,17 @@ const RecordingGc = require('../src/workers/recording-gc');
 function makeMockRedis() {
   const lists = new Map();
   const kvs = new Map();
+  const expireCalls = [];
   const client = {
     async set(key, value, opts) {
       if (opts && opts.NX && kvs.has(key)) return null;
       kvs.set(key, value);
       // Skip TTL bookkeeping — test fakes don't need real expiry.
       return 'OK';
+    },
+    async expire(key, seconds) {
+      expireCalls.push({ key, seconds });
+      return 1;
     },
     async del(key) {
       const a = kvs.delete(key);
@@ -54,6 +59,7 @@ function makeMockRedis() {
     },
     _lists: lists,
     _kvs: kvs,
+    _expireCalls: expireCalls,
   };
   return { connected: true, client };
 }
@@ -223,6 +229,66 @@ async function testNoOpWithoutRedis() {
   assert.deepStrictEqual(delta, { deleted: 0, skipped: 0, errors: 0, gateAcquired: false });
 }
 
+async function testGateTtlRefreshDuringLongSweep() {
+  const mesh = makeMockRedis();
+  const fs = makeMockFs();
+  const fixed = Date.parse('2024-06-01T00:00:00Z');
+  const gc = new RecordingGc({
+    redisMesh: mesh,
+    outputDir: ROOT,
+    ttlMs: 1000,
+    fsImpl: fs,
+    now: () => fixed,
+  });
+  // Override the refresher cadence so the test doesn't have to wait 60s.
+  // We patch the constant via the test seam: stash the prototype's
+  // runOnce, swap setInterval to fire fast, restore.
+  const origSetInterval = global.setInterval;
+  let refresherFn = null;
+  global.setInterval = (fn /*, ms */) => {
+    refresherFn = fn;
+    // Return a sentinel "interval" with unref + ref noops; clearInterval will
+    // just be called against this token.
+    return { token: true, unref() {}, ref() {} };
+  };
+  try {
+    // Put one entry that's safely past TTL so the sweep does real work.
+    const stale = makeRecord({
+      recordingId: 'r-x',
+      endedAtIso: '2024-01-01T00:00:00.000Z',
+    });
+    fs._add(stale.path);
+    await mesh.client.rPush('recordings:arn', JSON.stringify(stale));
+
+    // We can't easily stretch the sweep duration in unit-test time, but we
+    // CAN invoke the captured refresher manually mid-sweep — that proves
+    // the refresher is wired and would issue EXPIREs if the sweep ran
+    // long enough to cross the interval.
+    const sweep = gc.runOnce();
+    // After microtask boundary, the refresher should be set.
+    await Promise.resolve();
+    if (refresherFn) {
+      await refresherFn(); // simulate one tick of the refresh loop
+      await refresherFn(); // simulate another tick
+    }
+    await sweep;
+
+    // EXPIRE should have been called at least twice on the gate key with
+    // the configured TTL.
+    const ttlCalls = mesh.client._expireCalls.filter(
+      (c) => c.key === 'recording-gc:running'
+    );
+    assert.ok(ttlCalls.length >= 2,
+      `expected ≥2 gate-refresh EXPIREs; got ${ttlCalls.length}`);
+    for (const c of ttlCalls) {
+      assert.strictEqual(c.seconds, 5 * 60,
+        `gate refresh should reset TTL to 300s; got ${c.seconds}`);
+    }
+  } finally {
+    global.setInterval = origSetInterval;
+  }
+}
+
 async function testEmptyKeyRangeIsBenign() {
   const mesh = makeMockRedis();
   const fs = makeMockFs();
@@ -243,6 +309,7 @@ async function main() {
   results.push(await runTest('single-pod gate blocks concurrent sweeps', testGateBlocksConcurrent));
   results.push(await runTest('paths outside outputDir refused', testRefusesPathOutsideRoot));
   results.push(await runTest('runOnce no-op when redis absent', testNoOpWithoutRedis));
+  results.push(await runTest('gate TTL refreshes during long sweep', testGateTtlRefreshDuringLongSweep));
   results.push(await runTest('empty list yields no errors', testEmptyKeyRangeIsBenign));
 
   const passed = results.filter(Boolean).length;

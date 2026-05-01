@@ -31,6 +31,7 @@ const path = require('path');
 const DEFAULT_TTL_DAYS = parseInt(process.env.RECORDING_TTL_DAYS || '30', 10);
 const DEFAULT_TICK_MS = parseInt(process.env.RECORDING_GC_TICK_MS || String(6 * 60 * 60 * 1000), 10);
 const SINGLE_POD_TTL_SEC = 5 * 60;
+const SINGLE_POD_REFRESH_MS = 60 * 1000; // refresh the gate every 60s during sweep
 const SINGLE_POD_KEY = 'recording-gc:running';
 
 class RecordingGc {
@@ -101,6 +102,23 @@ class RecordingGc {
     }
     delta.gateAcquired = true;
 
+    // Refresh the gate's TTL every SINGLE_POD_REFRESH_MS while the sweep
+    // runs. Without this, a sweep that takes longer than the gate TTL
+    // would let another pod SETNX successfully and start sweeping
+    // concurrently — both pods' list-rewrites would then race and lose
+    // each other's deletes. The interval is unrefed so it never holds
+    // the process open by itself.
+    const refresher = setInterval(() => {
+      client.expire(SINGLE_POD_KEY, SINGLE_POD_TTL_SEC).catch((err) => {
+        // EXPIRE failure is best-effort: the next refresh tick may
+        // succeed, and the worst case (gate already expired) is the
+        // same problem this refresher is preventing — no point bailing
+        // the sweep over it.
+        console.warn(`[recording-gc] gate refresh failed: ${err && err.message}`);
+      });
+    }, SINGLE_POD_REFRESH_MS);
+    if (typeof refresher.unref === 'function') refresher.unref();
+
     try {
       const keys = await client.keys('recordings:*');
       const cutoff = this.now() - this.ttlMs;
@@ -111,6 +129,7 @@ class RecordingGc {
       console.error(`[recording-gc] sweep failed: ${err && err.message}`);
       delta.errors += 1;
     } finally {
+      clearInterval(refresher);
       // Release the gate. Best-effort; the EX TTL is the safety net.
       try { await client.del(SINGLE_POD_KEY); } catch (_) {}
     }
@@ -236,3 +255,5 @@ module.exports.RecordingGc = RecordingGc;
 module.exports.DEFAULT_TTL_DAYS = DEFAULT_TTL_DAYS;
 module.exports.DEFAULT_TICK_MS = DEFAULT_TICK_MS;
 module.exports.SINGLE_POD_KEY = SINGLE_POD_KEY;
+module.exports.SINGLE_POD_TTL_SEC = SINGLE_POD_TTL_SEC;
+module.exports.SINGLE_POD_REFRESH_MS = SINGLE_POD_REFRESH_MS;
