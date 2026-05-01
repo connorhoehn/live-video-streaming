@@ -21,6 +21,8 @@ const TOUCHED_VARS = [
   'COORDINATION_WORKERS',
   'COORDINATION_WAL',
   'COORDINATION_RECORDINGS_S3',
+  'HLS_INBAND_METADATA_ENABLED',
+  'RECORDING_GC_ENABLED',
 ];
 const ORIGINAL_ENV = {};
 for (const k of TOUCHED_VARS) ORIGINAL_ENV[k] = process.env[k];
@@ -63,6 +65,17 @@ test('defaults when env is unset', () => {
   assert.strictEqual(flags.COORDINATION_WORKERS, false);
   assert.strictEqual(flags.COORDINATION_WAL, false);
   assert.strictEqual(flags.COORDINATION_RECORDINGS_S3, false);
+  assert.strictEqual(flags.HLS_INBAND_METADATA_ENABLED, false);
+  assert.strictEqual(flags.RECORDING_GC_ENABLED, false);
+});
+
+test('non-coordination flags parse via the same flag() helper', () => {
+  for (const k of TOUCHED_VARS) delete process.env[k];
+  process.env.HLS_INBAND_METADATA_ENABLED = 'true';
+  process.env.RECORDING_GC_ENABLED = 'YES';
+  const flags = freshRequire();
+  assert.strictEqual(flags.HLS_INBAND_METADATA_ENABLED, true);
+  assert.strictEqual(flags.RECORDING_GC_ENABLED, true);
 });
 
 test('COORDINATION_KERNEL=on parses to true', () => {

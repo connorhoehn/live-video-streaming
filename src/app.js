@@ -542,7 +542,7 @@ class Application {
         // Recording-retention GC (hub#144). Off by default so existing
         // dev/test workflows are unaffected; flip RECORDING_GC_ENABLED=true
         // (or set RECORDING_TTL_DAYS) to turn on. Single-pod-gated via Redis.
-        if (process.env.RECORDING_GC_ENABLED === 'true') {
+        if (flags.RECORDING_GC_ENABLED) {
           this.dependencies.recordingGc = new RecordingGc({
             redisMesh: this.dependencies.redisMesh,
             outputDir: this.dependencies.recordingDir,

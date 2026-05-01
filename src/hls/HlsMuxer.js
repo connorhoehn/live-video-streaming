@@ -345,8 +345,10 @@ class HlsMuxer {
         // Optional in-band ID3 injection (hub#148) — operator opts in via
         // HLS_INBAND_METADATA_ENABLED. Watcher attaches per-channel and runs
         // a post-segment ffmpeg remux when entries are pending in the queue.
+        // Read from the central flags registry (hub#156) so /api/admin/flags
+        // surfaces this for operators.
         let id3Injector = null;
-        if (this.timedMetadataQueue && process.env.HLS_INBAND_METADATA_ENABLED === 'true') {
+        if (this.timedMetadataQueue && require('../config/flags').HLS_INBAND_METADATA_ENABLED) {
           try {
             const Id3SegmentInjector = require('./Id3SegmentInjector');
             id3Injector = new Id3SegmentInjector({
