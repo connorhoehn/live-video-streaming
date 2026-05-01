@@ -11,6 +11,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const net = require('net');
 const { createBackend } = require('../storage');
+const log = require('../log').child({ subsystem: 'recording' });
 
 const SEGMENT_TIME_SEC = parseInt(process.env.RECORDING_SEGMENT_SECONDS, 10) || 30;
 
@@ -203,7 +204,7 @@ class RecordingManager {
       let backend;
       try { backend = this._backendFor(cfg); }
       catch (err) {
-        console.error(`[REC] backend init failed arn=${arn}: ${err.message}`);
+        log.error({ arn, err: err.message }, 'backend init failed');
         throw err;
       }
 
@@ -274,7 +275,7 @@ class RecordingManager {
         const ffmpegProc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
         ffmpegProc.stderr.on('data', d => {
           const s = d.toString().trim();
-          if (s) console.log(`[REC:${arn}] ${s.split('\n').pop()}`);
+          if (s) log.debug({ arn, output: s.split('\n').pop() }, 'ffmpeg output');
         });
 
         const session = {
@@ -287,14 +288,14 @@ class RecordingManager {
         };
 
         ffmpegProc.on('exit', (code, sig) => {
-          console.log(`[REC] ffmpeg exited arn=${arn} code=${code} sig=${sig}`);
+          log.info({ arn, code, signal: sig }, 'ffmpeg exited');
           if (!session._stopping) {
-            this.stopRecording(arn).catch(e => console.error('[REC] cleanup failed:', e.message));
+            this.stopRecording(arn).catch(e => log.error({ arn, err: e.message }, 'cleanup failed'));
           }
         });
 
         this.activeRecordings.set(arn, session);
-        console.log(`[REC] started arn=${arn} id=${recordingId} segDir=${segDir} dest=${cfg.destination || 'local'}`);
+        log.info({ arn, recordingId, segDir, destination: cfg.destination || 'local' }, 'recording started');
 
         if (this.webhookDispatcher) {
           this.webhookDispatcher.emit(arn, 'recording.started', {
@@ -348,10 +349,10 @@ class RecordingManager {
         const { url, size } = await session.backend.putFile(key, local, 'video/mp4');
         const entry = { key, url, size, file: filename };
         session.segments.push(entry);
-        console.log(`[REC] segment uploaded arn=${arn} ${filename} -> ${url} (${size}B)`);
+        log.info({ arn, filename, url, sizeBytes: size }, 'segment uploaded');
         return entry;
       } catch (err) {
-        console.error(`[REC] segment upload failed arn=${arn} ${filename}: ${err.message}`);
+        log.error({ arn, filename, err: err.message }, 'segment upload failed');
         throw err;
       } finally {
         session.uploadInFlight.delete(filename);
@@ -394,7 +395,7 @@ class RecordingManager {
     for (const f of entries) {
       if (s.segments.find(seg => seg.file === f)) continue;
       try { await this._uploadSegment(arn, s, f); }
-      catch (err) { console.error(`[REC] final upload failed arn=${arn} ${f}: ${err.message}`); }
+      catch (err) { log.error({ arn, file: f, err: err.message }, 'final upload failed'); }
     }
     try { await Promise.all([...s.uploadInFlight.values()]); } catch (_) {}
 
@@ -442,7 +443,7 @@ class RecordingManager {
 
     try { fs.unlinkSync(s.sdpPath); } catch (_) {}
 
-    console.log(`[REC] stopped arn=${arn} id=${s.recordingId} segments=${s.segments.length} totalSize=${totalSize}`);
+    log.info({ arn, recordingId: s.recordingId, segmentCount: s.segments.length, totalSize }, 'recording stopped');
     return record;
   }
 
@@ -456,7 +457,7 @@ class RecordingManager {
     try {
       await redis.client.rPush(`recordings:${arn}`, JSON.stringify(record));
     } catch (err) {
-      console.error(`[REC] persist failed arn=${arn}: ${err.message}`);
+      log.error({ arn, err: err.message }, 'persist failed');
     }
   }
 
@@ -467,7 +468,7 @@ class RecordingManager {
         const items = await redis.client.lRange(`recordings:${arn}`, 0, -1);
         return items.map(it => { try { return JSON.parse(it); } catch { return null; } }).filter(Boolean);
       } catch (err) {
-        console.error(`[REC] list failed arn=${arn}: ${err.message}`);
+        log.error({ arn, err: err.message }, 'list failed');
       }
     }
     // Filesystem fallback: scan channelDir for record.json files written by _persistRecord.
@@ -484,7 +485,7 @@ class RecordingManager {
       }
       return results.sort((a, b) => (a.startedAt < b.startedAt ? -1 : 1));
     } catch (err) {
-      console.error(`[REC] fs list failed arn=${arn}: ${err.message}`);
+      log.error({ arn, err: err.message }, 'fs list failed');
       return [];
     }
   }
@@ -494,7 +495,7 @@ class RecordingManager {
     for (const arn of [...this.activeRecordings.keys()]) {
       const n = countProducersForChannel(this, arn);
       if (n === 0) {
-        await this.stopRecording(arn).catch(e => console.error('[REC] tick stop failed:', e.message));
+        await this.stopRecording(arn).catch(e => log.error({ arn, err: e.message }, 'tick stop failed'));
       }
     }
   }

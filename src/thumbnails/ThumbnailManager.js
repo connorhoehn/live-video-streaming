@@ -9,6 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const net = require('net');
+const log = require('../log').child({ subsystem: 'thumbnails' });
 
 const FFMPEG_BIN = process.env.FFMPEG_BIN || '/usr/local/bin/ffmpeg';
 const WEBHOOK_MIN_INTERVAL_MS = 10000;
@@ -161,13 +162,13 @@ class ThumbnailManager {
         const ffmpegProc = spawn(FFMPEG_BIN, ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
         ffmpegProc.stderr.on('data', d => {
           const s = d.toString().trim();
-          if (s) console.log(`[THUMB:${arn}] ${s.split('\n').pop()}`);
+          if (s) log.debug({ arn, output: s.split('\n').pop() }, 'ffmpeg output');
         });
         ffmpegProc.on('exit', (code, sig) => {
-          console.log(`[THUMB] ffmpeg exited arn=${arn} code=${code} sig=${sig}`);
+          log.info({ arn, code, signal: sig }, 'ffmpeg exited');
           const s = this.sessions.get(arn);
           if (s && s.ffmpegProc === ffmpegProc) {
-            this._cleanup(arn).catch(e => console.error('[THUMB] cleanup failed:', e.message));
+            this._cleanup(arn).catch(e => log.error({ arn, err: e.message }, 'cleanup failed'));
           }
         });
 
@@ -178,7 +179,7 @@ class ThumbnailManager {
           sdpPath, startedAt: new Date()
         };
         this.sessions.set(arn, session);
-        console.log(`[THUMB] started arn=${arn} path=${outPath} interval=${intervalSeconds}s`);
+        log.info({ arn, path: outPath, intervalSeconds }, 'thumbnail started');
         return session;
       } catch (err) {
         if (consumer) { try { consumer.close(); } catch (_) {} }
@@ -215,7 +216,7 @@ class ThumbnailManager {
       try { s.ffmpegProc.kill('SIGTERM'); } catch (_) {}
     }
     await this._cleanup(arn);
-    console.log(`[THUMB] stopped arn=${arn}`);
+    log.info({ arn }, 'thumbnail stopped');
     return true;
   }
 
@@ -233,7 +234,7 @@ class ThumbnailManager {
       if (!s) continue;
       const n = countProducersForChannel(this, arn);
       if (n === 0) {
-        await this.stop(arn).catch(e => console.error('[THUMB] tick stop failed:', e.message));
+        await this.stop(arn).catch(e => log.error({ arn, err: e.message }, 'tick stop failed'));
         continue;
       }
       try {
