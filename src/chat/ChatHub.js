@@ -1,12 +1,25 @@
-// IVS Chat-compatible hub. Per-channel pubsub backed by Redis list (capped 100).
+// IVS Chat-compatible hub. Per-channel fan-out to local WebSocket
+// subscribers; cross-pod fan-out via Redis pub/sub when the channel has
+// at least one local subscriber. Recent-message history persists to
+// `chat:<arn>:messages` (Redis list, capped at HISTORY_CAP).
+
 const crypto = require('crypto');
 
 const HISTORY_CAP = 100;
+const BUS_NAMESPACE = 'chat-bus:'; // bus channel = `chat-bus:<arn>`
+
+function busChannelFor(arn) {
+  return BUS_NAMESPACE + arn;
+}
 
 class ChatHub {
   constructor({ redisMesh } = {}) {
     this.redisMesh = redisMesh;
     this.channels = new Map(); // arn -> Set<{ws, userInfo}>
+    this._busSubscriber = null;
+    this._busSubArns = new Set();           // arns we've SUBSCRIBE'd on the bus
+    this._recentBusIds = new Map();         // id -> expiresAtMs (dedup window)
+    this._recentBusGcAt = 0;
   }
 
   _arnKey(arn) {
@@ -27,6 +40,14 @@ class ChatHub {
     this._set(arn).add(entry);
     ws._chatEntry = entry;
     ws._chatArn = arn;
+    // Fire-and-forget: lazily SUBSCRIBE on the Redis bus for this arn so
+    // peer pods' messages arrive here. Errors are logged once per arn.
+    this._ensureBusSubscription(arn).catch((e) => {
+      if (!this._busSubscribeWarned) {
+        console.warn('⚠️ [CHAT] bus subscribe failed:', e && e.message);
+        this._busSubscribeWarned = true;
+      }
+    });
     return entry;
   }
 
@@ -48,6 +69,89 @@ class ChatHub {
       }
     }
     return sent;
+  }
+
+  /** Garbage-collect dedup ids older than 60s. Called opportunistically. */
+  _gcRecentBus(now) {
+    if (now - this._recentBusGcAt < 30_000) return;
+    this._recentBusGcAt = now;
+    for (const [id, exp] of this._recentBusIds) {
+      if (exp <= now) this._recentBusIds.delete(id);
+    }
+  }
+
+  /**
+   * Lazily SUBSCRIBE on the Redis bus for `arn`. Idempotent. Falls through
+   * cleanly when redisMesh is missing or not yet connected (single-pod /
+   * tests).
+   */
+  async _ensureBusSubscription(arn) {
+    if (!this.redisMesh || !this.redisMesh.connected) return;
+    if (typeof this.redisMesh.duplicateForPubSub !== 'function') return;
+    if (this._busSubArns.has(arn)) return;
+
+    if (!this._busSubscriber) {
+      const sub = this.redisMesh.duplicateForPubSub();
+      // redis@5: duplicate() returns a new RedisClientType requiring connect.
+      if (typeof sub.connect === 'function' && !sub.isOpen) {
+        try { await sub.connect(); }
+        catch (err) {
+          throw new Error(`bus subscriber connect failed: ${err.message}`);
+        }
+      }
+      this._busSubscriber = sub;
+    }
+
+    const channel = busChannelFor(arn);
+    await this._busSubscriber.subscribe(channel, (raw) => this._onBusMessage(arn, raw));
+    this._busSubArns.add(arn);
+  }
+
+  _onBusMessage(arn, raw) {
+    let payload;
+    try { payload = JSON.parse(raw); }
+    catch (_) { return; }
+    if (!payload || typeof payload !== 'object') return;
+
+    // Dedup: if WE published this id, skip. The local broadcast already fired.
+    const now = Date.now();
+    this._gcRecentBus(now);
+    if (payload.Id && this._recentBusIds.has(payload.Id)) return;
+
+    this._broadcast(arn, payload);
+
+    // For USER_DISCONNECTED, also close any local sockets for that user
+    // (mirrors the locally-originated path).
+    if (payload.Type === 'USER_DISCONNECTED' && payload.UserId) {
+      const s = this.channels.get(arn);
+      if (s) {
+        for (const entry of Array.from(s)) {
+          if (entry.userInfo && entry.userInfo.userId === payload.UserId) {
+            try { entry.ws.close(4001, payload.Reason || 'disconnected by admin'); } catch (_) {}
+            s.delete(entry);
+          }
+        }
+        if (s.size === 0) this.channels.delete(arn);
+      }
+    }
+  }
+
+  /**
+   * Fan a payload out across the cluster. Records the payload's id in the
+   * dedup window so the bus echo we'll see for our own publish doesn't
+   * double-broadcast.
+   */
+  async _publishCluster(arn, payload) {
+    if (!this.redisMesh || !this.redisMesh.connected) return;
+    const id = payload && payload.Id;
+    if (id) this._recentBusIds.set(id, Date.now() + 60_000);
+    try {
+      await this.redisMesh.client.publish(busChannelFor(arn), JSON.stringify(payload));
+    } catch (e) {
+      // Bus publish failed; local broadcast already happened. The other pods
+      // miss the message — better than throwing into the WS path.
+      console.warn('⚠️ [CHAT] bus publish failed:', e && e.message);
+    }
   }
 
   async _persist(arn, message) {
@@ -91,6 +195,8 @@ class ChatHub {
     };
     await this._persist(arn, message);
     const sent = this._broadcast(arn, message);
+    // Cross-pod fan-out (no-op when single-pod / no redis).
+    this._publishCluster(arn, message).catch(() => {});
     return { id, sent, message };
   }
 
@@ -101,7 +207,9 @@ class ChatHub {
       Reason: reason || '',
       DeleteTime: new Date().toISOString()
     };
-    return this._broadcast(arn, payload);
+    const sent = this._broadcast(arn, payload);
+    this._publishCluster(arn, payload).catch(() => {});
+    return sent;
   }
 
   async disconnectUser({ arn, userId, reason }) {
@@ -122,6 +230,7 @@ class ChatHub {
       }
       if (s.size === 0) this.channels.delete(arn);
     }
+    this._publishCluster(arn, payload).catch(() => {});
     return sent;
   }
 
@@ -132,7 +241,14 @@ class ChatHub {
       }
     }
     this.channels.clear();
+    if (this._busSubscriber) {
+      try { this._busSubscriber.quit(); } catch (_) {}
+      this._busSubscriber = null;
+      this._busSubArns.clear();
+    }
   }
 }
 
 module.exports = ChatHub;
+module.exports.BUS_NAMESPACE = BUS_NAMESPACE;
+module.exports.busChannelFor = busChannelFor;
