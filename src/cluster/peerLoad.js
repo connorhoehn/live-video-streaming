@@ -128,6 +128,36 @@ class PeerLoadGossip {
   }
 
   /**
+   * RebalancePolicy-shaped peer-load provider.
+   *
+   * `distributed-core`'s upstream `RebalancePolicy({ peerLoadProvider })`
+   * expects an async function returning `Map<nodeId, totalLoad>` where
+   * `totalLoad` is a single number. We reduce the rich gossip map to that
+   * shape using `egressBps` (bytes/s) as the cost dimension — that's the
+   * dominant scarce resource for an SFU and matches the TD-20 spec.
+   *
+   * Bind this to a long-lived instance and pass the bound method:
+   *
+   *     const policy = new RebalancePolicy({
+   *       peerLoadProvider: gossip.peerLoadProvider.bind(gossip),
+   *     });
+   *
+   * No-op when redis isn't wired (returns an empty Map). RebalancePolicy
+   * should treat an empty provider response as "abstain" rather than
+   * "everyone is at zero load."
+   *
+   * @returns {Promise<Map<string, number>>}
+   */
+  async peerLoadProvider() {
+    const out = new Map();
+    const rich = await this.getPeerLoadMap();
+    for (const [id, info] of rich) {
+      out.set(id, Number(info.egressBps) || 0);
+    }
+    return out;
+  }
+
+  /**
    * Snapshot of every live pod's last-known load.
    *
    * @returns {Promise<Map<string, {egressBps:number, channelCount:number, cpuPct:number, ts:number}>>}

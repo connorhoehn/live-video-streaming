@@ -189,6 +189,38 @@ async function testStaleEntriesFiltered() {
   assert.strictEqual(map.has('sfu-stale'), false, 'stale entry must be filtered out by getPeerLoadMap');
 }
 
+async function testPeerLoadProviderShape() {
+  const mesh = makeMockRedis();
+  const a = new PeerLoadGossip({ redisMesh: mesh, nodeId: 'sfu-a', intervalMs: 50 });
+  const b = new PeerLoadGossip({ redisMesh: mesh, nodeId: 'sfu-b', intervalMs: 50 });
+
+  a.start(() => ({ egressBps: 1500, channelCount: 1, cpuPct: 10 }));
+  b.start(() => ({ egressBps: 3000, channelCount: 4, cpuPct: 20 }));
+
+  await sleep(20);
+  const provider = await a.peerLoadProvider();
+  await a.stop();
+  await b.stop();
+
+  // RebalancePolicy expects exactly Map<nodeId, number> — every value must
+  // be a primitive number, not the rich {egressBps, ...} shape.
+  assert.strictEqual(provider.size, 2, 'provider should report both peers');
+  assert.strictEqual(provider.get('sfu-a'), 1500, 'sfu-a totalLoad = egressBps');
+  assert.strictEqual(provider.get('sfu-b'), 3000, 'sfu-b totalLoad = egressBps');
+  for (const v of provider.values()) {
+    assert.strictEqual(typeof v, 'number', `provider value must be a number, got ${typeof v}`);
+  }
+}
+
+async function testPeerLoadProviderEmptyWithoutRedis() {
+  const gossip = new PeerLoadGossip({ nodeId: 'sfu-orphan', intervalMs: 50 });
+  const provider = await gossip.peerLoadProvider();
+  // An empty Map signals "abstain" to RebalancePolicy — better than emitting
+  // a zero-loaded view when the data source is genuinely unavailable.
+  assert.ok(provider instanceof Map, 'must return a Map even without redis');
+  assert.strictEqual(provider.size, 0, 'must be empty without redis');
+}
+
 async function testGracefulWithoutRedis() {
   // No redisMesh wired — start/stop must be no-ops, getPeerLoadMap empty.
   const gossip = new PeerLoadGossip({ nodeId: 'sfu-no-redis', intervalMs: 50 });
@@ -208,6 +240,8 @@ async function main() {
   results.push(await runTest('start + getPeerLoadMap returns own entry', testSelfRoundTrip));
   results.push(await runTest('two gossipers on a shared mock-redis see each other', testTwoPeersSeeEachOther));
   results.push(await runTest('stale entries filtered by getPeerLoadMap', testStaleEntriesFiltered));
+  results.push(await runTest('peerLoadProvider returns Map<nodeId, number>', testPeerLoadProviderShape));
+  results.push(await runTest('peerLoadProvider returns empty Map without redis', testPeerLoadProviderEmptyWithoutRedis));
   results.push(await runTest('graceful when redisMesh is absent', testGracefulWithoutRedis));
 
   const passed = results.filter(Boolean).length;
