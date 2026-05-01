@@ -49,93 +49,82 @@ gaps for `videonowandlater` to drop AWS and consume this repo.
 
 ## Current phase
 
-**Dual track: (1) IVS-parity gap closure + (2) distributed-core
-Phase 1 (node registry swap).**
+**IVS-parity COMPLETE (2026-05-01). Now: post-parity hardening +
+distributed-core Phase 1 integration.**
 
-IVS-parity gaps that block `videonowandlater` adoption:
-- IVS Chat wire-protocol (`/api/channels/:arn/chat` WebSocket)
-- HLS Timed Metadata (DATERANGE + in-band ID3)
-- DisconnectParticipant / DisconnectUser admin endpoints
-- Web Broadcast SDK + Player SDK shims
-- Recording retention worker (TTL GC)
-- Auth hardening (RS256 + JWKS)
-- Sustained-load testing (50 WHIP × 500 viewers)
+All 8 critical IVS-parity gaps shipped (hub#140-146, #235-236):
+- ✅ IVS Chat wire-protocol (hub#140, #236)
+- ✅ HLS Timed Metadata (hub#141, #235)
+- ✅ DisconnectParticipant / DisconnectUser (hub#142)
+- ✅ Web Broadcast SDK + Player SDK shims (hub#146, #147, #152)
+- ✅ Recording retention worker (hub#144)
+- ✅ Auth hardening RS256 + JWKS (hub#145)
+- ✅ Sustained-load testing 50×500 (hub#143)
 
-Distributed-core integration is Phase 1 of 5 (membership swap).
-Phase 0 (kernel boot behind flag) is mostly done; pre-condition:
-hub#121 (phase-0 smoke regression) must be green before Phase 1
-work resumes.
+VNL can now drop AWS IVS. Current work: production hardening
+(observability via structured logging migration hub#237 complete),
+distributed-core Phase 1 integration (hub#121 smoke regression
+blocks Phase 1 work).
 
 ## Self-driven backlog (ranked by strategic priority)
 
-**IVS-parity track (P2–P3):**
+**IVS-parity shipped.** All 8 critical gaps closed (hub#140-146,
+#235-236). VNL can now adopt. New backlog focuses on post-parity
+hardening + distributed-core integration.
 
-1. **IVS Chat WebSocket wire-compat** (`/api/channels/:arn/chat`).
-   ~200 LOC. Enables VNL's chat panel, moderation, and captions
-   broadcast to drop AWS IVS Chat.
-   Pick-this-if: backend API surface is the next target.
+**Post-parity hardening (P3–P4):**
 
-2. **HLS Timed Metadata injection** (ID3 tags + EMSG for ad overlays).
-   ~150 LOC. VNL's ad-overlay feature is stone-dead without this.
-   Pick-this-if: broadcast-channel playback is the next target.
+1. **Player SDK polish — TEXT_METADATA_CUE edge cases**. ~80–120 LOC.
+   Hub#152 wired DATERANGE + ID3; stress-test against real VNL
+   ad-overlay payloads, verify fallback when metadata missing.
+   Pick-this-if: VNL ad-overlay integration testing reveals gaps.
 
-3. **DisconnectParticipant + DisconnectUser endpoints**. ~80 LOC.
-   Admin moderation primitives VNL backend expects.
-   Pick-this-if: admin-surface gaps are next.
+2. **Broadcast SDK shim — full WHIP lifecycle coverage**. ~100–150 LOC.
+   Hub#146 scaffolded `web-broadcast-shim/`; wire remaining Stage
+   lifecycle (reconnect, bandwidth adaptation, error states).
+   Pick-this-if: VNL frontend migration to shim encounters gaps.
 
-4. **Web Broadcast SDK shim** (finish `web-broadcast-shim/`). ~200 LOC.
-   VNL frontend currently imports `amazon-ivs-web-broadcast`; shim
-   makes drop-in switch trivial.
-   Pick-this-if: frontend SDK compatibility is next.
+3. **Recording GC observability** (hub#144 follow-up). ~60–100 LOC.
+   Add pino-structured events for sweep start/end, objects deleted,
+   TTL boundaries. Production triage needs this.
+   Pick-this-if: recording is in prod + incidents need faster triage.
 
-5. **Player SDK shim** (finish `player-shim/`). ~150 LOC. VNL uses
-   `amazon-ivs-player` for TEXT_METADATA_CUE.
-   Pick-this-if: player-side SDK compat is next.
+4. **Chat WebSocket multi-pod fan-out smoke test** (hub#151 follow-up).
+   ~80–120 LOC. Validate Redis pub/sub chat broadcast across 3+ pods
+   under simulated partition.
+   Pick-this-if: multi-pod chat is shipping to prod soon.
 
-6. **Recording retention worker** (TTL-based GC). ~150 LOC. Production
-   readiness — prevents S3 bloat.
-   Pick-this-if: recording is landing + production concerns next.
+5. **Auth token refresh edge-cases** (hub#145 follow-up). ~60–100 LOC.
+   RS256 + JWKS shipped; add edge-case tests for key rotation, JWKS
+   fetch failure, clock skew.
+   Pick-this-if: auth hardening post-mortem or audit flags gaps.
 
-7. **RS256 + JWKS auth** (replace HS256). ~150 LOC. Production
-   hardening.
-   Pick-this-if: auth hardening is prioritized.
+**Distributed-core integration (P2–P4):**
 
-8. **Sustained-load script** (50 publishers × 500 viewers). ~200 LOC.
-   Scaling validation before VNL production traffic.
-   Pick-this-if: load-testing before production cutover.
+6. **Fix phase-0 smoke regression** (hub#121). ~30–80 LOC.
+   PREREQUISITE for Phase 1 — canary red since 2026-04-29.
+   Pick-this-if: this is the blocker preventing Phase 1 work.
 
-**Distributed-core integration track (P2–P4):**
+7. **Wire kernel-events → dcore_* metrics**. ~80–150 LOC. Phase 0
+   completion; gates Phase 1 observability.
+   Pick-this-if: phase-0 smoke is green + Phase 1 starting.
 
-9. **Fix phase-0 smoke regression** (hub#121). ~30–80 LOC.
-   PREREQUISITE for all Phase 1 work — the canary is red.
-   Pick-this-if: this is the blocker.
+8. **TD-20: peerLoadProvider wiring**. ~80–150 LOC. Gates Phase 3
+   rebalancing.
+   Pick-this-if: Phase 3 prep is rolling.
 
-10. **Wire kernel-events → dcore_* metrics**. ~80–150 LOC. Phase 0
-    completion; gates Phase 1 observability.
-    Pick-this-if: phase-0 smoke is green.
+9. **Mediasoup worker health in `/api/health`** (TD-6 §6). ~40–80 LOC.
+   Liveness probe depth after zombie-ffmpeg incident.
+   Pick-this-if: health-check hardening is prioritized.
 
-11. **TD-20: peerLoadProvider wiring**. ~80–150 LOC. Gates Phase 3
-    rebalancing.
-    Pick-this-if: Phase 3 prep is rolling.
+**Operator-visibility (P4):**
 
-12. **Mediasoup worker health in `/api/health`** (TD-6 §6). ~40–80 LOC.
-    Liveness probe depth after zombie-ffmpeg incident.
-    Pick-this-if: health-check hardening is prioritized.
+10. **Surface dcore_* metrics in admin UI** (hub#133). ~150 LOC.
+    Cluster panel in React SPA.
+    Pick-this-if: kernel-events metrics (rank 7) done.
 
-**Operator-visibility track (P3–P4):**
-
-13. **Structured-logging adapter** (replace `console.log`). ~150–200 LOC
-    per subsystem. Start with `src/recording/`. Multi-pod triage is
-    nearly impossible from raw kubectl logs today.
-    Pick-this-if: incident debugging is prioritized + logger choice
-    (pino) approved.
-
-14. **Surface dcore_* metrics in admin UI**. ~150 LOC. Cluster panel
-    in React SPA.
-    Pick-this-if: kernel-events metrics (rank 10) done.
-
-15. **validate-partition.sh** (multi-pod partition canary). ~150–200 LOC.
-    Phase 2 split-brain testing.
+11. **validate-partition.sh** (multi-pod partition canary) (hub#132).
+    ~150–200 LOC. Phase 2 split-brain testing.
     Pick-this-if: Phase 2 is on deck.
 
 ## User-facing framing
