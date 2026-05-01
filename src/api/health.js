@@ -13,6 +13,10 @@
  * Strategy:
  *   - For each worker in deps, call worker.getResourceUsage() (returns a
  *     Promise; cheap; round-trips to the worker subprocess).
+ *   - Then call worker.getDump() (deeper probe that exercises the worker's
+ *     main message-loop, not just a rusage fetch). A wedged worker can
+ *     still answer getResourceUsage from its dispatch thread while
+ *     deadlocked on getDump — covering both is the gap §6 audit ask.
  *   - Issue redisMesh.client.ping() with the same 1s timeout if a
  *     RedisMeshState instance is wired into deps.
  *   - Any reject, timeout, or closed worker → 503 unhealthy.
@@ -137,6 +141,31 @@ async function probeWorkers(deps) {
         failedWorker: ident,
         reason: result.error && result.error.message ? result.error.message : String(result.error),
       };
+    }
+
+    // Second-layer probe: getDump round-trips through the worker's main
+    // message-loop. A wedged worker can still answer getResourceUsage from
+    // its dispatch thread while deadlocked on getDump. Skip silently if
+    // the worker doesn't expose getDump (test doubles, future API drift).
+    if (typeof w.getDump === 'function') {
+      let dumpProbe;
+      try {
+        dumpProbe = w.getDump();
+      } catch (err) {
+        return {
+          healthy: false,
+          failedWorker: ident,
+          reason: err && err.message ? err.message : String(err),
+        };
+      }
+      const dumpResult = await withTimeout(dumpProbe, PROBE_TIMEOUT_MS, `worker[${ident}].getDump`);
+      if (!dumpResult.ok) {
+        return {
+          healthy: false,
+          failedWorker: ident,
+          reason: dumpResult.error && dumpResult.error.message ? dumpResult.error.message : String(dumpResult.error),
+        };
+      }
     }
   }
 

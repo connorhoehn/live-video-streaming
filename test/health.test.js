@@ -38,8 +38,19 @@ function makeRes() {
   return res;
 }
 
-function mockWorker({ pid, resolveValue, rejectError, hangForever, closed = false } = {}) {
-  return {
+function mockWorker({
+  pid,
+  resolveValue,
+  rejectError,
+  hangForever,
+  closed = false,
+  // getDump-specific knobs — independent so we can exercise the layered
+  // probe (worker passes getResourceUsage but deadlocks on getDump).
+  dumpHangs = false,
+  dumpRejects = null,
+  noDump = false,
+} = {}) {
+  const w = {
     pid,
     closed,
     getResourceUsage() {
@@ -48,6 +59,14 @@ function mockWorker({ pid, resolveValue, rejectError, hangForever, closed = fals
       return Promise.resolve(resolveValue || { ru_utime: 1, ru_stime: 1 });
     },
   };
+  if (!noDump) {
+    w.getDump = function () {
+      if (dumpHangs) return new Promise(() => {});
+      if (dumpRejects) return Promise.reject(dumpRejects);
+      return Promise.resolve({ pid, routers: [] });
+    };
+  }
+  return w;
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -173,6 +192,56 @@ async function testFailClosedOnSyncThrow() {
   console.log('  [PASS]');
 }
 
+async function testUnhealthyWhenDumpHangs() {
+  console.log('  Unhealthy — getDump() hangs → 503 via 1s timeout');
+  const deps = {
+    workers: [mockWorker({ pid: 701, dumpHangs: true })],
+  };
+  const handler = createHealthHandler(deps);
+  const res = makeRes();
+  const t0 = Date.now();
+  await handler({}, res);
+  const elapsed = Date.now() - t0;
+  assert.strictEqual(res.statusCode, 503);
+  assert.strictEqual(res.body.failedWorker, 701);
+  assert.ok(/getDump.*timed out/.test(res.body.reason),
+    `reason: ${res.body.reason}`);
+  // 1s for getResourceUsage success + 1s timeout for getDump.
+  assert.ok(elapsed < 2200, `took too long: ${elapsed}ms`);
+  console.log(`  [PASS] (waited ${elapsed}ms)`);
+}
+
+async function testUnhealthyWhenDumpRejects() {
+  console.log('  Unhealthy — getDump() rejects → 503');
+  const deps = {
+    workers: [mockWorker({
+      pid: 702,
+      dumpRejects: new Error('IPC closed'),
+    })],
+  };
+  const handler = createHealthHandler(deps);
+  const res = makeRes();
+  await handler({}, res);
+  assert.strictEqual(res.statusCode, 503);
+  assert.strictEqual(res.body.failedWorker, 702);
+  assert.ok(/IPC closed/.test(res.body.reason),
+    `reason: ${res.body.reason}`);
+  console.log('  [PASS]');
+}
+
+async function testHealthyWhenWorkerLacksDump() {
+  console.log('  Healthy — worker without getDump method (legacy/test double)');
+  const deps = {
+    workers: [mockWorker({ pid: 703, noDump: true })],
+  };
+  const handler = createHealthHandler(deps);
+  const res = makeRes();
+  await handler({}, res);
+  assert.strictEqual(res.statusCode, 200);
+  assert.strictEqual(res.body.status, 'healthy');
+  console.log('  [PASS]');
+}
+
 async function testRedisProbeSkippedWhenAbsent() {
   console.log('  Healthy — no redisMesh in deps → redis probe skipped');
   const probe = await probeRedis({});
@@ -243,6 +312,9 @@ async function main() {
     ['Unhealthy when worker closed', testUnhealthyWhenWorkerClosed],
     ['Caching within bucket', testCachingWithinBucket],
     ['Fail-closed on sync throw', testFailClosedOnSyncThrow],
+    ['Unhealthy when getDump hangs', testUnhealthyWhenDumpHangs],
+    ['Unhealthy when getDump rejects', testUnhealthyWhenDumpRejects],
+    ['Healthy when worker lacks getDump', testHealthyWhenWorkerLacksDump],
     ['probeWorkers helper', testProbeWorkersDirect],
     ['Redis probe skipped when absent', testRedisProbeSkippedWhenAbsent],
     ['Redis probe ok when ping resolves', testRedisProbeOk],
