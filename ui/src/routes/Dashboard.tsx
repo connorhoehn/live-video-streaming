@@ -10,15 +10,17 @@ import { Channels } from './dashboard/Channels';
 import { Recordings } from './dashboard/Recordings';
 import { Nodes } from './dashboard/Nodes';
 import { Metrics } from './dashboard/Metrics';
+import { Cluster } from './dashboard/Cluster';
 import { getTheme, setTheme } from '../lib/storage';
 
-type Tab = 'channels' | 'recordings' | 'nodes' | 'metrics';
+type Tab = 'channels' | 'recordings' | 'nodes' | 'metrics' | 'cluster';
 
 const TAB_KEYS: Record<string, Tab> = {
   c: 'channels',
   r: 'recordings',
   n: 'nodes',
   m: 'metrics',
+  l: 'cluster',
 };
 
 export function Dashboard() {
@@ -80,6 +82,7 @@ export function Dashboard() {
           <button className={tab === 'recordings' ? 'active' : ''} onClick={() => setTab('recordings')}>Recordings</button>
           <button className={tab === 'nodes' ? 'active' : ''} onClick={() => setTab('nodes')}>Nodes</button>
           <button className={tab === 'metrics' ? 'active' : ''} onClick={() => setTab('metrics')}>Metrics</button>
+          <button className={tab === 'cluster' ? 'active' : ''} onClick={() => setTab('cluster')}>Cluster</button>
         </div>
         <span style={{ marginLeft: 'auto' }} className="muted">
           {channels.error ? `error: ${channels.error}` : `${channels.channels.length} channel(s) — ${lastPolled}`}
@@ -94,6 +97,7 @@ export function Dashboard() {
       {tab === 'recordings' ? <Recordings channels={channels} /> : null}
       {tab === 'nodes'      ? <Nodes /> : null}
       {tab === 'metrics'    ? <Metrics /> : null}
+      {tab === 'cluster'    ? <Cluster /> : null}
 
       {shortcutsOpen ? (
         <div className="dash-modal-bg" onClick={e => { if (e.target === e.currentTarget) setShortcutsOpen(false); }}>
@@ -110,6 +114,7 @@ export function Dashboard() {
                 <tr><td><span className="kbd">r</span></td><td>Recordings tab</td></tr>
                 <tr><td><span className="kbd">n</span></td><td>Nodes tab</td></tr>
                 <tr><td><span className="kbd">m</span></td><td>Metrics tab</td></tr>
+                <tr><td><span className="kbd">l</span></td><td>Cluster tab</td></tr>
               </tbody>
             </table>
           </div>

@@ -139,6 +139,20 @@ export interface NodeHealth {
   transports?: { producers?: number; consumers?: number; transports?: number };
 }
 
+export interface ClusterSnapshotMember {
+  nodeId: string;
+  status: 'ALIVE' | 'SUSPECT' | 'DEAD' | string;
+}
+export interface ClusterSnapshot {
+  members: ClusterSnapshotMember[];
+  ownedLocally: number;
+  orphanedTotal: number;
+  duplicateClaimTotal: number;
+  lockHeldLocally: number;
+  source: 'kernel' | 'redis' | 'none';
+  ts: string;
+}
+
 export interface CleanupReport {
   stale_nodes?: { removed: { nodeId: string; ageSec: number }[]; kept: unknown[] };
   nodes?: { removed: { nodeId: string }[] };
@@ -166,6 +180,7 @@ export const api = {
     method: 'POST',
     body: { nodeId, port, capabilities: {} },
   }),
+  clusterSnapshot:()             => call<ClusterSnapshot>('/api/cluster/snapshot'),
   cleanupDryRun:  ()             => call<CleanupReport>('/api/admin/cleanup/dry-run'),
   cleanupAll:     ()             => call<CleanupReport>('/api/admin/cleanup/all', { method: 'POST' }),
 
