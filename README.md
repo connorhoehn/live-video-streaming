@@ -1,19 +1,38 @@
 # live-video-streaming
 
-A self-hosted, IVS-shaped live video cluster.
+A self-hosted, IVS-shaped live video cluster — the planned AWS-IVS
+replacement for [`videonowandlater`](https://github.com/connorhoehn/videonowandlater)
+and other consumers that want to drop their AWS IVS bill without
+rewriting their player code.
 
 ## 1. What this is
 
-A horizontally-scalable WebRTC SFU built on mediasoup, fronted by an HTTP
-API modeled on AWS IVS (channels, stream keys, WHIP/WHEP, HLS, recording).
-Each pod runs the full data plane: WHIP ingest, WHEP playback, an HLS
-muxer (with optional LL-HLS and ABR), recording to local disk or S3, and
-RTMP ingest. Pods coordinate through Redis and form a full mesh of
-mediasoup `PipeTransport`s for cross-pod fan-out, so a viewer connected to
+**Strategic role.** This repo is infrastructure: the streaming-backend
+substitute for AWS IVS. Consumers point an `@amazon-ivs/web-broadcast`
+or `@amazon-ivs/player` instance at our HTTP/WebSocket surface and the
+familiar IVS API verbs (channels, stream keys, WHIP/WHEP for Stages,
+HLS for broadcast, recording, IVS Chat over WebSocket, timed metadata)
+all behave the way the existing client code expects. Drop-in shims at
+`web-broadcast-shim/` and `player-shim/` ship as `@local-ivs/*` packages
+for consumers that want a typed surface.
+
+**Dependencies.** Consumes [`distributed-core`](../distributed-core)
+for cluster membership, channel-ownership routing, and leader election
+(integration in progress; see `docs/proposals/distributed-core-integration/`).
+No AWS dependencies in the data path.
+
+**How it's built.** A horizontally-scalable WebRTC SFU built on
+mediasoup, fronted by an HTTP API modeled on AWS IVS (channels, stream
+keys, WHIP/WHEP, HLS, recording). Each pod runs the full data plane:
+WHIP ingest, WHEP playback, an HLS muxer (with optional LL-HLS and
+ABR), recording to local disk or S3, IVS-Chat-compatible WebSocket,
+RTMP ingest, and timed-metadata injection (DATERANGE + in-band ID3).
+Pods coordinate through Redis and form a full mesh of mediasoup
+`PipeTransport`s for cross-pod fan-out, so a viewer connected to
 `sfu-2` can subscribe to a publisher on `sfu-0` without leaving the
-cluster. There is no central data-plane server — the coordinator is for
-visibility only. Channels are pinned to an "owner" pod in Redis to keep
-HLS / recording state on a single pod even after restarts.
+cluster. There is no central data-plane server — the coordinator is
+for visibility only. Channels are pinned to an "owner" pod in Redis
+to keep HLS / recording state on a single pod even after restarts.
 
 ## 2. Architecture
 
