@@ -5,6 +5,7 @@
 
 const { spawn } = require('child_process');
 const NodeMediaServer = require('node-media-server');
+const log = require('../log').child({ subsystem: 'rtmp' });
 
 const VIDEO_PT = 100;
 const VIDEO_SSRC = 11111111;
@@ -44,7 +45,7 @@ class RtmpIngestServer {
     this.nms.on('donePublish', (id, streamPath) => this._onDonePublish(id, streamPath));
 
     this.nms.run();
-    console.log(`[RTMP] ingest listening on :${this.port}`);
+    log.info({ port: this.port }, 'RTMP ingest listening');
   }
 
   stop() {
@@ -65,7 +66,7 @@ class RtmpIngestServer {
   async _onPrePublish(id, streamPath) {
     const parsed = this._parseStreamPath(streamPath);
     if (!parsed) {
-      console.warn(`[RTMP] reject ${id}: bad path ${streamPath}`);
+      log.warn({ id, streamPath }, 'reject: bad path');
       return this._reject(id);
     }
     // Register the session SYNCHRONOUSLY with a pending promise so that
@@ -79,9 +80,9 @@ class RtmpIngestServer {
     try {
       const resolved = await pending;
       this.sessions.set(streamPath, resolved);
-      console.log(`[RTMP] pre-publish OK ${id} channel=${resolved.channel.arn}`);
+      log.info({ id, arn: resolved.channel.arn }, 'pre-publish OK');
     } catch (err) {
-      console.warn(`[RTMP] reject ${id}: ${err.message}`);
+      log.warn({ id, err: err.message }, 'reject');
       this.sessions.delete(streamPath);
       this._reject(id);
     }
@@ -105,12 +106,12 @@ class RtmpIngestServer {
         return;
       }
     }
-    if (!ctx) { console.warn(`[RTMP] post-publish: no session for ${streamPath}`); return; }
+    if (!ctx) { log.warn({ streamPath }, 'post-publish: no session'); return; }
     const { channel, participantId } = ctx;
     const arn = channel.arn;
 
     try {
-      console.log(`[RTMP] post-publish step 1: ensure room ${arn}`);
+      log.info({ arn }, 'post-publish step 1: ensure room');
       // Ensure channel-as-room exists with a participant entry (mirror WHIP).
       let room = this.roomManager.getRoom(arn) || await this.roomManager.createRoom({ roomId: arn });
       if (!room.participants.has(participantId)) {
@@ -123,7 +124,7 @@ class RtmpIngestServer {
         });
       }
 
-      console.log(`[RTMP] post-publish step 2: create video producer`);
+      log.info('post-publish step 2: create video producer');
       const video = await this._createPlainProducer({
         kind: 'video',
         mimeType: 'video/VP8',
@@ -133,7 +134,7 @@ class RtmpIngestServer {
         roomId: arn,
         participantId
       });
-      console.log(`[RTMP] post-publish step 3: create audio producer`);
+      log.info('post-publish step 3: create audio producer');
       const audio = await this._createPlainProducer({
         kind: 'audio',
         mimeType: 'audio/opus',
@@ -145,7 +146,7 @@ class RtmpIngestServer {
         participantId
       });
 
-      console.log(`[RTMP] post-publish step 4: spawn ffmpeg bridge`);
+      log.info('post-publish step 4: spawn ffmpeg bridge');
       const ffmpeg = this._spawnFfmpeg({
         streamKey: streamPath.split('/').pop(),
         videoPort: video.rtpPort,
@@ -159,13 +160,13 @@ class RtmpIngestServer {
       if (this.meshPipeManager) {
         for (const producer of ctx.producers) {
           this.meshPipeManager.fanOutProducer({ producer, roomId: arn, participantId })
-            .catch(err => console.error('[RTMP] fan-out failed:', err.message));
+            .catch(err => log.error({ err: err.message }, 'fan-out failed'));
         }
       }
 
-      console.log(`[RTMP] post-publish OK ${id} channel=${arn} v=${video.producer.id} a=${audio.producer.id}`);
+      log.info({ id, arn, videoProducerId: video.producer.id, audioProducerId: audio.producer.id }, 'post-publish OK');
     } catch (err) {
-      console.error(`[RTMP] post-publish failed ${id}:`, err);
+      log.error({ id, err: err.message }, 'post-publish failed');
       this._teardown(streamPath, 'post-publish error');
     }
   }
@@ -225,10 +226,10 @@ class RtmpIngestServer {
     const ff = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     ff.stderr.on('data', d => {
       const line = d.toString().trim();
-      if (line) console.log(`[RTMP/ffmpeg ${streamKey}] ${line}`);
+      if (line) log.debug({ streamKey, output: line }, 'ffmpeg output');
     });
     ff.on('exit', (code, signal) => {
-      console.log(`[RTMP/ffmpeg ${streamKey}] exit code=${code} sig=${signal}`);
+      log.info({ streamKey, code, signal }, 'ffmpeg exit');
     });
     return ff;
   }
@@ -241,7 +242,7 @@ class RtmpIngestServer {
     const ctx = this.sessions.get(streamPath);
     if (!ctx) return;
     this.sessions.delete(streamPath);
-    console.log(`[RTMP] teardown ${streamPath} (${reason})`);
+    log.info({ streamPath, reason }, 'teardown');
 
     if (ctx.ffmpeg && !ctx.ffmpeg.killed) {
       try { ctx.ffmpeg.kill('SIGTERM'); } catch (_) {}

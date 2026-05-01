@@ -13,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const net = require('net');
+const log = require('../log').child({ subsystem: 'hls' });
 
 const ANNOUNCED_IP = process.env.MESH_ANNOUNCED_IP || '127.0.0.1';
 
@@ -32,7 +33,7 @@ function loadLadder() {
     if (!Array.isArray(arr) || arr.length === 0) throw new Error('ladder must be non-empty array');
     return arr;
   } catch (e) {
-    console.warn(`[HLS] invalid HLS_LADDER, falling back to defaults: ${e.message}`);
+    log.warn({ err: e.message }, 'invalid HLS_LADDER, falling back to defaults');
     return DEFAULT_LADDER;
   }
 }
@@ -331,14 +332,14 @@ class HlsMuxer {
         const ffmpegProc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
         ffmpegProc.stderr.on('data', d => {
           const s = d.toString().trim();
-          if (s) console.log(`[HLS:${arn}] ${s.split('\n').pop()}`);
+          if (s) log.debug({ arn, output: s.split('\n').pop() }, 'ffmpeg output');
         });
         ffmpegProc.on('exit', (code, sig) => {
-          console.log(`[HLS] ffmpeg exited arn=${arn} code=${code} sig=${sig}`);
+          log.info({ arn, code, signal: sig }, 'ffmpeg exited');
           // Auto-cleanup if not already stopped.
           const s = this.sessions.get(arn);
           if (s && s.ffmpegProc === ffmpegProc) {
-            this._cleanupSession(arn).catch(e => console.error('[HLS] cleanup failed:', e.message));
+            this._cleanupSession(arn).catch(e => log.error({ arn, err: e.message }, 'cleanup failed'));
           }
         });
 
@@ -358,7 +359,7 @@ class HlsMuxer {
             });
             id3Injector.start();
           } catch (err) {
-            console.warn(`[HLS] id3 injector start failed arn=${arn}:`, err && err.message);
+            log.warn({ arn, err: err && err.message }, 'id3 injector start failed');
           }
         }
 
@@ -366,7 +367,7 @@ class HlsMuxer {
           dir, transports, consumers, ffmpegProc, startedAt: new Date(),
           sdpPath, videoPort, audioPort, abr, id3Injector,
         });
-        console.log(`[HLS] started arn=${arn} dir=${dir} video=${!!videoConsumer} audio=${!!audioConsumer} llhls=${lowLatency} abr=${abr} id3=${id3Injector ? 'on' : 'off'}`);
+        log.info({ arn, dir, hasVideo: !!videoConsumer, hasAudio: !!audioConsumer, llhls: lowLatency, abr, id3: id3Injector ? 'on' : 'off' }, 'HLS started');
         return dir;
       } catch (err) {
         // Best-effort cleanup on partial init failure.
@@ -406,7 +407,7 @@ class HlsMuxer {
       try { s.ffmpegProc.kill('SIGTERM'); } catch (_) {}
     }
     await this._cleanupSession(arn);
-    console.log(`[HLS] stopped arn=${arn}`);
+    log.info({ arn }, 'HLS stopped');
     return true;
   }
 
