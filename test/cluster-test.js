@@ -1,5 +1,4 @@
-const fetch = require('node-fetch');
-
+// Node 18+ has built-in fetch
 const COORDINATOR_URL = 'http://localhost:4000';
 const SIGNALING_URL = 'http://localhost:3000';
 
