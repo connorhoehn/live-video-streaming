@@ -179,6 +179,7 @@ export class Stage extends Emitter {
 
     this._ws = null;
     this._wsReconnectTimer = null;
+    this._publisherReconnectTimer = null;
 
     this._connectionState = StageConnectionState.DISCONNECTED;
 
@@ -272,6 +273,10 @@ export class Stage extends Emitter {
       clearTimeout(this._wsReconnectTimer);
       this._wsReconnectTimer = null;
     }
+    if (this._publisherReconnectTimer) {
+      clearTimeout(this._publisherReconnectTimer);
+      this._publisherReconnectTimer = null;
+    }
 
     this._participants.clear();
     this._setConnectionState(StageConnectionState.DISCONNECTED);
@@ -292,6 +297,18 @@ export class Stage extends Emitter {
       iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
     });
     this._publisherPc = pc;
+
+    // Monitor connection health and auto-republish on failure.
+    pc.addEventListener('connectionstatechange', () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+        this._handlePublisherConnectionLoss();
+      }
+    });
+    pc.addEventListener('iceconnectionstatechange', () => {
+      if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') {
+        this._handlePublisherConnectionLoss();
+      }
+    });
 
     // Add tracks.
     for (const track of localStream.getTracks()) {
@@ -353,6 +370,12 @@ export class Stage extends Emitter {
   async unpublish() {
     if (!this._publisherPc) return;
 
+    // Cancel any pending reconnect.
+    if (this._publisherReconnectTimer) {
+      clearTimeout(this._publisherReconnectTimer);
+      this._publisherReconnectTimer = null;
+    }
+
     // Tell server to drop the resource (best-effort).
     if (this._publisherResource) {
       try {
@@ -379,6 +402,58 @@ export class Stage extends Emitter {
         [this._localStream]
       );
     }
+  }
+
+  // -------------------- internals: connection health --------------------
+
+  _handlePublisherConnectionLoss() {
+    if (!this._publisherPc) return;
+    // Avoid rapid re-publish loops — only re-publish if we are still "connected" to the stage.
+    if (this._connectionState !== StageConnectionState.CONNECTED) return;
+    // Already in error state? Don't loop.
+    if (this._publishState === StageParticipantPublishState.PUBLISH_ERROR) return;
+
+    // Debounce: if already scheduled, skip.
+    if (this._publisherReconnectTimer) return;
+
+    this._publisherReconnectTimer = setTimeout(async () => {
+      this._publisherReconnectTimer = null;
+      if (!this._localStream) return;
+      try {
+        await this.unpublish();
+        await this.publish(this._localStream);
+      } catch (_e) {
+        // If re-publish fails, set error state and stop retrying.
+        this._publishState = StageParticipantPublishState.PUBLISH_ERROR;
+      }
+    }, 1000);
+  }
+
+  _handleSubscriberConnectionLoss(participantId) {
+    const sub = this._subscribers.get(participantId);
+    if (!sub) return;
+    // Don't re-subscribe if we are not connected.
+    if (this._connectionState !== StageConnectionState.CONNECTED) return;
+    // Already in error state? Don't loop.
+    if (sub.subscribeState === StageParticipantSubscribeState.SUBSCRIBE_ERROR) return;
+
+    // Debounce.
+    if (sub.reconnectTimer) return;
+
+    sub.reconnectTimer = setTimeout(async () => {
+      sub.reconnectTimer = null;
+      const participant = sub.info;
+      try {
+        this._teardownSubscriber(participantId, sub);
+        this._subscribers.delete(participantId);
+        const subType = this._shouldSubscribeTo(participant);
+        if (subType && subType !== SubscribeType.NONE) {
+          await this._subscribeToParticipant(participant, subType);
+        }
+      } catch (_e) {
+        // If re-subscribe fails, leave it torn down.
+      }
+    }, 1000);
   }
 
   // -------------------- internals: WS --------------------
@@ -511,12 +586,25 @@ export class Stage extends Emitter {
       );
     };
 
+    // Monitor subscriber connection health and auto-resubscribe on failure.
+    pc.addEventListener('connectionstatechange', () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+        this._handleSubscriberConnectionLoss(participant.id);
+      }
+    });
+    pc.addEventListener('iceconnectionstatechange', () => {
+      if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') {
+        this._handleSubscriberConnectionLoss(participant.id);
+      }
+    });
+
     const subscriber = {
       pc,
       stream: remoteStream,
       info: participant,
       subscribeState: StageParticipantSubscribeState.ATTEMPTING_SUBSCRIBE,
       resource: null,
+      reconnectTimer: null,
     };
     this._subscribers.set(participant.id, subscriber);
 
@@ -555,6 +643,11 @@ export class Stage extends Emitter {
 
   _teardownSubscriber(_pid, sub) {
     if (!sub) return;
+    // Cancel any pending reconnect.
+    if (sub.reconnectTimer) {
+      clearTimeout(sub.reconnectTimer);
+      sub.reconnectTimer = null;
+    }
     if (sub.resource) {
       try {
         const url = absoluteUrl(sub.resource, this._httpBase);
