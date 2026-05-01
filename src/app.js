@@ -141,6 +141,7 @@ class Application {
 
       if (this.useDistributedCore) {
         this.startMetricsPublishing();
+        this.startClusterMetricsEventListeners();
       }
 
       // Register with cluster coordinator (legacy path)
@@ -419,6 +420,57 @@ class Application {
         log.error({ err: error.message }, 'failed to publish metrics');
       }
     }, 5000);
+  }
+
+  /**
+   * Update dcore_* cluster-state metrics immediately. Called both on kernel
+   * events (node-failed, node-suspected, node-recovered) and via 30s polling
+   * fallback. hub#259 (Phase 0 completion).
+   */
+  async refreshClusterMetrics() {
+    if (!this.dependencies.redisMesh || !this.dependencies.redisMesh.connected) {
+      return;
+    }
+    try {
+      const clusterMetrics = require('./observability/cluster-metrics');
+      const { updateClusterMetrics } = require('./cluster/metrics-bridge');
+      await updateClusterMetrics({
+        kernel: this.dependencies.kernel,
+        redisMesh: this.dependencies.redisMesh,
+        channelOwnership: this.dependencies.channelOwnership,
+        clusterMetrics,
+      });
+    } catch (e) {
+      // Metrics are best-effort. Log once but don't crash.
+      if (!this._clusterMetricsWarned) {
+        log.warn({ err: e.message }, 'cluster-metrics update failed');
+        this._clusterMetricsWarned = true;
+      }
+    }
+  }
+
+  /**
+   * Wire kernel.failureDetector events to trigger immediate metrics refresh.
+   * Supplements 30s polling fallback. hub#259 (Phase 0 completion).
+   */
+  startClusterMetricsEventListeners() {
+    const kernel = this.dependencies.kernel;
+    if (!kernel || !kernel.failureDetector) {
+      log.debug('kernel.failureDetector unavailable; skipping event-driven cluster metrics');
+      return;
+    }
+
+    const fd = kernel.failureDetector;
+    const handler = (eventName) => async (nodeId, ...args) => {
+      log.debug({ event: eventName, nodeId }, 'dcore event triggered metrics refresh');
+      await this.refreshClusterMetrics();
+    };
+
+    fd.on('node-failed', handler('node-failed'));
+    fd.on('node-suspected', handler('node-suspected'));
+    fd.on('node-recovered', handler('node-recovered'));
+
+    log.info('kernel event-driven cluster metrics active (node-failed, node-suspected, node-recovered)');
   }
 
   async initializeMeshCoordination() {
@@ -702,27 +754,11 @@ class Application {
             participants: stats.participants
           });
 
-          // TD-14 / hub#128: populate dcore_* cluster-state metrics from the
-          // most authoritative source available. When `COORDINATION_KERNEL=on`
-          // the bridge reads real ALIVE/SUSPECT/DEAD from the kernel's
-          // ClusterManager + FailureDetector; when off it falls back to the
-          // Redis-derived view (which hardcodes ALIVE).
-          try {
-            const clusterMetrics = require('./observability/cluster-metrics');
-            const { updateClusterMetrics } = require('./cluster/metrics-bridge');
-            await updateClusterMetrics({
-              kernel: this.dependencies.kernel,
-              redisMesh: this.dependencies.redisMesh,
-              channelOwnership: this.dependencies.channelOwnership,
-              clusterMetrics,
-            });
-          } catch (e) {
-            // Metrics are best-effort. Log once but don't crash the loop.
-            if (!this._clusterMetricsWarned) {
-              log.warn({ err: e.message }, 'cluster-metrics update failed');
-              this._clusterMetricsWarned = true;
-            }
-          }
+          // TD-14 / hub#128 + hub#259: populate dcore_* cluster-state metrics.
+          // Event-driven updates (node-failed, node-suspected, node-recovered)
+          // refresh immediately; this 30s poll is a fallback in case events are
+          // missed or kernel is off.
+          await this.refreshClusterMetrics();
 
           // Reconcile: prune stale Redis pipe entries that no longer
           // correspond to live in-memory pipe transports on this node
@@ -734,7 +770,7 @@ class Application {
       } catch (error) {
         log.error({ err: error.message }, 'failed to report stats');
       }
-    }, 5000);
+    }, 30000); // hub#259: 30s fallback polling (event-driven updates handle sub-second refresh)
   }
 
   async shutdown() {
