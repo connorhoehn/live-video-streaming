@@ -101,20 +101,21 @@ hardening + distributed-core integration.
 
 **Distributed-core integration (P2–P4):**
 
-6. ~~**Fix phase-0 smoke regression** (hub#121). RESOLVED 2026-05-01
-   (hub#257) — smoke test green, upstream contract stabilized.~~
+6. ~~**Fix phase-0 smoke regression** (hub#121).~~ RESOLVED (hub#257,
+   commit 6f5c28c, 2026-05-01) — smoke test green, upstream contract
+   stabilized.
 
-7. **Wire kernel-events → dcore_* metrics**. ~80–150 LOC. Phase 0
-   completion; gates Phase 1 observability.
-   Pick-this-if: phase-0 smoke green (✅ as of 2026-05-01) + Phase 1 starting.
+7. ~~**Wire kernel-events → dcore_* metrics**.~~ SHIPPED (hub#259, commit
+   c1f6892, 2026-05-01). Kernel.failureDetector events now trigger immediate
+   metric updates; polling reduced 5s→30s. Phase 0 complete.
 
-8. **TD-20: peerLoadProvider wiring**. ~80–150 LOC. Gates Phase 3
-   rebalancing.
-   Pick-this-if: Phase 3 prep is rolling.
+8. ~~**TD-20: peerLoadProvider wiring**.~~ SHIPPED (hub#260, commit a3e0aa6,
+   2026-05-01). peerLoadProvider() adapter wired to RebalancePolicy; Phase 3
+   rebalancing gates satisfied.
 
-9. **Mediasoup worker health in `/api/health`** (TD-6 §6). ~40–80 LOC.
-   Liveness probe depth after zombie-ffmpeg incident.
-   Pick-this-if: health-check hardening is prioritized.
+9. ~~**Mediasoup worker health in `/api/health`** (TD-6 §6).~~ SHIPPED
+   (commit 31a1772, 2026-04-30). Liveness probe now calls worker.getDump() +
+   getResourceUsage() with 1s timeout; wedged workers → 503 unhealthy.
 
 **Operator-visibility (P4):**
 
