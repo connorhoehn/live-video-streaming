@@ -14,6 +14,8 @@
  * See: docs/proposals/distributed-core-integration/MIGRATION-READINESS.md §3
  */
 
+const log = require('../log').child({ subsystem: 'lifecycle' });
+
 const state = {
   draining: false,
 };
@@ -29,15 +31,6 @@ function _resetForTests() {
   state.draining = false;
 }
 
-function log(event, fields = {}) {
-  // Structured one-line JSON so the event is greppable in pod logs and a
-  // future log shipper can parse it without regex acrobatics.
-  try {
-    console.log(JSON.stringify({ event, ...fields, ts: new Date().toISOString() }));
-  } catch (_) {
-    console.log(`[lifecycle] ${event}`);
-  }
-}
 
 /**
  * Drain this pod ahead of process exit.
@@ -69,7 +62,7 @@ async function gracefulShutdown(deps = {}, opts = {}) {
   state.draining = true;
 
   const startedAt = Date.now();
-  log('drain.started', { drainTimeoutMs });
+  log.info({ drainTimeoutMs }, 'drain started');
 
   // Step 1: release ownership claims.
   let released = 0;
@@ -80,7 +73,7 @@ async function gracefulShutdown(deps = {}, opts = {}) {
     try {
       arns = ownership.list() || [];
     } catch (err) {
-      log('drain.list_failed', { error: err.message });
+      log.warn({ err: err.message }, 'drain: list failed');
     }
     // Release in parallel — these are independent Redis ops, no need to
     // serialise. Promise.allSettled so one failure doesn't abort the rest.
@@ -133,13 +126,13 @@ async function gracefulShutdown(deps = {}, opts = {}) {
     }
   }
 
-  log('drain.complete', {
+  log.info({
     durationMs: Date.now() - startedAt,
     released,
     releaseFailures,
     recordingsRemaining,
     timedOut,
-  });
+  }, 'drain complete');
 
   return { released, recordingsRemaining, timedOut };
 }
