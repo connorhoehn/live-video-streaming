@@ -31,6 +31,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const log = require('../log').child({ subsystem: 'id3-injector' });
 
 const SEGMENT_RE = /^(seg_\d+|playlist|.*\.tmp)\.(ts|m4s)$/;
 const DEBOUNCE_MS = 250;
@@ -113,7 +114,7 @@ class Id3SegmentInjector {
     this._spawn = spawnImpl;
     this._fs = fsImpl;
     this._now = now;
-    this._onError = onError || ((err) => console.warn('[id3-injector]', err && err.message));
+    this._onError = onError || ((err) => log.warn({ err: err && err.message }, 'unhandled error'));
     this._watcher = null;
     this._pending = new Map(); // segName -> setTimeout id
     this._processed = new Set();
