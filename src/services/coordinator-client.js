@@ -12,10 +12,11 @@
       });
       
       const result = JSON.parse(response);
-      console.log(`✅ Registered with coordinator: ${result.nodeId}`);ation with the cluster coordinator
+      log.info({ nodeId: result.nodeId }, 'registered with coordinator');ation with the cluster coordinator
  */
 
 const { makeHttpRequest } = require('./http-utils');
+const log = require('../log').child({ subsystem: 'coordinator-client' });
 
 class CoordinatorClient {
   constructor(options = {}) {
@@ -50,14 +51,14 @@ class CoordinatorClient {
       });
       
       const result = JSON.parse(response);
-      console.log(`✅ Registered with coordinator: ${result.nodeId}`);
+      log.info({ nodeId: result.nodeId }, 'registered with coordinator');
       
       this.isRegistered = true;
       this.startHeartbeat();
       return true;
     } catch (error) {
       this.lastError = error;
-      console.error('❌ Failed to register with coordinator:', error.message);
+      log.error({ err: error.message }, 'failed to register with coordinator');
       this.scheduleRetry();
       return false;
     }
@@ -94,7 +95,7 @@ class CoordinatorClient {
       
       return true;
     } catch (error) {
-      console.error('❌ Failed to send stats to coordinator:', error.message);
+      log.error({ err: error.message }, 'failed to send stats to coordinator');
       this.isRegistered = false;
       this.scheduleRetry();
       return false;
@@ -124,7 +125,7 @@ class CoordinatorClient {
       
       return JSON.parse(response);
     } catch (error) {
-      console.error(`❌ Failed to get info for node ${nodeId}:`, error.message);
+      log.error({ nodeId, err: error.message }, 'failed to get info for node');
       throw error;
     }
   }
@@ -141,7 +142,7 @@ class CoordinatorClient {
       
       return JSON.parse(response);
     } catch (error) {
-      console.error('❌ Failed to get all nodes:', error.message);
+      log.error({ err: error.message }, 'failed to get all nodes');
       throw error;
     }
   }
@@ -159,7 +160,7 @@ class CoordinatorClient {
       
       return JSON.parse(response);
     } catch (error) {
-      console.error('❌ Failed to find best node for room:', error.message);
+      log.error({ err: error.message }, 'failed to find best node for room');
       throw error;
     }
   }
