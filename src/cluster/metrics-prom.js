@@ -1,3 +1,4 @@
+const log = require('../log').child({ subsystem: 'metrics-prom' });
 // Bridge from distributed-core's `MetricsRegistry` interface to our existing
 // `prom-client` setup.
 //
@@ -57,7 +58,7 @@ if (!promClient || !promClient.Registry) {
     Counter:   class { constructor() {} inc(){} reset(){}        labels(){ return stub; } get(){ return { values: [] }; } },
     Histogram: class { constructor() {} observe(){} reset(){}    labels(){ return stub; } get(){ return { values: [] }; } }
   };
-  console.warn('[metrics-prom] prom-client not installed — metrics adapter is a no-op.');
+  log.warn('prom-client not installed, metrics adapter is no-op');
 }
 
 // Defensive flag: when prom-client itself is broken (loaded but throws on

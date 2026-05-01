@@ -197,7 +197,7 @@ exports.retryOperation = async (operation, maxRetries = 3, delay = 1000) => {
     try {
       return await operation();
     } catch (error) {
-      console.warn(`⚠️ Attempt ${attempt}/${maxRetries} failed:`, error.message);
+      log.warn({ attempt, maxRetries, err: error.message }, 'retry operation attempt failed');
       if (attempt === maxRetries) throw error;
       await new Promise((res) => setTimeout(res, delay * attempt));
     }

@@ -1,3 +1,4 @@
+const log = require('../log').child({ subsystem: 'peer-load' });
 /**
  * Peer-load Gossip (TD-20)
  *
@@ -83,7 +84,7 @@ class PeerLoadGossip {
       } catch (err) {
         // Swallow — surfacing this as console.warn keeps it visible without
         // crashing the SFU loop. Same posture as startStatsReporting.
-        console.warn('[peer-load] sample/publish failed:', err && err.message);
+        log.warn({ err: err && err.message }, 'sample/publish failed');
       }
     };
 
@@ -123,7 +124,7 @@ class PeerLoadGossip {
     try {
       await this.redisMesh.client.del(this._key);
     } catch (err) {
-      console.warn('[peer-load] failed to delete own key on stop:', err && err.message);
+      log.warn({ err: err && err.message }, 'failed to delete own key on stop');
     }
   }
 
@@ -170,7 +171,7 @@ class PeerLoadGossip {
     try {
       keys = await client.keys(`${KEY_PREFIX}*`);
     } catch (err) {
-      console.warn('[peer-load] keys scan failed:', err && err.message);
+      log.warn({ err: err && err.message }, 'keys scan failed');
       return out;
     }
     const now = Date.now();

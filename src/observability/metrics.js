@@ -1,3 +1,4 @@
+const log = require('../log').child({ subsystem: 'metrics' });
 // Central Prometheus metrics registry for the SFU. Uses the official
 // prom-client library — replaces hand-written text formatting.
 //
@@ -47,7 +48,7 @@ catch (_) {
     Histogram: class { observe(){} reset(){} labels(){ return stub; } },
     collectDefaultMetrics() {},
   };
-  console.warn('[metrics] prom-client not installed — metrics disabled. Rebuild the image to enable.');
+  log.warn('prom-client not installed, metrics disabled - rebuild image to enable');
 }
 
 const register = new promClient.Registry();

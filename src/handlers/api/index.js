@@ -335,18 +335,18 @@ window.mediasoupClient = {
         
         this.rtpCapabilities = options.routerRtpCapabilities;
         this.loaded = true;
-        console.log(\`📱 MediaSoup device loaded successfully: \${this._id}\`);
-        
+        log.info({ deviceId: this._id }, 'MediaSoup device loaded successfully');
+
         await new Promise(resolve => setTimeout(resolve, 100));
       } catch (error) {
-        console.error(\`❌ Device load failed: \${error.message}\`);
+        log.error({ err: error.message }, 'device load failed');
         throw error;
       }
     }
     
     canProduce(kind) {
       if (!this.loaded) {
-        console.warn(\`⚠️ Device not loaded, cannot produce \${kind}\`);
+        log.warn({ kind }, 'device not loaded, cannot produce');
         return false;
       }
       return kind === 'video' || kind === 'audio';

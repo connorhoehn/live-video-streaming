@@ -1,3 +1,4 @@
+const log = require('../log').child({ subsystem: 'cluster-metrics' });
 // Cluster-state metrics for the upcoming distributed-core integration.
 //
 // These metrics are defined now so Phase 1 of the migration has a baseline
@@ -41,7 +42,7 @@ catch (_) {
     Gauge:   class { inc(){} dec(){} set(){} reset(){} labels(){ return stub; } },
     Counter: class { inc(){} reset(){}  labels(){ return stub; } }
   };
-  console.warn('[cluster-metrics] prom-client not installed — metrics disabled.');
+  log.warn('prom-client not installed, metrics disabled');
 }
 
 // Resolve the registry to attach metrics to. Prefer the shared SFU registry
