@@ -1,3 +1,4 @@
+const log = require('../log').child({ subsystem: 'router-manager' });
 /**
  * Enhanced Router Manager - Handles MediaSoup routers with cluster support
  * Integrated from sample_cluster architecture
@@ -121,7 +122,7 @@ class RouterManager extends EventEmitter {
       lastUpdated: new Date()
     });
     
-    console.log(`👷 Worker added to router manager: PID ${worker.pid}`);
+    log.info(`👷 Worker added to router manager: PID ${worker.pid}`);
     this.emit('workerAdded', { worker });
   }
 
@@ -149,7 +150,7 @@ class RouterManager extends EventEmitter {
     this.workers.splice(workerIndex, 1);
     this.workerLoadMap.delete(workerPid);
     
-    console.log(`👷 Worker removed from router manager: PID ${workerPid}`);
+    log.info(`👷 Worker removed from router manager: PID ${workerPid}`);
     this.emit('workerRemoved', { workerPid });
     return true;
   }
@@ -186,7 +187,7 @@ class RouterManager extends EventEmitter {
       selectedWorker = this.workers[0]; // Fallback to first worker
     }
 
-    console.log(`👷 Selected worker PID ${selectedWorker.pid} (load score: ${lowestLoad})`);
+    log.info(`👷 Selected worker PID ${selectedWorker.pid} (load score: ${lowestLoad})`);
     return selectedWorker;
   }
 
@@ -219,7 +220,7 @@ class RouterManager extends EventEmitter {
         loadInfo.lastUpdated = new Date();
       }
 
-      console.log(`🌐 Router created: ${router.id} on worker PID ${worker.pid}`);
+      log.info(`🌐 Router created: ${router.id} on worker PID ${worker.pid}`);
       this.emit('routerCreated', {
         routerId: router.id,
         workerPid: worker.pid,
@@ -238,7 +239,7 @@ class RouterManager extends EventEmitter {
           }
         });
       } catch (coordError) {
-        console.warn(`⚠️ Could not register router with coordinator: ${coordError.message}`);
+        log.warn(`⚠️ Could not register router with coordinator: ${coordError.message}`);
       }
 
       return {
@@ -247,7 +248,7 @@ class RouterManager extends EventEmitter {
         router
       };
     } catch (error) {
-      console.error('❌ Failed to create router:', error);
+      log.error('❌ Failed to create router:', error);
       throw error;
     }
   }
@@ -297,11 +298,11 @@ class RouterManager extends EventEmitter {
       this.routers.delete(routerId);
       this.routerWorkerMap.delete(routerId);
 
-      console.log(`🗑️  Router closed: ${routerId}`);
+      log.info(`🗑️  Router closed: ${routerId}`);
       this.emit('routerClosed', { routerId });
       return true;
     } catch (error) {
-      console.error(`❌ Failed to close router ${routerId}:`, error);
+      log.error(`❌ Failed to close router ${routerId}:`, error);
       return false;
     }
   }
@@ -318,7 +319,7 @@ class RouterManager extends EventEmitter {
     try {
       return router.canConsume({ producerId, rtpCapabilities });
     } catch (error) {
-      console.error(`❌ Failed to check if router ${routerId} can consume producer ${producerId}:`, error);
+      log.error(`❌ Failed to check if router ${routerId} can consume producer ${producerId}:`, error);
       return false;
     }
   }
@@ -434,7 +435,7 @@ class RouterManager extends EventEmitter {
         srtpParameters: sourcePipeTransport.srtpParameters
       });
 
-      console.log(`🔗 Pipe created between routers ${sourceRouterId} and ${targetRouterId}`);
+      log.info(`🔗 Pipe created between routers ${sourceRouterId} and ${targetRouterId}`);
       
       // Store pipe transport information for tracking
       const pipeInfo = {
@@ -460,7 +461,7 @@ class RouterManager extends EventEmitter {
           }
         });
       } catch (coordError) {
-        console.warn(`⚠️ Could not register pipe with coordinator: ${coordError.message}`);
+        log.warn(`⚠️ Could not register pipe with coordinator: ${coordError.message}`);
       }
 
       return {
@@ -469,7 +470,7 @@ class RouterManager extends EventEmitter {
         pipeInfo
       };
     } catch (error) {
-      console.error(`❌ Failed to create pipe between routers ${sourceRouterId} and ${targetRouterId}:`, error);
+      log.error(`❌ Failed to create pipe between routers ${sourceRouterId} and ${targetRouterId}:`, error);
       throw error;
     }
   }
@@ -493,7 +494,7 @@ class RouterManager extends EventEmitter {
         metadata: routerInfo.metadata
       };
     } catch (error) {
-      console.error(`❌ Failed to get stats for router ${routerId}:`, error);
+      log.error(`❌ Failed to get stats for router ${routerId}:`, error);
       return null;
     }
   }
@@ -559,7 +560,7 @@ class RouterManager extends EventEmitter {
    * Clean up all routers
    */
   async cleanup() {
-    console.log(`🧹 Cleaning up ${this.routers.size} routers`);
+    log.info(`🧹 Cleaning up ${this.routers.size} routers`);
     
     // Close all routers
     for (const [routerId, routerInfo] of this.routers.entries()) {
@@ -567,7 +568,7 @@ class RouterManager extends EventEmitter {
         routerInfo.router.close();
         this.emit('routerClosed', { routerId });
       } catch (err) {
-        console.error(`Error closing router ${routerId}:`, err);
+        log.error(`Error closing router ${routerId}:`, err);
       }
     }
     
@@ -583,11 +584,11 @@ class RouterManager extends EventEmitter {
       try {
         this.coordinatorClient.stop();
       } catch (err) {
-        console.error('Error stopping coordinator client:', err);
+        log.error('Error stopping coordinator client:', err);
       }
     }
     
-    console.log('✅ All routers and tracking data cleaned up');
+    log.info('✅ All routers and tracking data cleaned up');
   }
 
   /**
@@ -600,10 +601,10 @@ class RouterManager extends EventEmitter {
       // Set up periodic reporting of router and stream stats
       setInterval(() => this.reportRouterStats(), 10000);
       
-      console.log('✅ RouterManager registered with coordinator');
+      log.info('✅ RouterManager registered with coordinator');
       return true;
     } catch (error) {
-      console.error('❌ Failed to register RouterManager with coordinator:', error.message);
+      log.error('❌ Failed to register RouterManager with coordinator:', error.message);
       return false;
     }
   }
@@ -639,7 +640,7 @@ class RouterManager extends EventEmitter {
       
       return true;
     } catch (error) {
-      console.error('❌ Failed to report router stats:', error.message);
+      log.error('❌ Failed to report router stats:', error.message);
       return false;
     }
   }
@@ -680,11 +681,11 @@ class RouterManager extends EventEmitter {
       crossNode: producerNodeId !== consumerNodeId
     });
     
-    console.log(`🔀 Stream route registered: ${routeKey}`);
-    console.log(`  🎬 Stream: ${streamId}`);
-    console.log(`  🎙️ Producer: ${producerId} (${producerNodeId})`);
-    console.log(`  🎧 Consumer: ${consumerId} (${consumerNodeId})`);
-    console.log(`  🏠 Room: ${roomId}`);
+    log.info(`🔀 Stream route registered: ${routeKey}`);
+    log.info(`  🎬 Stream: ${streamId}`);
+    log.info(`  🎙️ Producer: ${producerId} (${producerNodeId})`);
+    log.info(`  🎧 Consumer: ${consumerId} (${consumerNodeId})`);
+    log.info(`  🏠 Room: ${roomId}`);
     
     this.emit('streamRouteCreated', { routeKey, routeInfo: this.streamRoutes.get(routeKey) });
     return routeKey;
@@ -747,10 +748,10 @@ class RouterManager extends EventEmitter {
         });
       }
       
-      console.log(`📡 Fetched remote router info for ${remoteNodes.length} nodes`);
+      log.info(`📡 Fetched remote router info for ${remoteNodes.length} nodes`);
       return true;
     } catch (error) {
-      console.error('❌ Failed to fetch remote routers:', error.message);
+      log.error('❌ Failed to fetch remote routers:', error.message);
       return false;
     }
   }
@@ -935,7 +936,7 @@ class RouterManager extends EventEmitter {
       res.json(pipes);
     });
     
-    console.log('🔍 Router visualization endpoints registered');
+    log.info('🔍 Router visualization endpoints registered');
   }
   
   /**
@@ -957,7 +958,7 @@ class RouterManager extends EventEmitter {
       this.routerWorkerMap.set(routerId, options.workerId);
     }
     
-    console.log(`🔧 Router ${routerId} added to RouterManager (default: ${options.isDefault})`);
+    log.info(`🔧 Router ${routerId} added to RouterManager (default: ${options.isDefault})`);
     return routerId;
   }
   

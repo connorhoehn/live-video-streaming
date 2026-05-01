@@ -1,3 +1,4 @@
+const log = require('../log').child({ subsystem: 'manager' });
 class PeerManager {
   constructor() {
     this.peers = new Map();
@@ -26,7 +27,7 @@ class PeerManager {
     this.connectionStats.totalConnections++;
     this.connectionStats.activeConnections++;
 
-    console.log(`👤 [PEER] Added peer ${socketId} (${peerInfo.clientIp})`);
+    log.info(`👤 [PEER] Added peer ${socketId} (${peerInfo.clientIp})`);
     return peer;
   }
 
@@ -35,7 +36,7 @@ class PeerManager {
     if (peer) {
       this.peers.delete(socketId);
       this.connectionStats.activeConnections--;
-      console.log(`👤 [PEER] Removed peer ${socketId}`);
+      log.info(`👤 [PEER] Removed peer ${socketId}`);
       return peer;
     }
     return null;
@@ -115,14 +116,14 @@ class PeerManager {
       ...connectionInfo,
       connectedAt: Date.now()
     });
-    console.log(`🔗 [PEER] Socket connected: ${socketId}`);
+    log.info(`🔗 [PEER] Socket connected: ${socketId}`);
   }
 
   removeConnection(socketId) {
     const connection = this.activeConnections.get(socketId);
     if (connection) {
       this.activeConnections.delete(socketId);
-      console.log(`🔗 [PEER] Socket disconnected: ${socketId}`);
+      log.info(`🔗 [PEER] Socket disconnected: ${socketId}`);
       return connection;
     }
     return null;
@@ -135,14 +136,14 @@ class PeerManager {
   // Stream mapping management
   addStreamMapping(streamId, mapping) {
     this.streamMapping.set(streamId, mapping);
-    console.log(`📺 [PEER] Stream mapped: ${streamId}`);
+    log.info(`📺 [PEER] Stream mapped: ${streamId}`);
   }
 
   removeStreamMapping(streamId) {
     const mapping = this.streamMapping.get(streamId);
     if (mapping) {
       this.streamMapping.delete(streamId);
-      console.log(`📺 [PEER] Stream unmapped: ${streamId}`);
+      log.info(`📺 [PEER] Stream unmapped: ${streamId}`);
       return mapping;
     }
     return null;
@@ -163,7 +164,7 @@ class PeerManager {
       peer.rooms.add(roomId);
       peer.currentRoom = roomId;
       peer.lastActivity = new Date();
-      console.log(`👤 [PEER] Added peer ${socketId} to room ${roomId}`);
+      log.info(`👤 [PEER] Added peer ${socketId} to room ${roomId}`);
       return peer;
     }
     return null;
@@ -176,7 +177,7 @@ class PeerManager {
       if (peer.currentRoom === roomId) {
         peer.currentRoom = null;
       }
-      console.log(`👤 [PEER] Removed peer ${socketId} from room ${roomId}`);
+      log.info(`👤 [PEER] Removed peer ${socketId} from room ${roomId}`);
       return peer;
     }
     return null;
@@ -205,13 +206,13 @@ class PeerManager {
     if (!peer) return;
 
     const resourceCount = peer.transports.size + peer.producers.size + peer.consumers.size;
-    console.log(`🧹 [PEER CLEANUP] Cleaning up ${resourceCount} resources for peer ${socketId}`);
+    log.info(`🧹 [PEER CLEANUP] Cleaning up ${resourceCount} resources for peer ${socketId}`);
 
     // Clean up transports
     peer.transports.forEach(transportId => {
       const transport = transports.get(transportId);
       if (transport) {
-        console.log(`🚛 [CLEANUP] Closing transport ${transportId}`);
+        log.info(`🚛 [CLEANUP] Closing transport ${transportId}`);
         transport.transport.close();
         transports.delete(transportId);
       }
@@ -221,7 +222,7 @@ class PeerManager {
     peer.producers.forEach(producerId => {
       const producer = producers.get(producerId);
       if (producer) {
-        console.log(`📤 [CLEANUP] Closing producer ${producerId}`);
+        log.info(`📤 [CLEANUP] Closing producer ${producerId}`);
         producer.producer.close();
         producers.delete(producerId);
       }
@@ -231,7 +232,7 @@ class PeerManager {
     peer.consumers.forEach(consumerId => {
       const consumer = consumers.get(consumerId);
       if (consumer) {
-        console.log(`📥 [CLEANUP] Closing consumer ${consumerId}`);
+        log.info(`📥 [CLEANUP] Closing consumer ${consumerId}`);
         consumer.consumer.close();
         consumers.delete(consumerId);
       }

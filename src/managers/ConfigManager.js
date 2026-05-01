@@ -1,3 +1,4 @@
+const log = require('../log').child({ subsystem: 'manager' });
 /**
  * Configuration Manager for MediaSoup SFU
  * Handles environment variables and MediaSoup configuration
@@ -20,7 +21,7 @@ const validateEnvironment = () => {
     throw new Error('NODE_ID is required');
   }
   
-  console.log(`🔧 Initializing ${NODE_ID} on port ${PORT}`);
+  log.info(`🔧 Initializing ${NODE_ID} on port ${PORT}`);
 };
 
 // MediaSoup configuration with dynamic port ranges

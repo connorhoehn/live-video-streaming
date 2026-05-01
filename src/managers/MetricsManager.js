@@ -1,3 +1,4 @@
+const log = require('../log').child({ subsystem: 'manager' });
 const { makeHttpRequest } = require('../utils/http');
 
 class MetricsManager {
@@ -68,7 +69,7 @@ class MetricsManager {
         try {
           cb(data);
         } catch (err) {
-          console.error(`[METRICS] Error in listener for '${event}':`, err.message);
+          log.error(`[METRICS] Error in listener for '${event}':`, err.message);
         }
       }
     }
@@ -102,7 +103,7 @@ class MetricsManager {
 
     if (currentState === 'critical') {
       this.lastAlertState = currentState;
-      console.log(`[METRICS] Critical load on ${this.nodeId}: ${load}%`);
+      log.info(`[METRICS] Critical load on ${this.nodeId}: ${load}%`);
       this.emit('critical-load', {
         nodeId: this.nodeId,
         load,
@@ -115,7 +116,7 @@ class MetricsManager {
       }
       this.lastAlertState = currentState;
       this.lastScalingEvent = now;
-      console.log(`[METRICS] Scale-up triggered on ${this.nodeId}: ${load}%`);
+      log.info(`[METRICS] Scale-up triggered on ${this.nodeId}: ${load}%`);
       this.emit('scale-up', {
         nodeId: this.nodeId,
         load,
@@ -128,7 +129,7 @@ class MetricsManager {
       }
       this.lastAlertState = currentState;
       this.lastScalingEvent = now;
-      console.log(`[METRICS] Scale-down triggered on ${this.nodeId}: ${load}%`);
+      log.info(`[METRICS] Scale-down triggered on ${this.nodeId}: ${load}%`);
       this.emit('scale-down', {
         nodeId: this.nodeId,
         load,
@@ -137,7 +138,7 @@ class MetricsManager {
       });
     } else {
       this.lastAlertState = currentState;
-      console.log(`[METRICS] Load normal on ${this.nodeId}: ${load}%`);
+      log.info(`[METRICS] Load normal on ${this.nodeId}: ${load}%`);
       this.emit('load-normal', {
         nodeId: this.nodeId,
         load,
@@ -221,7 +222,7 @@ class MetricsManager {
       details
     };
 
-    console.log(`🌐 [MESH ACTIVITY] ${action.toUpperCase()} on ${this.nodeId}:`, activity);
+    log.info(`🌐 [MESH ACTIVITY] ${action.toUpperCase()} on ${this.nodeId}:`, activity);
 
     // Update cross-node stream tracking if needed
     if (action === 'create' || action === 'produce') {
@@ -282,14 +283,14 @@ class MetricsManager {
       connections: 0,
       status: 'active'
     });
-    console.log(`✅ [METRICS] SFU Node registered: ${nodeId} on port ${nodeInfo.port}`);
+    log.info(`✅ [METRICS] SFU Node registered: ${nodeId} on port ${nodeInfo.port}`);
   }
 
   removeSfuNode(nodeId) {
     const node = this.metrics.meshData.discoveredNodes.get(nodeId);
     if (node) {
       this.metrics.meshData.discoveredNodes.delete(nodeId);
-      console.log(`❌ [METRICS] SFU Node removed: ${nodeId}`);
+      log.info(`❌ [METRICS] SFU Node removed: ${nodeId}`);
       return node;
     }
     return null;
@@ -335,12 +336,12 @@ class MetricsManager {
   // Enhanced router and worker tracking
   addRouter(routerId, routerInfo) {
     this.metrics.routerStats.routers++;
-    console.log(`🔄 [METRICS] Router added: ${routerId}`);
+    log.info(`🔄 [METRICS] Router added: ${routerId}`);
   }
 
   removeRouter(routerId) {
     this.metrics.routerStats.routers = Math.max(0, this.metrics.routerStats.routers - 1);
-    console.log(`🔄 [METRICS] Router removed: ${routerId}`);
+    log.info(`🔄 [METRICS] Router removed: ${routerId}`);
   }
 
   addWorker(workerInfo) {
@@ -350,13 +351,13 @@ class MetricsManager {
       load: 0,
       timestamp: Date.now()
     });
-    console.log(`👷 [METRICS] Worker added: ${workerInfo.pid}`);
+    log.info(`👷 [METRICS] Worker added: ${workerInfo.pid}`);
   }
 
   removeWorker(workerPid) {
     this.metrics.routerStats.workers = Math.max(0, this.metrics.routerStats.workers - 1);
     this.metrics.routerStats.workerLoad = this.metrics.routerStats.workerLoad.filter(w => w.pid !== workerPid);
-    console.log(`👷 [METRICS] Worker removed: ${workerPid}`);
+    log.info(`👷 [METRICS] Worker removed: ${workerPid}`);
   }
 
   // Transport tracking
