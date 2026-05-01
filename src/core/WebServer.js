@@ -1,3 +1,4 @@
+const log = require('../log').child({ subsystem: 'webserver' });
 const express = require('express');
 const path = require('path');
 const cors = require('cors');
@@ -63,7 +64,7 @@ class WebServer {
       });
       
       proxyReq.on('error', (error) => {
-        console.error('Proxy error:', error);
+        log.error('Proxy error:', error);
         res.status(500).send('Proxy error: ' + error.message);
       });
       
@@ -136,9 +137,9 @@ class WebServer {
         if (err) {
           reject(err);
         } else {
-          console.log(`🌐 Web server running on port ${this.port}`);
-          console.log(`📊 Max connections per SFU node: ${this.maxConnectionsPerNode}`);
-          console.log(`🎯 Total capacity: ${this.maxConnectionsPerNode * this.sfuNodes.size} connections`);
+          log.info(`🌐 Web server running on port ${this.port}`);
+          log.info(`📊 Max connections per SFU node: ${this.maxConnectionsPerNode}`);
+          log.info(`🎯 Total capacity: ${this.maxConnectionsPerNode * this.sfuNodes.size} connections`);
           this.discoverSFUNodes();
           resolve(this.server);
         }
@@ -150,7 +151,7 @@ class WebServer {
     return new Promise((resolve) => {
       if (this.server) {
         this.server.close(() => {
-          console.log('🌐 Web server stopped');
+          log.info('🌐 Web server stopped');
           resolve();
         });
       } else {
@@ -207,10 +208,10 @@ class WebServer {
         
         this.loadBalancer.weights.set(nodeId, weight);
         
-        console.log(`✅ Health check passed for ${nodeId}: CPU=${healthData.cpu}%, Memory=${healthData.memory}%, RT=${responseTime}ms`);
+        log.info(`✅ Health check passed for ${nodeId}: CPU=${healthData.cpu}%, Memory=${healthData.memory}%, RT=${responseTime}ms`);
         
       } catch (error) {
-        console.error(`❌ Health check failed for ${nodeId}:`, error.message);
+        log.error(`❌ Health check failed for ${nodeId}:`, error.message);
         this.nodeHealth.set(nodeId, {
           status: 'unhealthy',
           lastCheck: Date.now(),
@@ -256,7 +257,7 @@ class WebServer {
     const currentCount = this.loadBalancer.connectionCounts.get(sfuNodeId) || 0;
     this.loadBalancer.connectionCounts.set(sfuNodeId, currentCount + 1);
     
-    console.log(`📊 Connection tracked: ${socketId} -> ${sfuNodeId} (${currentCount + 1} total)`);
+    log.info(`📊 Connection tracked: ${socketId} -> ${sfuNodeId} (${currentCount + 1} total)`);
   }
 
   untrackConnection(socketId) {
@@ -268,7 +269,7 @@ class WebServer {
       const currentCount = this.loadBalancer.connectionCounts.get(sfuNodeId) || 0;
       this.loadBalancer.connectionCounts.set(sfuNodeId, Math.max(0, currentCount - 1));
       
-      console.log(`📊 Connection untracked: ${socketId} -> ${sfuNodeId} (${Math.max(0, currentCount - 1)} total)`);
+      log.info(`📊 Connection untracked: ${socketId} -> ${sfuNodeId} (${Math.max(0, currentCount - 1)} total)`);
     }
   }
 
@@ -314,11 +315,11 @@ class WebServer {
   // Enhanced Socket.IO setup with connection limits
   setupSocketIO() {
     this.io.on('connection', (socket) => {
-      console.log(`🔌 Client connected: ${socket.id}`);
+      log.info(`🔌 Client connected: ${socket.id}`);
       
       // Check global connection limit
       if (this.clientConnections.size >= this.maxConnectionsPerNode * this.sfuNodes.size) {
-        console.error('❌ Global connection limit reached');
+        log.error('❌ Global connection limit reached');
         socket.emit('error', { message: 'Server capacity reached. Please try again later.' });
         socket.disconnect();
         return;
@@ -327,7 +328,7 @@ class WebServer {
       // Assign client to a SFU node using intelligent load balancing
       const sfuNode = this.selectSFUNode();
       if (!sfuNode) {
-        console.error('❌ No SFU nodes available');
+        log.error('❌ No SFU nodes available');
         socket.emit('error', { message: 'No servers available. Please try again later.' });
         socket.disconnect();
         return;
@@ -337,13 +338,13 @@ class WebServer {
       this.trackConnection(socket.id, sfuNode.id);
       socket.sfuNode = sfuNode;
       
-      console.log(`🎯 Assigned client ${socket.id} to SFU node ${sfuNode.id}`);
+      log.info(`🎯 Assigned client ${socket.id} to SFU node ${sfuNode.id}`);
       
       // Proxy all events to the assigned SFU node
       this.proxyToSFUNode(socket, sfuNode);
       
       socket.on('disconnect', () => {
-        console.log(`🔌 Client disconnected: ${socket.id}`);
+        log.info(`🔌 Client disconnected: ${socket.id}`);
         this.untrackConnection(socket.id);
       });
     });
@@ -351,7 +352,7 @@ class WebServer {
 
   async discoverSFUNodes() {
     try {
-      console.log('🔍 Discovering SFU nodes...');
+      log.info('🔍 Discovering SFU nodes...');
       const response = await makeHttpRequest('http://localhost:4000/api/nodes', {
         method: 'GET'
       });
@@ -361,12 +362,12 @@ class WebServer {
       
       nodes.forEach(node => {
         this.sfuNodes.set(node.id, node);
-        console.log(`📡 Discovered SFU node: ${node.id} at ${node.host}:${node.port}`);
+        log.info(`📡 Discovered SFU node: ${node.id} at ${node.host}:${node.port}`);
       });
       
-      console.log(`✅ Discovered ${this.sfuNodes.size} SFU nodes`);
+      log.info(`✅ Discovered ${this.sfuNodes.size} SFU nodes`);
     } catch (error) {
-      console.error('❌ Failed to discover SFU nodes:', error);
+      log.error('❌ Failed to discover SFU nodes:', error);
     }
   }
 
@@ -383,7 +384,7 @@ class WebServer {
     });
     
     if (availableNodes.length === 0) {
-      console.error('❌ No healthy SFU nodes available');
+      log.error('❌ No healthy SFU nodes available');
       return null;
     }
     
@@ -409,7 +410,7 @@ class WebServer {
     const currentConnections = this.loadBalancer.connectionCounts.get(bestNode.id) || 0;
     this.loadBalancer.connectionCounts.set(bestNode.id, currentConnections + 1);
     
-    console.log(`🎯 Selected SFU node ${bestNode.id} (${currentConnections + 1}/${this.maxConnectionsPerNode} connections)`);
+    log.info(`🎯 Selected SFU node ${bestNode.id} (${currentConnections + 1}/${this.maxConnectionsPerNode} connections)`);
     return bestNode;
   }
 
@@ -419,12 +420,12 @@ class WebServer {
     const sfuSocket = io(`http://${sfuNode.host}:${sfuNode.port}`);
     
     sfuSocket.on('connect', () => {
-      console.log(`🔗 Proxy connected to SFU node ${sfuNode.id}`);
+      log.info(`🔗 Proxy connected to SFU node ${sfuNode.id}`);
       socket.emit('connect'); // Notify client of successful connection
     });
     
     sfuSocket.on('disconnect', () => {
-      console.log(`🔗 Proxy disconnected from SFU node ${sfuNode.id}`);
+      log.info(`🔗 Proxy disconnected from SFU node ${sfuNode.id}`);
       socket.emit('disconnect');
     });
     
@@ -438,7 +439,7 @@ class WebServer {
     
     eventsToProxy.forEach(eventName => {
       socket.on(eventName, (data, callback) => {
-        console.log(`🔄 Proxying event ${eventName} to SFU node ${sfuNode.id}`);
+        log.info(`🔄 Proxying event ${eventName} to SFU node ${sfuNode.id}`);
         sfuSocket.emit(eventName, data, callback);
       });
     });
@@ -451,7 +452,7 @@ class WebServer {
     
     eventsFromSFU.forEach(eventName => {
       sfuSocket.on(eventName, (data) => {
-        console.log(`🔄 Forwarding event ${eventName} from SFU node ${sfuNode.id}`);
+        log.info(`🔄 Forwarding event ${eventName} from SFU node ${sfuNode.id}`);
         socket.emit(eventName, data);
       });
     });
@@ -474,34 +475,34 @@ if (require.main === module) {
 
   webServer.start()
     .then(() => {
-      console.log('✅ Web server started successfully');
+      log.info('✅ Web server started successfully');
     })
     .catch((error) => {
-      console.error('❌ Failed to start web server:', error);
+      log.error('❌ Failed to start web server:', error);
       process.exit(1);
     });
 
   // Handle graceful shutdown
   process.on('SIGINT', async () => {
-    console.log('\n🛑 Received SIGINT, shutting down gracefully...');
+    log.info('\n🛑 Received SIGINT, shutting down gracefully...');
     try {
       await webServer.stop();
-      console.log('🛑 Web server shut down successfully');
+      log.info('🛑 Web server shut down successfully');
       process.exit(0);
     } catch (error) {
-      console.error('❌ Error during shutdown:', error);
+      log.error('❌ Error during shutdown:', error);
       process.exit(1);
     }
   });
 
   process.on('SIGTERM', async () => {
-    console.log('\n🛑 Received SIGTERM, shutting down gracefully...');
+    log.info('\n🛑 Received SIGTERM, shutting down gracefully...');
     try {
       await webServer.stop();
-      console.log('🛑 Web server shut down successfully');
+      log.info('🛑 Web server shut down successfully');
       process.exit(0);
     } catch (error) {
-      console.error('❌ Error during shutdown:', error);
+      log.error('❌ Error during shutdown:', error);
       process.exit(1);
     }
   });

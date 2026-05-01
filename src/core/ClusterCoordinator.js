@@ -1,3 +1,4 @@
+const log = require('../log').child({ subsystem: 'cluster-coordinator' });
 class ClusterCoordinator {
   constructor() {
     this.clusterNodes = new Map();
@@ -34,7 +35,7 @@ class ClusterCoordinator {
       registeredAt: new Date()
     });
     this.nodeStats.set(nodeId, { load: 0, rooms: 0, participants: 0 });
-    console.log(`Node registered: ${nodeId} at ${nodeInfo.host}:${nodeInfo.port}`);
+    log.info(`Node registered: ${nodeId} at ${nodeInfo.host}:${nodeInfo.port}`);
     return { success: true, nodeId };
   }
 
@@ -113,7 +114,7 @@ class ClusterCoordinator {
     const stats = this.nodeStats.get(selectedNode.id);
     this.nodeStats.set(selectedNode.id, { ...stats, rooms: (stats.rooms || 0) + 1 });
     
-    console.log(`Room ${roomId} assigned to node ${selectedNode.id}`);
+    log.info(`Room ${roomId} assigned to node ${selectedNode.id}`);
     return { 
       nodeId: selectedNode.id, 
       host: selectedNode.host, 
@@ -306,7 +307,7 @@ class ClusterCoordinator {
   startTimeoutEnforcement(timeoutMs = 60000) {
     this.nodeTimeout = timeoutMs;
     this.timeoutInterval = setInterval(() => this.enforceNodeTimeouts(), 15000);
-    console.log(`Node timeout enforcement started (timeout: ${timeoutMs}ms, check interval: 15s)`);
+    log.info(`Node timeout enforcement started (timeout: ${timeoutMs}ms, check interval: 15s)`);
   }
 
   enforceNodeTimeouts() {
@@ -320,7 +321,7 @@ class ClusterCoordinator {
     }
 
     for (const nodeId of timedOutNodes) {
-      console.warn(`Node ${nodeId} timed out (no stats update for >${this.nodeTimeout}ms)`);
+      log.warn(`Node ${nodeId} timed out (no stats update for >${this.nodeTimeout}ms)`);
       if (typeof this.onNodeTimeout === 'function') {
         this.onNodeTimeout(nodeId);
       }
@@ -328,7 +329,7 @@ class ClusterCoordinator {
     }
 
     if (timedOutNodes.length > 0) {
-      console.log(`Timeout enforcement cleaned up ${timedOutNodes.length} node(s): ${timedOutNodes.join(', ')}`);
+      log.info(`Timeout enforcement cleaned up ${timedOutNodes.length} node(s): ${timedOutNodes.join(', ')}`);
     }
   }
 
@@ -336,7 +337,7 @@ class ClusterCoordinator {
     if (this.timeoutInterval) {
       clearInterval(this.timeoutInterval);
       this.timeoutInterval = null;
-      console.log('Node timeout enforcement stopped');
+      log.info('Node timeout enforcement stopped');
     }
   }
 
@@ -368,7 +369,7 @@ class ClusterCoordinator {
         }
       }
       
-      console.log(`🧹 Cleaned up node ${nodeId} and associated resources`);
+      log.info(`🧹 Cleaned up node ${nodeId} and associated resources`);
       return node;
     }
     return null;
