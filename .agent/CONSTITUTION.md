@@ -6,9 +6,14 @@
 
 ## Mission
 
-*To be refined by the kickoff audit task. Until then: extend the
-existing repo at `/Users/dev/Projects/live-video-streaming` consistent with its README, planning
-docs, and recent commit history.*
+Operate this repo as **infrastructure** — specifically, the planned
+AWS-IVS replacement for `videonowandlater`. A horizontally-scalable
+mediasoup SFU plus the IVS-shaped HTTP surface (channels, WHIP/WHEP,
+HLS, recording, RTMP). Default operating-mode bias: "operator and
+developer experience first". IVS feature parity is nearly done; new
+work should make the cluster easier to *run* (observability, self-
+healing, drop-in tools compat) and close the remaining IVS-parity
+gaps for `videonowandlater` to drop AWS and consume this repo.
 
 ## Scope
 
@@ -44,19 +49,94 @@ docs, and recent commit history.*
 
 ## Current phase
 
-**Unknown — to be determined by the kickoff audit task.**
+**Dual track: (1) IVS-parity gap closure + (2) distributed-core
+Phase 1 (node registry swap).**
 
-The audit reads `.planning/STATE.md`, `.planning/ROADMAP.md`,
-`.planning/MILESTONES.md`, any `*-HANDOFF.md` docs, and recent git
-log. It then proposes a real `## Current phase` + `## Phase
-north-star` via handoff to orchestrator.
+IVS-parity gaps that block `videonowandlater` adoption:
+- IVS Chat wire-protocol (`/api/channels/:arn/chat` WebSocket)
+- HLS Timed Metadata (DATERANGE + in-band ID3)
+- DisconnectParticipant / DisconnectUser admin endpoints
+- Web Broadcast SDK + Player SDK shims
+- Recording retention worker (TTL GC)
+- Auth hardening (RS256 + JWKS)
+- Sustained-load testing (50 WHIP × 500 viewers)
 
-Until the audit lands: idle when the dispatched queue is empty.
-Don't self-generate against this placeholder.
+Distributed-core integration is Phase 1 of 5 (membership swap).
+Phase 0 (kernel boot behind flag) is mostly done; pre-condition:
+hub#121 (phase-0 smoke regression) must be green before Phase 1
+work resumes.
 
-## Self-driven backlog (placeholder — to be populated by kickoff audit)
+## Self-driven backlog (ranked by strategic priority)
 
-The audit task will populate this section.
+**IVS-parity track (P2–P3):**
+
+1. **IVS Chat WebSocket wire-compat** (`/api/channels/:arn/chat`).
+   ~200 LOC. Enables VNL's chat panel, moderation, and captions
+   broadcast to drop AWS IVS Chat.
+   Pick-this-if: backend API surface is the next target.
+
+2. **HLS Timed Metadata injection** (ID3 tags + EMSG for ad overlays).
+   ~150 LOC. VNL's ad-overlay feature is stone-dead without this.
+   Pick-this-if: broadcast-channel playback is the next target.
+
+3. **DisconnectParticipant + DisconnectUser endpoints**. ~80 LOC.
+   Admin moderation primitives VNL backend expects.
+   Pick-this-if: admin-surface gaps are next.
+
+4. **Web Broadcast SDK shim** (finish `web-broadcast-shim/`). ~200 LOC.
+   VNL frontend currently imports `amazon-ivs-web-broadcast`; shim
+   makes drop-in switch trivial.
+   Pick-this-if: frontend SDK compatibility is next.
+
+5. **Player SDK shim** (finish `player-shim/`). ~150 LOC. VNL uses
+   `amazon-ivs-player` for TEXT_METADATA_CUE.
+   Pick-this-if: player-side SDK compat is next.
+
+6. **Recording retention worker** (TTL-based GC). ~150 LOC. Production
+   readiness — prevents S3 bloat.
+   Pick-this-if: recording is landing + production concerns next.
+
+7. **RS256 + JWKS auth** (replace HS256). ~150 LOC. Production
+   hardening.
+   Pick-this-if: auth hardening is prioritized.
+
+8. **Sustained-load script** (50 publishers × 500 viewers). ~200 LOC.
+   Scaling validation before VNL production traffic.
+   Pick-this-if: load-testing before production cutover.
+
+**Distributed-core integration track (P2–P4):**
+
+9. **Fix phase-0 smoke regression** (hub#121). ~30–80 LOC.
+   PREREQUISITE for all Phase 1 work — the canary is red.
+   Pick-this-if: this is the blocker.
+
+10. **Wire kernel-events → dcore_* metrics**. ~80–150 LOC. Phase 0
+    completion; gates Phase 1 observability.
+    Pick-this-if: phase-0 smoke is green.
+
+11. **TD-20: peerLoadProvider wiring**. ~80–150 LOC. Gates Phase 3
+    rebalancing.
+    Pick-this-if: Phase 3 prep is rolling.
+
+12. **Mediasoup worker health in `/api/health`** (TD-6 §6). ~40–80 LOC.
+    Liveness probe depth after zombie-ffmpeg incident.
+    Pick-this-if: health-check hardening is prioritized.
+
+**Operator-visibility track (P3–P4):**
+
+13. **Structured-logging adapter** (replace `console.log`). ~150–200 LOC
+    per subsystem. Start with `src/recording/`. Multi-pod triage is
+    nearly impossible from raw kubectl logs today.
+    Pick-this-if: incident debugging is prioritized + logger choice
+    (pino) approved.
+
+14. **Surface dcore_* metrics in admin UI**. ~150 LOC. Cluster panel
+    in React SPA.
+    Pick-this-if: kernel-events metrics (rank 10) done.
+
+15. **validate-partition.sh** (multi-pod partition canary). ~150–200 LOC.
+    Phase 2 split-brain testing.
+    Pick-this-if: Phase 2 is on deck.
 
 ## User-facing framing
 
@@ -102,9 +182,22 @@ never silent-commit constitution changes.
 
 ## Cross-repo contracts
 
-To be determined by the kickoff audit. Default assumption: this is a
-leaf application; producers it depends on are external (npm packages,
-cloud SDKs).
+**Consumes:**
+- **`distributed-core`** at `file:../distributed-core` (sibling repo).
+  Phase 0 installed via local `file:` link; switching to published
+  npm artifact is hub#131 (blocked on upstream publish). All cross-
+  project deps must go via published git artifacts (hub#103 policy).
+
+**Consumed by (future):**
+- **`videonowandlater`** (web + mobile social app) — will replace its
+  AWS IVS dependency with this repo once IVS-parity gaps close.
+- **`websocket-gateway`** (WebSocket pub/sub) — currently consumes
+  AWS IVS Chat; will switch to this repo's IVS Chat replacement once
+  Phase G6 ships.
+
+**Affected by upstream changes:**
+- distributed-core primitives (Cluster, ResourceRouter, FailureDetector,
+  AutoReclaimPolicy) — handoffs expected on breaking changes.
 
 ## Kill-switch
 
