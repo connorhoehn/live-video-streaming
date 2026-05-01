@@ -1,4 +1,5 @@
 const Application = require('./app');
+const log = require('./log').child({ subsystem: 'server' });
 
 // Create and start the application
 const app = new Application();
@@ -8,7 +9,7 @@ let shuttingDown = false;
 async function gracefulShutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`\n🛑 Received ${signal}, shutting down gracefully...`);
+  log.info({ signal }, 'Received shutdown signal, shutting down gracefully');
 
   // Force-exit safety net: if shutdown hangs (e.g. stuck HTTP keep-alive,
   // hung Redis call), kill the process before k8s sends SIGKILL. The cap
@@ -18,7 +19,7 @@ async function gracefulShutdown(signal) {
   const drainBudget = parseInt(process.env.DRAIN_TIMEOUT_MS, 10) || 20000;
   const forceExitMs = drainBudget + 8000;
   const forceExit = setTimeout(() => {
-    console.error(`⏱️  Shutdown exceeded ${forceExitMs}ms, forcing exit`);
+    log.error({ forceExitMs }, 'Shutdown exceeded budget, forcing exit');
     process.exit(1);
   }, forceExitMs);
   forceExit.unref();
@@ -26,7 +27,7 @@ async function gracefulShutdown(signal) {
   try {
     await app.shutdown();
   } catch (err) {
-    console.error('❌ Error during shutdown:', err);
+    log.error({ err }, 'Error during shutdown');
   }
   clearTimeout(forceExit);
   process.exit(0);
@@ -37,13 +38,13 @@ process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 
 // Handle uncaught exceptions
 process.on('uncaughtException', async (error) => {
-  console.error('❌ Uncaught Exception:', error);
+  log.error({ error }, 'Uncaught exception');
   await app.shutdown();
   process.exit(1);
 });
 
 process.on('unhandledRejection', async (reason, promise) => {
-  console.error('❌ Unhandled Rejection at:', promise, 'reason:', reason);
+  log.error({ reason, promise }, 'Unhandled rejection');
   await app.shutdown();
   process.exit(1);
 });
@@ -52,9 +53,9 @@ process.on('unhandledRejection', async (reason, promise) => {
 async function start() {
   try {
     await app.initialize();
-    console.log('🎉 Application started successfully');
+    log.info('Application started successfully');
   } catch (error) {
-    console.error('❌ Failed to start application:', error);
+    log.error({ error }, 'Failed to start application');
     process.exit(1);
   }
 }
