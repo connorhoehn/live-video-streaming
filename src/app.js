@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const mediasoup = require('mediasoup');
+const log = require('./log').child({ subsystem: 'app' });
 
 // Core components
 const ClusterCoordinator = require('./core/ClusterCoordinator');
@@ -98,7 +99,7 @@ class Application {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed) && parsed.length > 0) return parsed;
       } catch (err) {
-        console.warn(`⚠️  ICE_SERVERS_URL is not valid JSON: ${err.message}`);
+        log.warn({ err: err.message }, 'ICE_SERVERS_URL is not valid JSON');
       }
     }
     const turnUrl = process.env.TURN_URL;
@@ -116,7 +117,7 @@ class Application {
 
     try {
       const mode = this.useDistributedCore ? 'distributed-core' : 'legacy coordinator';
-      console.log(`🚀 Initializing application ${this.config.nodeId} [${mode}]...`);
+      log.info({ nodeId: this.config.nodeId, mode }, 'initializing application');
 
       // Initialize MediaSoup
       await this.initializeMediaSoup();
@@ -146,10 +147,10 @@ class Application {
       await this.registerWithCluster();
       
       this.isInitialized = true;
-      console.log(`✅ Application ${this.config.nodeId} initialized successfully`);
+      log.info({ nodeId: this.config.nodeId }, 'application initialized successfully');
       
     } catch (error) {
-      console.error('❌ Application initialization failed:', error);
+      log.error({ err: error.message }, 'application initialization failed');
       throw error;
     }
   }
@@ -214,7 +215,7 @@ class Application {
     };
 
     if (this.config.iceServers) {
-      console.log(`🧊 iceServers configured (${this.config.iceServers.length} entries) — will be attached to WebRtcTransports`);
+      log.info({ count: this.config.iceServers.length }, 'iceServers configured — will be attached to WebRtcTransports');
     }
 
     // Create MediaSoup worker
@@ -222,7 +223,7 @@ class Application {
 
     // Attach crash detection handler
     this.dependencies.worker.on('died', () => {
-      console.error(`MediaSoup worker died [pid:${this.dependencies.worker.pid}]`);
+      log.error({ pid: this.dependencies.worker.pid }, 'mediasoup worker died');
       this.restartWorker();
     });
 
@@ -233,17 +234,17 @@ class Application {
 
     this.dependencies.mediasoupConfig = mediasoupConfig;
 
-    console.log(`📡 MediaSoup worker and router created for ${this.config.nodeId}`);
+    log.info({ nodeId: this.config.nodeId }, 'mediasoup worker and router created');
   }
 
   async restartWorker() {
     try {
-      console.log('Restarting MediaSoup worker...');
+      log.info('restarting mediasoup worker');
 
       const newWorker = await mediasoup.createWorker(this.dependencies.mediasoupConfig.worker);
 
       newWorker.on('died', () => {
-        console.error(`MediaSoup worker died [pid:${newWorker.pid}]`);
+        log.error({ pid: newWorker.pid }, 'mediasoup worker died');
         this.restartWorker();
       });
 
@@ -261,9 +262,9 @@ class Application {
 
       this.dependencies.transportManager.router = newRouter;
 
-      console.log(`MediaSoup worker restarted successfully [pid:${newWorker.pid}]`);
+      log.info({ pid: newWorker.pid }, 'mediasoup worker restarted successfully');
     } catch (error) {
-      console.error('Failed to restart MediaSoup worker:', error);
+      log.error({ err: error.message }, 'failed to restart mediasoup worker');
       setTimeout(() => this.restartWorker(), 5000);
     }
   }
@@ -276,7 +277,7 @@ class Application {
     // Initialize streams collection
     this.dependencies.streams = new Map();
     
-    console.log('📊 Managers initialized');
+    log.info('managers initialized');
   }
 
   async initializeServices() {
@@ -290,9 +291,9 @@ class Application {
       await this.dependencies.redisMesh.connect();
       // Clear old state for this node on startup
       await this.dependencies.redisMesh.clearNodeState();
-      console.log('✅ Redis mesh state connected');
+      log.info('redis mesh state connected');
     } catch (error) {
-      console.warn('⚠️  Redis mesh state connection failed:', error.message);
+      log.warn({ err: error.message }, 'redis mesh state connection failed');
     }
     
     this.dependencies.roomManager = new RoomManager();
@@ -330,7 +331,7 @@ class Application {
       const { bindCleanup } = require('./api/admin/cleanup');
       this.dependencies.cleanup = bindCleanup(this.dependencies);
     } catch (err) {
-      console.warn('[app] cleanup helpers not available:', err.message);
+      log.warn({ err: err.message }, 'cleanup helpers not available');
     }
 
     // Coordination façade — single seam for cluster-state reads/writes.
@@ -350,14 +351,14 @@ class Application {
           redisUrl: this.config.redisUrl,
         });
         await this.dependencies.kernel.start();
-        console.log(`☸️  Cluster kernel started (nodeId=${this.config.nodeId}, topic=live-video:cluster)`);
+        log.info({ nodeId: this.config.nodeId, topic: 'live-video:cluster' }, 'cluster kernel started');
       } catch (err) {
-        console.warn('[app] cluster kernel boot failed (continuing without):', err.message);
+        log.warn({ err: err.message }, 'cluster kernel boot failed (continuing without)');
         this.dependencies.kernel = null;
       }
     }
 
-    console.log('🔧 Services initialized');
+    log.info('services initialized');
   }
 
   /**
@@ -393,15 +394,15 @@ class Application {
 
     // Handle room reclaim after node failure
     clusterAdapter.onRoomReclaimed = (roomId, metadata) => {
-      console.log(`[Reclaim] Re-creating room shell: ${roomId}`);
+      log.info({ roomId }, 'reclaim: re-creating room shell');
       const roomManager = this.dependencies.roomManager;
       if (roomManager && !roomManager.getRoom(roomId)) {
         roomManager.createRoom({ roomId, metadata: metadata || {} })
-          .catch(err => console.error(`[Reclaim] Failed to re-create room ${roomId}:`, err.message));
+          .catch(err => log.error({ roomId, err: err.message }, 'reclaim: failed to re-create room'));
       }
     };
 
-    console.log('distributed-core cluster initialized');
+    log.info('distributed-core cluster initialized');
   }
 
   /**
@@ -415,7 +416,7 @@ class Application {
         const load = metrics.nodeStats.load;
         this.dependencies.clusterAdapter.publishLoad(load);
       } catch (error) {
-        console.error('Failed to publish metrics:', error.message);
+        log.error({ err: error.message }, 'failed to publish metrics');
       }
     }, 5000);
   }
@@ -525,7 +526,7 @@ class Application {
       this.dependencies.rtmpServer.start();
     }
 
-    console.log('🌐 Mesh coordination initialized');
+    log.info('mesh coordination initialized');
   }
 
   async initializeServers() {
@@ -557,7 +558,7 @@ class Application {
     this.dependencies.nodeId = this.config.nodeId;
     
     this.servers.sfuServer = sfuApp.listen(this.config.sfuPort, () => {
-      console.log(`🚀 SFU server running on port ${this.config.sfuPort}`);
+      log.info({ port: this.config.sfuPort }, 'SFU server running');
     });
     
     // Initialize WebSocket handler
@@ -578,7 +579,7 @@ class Application {
     this.servers.chatWss = chatWsServer.attach(this.servers.sfuServer, {
       chatHub: this.dependencies.chatHub
     });
-    console.log('💬 Chat WS attached at /api/channels/:arn/chat/socket');
+    log.info({ path: '/api/channels/:arn/chat/socket' }, 'chat WebSocket attached');
 
     // Create web server only on coordinator node
     if (this.config.nodeId === 'coordinator' || flags.IS_COORDINATOR) {
@@ -606,7 +607,7 @@ class Application {
     coordinatorApp.use('/api', coordinatorApiHandler(this.dependencies.clusterCoordinator));
     
     this.servers.coordinatorServer = coordinatorApp.listen(this.config.coordinatorPort, () => {
-      console.log(`🎯 Cluster Coordinator running on port ${this.config.coordinatorPort}`);
+      log.info({ port: this.config.coordinatorPort }, 'cluster coordinator running');
     });
   }
 
@@ -641,17 +642,17 @@ class Application {
             nodeId: this.config.nodeId,
           });
           this.dependencies.recordingGc.start();
-          console.log(`🗑️  recording-gc enabled (ttl=${this.dependencies.recordingGc.ttlMs}ms)`);
+          log.info({ ttlMs: this.dependencies.recordingGc.ttlMs }, 'recording-gc enabled');
         }
 
         if (this.dependencies.meshPipeManager) {
           this.dependencies.meshPipeManager.start();
-          console.log('🔗 MeshPipeManager started');
+          log.info('MeshPipeManager started');
         }
 
         if (this.dependencies.tapManager) {
           this.dependencies.tapManager.restoreFromRedis()
-            .catch(err => console.warn('[TAP] restoreFromRedis failed:', err.message));
+            .catch(err => log.warn({ err: err.message }, 'tap restoreFromRedis failed'));
         }
 
         if (this.dependencies.qoeCollector) {
@@ -663,7 +664,7 @@ class Application {
         }
 
       } catch (error) {
-        console.warn('⚠️ Failed to register with cluster:', error.message);
+        log.warn({ err: error.message }, 'failed to register with cluster');
       }
     }
   }
@@ -718,7 +719,7 @@ class Application {
           } catch (e) {
             // Metrics are best-effort. Log once but don't crash the loop.
             if (!this._clusterMetricsWarned) {
-              console.warn('[app] cluster-metrics update failed:', e.message);
+              log.warn({ err: e.message }, 'cluster-metrics update failed');
               this._clusterMetricsWarned = true;
             }
           }
@@ -731,13 +732,13 @@ class Application {
           }
         }
       } catch (error) {
-        console.error('❌ Failed to report stats:', error.message);
+        log.error({ err: error.message }, 'failed to report stats');
       }
     }, 5000);
   }
 
   async shutdown() {
-    console.log('🛑 Shutting down application...');
+    log.info('shutting down application');
 
     // TD-20: stop peer-load gossip early so the key is gone from Redis well
     // before the lastSeen-based reaper would notice the node is down.
@@ -745,7 +746,7 @@ class Application {
       try {
         await this.dependencies.peerLoadGossip.stop();
       } catch (err) {
-        console.warn('⚠️  peerLoadGossip.stop failed:', err.message);
+        log.warn({ err: err.message }, 'peerLoadGossip.stop failed');
       }
     }
 
@@ -756,7 +757,7 @@ class Application {
     try {
       await lifecycle.gracefulShutdown(this.dependencies);
     } catch (err) {
-      console.warn('⚠️  gracefulShutdown drain step failed:', err.message);
+      log.warn({ err: err.message }, 'gracefulShutdown drain step failed');
     }
 
     // Stop distributed-core cluster (graceful leave)
@@ -764,7 +765,7 @@ class Application {
       try {
         await this.dependencies.clusterAdapter.shutdown();
       } catch (err) {
-        console.warn('clusterAdapter shutdown failed:', err.message);
+        log.warn({ err: err.message }, 'clusterAdapter shutdown failed');
       }
     }
 
@@ -775,7 +776,7 @@ class Application {
       try {
         await this.dependencies.kernel.stop();
       } catch (err) {
-        console.warn('⚠️  cluster kernel stop failed:', err.message);
+        log.warn({ err: err.message }, 'cluster kernel stop failed');
       }
     }
 
@@ -823,7 +824,7 @@ class Application {
       try {
         await this.dependencies.meshPipeManager.broadcastShutdown();
       } catch (err) {
-        console.warn('⚠️  broadcastShutdown failed:', err.message);
+        log.warn({ err: err.message }, 'broadcastShutdown failed');
       }
       this.dependencies.meshPipeManager.stop();
     }
@@ -834,7 +835,7 @@ class Application {
       try {
         await this.dependencies.redisMesh.client.del(`node:${this.config.nodeId}`);
       } catch (err) {
-        console.warn(`⚠️  Failed to delete node:${this.config.nodeId} from Redis:`, err.message);
+        log.warn({ nodeId: this.config.nodeId, err: err.message }, 'failed to delete node key from Redis');
       }
     }
 
@@ -859,7 +860,7 @@ class Application {
       await this.servers.webServer.stop();
     }
     
-    console.log('✅ Application shutdown complete');
+    log.info('application shutdown complete');
   }
 
   getDependencies() {
