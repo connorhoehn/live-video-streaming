@@ -179,7 +179,8 @@ function buildSdp({ videoConsumer, videoPort, audioConsumer, audioPort }) {
 }
 
 class HlsMuxer {
-  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, outputDir = '/tmp/hls' }) {
+  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, timedMetadataQueue = null, outputDir = '/tmp/hls' }) {
+    this.timedMetadataQueue = timedMetadataQueue;
     this.router = router;
     this.transportManager = transportManager;
     this.channelStore = channelStore;
@@ -341,11 +342,29 @@ class HlsMuxer {
           }
         });
 
+        // Optional in-band ID3 injection (hub#148) — operator opts in via
+        // HLS_INBAND_METADATA_ENABLED. Watcher attaches per-channel and runs
+        // a post-segment ffmpeg remux when entries are pending in the queue.
+        let id3Injector = null;
+        if (this.timedMetadataQueue && process.env.HLS_INBAND_METADATA_ENABLED === 'true') {
+          try {
+            const Id3SegmentInjector = require('./Id3SegmentInjector');
+            id3Injector = new Id3SegmentInjector({
+              segmentDir: dir,
+              arn,
+              queue: this.timedMetadataQueue,
+            });
+            id3Injector.start();
+          } catch (err) {
+            console.warn(`[HLS] id3 injector start failed arn=${arn}:`, err && err.message);
+          }
+        }
+
         this.sessions.set(arn, {
           dir, transports, consumers, ffmpegProc, startedAt: new Date(),
-          sdpPath, videoPort, audioPort, abr
+          sdpPath, videoPort, audioPort, abr, id3Injector,
         });
-        console.log(`[HLS] started arn=${arn} dir=${dir} video=${!!videoConsumer} audio=${!!audioConsumer} llhls=${lowLatency} abr=${abr}`);
+        console.log(`[HLS] started arn=${arn} dir=${dir} video=${!!videoConsumer} audio=${!!audioConsumer} llhls=${lowLatency} abr=${abr} id3=${id3Injector ? 'on' : 'off'}`);
         return dir;
       } catch (err) {
         // Best-effort cleanup on partial init failure.
@@ -368,6 +387,9 @@ class HlsMuxer {
     const s = this.sessions.get(arn);
     if (!s) return;
     this.sessions.delete(arn);
+    if (s.id3Injector) {
+      try { s.id3Injector.stop(); } catch (_) {}
+    }
     for (const c of s.consumers) { try { c.close(); } catch (_) {} }
     for (const t of s.transports) {
       try { this.transportManager.transports.delete(t.id); } catch (_) {}

@@ -115,9 +115,11 @@ const playlist = (deps) => async (req, res) => {
 
     // hub#141: inject any pending timed-metadata entries as DATERANGE tags.
     // For the master playlist (ABR), entries belong on per-rendition playlists,
-    // not on the master — skip injection there. (Per-rendition playlists are
-    // served by the :segment catch-all and don't pass through this handler.)
-    const injectAllowed = playlistName === 'playlist.m3u8' && deps.timedMetadataQueue;
+    // not on the master — skip injection there. When HLS_INBAND_METADATA_ENABLED
+    // is on (hub#148), the segment-injector consumes the queue at segment-write
+    // time, so DATERANGE injection here would double-serve. Skip in that mode.
+    const inbandOn = process.env.HLS_INBAND_METADATA_ENABLED === 'true';
+    const injectAllowed = playlistName === 'playlist.m3u8' && deps.timedMetadataQueue && !inbandOn;
     let outBody = body;
     if (outBody == null) {
       try { outBody = fs.readFileSync(playlistPath, 'utf8'); } catch (_) { outBody = null; }

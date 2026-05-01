@@ -87,6 +87,31 @@ class TimedMetadataQueue {
     return out;
   }
 
+  /**
+   * Drain entries that should be ATTACHED to a segment that's just been
+   * written. Different from `active()` in two ways: (a) it removes the
+   * returned entries from the queue so the segment-injector and the
+   * playlist-DATERANGE-injector don't both serve the same payload, and
+   * (b) it only returns entries within the [now-retentionMs, now] window
+   * (no future-scheduling — segments are written for "now").
+   */
+  drainForSegment(arn, now = Date.now()) {
+    const list = this._byArn.get(arn);
+    if (!list || list.length === 0) return [];
+    const survivors = [];
+    const out = [];
+    for (const e of list) {
+      if (now - e.startMs > this.retentionMs) continue; // prune stale
+      if (e.startMs <= now) {
+        out.push(e);
+      } else {
+        survivors.push(e);
+      }
+    }
+    this._byArn.set(arn, survivors);
+    return out;
+  }
+
   clear(arn) {
     if (arn) this._byArn.delete(arn);
     else this._byArn.clear();

@@ -353,18 +353,21 @@ class Application {
     }
 
     // HLS muxer — per-channel ffmpeg pipeline producing playlist.m3u8 + .ts segments.
+    // Timed-metadata queue (hub#141 strategic-refresh deliverable).
+    // Inlined into served HLS playlists as #EXT-X-DATERANGE entries, AND
+    // (hub#148, when HLS_INBAND_METADATA_ENABLED=true) consumed by the HLS
+    // segment-write hook to mux ID3 frames into the .ts segments.
+    this.dependencies.timedMetadataQueue = new TimedMetadataQueue();
+
     this.dependencies.hlsMuxer = new HlsMuxer({
       router: this.dependencies.router,
       transportManager: this.dependencies.transportManager,
       channelStore: this.dependencies.channelStore,
       roomManager: this.dependencies.roomManager,
       meshPipeManager: this.dependencies.meshPipeManager,
+      timedMetadataQueue: this.dependencies.timedMetadataQueue,
       outputDir: process.env.HLS_OUTPUT_DIR || '/tmp/hls'
     });
-
-    // Timed-metadata queue (hub#141 strategic-refresh deliverable).
-    // Inlined into served HLS playlists as #EXT-X-DATERANGE entries.
-    this.dependencies.timedMetadataQueue = new TimedMetadataQueue();
 
     // Recording manager — per-channel ffmpeg writing fragmented MP4 to disk (and S3 on stop).
     this.dependencies.recordingDir = process.env.RECORDING_OUTPUT_DIR || '/tmp/recordings';
