@@ -1,3 +1,5 @@
+const log = require('../../log').child({ subsystem: 'api-transports' });
+
 module.exports = (dependencies) => {
   return async (req, res) => {
     try {
@@ -16,13 +18,13 @@ module.exports = (dependencies) => {
       return res.status(404).json({ error: 'Transport not found' });
     }
     
-    console.log(`🔐 [TRANSPORT CONNECT] Connecting transport ${transportId}`);
-    console.log('🔐 [TRANSPORT CONNECT] DTLS parameters:', dtlsParameters);
+    log.info({ transportId }, 'connecting transport');
+    log.debug({ dtlsParameters }, 'DTLS parameters');
     await transportManager.connectTransport(transportId, dtlsParameters);
     
     res.json({ success: true });
   } catch (error) {
-    console.error('Error connecting transport:', error);
+    log.error({ err: error.message }, 'error connecting transport');
     res.status(500).json({ error: error.message });
   }
   };

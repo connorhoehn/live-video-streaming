@@ -1,3 +1,5 @@
+const log = require('../../log').child({ subsystem: 'api-transports' });
+
 module.exports = (dependencies) => {
   return async (req, res) => {
     try {
@@ -8,7 +10,7 @@ module.exports = (dependencies) => {
         return res.status(400).json({ error: 'Missing kind or rtpParameters' });
       }
 
-      console.log(`📤 [PRODUCE] Creating producer for ${kind} on transport ${transportId}`);
+      log.info({ kind, transportId }, 'creating producer');
       const producer = await transportManager.createProducer(transportId, { kind, rtpParameters });
 
       if (roomId && participantId) {
@@ -22,17 +24,17 @@ module.exports = (dependencies) => {
               producer: live,
               roomId,
               participantId
-            }).catch(err => console.error(`[MESH] Fan-out failed for ${producer.id}:`, err.message));
+            }).catch(err => log.error({ producerId: producer.id, err: err.message }, 'mesh fan-out failed'));
           }
         } else {
-          console.log(`❌ [PRODUCE] Room ${roomId} not found`);
+          log.warn({ roomId }, 'room not found');
         }
       }
 
-      console.log(`📤 Producer created: ${producer.id}`);
+      log.info({ producerId: producer.id }, 'producer created');
       res.status(200).json({ id: producer.id });
     } catch (error) {
-      console.error('Error creating producer:', error);
+      log.error({ err: error.message }, 'error creating producer');
       res.status(500).json({ error: error.message });
     }
   };

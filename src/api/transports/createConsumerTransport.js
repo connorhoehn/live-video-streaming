@@ -1,3 +1,5 @@
+const log = require('../../log').child({ subsystem: 'api-transports' });
+
 module.exports = (dependencies) => {
   return async (req, res) => {
     try {
@@ -27,7 +29,7 @@ module.exports = (dependencies) => {
       roomManager.addTransportToParticipant(roomId, participantId, transportData.id, 'consumer');
     }
     
-    console.log(`🚛 [TRANSPORT] Created consumer transport: ${transportData.id}`);
+    log.info({ transportId: transportData.id }, 'created consumer transport');
     
     res.json({
       id: transportData.id,
@@ -36,7 +38,7 @@ module.exports = (dependencies) => {
       dtlsParameters: transportData.dtlsParameters
     });
   } catch (error) {
-    console.error('Error creating consumer transport:', error);
+    log.error({ err: error.message }, 'error creating consumer transport');
     res.status(500).json({ error: error.message });
   }
   };

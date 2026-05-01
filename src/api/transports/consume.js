@@ -1,3 +1,5 @@
+const log = require('../../log').child({ subsystem: 'api-transports' });
+
 module.exports = (dependencies) => {
   return async (req, res) => {
     try {
@@ -48,7 +50,7 @@ module.exports = (dependencies) => {
         }
       }
 
-      console.log(`📥 [CONSUME] Consumer created: ${consumer.id} (for producer ${actualProducer.id})`);
+      log.info({ consumerId: consumer.id, producerId: actualProducer.id }, 'consumer created');
 
       res.status(200).json({
         id: consumer.id,
@@ -59,7 +61,7 @@ module.exports = (dependencies) => {
         producerPaused: consumer.producerPaused
       });
     } catch (error) {
-      console.error('❌ Error creating consumer:', error);
+      log.error({ err: error.message }, 'error creating consumer');
       res.status(500).json({ error: error.message });
     }
   };

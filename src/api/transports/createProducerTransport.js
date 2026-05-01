@@ -1,3 +1,5 @@
+const log = require('../../log').child({ subsystem: 'api-transports' });
+
 // Create producer transport endpoint
 module.exports = ({ transportManager, roomManager }) => async (req, res) => {
   try {
@@ -26,7 +28,7 @@ module.exports = ({ transportManager, roomManager }) => async (req, res) => {
       roomManager.addTransportToParticipant(roomId, participantId, transportData.id, 'producer');
     }
     
-    console.log(`🚛 [TRANSPORT] Created producer transport: ${transportData.id}`);
+    log.info({ transportId: transportData.id }, 'created producer transport');
     
     res.json({
       id: transportData.id,
@@ -35,7 +37,7 @@ module.exports = ({ transportManager, roomManager }) => async (req, res) => {
       dtlsParameters: transportData.dtlsParameters
     });
   } catch (error) {
-    console.error('Error creating producer transport:', error);
+    log.error({ err: error.message }, 'error creating producer transport');
     res.status(500).json({ error: error.message });
   }
 };
