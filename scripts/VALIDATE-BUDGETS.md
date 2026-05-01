@@ -29,6 +29,24 @@ improvements.
 status` wait — leave at 300s indefinitely; the cap is "did it
 finish at all", not an SLO target.
 
+## validate-inband-metadata.sh — server-side proof that hub#148's ID3 remux works
+
+POSTs a known payload to `/api/channels/<arn>/timed-metadata`, waits for
+the next .ts segment, and asserts via ffprobe + binary grep that the
+payload bytes landed in a data stream of the segment. Server-side only —
+does NOT exercise an actual `@amazon-ivs/player` (that wants a browser).
+If this passes but VNL's AdOverlay doesn't fire, the gap is on the player
+side (likely ID3-on-private-PID semantics); if this fails, the encoder
+recipe in `src/hls/Id3SegmentInjector.js` needs ffmpeg-arg tweaks.
+
+| Phase     | Outcome                              | Why |
+|-----------|---------------------------------------|-----|
+| current   | **PASSES iff** the encoder actually mux'es ID3 onto the segment data stream. Requires `HLS_INBAND_METADATA_ENABLED=true`. | Filed under hub#153 follow-up to #148. |
+| follow-up | A second smoke against a real IVS Player to confirm `TEXT_METADATA_CUE` fires (hub#153 acceptance §5). |
+
+Env: `PAYLOAD` (default `validate-inband-<random>`), `SEG_WAIT_SECS`
+(default 20), `PUBLISH_SECS` (default 60).
+
 ## validate-sustained-load.sh — capacity-discovery soak
 
 Spawns N publishers × M viewers, soaks DURATION_SEC, reads
