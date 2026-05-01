@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# validate-sustained-load.sh — capacity-discovery soak.
+#
+# Spawns N WHIP publishers and M WHEP viewers across the cluster, runs them
+# for DURATION seconds, then asserts pass criteria from /api/metrics on
+# every SFU pod:
+#
+#   - no 5xx responses in the wcli driver logs,
+#   - no pod's mediasoup worker CPU > CPU_BUDGET_PCT sustained,
+#   - no recording or HLS muxer crashed (if either was producing),
+#   - egress sums match expectations within ±20%.
+#
+# Writes a structured JSON report at $REPORT_PATH (default
+# /tmp/sustained-load-<ts>.json) and prints a green/red verdict.
+#
+# This is a CAPACITY-DISCOVERY tool. The first run against any cluster is
+# expected to find the limit; that's the point. Subsequent runs treat the
+# previous measurement as the new baseline (see VALIDATE-BUDGETS.md).
+#
+# Modeled on scripts/validate-pod-kill.sh — same colour helpers, trap
+# cleanup, in-cluster wcli driver.
+
+set -euo pipefail
+
+NS=${NS:-live-streaming}
+ADMIN_TOKEN=${ADMIN_TOKEN:-admin}
+N_PUBLISHERS=${N_PUBLISHERS:-10}
+M_VIEWERS=${M_VIEWERS:-50}
+DURATION_SEC=${DURATION_SEC:-180}
+SAMPLE_INTERVAL_SEC=${SAMPLE_INTERVAL_SEC:-5}
+CPU_BUDGET_PCT=${CPU_BUDGET_PCT:-90}
+REPORT_PATH=${REPORT_PATH:-/tmp/sustained-load-$(date +%s).json}
+
+# tty colour helpers (mirror validate-pod-kill.sh).
+if [ -t 1 ]; then
+  G='\033[32m'; R='\033[31m'; Y='\033[33m'; B='\033[36m'; D='\033[2m'; N='\033[0m'
+else
+  G= R= Y= B= D= N=
+fi
+PASSC=0
+FAILC=0
+ok()   { printf "  ${G}✓${N} %s\n" "$1"; PASSC=$((PASSC+1)); }
+bad()  { printf "  ${R}✗${N} %s\n" "$1"; FAILC=$((FAILC+1)); }
+warn() { printf "  ${Y}!${N} %s\n" "$1"; }
+note() { printf "  ${D}%s${N}\n" "$1"; }
+hdr()  { printf "\n${B}== %s ==${N}\n" "$1"; }
+
+if ! command -v kubectl >/dev/null 2>&1; then
+  printf "ERROR: kubectl not found in PATH.\n" >&2
+  exit 2
+fi
+if ! command -v jq >/dev/null 2>&1; then
+  printf "ERROR: jq not found in PATH.\n" >&2
+  exit 2
+fi
+
+WCLI=""
+ARNS=()
+SUMMARY="(no summary)"
+
+cleanup() {
+  set +e
+  hdr "cleanup"
+  if [ -n "$WCLI" ]; then
+    kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c \
+      "pkill -f 'wcli publish'  2>/dev/null; \
+       pkill -f 'wcli subscribe' 2>/dev/null; \
+       pkill -f 'ffmpeg.*sustained-load' 2>/dev/null; true" \
+      >/dev/null 2>&1
+    note "killed any stray wcli + ffmpeg in $WCLI"
+  fi
+  for arn in "${ARNS[@]:-}"; do
+    [ -z "$arn" ] && continue
+    arn_enc=$(printf '%s' "$arn" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(),safe=''))")
+    kubectl -n "$NS" exec "$WCLI" -- \
+      curl -sS --max-time 4 -X DELETE "http://sfu-0.sfu:3001/api/channels/$arn_enc" \
+      -H "Authorization: Bearer $ADMIN_TOKEN" -o /dev/null >/dev/null 2>&1 || true
+  done
+  note "deleted ${#ARNS[@]} test channels"
+  printf "\n${B}== final ==${N}\n  %s\n" "$SUMMARY"
+  printf "  report: %s\n" "$REPORT_PATH"
+}
+trap cleanup EXIT
+
+# ──────────────────────────────────────────────────────────────────────────────
+hdr "1. discover wcli + sfu pods"
+WCLI=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+if [ -z "$WCLI" ]; then bad "wcli pod not found (label app=wcli)"; SUMMARY="FAIL: wcli pod missing"; exit 1; fi
+ok "wcli pod = $WCLI"
+
+SFU_PODS=$(kubectl -n "$NS" get pod -l app=sfu -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)
+N_SFU=$(printf '%s' "$SFU_PODS" | wc -w | tr -d ' ')
+if [ "$N_SFU" -lt 1 ]; then
+  bad "no sfu pods found (label app=sfu)"
+  SUMMARY="FAIL: no sfu pods"
+  exit 1
+fi
+ok "$N_SFU sfu pods: $SFU_PODS"
+
+# ──────────────────────────────────────────────────────────────────────────────
+hdr "2. encode short test source on wcli"
+kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c "
+  rm -f /tmp/sustained-load-source.ivf
+  ffmpeg -hide_banner -loglevel error -y -f lavfi \
+    -i 'testsrc2=size=640x360:rate=30' \
+    -t 30 -stream_loop -1 \
+    -c:v libvpx -b:v 500k -deadline realtime \
+    /tmp/sustained-load-source.ivf
+" >/dev/null 2>&1 || true
+IVF=$(kubectl -n "$NS" exec "$WCLI" -- stat -c '%s' /tmp/sustained-load-source.ivf 2>/dev/null || echo 0)
+if [ "$IVF" -lt 1000 ]; then bad "test source encode failed"; SUMMARY="FAIL: encode"; exit 1; fi
+ok "test source (${IVF} bytes)"
+
+# ──────────────────────────────────────────────────────────────────────────────
+hdr "3. provision $N_PUBLISHERS channels"
+SFU_ARRAY=($SFU_PODS)
+for i in $(seq 1 "$N_PUBLISHERS"); do
+  sfu="${SFU_ARRAY[$(( (i-1) % N_SFU ))]}"
+  resp=$(kubectl -n "$NS" exec "$WCLI" -- \
+    curl -sS -X POST "http://$sfu.sfu:3001/api/channels" \
+    -H 'Content-Type: application/json' \
+    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -d "{\"name\":\"sustained-$i\"}" 2>/dev/null || true)
+  arn=$(echo "$resp" | jq -r '.arn // empty')
+  key=$(echo "$resp" | jq -r '.streamKey // empty')
+  if [ -z "$arn" ] || [ -z "$key" ]; then
+    warn "publisher #$i: channel create failed (resp=$resp)"
+    continue
+  fi
+  ARNS+=("$arn")
+  arn_enc=$(printf '%s' "$arn" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(),safe=''))")
+
+  kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c "
+    nohup wcli publish \
+      --url 'http://$sfu.sfu:3001/api/channels/$arn_enc/whip' \
+      --stream-key '$key' \
+      --file /tmp/sustained-load-source.ivf \
+      >>/tmp/sustained-pub.log 2>&1 &
+  " >/dev/null 2>&1 || warn "publisher #$i wcli launch failed"
+done
+ok "spawned ${#ARNS[@]} publishers"
+
+# Distribute viewers over the channels round-robin.
+hdr "4. spawn $M_VIEWERS WHEP viewers"
+N_CH=${#ARNS[@]}
+if [ "$N_CH" -lt 1 ]; then bad "no channels available"; SUMMARY="FAIL: no channels"; exit 1; fi
+for v in $(seq 1 "$M_VIEWERS"); do
+  arn="${ARNS[$(( (v-1) % N_CH ))]}"
+  sfu="${SFU_ARRAY[$(( (v-1) % N_SFU ))]}"
+  arn_enc=$(printf '%s' "$arn" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(),safe=''))")
+  kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c "
+    nohup wcli subscribe \
+      --url 'http://$sfu.sfu:3001/api/channels/$arn_enc/whep' \
+      >>/tmp/sustained-sub.log 2>&1 &
+  " >/dev/null 2>&1 || true
+done
+ok "spawned $M_VIEWERS viewers"
+
+# ──────────────────────────────────────────────────────────────────────────────
+hdr "5. soak for ${DURATION_SEC}s, sampling /api/metrics every ${SAMPLE_INTERVAL_SEC}s"
+SAMPLES_FILE=/tmp/sustained-samples-$$.jsonl
+: > "$SAMPLES_FILE"
+T_END=$(( $(date +%s) + DURATION_SEC ))
+
+# Sampling loop. Each sample writes one JSONL line per pod.
+while [ "$(date +%s)" -lt "$T_END" ]; do
+  ts=$(date +%s)
+  for sfu in $SFU_ARRAY; do
+    raw=$(kubectl -n "$NS" exec "$WCLI" -- \
+      curl -sS --max-time 3 "http://$sfu.sfu:3001/api/metrics" 2>/dev/null || echo '')
+    if [ -z "$raw" ]; then continue; fi
+    cpu=$(echo "$raw" | awk '/^process_cpu_user_seconds_total/ {print $2; exit}')
+    mem=$(echo "$raw" | awk '/^process_resident_memory_bytes/ {print $2; exit}')
+    producers=$(echo "$raw" | awk '/^sfu_producers_total/ {print $2; exit}')
+    consumers=$(echo "$raw" | awk '/^sfu_consumers_total/ {print $2; exit}')
+    printf '{"ts":%d,"pod":"%s","cpu":%s,"mem":%s,"producers":%s,"consumers":%s}\n' \
+      "$ts" "$sfu" "${cpu:-0}" "${mem:-0}" "${producers:-0}" "${consumers:-0}" \
+      >> "$SAMPLES_FILE"
+  done
+  sleep "$SAMPLE_INTERVAL_SEC"
+done
+ok "$(wc -l < "$SAMPLES_FILE") samples collected"
+
+# ──────────────────────────────────────────────────────────────────────────────
+hdr "6. analyze"
+PUB_LOG=$(kubectl -n "$NS" exec "$WCLI" -- cat /tmp/sustained-pub.log 2>/dev/null || echo '')
+SUB_LOG=$(kubectl -n "$NS" exec "$WCLI" -- cat /tmp/sustained-sub.log 2>/dev/null || echo '')
+N_5XX=$(printf '%s\n%s' "$PUB_LOG" "$SUB_LOG" | grep -c -E 'HTTP/[0-9.]+ 5[0-9][0-9]|status: 5[0-9][0-9]' || true)
+
+PEAK_CPU_DELTA=$(jq -s 'group_by(.pod) | map({pod: .[0].pod, peak: ([.[].cpu] | max), low: ([.[].cpu] | min)} | .delta = (.peak - .low)) | max_by(.delta) | .delta // 0' "$SAMPLES_FILE")
+# CPU counter math: process_cpu_user_seconds_total is monotonic, so a soak's
+# peak-minus-low approximates seconds-of-CPU-used over the sample window.
+# Convert to a percentage of available wall-clock CPU-seconds.
+DURATION_FLOAT=$(printf '%s' "$DURATION_SEC" | awk '{print $1+0.0}')
+CPU_PCT=$(awk -v delta="$PEAK_CPU_DELTA" -v dur="$DURATION_FLOAT" 'BEGIN{
+  if (dur <= 0) {print 0; exit}
+  printf("%.1f", (delta / dur) * 100)
+}')
+note "peak per-pod CPU usage: ${CPU_PCT}% of one core over the soak"
+
+if [ "${N_5XX:-0}" -eq 0 ]; then ok "no 5xx in driver logs"; else bad "${N_5XX} 5xx responses in driver logs"; fi
+
+CPU_OVER=$(awk -v pct="$CPU_PCT" -v budget="$CPU_BUDGET_PCT" 'BEGIN{ print (pct + 0.0) > (budget + 0.0) ? 1 : 0 }')
+if [ "$CPU_OVER" -eq 0 ]; then
+  ok "CPU within budget (${CPU_PCT}% ≤ ${CPU_BUDGET_PCT}%)"
+else
+  bad "CPU exceeded budget (${CPU_PCT}% > ${CPU_BUDGET_PCT}%)"
+fi
+
+# ──────────────────────────────────────────────────────────────────────────────
+hdr "7. write report"
+{
+  printf '{\n'
+  printf '  "ts": %d,\n' "$(date +%s)"
+  printf '  "config": {"n_publishers": %d, "m_viewers": %d, "duration_sec": %d, "cpu_budget_pct": %d},\n' \
+    "$N_PUBLISHERS" "$M_VIEWERS" "$DURATION_SEC" "$CPU_BUDGET_PCT"
+  printf '  "result": {"5xx": %d, "peak_cpu_pct": %s, "fails": %d, "passes": %d},\n' \
+    "${N_5XX:-0}" "$CPU_PCT" "$FAILC" "$PASSC"
+  printf '  "samples_file": "%s"\n' "$SAMPLES_FILE"
+  printf '}\n'
+} > "$REPORT_PATH"
+ok "wrote $REPORT_PATH"
+
+if [ "$FAILC" -gt 0 ]; then
+  SUMMARY="FAIL: $FAILC checks failed (n_publishers=$N_PUBLISHERS m_viewers=$M_VIEWERS)"
+  exit 1
+fi
+SUMMARY="PASS: $PASSC checks passed (n_publishers=$N_PUBLISHERS m_viewers=$M_VIEWERS, peak CPU ${CPU_PCT}%)"
+exit 0

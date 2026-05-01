@@ -29,6 +29,24 @@ improvements.
 status` wait — leave at 300s indefinitely; the cap is "did it
 finish at all", not an SLO target.
 
+## validate-sustained-load.sh — capacity-discovery soak
+
+Spawns N publishers × M viewers, soaks DURATION_SEC, reads
+`/api/metrics` every SAMPLE_INTERVAL_SEC, fails on (a) any 5xx in
+the wcli driver logs or (b) per-pod CPU > CPU_BUDGET_PCT.
+
+Capacity-discovery: the FIRST run against any cluster is expected
+to find the limit. Treat the first measurement as the new baseline
+for that cluster.
+
+| Phase     | Default knobs                                    | Why |
+|-----------|---------------------------------------------------|-----|
+| current   | N_PUBLISHERS=10, M_VIEWERS=50, DURATION_SEC=180, CPU_BUDGET_PCT=90 | Starts modest. Tilt-on-laptop should pass; bare-metal can rerun with N=50, M=500 to find the real ceiling. |
+| post-baseline | use the prior run's measurements as the new defaults. Once published, regressions trigger a CI red. | This script is the "what can the cluster carry?" forcing function called out in handoff#56. |
+
+`REPORT_PATH` (default `/tmp/sustained-load-<ts>.json`) holds the
+structured result for diff'ing run-over-run.
+
 ## validate-scale-up.sh — placement of new channels after scale-up
 
 | Phase     | Assertion                                            | Measured / Why |
