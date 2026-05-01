@@ -1,4 +1,6 @@
 // Room-related WebSocket events
+const log = require('../../log').child({ subsystem: 'websocket-room' });
+
 module.exports = (roomManager, routerManager, router, nodeId) => {
   return {
     'join-room': async (socket, { roomId, participantId, displayName }) => {
@@ -11,7 +13,7 @@ module.exports = (roomManager, routerManager, router, nodeId) => {
             roomId: roomId,
             metadata: { name: roomId } 
           });
-          console.log(`🏠 Room ${roomId} created by ${participantId}`);
+          log.info({ roomId, participantId }, 'room created');
         }
         
         // Add participant to room
@@ -47,7 +49,7 @@ module.exports = (roomManager, routerManager, router, nodeId) => {
         });
         
       } catch (error) {
-        console.error(`❌ Error joining room:`, error);
+        log.error({ err: error.message }, 'error joining room');
         socket.emit('error', { message: error.message });
       }
     },
@@ -63,9 +65,9 @@ module.exports = (roomManager, routerManager, router, nodeId) => {
           participantId
         });
         
-        console.log(`👋 Participant ${participantId} left room ${roomId}`);
+        log.info({ participantId, roomId }, 'participant left room');
       } catch (error) {
-        console.error(`❌ Error leaving room:`, error);
+        log.error({ err: error.message }, 'error leaving room');
       }
     },
 
@@ -77,7 +79,7 @@ module.exports = (roomManager, routerManager, router, nodeId) => {
           participants
         });
       } catch (error) {
-        console.error(`❌ Error getting room participants:`, error);
+        log.error({ err: error.message }, 'error getting room participants');
         socket.emit('error', { message: error.message });
       }
     },
@@ -96,7 +98,7 @@ module.exports = (roomManager, routerManager, router, nodeId) => {
           });
         }
       } catch (error) {
-        console.error(`❌ Error sending room message:`, error);
+        log.error({ err: error.message }, 'error sending room message');
         socket.emit('error', { message: error.message });
       }
     },
@@ -112,7 +114,7 @@ module.exports = (roomManager, routerManager, router, nodeId) => {
           metadata
         });
       } catch (error) {
-        console.error(`❌ Error updating participant metadata:`, error);
+        log.error({ err: error.message }, 'error updating participant metadata');
         socket.emit('error', { message: error.message });
       }
     },
@@ -135,7 +137,7 @@ module.exports = (roomManager, routerManager, router, nodeId) => {
           });
         }
       } catch (error) {
-        console.error(`❌ Error getting room info:`, error);
+        log.error({ err: error.message }, 'error getting room info');
         socket.emit('error', { message: error.message });
       }
     },

@@ -1,4 +1,5 @@
 // WebRTC-related WebSocket events
+const log = require('../../log').child({ subsystem: 'websocket-webrtc' });
 
 module.exports = (transportManager, roomManager, routerManager, router, peerManager, dependencies) => {
   return {
@@ -21,7 +22,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
         
         callback({ rtpCapabilities });
       } catch (error) {
-        console.error(`❌ Error getting router capabilities:`, error);
+        log.error({ err: error.message }, 'error getting router capabilities');
         callback({ error: error.message });
       }
     },
@@ -48,19 +49,18 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           dtlsParameters: transport.dtlsParameters
         });
       } catch (error) {
-        console.error(`❌ Error creating ${type} transport:`, error);
+        log.error({ type, err: error.message }, 'error creating transport');
         callback({ error: error.message });
       }
     },
 
     'connect-transport': async (socket, { transportId, dtlsParameters }, callback) => {
       try {
-        console.log('🔗 [TRANSPORT] Connecting transport:', transportId);
-        console.log('🔗 [TRANSPORT] DTLS parameters:', dtlsParameters);
+        log.info({ transportId, dtlsParameters }, 'connecting transport');
         await transportManager.connectTransport(transportId, dtlsParameters);
         callback({ success: true });
       } catch (error) {
-        console.error(`❌ Error connecting transport:`, error);
+        log.error({ err: error.message }, 'error connecting transport');
         callback({ error: error.message });
       }
     },
@@ -89,13 +89,13 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
               producer: live,
               roomId,
               participantId
-            }).catch(err => console.error(`[MESH] Fan-out failed for ${producer.id}:`, err.message));
+            }).catch(err => log.error({ producerId: producer.id, err: err.message }, 'mesh fan-out failed'));
           }
         }
         
         callback({ id: producer.id });
       } catch (error) {
-        console.error(`❌ Error producing:`, error);
+        log.error({ err: error.message }, 'error producing');
         callback({ error: error.message });
       }
     },
@@ -132,7 +132,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           producerPaused: consumer.producerPaused
         });
       } catch (error) {
-        console.error(`❌ Error consuming:`, error);
+        log.error({ err: error.message }, 'error consuming');
         callback({ error: error.message });
       }
     },
@@ -141,7 +141,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
       try {
         // Handle case where data might be undefined
         if (!data) {
-          console.warn('⚠️ get-producers called without data');
+          log.warn('get-producers called without data');
           socket.emit('producers', { roomId: null, producers: [] });
           return;
         }
@@ -149,7 +149,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
         const { roomId, participantId } = data;
         
         if (!roomId) {
-          console.warn('⚠️ get-producers called without roomId');
+          log.warn('get-producers called without roomId');
           socket.emit('producers', { roomId: null, producers: [] });
           return;
         }
@@ -167,7 +167,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           }))
         });
       } catch (error) {
-        console.error(`❌ Error getting producers:`, error);
+        log.error({ err: error.message }, 'error getting producers');
         socket.emit('error', { message: error.message });
       }
     },
@@ -182,7 +182,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           callback({ error: 'Producer not found' });
         }
       } catch (error) {
-        console.error(`❌ Error getting producer stats:`, error);
+        log.error({ err: error.message }, 'error getting producer stats');
         callback({ error: error.message });
       }
     },
@@ -197,7 +197,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           callback({ error: 'Consumer not found' });
         }
       } catch (error) {
-        console.error(`❌ Error getting consumer stats:`, error);
+        log.error({ err: error.message }, 'error getting consumer stats');
         callback({ error: error.message });
       }
     },
@@ -212,7 +212,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           callback({ error: 'Producer not found' });
         }
       } catch (error) {
-        console.error(`❌ Error pausing producer:`, error);
+        log.error({ err: error.message }, 'error pausing producer');
         callback({ error: error.message });
       }
     },
@@ -227,7 +227,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           callback({ error: 'Producer not found' });
         }
       } catch (error) {
-        console.error(`❌ Error resuming producer:`, error);
+        log.error({ err: error.message }, 'error resuming producer');
         callback({ error: error.message });
       }
     },
@@ -242,7 +242,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           callback({ error: 'Consumer not found' });
         }
       } catch (error) {
-        console.error(`❌ Error pausing consumer:`, error);
+        log.error({ err: error.message }, 'error pausing consumer');
         callback({ error: error.message });
       }
     },
@@ -257,7 +257,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           callback({ error: 'Consumer not found' });
         }
       } catch (error) {
-        console.error(`❌ Error resuming consumer:`, error);
+        log.error({ err: error.message }, 'error resuming consumer');
         callback({ error: error.message });
       }
     }

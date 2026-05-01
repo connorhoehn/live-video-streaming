@@ -2,6 +2,7 @@ const socketIo = require('socket.io');
 const roomEvents = require('./events/roomEvents');
 const webrtcEvents = require('./events/webrtcEvents');
 const { makeHttpRequest } = require('../utils/http');
+const log = require('../log').child({ subsystem: 'websocket' });
 
 class WebSocketHandler {
   constructor(server, dependencies) {
@@ -53,13 +54,13 @@ class WebSocketHandler {
     // Setup event handlers
     this.setupEventHandlers();
     
-    console.log('🔌 WebSocket server initialized');
+    log.info('WebSocket server initialized');
     return this.io;
   }
 
   setupEventHandlers() {
     this.io.on('connection', (socket) => {
-      console.log(`🔌 Client connected: ${socket.id}`);
+      log.info({ socketId: socket.id }, 'client connected');
       
       // Add to peer manager
       this.peerManager.addConnection(socket.id, {
@@ -126,7 +127,7 @@ class WebSocketHandler {
 
       // Handle disconnection
       socket.on('disconnect', () => {
-        console.log(`🔌 Client disconnected: ${socket.id}`);
+        log.info({ socketId: socket.id }, 'client disconnected');
         if (this.streamEventsHub) {
           this.streamEventsHub.unsubscribeAll(socket);
         }
@@ -135,7 +136,7 @@ class WebSocketHandler {
 
       // Handle errors
       socket.on('error', (error) => {
-        console.error(`🔌 Socket error for ${socket.id}:`, error);
+        log.error({ socketId: socket.id, err: error.message }, 'socket error');
       });
     });
   }
@@ -154,7 +155,7 @@ class WebSocketHandler {
             handler(socket, data);
           }
         } catch (error) {
-          console.error(`❌ Error handling ${event}:`, error);
+          log.error({ event, err: error.message }, 'error handling event');
           if (callback) {
             callback({ error: error.message });
           } else {
@@ -191,7 +192,7 @@ class WebSocketHandler {
 
       // Clean up cross-node pipe resources asynchronously
       this.cleanupCrossNodePipes(socket.id).catch(error => {
-        console.error(`❌ [DISCONNECT] Cross-node pipe cleanup failed for ${socket.id}:`, error);
+        log.error({ socketId: socket.id, err: error.message }, 'disconnect: cross-node pipe cleanup failed');
       });
     }
 
@@ -229,7 +230,7 @@ class WebSocketHandler {
         return;
       }
 
-      console.log(`🧹 [DISCONNECT] Cleaning up ${participantPipes.length} cross-node pipe(s) for participant ${participantId}`);
+      log.info({ participantId, count: participantPipes.length }, 'disconnect: cleaning up cross-node pipes');
 
       // Get active nodes so we can resolve target node host/port
       const activeNodes = await redisMesh.getActiveNodes();
@@ -240,7 +241,7 @@ class WebSocketHandler {
           // 1. Notify the target node to clean up its local room state
           const targetNode = nodeMap.get(pipeInfo.targetNode);
           if (targetNode) {
-            console.log(`🧹 [DISCONNECT] Notifying node ${pipeInfo.targetNode} to clean up piped producer (originalProducerId: ${pipeInfo.originalProducerId})`);
+            log.info({ targetNode: pipeInfo.targetNode, originalProducerId: pipeInfo.originalProducerId }, 'disconnect: notifying node to clean up piped producer');
             try {
               await makeHttpRequest({
                 hostname: targetNode.host,
@@ -254,10 +255,10 @@ class WebSocketHandler {
                 roomId: pipeInfo.roomId
               });
             } catch (httpError) {
-              console.error(`❌ [DISCONNECT] Failed to notify node ${pipeInfo.targetNode}:`, httpError.message);
+              log.error({ targetNode: pipeInfo.targetNode, err: httpError.message }, 'disconnect: failed to notify node');
             }
           } else {
-            console.warn(`⚠️  [DISCONNECT] Target node ${pipeInfo.targetNode} not found in active nodes, skipping HTTP cleanup`);
+            log.warn({ targetNode: pipeInfo.targetNode }, 'disconnect: target node not found, skipping HTTP cleanup');
           }
 
           // 2. Clean up the Redis pipe producer key
@@ -276,17 +277,17 @@ class WebSocketHandler {
               // mediasoup doesn't expose a direct getConsumer-by-id on transports,
               // but the consumer auto-closes when its producer closes (which already
               // happened above in cleanupPeerResources). Log for traceability.
-              console.log(`🧹 [DISCONNECT] Source pipe transport ${pipeInfo.transportId} pipe consumer ${pipeInfo.pipeProducerId} will auto-close (producer gone)`);
+              log.info({ transportId: pipeInfo.transportId, pipeProducerId: pipeInfo.pipeProducerId }, 'disconnect: pipe consumer will auto-close');
             }
           }
         } catch (pipeError) {
-          console.error(`❌ [DISCONNECT] Failed to clean up pipe for originalProducerId ${pipeInfo.originalProducerId}:`, pipeError.message);
+          log.error({ originalProducerId: pipeInfo.originalProducerId, err: pipeError.message }, 'disconnect: failed to clean up pipe');
         }
       }
 
-      console.log(`🧹 [DISCONNECT] Cross-node pipe cleanup complete for participant ${participantId}`);
+      log.info({ participantId }, 'disconnect: cross-node pipe cleanup complete');
     } catch (error) {
-      console.error(`❌ [DISCONNECT] Cross-node pipe cleanup error:`, error);
+      log.error({ err: error.message }, 'disconnect: cross-node pipe cleanup error');
     }
   }
 
