@@ -256,3 +256,7 @@ local/
 *.tar.gz
 *.rar
 *.7z
+
+# agent-hub shard transients
+.agent-hub/*.db-wal
+.agent-hub/*.db-shm
