@@ -64,6 +64,10 @@ function buildCoordination(deps) {
   // — adapter code lives here, not in callers.
 
   async function getMembers() {
+    // Prefer ClusterAdapter (distributed-core) when available
+    if (deps._clusterAdapter && deps._clusterAdapter._started) {
+      return deps._clusterAdapter.getAliveNodes();
+    }
     if (!deps.redisMesh || !deps.redisMesh.connected) return [];
     return deps.redisMesh.getActiveNodes();
   }

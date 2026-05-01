@@ -2,16 +2,33 @@ module.exports = (dependencies) => {
   return async (req, res) => {
     try {
       const { roomId, participantId, metadata } = req.body;
-      const { roomManager, routerManager, router } = dependencies;
-      
+      const { roomManager, routerManager, router, clusterAdapter } = dependencies;
+
       if (!roomId) {
         return res.status(400).json({ error: 'roomId is required' });
       }
-    
+
     if (!participantId) {
       return res.status(400).json({ error: 'participantId is required' });
     }
-    
+
+    // If distributed-core is active, check if this node owns the room
+    if (clusterAdapter) {
+      const isLocal = clusterAdapter.roomScope.isLocal(roomId);
+      if (!isLocal) {
+        const target = await clusterAdapter.roomScope.route(roomId);
+        if (target && !target.isLocal) {
+          return res.status(307).json({
+            redirect: true,
+            nodeId: target.nodeId,
+            host: target.address || 'localhost',
+            port: target.port,
+            roomId,
+          });
+        }
+      }
+    }
+
     const room = roomManager.getRoom(roomId);
     if (!room) {
       return res.status(404).json({ error: 'Room not found' });

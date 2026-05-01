@@ -2,18 +2,29 @@ module.exports = (dependencies) => {
   return async (req, res) => {
     try {
       const { metadata, settings } = req.body;
-      const { roomManager, router } = dependencies;
-    
+      const { roomManager, router, clusterAdapter } = dependencies;
+
     const room = await roomManager.createRoom({
       metadata,
       settings,
       ...req.body
     });
-    
+
     // Assign router to room
     const routerId = router.id;
     await roomManager.setRoomRouter(room.id, routerId);
-    
+
+    // Register room ownership in distributed-core if available
+    if (clusterAdapter) {
+      try {
+        await clusterAdapter.roomScope.claim(room.id, {
+          metadata: { routerId, createdAt: Date.now(), ...metadata }
+        });
+      } catch (claimError) {
+        console.warn(`[createRoom] Could not claim room in cluster: ${claimError.message}`);
+      }
+    }
+
     console.log(`🏠 Room created: ${room.id}`);
     
     res.status(201).json({

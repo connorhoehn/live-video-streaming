@@ -83,5 +83,15 @@
     "heartbeatInterval": 10000,
     "nodeTimeout": 60000,
     "maxLogEntries": 50
+  },
+  "cluster": {
+    "redisUrl": "redis://localhost:6377",
+    "baseClusterPort": 4100,
+    "seedNodes": ["localhost:4101", "localhost:4102", "localhost:4103"],
+    "failureDetection": {
+      "heartbeatMs": 1000,
+      "deadTimeoutMs": 6000
+    },
+    "registry": "crdt"
   }
 }
