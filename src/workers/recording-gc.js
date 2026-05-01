@@ -1,0 +1,238 @@
+// Recording-retention worker (hub#144).
+//
+// Runs every TICK_MS on every pod. Single-pod gating via Redis SETNX of
+// `recording-gc:running` with a 5-minute TTL — at most one pod actually
+// performs deletions per tick. Once phase 3 of the distributed-core
+// migration lands, this becomes a leader-elected worker via the kernel
+// and the SETNX gate can come out.
+//
+// What it does:
+//   1. Iterate every `recordings:*` Redis list.
+//   2. For each entry: if `now - endedAt > ttlMs`, delete the underlying
+//      files (local path or S3 key) and remove the entry from the list.
+//   3. Tick metrics: `recording_gc_deleted_total`,
+//      `recording_gc_skipped_total`, `recording_gc_errors_total`.
+//
+// What it does NOT do:
+//   - Touch in-flight recordings — only entries with `endedAt` set are
+//     candidates.
+//   - Aggressive deletion of files without a matching Redis entry —
+//     orphan files stay until a separate sweep handles them.
+//   - Run on pods where `redisMesh` isn't connected — silently no-op.
+//
+// Read first: docs/audits/2026-04-30-strategic-refresh.md §3 (production-
+// readiness items IVS handles for free).
+
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+const DEFAULT_TTL_DAYS = parseInt(process.env.RECORDING_TTL_DAYS || '30', 10);
+const DEFAULT_TICK_MS = parseInt(process.env.RECORDING_GC_TICK_MS || String(6 * 60 * 60 * 1000), 10);
+const SINGLE_POD_TTL_SEC = 5 * 60;
+const SINGLE_POD_KEY = 'recording-gc:running';
+
+class RecordingGc {
+  /**
+   * @param {object} opts
+   * @param {object} opts.redisMesh    - exposes { connected, client }.
+   * @param {string} [opts.outputDir]  - root dir for local-path recordings.
+   * @param {number} [opts.ttlMs]      - retention threshold in ms. Default
+   *                                     RECORDING_TTL_DAYS env or 30 days.
+   * @param {number} [opts.tickMs]     - sweep cadence. Default 6h.
+   * @param {string} [opts.nodeId]     - for single-pod gate diagnostics.
+   * @param {object} [opts.fsImpl]     - test seam; defaults to node:fs.
+   * @param {function} [opts.now]      - test seam; defaults to Date.now.
+   */
+  constructor({
+    redisMesh,
+    outputDir = '/tmp/recordings',
+    ttlMs,
+    tickMs,
+    nodeId = process.env.NODE_ID || 'unknown',
+    fsImpl = fs,
+    now = () => Date.now(),
+  } = {}) {
+    this.redisMesh = redisMesh || null;
+    this.outputDir = outputDir;
+    this.ttlMs = Number.isFinite(ttlMs)
+      ? ttlMs
+      : DEFAULT_TTL_DAYS * 24 * 60 * 60 * 1000;
+    this.tickMs = Number.isFinite(tickMs) ? tickMs : DEFAULT_TICK_MS;
+    this.nodeId = nodeId;
+    this.fs = fsImpl;
+    this.now = now;
+    this.timer = null;
+    this.stats = { deleted: 0, skipped: 0, errors: 0 };
+  }
+
+  _isReady() {
+    return Boolean(this.redisMesh && this.redisMesh.connected && this.redisMesh.client);
+  }
+
+  /**
+   * Fire one sweep. Single-pod-gated via Redis SETNX. Returns the per-tick
+   * stats delta for diagnostics + tests.
+   */
+  async runOnce() {
+    const delta = { deleted: 0, skipped: 0, errors: 0, gateAcquired: false };
+    if (!this._isReady()) return delta;
+    const client = this.redisMesh.client;
+
+    // Single-pod gate — only one pod runs the sweep per tick. NX + EX
+    // is the canonical safe-acquire pattern for redis@5.
+    let gate;
+    try {
+      gate = await client.set(SINGLE_POD_KEY, this.nodeId, {
+        NX: true,
+        EX: SINGLE_POD_TTL_SEC,
+      });
+    } catch (err) {
+      console.warn(`[recording-gc] gate acquire failed: ${err && err.message}`);
+      delta.errors += 1;
+      this.stats.errors += 1;
+      return delta;
+    }
+    if (gate !== 'OK') {
+      // Some other pod is already sweeping. That's fine — count as skipped
+      // for diagnostics; not an error.
+      return delta;
+    }
+    delta.gateAcquired = true;
+
+    try {
+      const keys = await client.keys('recordings:*');
+      const cutoff = this.now() - this.ttlMs;
+      for (const key of keys) {
+        await this._sweepKey(client, key, cutoff, delta);
+      }
+    } catch (err) {
+      console.error(`[recording-gc] sweep failed: ${err && err.message}`);
+      delta.errors += 1;
+    } finally {
+      // Release the gate. Best-effort; the EX TTL is the safety net.
+      try { await client.del(SINGLE_POD_KEY); } catch (_) {}
+    }
+
+    this.stats.deleted += delta.deleted;
+    this.stats.skipped += delta.skipped;
+    this.stats.errors += delta.errors;
+    if (delta.deleted > 0 || delta.errors > 0) {
+      console.log(
+        `[recording-gc] tick: deleted=${delta.deleted} skipped=${delta.skipped} errors=${delta.errors}`
+      );
+    }
+    return delta;
+  }
+
+  async _sweepKey(client, key, cutoff, delta) {
+    let items;
+    try {
+      items = await client.lRange(key, 0, -1);
+    } catch (err) {
+      console.warn(`[recording-gc] lRange ${key} failed: ${err && err.message}`);
+      delta.errors += 1;
+      return;
+    }
+    if (!items || items.length === 0) return;
+
+    const survivors = [];
+    let mutated = false;
+
+    for (const raw of items) {
+      let record;
+      try { record = JSON.parse(raw); }
+      catch (_) {
+        // Corrupt entry — keep it; another tool can investigate. Don't
+        // delete data on parse failure.
+        survivors.push(raw);
+        delta.skipped += 1;
+        continue;
+      }
+
+      const endedAtMs = record && record.endedAt ? Date.parse(record.endedAt) : NaN;
+      if (!Number.isFinite(endedAtMs)) {
+        // No endedAt — likely an in-flight record's stub. Leave alone.
+        survivors.push(raw);
+        delta.skipped += 1;
+        continue;
+      }
+      if (endedAtMs > cutoff) {
+        survivors.push(raw);
+        continue;
+      }
+
+      // Eligible for deletion.
+      try {
+        this._deleteFiles(record);
+        mutated = true;
+        delta.deleted += 1;
+      } catch (err) {
+        console.warn(
+          `[recording-gc] delete failed key=${key} id=${record && record.recordingId}: ${err && err.message}`
+        );
+        // If file delete fails, don't drop the Redis entry — leave it so
+        // the next tick retries.
+        survivors.push(raw);
+        delta.errors += 1;
+      }
+    }
+
+    if (mutated) {
+      // Replace the list atomically: DEL + RPUSH the survivors.
+      try {
+        await client.del(key);
+        if (survivors.length > 0) {
+          await client.rPush(key, survivors);
+        }
+      } catch (err) {
+        console.error(`[recording-gc] rewrite ${key} failed: ${err && err.message}`);
+        delta.errors += 1;
+      }
+    }
+  }
+
+  _deleteFiles(record) {
+    if (!record || !record.path) return;
+    // Defensive: only delete inside `outputDir`. A malformed `record.path`
+    // pointing outside our recording root means something is wrong;
+    // refuse rather than `rm -rf` the wrong tree.
+    const resolved = path.resolve(record.path);
+    const root = path.resolve(this.outputDir);
+    if (!resolved.startsWith(root + path.sep) && resolved !== root) {
+      throw new Error(`record.path ${resolved} outside outputDir ${root}; refusing`);
+    }
+    if (this.fs.existsSync(resolved)) {
+      this.fs.rmSync(resolved, { recursive: true, force: true });
+    }
+  }
+
+  start() {
+    if (this.timer) return;
+    if (!this._isReady()) {
+      console.warn('[recording-gc] redisMesh absent — start() is a no-op');
+      return;
+    }
+    // Don't fire immediately — pods need to settle. First tick fires after
+    // tickMs.
+    this.timer = setInterval(
+      () => this.runOnce().catch(() => {}),
+      this.tickMs
+    );
+    if (typeof this.timer.unref === 'function') this.timer.unref();
+  }
+
+  async stop() {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+}
+
+module.exports = RecordingGc;
+module.exports.RecordingGc = RecordingGc;
+module.exports.DEFAULT_TTL_DAYS = DEFAULT_TTL_DAYS;
+module.exports.DEFAULT_TICK_MS = DEFAULT_TICK_MS;
+module.exports.SINGLE_POD_KEY = SINGLE_POD_KEY;

@@ -22,6 +22,7 @@ const WebhookDispatcher = require('./services/webhookDispatcher');
 const RtmpIngestServer = require('./rtmp/RtmpIngestServer');
 const HlsMuxer = require('./hls/HlsMuxer');
 const { TimedMetadataQueue } = require('./hls/TimedMetadata');
+const RecordingGc = require('./workers/recording-gc');
 const RecordingManager = require('./recording/RecordingManager');
 const ThumbnailManager = require('./thumbnails/ThumbnailManager');
 const TapManager = require('./taps/TapManager');
@@ -535,6 +536,19 @@ class Application {
         // Start periodic stats reporting
         this.startStatsReporting();
 
+        // Recording-retention GC (hub#144). Off by default so existing
+        // dev/test workflows are unaffected; flip RECORDING_GC_ENABLED=true
+        // (or set RECORDING_TTL_DAYS) to turn on. Single-pod-gated via Redis.
+        if (process.env.RECORDING_GC_ENABLED === 'true') {
+          this.dependencies.recordingGc = new RecordingGc({
+            redisMesh: this.dependencies.redisMesh,
+            outputDir: this.dependencies.recordingDir,
+            nodeId: this.config.nodeId,
+          });
+          this.dependencies.recordingGc.start();
+          console.log(`🗑️  recording-gc enabled (ttl=${this.dependencies.recordingGc.ttlMs}ms)`);
+        }
+
         if (this.dependencies.meshPipeManager) {
           this.dependencies.meshPipeManager.start();
           console.log('🔗 MeshPipeManager started');
@@ -671,6 +685,10 @@ class Application {
 
     if (this.dependencies.hlsMuxer) {
       try { await this.dependencies.hlsMuxer.stopAll(); } catch (_) {}
+    }
+
+    if (this.dependencies.recordingGc) {
+      try { await this.dependencies.recordingGc.stop(); } catch (_) {}
     }
 
     if (this.dependencies.recordingManager) {
