@@ -103,6 +103,14 @@ class RecordingGc {
     }
     delta.gateAcquired = true;
 
+    const cutoff = this.now() - this.ttlMs;
+    const sweepStart = this.now();
+    log.info({
+      nodeId: this.nodeId,
+      ttlMs: this.ttlMs,
+      cutoffTimestamp: new Date(cutoff).toISOString(),
+    }, 'sweep started');
+
     // Refresh the gate's TTL every SINGLE_POD_REFRESH_MS while the sweep
     // runs. Without this, a sweep that takes longer than the gate TTL
     // would let another pod SETNX successfully and start sweeping
@@ -120,9 +128,10 @@ class RecordingGc {
     }, SINGLE_POD_REFRESH_MS);
     if (typeof refresher.unref === 'function') refresher.unref();
 
+    let keysScanned = 0;
     try {
       const keys = await client.keys('recordings:*');
-      const cutoff = this.now() - this.ttlMs;
+      keysScanned = keys.length;
       for (const key of keys) {
         await this._sweepKey(client, key, cutoff, delta);
       }
@@ -135,16 +144,24 @@ class RecordingGc {
       try { await client.del(SINGLE_POD_KEY); } catch (_) {}
     }
 
+    const sweepEnd = this.now();
+    const durationMs = sweepEnd - sweepStart;
+
     this.stats.deleted += delta.deleted;
     this.stats.skipped += delta.skipped;
     this.stats.errors += delta.errors;
-    if (delta.deleted > 0 || delta.errors > 0) {
-      log.info({
-        deleted: delta.deleted,
-        skipped: delta.skipped,
-        errors: delta.errors,
-      }, 'tick');
-    }
+
+    log.info({
+      nodeId: this.nodeId,
+      keysScanned,
+      deleted: delta.deleted,
+      skipped: delta.skipped,
+      errors: delta.errors,
+      durationMs,
+      cutoffTimestamp: new Date(cutoff).toISOString(),
+      ttlMs: this.ttlMs,
+    }, 'sweep completed');
+
     return delta;
   }
 
