@@ -60,12 +60,28 @@ function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio }) {
       const vbk = Math.round(r.bitrate / 1000);
       const maxk = Math.round(vbk * 1.1);
       const bufk = vbk * 2;
+      // hub#796: per-rendition codec choice (h264 default, hevc optional)
+      const codec = r.videoCodec === 'hevc' ? 'libx265' : 'libx264';
+      const useFmp4 = codec === 'libx265'; // HEVC requires fMP4 container
       args.push(
         '-map', '0:v',
-        '-c:v', 'libx264',
-        '-preset', 'veryfast',
-        '-tune', 'zerolatency',
-        '-profile:v', r.height >= 1080 ? 'high' : (r.height >= 720 ? 'main' : 'baseline'),
+        '-c:v', codec
+      );
+      if (codec === 'libx264') {
+        args.push(
+          '-preset', 'veryfast',
+          '-tune', 'zerolatency',
+          '-profile:v', r.height >= 1080 ? 'high' : (r.height >= 720 ? 'main' : 'baseline')
+        );
+      } else {
+        // libx265 presets and tuning
+        args.push(
+          '-preset', 'veryfast',
+          '-tune', 'zerolatency',
+          '-tag:v', 'hvc1'
+        );
+      }
+      args.push(
         '-b:v', `${vbk}k`,
         '-maxrate', `${maxk}k`,
         '-bufsize', `${bufk}k`,
@@ -77,11 +93,21 @@ function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio }) {
       if (hasAudio) {
         args.push('-map', '0:a', '-c:a', 'aac', '-b:a', '96k');
       }
+      if (useFmp4) {
+        args.push(
+          '-hls_segment_type', 'fmp4',
+          '-hls_fmp4_init_filename', `${r.name}_init.mp4`,
+          '-hls_segment_filename', path.join(dir, `${r.name}_%05d.m4s`)
+        );
+      } else {
+        args.push(
+          '-hls_segment_filename', path.join(dir, `${r.name}_%05d.ts`)
+        );
+      }
       args.push(
         '-hls_time', '2',
         '-hls_list_size', '6',
         '-hls_flags', 'delete_segments+independent_segments',
-        '-hls_segment_filename', path.join(dir, `${r.name}_%05d.ts`),
         '-f', 'hls',
         path.join(dir, `${r.name}.m3u8`)
       );
@@ -99,7 +125,11 @@ function writeMasterPlaylist({ ladder, dir, hasVideo, hasAudio }) {
       lines.push(`${r.name}.m3u8`);
     } else {
       if (!hasVideo) continue;
-      const vCodec = r.codec || 'avc1.4d401f';
+      // hub#796: HEVC codec string support
+      let vCodec = r.codec || 'avc1.4d401f';
+      if (r.videoCodec === 'hevc') {
+        vCodec = r.codec || 'hvc1.1.6.L93.B0';
+      }
       const aCodec = hasAudio ? ',mp4a.40.2' : '';
       lines.push(
         `#EXT-X-STREAM-INF:BANDWIDTH=${r.bitrate},RESOLUTION=${r.width}x${r.height},CODECS="${vCodec}${aCodec}"`
@@ -302,9 +332,20 @@ class HlsMuxer {
           // #EXT-X-PART tags appear in the playlist; clients can block-request
           // via ?_HLS_msn=N&_HLS_part=M (handled in hls.js playlist route).
           // #EXT-X-SERVER-CONTROL:CAN-SKIP-UNTIL=6.0 enables delta playlists.
+          // hub#796: supports HLS_CODEC=hevc for LL-HLS
+          const codec = (process.env.HLS_CODEC || 'h264').toLowerCase();
+          const useHevc = codec === 'hevc';
           ffmpegArgs.push(
-            '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency',
-            '-pix_fmt', 'yuv420p', '-profile:v', 'baseline', '-g', '30',
+            '-c:v', useHevc ? 'libx265' : 'libx264',
+            '-preset', 'veryfast', '-tune', 'zerolatency'
+          );
+          if (useHevc) {
+            ffmpegArgs.push('-tag:v', 'hvc1');
+          } else {
+            ffmpegArgs.push('-pix_fmt', 'yuv420p', '-profile:v', 'baseline');
+          }
+          ffmpegArgs.push(
+            '-g', '30',
             '-c:a', 'aac', '-b:a', '96k',
             '-f', 'hls',
             '-hls_time', '1',
@@ -320,16 +361,40 @@ class HlsMuxer {
             path.join(dir, 'playlist.m3u8')
           );
         } else {
-          // Single-rendition HLS. HLS requires H.264 + AAC, so transcode.
+          // Single-rendition HLS (hub#796: supports HLS_CODEC=hevc)
+          const codec = (process.env.HLS_CODEC || 'h264').toLowerCase();
+          const useHevc = codec === 'hevc';
+          // HEVC requires fMP4 container for HLS
+          const useFmp4 = useHevc;
           ffmpegArgs.push(
-            '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency',
-            '-pix_fmt', 'yuv420p', '-profile:v', 'baseline', '-g', '60',
+            '-c:v', useHevc ? 'libx265' : 'libx264',
+            '-preset', 'veryfast', '-tune', 'zerolatency'
+          );
+          if (useHevc) {
+            ffmpegArgs.push('-tag:v', 'hvc1');
+          } else {
+            ffmpegArgs.push('-pix_fmt', 'yuv420p', '-profile:v', 'baseline');
+          }
+          ffmpegArgs.push(
+            '-g', '60',
             '-c:a', 'aac', '-b:a', '96k',
             '-f', 'hls',
             '-hls_time', '2',
-            '-hls_list_size', '6',
+            '-hls_list_size', '6'
+          );
+          if (useFmp4) {
+            ffmpegArgs.push(
+              '-hls_segment_type', 'fmp4',
+              '-hls_fmp4_init_filename', 'init.mp4',
+              '-hls_segment_filename', path.join(dir, 'seg_%05d.m4s')
+            );
+          } else {
+            ffmpegArgs.push(
+              '-hls_segment_filename', path.join(dir, 'seg_%05d.ts')
+            );
+          }
+          ffmpegArgs.push(
             '-hls_flags', 'delete_segments+independent_segments',
-            '-hls_segment_filename', path.join(dir, 'seg_%05d.ts'),
             path.join(dir, 'playlist.m3u8')
           );
         }
