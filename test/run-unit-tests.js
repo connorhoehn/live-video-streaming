@@ -21,6 +21,7 @@ const UNIT_TESTS = [
   'metrics-bridge.test.js',
   'api-proxy.test.js',
   'utils-http.test.js',
+  'api-health.test.js',
   // Add more as they're made mockable
 ];
 
