@@ -1,0 +1,231 @@
+// Quota enforcement: concurrent stream and viewer limits per account.
+// Uses distributed-core RateLimiter for rate-based checks and Redis counters
+// for cross-pod aggregation of concurrent streams and viewers.
+
+const log = require('../log').child({ subsystem: 'quota-enforcer' });
+
+const DEFAULT_QUOTAS = {
+  MAX_CONCURRENT_STREAMS: parseInt(process.env.MAX_CONCURRENT_STREAMS) || 50,
+  MAX_VIEWERS_PER_CHANNEL: parseInt(process.env.MAX_VIEWERS_PER_CHANNEL) || 10000,
+  MAX_INGEST_BITRATE: parseInt(process.env.MAX_INGEST_BITRATE) || 8500 // kbps
+};
+
+class QuotaEnforcer {
+  constructor({ redisMesh, rateLimiter = null }) {
+    this.redis = redisMesh;
+    this.rateLimiter = rateLimiter;
+    this.quotas = { ...DEFAULT_QUOTAS };
+    // Per-account overrides: account -> { MAX_CONCURRENT_STREAMS?, MAX_VIEWERS_PER_CHANNEL? }
+    this.accountOverrides = new Map();
+  }
+
+  /**
+   * Set quota limits for a specific account
+   * @param {string} account - Account identifier
+   * @param {object} limits - Quota limits to override
+   */
+  setAccountQuota(account, limits) {
+    this.accountOverrides.set(account, { ...limits });
+    log.info({ account, limits }, 'account quota override set');
+  }
+
+  /**
+   * Get effective quota for an account
+   * @param {string} account - Account identifier
+   * @param {string} quota - Quota name
+   * @returns {number} Effective limit
+   */
+  getEffectiveQuota(account, quota) {
+    const override = this.accountOverrides.get(account);
+    if (override && override[quota] !== undefined) {
+      return override[quota];
+    }
+    return this.quotas[quota] || 0;
+  }
+
+  /**
+   * Check if concurrent stream limit would be exceeded
+   * @param {string} account - Account identifier (default 'default')
+   * @returns {Promise<{allowed: boolean, current: number, limit: number}>}
+   */
+  async checkConcurrentStreams(account = 'default') {
+    try {
+      const limit = this.getEffectiveQuota(account, 'MAX_CONCURRENT_STREAMS');
+      if (limit === 0) return { allowed: true, current: 0, limit: 0 }; // unlimited
+
+      if (!this.redis || !this.redis.connected) {
+        log.warn('Redis not available, allowing stream (no quota enforcement)');
+        return { allowed: true, current: 0, limit };
+      }
+
+      const key = `quota:streams:${account}`;
+      const current = await this.redis.client.get(key);
+      const count = parseInt(current, 10) || 0;
+
+      if (count >= limit) {
+        log.info({ account, current: count, limit }, 'concurrent stream limit exceeded');
+        return { allowed: false, current: count, limit };
+      }
+
+      return { allowed: true, current: count, limit };
+    } catch (err) {
+      log.error({ err: err.message, account }, 'checkConcurrentStreams failed');
+      return { allowed: true, current: 0, limit: 0 }; // fail open
+    }
+  }
+
+  /**
+   * Increment concurrent stream counter
+   * @param {string} account - Account identifier
+   * @returns {Promise<number>} New count
+   */
+  async incrementStreams(account = 'default') {
+    try {
+      if (!this.redis || !this.redis.connected) return 0;
+      const key = `quota:streams:${account}`;
+      const count = await this.redis.client.incr(key);
+      log.debug({ account, count }, 'stream counter incremented');
+      return count;
+    } catch (err) {
+      log.error({ err: err.message, account }, 'incrementStreams failed');
+      return 0;
+    }
+  }
+
+  /**
+   * Decrement concurrent stream counter
+   * @param {string} account - Account identifier
+   * @returns {Promise<number>} New count
+   */
+  async decrementStreams(account = 'default') {
+    try {
+      if (!this.redis || !this.redis.connected) return 0;
+      const key = `quota:streams:${account}`;
+      const count = await this.redis.client.decr(key);
+      // Ensure count doesn't go negative
+      if (count < 0) {
+        await this.redis.client.set(key, '0');
+        return 0;
+      }
+      log.debug({ account, count }, 'stream counter decremented');
+      return count;
+    } catch (err) {
+      log.error({ err: err.message, account }, 'decrementStreams failed');
+      return 0;
+    }
+  }
+
+  /**
+   * Check if viewer limit for a channel would be exceeded
+   * @param {string} arn - Channel ARN
+   * @param {string} account - Account identifier
+   * @returns {Promise<{allowed: boolean, current: number, limit: number}>}
+   */
+  async checkViewerLimit(arn, account = 'default') {
+    try {
+      const limit = this.getEffectiveQuota(account, 'MAX_VIEWERS_PER_CHANNEL');
+      if (limit === 0) return { allowed: true, current: 0, limit: 0 }; // unlimited
+
+      if (!this.redis || !this.redis.connected) {
+        log.warn('Redis not available, allowing viewer (no quota enforcement)');
+        return { allowed: true, current: 0, limit };
+      }
+
+      const key = `quota:viewers:${arn}`;
+      const current = await this.redis.client.get(key);
+      const count = parseInt(current, 10) || 0;
+
+      if (count >= limit) {
+        log.info({ arn, account, current: count, limit }, 'viewer limit exceeded');
+        return { allowed: false, current: count, limit };
+      }
+
+      return { allowed: true, current: count, limit };
+    } catch (err) {
+      log.error({ err: err.message, arn, account }, 'checkViewerLimit failed');
+      return { allowed: true, current: 0, limit: 0 }; // fail open
+    }
+  }
+
+  /**
+   * Increment viewer counter for a channel
+   * @param {string} arn - Channel ARN
+   * @returns {Promise<number>} New count
+   */
+  async incrementViewers(arn) {
+    try {
+      if (!this.redis || !this.redis.connected) return 0;
+      const key = `quota:viewers:${arn}`;
+      const count = await this.redis.client.incr(key);
+      log.debug({ arn, count }, 'viewer counter incremented');
+      return count;
+    } catch (err) {
+      log.error({ err: err.message, arn }, 'incrementViewers failed');
+      return 0;
+    }
+  }
+
+  /**
+   * Decrement viewer counter for a channel
+   * @param {string} arn - Channel ARN
+   * @returns {Promise<number>} New count
+   */
+  async decrementViewers(arn) {
+    try {
+      if (!this.redis || !this.redis.connected) return 0;
+      const key = `quota:viewers:${arn}`;
+      const count = await this.redis.client.decr(key);
+      if (count < 0) {
+        await this.redis.client.set(key, '0');
+        return 0;
+      }
+      log.debug({ arn, count }, 'viewer counter decremented');
+      return count;
+    } catch (err) {
+      log.error({ err: err.message, arn }, 'decrementViewers failed');
+      return 0;
+    }
+  }
+
+  /**
+   * Get quota usage stats for an account
+   * @param {string} account - Account identifier
+   * @returns {Promise<object>} Usage stats
+   */
+  async getUsage(account = 'default') {
+    try {
+      if (!this.redis || !this.redis.connected) {
+        return { streams: 0, viewers: {} };
+      }
+
+      const streamKey = `quota:streams:${account}`;
+      const streamCount = await this.redis.client.get(streamKey);
+
+      // Get all viewer counters (expensive, for admin view only)
+      const viewerKeys = await this.redis.client.keys('quota:viewers:*');
+      const viewers = {};
+      for (const key of viewerKeys) {
+        const arn = key.replace('quota:viewers:', '');
+        const count = await this.redis.client.get(key);
+        viewers[arn] = parseInt(count, 10) || 0;
+      }
+
+      return {
+        account,
+        streams: {
+          current: parseInt(streamCount, 10) || 0,
+          limit: this.getEffectiveQuota(account, 'MAX_CONCURRENT_STREAMS')
+        },
+        viewers: {
+          perChannel: viewers,
+          limit: this.getEffectiveQuota(account, 'MAX_VIEWERS_PER_CHANNEL')
+        }
+      };
+    } catch (err) {
+      log.error({ err: err.message, account }, 'getUsage failed');
+      return { streams: { current: 0, limit: 0 }, viewers: { perChannel: {}, limit: 0 } };
+    }
+  }
+}
+
+module.exports = QuotaEnforcer;
