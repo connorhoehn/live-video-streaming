@@ -497,9 +497,28 @@ module.exports = (deps) => {
 
   r.get('/:arn', async (req, res) => {
     try {
-      const ch = await channelStore.get(decodeURIComponent(req.params.arn));
+      const arn = decodeURIComponent(req.params.arn);
+      const ch = await channelStore.get(arn);
       if (!ch) return res.status(404).json({ error: 'not found' });
+
+      // Add concurrent_viewers if viewerTracker is available (hub#800)
+      if (deps.viewerTracker) {
+        ch.concurrent_viewers = await deps.viewerTracker.getViewerCount(arn);
+      }
+
       res.json(ch);
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // GET /:arn/viewers — get concurrent viewer count (hub#800)
+  r.get('/:arn/viewers', async (req, res) => {
+    try {
+      if (!deps.viewerTracker) {
+        return res.status(503).json({ error: 'Viewer tracker not available' });
+      }
+      const arn = decodeURIComponent(req.params.arn);
+      const count = await deps.viewerTracker.getViewerCount(arn);
+      res.json({ concurrent_viewers: count });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 

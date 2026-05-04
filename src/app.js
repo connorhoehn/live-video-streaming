@@ -29,6 +29,7 @@ const RecordingGc = require('./workers/recording-gc');
 const RecordingManager = require('./recording/RecordingManager');
 const ThumbnailManager = require('./thumbnails/ThumbnailManager');
 const ClipManager = require('./clips/ClipManager');
+const ViewerTracker = require('./services/ViewerTracker');
 const TapManager = require('./taps/TapManager');
 const StreamEventsHub = require('./ws/streamEvents');
 const CloudWatchExporter = require('./exporters/CloudWatchExporter');
@@ -552,6 +553,14 @@ class Application {
       clipBufferMinutes: parseInt(process.env.CLIP_BUFFER_MINUTES) || 5,
       tempDir: process.env.CLIP_TEMP_DIR || '/tmp/clip-processing'
     });
+
+    // Viewer tracker (hub#800) — track concurrent viewers for ConcurrentViews metric
+    this.dependencies.viewerTracker = new ViewerTracker({
+      redis: this.dependencies.redisMesh.client,
+      transportManager: this.dependencies.transportManager,
+      ttlSeconds: parseInt(process.env.VIEWER_TTL_SECONDS) || 300
+    });
+    this.dependencies.viewerTracker.startTTLRefresh(60000); // 1 minute
 
     // Tap manager (Phase F3) — fan producers out to RTP / webhook-PCM / WHIP.
     this.dependencies.tapManager = new TapManager({
