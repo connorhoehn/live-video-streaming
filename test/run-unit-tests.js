@@ -20,6 +20,7 @@ const UNIT_TESTS = [
   'viewer-tracker.test.js',
   'circuit-breaker.test.js',
   'middleware/quotaMiddleware.test.js',
+  'clip-manager.test.js',
   // Add more as they're made mockable
 ];
 
