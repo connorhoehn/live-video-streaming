@@ -12,7 +12,9 @@
     "coordinator": "node src/cluster-coordinator.js",
     "monitor": "node src/monitoring-server.js",
     "dashboard": "open public/cluster-dashboard.html",
-    "test": "node test/cluster-test.js",
+    "test": "node test/run-unit-tests.js",
+    "test:integration": "node test/cluster-test.js",
+    "test:all": "npm test && npm run test:integration",
     "stop": "pkill -f 'node.*cluster-coordinator|node.*sfu-server|node.*signaling-server'",
     "dev": "concurrently \"npm run signaling\" \"npm run sfu1\" \"npm run sfu2\" \"npm run sfu3\""
   },
