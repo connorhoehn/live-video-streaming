@@ -90,10 +90,10 @@ hardening + distributed-core integration.
    deleted/skipped/errors/durationMs already in src/workers/recording-gc.js
    lines 108-163.
 
-4. **Chat WebSocket multi-pod fan-out smoke test** (hub#151 follow-up).
-   ~80–120 LOC. Validate Redis pub/sub chat broadcast across 3+ pods
-   under simulated partition.
-   Pick-this-if: multi-pod chat is shipping to prod soon.
+4. ~~**Chat WebSocket multi-pod fan-out smoke test** (hub#151 follow-up).~~
+   SHIPPED (hub#287, commit 6e86399, 2026-05-01). testThreePodsPartitionRecovery
+   validates Redis pub/sub across 3 pods with partition simulation in
+   test/chat-hub-fanout.test.js (95 LOC).
 
 5. **Auth token refresh edge-cases** (hub#145 follow-up). ~60–100 LOC.
    RS256 + JWKS shipped; add edge-case tests for key rotation, JWKS
