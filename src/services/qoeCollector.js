@@ -39,6 +39,8 @@ class QoeCollector {
     // Same idea for outbound — tracks bytes sent per pipe transport toward
     // a specific remote node.
     this._pipeOutBytesSeen = new Map(); // pipeTransportId -> { remoteNode, bytes }
+    // Track framesEncoded/keyFramesEncoded to compute FPS and keyframe interval (hub#801)
+    this._previousFrames = new Map(); // streamId -> { framesEncoded, keyFramesEncoded, timestamp }
   }
 
   start({ transportManager, meshPipeManager, intervalMs = 5000 }) {
@@ -257,12 +259,38 @@ class QoeCollector {
         if ((s.timestamp || 0) > (latest.timestamp || 0)) latest = s;
       }
       // Aggregate counters across entries (multi-layer video).
-      let packetCount = 0, byteCount = 0, packetsLost = 0;
+      let packetCount = 0, byteCount = 0, packetsLost = 0, framesEncoded = 0, keyFramesEncoded = 0;
       for (const s of arr) {
         packetCount += s.packetCount || 0;
         byteCount += s.byteCount || 0;
         packetsLost += s.packetsLost || 0;
+        framesEncoded += s.framesEncoded || 0;
+        keyFramesEncoded += s.keyFramesEncoded || 0;
       }
+
+      // Compute FPS and keyframe interval (hub#801)
+      let framesPerSecond = null;
+      let keyframeIntervalSeconds = null;
+      const now = latest.timestamp || Date.now();
+      const prev = this._previousFrames.get(handle.id);
+
+      if (prev && framesEncoded > prev.framesEncoded) {
+        const deltaMs = now - prev.timestamp;
+        if (deltaMs > 0) {
+          const deltaFrames = framesEncoded - prev.framesEncoded;
+          const deltaKeyframes = keyFramesEncoded - prev.keyFramesEncoded;
+          framesPerSecond = (deltaFrames / deltaMs) * 1000;
+
+          if (deltaKeyframes > 0) {
+            // Keyframe interval = seconds per keyframe
+            keyframeIntervalSeconds = (deltaMs / 1000) / deltaKeyframes;
+          }
+        }
+      }
+
+      // Store for next poll
+      this._previousFrames.set(handle.id, { framesEncoded, keyFramesEncoded, timestamp: now });
+
       return {
         bitrate: latest.bitrate || 0,
         packetCount,
@@ -270,7 +298,11 @@ class QoeCollector {
         packetsLost,
         jitter: latest.jitter || 0,
         roundTripTime: latest.roundTripTime || 0,
-        timestamp: latest.timestamp || 0
+        timestamp: latest.timestamp || 0,
+        framesPerSecond,
+        keyframeIntervalSeconds,
+        framesEncoded,
+        keyFramesEncoded
       };
     } catch (_) {
       return null;
@@ -304,6 +336,13 @@ class QoeCollector {
       g.streamBytes.set(lbls, s.byteCount || 0);
       g.streamJitter.set(lbls, s.jitter || 0);
       g.streamRtt.set(lbls, s.roundTripTime || 0);
+      // hub#801: FPS and keyframe interval
+      if (s.framesPerSecond != null && s.framesPerSecond > 0) {
+        g.streamFps.set(lbls, s.framesPerSecond);
+      }
+      if (s.keyframeIntervalSeconds != null && s.keyframeIntervalSeconds > 0) {
+        g.streamKeyframeInterval.set(lbls, s.keyframeIntervalSeconds);
+      }
     }
 
     for (const [id, s] of this.pipeStats.entries()) {
@@ -338,6 +377,10 @@ class QoeCollector {
     try { g.streamBytes.remove({ producer_id: id }); } catch (_) {}
     try { g.streamJitter.remove({ producer_id: id }); } catch (_) {}
     try { g.streamRtt.remove({ producer_id: id }); } catch (_) {}
+    try { g.streamFps.remove({ producer_id: id }); } catch (_) {}
+    try { g.streamKeyframeInterval.remove({ producer_id: id }); } catch (_) {}
+    // Clean up frame tracking
+    this._previousFrames.delete(id);
   }
 
   _removePipeLabels(id) {
