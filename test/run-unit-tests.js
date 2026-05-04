@@ -16,6 +16,7 @@ const UNIT_TESTS = [
   'singletons.test.js',
   'flags.test.js',
   'coordination.test.js',
+  'MediaSoupLoadPlacement.test.js',
   // Add more as they're made mockable
 ];
 
