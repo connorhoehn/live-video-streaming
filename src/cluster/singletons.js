@@ -1,0 +1,164 @@
+/**
+ * Singleton Manager (Phase 4: Leader Election)
+ *
+ * Manages leader-elected singleton tasks that should run on only one pod in
+ * the cluster. Uses distributed-core's ClusterLeaderElection to fence work:
+ * only the leader runs the singleton, and leadership changes trigger automatic
+ * stop/start.
+ *
+ * Singletons managed:
+ * - recording-gc: recording retention worker (TTL sweep)
+ * - metrics-aggregator: CloudWatch metrics push
+ * - chat-cleanup: expired chat message pruning (future)
+ *
+ * Replaces ad-hoc Redis SETNX gates (e.g., recording-gc.js SINGLE_POD_KEY)
+ * with proper leader election + fencing.
+ *
+ * Refs hub#812 (Phase 4: LeaderElection for singletons)
+ */
+
+'use strict';
+
+const { ClusterLeaderElection } = require('distributed-core');
+const log = require('../log').child({ subsystem: 'singletons' });
+
+class SingletonManager {
+  /**
+   * @param {object} deps
+   * @param {object} deps.clusterAdapter - ClusterAdapter instance (provides cluster, lock, router)
+   * @param {object} [deps.recordingGc] - RecordingGc worker instance
+   * @param {object} [deps.cloudWatchExporter] - CloudWatchExporter instance
+   * @param {object} [deps.chatCleanup] - Future: chat message cleanup worker
+   */
+  constructor(deps = {}) {
+    this.deps = deps;
+    this.elections = new Map();
+    this._started = false;
+  }
+
+  async start() {
+    if (this._started) return;
+    if (!this.deps.clusterAdapter || !this.deps.clusterAdapter._started) {
+      log.warn('clusterAdapter not started, singletons disabled');
+      return;
+    }
+
+    const cluster = this.deps.clusterAdapter._cluster;
+    if (!cluster || !cluster.lock) {
+      log.warn('cluster.lock unavailable, singletons disabled');
+      return;
+    }
+
+    const nodeId = this.deps.clusterAdapter.nodeId;
+
+    // Singleton: recording-gc (recording retention worker)
+    if (this.deps.recordingGc) {
+      const election = new ClusterLeaderElection(
+        'recording-gc',
+        nodeId,
+        cluster.lock,
+        cluster.router,
+        {
+          leaseDurationMs: 15000,
+          renewIntervalMs: 5000,
+          ownsRouter: false, // shared router
+          metrics: cluster.metrics
+        }
+      );
+
+      election.on('elected', () => {
+        log.info({ group: 'recording-gc' }, 'elected leader, starting worker');
+        this.deps.recordingGc.start();
+        this._updateGauge('recording-gc', 1);
+      });
+
+      election.on('deposed', () => {
+        log.info({ group: 'recording-gc' }, 'deposed, stopping worker');
+        this.deps.recordingGc.stop().catch((err) => {
+          log.warn({ group: 'recording-gc', err: err.message }, 'stop failed');
+        });
+        this._updateGauge('recording-gc', 0);
+      });
+
+      await election.start();
+      this.elections.set('recording-gc', election);
+    }
+
+    // Singleton: metrics-aggregator (CloudWatch push)
+    if (this.deps.cloudWatchExporter) {
+      const election = new ClusterLeaderElection(
+        'metrics-aggregator',
+        nodeId,
+        cluster.lock,
+        cluster.router,
+        {
+          leaseDurationMs: 15000,
+          renewIntervalMs: 5000,
+          ownsRouter: false,
+          metrics: cluster.metrics
+        }
+      );
+
+      election.on('elected', () => {
+        log.info({ group: 'metrics-aggregator' }, 'elected leader, starting exporter');
+        this.deps.cloudWatchExporter.start();
+        this._updateGauge('metrics-aggregator', 1);
+      });
+
+      election.on('deposed', () => {
+        log.info({ group: 'metrics-aggregator' }, 'deposed, stopping exporter');
+        this.deps.cloudWatchExporter.stop();
+        this._updateGauge('metrics-aggregator', 0);
+      });
+
+      await election.start();
+      this.elections.set('metrics-aggregator', election);
+    }
+
+    // Singleton: chat-cleanup (future)
+    // When implemented, follow the same pattern:
+    //   election = new ClusterLeaderElection('chat-cleanup', ...);
+    //   election.on('elected', () => { this.deps.chatCleanup.start(); });
+    //   election.on('deposed', () => { this.deps.chatCleanup.stop(); });
+
+    this._started = true;
+    log.info({ groups: [...this.elections.keys()] }, 'singleton manager started');
+  }
+
+  async stop() {
+    if (!this._started) return;
+
+    for (const [groupId, election] of this.elections.entries()) {
+      try {
+        await election.stop();
+        log.info({ group: groupId }, 'election stopped');
+      } catch (err) {
+        log.warn({ group: groupId, err: err.message }, 'election stop failed');
+      }
+    }
+
+    this.elections.clear();
+    this._started = false;
+    log.info('singleton manager stopped');
+  }
+
+  /**
+   * Check if this node is the leader for a given singleton group.
+   * @param {string} groupId - 'recording-gc' | 'metrics-aggregator' | 'chat-cleanup'
+   * @returns {boolean}
+   */
+  isLeader(groupId) {
+    const election = this.elections.get(groupId);
+    return election ? election.isLeader() : false;
+  }
+
+  _updateGauge(group, value) {
+    if (!this.deps.clusterAdapter || !this.deps.clusterAdapter._cluster) return;
+    const metrics = this.deps.clusterAdapter._cluster.metrics;
+    if (metrics && metrics.gauge) {
+      metrics.gauge('lvs_singleton_leader', { group }).set(value);
+    }
+  }
+}
+
+module.exports = SingletonManager;

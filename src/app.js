@@ -46,6 +46,7 @@ const buildCoordination = require('./cluster/coordination');
 const PeerLoadGossip = require('./cluster/peerLoad');
 const { defaultLoadSampler } = require('./cluster/peerLoad');
 const buildKernel = require('./cluster/kernel');
+const SingletonManager = require('./cluster/singletons');
 const flags = require('./config/flags');
 
 // Load cluster config from config.json (for distributed-core settings)
@@ -142,6 +143,12 @@ class Application {
       if (this.useDistributedCore) {
         this.startMetricsPublishing();
         this.startClusterMetricsEventListeners();
+
+        // Phase 4: start singleton manager (leader-elected tasks)
+        if (this.dependencies.singletonManager) {
+          await this.dependencies.singletonManager.start();
+          log.info('singleton manager started');
+        }
       }
 
       // Register with cluster coordinator (legacy path)
@@ -403,6 +410,15 @@ class Application {
       }
     };
 
+    // Phase 4: Leader election for singleton tasks (hub#812)
+    // SingletonManager wraps recording-gc, cloudWatch exporter, and future
+    // singletons with ClusterLeaderElection. Only the leader runs these tasks.
+    // Will be populated with workers in initializeServices after they're created.
+    this.dependencies.singletonManager = new SingletonManager({
+      clusterAdapter: this.dependencies.clusterAdapter,
+      // recordingGc and cloudWatchExporter will be set in initializeServices
+    });
+
     log.info('distributed-core cluster initialized');
   }
 
@@ -551,15 +567,18 @@ class Application {
     this.dependencies.qoeCollector = new QoeCollector({ nodeId: this.config.nodeId });
 
     // CloudWatch exporter (Phase G4) — only active if CLOUDWATCH_NAMESPACE env is set.
+    // Phase 4: leader-elected singleton (hub#812) — do NOT start() here; the
+    // singleton manager will start it on the elected leader.
     if (process.env.CLOUDWATCH_NAMESPACE) {
       this.dependencies.cloudWatchExporter = new CloudWatchExporter({
         qoeCollector: this.dependencies.qoeCollector,
         namespace: process.env.CLOUDWATCH_NAMESPACE,
         region: process.env.AWS_REGION || process.env.CLOUDWATCH_REGION
       });
-      this.dependencies.cloudWatchExporter.start({
-        intervalMs: parseInt(process.env.CLOUDWATCH_INTERVAL_MS) || 60000
-      });
+      // Wire into singleton manager if it exists
+      if (this.dependencies.singletonManager) {
+        this.dependencies.singletonManager.deps.cloudWatchExporter = this.dependencies.cloudWatchExporter;
+      }
     }
 
     // RTMP ingest — skip on coordinator and when explicitly disabled.
@@ -686,15 +705,20 @@ class Application {
 
         // Recording-retention GC (hub#144). Off by default so existing
         // dev/test workflows are unaffected; flip RECORDING_GC_ENABLED=true
-        // (or set RECORDING_TTL_DAYS) to turn on. Single-pod-gated via Redis.
+        // (or set RECORDING_TTL_DAYS) to turn on.
+        // Phase 4: leader-elected singleton (hub#812) — do NOT start() here; the
+        // singleton manager will start it on the elected leader.
         if (flags.RECORDING_GC_ENABLED) {
           this.dependencies.recordingGc = new RecordingGc({
             redisMesh: this.dependencies.redisMesh,
             outputDir: this.dependencies.recordingDir,
             nodeId: this.config.nodeId,
           });
-          this.dependencies.recordingGc.start();
-          log.info({ ttlMs: this.dependencies.recordingGc.ttlMs }, 'recording-gc enabled');
+          // Wire into singleton manager if it exists
+          if (this.dependencies.singletonManager) {
+            this.dependencies.singletonManager.deps.recordingGc = this.dependencies.recordingGc;
+          }
+          log.info({ ttlMs: this.dependencies.recordingGc.ttlMs }, 'recording-gc enabled (leader-elected)');
         }
 
         if (this.dependencies.meshPipeManager) {
@@ -794,6 +818,15 @@ class Application {
       await lifecycle.gracefulShutdown(this.dependencies);
     } catch (err) {
       log.warn({ err: err.message }, 'gracefulShutdown drain step failed');
+    }
+
+    // Phase 4: stop singleton manager first (leader-elected workers)
+    if (this.dependencies.singletonManager) {
+      try {
+        await this.dependencies.singletonManager.stop();
+      } catch (err) {
+        log.warn({ err: err.message }, 'singletonManager stop failed');
+      }
     }
 
     // Stop distributed-core cluster (graceful leave)
