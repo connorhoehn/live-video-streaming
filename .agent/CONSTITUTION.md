@@ -79,10 +79,11 @@ hardening + distributed-core integration.
    extractTextMetadataCues and decodeId3SampleText edge cases in
    player-shim/test/text-metadata-cue.test.js (252 LOC).
 
-2. **Broadcast SDK shim — full WHIP lifecycle coverage**. ~100–150 LOC.
-   Hub#146 scaffolded `web-broadcast-shim/`; wire remaining Stage
-   lifecycle (reconnect, bandwidth adaptation, error states).
-   Pick-this-if: VNL frontend migration to shim encounters gaps.
+2. ~~**Broadcast SDK shim — full WHIP lifecycle coverage**.~~ SHIPPED
+   (hub#274 reconnect + hub#353 tests, commits 81fdc1c + 57e2e31,
+   2026-05-01). RTCPeerConnection health monitoring, auto-reconnect,
+   error states (PUBLISH_ERROR/SUBSCRIBE_ERROR); 17 unit tests in
+   web-broadcast-shim/test/stage-lifecycle.test.js.
 
 3. ~~**Recording GC observability** (hub#144 follow-up).~~ SHIPPED
    (hub#284, commit df826d9, 2026-04-??). Pino-structured events for
@@ -95,10 +96,10 @@ hardening + distributed-core integration.
    validates Redis pub/sub across 3 pods with partition simulation in
    test/chat-hub-fanout.test.js (95 LOC).
 
-5. **Auth token refresh edge-cases** (hub#145 follow-up). ~60–100 LOC.
-   RS256 + JWKS shipped; add edge-case tests for key rotation, JWKS
-   fetch failure, clock skew.
-   Pick-this-if: auth hardening post-mortem or audit flags gaps.
+5. ~~**Auth token refresh edge-cases** (hub#145 follow-up).~~ SHIPPED
+   (hub#289, commit feabf56, 2026-05-01). 5 edge-case tests validate key
+   rotation, invalid kid, clock skew (nbf/exp), JWKS degradation in
+   test/auth-edge-cases.test.js (238 LOC).
 
 **Distributed-core integration (P2–P4):**
 
