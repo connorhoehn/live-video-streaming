@@ -1,0 +1,397 @@
+/**
+ * QoeCollector unit tests (hub#494, self-driven).
+ *
+ * Covers:
+ *   - start()/stop() lifecycle and interval timer management
+ *   - _tick() stats collection from producers/consumers
+ *   - _safeStats() aggregation: max timestamp selection, summing packets/bytes
+ *   - getStreamStats(), getNodeStats(), getPipeStats() getters
+ *   - Stream eviction when producer/consumer closes
+ *   - Pipe stats collection from meshPipeManager
+ */
+
+'use strict';
+
+const assert = require('assert');
+
+async function runTest(name, fn) {
+  try {
+    await fn();
+    console.log(`PASS  ${name}`);
+    return true;
+  } catch (err) {
+    console.error(`FAIL  ${name}: ${err && err.message}`);
+    if (err && err.stack) console.error(err.stack);
+    return false;
+  }
+}
+
+// Mock mediasoup Producer/Consumer with getStats()
+class MockProducer {
+  constructor(id, kind, stats) {
+    this.id = id;
+    this.kind = kind;
+    this._stats = stats || [];
+    this.closed = false;
+  }
+  async getStats() {
+    if (this.closed) throw new Error('closed');
+    return this._stats;
+  }
+}
+
+class MockConsumer {
+  constructor(id, kind, producerId, stats) {
+    this.id = id;
+    this.kind = kind;
+    this.producerId = producerId;
+    this._stats = stats || [];
+    this.closed = false;
+  }
+  async getStats() {
+    if (this.closed) throw new Error('closed');
+    return this._stats;
+  }
+}
+
+function mockTransportManager(transports) {
+  return { transports: new Map(transports), pipeTransports: new Map() };
+}
+
+function mockMeshPipeManager(pipedProducers) {
+  return { pipedProducers: new Map(pipedProducers) };
+}
+
+// Mock prom-client metrics module
+function mockMetrics() {
+  const store = new Map();
+  function mockGauge(name) {
+    return {
+      labels: (labels) => ({
+        set: (val) => {
+          const key = `${name}:${JSON.stringify(labels)}`;
+          store.set(key, val);
+        }
+      }),
+      set: (labels, val) => {
+        const key = `${name}:${JSON.stringify(labels)}`;
+        store.set(key, val);
+      },
+      remove: () => {}
+    };
+  }
+
+  return {
+    contentType: 'text/plain; version=0.0.4',
+    gauges: {
+      localProducers: mockGauge('localProducers'),
+      localConsumers: mockGauge('localConsumers'),
+      pipeCount: mockGauge('pipeCount'),
+      pipedProducers: mockGauge('pipedProducers'),
+      nodeTotalBitrate: mockGauge('nodeTotalBitrate'),
+      streamBitrate: mockGauge('streamBitrate'),
+      streamPacketsLost: mockGauge('streamPacketsLost'),
+      streamPackets: mockGauge('streamPackets'),
+      streamBytes: mockGauge('streamBytes'),
+      streamJitter: mockGauge('streamJitter'),
+      streamRtt: mockGauge('streamRtt'),
+      pipeStreamBitrate: mockGauge('pipeStreamBitrate'),
+      pipeStreamPacketsLost: mockGauge('pipeStreamPacketsLost')
+    },
+    incMeshBytes: () => {},
+    setActiveTransports: () => {},
+    register: {
+      metrics: () => 'mock prometheus output'
+    },
+    _store: store
+  };
+}
+
+function withMockedMetrics(metricsImpl, fn) {
+  const Module = require('module');
+  const origRequire = Module.prototype.require;
+  Module.prototype.require = function (id) {
+    if (id === '../observability/metrics' || id.endsWith('/observability/metrics')) {
+      return metricsImpl;
+    }
+    return origRequire.apply(this, arguments);
+  };
+  try {
+    return fn();
+  } finally {
+    Module.prototype.require = origRequire;
+  }
+}
+
+async function testStartStop() {
+  const metricsImpl = mockMetrics();
+  delete require.cache[require.resolve('../src/services/qoeCollector')];
+  const QoeCollector = withMockedMetrics(metricsImpl, () => require('../src/services/qoeCollector'));
+
+  const collector = new QoeCollector({ nodeId: 'test-node' });
+  const tm = mockTransportManager([]);
+  const mpm = mockMeshPipeManager([]);
+
+  assert.strictEqual(collector._timer, null, 'timer should be null before start');
+
+  collector.start({ transportManager: tm, meshPipeManager: mpm, intervalMs: 100 });
+  assert.ok(collector._timer, 'timer should be set after start');
+
+  // Wait a bit to ensure _tick runs at least once
+  await new Promise(r => setTimeout(r, 150));
+
+  collector.stop();
+  assert.strictEqual(collector._timer, null, 'timer should be null after stop');
+}
+
+async function testGetters() {
+  const metricsImpl = mockMetrics();
+  delete require.cache[require.resolve('../src/services/qoeCollector')];
+  const QoeCollector = withMockedMetrics(metricsImpl, () => require('../src/services/qoeCollector'));
+
+  const collector = new QoeCollector({ nodeId: 'node1' });
+
+  // Initially empty
+  assert.deepStrictEqual(collector.getStreamStats(), []);
+  assert.deepStrictEqual(collector.getPipeStats(), []);
+
+  const nodeStats = collector.getNodeStats();
+  assert.strictEqual(nodeStats.nodeId, 'node1');
+  assert.strictEqual(nodeStats.totalProducers, 0);
+  assert.strictEqual(nodeStats.totalConsumers, 0);
+}
+
+async function testTickCollectsProducerStats() {
+  const metricsImpl = mockMetrics();
+  delete require.cache[require.resolve('../src/services/qoeCollector')];
+  const QoeCollector = withMockedMetrics(metricsImpl, () => require('../src/services/qoeCollector'));
+
+  const producer = new MockProducer('prod1', 'audio', [
+    { timestamp: 1000, bitrate: 64000, packetCount: 100, byteCount: 8000, packetsLost: 2, jitter: 5, roundTripTime: 30 }
+  ]);
+
+  const transport = {
+    closed: false,
+    appData: {
+      producers: new Map([['prod1', producer]])
+    }
+  };
+
+  const tm = mockTransportManager([
+    ['trans1', { transport, type: 'producer', roomId: 'room1', participantId: 'part1' }]
+  ]);
+  const mpm = mockMeshPipeManager([]);
+
+  const collector = new QoeCollector({ nodeId: 'node1' });
+  collector.transportManager = tm;
+  collector.meshPipeManager = mpm;
+
+  await collector._tick();
+
+  const streamStats = collector.getStreamStats();
+  assert.strictEqual(streamStats.length, 1, 'should have 1 stream stat');
+  const stat = streamStats[0];
+  assert.strictEqual(stat.id, 'prod1');
+  assert.strictEqual(stat.kind, 'audio');
+  assert.strictEqual(stat.role, 'producer');
+  assert.strictEqual(stat.roomId, 'room1');
+  assert.strictEqual(stat.participantId, 'part1');
+  assert.strictEqual(stat.bitrate, 64000);
+  assert.strictEqual(stat.packetCount, 100);
+  assert.strictEqual(stat.byteCount, 8000);
+  assert.strictEqual(stat.packetsLost, 2);
+  assert.strictEqual(stat.jitter, 5);
+  assert.strictEqual(stat.roundTripTime, 30);
+
+  const nodeStats = collector.getNodeStats();
+  assert.strictEqual(nodeStats.totalProducers, 1);
+  assert.strictEqual(nodeStats.totalBitrateBps, 64000);
+}
+
+async function testTickCollectsConsumerStats() {
+  const metricsImpl = mockMetrics();
+  delete require.cache[require.resolve('../src/services/qoeCollector')];
+  const QoeCollector = withMockedMetrics(metricsImpl, () => require('../src/services/qoeCollector'));
+
+  const consumer = new MockConsumer('cons1', 'video', 'prod_remote', [
+    { timestamp: 2000, bitrate: 500000, packetCount: 200, byteCount: 60000, packetsLost: 5, jitter: 10 }
+  ]);
+
+  const transport = {
+    closed: false,
+    appData: {
+      consumers: new Map([['cons1', consumer]])
+    }
+  };
+
+  const tm = mockTransportManager([
+    ['trans2', { transport, type: 'consumer', roomId: 'room2', participantId: 'part2' }]
+  ]);
+  const mpm = mockMeshPipeManager([]);
+
+  const collector = new QoeCollector({ nodeId: 'node1' });
+  collector.transportManager = tm;
+  collector.meshPipeManager = mpm;
+
+  await collector._tick();
+
+  const streamStats = collector.getStreamStats();
+  assert.strictEqual(streamStats.length, 1);
+  const stat = streamStats[0];
+  assert.strictEqual(stat.id, 'cons1');
+  assert.strictEqual(stat.kind, 'video');
+  assert.strictEqual(stat.role, 'consumer');
+  assert.strictEqual(stat.producerId, 'prod_remote');
+  assert.strictEqual(stat.bitrate, 500000);
+
+  const nodeStats = collector.getNodeStats();
+  assert.strictEqual(nodeStats.totalConsumers, 1);
+  assert.strictEqual(nodeStats.totalBitrateBps, 500000);
+}
+
+async function testSafeStatsMaxTimestamp() {
+  const metricsImpl = mockMetrics();
+  delete require.cache[require.resolve('../src/services/qoeCollector')];
+  const QoeCollector = withMockedMetrics(metricsImpl, () => require('../src/services/qoeCollector'));
+
+  // Simulate multi-layer video: multiple stat entries with different timestamps
+  const producer = new MockProducer('prod_video', 'video', [
+    { timestamp: 1000, bitrate: 200000, packetCount: 50, byteCount: 10000, packetsLost: 1, jitter: 3 },
+    { timestamp: 1500, bitrate: 300000, packetCount: 60, byteCount: 15000, packetsLost: 2, jitter: 5 }, // latest timestamp
+    { timestamp: 900, bitrate: 100000, packetCount: 40, byteCount: 8000, packetsLost: 0, jitter: 2 }
+  ]);
+
+  const transport = {
+    closed: false,
+    appData: {
+      producers: new Map([['prod_video', producer]])
+    }
+  };
+
+  const tm = mockTransportManager([
+    ['trans', { transport, type: 'producer', roomId: 'room' }]
+  ]);
+  const mpm = mockMeshPipeManager([]);
+
+  const collector = new QoeCollector({ nodeId: 'node1' });
+  collector.transportManager = tm;
+  collector.meshPipeManager = mpm;
+
+  await collector._tick();
+
+  const streamStats = collector.getStreamStats();
+  const stat = streamStats[0];
+
+  // Should pick bitrate/jitter from entry with max timestamp (1500)
+  assert.strictEqual(stat.bitrate, 300000, 'should pick bitrate from latest timestamp');
+  assert.strictEqual(stat.jitter, 5, 'should pick jitter from latest timestamp');
+
+  // Should sum packetCount/byteCount/packetsLost across all entries
+  assert.strictEqual(stat.packetCount, 50 + 60 + 40, 'should sum packetCount');
+  assert.strictEqual(stat.byteCount, 10000 + 15000 + 8000, 'should sum byteCount');
+  assert.strictEqual(stat.packetsLost, 1 + 2 + 0, 'should sum packetsLost');
+}
+
+async function testStreamEviction() {
+  const metricsImpl = mockMetrics();
+  delete require.cache[require.resolve('../src/services/qoeCollector')];
+  const QoeCollector = withMockedMetrics(metricsImpl, () => require('../src/services/qoeCollector'));
+
+  const producer = new MockProducer('prod_temp', 'audio', [
+    { timestamp: 1000, bitrate: 32000, packetCount: 50, byteCount: 4000 }
+  ]);
+
+  const transport = {
+    closed: false,
+    appData: {
+      producers: new Map([['prod_temp', producer]])
+    }
+  };
+
+  const tm = mockTransportManager([
+    ['trans', { transport, type: 'producer', roomId: 'room' }]
+  ]);
+  const mpm = mockMeshPipeManager([]);
+
+  const collector = new QoeCollector({ nodeId: 'node1' });
+  collector.transportManager = tm;
+  collector.meshPipeManager = mpm;
+
+  await collector._tick();
+  assert.strictEqual(collector.getStreamStats().length, 1, 'should have 1 stream initially');
+
+  // Remove producer from transport
+  transport.appData.producers.delete('prod_temp');
+
+  await collector._tick();
+  assert.strictEqual(collector.getStreamStats().length, 0, 'stream should be evicted after producer removed');
+}
+
+async function testPipeStatsCollection() {
+  const metricsImpl = mockMetrics();
+  delete require.cache[require.resolve('../src/services/qoeCollector')];
+  const QoeCollector = withMockedMetrics(metricsImpl, () => require('../src/services/qoeCollector'));
+
+  const mpm = mockMeshPipeManager([
+    ['piped_prod1', {
+      sourceNodeId: 'remote-node-A',
+      kind: 'audio',
+      originalProducerId: 'orig_prod1',
+      roomId: 'room-cross-node'
+    }]
+  ]);
+
+  const tm = mockTransportManager([]);
+  tm.pipeTransports = new Map();
+
+  const collector = new QoeCollector({ nodeId: 'local-node' });
+  collector.transportManager = tm;
+  collector.meshPipeManager = mpm;
+
+  await collector._tick();
+
+  const pipeStats = collector.getPipeStats();
+  assert.strictEqual(pipeStats.length, 1, 'should have 1 pipe stat');
+  const stat = pipeStats[0];
+  assert.strictEqual(stat.id, 'piped_prod1');
+  assert.strictEqual(stat.remoteNode, 'remote-node-A');
+  assert.strictEqual(stat.kind, 'audio');
+  assert.strictEqual(stat.originalProducerId, 'orig_prod1');
+  assert.strictEqual(stat.roomId, 'room-cross-node');
+
+  const nodeStats = collector.getNodeStats();
+  assert.strictEqual(nodeStats.totalPipedProducers, 1);
+}
+
+async function testFormatPrometheus() {
+  const metricsImpl = mockMetrics();
+  delete require.cache[require.resolve('../src/services/qoeCollector')];
+  const QoeCollector = withMockedMetrics(metricsImpl, () => require('../src/services/qoeCollector'));
+
+  const collector = new QoeCollector({ nodeId: 'node1' });
+  const output = await collector.formatPrometheus();
+  assert.strictEqual(output, 'mock prometheus output', 'should return metrics registry output');
+}
+
+async function main() {
+  console.log('\n=== QoeCollector tests (hub#494, self-driven) ===');
+  const results = [];
+  results.push(await runTest('start/stop lifecycle', testStartStop));
+  results.push(await runTest('getStreamStats/getNodeStats/getPipeStats getters', testGetters));
+  results.push(await runTest('_tick() collects producer stats', testTickCollectsProducerStats));
+  results.push(await runTest('_tick() collects consumer stats', testTickCollectsConsumerStats));
+  results.push(await runTest('_safeStats() max timestamp + sum aggregation', testSafeStatsMaxTimestamp));
+  results.push(await runTest('stream eviction when producer removed', testStreamEviction));
+  results.push(await runTest('pipe stats collection from meshPipeManager', testPipeStatsCollection));
+  results.push(await runTest('formatPrometheus() returns metrics output', testFormatPrometheus));
+
+  const passed = results.filter(Boolean).length;
+  const total = results.length;
+  console.log(`\n${passed}/${total} passed`);
+  process.exit(passed === total ? 0 : 1);
+}
+
+main().catch((err) => {
+  console.error('test harness crashed:', err);
+  process.exit(2);
+});
