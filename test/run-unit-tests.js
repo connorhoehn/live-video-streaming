@@ -18,6 +18,7 @@ const UNIT_TESTS = [
   'coordination.test.js',
   'quota-enforcer.test.js',
   'viewer-tracker.test.js',
+  'circuit-breaker.test.js',
   // Add more as they're made mockable
 ];
 
