@@ -1,0 +1,92 @@
+#!/usr/bin/env node
+/**
+ * Unit test runner (hub#818)
+ *
+ * Runs tests that don't require external dependencies (Redis, cluster, mediasoup).
+ * Integration tests are excluded and should be run separately with a live cluster.
+ */
+
+const { spawn } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+
+// Unit tests that can run standalone with mocks
+const UNIT_TESTS = [
+  'recording-locks.test.js',
+  'singletons.test.js',
+  'flags.test.js',
+  'coordination.test.js',
+  // Add more as they're made mockable
+];
+
+// Integration tests that require live cluster (excluded from `npm test`)
+const INTEGRATION_TESTS = [
+  'cluster-test.js',
+  'cluster-adapter.test.js',
+  'cluster-kernel-smoke.test.js',
+  'distributed-core-smoke.test.js',
+  'chat-hub-fanout.test.js',
+  'api-timed-metadata.test.js',
+  // Add more as identified
+];
+
+async function runTest(file) {
+  return new Promise((resolve, reject) => {
+    const testPath = path.join(__dirname, file);
+    if (!fs.existsSync(testPath)) {
+      console.log(`⚠️  ${file} not found, skipping`);
+      return resolve({ file, skipped: true });
+    }
+
+    const proc = spawn('node', [testPath], {
+      stdio: 'inherit',
+      cwd: path.join(__dirname, '..')
+    });
+
+    proc.on('close', (code) => {
+      if (code === 0) {
+        resolve({ file, passed: true });
+      } else {
+        resolve({ file, passed: false, exitCode: code });
+      }
+    });
+
+    proc.on('error', (err) => {
+      reject({ file, error: err.message });
+    });
+  });
+}
+
+async function main() {
+  console.log('🧪 Running unit tests (no external dependencies required)\n');
+
+  const results = [];
+  for (const file of UNIT_TESTS) {
+    const result = await runTest(file);
+    results.push(result);
+  }
+
+  console.log('\n📊 Test Summary:');
+  const passed = results.filter(r => r.passed).length;
+  const failed = results.filter(r => !r.passed && !r.skipped).length;
+  const skipped = results.filter(r => r.skipped).length;
+
+  console.log(`  ✅ Passed: ${passed}`);
+  if (failed > 0) console.log(`  ❌ Failed: ${failed}`);
+  if (skipped > 0) console.log(`  ⚠️  Skipped: ${skipped}`);
+
+  if (failed > 0) {
+    console.log('\nSome tests failed.');
+    process.exit(1);
+  }
+
+  console.log('\n✅ All unit tests passed!');
+  console.log('\nTo run integration tests (requires live cluster):');
+  console.log('  npm run test:integration');
+  process.exit(0);
+}
+
+main().catch(err => {
+  console.error('Test runner failed:', err);
+  process.exit(1);
+});
