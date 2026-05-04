@@ -21,6 +21,7 @@ const UNIT_TESTS = [
   'circuit-breaker.test.js',
   'middleware/quotaMiddleware.test.js',
   'clip-manager.test.js',
+  'playback-auth.test.js',
   // Add more as they're made mockable
 ];
 
