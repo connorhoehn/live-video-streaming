@@ -31,6 +31,13 @@ run recording      validate-recording.sh
 run full-lifecycle validate-full-lifecycle.sh
 run chaos          validate-chaos.sh
 
+# Optional: partition canary (requires docker-compose)
+if command -v docker-compose &>/dev/null; then
+  run partition      validate-partition.sh
+else
+  echo "SKIP   partition (docker-compose not available)"
+fi
+
 echo
 echo "== Results =="
 PASS=0; FAIL=0; SKIP=0; TOTAL=0
