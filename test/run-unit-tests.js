@@ -25,6 +25,7 @@ const UNIT_TESTS = [
   'auth/bearerAuth.test.js',
   'auth/participantTokens.test.js',
   'auth/keys.test.js',
+  'hls/timed-metadata.test.js',
   // Add more as they're made mockable
 ];
 
