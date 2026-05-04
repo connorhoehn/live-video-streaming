@@ -88,6 +88,28 @@ leave at 180s; tightening is k8s scheduler latency, unrelated.
 | phase 2 | recording 404s but the dashboard surfaces "stale-leader" badge via the duplicate-claim metric. | TD-6 epoch fencing makes split-brain visible. |
 | phase 4 | recording downloads succeed regardless of which pod is alive. | S3-backed storage; `nodeId` stamp becomes irrelevant. |
 
+## validate-partition.sh — network partition split-brain prevention (Phase 2)
+
+Multi-pod network partition canary: isolates one pod (minority) from two
+pods (majority) via iptables, verifies Raft consensus prevents split-brain
+(exactly ONE owner), and measures time-to-recovery (TTR) for new channel
+creation on the majority partition.
+
+| Phase   | TTR_BUDGET | Outcome | Why |
+|---------|------------|---------|-----|
+| phase 2 | **15s** (measured 2026-05-04) | Passes: TTR within budget, split-brain prevented. | Raft election timeout ~5s + FailureDetector deadTimeout 6s + AutoReclaimPolicy jitter 500ms + WHIP retry ~3s. Baseline set post-hub#793 (ResourceRouter + EntityRegistry). |
+| phase 3 | 12s | Tighten after load-based placement optimizations reduce reclaim latency. | LeastLoadedPlacement may speed up resource transfer. |
+
+**What it tests:**
+- Injects iptables partition on sfu-0 (minority) to block traffic with sfu-1/sfu-2 (majority)
+- Verifies majority partition can still create channels and accept WHIP publishes (Raft quorum maintained)
+- Measures TTR from partition injection to successful new publish on majority pod
+- Split-brain check: queries all 3 pods for active producers, fails if ≥2 pods report ownership
+
+**Requires:** ≥3 sfu replicas (Raft needs majority). Fails fast with clear message if not met.
+
+**Env vars:** `TTR_BUDGET` (default 15s), `PARTITION_DURATION` (default 20s), `NS` (namespace).
+
 ## How to tighten
 
 1. After landing a migration phase, run the affected validate
