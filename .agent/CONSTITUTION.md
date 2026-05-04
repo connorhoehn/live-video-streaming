@@ -74,10 +74,10 @@ hardening + distributed-core integration.
 
 **Post-parity hardening (P3–P4):**
 
-1. **Player SDK polish — TEXT_METADATA_CUE edge cases**. ~80–120 LOC.
-   Hub#152 wired DATERANGE + ID3; stress-test against real VNL
-   ad-overlay payloads, verify fallback when metadata missing.
-   Pick-this-if: VNL ad-overlay integration testing reveals gaps.
+1. ~~**Player SDK polish — TEXT_METADATA_CUE edge cases**.~~ SHIPPED
+   (hub#780, commit ed6bef9, 2026-05-04). 16 unit tests validate
+   extractTextMetadataCues and decodeId3SampleText edge cases in
+   player-shim/test/text-metadata-cue.test.js (252 LOC).
 
 2. **Broadcast SDK shim — full WHIP lifecycle coverage**. ~100–150 LOC.
    Hub#146 scaffolded `web-broadcast-shim/`; wire remaining Stage
