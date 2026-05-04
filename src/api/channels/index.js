@@ -615,6 +615,12 @@ module.exports = (deps) => {
   r.get('/:arn/clips/:clipId/download', downloadClip(deps));
   r.delete('/:arn/clips/:clipId', deleteClip(deps));
 
+  // Chat bans API (hub#799) — ban/unban users, list bans
+  const { banUser, unbanUser, listBans } = require('./chatBans');
+  r.post('/:arn/chat/ban', express.json({ limit: '4kb' }), banUser(deps));
+  r.delete('/:arn/chat/ban/:userId', unbanUser(deps));
+  r.get('/:arn/chat/bans', listBans(deps));
+
   // Channel-scoped media transport API (mediasoup-client compatible).
   r.use('/:arn', channelTransports(deps));
 

@@ -36,7 +36,18 @@ class ChatHub {
     return s;
   }
 
-  subscribe(arn, ws, userInfo) {
+  async subscribe(arn, ws, userInfo) {
+    const userId = (userInfo && userInfo.userId) || null;
+    // Check if user is banned before allowing subscription (hub#799)
+    if (userId && this.redisMesh && this.redisMesh.connected) {
+      const { isUserBanned } = require('../api/channels/chatBans');
+      const banned = await isUserBanned(this.redisMesh.client, arn, userId);
+      if (banned) {
+        const err = new Error('User is banned from this channel');
+        err.code = 'USER_BANNED';
+        throw err;
+      }
+    }
     const entry = { ws, userInfo: userInfo || {} };
     this._set(arn).add(entry);
     ws._chatEntry = entry;
@@ -181,13 +192,24 @@ class ChatHub {
 
   async sendMessage({ arn, userInfo, content, attributes, requestId }) {
     if (!arn || typeof content !== 'string') throw new Error('arn and content required');
+    const userId = (userInfo && userInfo.userId) || null;
+    // Check if user is banned before allowing message send (hub#799)
+    if (userId && this.redisMesh && this.redisMesh.connected) {
+      const { isUserBanned } = require('../api/channels/chatBans');
+      const banned = await isUserBanned(this.redisMesh.client, arn, userId);
+      if (banned) {
+        const err = new Error('User is banned from this channel');
+        err.code = 'USER_BANNED';
+        throw err;
+      }
+    }
     const id = crypto.randomBytes(12).toString('hex');
     const message = {
       Type: 'MESSAGE',
       Id: id,
       RequestId: requestId,
       Sender: {
-        UserId: (userInfo && userInfo.userId) || 'server',
+        UserId: userId || 'server',
         Attributes: (userInfo && userInfo.attributes) || {}
       },
       Content: content,
