@@ -1,0 +1,136 @@
+const log = require('../log').child({ subsystem: 'playback-auth' });
+const jwt = require('jsonwebtoken');
+const keys = require('./keys');
+
+/**
+ * Playback authorization middleware for HLS and WHEP endpoints.
+ * Validates JWT tokens passed via ?token= query param when channel has authorized=true.
+ *
+ * Token claims:
+ *   - channelArn: string (required)
+ *   - exp: number (required, expiration timestamp)
+ *   - viewerSession: string (optional, for viewer tracking)
+ *
+ * Usage:
+ *   const playbackAuth = require('./auth/playbackAuth');
+ *   router.get('/hls/playlist.m3u8', playbackAuth(deps), handler);
+ */
+
+/**
+ * Generate a playback token for a channel.
+ * @param {string} channelArn - Channel ARN
+ * @param {object} options
+ * @param {number} [options.ttlSeconds=3600] - Token validity duration
+ * @param {string} [options.viewerSession] - Viewer session ID for tracking
+ * @returns {string} Signed JWT token
+ */
+function generatePlaybackToken(channelArn, options = {}) {
+  const ttlSeconds = options.ttlSeconds || 3600;
+  const keyData = keys.load();
+
+  const payload = {
+    channelArn,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+    iat: Math.floor(Date.now() / 1000),
+  };
+
+  if (options.viewerSession) {
+    payload.viewerSession = options.viewerSession;
+  }
+
+  const token = jwt.sign(payload, keyData.activeKey.privateKey, {
+    algorithm: 'RS256',
+    keyid: keyData.activeKey.kid,
+  });
+
+  return token;
+}
+
+/**
+ * Verify a playback token.
+ * @param {string} token - JWT token
+ * @returns {object|null} Decoded payload if valid, null otherwise
+ */
+function verifyPlaybackToken(token) {
+  try {
+    const keyData = keys.load();
+
+    // Try each public key (supports rotation)
+    for (const keyInfo of keyData.allPublicKeys) {
+      try {
+        const decoded = jwt.verify(token, keyInfo.publicKey, {
+          algorithms: ['RS256'],
+        });
+        return decoded;
+      } catch (err) {
+        // Try next key
+        continue;
+      }
+    }
+    return null;
+  } catch (err) {
+    log.warn({ err: err.message }, 'token verification failed');
+    return null;
+  }
+}
+
+/**
+ * Express middleware factory for playback authorization.
+ * @param {object} deps - Application dependencies
+ * @param {object} deps.channelStore - Channel metadata store
+ * @returns {Function} Express middleware
+ */
+function playbackAuthMiddleware(deps) {
+  return async (req, res, next) => {
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+
+      // Check if channel requires authorization
+      const channel = await deps.channelStore.get(arn);
+      if (!channel || !channel.authorized) {
+        // Channel is public or doesn't exist — let it through
+        // (404 will be handled by the actual handler)
+        return next();
+      }
+
+      // Channel is private — require token
+      const token = req.query.token;
+      if (!token) {
+        log.info({ arn }, 'playback denied: missing token for authorized channel');
+        return res.status(403).json({
+          error: 'Authorization required',
+          code: 'TOKEN_MISSING',
+        });
+      }
+
+      const decoded = verifyPlaybackToken(token);
+      if (!decoded) {
+        log.info({ arn }, 'playback denied: invalid token');
+        return res.status(403).json({
+          error: 'Invalid or expired token',
+          code: 'TOKEN_INVALID',
+        });
+      }
+
+      // Verify token is for this channel
+      if (decoded.channelArn !== arn) {
+        log.info({ arn, tokenArn: decoded.channelArn }, 'playback denied: token ARN mismatch');
+        return res.status(403).json({
+          error: 'Token not valid for this channel',
+          code: 'TOKEN_ARN_MISMATCH',
+        });
+      }
+
+      // Token is valid — attach decoded payload to request
+      req.playbackToken = decoded;
+      next();
+    } catch (err) {
+      log.error({ err: err.message }, 'playback auth middleware error');
+      res.status(500).json({ error: 'Authorization check failed' });
+    }
+  };
+}
+
+module.exports = playbackAuthMiddleware;
+module.exports.generatePlaybackToken = generatePlaybackToken;
+module.exports.verifyPlaybackToken = verifyPlaybackToken;

@@ -5,9 +5,11 @@ const path = require('path');
 const channelTransports = require('./transports');
 const whepHandler = require('./whep');
 const participantTokensHandler = require('./participantTokens');
+const playbackTokensHandler = require('./playbackTokens');
 const { playlist: hlsPlaylist, segment: hlsSegment } = require('./hls');
 const { post: timedMetadataPost } = require('./timedMetadata');
 const { post: chatTokensPost } = require('./chatTokens');
+const playbackAuthMiddleware = require('../../auth/playbackAuth');
 const DvrPlaylist = require('../../dvr/DvrPlaylist');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
@@ -275,12 +277,13 @@ module.exports = (deps) => {
       res.status(500).type('text/plain').send(err.message);
     }
   });
-  // WHEP: raw SDP body
-  r.post('/:arn/whep', express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), whepHandler(deps));
+  // WHEP: raw SDP body (with playback auth)
+  r.post('/:arn/whep', express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), playbackAuthMiddleware(deps), whepHandler(deps));
 
   // HLS playback (per-channel ffmpeg muxer; idempotent ensure on first playlist hit)
-  r.get('/:arn/hls/playlist.m3u8', hlsPlaylist(deps));
-  r.get('/:arn/hls/:segment', hlsSegment(deps));
+  // Apply playback auth to protect authorized channels
+  r.get('/:arn/hls/playlist.m3u8', playbackAuthMiddleware(deps), hlsPlaylist(deps));
+  r.get('/:arn/hls/:segment', playbackAuthMiddleware(deps), hlsSegment(deps));
 
   // Timed-metadata injection (hub#141): payload appears as #EXT-X-DATERANGE on
   // the next playlist serve. Admin-token gated.
@@ -358,13 +361,14 @@ module.exports = (deps) => {
     }
   });
 
-  r.post('/', async (req, res) => {
+  r.post('/', express.json({ limit: '16kb' }), async (req, res) => {
     try {
       const channel = await channelStore.create({
         name: req.body && req.body.name,
         webhookUrl: req.body && req.body.webhookUrl,
         recordingConfiguration: req.body && req.body.recordingConfiguration,
-        thumbnailConfig: req.body && req.body.thumbnailConfig
+        thumbnailConfig: req.body && req.body.thumbnailConfig,
+        authorized: req.body && req.body.authorized
       });
       res.status(201).json(channel);
     } catch (e) { res.status(500).json({ error: e.message }); }
@@ -507,6 +511,30 @@ module.exports = (deps) => {
   });
 
   r.post('/:arn/participant-tokens', participantTokensHandler(deps));
+
+  // Playback tokens for authorized channels (hub#790)
+  r.post('/:arn/playback-tokens', express.json({ limit: '4kb' }), playbackTokensHandler(deps));
+
+  // PUT /:arn/authorized   Bearer streamKey or admin token, body { authorized: true|false }
+  r.put('/:arn/authorized', express.json({ limit: '4kb' }), async (req, res) => {
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) {
+        return res.status(401).json({ error: 'missing bearer token' });
+      }
+      const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
+      if (!ch) return res.status(403).json({ error: 'invalid credentials' });
+      const { authorized } = req.body || {};
+      if (typeof authorized !== 'boolean') {
+        return res.status(400).json({ error: 'authorized (boolean) required' });
+      }
+      const updated = await channelStore.setAuthorized(arn, authorized);
+      if (!updated) return res.status(404).json({ error: 'not found' });
+      res.json(updated);
+    } catch (e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
 
   r.post('/:arn/keys/rotate', async (req, res) => {
     try {

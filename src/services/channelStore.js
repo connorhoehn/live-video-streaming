@@ -39,11 +39,12 @@ function decodeThumbnailConfig(raw) {
 
 function normalizeChannel(data) {
   if (!data || !data.arn) return null;
-  const { recordingConfiguration, thumbnailConfig, ...rest } = data;
+  const { recordingConfiguration, thumbnailConfig, authorized, ...rest } = data;
   return {
     ...rest,
     recordingConfiguration: decodeRecordingConfig(recordingConfiguration),
-    thumbnailConfig: decodeThumbnailConfig(thumbnailConfig)
+    thumbnailConfig: decodeThumbnailConfig(thumbnailConfig),
+    authorized: authorized === 'true' || authorized === true
   };
 }
 
@@ -64,7 +65,7 @@ class ChannelStore {
   get connected() { return this.redis && this.redis.connected; }
   get client() { return this.redis.client; }
 
-  async create({ name, webhookUrl, recordingConfiguration, thumbnailConfig }) {
+  async create({ name, webhookUrl, recordingConfiguration, thumbnailConfig, authorized }) {
     if (!this.connected) throw new Error('Redis not connected');
     const arn = newArn();
     const streamKey = newStreamKey();
@@ -79,11 +80,12 @@ class ChannelStore {
       playbackUrl: `${this.playbackBase}/api/channels/${encodeURIComponent(arn)}/whep`,
       webhookUrl: webhookUrl || '',
       recordingConfiguration: JSON.stringify(recCfg),
-      thumbnailConfig: JSON.stringify(thumbCfg)
+      thumbnailConfig: JSON.stringify(thumbCfg),
+      authorized: authorized ? 'true' : 'false'
     };
     await this.client.hSet(`channel:${arn}`, channel);
     await this.client.set(`streamkey:${streamKey}`, arn);
-    return { ...channel, recordingConfiguration: recCfg, thumbnailConfig: thumbCfg };
+    return { ...channel, recordingConfiguration: recCfg, thumbnailConfig: thumbCfg, authorized: Boolean(authorized) };
   }
 
   async setWebhookUrl(arn, url) {
@@ -110,6 +112,14 @@ class ChannelStore {
     const thumbCfg = decodeThumbnailConfig(config);
     await this.client.hSet(`channel:${arn}`, { thumbnailConfig: JSON.stringify(thumbCfg) });
     return { ...ch, thumbnailConfig: thumbCfg };
+  }
+
+  async setAuthorized(arn, authorized) {
+    if (!this.connected) return null;
+    const ch = await this.get(arn);
+    if (!ch) return null;
+    await this.client.hSet(`channel:${arn}`, { authorized: authorized ? 'true' : 'false' });
+    return { ...ch, authorized: Boolean(authorized) };
   }
 
   async get(arn) {
