@@ -26,10 +26,39 @@ module.exports = (deps) => {
       return res.status(415).type('text/plain').send('expected application/sdp body');
     }
 
+    // Phase 2: If distributed-core is active, check room ownership and redirect if needed
+    if (deps.clusterAdapter) {
+      const existingEntity = deps.clusterAdapter.roomScope.getEntity(arn);
+      if (existingEntity && !deps.clusterAdapter.roomScope.isLocal(arn)) {
+        // Channel exists on another node - redirect there
+        log.info({ arn, ownerNodeId: existingEntity.ownerNodeId }, 'WHIP redirecting to owner');
+        return res.status(307).json({
+          redirect: true,
+          nodeId: existingEntity.ownerNodeId,
+          channelArn: arn
+        });
+      }
+    }
+
     const { parsed, dtlsParameters, mediaPlans } = parseOffer(sdp);
 
     const participantId = req.query.participantId || `whip-${Date.now()}`;
-    const room = deps.roomManager.getRoom(arn) || await deps.roomManager.createRoom({ roomId: arn });
+    let room = deps.roomManager.getRoom(arn);
+    const isNewRoom = !room;
+    if (!room) {
+      room = await deps.roomManager.createRoom({ roomId: arn });
+      // Claim ownership in distributed-core if available
+      if (deps.clusterAdapter) {
+        try {
+          await deps.clusterAdapter.roomScope.claim(arn, {
+            metadata: { createdAt: Date.now(), source: 'whip' }
+          });
+          log.info({ arn }, 'claimed channel ownership');
+        } catch (claimError) {
+          log.warn({ err: claimError.message }, 'could not claim channel in cluster');
+        }
+      }
+    }
     if (!room.participants.has(participantId)) {
       room.participants.set(participantId, {
         id: participantId,

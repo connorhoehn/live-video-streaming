@@ -48,6 +48,19 @@ module.exports = (deps) => {
     const ch = await deps.channelStore.get(arn);
     if (!ch) return res.status(404).type('text/plain').send('channel not found');
 
+    // Phase 2: If distributed-core is active, redirect to owner if channel is on another node
+    if (deps.clusterAdapter) {
+      const entity = deps.clusterAdapter.roomScope.getEntity(arn);
+      if (entity && !deps.clusterAdapter.roomScope.isLocal(arn)) {
+        log.info({ arn, ownerNodeId: entity.ownerNodeId }, 'WHEP redirecting to owner');
+        return res.status(307).json({
+          redirect: true,
+          nodeId: entity.ownerNodeId,
+          channelArn: arn
+        });
+      }
+    }
+
     const sdp = req.body;
     if (typeof sdp !== 'string' || !sdp.includes('v=0')) {
       return res.status(415).type('text/plain').send('expected application/sdp body');

@@ -77,6 +77,20 @@ const playlist = (deps) => async (req, res) => {
   corsHeaders(res);
   try {
     const arn = decodeURIComponent(req.params.arn);
+
+    // Phase 2: If distributed-core is active, redirect to owner if channel is on another node
+    if (deps.clusterAdapter) {
+      const entity = deps.clusterAdapter.roomScope.getEntity(arn);
+      if (entity && !deps.clusterAdapter.roomScope.isLocal(arn)) {
+        log.info({ arn, ownerNodeId: entity.ownerNodeId }, 'HLS playlist redirecting to owner');
+        return res.status(307).json({
+          redirect: true,
+          nodeId: entity.ownerNodeId,
+          channelArn: arn
+        });
+      }
+    }
+
     const ch = await deps.channelStore.get(arn);
     if (!ch) return res.status(404).type('text/plain').send('channel not found');
 
@@ -151,6 +165,20 @@ const segment = (deps) => async (req, res) => {
     const seg = req.params.segment;
     if (!/^[a-zA-Z0-9._-]+\.(ts|m4s|mp4|m3u8)$/.test(seg)) {
       return res.status(400).type('text/plain').send('bad segment name');
+    }
+
+    // Phase 2: If distributed-core is active, redirect to owner if channel is on another node
+    if (deps.clusterAdapter) {
+      const entity = deps.clusterAdapter.roomScope.getEntity(arn);
+      if (entity && !deps.clusterAdapter.roomScope.isLocal(arn)) {
+        log.info({ arn, ownerNodeId: entity.ownerNodeId }, 'HLS segment redirecting to owner');
+        return res.status(307).json({
+          redirect: true,
+          nodeId: entity.ownerNodeId,
+          channelArn: arn,
+          segment: seg
+        });
+      }
     }
     const dir = deps.hlsMuxer.channelDir(arn);
     const segPath = path.join(dir, seg);
