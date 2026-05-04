@@ -15,8 +15,18 @@ const path = require('path');
 const { injectDateranges } = require('../../hls/TimedMetadata');
 const { injectServerControl } = require('../../hls/llhlsUtils');
 
-function corsHeaders(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+function corsHeaders(res, channel) {
+  // hub#802: Private channels require origin whitelist
+  if (channel && channel.type === 'PRIVATE') {
+    const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').filter(Boolean);
+    const origin = res.req.headers.origin;
+    if (allowedOrigins.length > 0 && origin && allowedOrigins.includes(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+    }
+    // No wildcard for private channels
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
   res.setHeader('Access-Control-Allow-Headers', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
 }
@@ -75,7 +85,6 @@ async function blockUntilReady(playlistPath, wantMsn, wantPart, maxWaitMs = 5000
 }
 
 const playlist = (deps) => async (req, res) => {
-  corsHeaders(res);
   try {
     const arn = decodeURIComponent(req.params.arn);
 
@@ -94,6 +103,8 @@ const playlist = (deps) => async (req, res) => {
 
     const ch = await deps.channelStore.get(arn);
     if (!ch) return res.status(404).type('text/plain').send('channel not found');
+
+    corsHeaders(res, ch);
 
     let dir;
     try {
@@ -172,13 +183,16 @@ const playlist = (deps) => async (req, res) => {
 };
 
 const segment = (deps) => async (req, res) => {
-  corsHeaders(res);
   try {
     const arn = decodeURIComponent(req.params.arn);
     const seg = req.params.segment;
     if (!/^[a-zA-Z0-9._-]+\.(ts|m4s|mp4|m3u8)$/.test(seg)) {
       return res.status(400).type('text/plain').send('bad segment name');
     }
+
+    // Fetch channel for CORS headers (hub#802)
+    const ch = await deps.channelStore.get(arn);
+    corsHeaders(res, ch);
 
     // Phase 2: If distributed-core is active, redirect to owner if channel is on another node
     if (deps.clusterAdapter) {

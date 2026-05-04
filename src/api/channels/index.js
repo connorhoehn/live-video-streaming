@@ -369,7 +369,8 @@ module.exports = (deps) => {
         webhookUrl: req.body && req.body.webhookUrl,
         recordingConfiguration: req.body && req.body.recordingConfiguration,
         thumbnailConfig: req.body && req.body.thumbnailConfig,
-        authorized: req.body && req.body.authorized
+        authorized: req.body && req.body.authorized,
+        type: req.body && req.body.type
       });
       res.status(201).json(channel);
     } catch (e) { res.status(500).json({ error: e.message }); }
@@ -549,6 +550,27 @@ module.exports = (deps) => {
         return res.status(400).json({ error: 'authorized (boolean) required' });
       }
       const updated = await channelStore.setAuthorized(arn, authorized);
+      if (!updated) return res.status(404).json({ error: 'not found' });
+      res.json(updated);
+    } catch (e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // PUT /:arn/type   Bearer streamKey or admin token, body { type: 'STANDARD' | 'PRIVATE' }
+  r.put('/:arn/type', express.json({ limit: '4kb' }), async (req, res) => {
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) {
+        return res.status(401).json({ error: 'missing bearer token' });
+      }
+      const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
+      if (!ch) return res.status(403).json({ error: 'invalid credentials' });
+      const { type } = req.body || {};
+      if (type !== 'STANDARD' && type !== 'PRIVATE') {
+        return res.status(400).json({ error: 'type must be STANDARD or PRIVATE' });
+      }
+      const updated = await channelStore.setType(arn, type);
       if (!updated) return res.status(404).json({ error: 'not found' });
       res.json(updated);
     } catch (e) {

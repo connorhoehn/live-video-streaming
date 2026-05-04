@@ -85,11 +85,17 @@ function playbackAuthMiddleware(deps) {
     try {
       const arn = decodeURIComponent(req.params.arn);
 
-      // Check if channel requires authorization
+      // Check if channel requires authorization (hub#802)
+      // Both authorized=true (legacy) and type=PRIVATE require tokens
       const channel = await deps.channelStore.get(arn);
-      if (!channel || !channel.authorized) {
-        // Channel is public or doesn't exist — let it through
-        // (404 will be handled by the actual handler)
+      if (!channel) {
+        // Channel doesn't exist — let it through, 404 handled by handler
+        return next();
+      }
+
+      const requiresAuth = channel.authorized || channel.type === 'PRIVATE';
+      if (!requiresAuth) {
+        // Channel is public — let it through
         return next();
       }
 

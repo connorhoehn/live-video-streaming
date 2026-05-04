@@ -39,12 +39,13 @@ function decodeThumbnailConfig(raw) {
 
 function normalizeChannel(data) {
   if (!data || !data.arn) return null;
-  const { recordingConfiguration, thumbnailConfig, authorized, ...rest } = data;
+  const { recordingConfiguration, thumbnailConfig, authorized, type, ...rest } = data;
   return {
     ...rest,
     recordingConfiguration: decodeRecordingConfig(recordingConfiguration),
     thumbnailConfig: decodeThumbnailConfig(thumbnailConfig),
-    authorized: authorized === 'true' || authorized === true
+    authorized: authorized === 'true' || authorized === true,
+    type: type === 'PRIVATE' ? 'PRIVATE' : 'STANDARD'
   };
 }
 
@@ -65,12 +66,13 @@ class ChannelStore {
   get connected() { return this.redis && this.redis.connected; }
   get client() { return this.redis.client; }
 
-  async create({ name, webhookUrl, recordingConfiguration, thumbnailConfig, authorized }) {
+  async create({ name, webhookUrl, recordingConfiguration, thumbnailConfig, authorized, type }) {
     if (!this.connected) throw new Error('Redis not connected');
     const arn = newArn();
     const streamKey = newStreamKey();
     const recCfg = decodeRecordingConfig(recordingConfiguration);
     const thumbCfg = decodeThumbnailConfig(thumbnailConfig);
+    const channelType = type === 'PRIVATE' ? 'PRIVATE' : 'STANDARD';
     const channel = {
       arn,
       name: name || arn.split('/').pop(),
@@ -81,11 +83,12 @@ class ChannelStore {
       webhookUrl: webhookUrl || '',
       recordingConfiguration: JSON.stringify(recCfg),
       thumbnailConfig: JSON.stringify(thumbCfg),
-      authorized: authorized ? 'true' : 'false'
+      authorized: authorized ? 'true' : 'false',
+      type: channelType
     };
     await this.client.hSet(`channel:${arn}`, channel);
     await this.client.set(`streamkey:${streamKey}`, arn);
-    return { ...channel, recordingConfiguration: recCfg, thumbnailConfig: thumbCfg, authorized: Boolean(authorized) };
+    return { ...channel, recordingConfiguration: recCfg, thumbnailConfig: thumbCfg, authorized: Boolean(authorized), type: channelType };
   }
 
   async setWebhookUrl(arn, url) {
@@ -120,6 +123,15 @@ class ChannelStore {
     if (!ch) return null;
     await this.client.hSet(`channel:${arn}`, { authorized: authorized ? 'true' : 'false' });
     return { ...ch, authorized: Boolean(authorized) };
+  }
+
+  async setType(arn, type) {
+    if (!this.connected) return null;
+    const ch = await this.get(arn);
+    if (!ch) return null;
+    const channelType = type === 'PRIVATE' ? 'PRIVATE' : 'STANDARD';
+    await this.client.hSet(`channel:${arn}`, { type: channelType });
+    return { ...ch, type: channelType };
   }
 
   async get(arn) {
