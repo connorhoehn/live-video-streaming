@@ -17,6 +17,7 @@ const UNIT_TESTS = [
   'flags.test.js',
   'coordination.test.js',
   'MediaSoupLoadPlacement.test.js',
+  'StreamEventsHub.test.js',
   // Add more as they're made mockable
 ];
 
