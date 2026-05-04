@@ -22,6 +22,8 @@ const UNIT_TESTS = [
   'middleware/quotaMiddleware.test.js',
   'clip-manager.test.js',
   'playback-auth.test.js',
+  'auth/bearerAuth.test.js',
+  'auth/participantTokens.test.js',
   // Add more as they're made mockable
 ];
 
