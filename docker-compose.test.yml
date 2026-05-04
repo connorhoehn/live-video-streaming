@@ -1,0 +1,122 @@
+version: '3.9'
+
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - test-net
+
+  sfu1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      NODE_ID: sfu1
+      PORT: 3001
+      REDIS_URL: redis://redis:6379
+      MEDIASOUP_ANNOUNCED_IP: sfu1
+      NODE_ENV: test
+      USE_DISTRIBUTED_CORE: "true"
+      CLUSTER_SEEDS: sfu1:4000,sfu2:4000,sfu3:4000
+    ports:
+      - "3001:3001"
+      - "4001:4000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - test-net
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:3001/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  sfu2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      NODE_ID: sfu2
+      PORT: 3001
+      REDIS_URL: redis://redis:6379
+      MEDIASOUP_ANNOUNCED_IP: sfu2
+      NODE_ENV: test
+      USE_DISTRIBUTED_CORE: "true"
+      CLUSTER_SEEDS: sfu1:4000,sfu2:4000,sfu3:4000
+    ports:
+      - "3002:3001"
+      - "4002:4000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - test-net
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:3001/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  sfu3:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      NODE_ID: sfu3
+      PORT: 3001
+      REDIS_URL: redis://redis:6379
+      MEDIASOUP_ANNOUNCED_IP: sfu3
+      NODE_ENV: test
+      USE_DISTRIBUTED_CORE: "true"
+      CLUSTER_SEEDS: sfu1:4000,sfu2:4000,sfu3:4000
+    ports:
+      - "3003:3001"
+      - "4003:4000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - test-net
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:3001/health', (r) => process.exit(r.statusCode === 200 ? 0 : 1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  test-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.tester
+    environment:
+      SFU1_URL: http://sfu1:3001
+      SFU2_URL: http://sfu2:3001
+      SFU3_URL: http://sfu3:3001
+      REDIS_URL: redis://redis:6379
+      NODE_ENV: test
+    depends_on:
+      sfu1:
+        condition: service_healthy
+      sfu2:
+        condition: service_healthy
+      sfu3:
+        condition: service_healthy
+    networks:
+      - test-net
+    volumes:
+      - ./test-output:/app/test-output
+    command: npm test
+
+networks:
+  test-net:
+    driver: bridge

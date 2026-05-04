@@ -1,9 +1,22 @@
 FROM mwader/static-ffmpeg:7.1 AS ffmpeg
-FROM alpine:3.19
 
-RUN apk add --no-cache curl socat bash bind-tools jq
+FROM node:20-bullseye
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl socat bash jq dnsutils netcat \
+  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=ffmpeg /ffmpeg /usr/local/bin/ffmpeg
 COPY --from=ffmpeg /ffprobe /usr/local/bin/ffprobe
 
-ENTRYPOINT ["/bin/sh", "-c", "echo \"tester ready: $(ffmpeg -version | head -1)\" && sleep infinity"]
+WORKDIR /app
+
+COPY package*.json ./
+RUN npm install --no-audit --no-fund
+
+COPY test ./test
+COPY src ./src
+
+RUN mkdir -p /app/test-output
+
+CMD ["npm", "test"]
