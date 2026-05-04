@@ -20,6 +20,7 @@ const UNIT_TESTS = [
   'StreamEventsHub.test.js',
   'metrics-bridge.test.js',
   'api-proxy.test.js',
+  'utils-http.test.js',
   // Add more as they're made mockable
 ];
 
