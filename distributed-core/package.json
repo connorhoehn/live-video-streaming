@@ -1,0 +1,100 @@
+{
+  "name": "distributed-core",
+  "version": "0.14.1",
+  "description": "TypeScript library of distributed-systems primitives — clusters, messaging, consensus, observability.",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/connorhoehn/distributed-core.git"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/esm/index.js",
+      "require": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./applications/pipeline": {
+      "types": "./dist/applications/pipeline/index.d.ts",
+      "import": "./dist/esm/applications/pipeline/index.js",
+      "require": "./dist/applications/pipeline/index.js",
+      "default": "./dist/applications/pipeline/index.js"
+    },
+    "./gateway": {
+      "types": "./dist/gateway/index.d.ts",
+      "import": "./dist/esm/gateway/index.js",
+      "require": "./dist/gateway/index.js",
+      "default": "./dist/gateway/index.js"
+    },
+    "./routing": {
+      "types": "./dist/routing/index.d.ts",
+      "import": "./dist/esm/routing/index.js",
+      "require": "./dist/routing/index.js",
+      "default": "./dist/routing/index.js"
+    },
+    "./frontdoor": {
+      "types": "./dist/frontdoor/index.d.ts",
+      "import": "./dist/esm/frontdoor/index.js",
+      "require": "./dist/frontdoor/index.js",
+      "default": "./dist/frontdoor/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "import": "./dist/esm/testing/index.js",
+      "require": "./dist/testing/index.js",
+      "default": "./dist/testing/index.js"
+    },
+    "./package.json": "./package.json",
+    "./dist/*": {
+      "types": "./dist/*.d.ts",
+      "default": "./dist/*.js"
+    }
+  },
+  "keywords": [
+    "distributed",
+    "gossip",
+    "p2p",
+    "state-management",
+    "transport"
+  ],
+  "author": "",
+  "license": "MIT",
+  "devDependencies": {
+    "@types/jest": "^29.5.14",
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^22.5.0",
+    "@types/ws": "^8.18.1",
+    "@typescript-eslint/eslint-plugin": "^8.0.0",
+    "@typescript-eslint/parser": "^8.0.0",
+    "benchmark": "^2.1.4",
+    "esbuild": "^0.25.0",
+    "eslint": "^9.0.0",
+    "@eslint/js": "^9.0.0",
+    "globals": "^15.0.0",
+    "jest": "^29.5.0",
+    "ts-jest": "^29.1.0",
+    "tsx": "^4.21.0",
+    "typedoc": "^0.28.19",
+    "typescript": "^5.0.0"
+  },
+  "dependencies": {
+    "eventemitter3": "^5.0.0",
+    "js-yaml": "^4.1.0",
+    "lz4": "^0.6.5",
+    "ws": "^8.18.3",
+    "zstd-codec": "^0.1.5"
+  },
+  "bin": {
+    "dcore": "./bin/dcore.js"
+  },
+  "files": [
+    "dist/**/*",
+    "bin/*",
+    "README.md",
+    "LICENSE"
+  ]
+}

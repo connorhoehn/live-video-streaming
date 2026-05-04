@@ -5,17 +5,28 @@ FROM mwader/static-ffmpeg:7.1 AS ffmpeg
 # express server serves at /ui/*. Multi-stage so node_modules for the SPA
 # never make it into the runtime image.
 # ---------------------------------------------------------------------------
-FROM node:20-bullseye AS ui-build
+FROM node:20-bookworm AS ui-build
+COPY proxy-ca.pem /usr/local/share/ca-certificates/proxy-ca.crt
+RUN update-ca-certificates
+ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
 WORKDIR /ui
 # Copy manifests first for cache-friendly installs.
 COPY ui/package*.json ./
-RUN NODE_TLS_REJECT_UNAUTHORIZED=0 npm install --no-audit --no-fund
+RUN npm install --no-audit --no-fund
 # Now copy the rest of the SPA source and build it. vite.config.ts pins
 # base: '/ui/' so all asset URLs are correctly prefixed.
 COPY ui/ ./
 RUN npm run build
 
-FROM node:20-bullseye
+FROM node:20-bookworm
+
+# Trust the network's intercepting proxy CA so npm and mediasoup's
+# Python/meson build can reach GitHub and PyPI.
+COPY proxy-ca.pem /usr/local/share/ca-certificates/proxy-ca.crt
+RUN update-ca-certificates
+ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+ENV REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-pip make g++ \
@@ -28,8 +39,13 @@ COPY --from=ffmpeg /ffprobe /usr/local/bin/ffprobe
 
 WORKDIR /app
 
+# distributed-core is a local file dep (file:../distributed-core).
+# Copy and install it so the path resolves inside the build context.
+COPY distributed-core/ /distributed-core/
+RUN cd /distributed-core && npm install --omit=dev --no-audit --no-fund --ignore-scripts
+
 COPY package*.json ./
-RUN NODE_TLS_REJECT_UNAUTHORIZED=0 npm install --omit=dev --no-audit --no-fund
+RUN npm install --omit=dev --no-audit --no-fund
 
 COPY config.json ./
 COPY src ./src

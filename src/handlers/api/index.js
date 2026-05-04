@@ -263,6 +263,19 @@ module.exports = (dependencies) => {
   // Browser-facing pod discovery — drives the dashboard's WHIP target picker.
   router.get('/endpoints', endpointsHandler(dependencies));
 
+  // ICE servers for browser WebRTC clients.
+  router.get('/ice-servers', (req, res) => {
+    const servers = [];
+    const turnPublicUrl = process.env.TURN_PUBLIC_URL;
+    if (turnPublicUrl) {
+      const entry = { urls: turnPublicUrl };
+      if (process.env.TURN_PUBLIC_USER) entry.username = process.env.TURN_PUBLIC_USER;
+      if (process.env.TURN_PUBLIC_PASS) entry.credential = process.env.TURN_PUBLIC_PASS;
+      servers.push(entry);
+    }
+    res.json({ iceServers: servers, iceTransportPolicy: process.env.ICE_TRANSPORT_POLICY || 'all' });
+  });
+
   // Cluster snapshot — operator-facing JSON view of dcore_* state (hub#133).
   router.get('/cluster/snapshot', require('../../api/cluster/snapshot')(dependencies));
 

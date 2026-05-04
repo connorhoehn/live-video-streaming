@@ -58,9 +58,7 @@ spec:
                 fieldRef:
                   fieldPath: status.podIP
             - name: MEDIASOUP_ANNOUNCED_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
+              value: "127.0.0.1"
             # WebRtcServer pinned ports so kubectl port-forward can reach them.
             # TCP candidate is announced as 127.0.0.1 so a browser hitting
             # localhost via port-forward sees a reachable peer — no TURN needed.
