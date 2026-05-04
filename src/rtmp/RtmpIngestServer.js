@@ -13,7 +13,7 @@ const AUDIO_PT = 111;
 const AUDIO_SSRC = 22222222;
 
 class RtmpIngestServer {
-  constructor({ port = 1935, router, transportManager, channelStore, roomManager, meshPipeManager, nodeId, announcedIp }) {
+  constructor({ port = 1935, router, transportManager, channelStore, roomManager, meshPipeManager, nodeId, announcedIp, rtmpsEnabled, rtmpsPort, rtmpsCert, rtmpsKey }) {
     this.port = port;
     this.router = router;
     this.transportManager = transportManager;
@@ -23,6 +23,12 @@ class RtmpIngestServer {
     this.nodeId = nodeId;
     this.announcedIp = announcedIp || process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1';
 
+    // RTMPS configuration (hub#797)
+    this.rtmpsEnabled = rtmpsEnabled !== undefined ? rtmpsEnabled : (process.env.RTMPS_ENABLED === 'true');
+    this.rtmpsPort = rtmpsPort || parseInt(process.env.RTMPS_PORT, 10) || 443;
+    this.rtmpsCert = rtmpsCert || process.env.RTMPS_CERT;
+    this.rtmpsKey = rtmpsKey || process.env.RTMPS_KEY;
+
     // streamPath -> { channel, participantId, ffmpeg, transports[], producers[] }
     this.sessions = new Map();
     this.nms = null;
@@ -30,7 +36,8 @@ class RtmpIngestServer {
 
   start() {
     if (this.nms) return;
-    this.nms = new NodeMediaServer({
+
+    const config = {
       rtmp: {
         port: this.port,
         chunk_size: 60000,
@@ -38,14 +45,30 @@ class RtmpIngestServer {
         ping: 30,
         ping_timeout: 60
       }
-    });
+    };
+
+    // Add RTMPS configuration if enabled (hub#797)
+    if (this.rtmpsEnabled) {
+      if (!this.rtmpsCert || !this.rtmpsKey) {
+        log.warn('RTMPS_ENABLED=true but RTMPS_CERT or RTMPS_KEY not provided, skipping RTMPS');
+      } else {
+        config.rtmp.ssl = {
+          port: this.rtmpsPort,
+          key: this.rtmpsKey,
+          cert: this.rtmpsCert
+        };
+        log.info({ rtmpsPort: this.rtmpsPort }, 'RTMPS enabled');
+      }
+    }
+
+    this.nms = new NodeMediaServer(config);
 
     this.nms.on('prePublish', (id, streamPath) => this._onPrePublish(id, streamPath));
     this.nms.on('postPublish', (id, streamPath) => this._onPostPublish(id, streamPath));
     this.nms.on('donePublish', (id, streamPath) => this._onDonePublish(id, streamPath));
 
     this.nms.run();
-    log.info({ port: this.port }, 'RTMP ingest listening');
+    log.info({ port: this.port, rtmpsEnabled: this.rtmpsEnabled, rtmpsPort: this.rtmpsEnabled ? this.rtmpsPort : null }, 'RTMP ingest listening');
   }
 
   stop() {
