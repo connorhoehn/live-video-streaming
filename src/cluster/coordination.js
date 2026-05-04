@@ -177,11 +177,14 @@ function buildCoordination(deps) {
   // Delegates to distributed-core's DistributedLock when clusterAdapter is
   // present and started. Returns null if locks are not available (legacy path).
   //
-  // TODO: When ClipManager is implemented (task #791), use the same locking
-  // pattern there:
-  //   const handle = await coordination.lock.tryAcquire(`clip:${channelArn}`, { ttlMs: 30000 });
-  //   try { ... create clip ... } finally { await coordination.lock.release(handle); }
-  // If lock is null (not acquired), return 409 Conflict.
+  // Used by:
+  // - RecordingManager.startRecording / stopRecording (hub#813)
+  // - ClipManager.createClip (hub#909)
+  //
+  // Pattern:
+  //   const handle = await coordination.lock.tryAcquire(`resource:${id}`, { ttlMs: 30000 });
+  //   if (!handle) throw { code: 'CONFLICT', message: '...' };
+  //   try { ... } finally { await coordination.lock.release(handle); }
 
   const lock = {
     async acquire(lockId, options) {

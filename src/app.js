@@ -567,6 +567,7 @@ class Application {
         baseDir: process.env.CLIP_OUTPUT_DIR || '/tmp/clips'
       }),
       redis: this.dependencies.redisMesh.client,
+      coordination: this.dependencies.coordination,    // DC Phase 5: distributed locks (hub#909)
       clipBufferMinutes: parseInt(process.env.CLIP_BUFFER_MINUTES) || 5,
       tempDir: process.env.CLIP_TEMP_DIR || '/tmp/clip-processing'
     });

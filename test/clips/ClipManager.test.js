@@ -357,4 +357,143 @@ function mockRedis() {
   assert.strictEqual(Object.keys(clipData).length, 0);
 })();
 
+// ── Distributed Lock Tests (hub#909) ──────────────────────────────────────
+
+function mockCoordination() {
+  const locks = new Map();
+
+  return {
+    lock: {
+      isAvailable() {
+        return true;
+      },
+
+      async tryAcquire(lockId, options) {
+        if (locks.has(lockId)) {
+          return null; // Already locked
+        }
+        const handle = {
+          lockId,
+          nodeId: 'test-node',
+          acquiredAt: Date.now(),
+          expiresAt: Date.now() + (options?.ttlMs || 30000),
+          fencingToken: BigInt(locks.size + 1)
+        };
+        locks.set(lockId, handle);
+        return handle;
+      },
+
+      async release(handle) {
+        locks.delete(handle.lockId);
+      }
+    }
+  };
+}
+
+// Test: concurrent createClip calls with same channel+time are blocked
+(async () => {
+  const redis = mockRedis();
+  const storage = mockStorage();
+  const channelStore = mockChannelStore({ 'arn:channel:123': { id: '123' } });
+  const hlsMuxer = mockHlsMuxer();
+  const recordingManager = mockRecordingManager();
+  const coordination = mockCoordination();
+
+  const cm = new ClipManager({
+    channelStore,
+    storage,
+    redis,
+    hlsMuxer,
+    recordingManager,
+    coordination,
+  });
+
+  const startTime = '2026-05-04T12:00:00.000Z';
+  const endTime = '2026-05-04T12:00:10.000Z';
+
+  // First call acquires lock
+  const lock1 = await coordination.lock.tryAcquire(`clip:arn:channel:123:${startTime}`, { ttlMs: 30000 });
+  assert.ok(lock1, 'first lock should succeed');
+
+  // Second concurrent call should fail with CONFLICT
+  try {
+    await cm.createClip({
+      arn: 'arn:channel:123',
+      startTime,
+      endTime,
+      name: 'Test Clip',
+    });
+    assert.fail('should have thrown CONFLICT');
+  } catch (err) {
+    assert.strictEqual(err.code, 'CONFLICT');
+    assert.ok(err.message.includes('already in progress'));
+  }
+
+  await coordination.lock.release(lock1);
+})();
+
+// Test: different time ranges on same channel do not conflict
+(async () => {
+  const redis = mockRedis();
+  const storage = mockStorage();
+  const channelStore = mockChannelStore({ 'arn:channel:123': { id: '123' } });
+  const hlsMuxer = mockHlsMuxer();
+  const recordingManager = mockRecordingManager();
+  const coordination = mockCoordination();
+
+  const cm = new ClipManager({
+    channelStore,
+    storage,
+    redis,
+    hlsMuxer,
+    recordingManager,
+    coordination,
+  });
+
+  const startTime1 = '2026-05-04T12:00:00.000Z';
+  const startTime2 = '2026-05-04T12:01:00.000Z';
+
+  // Lock for first time range
+  const lock1 = await coordination.lock.tryAcquire(`clip:arn:channel:123:${startTime1}`, { ttlMs: 30000 });
+  assert.ok(lock1, 'first lock should succeed');
+
+  // Second time range should acquire separate lock without conflict
+  const lock2 = await coordination.lock.tryAcquire(`clip:arn:channel:123:${startTime2}`, { ttlMs: 30000 });
+  assert.ok(lock2, 'second lock should succeed (different time range)');
+
+  await coordination.lock.release(lock1);
+  await coordination.lock.release(lock2);
+})();
+
+// Test: createClip proceeds without lock when coordination unavailable
+(async () => {
+  const redis = mockRedis();
+  const storage = mockStorage();
+  const channelStore = mockChannelStore({ 'arn:channel:123': { id: '123' } });
+  const hlsMuxer = mockHlsMuxer();
+  const recordingManager = mockRecordingManager();
+
+  // No coordination passed
+  const cm = new ClipManager({
+    channelStore,
+    storage,
+    redis,
+    hlsMuxer,
+    recordingManager,
+  });
+
+  // Should gracefully proceed without lock (NO_SEGMENTS error since no segments mocked)
+  try {
+    await cm.createClip({
+      arn: 'arn:channel:123',
+      startTime: '2026-05-04T12:00:00.000Z',
+      endTime: '2026-05-04T12:00:10.000Z',
+      name: 'Test Clip',
+    });
+  } catch (err) {
+    // Expected: NO_SEGMENTS since we didn't mock segments
+    assert.strictEqual(err.code, 'NO_SEGMENTS');
+  }
+})();
+
 console.log('ClipManager.test.js: passed');

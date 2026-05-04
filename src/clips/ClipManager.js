@@ -22,6 +22,7 @@ class ClipManager {
    * @param {object} config.recordingManager - Recording manager for recorded segments
    * @param {object} config.storage - Storage backend (from src/storage/index.js)
    * @param {object} config.redis - Redis client
+   * @param {object} [config.coordination] - Cluster coordination facade (for distributed locks)
    * @param {string} [config.clipBufferMinutes=5] - Minutes of live segments to buffer for clipping
    * @param {string} [config.tempDir] - Temporary directory for clip processing
    */
@@ -31,6 +32,7 @@ class ClipManager {
     this.recordingManager = config.recordingManager;
     this.storage = config.storage;
     this.redis = config.redis;
+    this.coordination = config.coordination;
     this.clipBufferMinutes = parseInt(config.clipBufferMinutes || process.env.CLIP_BUFFER_MINUTES, 10) || 5;
     this.tempDir = config.tempDir || path.join(process.cwd(), 'tmp', 'clips');
 
@@ -80,56 +82,89 @@ class ClipManager {
       throw err;
     }
 
-    // Generate clip ID
-    const clipId = `clip_${crypto.randomUUID()}`;
+    // DC Phase 5: distributed lock to prevent concurrent clip creation for the
+    // same channel+time range across pods. Use tryAcquire (non-blocking) so
+    // concurrent requests fail fast with 409 instead of queuing.
+    // Lock ID scoped to channel+startTime to allow parallel clips with different
+    // time ranges on the same channel.
+    let lockHandle = null;
+    const useLock = this.coordination && this.coordination.lock && this.coordination.lock.isAvailable();
 
-    // Find source segments (try live first, then recordings)
-    let segments = await this._findLiveSegments(arn, start, end);
-    let source = 'live';
-
-    if (segments.length === 0) {
-      segments = await this._findRecordedSegments(arn, start, end);
-      source = 'recording';
+    if (useLock) {
+      try {
+        lockHandle = await this.coordination.lock.tryAcquire(`clip:${arn}:${startTime}`, { ttlMs: 30000 });
+        if (!lockHandle) {
+          const err = new Error('clip creation already in progress for this time range');
+          err.code = 'CONFLICT';
+          throw err;
+        }
+      } catch (err) {
+        if (err.code === 'CONFLICT') throw err;
+        // Lock unavailable (coordination not wired, cluster down) — log and proceed without lock
+        log.warn({ arn, startTime, err: err.message }, 'lock unavailable, proceeding without fence');
+      }
     }
 
-    if (segments.length === 0) {
-      const err = new Error('No segments found for the specified time range');
-      err.code = 'NO_SEGMENTS';
-      throw err;
-    }
-
-    // Create clip via FFmpeg
-    const tempClipPath = path.join(this.tempDir, `${clipId}.mp4`);
-    await this._trimSegments(segments, start, end, tempClipPath);
-
-    // Upload to storage
-    const storageKey = `clips/${arn}/${clipId}.mp4`;
-    await this.storage.upload(storageKey, tempClipPath);
-
-    // Clean up temp file
     try {
-      fs.unlinkSync(tempClipPath);
-    } catch (_) {}
+      // Generate clip ID
+      const clipId = `clip_${crypto.randomUUID()}`;
 
-    // Store metadata in Redis
-    const clip = {
-      id: clipId,
-      arn,
-      name: name || `Clip ${new Date().toISOString()}`,
-      startTime: start.toISOString(),
-      endTime: end.toISOString(),
-      durationMs,
-      source,
-      storageKey,
-      createdAt: new Date().toISOString(),
-    };
+      // Find source segments (try live first, then recordings)
+      let segments = await this._findLiveSegments(arn, start, end);
+      let source = 'live';
 
-    await this.redis.hSet(`clips:${arn}:${clipId}`, clip);
-    await this.redis.sAdd(`clips-index:${arn}`, clipId);
+      if (segments.length === 0) {
+        segments = await this._findRecordedSegments(arn, start, end);
+        source = 'recording';
+      }
 
-    log.info({ clipId, arn, source, durationMs }, 'clip created');
+      if (segments.length === 0) {
+        const err = new Error('No segments found for the specified time range');
+        err.code = 'NO_SEGMENTS';
+        throw err;
+      }
 
-    return clip;
+      // Create clip via FFmpeg
+      const tempClipPath = path.join(this.tempDir, `${clipId}.mp4`);
+      await this._trimSegments(segments, start, end, tempClipPath);
+
+      // Upload to storage
+      const storageKey = `clips/${arn}/${clipId}.mp4`;
+      await this.storage.upload(storageKey, tempClipPath);
+
+      // Clean up temp file
+      try {
+        fs.unlinkSync(tempClipPath);
+      } catch (_) {}
+
+      // Store metadata in Redis
+      const clip = {
+        id: clipId,
+        arn,
+        name: name || `Clip ${new Date().toISOString()}`,
+        startTime: start.toISOString(),
+        endTime: end.toISOString(),
+        durationMs,
+        source,
+        storageKey,
+        createdAt: new Date().toISOString(),
+      };
+
+      await this.redis.hSet(`clips:${arn}:${clipId}`, clip);
+      await this.redis.sAdd(`clips-index:${arn}`, clipId);
+
+      log.info({ clipId, arn, source, durationMs }, 'clip created');
+
+      return clip;
+    } finally {
+      if (lockHandle && useLock) {
+        try {
+          await this.coordination.lock.release(lockHandle);
+        } catch (err) {
+          log.warn({ arn, startTime, err: err.message }, 'lock release failed');
+        }
+      }
+    }
   }
 
   /**
