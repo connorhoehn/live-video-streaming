@@ -28,6 +28,7 @@ const { TimedMetadataQueue } = require('./hls/TimedMetadata');
 const RecordingGc = require('./workers/recording-gc');
 const RecordingManager = require('./recording/RecordingManager');
 const ThumbnailManager = require('./thumbnails/ThumbnailManager');
+const ClipManager = require('./clips/ClipManager');
 const TapManager = require('./taps/TapManager');
 const StreamEventsHub = require('./ws/streamEvents');
 const CloudWatchExporter = require('./exporters/CloudWatchExporter');
@@ -538,6 +539,19 @@ class Application {
     this.dependencies.thumbnailManager.startTickLoop(
       parseInt(process.env.THUMBNAIL_TICK_MS) || 3000
     );
+
+    // Clip manager (hub#791) — create clips from live or recorded segments
+    this.dependencies.clipManager = new ClipManager({
+      channelStore: this.dependencies.channelStore,
+      hlsMuxer: this.dependencies.hlsMuxer,
+      recordingManager: this.dependencies.recordingManager,
+      storage: this.dependencies.storage || require('./storage').createBackend('local', {
+        baseDir: process.env.CLIP_OUTPUT_DIR || '/tmp/clips'
+      }),
+      redis: this.dependencies.redisMesh.client,
+      clipBufferMinutes: parseInt(process.env.CLIP_BUFFER_MINUTES) || 5,
+      tempDir: process.env.CLIP_TEMP_DIR || '/tmp/clip-processing'
+    });
 
     // Tap manager (Phase F3) — fan producers out to RTP / webhook-PCM / WHIP.
     this.dependencies.tapManager = new TapManager({

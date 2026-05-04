@@ -10,6 +10,7 @@ const { playlist: hlsPlaylist, segment: hlsSegment } = require('./hls');
 const { post: timedMetadataPost } = require('./timedMetadata');
 const { post: chatTokensPost } = require('./chatTokens');
 const playbackAuthMiddleware = require('../../auth/playbackAuth');
+const { createClip, listClips, getClip, downloadClip, deleteClip } = require('./clips');
 const DvrPlaylist = require('../../dvr/DvrPlaylist');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
@@ -587,6 +588,13 @@ module.exports = (deps) => {
       res.status(204).end();
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
+
+  // Clips API (hub#791) — trim segments from live or recorded streams
+  r.post('/:arn/clips', express.json({ limit: '4kb' }), createClip(deps));
+  r.get('/:arn/clips', listClips(deps));
+  r.get('/:arn/clips/:clipId', getClip(deps));
+  r.get('/:arn/clips/:clipId/download', downloadClip(deps));
+  r.delete('/:arn/clips/:clipId', deleteClip(deps));
 
   // Channel-scoped media transport API (mediasoup-client compatible).
   r.use('/:arn', channelTransports(deps));
