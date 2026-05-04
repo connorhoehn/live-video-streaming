@@ -172,6 +172,72 @@ function buildCoordination(deps) {
     return Boolean(deps.redisMesh && deps.redisMesh.connected);
   }
 
+  // ── Distributed locks ─────────────────────────────────────────────────────
+  // Phase 5: distributed locks for clip creation and recording transitions.
+  // Delegates to distributed-core's DistributedLock when clusterAdapter is
+  // present and started. Returns null if locks are not available (legacy path).
+  //
+  // TODO: When ClipManager is implemented (task #791), use the same locking
+  // pattern there:
+  //   const handle = await coordination.lock.tryAcquire(`clip:${channelArn}`, { ttlMs: 30000 });
+  //   try { ... create clip ... } finally { await coordination.lock.release(handle); }
+  // If lock is null (not acquired), return 409 Conflict.
+
+  const lock = {
+    async acquire(lockId, options) {
+      if (!deps._clusterAdapter || !deps._clusterAdapter._started) {
+        throw new NotWiredError('lock.acquire', '_clusterAdapter');
+      }
+      const cluster = deps._clusterAdapter._cluster;
+      if (!cluster || !cluster.lock) {
+        throw new NotWiredError('lock.acquire', 'cluster.lock');
+      }
+      return cluster.lock.acquire(lockId, options);
+    },
+
+    async tryAcquire(lockId, options) {
+      if (!deps._clusterAdapter || !deps._clusterAdapter._started) {
+        throw new NotWiredError('lock.tryAcquire', '_clusterAdapter');
+      }
+      const cluster = deps._clusterAdapter._cluster;
+      if (!cluster || !cluster.lock) {
+        throw new NotWiredError('lock.tryAcquire', 'cluster.lock');
+      }
+      return cluster.lock.tryAcquire(lockId, options);
+    },
+
+    async release(handle) {
+      if (!deps._clusterAdapter || !deps._clusterAdapter._started) {
+        throw new NotWiredError('lock.release', '_clusterAdapter');
+      }
+      const cluster = deps._clusterAdapter._cluster;
+      if (!cluster || !cluster.lock) {
+        throw new NotWiredError('lock.release', 'cluster.lock');
+      }
+      return cluster.lock.release(handle);
+    },
+
+    async extend(handle, additionalMs) {
+      if (!deps._clusterAdapter || !deps._clusterAdapter._started) {
+        throw new NotWiredError('lock.extend', '_clusterAdapter');
+      }
+      const cluster = deps._clusterAdapter._cluster;
+      if (!cluster || !cluster.lock) {
+        throw new NotWiredError('lock.extend', 'cluster.lock');
+      }
+      return cluster.lock.extend(handle, additionalMs);
+    },
+
+    isAvailable() {
+      return Boolean(
+        deps._clusterAdapter &&
+        deps._clusterAdapter._started &&
+        deps._clusterAdapter._cluster &&
+        deps._clusterAdapter._cluster.lock
+      );
+    }
+  };
+
   return {
     getMembers,
     getMember,
@@ -183,6 +249,7 @@ function buildCoordination(deps) {
     validateEpoch,
     findRecordingOwner,
     cleanup,
+    lock,
     isConnected
   };
 }
