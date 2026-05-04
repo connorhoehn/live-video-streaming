@@ -19,6 +19,7 @@ const UNIT_TESTS = [
   'MediaSoupLoadPlacement.test.js',
   'StreamEventsHub.test.js',
   'metrics-bridge.test.js',
+  'api-proxy.test.js',
   // Add more as they're made mockable
 ];
 
