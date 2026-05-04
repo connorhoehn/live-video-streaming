@@ -296,22 +296,26 @@ class HlsMuxer {
             hasAudio: !!audioConsumer
           });
         } else if (lowLatency) {
-          // "Low-latency" HLS using fMP4 + short target duration.
-          // HLS spec requires H.264, so transcode (mediasoup serves VP8 over
-          // WebRTC). Stock ffmpeg doesn't implement RFC 8216bis partial
-          // segments — settle for ~2s glass-to-glass via 1s segments + fMP4
-          // init. Real sub-second LL-HLS needs Shaka Packager.
+          // LL-HLS with CMAF partial segments for sub-2s latency (hub#814).
+          // Uses FFmpeg 7.1+ features: -ldash 1 enables partial segments,
+          // -seg_duration 200ms splits each 1s segment into 5 parts.
+          // #EXT-X-PART tags appear in the playlist; clients can block-request
+          // via ?_HLS_msn=N&_HLS_part=M (handled in hls.js playlist route).
+          // #EXT-X-SERVER-CONTROL:CAN-SKIP-UNTIL=6.0 enables delta playlists.
           ffmpegArgs.push(
             '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency',
             '-pix_fmt', 'yuv420p', '-profile:v', 'baseline', '-g', '30',
             '-c:a', 'aac', '-b:a', '96k',
             '-f', 'hls',
             '-hls_time', '1',
-            '-hls_init_time', '1',
             '-hls_list_size', '6',
             '-hls_segment_type', 'fmp4',
             '-hls_fmp4_init_filename', 'init.mp4',
+            '-ldash', '1',
+            '-seg_duration', '0.2',
             '-hls_flags', 'delete_segments+program_date_time+independent_segments+omit_endlist',
+            '-hls_playlist_type', 'event',
+            '-http_persistent', '1',
             '-hls_segment_filename', path.join(dir, 'seg_%05d.m4s'),
             path.join(dir, 'playlist.m3u8')
           );

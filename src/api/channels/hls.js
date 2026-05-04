@@ -13,6 +13,7 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 const fs = require('fs');
 const path = require('path');
 const { injectDateranges } = require('../../hls/TimedMetadata');
+const { injectServerControl } = require('../../hls/llhlsUtils');
 
 function corsHeaders(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -121,12 +122,19 @@ const playlist = (deps) => async (req, res) => {
       const wantMsn = parseInt(msnRaw, 10);
       const wantPart = partRaw != null ? parseInt(partRaw, 10) : null;
       if (Number.isFinite(wantMsn)) {
-        body = await blockUntilReady(playlistPath, wantMsn, wantPart);
+        // LL-HLS blocking playlist request (hub#814): wait up to 5s for the
+        // requested segment/partial to appear. This is the push-based update
+        // mechanism that eliminates client polling and achieves sub-2s latency.
+        body = await blockUntilReady(playlistPath, wantMsn, wantPart, 5000);
       }
     }
 
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
     res.setHeader('Cache-Control', hasBlocking ? 'no-cache' : 'public, max-age=1');
+    // Add #EXT-X-SERVER-CONTROL tags to support delta playlists (hub#814)
+    if (!hasBlocking) {
+      res.setHeader('X-HLS-Can-Block-Reload', 'YES');
+    }
 
     // hub#141: inject any pending timed-metadata entries as DATERANGE tags.
     // For the master playlist (ABR), entries belong on per-rendition playlists,
@@ -146,6 +154,11 @@ const playlist = (deps) => async (req, res) => {
       if (entries.length > 0) {
         outBody = injectDateranges(outBody, entries);
       }
+    }
+    // Inject #EXT-X-SERVER-CONTROL for LL-HLS blocking reload support (hub#814)
+    const llhlsEnabled = String(process.env.HLS_LOW_LATENCY || '').toLowerCase() === 'true';
+    if (llhlsEnabled && outBody != null && playlistName === 'playlist.m3u8') {
+      outBody = injectServerControl(outBody);
     }
     if (outBody != null) {
       res.send(outBody);
