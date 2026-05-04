@@ -29,6 +29,7 @@ const testIngestTeardown = require('../../api/test/ingest-teardown');
 const testEgress = require('../../api/test/egress');
 
 const channelsRouter = require('../../api/channels');
+const srtRouter = require('../../api/srt');
 
 const createRoom = require('../../api/rooms/createRoom');
 const joinRoom = require('../../api/rooms/joinRoom');
@@ -159,6 +160,7 @@ module.exports = (dependencies) => {
 
   // IVS-shaped Channels resource (CRUD + stream keys)
   router.use('/channels', channelsRouter(dependencies));
+  router.use('/srt', srtRouter(dependencies));
 
   // Cluster-wide tap view (Redis-backed). Aggregates all pods.
   router.get('/taps', async (req, res) => {

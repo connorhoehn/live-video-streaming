@@ -23,6 +23,7 @@ const ChannelStore = require('./services/channelStore');
 const QoeCollector = require('./services/qoeCollector');
 const WebhookDispatcher = require('./services/webhookDispatcher');
 const RtmpIngestServer = require('./rtmp/RtmpIngestServer');
+const SrtIngestServer = require('./srt/SrtIngestServer');
 const HlsMuxer = require('./hls/HlsMuxer');
 const { TimedMetadataQueue } = require('./hls/TimedMetadata');
 const RecordingGc = require('./workers/recording-gc');
@@ -620,6 +621,21 @@ class Application {
         announcedIp: this.config.mediasoupAnnouncedIp
       });
       this.dependencies.rtmpServer.start();
+    }
+
+    // SRT ingest (hub#795) — same pattern as RTMP
+    if (!isCoordinator && process.env.SRT_ENABLED === 'true') {
+      this.dependencies.srtIngestServer = new SrtIngestServer({
+        port: parseInt(process.env.SRT_PORT) || 9710,
+        router: this.dependencies.router,
+        transportManager: this.dependencies.transportManager,
+        channelStore: this.dependencies.channelStore,
+        roomManager: this.dependencies.roomManager,
+        meshPipeManager: this.dependencies.meshPipeManager,
+        nodeId: this.config.nodeId,
+        announcedIp: this.config.mediasoupAnnouncedIp
+      });
+      this.dependencies.srtIngestServer.start();
     }
 
     log.info('mesh coordination initialized');
