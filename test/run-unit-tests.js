@@ -27,6 +27,7 @@ const UNIT_TESTS = [
   'auth/keys.test.js',
   'hls/timed-metadata.test.js',
   'hls/llhls-utils.test.js',
+  'api-srt.test.js',
   // Add more as they're made mockable
 ];
 
