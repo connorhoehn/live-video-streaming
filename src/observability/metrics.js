@@ -144,6 +144,21 @@ const streamRtt = new promClient.Gauge({
   registers: [register]
 });
 
+// hub#801: Framerate and keyframe interval monitoring
+const streamFps = new promClient.Gauge({
+  name: 'sfu_stream_fps',
+  help: 'Per-stream frames per second',
+  labelNames: ['producer_id', 'kind', 'role', 'node_id'],
+  registers: [register]
+});
+
+const streamKeyframeInterval = new promClient.Gauge({
+  name: 'sfu_stream_keyframe_interval_seconds',
+  help: 'Per-stream keyframe interval in seconds',
+  labelNames: ['producer_id', 'kind', 'role', 'node_id'],
+  registers: [register]
+});
+
 const pipeStreamBitrate = new promClient.Gauge({
   name: 'sfu_pipe_stream_bitrate_bps',
   help: 'Per-piped-stream bitrate (bits per second)',
@@ -269,8 +284,8 @@ module.exports = {
   gauges: {
     localProducers, localConsumers, pipeCount, pipedProducers,
     nodeTotalBitrate, streamBitrate, streamPacketsLost, streamPackets,
-    streamBytes, streamJitter, streamRtt, pipeStreamBitrate,
-    pipeStreamPacketsLost, activeTransports
+    streamBytes, streamJitter, streamRtt, streamFps, streamKeyframeInterval,
+    pipeStreamBitrate, pipeStreamPacketsLost, activeTransports
   },
   counters: { icePairSelected, meshPipeBytes, recordingBytes },
   histograms: { dtlsHandshakeDuration, whipDuration, recordingDuration },

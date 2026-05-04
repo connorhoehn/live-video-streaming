@@ -175,10 +175,32 @@ class RecordingManager {
   // Idempotent: if already recording, returns the existing session info.
   // Returns null if recording is not enabled for the channel.
   async startRecording(arn) {
-    if (this.isRunning(arn)) return this.activeRecordings.get(arn);
-    if (this.pending.has(arn)) return this.pending.get(arn);
+    // Phase 5: distributed lock to prevent concurrent recording start/stop
+    // across pods. Use tryAcquire (non-blocking) so concurrent requests fail
+    // fast with 409 instead of queuing.
+    let lockHandle = null;
+    const useLock = this.coordination && this.coordination.lock && this.coordination.lock.isAvailable();
 
-    const promise = (async () => {
+    if (useLock) {
+      try {
+        lockHandle = await this.coordination.lock.tryAcquire(`recording:${arn}`, { ttlMs: 10000 });
+        if (!lockHandle) {
+          const err = new Error('recording start already in progress');
+          err.code = 'CONFLICT';
+          throw err;
+        }
+      } catch (err) {
+        if (err.code === 'CONFLICT') throw err;
+        // Lock unavailable (coordination not wired, cluster down) — log and proceed without lock
+        log.warn({ arn, err: err.message }, 'lock unavailable, proceeding without fence');
+      }
+    }
+
+    try {
+      if (this.isRunning(arn)) return this.activeRecordings.get(arn);
+      if (this.pending.has(arn)) return this.pending.get(arn);
+
+      const promise = (async () => {
       const ch = await this.channelStore.get(arn);
       if (!ch) return null;
       const cfg = ch.recordingConfiguration || {};
@@ -312,12 +334,22 @@ class RecordingManager {
         }
         throw err;
       }
-    })().finally(() => {
-      this.pending.delete(arn);
-    });
+      })().finally(() => {
+        this.pending.delete(arn);
+      });
 
-    this.pending.set(arn, promise);
-    return promise;
+      this.pending.set(arn, promise);
+      return await promise;
+    } finally {
+      // Release lock after recording is started (or failed to start)
+      if (lockHandle && useLock) {
+        try {
+          await this.coordination.lock.release(lockHandle);
+        } catch (err) {
+          log.warn({ arn, err: err.message }, 'lock release failed');
+        }
+      }
+    }
   }
 
   // Called when fs.watch fires for a file in the segment dir.
@@ -363,11 +395,30 @@ class RecordingManager {
   }
 
   async stopRecording(arn) {
-    const s = this.activeRecordings.get(arn);
-    if (!s) return null;
-    if (s._stopping) return null;
-    s._stopping = true;
-    this.activeRecordings.delete(arn);
+    // Phase 5: distributed lock to prevent concurrent recording start/stop
+    let lockHandle = null;
+    const useLock = this.coordination && this.coordination.lock && this.coordination.lock.isAvailable();
+
+    if (useLock) {
+      try {
+        lockHandle = await this.coordination.lock.tryAcquire(`recording:${arn}`, { ttlMs: 10000 });
+        if (!lockHandle) {
+          const err = new Error('recording stop already in progress');
+          err.code = 'CONFLICT';
+          throw err;
+        }
+      } catch (err) {
+        if (err.code === 'CONFLICT') throw err;
+        log.warn({ arn, err: err.message }, 'lock unavailable, proceeding without fence');
+      }
+    }
+
+    try {
+      const s = this.activeRecordings.get(arn);
+      if (!s) return null;
+      if (s._stopping) return null;
+      s._stopping = true;
+      this.activeRecordings.delete(arn);
 
     // SIGTERM → ffmpeg flushes the final segment.
     if (s.ffmpegProc && !s.ffmpegProc.killed) {
@@ -443,8 +494,18 @@ class RecordingManager {
 
     try { fs.unlinkSync(s.sdpPath); } catch (_) {}
 
-    log.info({ arn, recordingId: s.recordingId, segmentCount: s.segments.length, totalSize }, 'recording stopped');
-    return record;
+      log.info({ arn, recordingId: s.recordingId, segmentCount: s.segments.length, totalSize }, 'recording stopped');
+      return record;
+    } finally {
+      // Release lock after recording is stopped (or failed to stop)
+      if (lockHandle && useLock) {
+        try {
+          await this.coordination.lock.release(lockHandle);
+        } catch (err) {
+          log.warn({ arn, err: err.message }, 'lock release failed');
+        }
+      }
+    }
   }
 
   async _persistRecord(arn, record) {

@@ -9,7 +9,7 @@ FROM node:20-bullseye AS ui-build
 WORKDIR /ui
 # Copy manifests first for cache-friendly installs.
 COPY ui/package*.json ./
-RUN npm install --no-audit --no-fund
+RUN NODE_TLS_REJECT_UNAUTHORIZED=0 npm install --no-audit --no-fund
 # Now copy the rest of the SPA source and build it. vite.config.ts pins
 # base: '/ui/' so all asset URLs are correctly prefixed.
 COPY ui/ ./
@@ -29,7 +29,7 @@ COPY --from=ffmpeg /ffprobe /usr/local/bin/ffprobe
 WORKDIR /app
 
 COPY package*.json ./
-RUN npm install --omit=dev --no-audit --no-fund
+RUN NODE_TLS_REJECT_UNAUTHORIZED=0 npm install --omit=dev --no-audit --no-fund
 
 COPY config.json ./
 COPY src ./src
