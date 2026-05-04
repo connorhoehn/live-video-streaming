@@ -84,10 +84,11 @@ hardening + distributed-core integration.
    lifecycle (reconnect, bandwidth adaptation, error states).
    Pick-this-if: VNL frontend migration to shim encounters gaps.
 
-3. **Recording GC observability** (hub#144 follow-up). ~60–100 LOC.
-   Add pino-structured events for sweep start/end, objects deleted,
-   TTL boundaries. Production triage needs this.
-   Pick-this-if: recording is in prod + incidents need faster triage.
+3. ~~**Recording GC observability** (hub#144 follow-up).~~ SHIPPED
+   (hub#284, commit df826d9, 2026-04-??). Pino-structured events for
+   sweep start/end with nodeId/ttlMs/cutoffTimestamp/keysScanned/
+   deleted/skipped/errors/durationMs already in src/workers/recording-gc.js
+   lines 108-163.
 
 4. **Chat WebSocket multi-pod fan-out smoke test** (hub#151 follow-up).
    ~80–120 LOC. Validate Redis pub/sub chat broadcast across 3+ pods
