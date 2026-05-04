@@ -114,17 +114,35 @@ class ClusterAdapter {
       }
     });
 
-    // Listen for room reclaim events. When a node dies and AutoReclaimPolicy
-    // re-claims its orphaned rooms on this node, fire the onRoomReclaimed
-    // callback so the app layer can re-create the room shell.
+    // Phase 3: Listen for room reclaim events (hub#811). When a node dies and
+    // AutoReclaimPolicy re-claims its orphaned rooms on this node, fire the
+    // onRoomReclaimed callback so the app layer can re-create the room shell.
+    // Structured logging for observability.
     this._cluster.router.on('resource:claimed', (handle) => {
       const resourceId = handle.resourceId || handle.entityId;
       if (resourceId && resourceId.startsWith('rooms:')) {
         const roomId = resourceId.replace('rooms:', '');
-        log.info({ nodeId: this.nodeId, roomId }, 'room reclaimed');
+        const prevOwner = handle.metadata?.prevOwner || 'unknown';
+        log.info({
+          event: 'room.reclaimed',
+          nodeId: this.nodeId,
+          roomId,
+          prevOwner,
+          metadata: handle.metadata
+        }, 'room auto-reclaimed after node failure');
+
+        // Prometheus counter for reclaim events
+        this.metricsRegistry.counter('room_reclaim_count', { room: roomId }).inc();
+
         if (this._onRoomReclaimed) {
           this._onRoomReclaimed(roomId, handle.metadata);
         }
+
+        // TODO (hub#811 follow-up):
+        // 1. Trigger recording recovery: if the dead pod was recording this channel,
+        //    start a new recording on this pod
+        // 2. Rebuild mesh pipes: new owner needs pipe transports to fan out producers
+        // These require access to recordingManager and meshPipeManager from app layer
       }
     });
 
