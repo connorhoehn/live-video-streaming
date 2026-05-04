@@ -59,7 +59,9 @@ class Application {
     this.dependencies = {};
     this.servers = {};
     this.isInitialized = false;
-    this.useDistributedCore = process.env.USE_DISTRIBUTED_CORE === 'true';
+    // Phase 1: Enable distributed-core by default (hub#792)
+    // Can be disabled with USE_DISTRIBUTED_CORE=false for rollback
+    this.useDistributedCore = process.env.USE_DISTRIBUTED_CORE !== 'false';
   }
 
   loadConfig() {
