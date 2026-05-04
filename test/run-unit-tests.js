@@ -24,6 +24,7 @@ const UNIT_TESTS = [
   'playback-auth.test.js',
   'auth/bearerAuth.test.js',
   'auth/participantTokens.test.js',
+  'auth/keys.test.js',
   // Add more as they're made mockable
 ];
 
