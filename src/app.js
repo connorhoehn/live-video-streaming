@@ -220,9 +220,9 @@ class Application {
         maxIncomingBitrate: 1500000,
         initialAvailableOutgoingBitrate: 1000000,
         minimumAvailableOutgoingBitrate: 600000,
-        enableUdp: true,
+        enableUdp: process.env.ENABLE_UDP !== 'false',
         enableTcp: true,
-        preferUdp: true,
+        preferUdp: process.env.ENABLE_UDP !== 'false',
         iceServers: this.config.iceServers || undefined
       }
     };

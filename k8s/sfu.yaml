@@ -36,7 +36,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: sfu
-          image: live-streaming/sfu
+          image: live-streaming/sfu:v2
           imagePullPolicy: IfNotPresent
           env:
             - name: NODE_ID
@@ -59,12 +59,11 @@ spec:
                   fieldPath: status.podIP
             - name: MEDIASOUP_ANNOUNCED_IP
               value: "127.0.0.1"
-            # WebRtcServer pinned ports so kubectl port-forward can reach them.
-            # TCP candidate is announced as 127.0.0.1 so a browser hitting
-            # localhost via port-forward sees a reachable peer — no TURN needed.
-            # For prod / EC2 override MEDIASOUP_ANNOUNCED_IP_TCP to the real
-            # public IP and (optionally) set TURN_PUBLIC_URL for clients behind
-            # symmetric NAT.
+            # kubectl port-forward only supports TCP — disable UDP ICE
+            # candidates so the browser doesn't waste time trying unreachable
+            # UDP and failing. Prod/EC2 should remove this or set to "true".
+            - name: ENABLE_UDP
+              value: "false"
             - name: MEDIASOUP_RTC_PORT
               value: "40000"
             - name: MEDIASOUP_RTC_TCP_PORT

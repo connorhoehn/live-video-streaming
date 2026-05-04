@@ -40,12 +40,15 @@ COPY --from=ffmpeg /ffprobe /usr/local/bin/ffprobe
 WORKDIR /app
 
 # distributed-core is a local file dep (file:../distributed-core).
-# Copy and install it so the path resolves inside the build context.
+# Copy it into the build context, then install the main app's deps which
+# resolves the file: link. Finally symlink node_modules into distributed-core
+# so its peer deps (redis) resolve from the app's install.
 COPY distributed-core/ /distributed-core/
 RUN cd /distributed-core && npm install --omit=dev --no-audit --no-fund --ignore-scripts
 
 COPY package*.json ./
 RUN npm install --omit=dev --no-audit --no-fund
+RUN ln -sf /app/node_modules /distributed-core/node_modules
 
 COPY config.json ./
 COPY src ./src
