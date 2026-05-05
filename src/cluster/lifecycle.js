@@ -86,24 +86,28 @@ async function gracefulShutdown(deps = {}, opts = {}) {
     }
   }
 
-  // Step 1b (TD-16, phase 0 hook): when the distributed-core kernel lands
-  // in deps.cluster, release every kernel-managed resource here too. The
-  // kernel-side equivalent of channelOwnership.release(arn) above is
-  // approximately:
-  //
-  //   if (deps.cluster) {
-  //     await Promise.allSettled([
-  //       deps.cluster.router.releaseAll(),    // ResourceRouter
-  //       deps.cluster.election.deposeAll(),   // ClusterLeaderElection
-  //       deps.cluster.lock.releaseAll(),      // DistributedLock
-  //     ]);
-  //     // Also signal node-leaving so peers don't have to wait for
-  //     // FailureDetector's deadTimeout to mark us DEAD:
-  //     await deps.cluster.cluster.signalLeaving();
-  //   }
-  //
-  // Pre-kernel this is a no-op; lifecycle.test.js asserts the missing-deps
-  // path is tolerated.
+  // Step 1b: release distributed-core resources and signal graceful leave.
+  const ca = deps.clusterAdapter;
+  if (ca && ca._started && ca.cluster) {
+    try {
+      const router = ca.cluster.router;
+      if (router && typeof router.releaseAll === 'function') {
+        await router.releaseAll();
+        log.info('drain: released all cluster resources');
+      }
+    } catch (err) {
+      log.warn({ err: err.message }, 'drain: releaseAll failed');
+    }
+    try {
+      const cm = ca.cluster.clusterManager;
+      if (cm && typeof cm.leaveCluster === 'function') {
+        await cm.leaveCluster();
+        log.info('drain: signalled graceful cluster leave');
+      }
+    } catch (err) {
+      log.warn({ err: err.message }, 'drain: leaveCluster failed');
+    }
+  }
 
   // Step 2: wait for recordings to finish.
   let recordingsRemaining = 0;

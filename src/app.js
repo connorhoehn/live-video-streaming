@@ -704,6 +704,12 @@ class Application {
   async shutdown() {
     console.log('Shutting down application...');
 
+    // Drain: release ownership, signal cluster leave, wait for recordings
+    const lifecycle = require('./cluster/lifecycle');
+    await lifecycle.gracefulShutdown(this.dependencies).catch(err => {
+      console.error('Drain error (non-fatal):', err.message);
+    });
+
     // Stop singleton workers before cluster leaves
     if (this.dependencies.singletonManager) {
       await this.dependencies.singletonManager.stop();
