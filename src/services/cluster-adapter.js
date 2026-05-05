@@ -18,13 +18,14 @@ class ClusterAdapter {
   /**
    * @param {string} nodeId
    * @param {object} config
-   * @param {string} config.redisUrl - Redis connection URL for PubSub
+   * @param {string} config.redisUrl - Redis connection URL (used only when pubsubType='redis')
    * @param {number} config.clusterPort - TCP port for gossip transport
    * @param {string[]} config.seedNodes - Peer addresses for cluster discovery (e.g. ['localhost:4101'])
    * @param {object} [config.failureDetection] - Override failure detection timing
    * @param {number} [config.failureDetection.heartbeatMs=1000]
    * @param {number} [config.failureDetection.deadTimeoutMs=6000]
    * @param {string} [config.registryType='crdt'] - Entity registry type
+   * @param {string} [config.pubsubType='memory'] - PubSub backend: 'memory' (gossip-native) or 'redis'
    */
   constructor(nodeId, config = {}) {
     this.nodeId = nodeId;
@@ -48,7 +49,12 @@ class ClusterAdapter {
       seedNodes = [],
       failureDetection = {},
       registryType = 'crdt',
+      pubsubType = 'memory',
     } = this.config;
+
+    const pubsubConfig = pubsubType === 'redis'
+      ? { type: 'redis', url: redisUrl }
+      : { type: 'memory' };
 
     // Construct an in-memory HintedHandoffQueue so the Cluster facade
     // instantiates PeerMessaging on the non-Raft path. PeerMessaging is
@@ -58,7 +64,7 @@ class ClusterAdapter {
     this._cluster = await Cluster.create({
       nodeId: this.nodeId,
       topic: 'sfu-cluster',
-      pubsub: { type: 'redis', url: redisUrl },
+      pubsub: pubsubConfig,
       transport: {
         type: 'tcp',
         port: clusterPort,
