@@ -34,6 +34,7 @@ const UNIT_TESTS = [
   'api/streams.test.js',
   'api/transports.test.js',
   'api-ice-servers.test.js',
+  'api-clients.test.js',
   // Add more as they're made mockable
 ];
 
