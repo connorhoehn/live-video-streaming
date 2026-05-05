@@ -46,9 +46,23 @@ class RoomManager extends EventEmitter {
 
   /**
    * Get room by ID
+   * Returns room with Maps normalized to Objects (consistent with getAllRooms)
    */
   getRoom(roomId) {
-    return this.rooms.get(roomId);
+    const room = this.rooms.get(roomId);
+    if (!room) return null;
+
+    return {
+      id: room.id,
+      routerId: room.routerId,
+      participants: Object.fromEntries(room.participants),
+      producers: Object.fromEntries(room.producers),
+      consumers: Object.fromEntries(room.consumers),
+      transports: Object.fromEntries(room.transports),
+      metadata: room.metadata,
+      createdAt: room.createdAt,
+      settings: room.settings
+    };
   }
 
   /**
