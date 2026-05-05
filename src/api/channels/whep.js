@@ -11,7 +11,8 @@ const lifecycle = require('../../cluster/lifecycle');
 const flags = require('../../config/flags');
 const { whepRateLimit } = require('../../middleware/rateLimiter');
 
-function findProducerOfKind(deps, arn, kind) {
+async function findProducerOfKind(deps, arn, kind) {
+  // Tier 1: check local room producers
   const room = deps.roomManager.getRoom(arn);
   if (room) {
     for (const part of room.participants.values()) {
@@ -20,10 +21,53 @@ function findProducerOfKind(deps, arn, kind) {
       }
     }
   }
-  // Fallback: piped producers from other nodes (registered in meshPipeManager).
+  // Tier 2: piped producers from other nodes (registered in meshPipeManager).
   if (deps.meshPipeManager) {
     for (const [id, info] of deps.meshPipeManager.pipedProducers) {
       if (info.roomId === arn && info.kind === kind) return id;
+    }
+  }
+  // Tier 3: on-demand pipe-pull via PeerMessaging (cross-pod pull)
+  if (deps.clusterAdapter && deps.clusterAdapter.peer && deps.clusterAdapter.sourceProducerScope) {
+    try {
+      const prefix = `srcproducers:${arn}:${kind}:`;
+      const entities = deps.clusterAdapter.registry.getEntitiesByPrefix(prefix);
+      for (const entity of entities) {
+        const meta = entity.metadata;
+        if (!meta || meta.ownerNodeId === deps.nodeId) continue;
+        // Request the owner pod to pipe this producer to us
+        try {
+          const result = await deps.clusterAdapter.peer.requestPeer(
+            meta.ownerNodeId,
+            'sfu:pipe:pull',
+            {
+              producerId: meta.producerId,
+              channelArn: arn,
+              kind,
+              requesterNodeId: deps.nodeId,
+            },
+            { timeoutMs: 4000 }
+          );
+          // Create local pipe producer from the returned RTP params
+          if (result && deps.meshPipeManager) {
+            const produced = await deps.meshPipeManager.handleRemoteProduce({
+              sourceNodeId: result.sourceNodeId,
+              originalProducerId: result.originalProducerId,
+              id: result.id,
+              kind: result.kind,
+              rtpParameters: result.rtpParameters,
+              paused: result.paused,
+              roomId: arn,
+              participantId: result.participantId,
+            });
+            return produced.id;
+          }
+        } catch (pullErr) {
+          log.warn({ err: pullErr.message, ownerNodeId: meta.ownerNodeId, producerId: meta.producerId }, 'pipe-pull request failed');
+        }
+      }
+    } catch (err) {
+      log.warn({ err: err.message }, 'Tier 3 pipe-pull discovery failed');
     }
   }
   return null;
@@ -98,7 +142,7 @@ module.exports = (deps) => {
     const producerSurrogates = []; // shape buildAnswer expects
     for (const m of parsed.media) {
       if (m.type !== 'audio' && m.type !== 'video') continue;
-      const producerId = findProducerOfKind(deps, arn, m.type);
+      const producerId = await findProducerOfKind(deps, arn, m.type);
       if (!producerId) {
         producerSurrogates.push(null);
         continue;

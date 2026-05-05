@@ -9,6 +9,7 @@ const {
   Cluster,
   MetricsRegistry,
   FailureDetectorBridge,
+  HintedHandoffQueue,
 } = require('distributed-core');
 
 const MediaSoupLoadPlacement = require('../placement/MediaSoupLoadPlacement');
@@ -49,6 +50,11 @@ class ClusterAdapter {
       registryType = 'crdt',
     } = this.config;
 
+    // Construct an in-memory HintedHandoffQueue so the Cluster facade
+    // instantiates PeerMessaging on the non-Raft path. PeerMessaging is
+    // required for on-demand cross-pod pipe-pull requests.
+    this._hintedHandoff = new HintedHandoffQueue();
+
     this._cluster = await Cluster.create({
       nodeId: this.nodeId,
       topic: 'sfu-cluster',
@@ -66,6 +72,7 @@ class ClusterAdapter {
       },
       autoReclaim: { jitterMs: 500 },
       metrics: this.metricsRegistry,
+      hintedHandoff: this._hintedHandoff,
     });
 
     await this._cluster.start();
@@ -154,6 +161,16 @@ class ClusterAdapter {
   /** Scoped proxy for stream resources */
   get streamScope() {
     return this._cluster?.scope('streams');
+  }
+
+  /** Scoped proxy for source producer resources (cross-pod pipe-pull) */
+  get sourceProducerScope() {
+    return this._cluster?.scope('srcproducers');
+  }
+
+  /** PeerMessaging instance for direct cross-pod request/response */
+  get peer() {
+    return this._cluster?.peer;
   }
 
   // --- Cluster queries ---

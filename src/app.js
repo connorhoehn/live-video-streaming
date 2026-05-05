@@ -30,6 +30,7 @@ const RecordingManager = require('./recording/RecordingManager');
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
 const MeshCoordinator = require('./mesh/index');
+const PipePullHandler = require('./mesh/PipePullHandler');
 const WebSocketHandler = require('./websocket/index');
 const apiRoutes = require('./handlers/api/index');
 
@@ -415,6 +416,35 @@ class Application {
 
     // Also expose on dependencies for API handlers
     this.dependencies.nodeId = this.config.nodeId;
+
+    // Wire PipePullHandler for on-demand cross-pod producer piping.
+    // When a WHEP viewer lands on a pod missing the producer, the handler
+    // on the owner pod responds with piped RTP params.
+    if (clusterAdapter.peer && this.dependencies.meshPipeManager) {
+      const pipePullHandler = new PipePullHandler({
+        clusterAdapter,
+        meshPipeManager: this.dependencies.meshPipeManager,
+        transportManager: this.dependencies.transportManager,
+        router: this.dependencies.router,
+        nodeId: this.config.nodeId,
+      });
+      pipePullHandler.setRoomManager(this.dependencies.roomManager);
+      pipePullHandler.start();
+      this.dependencies.pipePullHandler = pipePullHandler;
+    }
+
+    // Orphan cleanup: when distributed-core detects orphaned srcproducers
+    // entities (e.g. owner pod died), release them from the registry.
+    if (clusterAdapter.cluster && clusterAdapter.cluster.router) {
+      clusterAdapter.cluster.router.on('resource:orphaned', (handle) => {
+        const resourceId = handle.resourceId || handle.entityId;
+        if (resourceId && resourceId.startsWith('srcproducers:')) {
+          clusterAdapter.sourceProducerScope.release(
+            resourceId.replace('srcproducers:', '')
+          ).catch(() => {});
+        }
+      });
+    }
 
     console.log('distributed-core cluster initialized');
   }

@@ -107,6 +107,27 @@ module.exports = (deps) => {
         deps.meshPipeManager.fanOutProducer({ producer: live, roomId: arn, participantId })
           .catch(err => log.error({ err: err.message }, 'WHIP fan-out failed'));
       }
+      // Register source producer in distributed-core for cross-pod pipe-pull discovery
+      if (deps.clusterAdapter && deps.clusterAdapter.sourceProducerScope) {
+        const srcEntityId = `${arn}:${plan.kind}:${p.id}`;
+        deps.clusterAdapter.sourceProducerScope.claim(srcEntityId, {
+          metadata: {
+            producerId: p.id,
+            channelArn: arn,
+            kind: plan.kind,
+            participantId,
+            ownerNodeId: deps.nodeId,
+            createdAt: Date.now(),
+          }
+        }).catch(err => log.warn({ err: err.message }, 'source producer claim failed'));
+        // Release entity when producer closes
+        if (live && live.observer) {
+          live.observer.once('close', () => {
+            deps.clusterAdapter.sourceProducerScope.release(srcEntityId)
+              .catch(() => {});
+          });
+        }
+      }
       if (deps.streamEventsHub) {
         deps.streamEventsHub.emit(arn, 'producer.added', {
           producerId: p.id, kind: plan.kind, participantId, isPiped: false
