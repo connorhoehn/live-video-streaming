@@ -109,6 +109,10 @@ spec:
             # write /tmp/recordings/{channelArn}/{timestamp}.mp4 for each stream.
             - name: RECORDING_ENABLED
               value: "true"
+            # Low-Latency HLS: CMAF partial segments + blocking playlist reload.
+            # Enables sub-2s glass-to-glass for HLS viewers (near-real-time mode).
+            - name: HLS_LOW_LATENCY
+              value: "true"
             # HLS ABR (Phase D5). Default off — x264 transcode is CPU-heavy.
             # When enabled, HlsMuxer transcodes the ladder defined by HLS_LADDER
             # (or the built-in 1080p/720p/480p+audio default) and writes master.m3u8.
