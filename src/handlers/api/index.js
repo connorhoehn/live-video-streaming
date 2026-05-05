@@ -171,8 +171,16 @@ module.exports = (dependencies) => {
     }
   });
 
-  // Legacy endpoints for backward compatibility
-  router.post('/create-transport', (req, res) => {
+  // Deprecation middleware for legacy endpoints (hub#1044)
+  const deprecationWarning = (endpoint, replacement) => (req, res, next) => {
+    log.warn({ endpoint, replacement, ip: req.ip }, 'DEPRECATED: Legacy endpoint used');
+    res.set('Warning', `299 - "Deprecated: Use ${replacement} instead. This endpoint will be removed in a future release."`);
+    next();
+  };
+
+  // Legacy endpoints for backward compatibility (DEPRECATED - hub#1044)
+  // TODO: Remove once all clients migrate to channel-based WHIP/WHEP flow
+  router.post('/create-transport', deprecationWarning('/create-transport', '/api/channels/:arn/whip or /whep'), (req, res) => {
     const { type } = req.body;
     if (type === 'producer') {
       return createProducerTransport(dependencies)(req, res);
@@ -183,9 +191,9 @@ module.exports = (dependencies) => {
     }
   });
 
-  router.post('/connect-transport', connectTransport(dependencies));
-  router.post('/produce', produce(dependencies));
-  router.post('/consume', consume(dependencies));
+  router.post('/connect-transport', deprecationWarning('/connect-transport', '/api/channels/:arn/whip or /whep'), connectTransport(dependencies));
+  router.post('/produce', deprecationWarning('/produce', '/api/channels/:arn/whip'), produce(dependencies));
+  router.post('/consume', deprecationWarning('/consume', '/api/channels/:arn/whep'), consume(dependencies));
 
   // Modern transport endpoints
   router.post('/transports/producer', createProducerTransport(dependencies));
@@ -202,8 +210,8 @@ module.exports = (dependencies) => {
   router.post('/pipe-transports/:transportId/consume', consumePipe(dependencies));
   router.post('/pipe-transports/:transportId/pipe-produce', pipeProducePipe(dependencies));
 
-  // Room management endpoints
-  router.get('/rooms', (req, res) => {
+  // Room management endpoints (DEPRECATED - hub#1044)
+  router.get('/rooms', deprecationWarning('/rooms', '/api/channels'), (req, res) => {
     try {
       const rooms = dependencies.roomManager.getAllRooms();
       res.json(rooms);
@@ -212,10 +220,10 @@ module.exports = (dependencies) => {
       res.status(500).json({ error: error.message });
     }
   });
-  router.post('/rooms/create', createRoom(dependencies));
-  router.post('/rooms/join', joinRoom(dependencies));
-  router.get('/rooms/:roomId', getRoomInfo(dependencies));
-  router.delete('/rooms/:roomId', deleteRoom(dependencies));
+  router.post('/rooms/create', deprecationWarning('/rooms/create', 'POST /api/channels'), createRoom(dependencies));
+  router.post('/rooms/join', deprecationWarning('/rooms/join', '/api/channels/:arn/whip or /whep'), joinRoom(dependencies));
+  router.get('/rooms/:roomId', deprecationWarning('/rooms/:roomId', 'GET /api/channels/:arn'), getRoomInfo(dependencies));
+  router.delete('/rooms/:roomId', deprecationWarning('/rooms/:roomId', 'DELETE /api/channels/:arn'), deleteRoom(dependencies));
 
   // Statistics endpoints
   router.get('/stats', getStats(dependencies));
@@ -253,9 +261,9 @@ module.exports = (dependencies) => {
     });
   });
 
-  // Stream management endpoints
-  router.post('/streams/create', createStream(dependencies.streams, dependencies.metricsManager));
-  router.get('/streams', getStreams(dependencies));
+  // Stream management endpoints (DEPRECATED - hub#1044)
+  router.post('/streams/create', deprecationWarning('/streams/create', 'POST /api/channels/:arn/whip'), createStream(dependencies.streams, dependencies.metricsManager));
+  router.get('/streams', deprecationWarning('/streams', 'GET /api/channels'), getStreams(dependencies));
 
   // Producer management endpoints
   router.get('/producers', getProducers(dependencies));
