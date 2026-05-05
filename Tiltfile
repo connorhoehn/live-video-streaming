@@ -65,6 +65,7 @@ docker_build(
     live_update=[
         fall_back_on(['Dockerfile', 'package.json', 'package-lock.json']),
         sync('./src', '/app/src'),
+        sync('./scripts', '/app/scripts'),
         sync('./public', '/app/public'),
     ],
 )

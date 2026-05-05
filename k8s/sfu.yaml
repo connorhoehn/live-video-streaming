@@ -70,6 +70,15 @@ spec:
               value: "40000"
             - name: MEDIASOUP_RTC_TCP_PORT
               value: "40001"
+            # Multi-worker: number of mediasoup workers per pod. Each worker
+            # gets its own WebRtcServer on sequential ports starting from
+            # MEDIASOUP_RTC_TCP_PORT (40001, 40002, ...). Default: CPU count.
+            - name: NUM_WORKERS
+              value: "4"
+            # Per-pod connection limit. WHIP/WHEP return 503+Retry-After
+            # when exceeded. /api/health reports unhealthy at 80%.
+            - name: MAX_CONNECTIONS
+              value: "200"
             - name: MEDIASOUP_ANNOUNCED_IP_TCP
               value: "127.0.0.1"
             - name: PORT
@@ -95,6 +104,11 @@ spec:
               value: turnuser
             - name: TURN_PASS
               value: turnpass
+            # Recording: default on. Set to "false" to disable auto-recording
+            # on WHIP publish. When enabled, RecordingManager spawns ffmpeg to
+            # write /tmp/recordings/{channelArn}/{timestamp}.mp4 for each stream.
+            - name: RECORDING_ENABLED
+              value: "true"
             # HLS ABR (Phase D5). Default off — x264 transcode is CPU-heavy.
             # When enabled, HlsMuxer transcodes the ladder defined by HLS_LADDER
             # (or the built-in 1080p/720p/480p+audio default) and writes master.m3u8.
@@ -126,14 +140,36 @@ spec:
             - name: rtmp
               containerPort: 1935
               protocol: TCP
-            # WebRTC ICE endpoints (WebRtcServer). Port-forward TCP 40001
-            # locally so the browser's ICE-TCP candidate resolves to a reachable
-            # address — no TURN needed in local dev.
-            - name: rtc-udp
+            # WebRTC ICE endpoints (WebRtcServer). Multi-worker: each worker
+            # gets sequential ports starting from MEDIASOUP_RTC_PORT (UDP) and
+            # MEDIASOUP_RTC_TCP_PORT (TCP). With NUM_WORKERS=4:
+            #   Worker 0: UDP 40000, TCP 40001
+            #   Worker 1: UDP 40001, TCP 40002
+            #   Worker 2: UDP 40002, TCP 40003
+            #   Worker 3: UDP 40003, TCP 40004
+            - name: rtc-udp-0
               containerPort: 40000
               protocol: UDP
-            - name: rtc-tcp
+            - name: rtc-tcp-0
               containerPort: 40001
+              protocol: TCP
+            - name: rtc-udp-1
+              containerPort: 40001
+              protocol: UDP
+            - name: rtc-tcp-1
+              containerPort: 40002
+              protocol: TCP
+            - name: rtc-udp-2
+              containerPort: 40002
+              protocol: UDP
+            - name: rtc-tcp-2
+              containerPort: 40003
+              protocol: TCP
+            - name: rtc-udp-3
+              containerPort: 40003
+              protocol: UDP
+            - name: rtc-tcp-3
+              containerPort: 40004
               protocol: TCP
           resources:
             requests:

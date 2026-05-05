@@ -341,6 +341,34 @@ class Application {
   }
 
   /**
+   * Initialize RecordingManager when RECORDING_ENABLED is not "false".
+   * Wires into dependencies so the WHIP handler auto-starts recording
+   * when producers are created.
+   */
+  initializeRecording() {
+    const enabled = (process.env.RECORDING_ENABLED || 'true') !== 'false';
+    if (!enabled) {
+      console.log('Recording disabled (RECORDING_ENABLED=false)');
+      return;
+    }
+
+    this.dependencies.recordingManager = new RecordingManager({
+      router: this.dependencies.router,
+      transportManager: this.dependencies.transportManager,
+      channelStore: this.dependencies.channelStore,
+      roomManager: this.dependencies.roomManager,
+      meshPipeManager: this.dependencies.meshPipeManager || null,
+      webhookDispatcher: this.dependencies.webhookDispatcher || null,
+      coordination: this.dependencies.coordination || null,
+      outputDir: '/tmp/recordings',
+    });
+
+    // Start tick loop to auto-stop recordings when producers disconnect
+    this.dependencies.recordingManager.startTickLoop(3000);
+    console.log('RecordingManager initialized (output: /tmp/recordings)');
+  }
+
+  /**
    * New path: initialize distributed-core Cluster for peer-to-peer coordination.
    * Replaces initializeMeshCoordination + registerWithCluster.
    */
@@ -600,6 +628,11 @@ class Application {
     // Stop legacy coordinator timeout enforcement
     if (this.dependencies.clusterCoordinator) {
       this.dependencies.clusterCoordinator.stopTimeoutEnforcement();
+    }
+
+    // Stop active recordings so ffmpeg flushes final segments
+    if (this.dependencies.recordingManager) {
+      await this.dependencies.recordingManager.stopAll();
     }
 
     // Disconnect from Redis (legacy path only; EntityRegistryMeshAdapter is a no-op)
