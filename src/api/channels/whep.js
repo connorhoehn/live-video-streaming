@@ -134,6 +134,49 @@ module.exports = (deps) => {
       await deps.quotaEnforcer.incrementViewers(arn);
     }
 
+    // Session cleanup on transport disconnect/timeout (hub#1033)
+    const cleanupSession = () => {
+      log.info({ arn, transportId: tInfo.id }, 'WHEP session cleanup triggered');
+      // Tear down consumers
+      for (const c of consumers) {
+        try { c.close(); } catch (_) {}
+      }
+      // Decrement viewer counter
+      if (deps.quotaEnforcer) {
+        deps.quotaEnforcer.decrementViewers(arn).catch(() => {});
+      }
+      // Remove transport from manager
+      if (deps.transportManager) {
+        deps.transportManager.transports.delete(tInfo.id);
+      }
+    };
+
+    // Listen for transport state changes (hub#1033)
+    if (tInfo.transport && tInfo.transport.observer) {
+      tInfo.transport.observer.on('dtlsstatechange', (state) => {
+        if (state === 'closed' || state === 'failed') {
+          log.info({ arn, transportId: tInfo.id, dtlsState: state }, 'WHEP transport closed/failed');
+          cleanupSession();
+        }
+      });
+    }
+
+    // Watchdog: cleanup if transport stuck in 'connecting' for >60s (hub#1033)
+    const watchdogTimer = setTimeout(() => {
+      if (tInfo.transport && tInfo.transport.dtlsState === 'connecting') {
+        log.warn({ arn, transportId: tInfo.id }, 'WHEP transport stuck in connecting state, cleaning up');
+        try { tInfo.transport.close(); } catch (_) {}
+        cleanupSession();
+      }
+    }, 60000);
+
+    // Clear watchdog if session closes normally
+    if (tInfo.transport && tInfo.transport.observer) {
+      tInfo.transport.observer.once('close', () => {
+        clearTimeout(watchdogTimer);
+      });
+    }
+
     // Request keyframes after DTLS completes. mediasoup sends an initial PLI
     // on consumer creation but the transport may not be connected yet (DTLS
     // handshake happens after the browser processes the answer). Fire additional
