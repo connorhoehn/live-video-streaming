@@ -29,6 +29,7 @@ const UNIT_TESTS = [
   'hls/llhls-utils.test.js',
   'api-srt.test.js',
   'api-metrics.test.js',
+  'whep-pt-alignment.test.js',
   // Add more as they're made mockable
 ];
 
