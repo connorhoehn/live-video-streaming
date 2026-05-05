@@ -234,3 +234,154 @@ describe('POST /api/transports/producer', () => {
     assert.strictEqual(body.error, 'Transport creation failed');
   });
 });
+
+// ── POST /api/transports/connect tests ──────────────────────────────────────
+
+const connectTransportHandler = require('../../src/api/transports/connectTransport');
+
+function makeConnectReq({ transportId = 'transport-123', dtlsParameters = null } = {}) {
+  return {
+    method: 'POST',
+    body: {
+      transportId,
+      ...(dtlsParameters !== null && { dtlsParameters })
+    }
+  };
+}
+
+function makeConnectTransportManager({ transports = {}, shouldFailConnect = false, connectCalls = [] } = {}) {
+  return {
+    getTransport: (transportId) => transports[transportId] || null,
+    connectTransport: async (transportId, dtlsParameters) => {
+      connectCalls.push({ transportId, dtlsParameters });
+      if (shouldFailConnect) {
+        throw new Error('DTLS handshake failed');
+      }
+    },
+    _getConnectCalls: () => connectCalls
+  };
+}
+
+describe('POST /api/transports/connect', () => {
+  it('connects transport successfully', async () => {
+    const connectCalls = [];
+    const dtlsParams = {
+      fingerprints: [
+        { algorithm: 'sha-256', value: '1A:2B:3C:4D' }
+      ],
+      role: 'client'
+    };
+    const transportManager = makeConnectTransportManager({
+      transports: { 'transport-123': { id: 'transport-123' } },
+      connectCalls
+    });
+    const dependencies = { transportManager };
+    const handler = connectTransportHandler(dependencies);
+    const req = makeConnectReq({ transportId: 'transport-123', dtlsParameters: dtlsParams });
+    const res = makeRes();
+
+    await handler(req, res);
+
+    assert.strictEqual(res._getStatus(), 200);
+    const body = res._getBody();
+    assert.deepStrictEqual(body, { success: true });
+    assert.strictEqual(connectCalls.length, 1);
+    assert.deepStrictEqual(connectCalls[0], {
+      transportId: 'transport-123',
+      dtlsParameters: dtlsParams
+    });
+  });
+
+  it('returns 400 when dtlsParameters missing', async () => {
+    const transportManager = makeConnectTransportManager({
+      transports: { 'transport-123': { id: 'transport-123' } }
+    });
+    const dependencies = { transportManager };
+    const handler = connectTransportHandler(dependencies);
+    const req = makeConnectReq({ transportId: 'transport-123', dtlsParameters: undefined });
+    const res = makeRes();
+
+    await handler(req, res);
+
+    assert.strictEqual(res._getStatus(), 400);
+    const body = res._getBody();
+    assert.strictEqual(body.error, 'Invalid DTLS parameters');
+  });
+
+  it('returns 400 when dtlsParameters.fingerprints missing', async () => {
+    const transportManager = makeConnectTransportManager({
+      transports: { 'transport-123': { id: 'transport-123' } }
+    });
+    const dependencies = { transportManager };
+    const handler = connectTransportHandler(dependencies);
+    const req = makeConnectReq({
+      transportId: 'transport-123',
+      dtlsParameters: { role: 'client' } // No fingerprints
+    });
+    const res = makeRes();
+
+    await handler(req, res);
+
+    assert.strictEqual(res._getStatus(), 400);
+    const body = res._getBody();
+    assert.strictEqual(body.error, 'Invalid DTLS parameters');
+  });
+
+  it('returns 400 when dtlsParameters.fingerprints array is empty', async () => {
+    const transportManager = makeConnectTransportManager({
+      transports: { 'transport-123': { id: 'transport-123' } }
+    });
+    const dependencies = { transportManager };
+    const handler = connectTransportHandler(dependencies);
+    const req = makeConnectReq({
+      transportId: 'transport-123',
+      dtlsParameters: { fingerprints: [], role: 'client' }
+    });
+    const res = makeRes();
+
+    await handler(req, res);
+
+    assert.strictEqual(res._getStatus(), 400);
+    const body = res._getBody();
+    assert.strictEqual(body.error, 'Invalid DTLS parameters');
+  });
+
+  it('returns 404 when transport not found', async () => {
+    const dtlsParams = {
+      fingerprints: [{ algorithm: 'sha-256', value: '1A:2B:3C:4D' }],
+      role: 'client'
+    };
+    const transportManager = makeConnectTransportManager({ transports: {} });
+    const dependencies = { transportManager };
+    const handler = connectTransportHandler(dependencies);
+    const req = makeConnectReq({ transportId: 'nonexistent-transport', dtlsParameters: dtlsParams });
+    const res = makeRes();
+
+    await handler(req, res);
+
+    assert.strictEqual(res._getStatus(), 404);
+    const body = res._getBody();
+    assert.strictEqual(body.error, 'Transport not found');
+  });
+
+  it('returns 500 on transportManager.connectTransport failure', async () => {
+    const dtlsParams = {
+      fingerprints: [{ algorithm: 'sha-256', value: '1A:2B:3C:4D' }],
+      role: 'client'
+    };
+    const transportManager = makeConnectTransportManager({
+      transports: { 'transport-123': { id: 'transport-123' } },
+      shouldFailConnect: true
+    });
+    const dependencies = { transportManager };
+    const handler = connectTransportHandler(dependencies);
+    const req = makeConnectReq({ transportId: 'transport-123', dtlsParameters: dtlsParams });
+    const res = makeRes();
+
+    await handler(req, res);
+
+    assert.strictEqual(res._getStatus(), 500);
+    const body = res._getBody();
+    assert.strictEqual(body.error, 'DTLS handshake failed');
+  });
+});
