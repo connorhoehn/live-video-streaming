@@ -17,6 +17,8 @@ const PLAYBACK_WAIT_MS = 15000; // Wait up to 15s for video to render
 
 test.describe('WebRTC end-to-end flow', () => {
   test('should publish via Studio and play in Watch tab with recording', async ({ browser }) => {
+    // Skip in local dev - requires controlled network environment
+    test.skip(!process.env.CI, 'E2E test requires CI environment with proper network setup');
     // Create two browser contexts to simulate publisher and viewer
     const publisherContext = await browser.newContext({
       permissions: ['camera', 'microphone'],
