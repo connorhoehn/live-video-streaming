@@ -76,6 +76,7 @@ class Application {
         : (clusterConfig.seedNodes || []),
       failureDetection: clusterConfig.failureDetection || {},
       registryType: clusterConfig.registry || 'crdt',
+      pubsubType: process.env.CLUSTER_PUBSUB || 'memory',
     };
   }
 
@@ -380,6 +381,7 @@ class Application {
       seedNodes: this.config.seedNodes,
       failureDetection: this.config.failureDetection,
       registryType: this.config.registryType,
+      pubsubType: this.config.pubsubType,
     });
 
     await clusterAdapter.initialize();
