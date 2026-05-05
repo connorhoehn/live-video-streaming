@@ -1,6 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
+const os = require('os');
 const mediasoup = require('mediasoup');
 
 // Core components (legacy — used only when USE_DISTRIBUTED_CORE is false)
@@ -19,6 +20,12 @@ const RedisMeshState = require('./services/redis-mesh-state');
 const ClusterAdapter = require('./services/cluster-adapter');
 const EntityRegistryMeshAdapter = require('./services/entity-registry-mesh-adapter');
 const ChannelStore = require('./services/channelStore');
+
+// Config
+const mediaCodecs = require('./config/mediaCodecs');
+
+// Recording
+const RecordingManager = require('./recording/RecordingManager');
 
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
@@ -95,6 +102,9 @@ class Application {
         await this.initializeMeshCoordination();
       }
 
+      // Initialize recording (gated by RECORDING_ENABLED, default true)
+      this.initializeRecording();
+
       // Initialize servers
       await this.initializeServers();
 
@@ -117,6 +127,7 @@ class Application {
 
   async initializeMediaSoup() {
     const portOffset = (this.config.sfuPort - 3000) * 1000;
+    const numWorkers = parseInt(process.env.NUM_WORKERS) || os.cpus().length;
     const mediasoupConfig = {
       worker: {
         rtcMinPort: Math.max(10000 + portOffset, 10000),
@@ -125,41 +136,7 @@ class Application {
         logTags: ['info', 'ice', 'dtls', 'rtp', 'srtp', 'rtcp']
       },
       router: {
-        mediaCodecs: [
-          {
-            kind: 'audio',
-            mimeType: 'audio/opus',
-            preferredPayloadType: 111,
-            clockRate: 48000,
-            channels: 2
-          },
-          {
-            kind: 'video',
-            mimeType: 'video/VP8',
-            preferredPayloadType: 96,
-            clockRate: 90000,
-            parameters: { 'x-google-start-bitrate': 1000 }
-          },
-          {
-            kind: 'video',
-            mimeType: 'video/VP9',
-            preferredPayloadType: 98,
-            clockRate: 90000,
-            parameters: { 'profile-id': 2, 'x-google-start-bitrate': 1000 }
-          },
-          {
-            kind: 'video',
-            mimeType: 'video/h264',
-            preferredPayloadType: 107,
-            clockRate: 90000,
-            parameters: {
-              'packetization-mode': 1,
-              'profile-level-id': '4d0032',
-              'level-asymmetry-allowed': 1,
-              'x-google-start-bitrate': 1000
-            }
-          }
-        ]
+        mediaCodecs
       },
       webRtcTransport: {
         listenIps: [
@@ -177,67 +154,114 @@ class Application {
       }
     };
 
-    // Create MediaSoup worker
-    this.dependencies.worker = await mediasoup.createWorker(mediasoupConfig.worker);
+    // Multi-worker: create numWorkers workers, each with its own router and
+    // WebRtcServer on sequential ports starting from MEDIASOUP_RTC_TCP_PORT.
+    const baseTcpPort = parseInt(process.env.MEDIASOUP_RTC_TCP_PORT) || 40001;
+    const baseUdpPort = parseInt(process.env.MEDIASOUP_RTC_PORT) || 40000;
 
-    // Attach crash detection handler
-    this.dependencies.worker.on('died', () => {
-      console.error(`MediaSoup worker died [pid:${this.dependencies.worker.pid}]`);
-      this.restartWorker();
-    });
+    this.dependencies.workers = [];
+    this.dependencies.routers = [];
+    this.dependencies.webRtcServers = [];
+    this._workerRoundRobinIndex = 0;
 
-    // Create router
-    this.dependencies.router = await this.dependencies.worker.createRouter({
-      mediaCodecs: mediasoupConfig.router.mediaCodecs
-    });
+    for (let i = 0; i < numWorkers; i++) {
+      const worker = await mediasoup.createWorker(mediasoupConfig.worker);
 
-    // WebRtcServer: pin all transports to a single port so kubectl port-forward works.
-    const rtcPort = parseInt(process.env.MEDIASOUP_RTC_TCP_PORT) || 40001;
-    const listenInfos = [
-      { protocol: 'tcp', ip: '0.0.0.0', announcedAddress: this.config.mediasoupAnnouncedIp, port: rtcPort },
-    ];
-    if (process.env.ENABLE_UDP !== 'false') {
-      const udpPort = parseInt(process.env.MEDIASOUP_RTC_PORT) || 40000;
-      listenInfos.unshift({ protocol: 'udp', ip: '0.0.0.0', announcedAddress: this.config.mediasoupAnnouncedIp, port: udpPort });
+      // Attach crash detection handler
+      const workerIndex = i;
+      worker.on('died', () => {
+        console.error(`MediaSoup worker ${workerIndex} died [pid:${worker.pid}]`);
+        this.restartWorkerAt(workerIndex);
+      });
+
+      // Create router on this worker
+      const router = await worker.createRouter({
+        mediaCodecs: mediasoupConfig.router.mediaCodecs
+      });
+
+      // WebRtcServer: each worker gets its own port pair (sequential from base).
+      const tcpPort = baseTcpPort + i;
+      const listenInfos = [
+        { protocol: 'tcp', ip: '0.0.0.0', announcedAddress: this.config.mediasoupAnnouncedIp, port: tcpPort },
+      ];
+      if (process.env.ENABLE_UDP !== 'false') {
+        const udpPort = baseUdpPort + i;
+        listenInfos.unshift({ protocol: 'udp', ip: '0.0.0.0', announcedAddress: this.config.mediasoupAnnouncedIp, port: udpPort });
+      }
+      const webRtcServer = await worker.createWebRtcServer({ listenInfos });
+
+      this.dependencies.workers.push(worker);
+      this.dependencies.routers.push(router);
+      this.dependencies.webRtcServers.push(webRtcServer);
     }
-    this.dependencies.webRtcServer = await this.dependencies.worker.createWebRtcServer({ listenInfos });
+
+    // Backward-compat: expose the first worker/router as singular deps
+    this.dependencies.worker = this.dependencies.workers[0];
+    this.dependencies.router = this.dependencies.routers[0];
+    this.dependencies.webRtcServer = this.dependencies.webRtcServers[0];
     mediasoupConfig.webRtcServer = this.dependencies.webRtcServer;
 
     this.dependencies.mediasoupConfig = mediasoupConfig;
+    this.dependencies.numWorkers = numWorkers;
 
-    console.log(`MediaSoup worker and router created for ${this.config.nodeId}`);
+    console.log(`MediaSoup ${numWorkers} worker(s) and router(s) created for ${this.config.nodeId}`);
   }
 
-  async restartWorker() {
+  async restartWorkerAt(index) {
     try {
-      console.log('Restarting MediaSoup worker...');
+      console.log(`Restarting MediaSoup worker ${index}...`);
+
+      const baseTcpPort = parseInt(process.env.MEDIASOUP_RTC_TCP_PORT) || 40001;
+      const baseUdpPort = parseInt(process.env.MEDIASOUP_RTC_PORT) || 40000;
 
       const newWorker = await mediasoup.createWorker(this.dependencies.mediasoupConfig.worker);
 
       newWorker.on('died', () => {
-        console.error(`MediaSoup worker died [pid:${newWorker.pid}]`);
-        this.restartWorker();
+        console.error(`MediaSoup worker ${index} died [pid:${newWorker.pid}]`);
+        this.restartWorkerAt(index);
       });
 
       const newRouter = await newWorker.createRouter({
         mediaCodecs: this.dependencies.mediasoupConfig.router.mediaCodecs
       });
 
-      this.dependencies.worker = newWorker;
-      this.dependencies.router = newRouter;
+      // Re-create WebRtcServer on the same port pair
+      const tcpPort = baseTcpPort + index;
+      const listenInfos = [
+        { protocol: 'tcp', ip: '0.0.0.0', announcedAddress: this.config.mediasoupAnnouncedIp, port: tcpPort },
+      ];
+      if (process.env.ENABLE_UDP !== 'false') {
+        const udpPort = baseUdpPort + index;
+        listenInfos.unshift({ protocol: 'udp', ip: '0.0.0.0', announcedAddress: this.config.mediasoupAnnouncedIp, port: udpPort });
+      }
+      const webRtcServer = await newWorker.createWebRtcServer({ listenInfos });
+
+      this.dependencies.workers[index] = newWorker;
+      this.dependencies.routers[index] = newRouter;
+      this.dependencies.webRtcServers[index] = webRtcServer;
+
+      // Keep backward-compat singular refs pointing at index 0
+      if (index === 0) {
+        this.dependencies.worker = newWorker;
+        this.dependencies.router = newRouter;
+        this.dependencies.webRtcServer = webRtcServer;
+      }
 
       await this.dependencies.routerManager.addRouter(newRouter, {
-        isDefault: true,
+        isDefault: index === 0,
         workerId: newWorker.pid
       });
 
-      this.dependencies.transportManager.router = newRouter;
-
-      console.log(`MediaSoup worker restarted successfully [pid:${newWorker.pid}]`);
+      console.log(`MediaSoup worker ${index} restarted successfully [pid:${newWorker.pid}]`);
     } catch (error) {
-      console.error('Failed to restart MediaSoup worker:', error);
-      setTimeout(() => this.restartWorker(), 5000);
+      console.error(`Failed to restart MediaSoup worker ${index}:`, error);
+      setTimeout(() => this.restartWorkerAt(index), 5000);
     }
+  }
+
+  // Legacy compat alias
+  async restartWorker() {
+    return this.restartWorkerAt(0);
   }
 
   initializeManagers() {
@@ -283,23 +307,35 @@ class Application {
     });
 
     this.dependencies.roomManager = new RoomManager();
-    this.dependencies.transportManager = new TransportManager(
-      this.dependencies.router,
-      this.dependencies.mediasoupConfig
-    );
+
+    // Create one TransportManager per worker/router so each has its own
+    // WebRtcServer for port isolation. Round-robin selection is handled by
+    // getNextTransportManager().
+    this.dependencies.transportManagers = this.dependencies.routers.map((router, i) => {
+      const cfg = {
+        ...this.dependencies.mediasoupConfig,
+        webRtcServer: this.dependencies.webRtcServers[i],
+      };
+      return new TransportManager(router, cfg);
+    });
+    // Backward-compat: singular transportManager points at index 0
+    this.dependencies.transportManager = this.dependencies.transportManagers[0];
+
     this.dependencies.routerManager = new RouterManager(
-      [this.dependencies.worker],
+      this.dependencies.workers,
       {
         nodeId: this.config.nodeId,
         ...this.dependencies.mediasoupConfig,
       }
     );
 
-    // Register the main router with the RouterManager
-    await this.dependencies.routerManager.addRouter(this.dependencies.router, {
-      isDefault: true,
-      workerId: this.dependencies.worker.pid
-    });
+    // Register all routers with the RouterManager
+    for (let i = 0; i < this.dependencies.routers.length; i++) {
+      await this.dependencies.routerManager.addRouter(this.dependencies.routers[i], {
+        isDefault: i === 0,
+        workerId: this.dependencies.workers[i].pid
+      });
+    }
 
     console.log('Services initialized');
   }
@@ -369,6 +405,12 @@ class Application {
   }
 
   async initializeServers() {
+    // Expose round-robin transport selection and total count on dependencies
+    // so handlers (WHIP, WHEP) can distribute load across workers.
+    this.dependencies.getNextTransportManager = () => this.getNextTransportManager();
+    this.dependencies.getTotalTransportCount = () => this.getTotalTransportCount();
+    this.dependencies.maxConnections = parseInt(process.env.MAX_CONNECTIONS) || 200;
+
     // Create SFU server
     const sfuApp = express();
     sfuApp.use(cors());
@@ -525,6 +567,28 @@ class Application {
     }, 5000);
   }
 
+  /**
+   * Round-robin: return the next TransportManager (and its associated router)
+   * for distributing new transports across workers.
+   */
+  getNextTransportManager() {
+    const tms = this.dependencies.transportManagers;
+    const idx = this._workerRoundRobinIndex % tms.length;
+    this._workerRoundRobinIndex++;
+    return { transportManager: tms[idx], router: this.dependencies.routers[idx], index: idx };
+  }
+
+  /**
+   * Get the total transport count across all TransportManagers.
+   */
+  getTotalTransportCount() {
+    let total = 0;
+    for (const tm of this.dependencies.transportManagers) {
+      total += tm.getTransportCount();
+    }
+    return total;
+  }
+
   async shutdown() {
     console.log('Shutting down application...');
 
@@ -543,8 +607,12 @@ class Application {
       await this.dependencies.redisMesh.disconnect();
     }
 
-    // Close MediaSoup worker
-    if (this.dependencies.worker) {
+    // Close all MediaSoup workers
+    if (this.dependencies.workers) {
+      for (const worker of this.dependencies.workers) {
+        if (worker && !worker.closed) worker.close();
+      }
+    } else if (this.dependencies.worker) {
       this.dependencies.worker.close();
     }
 

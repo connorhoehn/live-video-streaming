@@ -2,6 +2,7 @@
 const express = require('express');
 const router = express.Router();
 const path = require('path');
+const { createHealthHandler } = require('../../api/health');
 
 // Import individual API route handlers
 const createProducerTransport = require('../../api/transports/createProducerTransport');
@@ -47,64 +48,25 @@ module.exports = (dependencies) => {
     res.json(dependencies.router.rtpCapabilities);
   });
 
-  // Health check endpoint
-  router.get('/health', (req, res) => {
-    const nodeId = req.nodeId || 'unknown';
-    
-    try {
-      // Get system metrics
-      const cpuUsage = process.cpuUsage();
-      const memUsage = process.memoryUsage();
-      
-      // Calculate CPU percentage (simplified)
-      const cpuPercent = Math.min(100, (cpuUsage.user + cpuUsage.system) / 10000);
-      
-      // Calculate memory percentage
-      const memPercent = (memUsage.heapUsed / memUsage.heapTotal) * 100;
-      
-      // Get connection count from peer manager
-      const connections = dependencies.peerManager ? dependencies.peerManager.getActivePeerCount() : 0;
-      
-      // Get router info
-      const routerInfo = dependencies.router ? {
-        id: dependencies.router.id,
-        closed: dependencies.router.closed
-      } : null;
-      
-      // Get transport counts
-      const transportCounts = dependencies.transportManager ? {
-        producers: dependencies.transportManager.getProducerCount(),
-        consumers: dependencies.transportManager.getConsumerCount(),
-        transports: dependencies.transportManager.getTransportCount()
-      } : {};
-      
-      const healthData = {
-        nodeId,
-        status: 'healthy',
-        timestamp: new Date().toISOString(),
-        uptime: process.uptime(),
-        cpu: Math.round(cpuPercent * 100) / 100,
-        memory: Math.round(memPercent * 100) / 100,
-        connections,
-        router: routerInfo,
-        transports: transportCounts,
-        system: {
-          platform: process.platform,
-          version: process.version,
-          pid: process.pid,
-          memoryUsage: memUsage
-        }
-      };
-      
-      res.json(healthData);
-    } catch (error) {
-      console.error('❌ Health check error:', error);
-      res.status(500).json({
+  // Health check endpoint — exercises every mediasoup worker with a 1s per-worker
+  // timeout, caches result for 2s. Also reports unhealthy (503) at 80% of
+  // MAX_CONNECTIONS for readiness-based load shedding.
+  const healthHandler = createHealthHandler(dependencies);
+  router.get('/health', async (req, res) => {
+    // Capacity-based readiness: report unhealthy at 80% of MAX_CONNECTIONS
+    const maxConn = dependencies.maxConnections || parseInt(process.env.MAX_CONNECTIONS) || 200;
+    const totalTransports = dependencies.getTotalTransportCount
+      ? dependencies.getTotalTransportCount()
+      : (dependencies.transportManager ? dependencies.transportManager.getTransportCount() : 0);
+    if (totalTransports >= Math.floor(maxConn * 0.8)) {
+      return res.status(503).json({
+        nodeId: req.nodeId || process.env.NODE_ID || 'unknown',
         status: 'unhealthy',
-        error: error.message,
-        timestamp: new Date().toISOString()
+        reason: `at capacity (${totalTransports}/${maxConn} transports, 80% threshold)`,
+        timestamp: new Date().toISOString(),
       });
     }
+    return healthHandler(req, res);
   });
 
   // SFU node registration (from signaling server)
@@ -171,8 +133,9 @@ module.exports = (dependencies) => {
     }
   });
 
-  // Legacy endpoints for backward compatibility
+  // Legacy endpoints — DEPRECATED. Use /transports/* instead.
   router.post('/create-transport', (req, res) => {
+    console.warn('[DEPRECATED] POST /api/create-transport — use POST /api/transports/producer or /api/transports/consumer');
     const { type } = req.body;
     if (type === 'producer') {
       return createProducerTransport(dependencies)(req, res);
@@ -183,9 +146,18 @@ module.exports = (dependencies) => {
     }
   });
 
-  router.post('/connect-transport', connectTransport(dependencies));
-  router.post('/produce', produce(dependencies));
-  router.post('/consume', consume(dependencies));
+  router.post('/connect-transport', (req, res) => {
+    console.warn('[DEPRECATED] POST /api/connect-transport — use POST /api/transports/connect');
+    return connectTransport(dependencies)(req, res);
+  });
+  router.post('/produce', (req, res) => {
+    console.warn('[DEPRECATED] POST /api/produce — use POST /api/transports/produce');
+    return produce(dependencies)(req, res);
+  });
+  router.post('/consume', (req, res) => {
+    console.warn('[DEPRECATED] POST /api/consume — use POST /api/transports/consume');
+    return consume(dependencies)(req, res);
+  });
 
   // Modern transport endpoints
   router.post('/transports/producer', createProducerTransport(dependencies));
@@ -202,8 +174,9 @@ module.exports = (dependencies) => {
   router.post('/pipe-transports/:transportId/consume', consumePipe(dependencies));
   router.post('/pipe-transports/:transportId/pipe-produce', pipeProducePipe(dependencies));
 
-  // Room management endpoints
+  // Room management endpoints — DEPRECATED. Use /channels/* for IVS-style workflows.
   router.get('/rooms', (req, res) => {
+    console.warn('[DEPRECATED] GET /api/rooms — use /api/channels for IVS-style workflows');
     try {
       const rooms = dependencies.roomManager.getAllRooms();
       res.json(rooms);
@@ -212,10 +185,22 @@ module.exports = (dependencies) => {
       res.status(500).json({ error: error.message });
     }
   });
-  router.post('/rooms/create', createRoom(dependencies));
-  router.post('/rooms/join', joinRoom(dependencies));
-  router.get('/rooms/:roomId', getRoomInfo(dependencies));
-  router.delete('/rooms/:roomId', deleteRoom(dependencies));
+  router.post('/rooms/create', (req, res) => {
+    console.warn('[DEPRECATED] POST /api/rooms/create — use /api/channels for IVS-style workflows');
+    return createRoom(dependencies)(req, res);
+  });
+  router.post('/rooms/join', (req, res) => {
+    console.warn('[DEPRECATED] POST /api/rooms/join — use /api/channels for IVS-style workflows');
+    return joinRoom(dependencies)(req, res);
+  });
+  router.get('/rooms/:roomId', (req, res) => {
+    console.warn('[DEPRECATED] GET /api/rooms/:roomId — use /api/channels for IVS-style workflows');
+    return getRoomInfo(dependencies)(req, res);
+  });
+  router.delete('/rooms/:roomId', (req, res) => {
+    console.warn('[DEPRECATED] DELETE /api/rooms/:roomId — use /api/channels for IVS-style workflows');
+    return deleteRoom(dependencies)(req, res);
+  });
 
   // Statistics endpoints
   router.get('/stats', getStats(dependencies));
@@ -253,9 +238,15 @@ module.exports = (dependencies) => {
     });
   });
 
-  // Stream management endpoints
-  router.post('/streams/create', createStream(dependencies.streams, dependencies.metricsManager));
-  router.get('/streams', getStreams(dependencies));
+  // Stream management endpoints — DEPRECATED. Use /channels/* for IVS-style workflows.
+  router.post('/streams/create', (req, res) => {
+    console.warn('[DEPRECATED] POST /api/streams/create — use /api/channels for IVS-style workflows');
+    return createStream(dependencies.streams, dependencies.metricsManager)(req, res);
+  });
+  router.get('/streams', (req, res) => {
+    console.warn('[DEPRECATED] GET /api/streams — use /api/channels for IVS-style workflows');
+    return getStreams(dependencies)(req, res);
+  });
 
   // Producer management endpoints
   router.get('/producers', getProducers(dependencies));
@@ -311,8 +302,18 @@ module.exports = (dependencies) => {
       const t = info.transport;
       const consumers = [];
       const producers = [];
-      for (const p of (t._producers || t.producersForStats || [])) { producers.push({ id: p.id, kind: p.kind, paused: p.paused }); }
-      for (const c of (t._consumers || t.consumersForStats || [])) { consumers.push({ id: c.id, kind: c.kind, paused: c.paused, producerPaused: c.producerPaused }); }
+
+      // Read from appData maps (populated by TransportManager.createProducer/createConsumer)
+      const producerMap = (t.appData && t.appData.producers) || new Map();
+      const consumerMap = (t.appData && t.appData.consumers) || new Map();
+
+      for (const p of producerMap.values()) {
+        producers.push({ id: p.id, kind: p.kind, paused: p.paused });
+      }
+      for (const c of consumerMap.values()) {
+        consumers.push({ id: c.id, kind: c.kind, paused: c.paused, producerPaused: c.producerPaused });
+      }
+
       // Try getStats
       let stats = null;
       try { stats = await t.getStats(); } catch (_) {}
@@ -321,8 +322,8 @@ module.exports = (dependencies) => {
         type: info.type,
         iceState: t.iceState,
         dtlsState: t.dtlsState,
-        producerCount: producers.length || (t._producers ? t._producers.size : '?'),
-        consumerCount: consumers.length || (t._consumers ? t._consumers.size : '?'),
+        producerCount: producers.length,
+        consumerCount: consumers.length,
         producers,
         consumers,
         bytesRecv: stats?.[0]?.bytesReceived,
@@ -354,131 +355,6 @@ module.exports = (dependencies) => {
   router.get('/stream-mappings', (req, res) => {
     const mappings = dependencies.peerManager.getAllStreamMappings();
     res.json(mappings);
-  });
-
-  // MediaSoup client bundle (from web-server.js)
-  router.get('/mediasoup-client.js', (req, res) => {
-    res.type('application/javascript');
-    res.send(`
-// Simple MediaSoup Client wrapper with robust error handling
-window.mediasoupClient = {
-  Device: class Device {
-    constructor() {
-      this.loaded = false;
-      this.rtpCapabilities = null;
-      this._id = 'device_' + Math.random().toString(36).substr(2, 9);
-      console.log(\`📱 MediaSoup Device created: \${this._id}\`);
-    }
-    
-    async load(options) {
-      try {
-        if (!options || !options.routerRtpCapabilities) {
-          throw new Error('Invalid router RTP capabilities');
-        }
-        
-        this.rtpCapabilities = options.routerRtpCapabilities;
-        this.loaded = true;
-        console.log(\`📱 MediaSoup device loaded successfully: \${this._id}\`);
-        
-        await new Promise(resolve => setTimeout(resolve, 100));
-      } catch (error) {
-        console.error(\`❌ Device load failed: \${error.message}\`);
-        throw error;
-      }
-    }
-    
-    canProduce(kind) {
-      if (!this.loaded) {
-        console.warn(\`⚠️ Device not loaded, cannot produce \${kind}\`);
-        return false;
-      }
-      return kind === 'video' || kind === 'audio';
-    }
-    
-    async createSendTransport(transportOptions) {
-      if (!this.loaded) {
-        throw new Error('Device not loaded');
-      }
-      
-      return new SendTransport(transportOptions);
-    }
-    
-    async createRecvTransport(transportOptions) {
-      if (!this.loaded) {
-        throw new Error('Device not loaded');
-      }
-      
-      return new RecvTransport(transportOptions);
-    }
-  },
-  
-  // Mock transport classes for testing
-  SendTransport: class SendTransport {
-    constructor(options) {
-      this.id = options.id;
-      this.iceParameters = options.iceParameters;
-      this.iceCandidates = options.iceCandidates;
-      this.dtlsParameters = options.dtlsParameters;
-      this.closed = false;
-    }
-    
-    async produce(options) {
-      if (this.closed) throw new Error('Transport closed');
-      return new Producer(options);
-    }
-    
-    close() {
-      this.closed = true;
-    }
-  },
-  
-  RecvTransport: class RecvTransport {
-    constructor(options) {
-      this.id = options.id;
-      this.iceParameters = options.iceParameters;
-      this.iceCandidates = options.iceCandidates;
-      this.dtlsParameters = options.dtlsParameters;
-      this.closed = false;
-    }
-    
-    async consume(options) {
-      if (this.closed) throw new Error('Transport closed');
-      return new Consumer(options);
-    }
-    
-    close() {
-      this.closed = true;
-    }
-  }
-};
-
-// Mock Producer and Consumer classes
-class Producer {
-  constructor(options) {
-    this.id = 'producer_' + Math.random().toString(36).substr(2, 9);
-    this.kind = options.kind;
-    this.track = options.track;
-    this.closed = false;
-  }
-  
-  close() {
-    this.closed = true;
-  }
-}
-
-class Consumer {
-  constructor(options) {
-    this.id = options.id;
-    this.kind = options.kind;
-    this.rtpParameters = options.rtpParameters;
-    this.closed = false;
-  }
-  
-  close() {
-    this.closed = true;
-  }
-}
-`);
   });
 
   return router;
