@@ -57,6 +57,7 @@ COPY src ./src
 RUN find src -name '*.js' -exec node --check {} +
 COPY scripts ./scripts
 COPY public ./public
+COPY hack ./hack
 
 # React SPA — built in the ui-build stage above. Served by express at /ui/*.
 COPY --from=ui-build /ui/dist ./public/ui

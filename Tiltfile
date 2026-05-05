@@ -9,7 +9,7 @@ allow_k8s_contexts('colima')
 # runs tilt up in another project that happens to share the colima context, and
 # Tilt silently rewrites the image tags.
 if os.getenv('TILT_FORCE', '0') != '1':
-    result = local('kubectl get statefulset sfu -n live-streaming -o jsonpath="{.metadata.labels.managed-by}" 2>/dev/null || echo ""', quiet=True, echo_off=True)
+    result = str(local('kubectl get statefulset sfu -n live-streaming -o jsonpath="{.metadata.labels.managed-by}" 2>/dev/null || echo ""', quiet=True, echo_off=True)).strip()
     if result and result != 'tilt':
         fail('SFU statefulset exists in live-streaming namespace but is not managed by Tilt (found managed-by=' + result + '). ' +
              'If you want Tilt to take over, delete the existing deployment or set TILT_FORCE=1.')
@@ -29,7 +29,7 @@ if os.getenv('TILT_FORCE', '0') != '1':
 #   Redis      → localhost:6377
 #
 # React SPA (ui/) — two modes:
-#   1. Dev: `ui-dev` local_resource runs `npm run dev` at :5173. Vite proxies
+#   1. Dev: `ui-dev` local_resource runs `npm run dev` at :5177. Vite proxies
 #      /api and /admin to localhost:3901 so the SPA talks to the real SFU pod.
 #      HMR works for .tsx/.ts edits — no Docker rebuild.
 #   2. Prod-style: the Dockerfile's ui-build stage runs `npm run build` and
@@ -39,34 +39,26 @@ if os.getenv('TILT_FORCE', '0') != '1':
 update_settings(max_parallel_updates=4)
 
 # ---------------------------------------------------------------------------
-# Image builds — live_update syncs src/ and public/ into running pods. On
-# code change, Tilt copies the file then restarts the container so Node
-# re-evaluates the require cache. Dockerfile / package.json changes fall back
-# to a full image rebuild.
+# Image builds — live_update syncs src/, scripts/, public/ into running pods
+# then sends SIGHUP to the dev-entrypoint wrapper which restarts node. This
+# gives ~2-3s reload on code changes without a full Docker rebuild. Dockerfile
+# or package.json changes still trigger a full image build.
 # ---------------------------------------------------------------------------
 docker_build(
     'live-streaming/sfu',
     '.',
     dockerfile='Dockerfile',
-    # NOTE: 'ui' is intentionally NOT ignored — the Dockerfile's ui-build
-    # stage needs ui/package*.json + ui/src to produce dist/. We do skip
-    # ui/node_modules and ui/dist so a local `npm install` or stale build
-    # output doesn't bloat the build context.
-    ignore=['node_modules', '.git', '*.log', 'k8s', '.claude',
+    ignore=['node_modules', '.git', '*.log', 'k8s', '.claude', 'test',
             'ui/node_modules', 'ui/dist'],
-    # NOTE: restart_container() was deprecated for k8s resources in Tilt
-    # 0.27+. We dropped it in favor of full image rebuild on Dockerfile/
-    # package*.json changes (handled by fall_back_on) plus naive sync for
-    # src/ + public/ changes. The synced files require an in-process
-    # SIGHUP/restart to take effect — we restart pods manually via
-    # `kubectl rollout restart statefulset/sfu -n live-streaming` when
-    # we want code changes to apply without a full rebuild. Future:
-    # adopt the restart_process extension if we want hot reload again.
+    entrypoint=['/app/hack/dev-entrypoint.sh'],
     live_update=[
-        fall_back_on(['Dockerfile', 'package.json', 'package-lock.json']),
+        fall_back_on(['Dockerfile', 'package.json', 'package-lock.json',
+                      'ui/package.json', 'ui/package-lock.json']),
         sync('./src', '/app/src'),
         sync('./scripts', '/app/scripts'),
         sync('./public', '/app/public'),
+        sync('./hack/dev-entrypoint.sh', '/app/hack/dev-entrypoint.sh'),
+        run('kill -HUP 1', trigger=['./src', './scripts', './hack']),
     ],
 )
 
@@ -107,11 +99,11 @@ k8s_yaml([
     'k8s/wcli.yaml',
     'k8s/prometheus.yaml',
     'k8s/grafana.yaml',
-    # cert-manager.yaml is NOT here — it's a one-off install via the
-    # install-cert-manager local_resource below.
-    'k8s/cert-issuer.yaml',
-    'k8s/ingress.yaml',
 ])
+
+# cert-manager resources applied separately (only if CRDs are present)
+if str(local('kubectl get crd certificates.cert-manager.io 2>/dev/null && echo "yes" || echo "no"', quiet=True, echo_off=True)).strip() == 'yes':
+    k8s_yaml(['k8s/cert-issuer.yaml', 'k8s/ingress.yaml'])
 
 # ---------------------------------------------------------------------------
 # Infra port-forwards

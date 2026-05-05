@@ -18,7 +18,8 @@ async function findProducerOfKind(deps, arn, kind, source) {
     for (const part of room.participants.values()) {
       for (const p of part.producers.values()) {
         if (p.kind === kind) {
-          if (source && p.appData && p.appData.source && p.appData.source !== source) continue;
+          const pSource = (p.appData && p.appData.source) || p.source;
+          if (source && pSource && pSource !== source) continue;
           return p.id;
         }
       }

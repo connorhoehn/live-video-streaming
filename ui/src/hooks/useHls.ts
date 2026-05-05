@@ -75,11 +75,13 @@ export function useHls(): UseHlsResult {
       return;
     }
 
-    // Safari has native HLS support
-    if (video.canPlayType('application/vnd.apple.mpegurl')) {
+    // Only use native HLS on Safari (Chrome returns 'maybe' for canPlayType but can't actually play HLS natively)
+    const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
+    if (isSafari && video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = url;
       video.addEventListener('loadedmetadata', () => {
-        video.play();
+        video.muted = true;
+        video.play().catch(() => {});
         setPhase('live');
       }, { once: true });
       video.addEventListener('error', () => {
@@ -118,7 +120,8 @@ export function useHls(): UseHlsResult {
     hlsRef.current = hls;
 
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
-      video.play();
+      video.muted = true;
+      video.play().catch(() => {});
       setPhase('live');
     });
 

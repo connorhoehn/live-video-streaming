@@ -62,7 +62,7 @@ export function HlsWatch() {
       {loadErr && <div className="errors">failed to load channels: {loadErr}</div>}
 
       <div className="watch-player">
-        <video ref={hls.videoRef} autoPlay playsInline controls />
+        <video ref={hls.videoRef} autoPlay muted playsInline controls />
         <div className={`watch-overlay ${hls.phase === 'live' ? 'ok' : hls.phase === 'failed' ? 'err' : 'info'}`}>
           {hls.phase === 'live' ? '● live (HLS)' :
            hls.phase === 'loading' ? 'buffering...' :

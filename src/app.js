@@ -29,6 +29,9 @@ const RecordingManager = require('./recording/RecordingManager');
 const RecordingGc = require('./workers/recording-gc');
 const SingletonManager = require('./cluster/singletons');
 
+// HLS
+const HlsMuxer = require('./hls/HlsMuxer');
+
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
 const MeshCoordinator = require('./mesh/index');
@@ -108,6 +111,9 @@ class Application {
 
       // Initialize recording (gated by RECORDING_ENABLED, default true)
       this.initializeRecording();
+
+      // Initialize HLS muxer (gated by HLS_ENABLED, default true)
+      this.initializeHls();
 
       // Initialize servers
       await this.initializeServers();
@@ -370,6 +376,26 @@ class Application {
     // Start tick loop to auto-stop recordings when producers disconnect
     this.dependencies.recordingManager.startTickLoop(3000);
     console.log('RecordingManager initialized (output: /tmp/recordings)');
+  }
+
+  initializeHls() {
+    const enabled = (process.env.HLS_ENABLED || 'true') !== 'false';
+    if (!enabled) {
+      console.log('HLS disabled (HLS_ENABLED=false)');
+      return;
+    }
+
+    this.dependencies.hlsMuxer = new HlsMuxer({
+      router: this.dependencies.router,
+      transportManager: this.dependencies.transportManager,
+      channelStore: this.dependencies.channelStore,
+      roomManager: this.dependencies.roomManager,
+      meshPipeManager: this.dependencies.meshPipeManager || null,
+      timedMetadataQueue: this.dependencies.timedMetadataQueue || null,
+      outputDir: '/tmp/hls',
+    });
+
+    console.log('HlsMuxer initialized (output: /tmp/hls)');
   }
 
   /**
