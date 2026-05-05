@@ -204,28 +204,49 @@ function buildAnswer({ transport, producers, parsedOffer }) {
     const mainCodec = producer.rtpParameters.codecs.find(c => !/rtx/i.test(c.mimeType));
     const rtxCodec = producer.rtpParameters.codecs.find(c => /rtx/i.test(c.mimeType));
 
+    // The answer MUST use the offer's payload types. Chrome's depacketizer is
+    // bound to the PT from the offer; if we use mediasoup's consumer PT, Chrome
+    // routes the packets to the wrong codec (e.g. interprets VP8 as RTX).
+    // Find the offer's PT for the same codec name.
+    const codecName = mainCodec.mimeType.split('/')[1].toLowerCase();
+    const offerMainRtp = (offerM.rtp || []).find(r => r.codec.toLowerCase() === codecName);
+    const mainPt = offerMainRtp ? offerMainRtp.payload : mainCodec.payloadType;
+    let rtxPt = rtxCodec ? rtxCodec.payloadType : null;
+    if (offerMainRtp) {
+      // Find the rtx PT in the offer that has apt=mainPt
+      for (const r of offerM.rtp || []) {
+        if (/rtx/i.test(r.codec)) {
+          const cfg = (offerM.fmtp || []).find(f => f.payload === r.payload);
+          if (cfg && cfg.config && cfg.config.includes(`apt=${mainPt}`)) {
+            rtxPt = r.payload;
+            break;
+          }
+        }
+      }
+    }
+
     const rtp = [{
-      payload: mainCodec.payloadType,
+      payload: mainPt,
       codec: mainCodec.mimeType.split('/')[1],
       rate: mainCodec.clockRate,
       encoding: mainCodec.channels || undefined
     }];
-    if (rtxCodec) rtp.push({
-      payload: rtxCodec.payloadType,
+    if (rtxCodec && rtxPt) rtp.push({
+      payload: rtxPt,
       codec: 'rtx',
       rate: mainCodec.clockRate
     });
 
     const fmtp = [];
     if (mainCodec.parameters && Object.keys(mainCodec.parameters).length) {
-      fmtp.push({ payload: mainCodec.payloadType, config: fmtpString(mainCodec.parameters) });
+      fmtp.push({ payload: mainPt, config: fmtpString(mainCodec.parameters) });
     }
-    if (rtxCodec) {
-      fmtp.push({ payload: rtxCodec.payloadType, config: `apt=${mainCodec.payloadType}` });
+    if (rtxCodec && rtxPt) {
+      fmtp.push({ payload: rtxPt, config: `apt=${mainPt}` });
     }
 
     const rtcpFb = (mainCodec.rtcpFeedback || []).map(f => ({
-      payload: mainCodec.payloadType,
+      payload: mainPt,
       type: f.type,
       subtype: f.parameter || undefined
     }));

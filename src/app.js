@@ -18,6 +18,7 @@ const RouterManager = require('./managers/RouterManager');
 const RedisMeshState = require('./services/redis-mesh-state');
 const ClusterAdapter = require('./services/cluster-adapter');
 const EntityRegistryMeshAdapter = require('./services/entity-registry-mesh-adapter');
+const ChannelStore = require('./services/channelStore');
 
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
@@ -61,7 +62,7 @@ class Application {
       mediasoupAnnouncedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1',
       // distributed-core cluster settings
       clusterPort,
-      redisUrl: clusterConfig.redisUrl || 'redis://localhost:6377',
+      redisUrl: process.env.REDIS_URL || clusterConfig.redisUrl || 'redis://localhost:6377',
       seedNodes: process.env.SEED_NODES
         ? process.env.SEED_NODES.split(',')
         : (clusterConfig.seedNodes || []),
@@ -128,24 +129,28 @@ class Application {
           {
             kind: 'audio',
             mimeType: 'audio/opus',
+            preferredPayloadType: 111,
             clockRate: 48000,
             channels: 2
           },
           {
             kind: 'video',
             mimeType: 'video/VP8',
+            preferredPayloadType: 96,
             clockRate: 90000,
             parameters: { 'x-google-start-bitrate': 1000 }
           },
           {
             kind: 'video',
             mimeType: 'video/VP9',
+            preferredPayloadType: 98,
             clockRate: 90000,
             parameters: { 'profile-id': 2, 'x-google-start-bitrate': 1000 }
           },
           {
             kind: 'video',
             mimeType: 'video/h264',
+            preferredPayloadType: 107,
             clockRate: 90000,
             parameters: {
               'packetization-mode': 1,
@@ -166,9 +171,9 @@ class Application {
         maxIncomingBitrate: 1500000,
         initialAvailableOutgoingBitrate: 1000000,
         minimumAvailableOutgoingBitrate: 600000,
-        enableUdp: true,
+        enableUdp: process.env.ENABLE_UDP !== 'false',
         enableTcp: true,
-        preferUdp: true
+        preferUdp: process.env.ENABLE_UDP !== 'false'
       }
     };
 
@@ -185,6 +190,18 @@ class Application {
     this.dependencies.router = await this.dependencies.worker.createRouter({
       mediaCodecs: mediasoupConfig.router.mediaCodecs
     });
+
+    // WebRtcServer: pin all transports to a single port so kubectl port-forward works.
+    const rtcPort = parseInt(process.env.MEDIASOUP_RTC_TCP_PORT) || 40001;
+    const listenInfos = [
+      { protocol: 'tcp', ip: '0.0.0.0', announcedAddress: this.config.mediasoupAnnouncedIp, port: rtcPort },
+    ];
+    if (process.env.ENABLE_UDP !== 'false') {
+      const udpPort = parseInt(process.env.MEDIASOUP_RTC_PORT) || 40000;
+      listenInfos.unshift({ protocol: 'udp', ip: '0.0.0.0', announcedAddress: this.config.mediasoupAnnouncedIp, port: udpPort });
+    }
+    this.dependencies.webRtcServer = await this.dependencies.worker.createWebRtcServer({ listenInfos });
+    mediasoupConfig.webRtcServer = this.dependencies.webRtcServer;
 
     this.dependencies.mediasoupConfig = mediasoupConfig;
 
@@ -258,6 +275,12 @@ class Application {
     }
     // When useDistributedCore is true, redisMesh is wired as
     // EntityRegistryMeshAdapter in initializeCluster() after the cluster starts.
+
+    this.dependencies.channelStore = new ChannelStore({
+      redisMesh: this.dependencies.redisMesh,
+      ingestEndpoint: `http://localhost:${this.config.sfuPort}`,
+      playbackBase: `http://localhost:${this.config.sfuPort}`
+    });
 
     this.dependencies.roomManager = new RoomManager();
     this.dependencies.transportManager = new TransportManager(
@@ -358,6 +381,12 @@ class Application {
     }));
 
     this.dependencies.nodeId = this.config.nodeId;
+
+    // React SPA served at /ui (built into public/ui by the Docker ui-build stage)
+    sfuApp.use('/ui', express.static(path.join(__dirname, '..', 'public', 'ui')));
+    sfuApp.get('/ui/*', (req, res) => {
+      res.sendFile(path.join(__dirname, '..', 'public', 'ui', 'index.html'));
+    });
 
     this.servers.sfuServer = sfuApp.listen(this.config.sfuPort, () => {
       console.log(`SFU server running on port ${this.config.sfuPort}`);
