@@ -139,17 +139,18 @@ local_resource(
 
 local_resource(
     'sfu-port-forwards',
-    # `until` waits for sfu-0 to be Ready, then starts both forwards in the
-    # foreground (Tilt stops them on shutdown). Both target the SAME pod so
-    # HTTP and ICE-TCP can't diverge — the root cause of the mismatched-pod
-    # bugs we kept hitting.
+    # Resilient port-forwards with auto-reconnect via hack/port-forward-resilient.sh.
+    # `until` waits for sfu-0 to be Ready, then starts both forwards. Both target
+    # the SAME pod so HTTP and ICE-TCP can't diverge. If kubectl port-forward dies
+    # (idle timeout, pod restart, connection hiccup), the wrapper automatically
+    # retries with 2s backoff instead of leaving the UI unreachable.
     serve_cmd='''
       until kubectl -n live-streaming get pod sfu-0 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null | grep -q True; do
         sleep 1
       done
-      echo "sfu-0 Ready, starting forwards"
-      (kubectl port-forward -n live-streaming pod/sfu-0 3901:3001  2>&1 | sed 's/^/[http] /' ) &
-      (kubectl port-forward -n live-streaming pod/sfu-0 40001:40001 2>&1 | sed 's/^/[tcp]  /' ) &
+      echo "sfu-0 Ready, starting resilient forwards"
+      hack/port-forward-resilient.sh live-streaming pod/sfu-0 3901:3001  http &
+      hack/port-forward-resilient.sh live-streaming pod/sfu-0 40001:40001 tcp &
       wait
     ''',
     resource_deps=['sfu'],
