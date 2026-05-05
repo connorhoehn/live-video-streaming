@@ -1,5 +1,19 @@
 allow_k8s_contexts('colima')
 
+# Guard: if the live-streaming namespace already has SFU pods but this Tiltfile
+# wasn't the one that created them (e.g., deployed via standalone kubectl or
+# another Tilt session), exit early to avoid overriding images with tilt-* tags.
+# To bypass and take over management: TILT_FORCE=1 tilt up
+#
+# This prevents the common scenario: operator deploys via kubectl, then later
+# runs tilt up in another project that happens to share the colima context, and
+# Tilt silently rewrites the image tags.
+if os.getenv('TILT_FORCE', '0') != '1':
+    result = local('kubectl get statefulset sfu -n live-streaming -o jsonpath="{.metadata.labels.managed-by}" 2>/dev/null || echo ""', quiet=True, echo_off=True)
+    if result and result != 'tilt':
+        fail('SFU statefulset exists in live-streaming namespace but is not managed by Tilt (found managed-by=' + result + '). ' +
+             'If you want Tilt to take over, delete the existing deployment or set TILT_FORCE=1.')
+
 # Pinned Tilt UI port so this project doesn't collide with other local Tilt
 # projects on the default 10350. Override with `tilt up --port=NNNN`.
 #
@@ -139,17 +153,18 @@ local_resource(
 
 local_resource(
     'sfu-port-forwards',
-    # `until` waits for sfu-0 to be Ready, then starts both forwards in the
-    # foreground (Tilt stops them on shutdown). Both target the SAME pod so
-    # HTTP and ICE-TCP can't diverge — the root cause of the mismatched-pod
-    # bugs we kept hitting.
+    # Resilient port-forwards with auto-reconnect via hack/port-forward-resilient.sh.
+    # `until` waits for sfu-0 to be Ready, then starts both forwards. Both target
+    # the SAME pod so HTTP and ICE-TCP can't diverge. If kubectl port-forward dies
+    # (idle timeout, pod restart, connection hiccup), the wrapper automatically
+    # retries with 2s backoff instead of leaving the UI unreachable.
     serve_cmd='''
       until kubectl -n live-streaming get pod sfu-0 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null | grep -q True; do
         sleep 1
       done
-      echo "sfu-0 Ready, starting forwards"
-      (kubectl port-forward -n live-streaming pod/sfu-0 3901:3001  2>&1 | sed 's/^/[http] /' ) &
-      (kubectl port-forward -n live-streaming pod/sfu-0 40001:40001 2>&1 | sed 's/^/[tcp]  /' ) &
+      echo "sfu-0 Ready, starting resilient forwards"
+      hack/port-forward-resilient.sh live-streaming pod/sfu-0 3901:3001  http &
+      hack/port-forward-resilient.sh live-streaming pod/sfu-0 40001:40001 tcp &
       wait
     ''',
     resource_deps=['sfu'],

@@ -50,6 +50,10 @@ COPY package*.json ./
 RUN npm install --omit=dev --no-audit --no-fund
 RUN ln -sf /app/node_modules /distributed-core/node_modules
 
+# Symlink /app/node_modules into /distributed-core so it can find peer deps.
+# Must use rm -rf first because ln -sf fails if the target already exists as a directory.
+RUN rm -rf /distributed-core/node_modules && ln -s /app/node_modules /distributed-core/node_modules
+
 COPY config.json ./
 COPY src ./src
 COPY scripts ./scripts

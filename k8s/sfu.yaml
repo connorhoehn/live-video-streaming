@@ -17,6 +17,8 @@ kind: StatefulSet
 metadata:
   name: sfu
   namespace: live-streaming
+  labels:
+    managed-by: tilt
 spec:
   serviceName: sfu
   replicas: 3

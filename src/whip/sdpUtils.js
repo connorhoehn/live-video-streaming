@@ -230,10 +230,20 @@ function buildAnswer({ transport, producers, parsedOffer }) {
       subtype: f.parameter || undefined
     }));
 
-    const ext = (producer.rtpParameters.headerExtensions || []).map(e => ({
-      value: e.id,
-      uri: e.uri
-    }));
+    // Remap consumer extension IDs to match the viewer's offer IDs.
+    // Chrome rejects answers where extension IDs differ from the offer
+    // ("RTP extension ID reassignment"). Build a URI→ID map from the offer
+    // and reassign consumer extension IDs accordingly.
+    const offerExtMap = new Map();
+    for (const e of offerM.ext || []) {
+      offerExtMap.set(e.uri, e.value);
+    }
+    const ext = (producer.rtpParameters.headerExtensions || [])
+      .filter(e => offerExtMap.has(e.uri))
+      .map(e => ({
+        value: offerExtMap.get(e.uri),
+        uri: e.uri
+      }));
 
     const payloads = rtp.map(r => r.payload).join(' ');
 
