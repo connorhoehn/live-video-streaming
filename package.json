@@ -16,6 +16,7 @@
     "test": "npm run lint && node test/run-unit-tests.js",
     "test:integration": "node test/cluster-test.js",
     "test:e2e": "playwright test",
+    "test:e2e:load": "playwright test test/e2e/sustained-load.spec.js",
     "stop": "pkill -f 'node.*cluster-coordinator|node.*sfu-server|node.*signaling-server'",
     "dev": "concurrently \"npm run signaling\" \"npm run sfu1\" \"npm run sfu2\" \"npm run sfu3\""
   },
