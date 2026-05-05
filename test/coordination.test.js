@@ -107,6 +107,133 @@ async function run() {
   assert.deepStrictEqual(await c5.cleanup.pruneNodes({ x: 1 }), ['nodes', { x: 1 }]);
   assert.deepStrictEqual(await c5.cleanup.pruneRecordings({ y: 2 }), ['recs', { y: 2 }]);
 
+  // ── ClusterAdapter preference ────────────────────────────────────────────
+  console.log('  Membership – prefers _clusterAdapter over redisMesh when started');
+  const adapterNodes = [{ id: 'adapter-1', host: 'a1', port: 3001 }];
+  const redisNodes = [{ id: 'redis-1', host: 'r1', port: 3002 }];
+  const c6 = buildCoordination({
+    redisMesh: mockRedisMesh(redisNodes),
+    _clusterAdapter: {
+      _started: true,
+      getAliveNodes: async () => adapterNodes
+    }
+  });
+  const members = await c6.getMembers();
+  assert.strictEqual(members.length, 1);
+  assert.strictEqual(members[0].id, 'adapter-1');
+
+  console.log('  Membership – falls back to redisMesh when adapter not started');
+  const c7 = buildCoordination({
+    redisMesh: mockRedisMesh(redisNodes),
+    _clusterAdapter: {
+      _started: false,
+      getAliveNodes: async () => { throw new Error('should not be called'); }
+    }
+  });
+  const fallbackMembers = await c7.getMembers();
+  assert.strictEqual(fallbackMembers.length, 1);
+  assert.strictEqual(fallbackMembers[0].id, 'redis-1');
+
+  // ── Epoch fencing ────────────────────────────────────────────────────────
+  console.log('  Epoch – currentEpoch throws when not wired');
+  let epochErr;
+  try { await c1.currentEpoch('arn:x'); } catch (e) { epochErr = e; }
+  assert.strictEqual(epochErr.code, 'COORDINATION_NOT_WIRED');
+
+  console.log('  Epoch – validateEpoch throws when not wired');
+  let validateErr;
+  try { await c1.validateEpoch('arn:x', 1); } catch (e) { validateErr = e; }
+  assert.strictEqual(validateErr.code, 'COORDINATION_NOT_WIRED');
+
+  console.log('  Epoch – delegates when channelOwnership has epoch methods');
+  const epochCalls = [];
+  const ownershipWithEpoch = {
+    ...ownership,
+    currentEpoch: (a) => { epochCalls.push(['current', a]); return Promise.resolve(42); },
+    validateEpoch: (a, e) => { epochCalls.push(['validate', a, e]); return Promise.resolve(true); }
+  };
+  const c8 = buildCoordination({ channelOwnership: ownershipWithEpoch });
+  const epoch = await c8.currentEpoch('arn:e');
+  assert.strictEqual(epoch, 42);
+  const valid = await c8.validateEpoch('arn:e', 42);
+  assert.strictEqual(valid, true);
+  assert.deepStrictEqual(epochCalls, [
+    ['current', 'arn:e'],
+    ['validate', 'arn:e', 42]
+  ]);
+
+  // ── Distributed locks ────────────────────────────────────────────────────
+  console.log('  Lock – isAvailable returns false when adapter not present');
+  assert.strictEqual(c1.lock.isAvailable(), false);
+
+  console.log('  Lock – isAvailable returns false when adapter not started');
+  const c9 = buildCoordination({
+    _clusterAdapter: { _started: false }
+  });
+  assert.strictEqual(c9.lock.isAvailable(), false);
+
+  console.log('  Lock – isAvailable returns true when adapter started and has lock');
+  const mockLock = {
+    acquire: () => Promise.resolve({ id: 'lock1' }),
+    tryAcquire: () => Promise.resolve({ id: 'lock2' }),
+    release: () => Promise.resolve(),
+    extend: () => Promise.resolve()
+  };
+  const c10 = buildCoordination({
+    _clusterAdapter: {
+      _started: true,
+      _cluster: { lock: mockLock }
+    }
+  });
+  assert.strictEqual(c10.lock.isAvailable(), true);
+
+  console.log('  Lock – acquire throws NotWiredError when adapter not started');
+  let lockErr;
+  try { await c9.lock.acquire('res:1'); } catch (e) { lockErr = e; }
+  assert.strictEqual(lockErr.code, 'COORDINATION_NOT_WIRED');
+
+  console.log('  Lock – tryAcquire throws NotWiredError when adapter not started');
+  let tryErr;
+  try { await c9.lock.tryAcquire('res:2'); } catch (e) { tryErr = e; }
+  assert.strictEqual(tryErr.code, 'COORDINATION_NOT_WIRED');
+
+  console.log('  Lock – release throws NotWiredError when adapter not started');
+  let releaseErr;
+  try { await c9.lock.release({ id: 'x' }); } catch (e) { releaseErr = e; }
+  assert.strictEqual(releaseErr.code, 'COORDINATION_NOT_WIRED');
+
+  console.log('  Lock – extend throws NotWiredError when adapter not started');
+  let extendErr;
+  try { await c9.lock.extend({ id: 'x' }, 5000); } catch (e) { extendErr = e; }
+  assert.strictEqual(extendErr.code, 'COORDINATION_NOT_WIRED');
+
+  console.log('  Lock – delegates to cluster.lock when available');
+  const lockCalls = [];
+  const trackedLock = {
+    acquire: (id, opts) => { lockCalls.push(['acquire', id, opts]); return Promise.resolve({ id: 'h1' }); },
+    tryAcquire: (id, opts) => { lockCalls.push(['tryAcquire', id, opts]); return Promise.resolve({ id: 'h2' }); },
+    release: (h) => { lockCalls.push(['release', h]); return Promise.resolve(); },
+    extend: (h, ms) => { lockCalls.push(['extend', h, ms]); return Promise.resolve(); }
+  };
+  const c11 = buildCoordination({
+    _clusterAdapter: {
+      _started: true,
+      _cluster: { lock: trackedLock }
+    }
+  });
+  const h1 = await c11.lock.acquire('res:a', { ttlMs: 1000 });
+  assert.deepStrictEqual(h1, { id: 'h1' });
+  const h2 = await c11.lock.tryAcquire('res:b', { ttlMs: 2000 });
+  assert.deepStrictEqual(h2, { id: 'h2' });
+  await c11.lock.release({ id: 'h1' });
+  await c11.lock.extend({ id: 'h2' }, 3000);
+  assert.deepStrictEqual(lockCalls, [
+    ['acquire', 'res:a', { ttlMs: 1000 }],
+    ['tryAcquire', 'res:b', { ttlMs: 2000 }],
+    ['release', { id: 'h1' }],
+    ['extend', { id: 'h2' }, 3000]
+  ]);
+
   // ── Error class export ───────────────────────────────────────────────────
   console.log('  NotWiredError – exported on factory');
   assert.strictEqual(typeof buildCoordination.NotWiredError, 'function');
