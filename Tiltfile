@@ -1,5 +1,19 @@
 allow_k8s_contexts('colima')
 
+# Guard: if the live-streaming namespace already has SFU pods but this Tiltfile
+# wasn't the one that created them (e.g., deployed via standalone kubectl or
+# another Tilt session), exit early to avoid overriding images with tilt-* tags.
+# To bypass and take over management: TILT_FORCE=1 tilt up
+#
+# This prevents the common scenario: operator deploys via kubectl, then later
+# runs tilt up in another project that happens to share the colima context, and
+# Tilt silently rewrites the image tags.
+if os.getenv('TILT_FORCE', '0') != '1':
+    result = local('kubectl get statefulset sfu -n live-streaming -o jsonpath="{.metadata.labels.managed-by}" 2>/dev/null || echo ""', quiet=True, echo_off=True)
+    if result and result != 'tilt':
+        fail('SFU statefulset exists in live-streaming namespace but is not managed by Tilt (found managed-by=' + result + '). ' +
+             'If you want Tilt to take over, delete the existing deployment or set TILT_FORCE=1.')
+
 # Pinned Tilt UI port so this project doesn't collide with other local Tilt
 # projects on the default 10350. Override with `tilt up --port=NNNN`.
 #
