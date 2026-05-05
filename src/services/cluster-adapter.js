@@ -10,7 +10,6 @@ const {
   MetricsRegistry,
   FailureDetectorBridge,
 } = require('distributed-core');
-const log = require('../log').child({ subsystem: 'cluster-adapter' });
 
 const MediaSoupLoadPlacement = require('../placement/MediaSoupLoadPlacement');
 
@@ -37,31 +36,6 @@ class ClusterAdapter {
     this._bridge = null;
     this._loadPublishSub = null;
     this._started = false;
-  }
-
-  /**
-   * Create peerLoadProvider callback for distributed-core RebalancePolicy.
-   * Returns a snapshot of all known nodes' loads from the placement strategy's
-   * cached pubsub data. TD-20 (hub#260).
-   */
-  _createPeerLoadProvider() {
-    return async () => {
-      const loads = new Map();
-      // The placement strategy tracks all published loads via pubsub.
-      // Iterate its internal _nodeLoads Map and extract current values.
-      for (const [nodeId, entry] of this.placement._nodeLoads.entries()) {
-        // Only include non-stale entries (same 30s threshold as placement's getNodeLoad)
-        if (Date.now() - entry.updatedAt <= 30000) {
-          loads.set(nodeId, entry.load);
-        }
-      }
-
-      if (loads.size > 0) {
-        log.debug({ nodeCount: loads.size }, 'peerLoadProvider: returned cluster-wide load snapshot');
-      }
-
-      return loads;
-    };
   }
 
   async initialize() {
@@ -92,7 +66,6 @@ class ClusterAdapter {
       },
       autoReclaim: { jitterMs: 500 },
       metrics: this.metricsRegistry,
-      peerLoadProvider: this._createPeerLoadProvider(),
     });
 
     await this._cluster.start();
@@ -114,40 +87,22 @@ class ClusterAdapter {
       }
     });
 
-    // Phase 3: Listen for room reclaim events (hub#811). When a node dies and
-    // AutoReclaimPolicy re-claims its orphaned rooms on this node, fire the
-    // onRoomReclaimed callback so the app layer can re-create the room shell.
-    // Structured logging for observability.
+    // Listen for room reclaim events. When a node dies and AutoReclaimPolicy
+    // re-claims its orphaned rooms on this node, fire the onRoomReclaimed
+    // callback so the app layer can re-create the room shell.
     this._cluster.router.on('resource:claimed', (handle) => {
       const resourceId = handle.resourceId || handle.entityId;
       if (resourceId && resourceId.startsWith('rooms:')) {
         const roomId = resourceId.replace('rooms:', '');
-        const prevOwner = handle.metadata?.prevOwner || 'unknown';
-        log.info({
-          event: 'room.reclaimed',
-          nodeId: this.nodeId,
-          roomId,
-          prevOwner,
-          metadata: handle.metadata
-        }, 'room auto-reclaimed after node failure');
-
-        // Prometheus counter for reclaim events
-        this.metricsRegistry.counter('room_reclaim_count', { room: roomId }).inc();
-
+        console.log(`[ClusterAdapter] Room reclaimed on ${this.nodeId}: ${roomId}`);
         if (this._onRoomReclaimed) {
           this._onRoomReclaimed(roomId, handle.metadata);
         }
-
-        // TODO (hub#811 follow-up):
-        // 1. Trigger recording recovery: if the dead pod was recording this channel,
-        //    start a new recording on this pod
-        // 2. Rebuild mesh pipes: new owner needs pipe transports to fan out producers
-        // These require access to recordingManager and meshPipeManager from app layer
       }
     });
 
     this._started = true;
-    log.info({ nodeId: this.nodeId, clusterPort, seedNodes }, 'initialized');
+    console.log(`[ClusterAdapter] ${this.nodeId} initialized (port ${clusterPort}, seed: [${seedNodes.join(', ')}])`);
   }
 
   async shutdown() {
@@ -162,7 +117,7 @@ class ClusterAdapter {
     }
 
     this._started = false;
-    log.info({ nodeId: this.nodeId }, 'shut down');
+    console.log(`[ClusterAdapter] ${this.nodeId} shut down`);
   }
 
   /**

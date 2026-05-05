@@ -1,5 +1,5 @@
 // WebRTC-related WebSocket events
-const log = require('../../log').child({ subsystem: 'websocket-webrtc' });
+const { makeHttpRequest } = require('../../utils/http'); // Use existing HTTP utility
 
 module.exports = (transportManager, roomManager, routerManager, router, peerManager, dependencies) => {
   return {
@@ -22,7 +22,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
         
         callback({ rtpCapabilities });
       } catch (error) {
-        log.error({ err: error.message }, 'error getting router capabilities');
+        console.error(`❌ Error getting router capabilities:`, error);
         callback({ error: error.message });
       }
     },
@@ -49,18 +49,19 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           dtlsParameters: transport.dtlsParameters
         });
       } catch (error) {
-        log.error({ type, err: error.message }, 'error creating transport');
+        console.error(`❌ Error creating ${type} transport:`, error);
         callback({ error: error.message });
       }
     },
 
     'connect-transport': async (socket, { transportId, dtlsParameters }, callback) => {
       try {
-        log.info({ transportId, dtlsParameters }, 'connecting transport');
+        console.log('🔗 [TRANSPORT] Connecting transport:', transportId);
+        console.log('🔗 [TRANSPORT] DTLS parameters:', dtlsParameters);
         await transportManager.connectTransport(transportId, dtlsParameters);
         callback({ success: true });
       } catch (error) {
-        log.error({ err: error.message }, 'error connecting transport');
+        console.error(`❌ Error connecting transport:`, error);
         callback({ error: error.message });
       }
     },
@@ -83,19 +84,16 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
             kind
           });
           
-          if (dependencies && dependencies.meshPipeManager) {
-            const live = transportManager.getProducer(producer.id);
-            dependencies.meshPipeManager.fanOutProducer({
-              producer: live,
-              roomId,
-              participantId
-            }).catch(err => log.error({ producerId: producer.id, err: err.message }, 'mesh fan-out failed'));
-          }
+          // **NEW: Trigger mesh/fan-out**
+          console.log(`🌐 [MESH] Triggering fan-out for producer ${producer.id} via WebSocket`);
+          performMeshFanOut(producer.id, roomId, participantId, kind, dependencies, transportManager, routerManager).catch(error => {
+            console.error(`❌ [MESH] Fan-out failed for producer ${producer.id}:`, error);
+          });
         }
         
         callback({ id: producer.id });
       } catch (error) {
-        log.error({ err: error.message }, 'error producing');
+        console.error(`❌ Error producing:`, error);
         callback({ error: error.message });
       }
     },
@@ -132,7 +130,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           producerPaused: consumer.producerPaused
         });
       } catch (error) {
-        log.error({ err: error.message }, 'error consuming');
+        console.error(`❌ Error consuming:`, error);
         callback({ error: error.message });
       }
     },
@@ -141,7 +139,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
       try {
         // Handle case where data might be undefined
         if (!data) {
-          log.warn('get-producers called without data');
+          console.warn('⚠️ get-producers called without data');
           socket.emit('producers', { roomId: null, producers: [] });
           return;
         }
@@ -149,7 +147,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
         const { roomId, participantId } = data;
         
         if (!roomId) {
-          log.warn('get-producers called without roomId');
+          console.warn('⚠️ get-producers called without roomId');
           socket.emit('producers', { roomId: null, producers: [] });
           return;
         }
@@ -167,7 +165,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           }))
         });
       } catch (error) {
-        log.error({ err: error.message }, 'error getting producers');
+        console.error(`❌ Error getting producers:`, error);
         socket.emit('error', { message: error.message });
       }
     },
@@ -182,7 +180,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           callback({ error: 'Producer not found' });
         }
       } catch (error) {
-        log.error({ err: error.message }, 'error getting producer stats');
+        console.error(`❌ Error getting producer stats:`, error);
         callback({ error: error.message });
       }
     },
@@ -197,7 +195,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           callback({ error: 'Consumer not found' });
         }
       } catch (error) {
-        log.error({ err: error.message }, 'error getting consumer stats');
+        console.error(`❌ Error getting consumer stats:`, error);
         callback({ error: error.message });
       }
     },
@@ -212,7 +210,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           callback({ error: 'Producer not found' });
         }
       } catch (error) {
-        log.error({ err: error.message }, 'error pausing producer');
+        console.error(`❌ Error pausing producer:`, error);
         callback({ error: error.message });
       }
     },
@@ -227,7 +225,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           callback({ error: 'Producer not found' });
         }
       } catch (error) {
-        log.error({ err: error.message }, 'error resuming producer');
+        console.error(`❌ Error resuming producer:`, error);
         callback({ error: error.message });
       }
     },
@@ -242,7 +240,7 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           callback({ error: 'Consumer not found' });
         }
       } catch (error) {
-        log.error({ err: error.message }, 'error pausing consumer');
+        console.error(`❌ Error pausing consumer:`, error);
         callback({ error: error.message });
       }
     },
@@ -257,9 +255,205 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           callback({ error: 'Consumer not found' });
         }
       } catch (error) {
-        log.error({ err: error.message }, 'error resuming consumer');
+        console.error(`❌ Error resuming consumer:`, error);
         callback({ error: error.message });
       }
     }
   };
 };
+
+/**
+ * Perform mesh/fan-out when a producer is created.
+ *
+ * MediaSoup v3 cross-process pipe pattern:
+ *   SOURCE node: pipeTransport.consume({ producerId }) -> sends RTP out
+ *   TARGET node: pipeTransport.produce({ kind, rtpParameters }) -> receives RTP, creates local Producer
+ *
+ * Pipe transports are created on-demand if they don't already exist.
+ */
+async function performMeshFanOut(producerId, roomId, participantId, kind, dependencies, transportManager, routerManager) {
+  try {
+    const { meshCoordinator, clusterAdapter, nodeId, redisMesh } = dependencies;
+
+    // Need either mesh coordinator (legacy) or cluster adapter (distributed-core)
+    if (!meshCoordinator && !clusterAdapter) {
+      console.log(`[MESH] No mesh coordinator or cluster adapter available for fan-out`);
+      return;
+    }
+
+    if (!redisMesh || !redisMesh.connected) {
+      console.log(`[MESH] No mesh state available for fan-out`);
+      return;
+    }
+
+    console.log(`[MESH] Starting fan-out for producer ${producerId} (${kind}) in room ${roomId}`);
+
+    // 1. Get active nodes
+    const allNodes = await redisMesh.getActiveNodes();
+    const targetNodes = allNodes.filter(node => node.id !== nodeId);
+
+    if (targetNodes.length === 0) {
+      console.log(`[MESH] No other active nodes found for fan-out`);
+      return;
+    }
+
+    console.log(`[MESH] Found ${targetNodes.length} target nodes for fan-out:`, targetNodes.map(n => n.id));
+
+    // 2. For each target node, ensure pipe transports exist and pipe the producer
+    for (const targetNode of targetNodes) {
+      try {
+        console.log(`[MESH] Piping to node ${targetNode.id} for producer ${producerId}`);
+
+        // --- Ensure bidirectional pipe transports exist (create on-demand) ---
+        let sourcePipeInfo = await redisMesh.getPipeTransport(nodeId, targetNode.id);
+        let targetPipeInfo = await redisMesh.getPipeTransport(targetNode.id, nodeId);
+
+        if (!sourcePipeInfo || !targetPipeInfo ||
+            !transportManager.getPipeTransport(sourcePipeInfo?.id)) {
+          console.log(`[MESH] Creating on-demand pipe transports: ${nodeId} <-> ${targetNode.id}`);
+
+          // Create pipe transport on source (this node)
+          const defaultRouter = routerManager.getDefaultRouter();
+          const sourceTransport = await transportManager.createPipeTransport({
+            router: defaultRouter
+          });
+
+          // Create pipe transport on target (via HTTP)
+          const targetCreateResp = await makeHttpRequest({
+            hostname: targetNode.host,
+            port: targetNode.port,
+            path: '/api/pipe-transports/create',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' }
+          }, { targetNodeId: nodeId });
+
+          const targetTransport = JSON.parse(targetCreateResp);
+          if (targetTransport.error) {
+            throw new Error(`Target create failed: ${targetTransport.error}`);
+          }
+
+          // Cross-connect: source -> target
+          await transportManager.connectPipeTransport(sourceTransport.id, {
+            ip: targetTransport.ip,
+            port: targetTransport.port,
+            srtpParameters: targetTransport.srtpParameters
+          });
+
+          // Cross-connect: target -> source (via HTTP)
+          await makeHttpRequest({
+            hostname: targetNode.host,
+            port: targetNode.port,
+            path: `/api/pipe-transports/${targetTransport.id}/connect`,
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' }
+          }, {
+            ip: sourceTransport.ip,
+            port: sourceTransport.port,
+            srtpParameters: sourceTransport.srtpParameters
+          });
+
+          // Cache pipe transport state for reuse
+          await redisMesh.storePipeTransport(nodeId, targetNode.id, sourceTransport);
+          await redisMesh.storePipeTransport(targetNode.id, nodeId, targetTransport);
+
+          sourcePipeInfo = { id: sourceTransport.id };
+          targetPipeInfo = { id: targetTransport.id };
+
+          console.log(`[MESH] On-demand pipe transports created: ${sourceTransport.id} <-> ${targetTransport.id}`);
+        }
+
+        // --- Source side: CONSUME the local producer onto the pipe ---
+        const localPipeTransport = transportManager.getPipeTransport(sourcePipeInfo.id);
+        if (!localPipeTransport) {
+          console.error(`[MESH] Local pipe transport ${sourcePipeInfo.id} not found in TransportManager`);
+          continue;
+        }
+
+        console.log(`[MESH] Source consuming producer ${producerId} onto pipe transport ${sourcePipeInfo.id}`);
+        const pipeConsumer = await localPipeTransport.transport.consume({ producerId });
+
+        console.log(`[MESH] PipeConsumer created: ${pipeConsumer.id} (${pipeConsumer.kind}), sending RTP to ${targetNode.id}`);
+
+        // Store pipe producer state
+        await redisMesh.storePipeProducer({
+          pipeProducerId: pipeConsumer.id,
+          originalProducerId: producerId,
+          sourceNode: nodeId,
+          targetNode: targetNode.id,
+          transportId: sourcePipeInfo.id,
+          kind: kind,
+          roomId: roomId,
+          participantId: participantId
+        });
+
+        // --- Target side: PRODUCE a local Producer from the incoming RTP ---
+        console.log(`[MESH] Sending pipe-produce request to ${targetNode.id}`);
+        const pipeProduceResponse = await makeHttpRequest({
+          hostname: targetNode.host,
+          port: targetNode.port,
+          path: `/api/pipe-transports/${targetPipeInfo.id}/pipe-produce`,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' }
+        }, {
+          kind: pipeConsumer.kind,
+          rtpParameters: pipeConsumer.rtpParameters,
+          originalProducerId: producerId,
+          roomId: roomId,
+          participantId: participantId,
+          sourceNode: nodeId
+        });
+
+        let pipeProduceData;
+        try {
+          pipeProduceData = JSON.parse(pipeProduceResponse);
+        } catch (parseError) {
+          console.error(`[MESH] Failed to parse pipe-produce response from ${targetNode.id}:`, pipeProduceResponse);
+          throw new Error(`Failed to parse pipe-produce response: ${parseError.message}`);
+        }
+
+        if (pipeProduceData.error) {
+          throw new Error(`Pipe-produce failed on ${targetNode.id}: ${pipeProduceData.error}`);
+        }
+
+        console.log(`[MESH] Target producer created: ${pipeProduceData.id} on ${targetNode.id}`);
+
+        // Report pipe connection
+        if (clusterAdapter) {
+          // distributed-core path: publish via PubSub
+          clusterAdapter.pubsub.publish('sfu:pipe:connected', {
+            sourceNodeId: nodeId,
+            targetNodeId: targetNode.id,
+            producerId,
+            pipeConsumerId: pipeConsumer.id,
+            targetProducerId: pipeProduceData.id,
+            roomId,
+            participantId,
+            kind,
+          });
+        } else if (meshCoordinator) {
+          // Legacy path: report to coordinator
+          await meshCoordinator.reportPipeConnection({
+            sourceNodeId: nodeId,
+            targetNodeId: targetNode.id,
+            producerId: producerId,
+            pipeConsumerId: pipeConsumer.id,
+            targetProducerId: pipeProduceData.id,
+            roomId: roomId,
+            participantId: participantId,
+            kind: kind
+          });
+        }
+
+        console.log(`[MESH] Successfully piped producer ${producerId} to node ${targetNode.id}`);
+
+      } catch (error) {
+        console.error(`[MESH] Failed to pipe producer ${producerId} to node ${targetNode.id}:`, error.message);
+      }
+    }
+
+    console.log(`[MESH] Fan-out completed for producer ${producerId}`);
+
+  } catch (error) {
+    console.error(`[MESH] Fan-out failed for producer ${producerId}:`, error.message);
+  }
+}

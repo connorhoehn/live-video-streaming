@@ -1,4 +1,3 @@
-const log = require('../../log').child({ subsystem: 'api-handler' });
 // Central API router that mounts all sub-routers
 const express = require('express');
 const router = express.Router();
@@ -18,19 +17,6 @@ const consumePipe = require('../../api/pipe-transports/consume');
 const pipeProducePipe = require('../../api/pipe-transports/pipe-produce');
 const cleanupPipe = require('../../api/pipe-transports/cleanup');
 
-const proxyHandler = require('../../api/proxy');
-const meshHandshake = require('../../api/mesh/handshake');
-const meshProduce = require('../../api/mesh/produce');
-const meshList = require('../../api/mesh/list');
-const meshReset = require('../../api/mesh/reset');
-
-const testIngest = require('../../api/test/ingest');
-const testIngestTeardown = require('../../api/test/ingest-teardown');
-const testEgress = require('../../api/test/egress');
-
-const channelsRouter = require('../../api/channels');
-const srtRouter = require('../../api/srt');
-
 const createRoom = require('../../api/rooms/createRoom');
 const joinRoom = require('../../api/rooms/joinRoom');
 const getRoomInfo = require('../../api/rooms/getRoomInfo');
@@ -42,17 +28,6 @@ const createStream = require('../../api/streams/createStream');
 const getStreams = require('../../api/streams/getStreams');
 
 const getProducers = require('../../api/producers/index');
-
-const metricsHandler = require('../../api/metrics');
-const qoeStreamsHandler = require('../../api/qoeStreams');
-const { createHealthHandler } = require('../../api/health');
-
-// Admin endpoints
-const adminFlags = require('../../api/admin/flags');
-const adminCleanup = require('../../api/admin/cleanup');
-
-// Browser-facing pod discovery
-const endpointsHandler = require('../../api/endpoints');
 
 // Import signaling API handler
 const signalingApi = require('./signaling');
@@ -66,11 +41,65 @@ module.exports = (dependencies) => {
     res.json(dependencies.router.rtpCapabilities);
   });
 
-  // Health check endpoint — actually round-trips through every mediasoup
-  // worker (each call wrapped in a 1s timeout, the verdict cached for 2s) so
-  // a wedged event loop or hung worker shows up as 503 here. See
-  // src/api/health.js for the rationale.
-  router.get('/health', createHealthHandler(dependencies));
+  // Health check endpoint
+  router.get('/health', (req, res) => {
+    const nodeId = req.nodeId || 'unknown';
+    
+    try {
+      // Get system metrics
+      const cpuUsage = process.cpuUsage();
+      const memUsage = process.memoryUsage();
+      
+      // Calculate CPU percentage (simplified)
+      const cpuPercent = Math.min(100, (cpuUsage.user + cpuUsage.system) / 10000);
+      
+      // Calculate memory percentage
+      const memPercent = (memUsage.heapUsed / memUsage.heapTotal) * 100;
+      
+      // Get connection count from peer manager
+      const connections = dependencies.peerManager ? dependencies.peerManager.getActivePeerCount() : 0;
+      
+      // Get router info
+      const routerInfo = dependencies.router ? {
+        id: dependencies.router.id,
+        closed: dependencies.router.closed
+      } : null;
+      
+      // Get transport counts
+      const transportCounts = dependencies.transportManager ? {
+        producers: dependencies.transportManager.getProducerCount(),
+        consumers: dependencies.transportManager.getConsumerCount(),
+        transports: dependencies.transportManager.getTransportCount()
+      } : {};
+      
+      const healthData = {
+        nodeId,
+        status: 'healthy',
+        timestamp: new Date().toISOString(),
+        uptime: process.uptime(),
+        cpu: Math.round(cpuPercent * 100) / 100,
+        memory: Math.round(memPercent * 100) / 100,
+        connections,
+        router: routerInfo,
+        transports: transportCounts,
+        system: {
+          platform: process.platform,
+          version: process.version,
+          pid: process.pid,
+          memoryUsage: memUsage
+        }
+      };
+      
+      res.json(healthData);
+    } catch (error) {
+      console.error('❌ Health check error:', error);
+      res.status(500).json({
+        status: 'unhealthy',
+        error: error.message,
+        timestamp: new Date().toISOString()
+      });
+    }
+  });
 
   // SFU node registration (from signaling server)
   router.post('/register-sfu', (req, res) => {
@@ -83,7 +112,7 @@ module.exports = (dependencies) => {
       status: 'active'
     });
     
-    log.info({ nodeId, port }, 'SFU node registered');
+    console.log(`✅ SFU Node registered: ${nodeId} on port ${port}`);
     
     // Broadcast to monitoring dashboard if websocket available
     if (dependencies.webSocketHandler) {
@@ -97,13 +126,33 @@ module.exports = (dependencies) => {
   router.post('/select-sfu-node', (req, res) => {
     try {
       const { streamId, operation, excludeNodes = [] } = req.body;
-      
+
+      // Use distributed-core placement if available
+      if (dependencies.clusterAdapter) {
+        const aliveNodes = dependencies.clusterAdapter.getAliveNodes();
+        const candidates = aliveNodes
+          .filter(n => !excludeNodes.includes(n.nodeId))
+          .sort((a, b) => a.load - b.load);
+
+        if (candidates.length === 0) {
+          return res.status(503).json({ error: 'No SFU nodes available' });
+        }
+
+        const selected = candidates[0];
+        return res.json({
+          nodeId: selected.nodeId,
+          host: selected.host,
+          port: selected.port,
+        });
+      }
+
+      // Legacy: use MetricsManager's discovered nodes
       const selectedNode = dependencies.metricsManager.selectBestSfuNode(excludeNodes);
-      
+
       if (!selectedNode) {
         return res.status(503).json({ error: 'No SFU nodes available' });
       }
-      
+
       res.json({
         nodeId: selectedNode.nodeId,
         host: 'localhost',
@@ -111,7 +160,7 @@ module.exports = (dependencies) => {
         capabilities: selectedNode.capabilities
       });
     } catch (error) {
-      log.error({ err: error.message }, 'error selecting SFU node');
+      console.error('Error selecting SFU node:', error);
       res.status(500).json({ error: error.message });
     }
   });
@@ -147,38 +196,13 @@ module.exports = (dependencies) => {
   router.post('/pipe-transports/:transportId/consume', consumePipe(dependencies));
   router.post('/pipe-transports/:transportId/pipe-produce', pipeProducePipe(dependencies));
 
-  // Mesh pipe coordination (cross-node piping between SFU processes)
-  router.post('/mesh/pipe/handshake', meshHandshake(dependencies));
-  router.post('/mesh/pipe/produce', meshProduce(dependencies));
-  router.post('/mesh/pipe/reset', meshReset(dependencies));
-  router.get('/mesh/pipe/producers', meshList(dependencies));
-
-  // Data-plane test endpoints (PlainTransport ingress/egress for ffmpeg)
-  router.post('/test/ingest', testIngest(dependencies));
-  router.post('/test/ingest-teardown', testIngestTeardown(dependencies));
-  router.post('/test/egress', testEgress(dependencies));
-
-  // IVS-shaped Channels resource (CRUD + stream keys)
-  router.use('/channels', channelsRouter(dependencies));
-  router.use('/srt', srtRouter(dependencies));
-
-  // Cluster-wide tap view (Redis-backed). Aggregates all pods.
-  router.get('/taps', async (req, res) => {
-    try {
-      if (!dependencies.tapManager) return res.json([]);
-      const arn = req.query.arn ? decodeURIComponent(req.query.arn) : null;
-      const all = await dependencies.tapManager.listAllFromRedis(arn);
-      res.json(all);
-    } catch (e) { res.status(500).json({ error: e.message }); }
-  });
-
   // Room management endpoints
   router.get('/rooms', (req, res) => {
     try {
       const rooms = dependencies.roomManager.getAllRooms();
       res.json(rooms);
     } catch (error) {
-      log.error({ err: error.message }, 'error getting rooms');
+      console.error('Error getting rooms:', error);
       res.status(500).json({ error: error.message });
     }
   });
@@ -223,10 +247,6 @@ module.exports = (dependencies) => {
     });
   });
 
-  // Prometheus metrics + QoE JSON snapshot (Phase C4)
-  router.get('/metrics', metricsHandler(dependencies));
-  router.get('/qoe/streams', qoeStreamsHandler(dependencies));
-
   // Stream management endpoints
   router.post('/streams/create', createStream(dependencies.streams, dependencies.metricsManager));
   router.get('/streams', getStreams(dependencies));
@@ -234,81 +254,17 @@ module.exports = (dependencies) => {
   // Producer management endpoints
   router.get('/producers', getProducers(dependencies));
 
-  // Browser-facing proxy: forwards GETs to peer SFUs by node id (resolved
-  // via Redis). Lets the dashboard run inside one pod's port-forward and
-  // still probe peers without exposing every pod IP to the host.
-  router.get('/proxy/:nodeId/*', proxyHandler(dependencies));
-
-  // Admin: read-only feature-flag state for this pod
-  router.get('/admin/flags', adminFlags());
-
-  // Admin: lifecycle cleanup (dry-run + nodes/recordings/all). Bearer-auth'd.
-  router.use('/admin/cleanup', adminCleanup(dependencies));
-
-  // Admin: quota management endpoints (hub#798)
-  {
-    const { getQuotas, setQuotas } = require('../../api/admin/quotas');
-    router.get('/admin/quotas', getQuotas(dependencies));
-    router.put('/admin/quotas', express.json({ limit: '4kb' }), setQuotas(dependencies));
-  }
-
-  // Admin: moderation kick endpoints (hub#142).
-  // - DisconnectParticipant (Stages):  DELETE /admin/channels/:arn/participants/:participantId
-  // - DisconnectUser (Chat):           DELETE /admin/channels/:arn/chat-users/:userId
-  {
-    const { disconnectParticipant, disconnectChatUser } = require('../../api/admin/disconnect');
-    router.delete(
-      '/admin/channels/:arn/participants/:participantId',
-      express.json({ limit: '4kb' }),
-      disconnectParticipant(dependencies)
-    );
-    router.delete(
-      '/admin/channels/:arn/chat-users/:userId',
-      express.json({ limit: '4kb' }),
-      disconnectChatUser(dependencies)
-    );
-  }
-
-  // Browser-facing pod discovery — drives the dashboard's WHIP target picker.
-  router.get('/endpoints', endpointsHandler(dependencies));
-
-  // ICE servers for browser WebRTC clients.
-  router.get('/ice-servers', (req, res) => {
-    const servers = [];
-    const turnPublicUrl = process.env.TURN_PUBLIC_URL;
-    if (turnPublicUrl) {
-      const entry = { urls: turnPublicUrl };
-      if (process.env.TURN_PUBLIC_USER) entry.username = process.env.TURN_PUBLIC_USER;
-      if (process.env.TURN_PUBLIC_PASS) entry.credential = process.env.TURN_PUBLIC_PASS;
-      servers.push(entry);
+  // Cluster node discovery
+  router.get('/nodes', (req, res) => {
+    // Use distributed-core membership if available
+    if (dependencies.clusterAdapter) {
+      return res.json(dependencies.clusterAdapter.getAliveNodes());
     }
-    res.json({ iceServers: servers, iceTransportPolicy: process.env.ICE_TRANSPORT_POLICY || 'all' });
-  });
-
-  // Cluster snapshot — operator-facing JSON view of dcore_* state (hub#133).
-  router.get('/cluster/snapshot', require('../../api/cluster/snapshot')(dependencies));
-
-  // Cluster coordinator endpoints (moved from cluster-coordinator.js).
-  // Prefer the coordination façade (works on every SFU pod, not just the
-  // coordinator). Falls back to in-process state if the façade has no
-  // backend connected (dev / single-pod).
-  router.get('/nodes', async (req, res) => {
-    try {
-      // Prefer distributed-core cluster membership when available
-      if (dependencies.clusterAdapter && dependencies.clusterAdapter._started) {
-        return res.json(dependencies.clusterAdapter.getAliveNodes());
-      }
-      if (dependencies.coordination && dependencies.coordination.isConnected()) {
-        const nodes = await dependencies.coordination.getMembers();
-        return res.json(nodes);
-      }
-      const nodes = dependencies.clusterCoordinator
-        ? dependencies.clusterCoordinator.getNodes()
-        : dependencies.metricsManager.getAllSfuNodes();
-      res.json(nodes);
-    } catch (err) {
-      res.status(500).json({ error: err.message });
-    }
+    // Legacy: coordinator or metrics discovery
+    const nodes = dependencies.clusterCoordinator ?
+      dependencies.clusterCoordinator.getNodes() :
+      dependencies.metricsManager.getAllSfuNodes();
+    res.json(nodes);
   });
 
   // WebSocket client count
@@ -357,18 +313,18 @@ window.mediasoupClient = {
         
         this.rtpCapabilities = options.routerRtpCapabilities;
         this.loaded = true;
-        log.info({ deviceId: this._id }, 'MediaSoup device loaded successfully');
-
+        console.log(\`📱 MediaSoup device loaded successfully: \${this._id}\`);
+        
         await new Promise(resolve => setTimeout(resolve, 100));
       } catch (error) {
-        log.error({ err: error.message }, 'device load failed');
+        console.error(\`❌ Device load failed: \${error.message}\`);
         throw error;
       }
     }
     
     canProduce(kind) {
       if (!this.loaded) {
-        log.warn({ kind }, 'device not loaded, cannot produce');
+        console.warn(\`⚠️ Device not loaded, cannot produce \${kind}\`);
         return false;
       }
       return kind === 'video' || kind === 'audio';

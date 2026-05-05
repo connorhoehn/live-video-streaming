@@ -1,11 +1,9 @@
-const log = require('../log').child({ subsystem: 'router-manager' });
 /**
  * Enhanced Router Manager - Handles MediaSoup routers with cluster support
  * Integrated from sample_cluster architecture
  */
 
 const EventEmitter = require('events');
-const CoordinatorClient = require('../services/coordinator-client');
 
 class RouterManager extends EventEmitter {
   constructor(workers = [], config = {}) {
@@ -17,16 +15,10 @@ class RouterManager extends EventEmitter {
     this.remoteRouters = new Map(); // Remote routers from other nodes
     this.pipeTransports = new Map(); // Pipe transports between routers
     this.streamRoutes = new Map(); // Track producer -> consumer routes
-    
-    // Initialize coordinator client if config provided
-    this.coordinatorClient = config.coordinatorClient || 
-      new CoordinatorClient({
-        nodeId: config.nodeId || process.env.NODE_ID || 'sfu1',
-        coordinatorUrl: config.coordinatorUrl || process.env.COORDINATOR_URL,
-        host: config.host || 'localhost',
-        port: config.port || process.env.PORT || 3001
-      });
-    
+
+    // Optional cluster adapter for distributed coordination (set via setClusterAdapter)
+    this._clusterAdapter = config.clusterAdapter || null;
+
     this.nodeId = config.nodeId || process.env.NODE_ID || 'sfu1';
     this.config = {
       mediaCodecs: config.mediaCodecs || [
@@ -122,7 +114,7 @@ class RouterManager extends EventEmitter {
       lastUpdated: new Date()
     });
     
-    log.info(`👷 Worker added to router manager: PID ${worker.pid}`);
+    console.log(`👷 Worker added to router manager: PID ${worker.pid}`);
     this.emit('workerAdded', { worker });
   }
 
@@ -150,7 +142,7 @@ class RouterManager extends EventEmitter {
     this.workers.splice(workerIndex, 1);
     this.workerLoadMap.delete(workerPid);
     
-    log.info(`👷 Worker removed from router manager: PID ${workerPid}`);
+    console.log(`👷 Worker removed from router manager: PID ${workerPid}`);
     this.emit('workerRemoved', { workerPid });
     return true;
   }
@@ -187,7 +179,7 @@ class RouterManager extends EventEmitter {
       selectedWorker = this.workers[0]; // Fallback to first worker
     }
 
-    log.info(`👷 Selected worker PID ${selectedWorker.pid} (load score: ${lowestLoad})`);
+    console.log(`👷 Selected worker PID ${selectedWorker.pid} (load score: ${lowestLoad})`);
     return selectedWorker;
   }
 
@@ -220,26 +212,26 @@ class RouterManager extends EventEmitter {
         loadInfo.lastUpdated = new Date();
       }
 
-      log.info(`🌐 Router created: ${router.id} on worker PID ${worker.pid}`);
+      console.log(`🌐 Router created: ${router.id} on worker PID ${worker.pid}`);
       this.emit('routerCreated', {
         routerId: router.id,
         workerPid: worker.pid,
         roomId: options.roomId
       });
       
-      // Register router with coordinator if possible
-      try {
-        await this.coordinatorClient.sendStats({
-          routerCreated: {
+      // Publish router creation event via cluster PubSub if available
+      if (this._clusterAdapter && this._clusterAdapter.pubsub) {
+        try {
+          this._clusterAdapter.pubsub.publish('sfu:router:created', {
             routerId: router.id,
             nodeId: this.nodeId,
             roomId: options.roomId,
             workerPid: worker.pid,
-            timestamp: Date.now()
-          }
-        });
-      } catch (coordError) {
-        log.warn(`⚠️ Could not register router with coordinator: ${coordError.message}`);
+            timestamp: Date.now(),
+          });
+        } catch (pubsubError) {
+          console.warn(`[RouterManager] Could not publish router creation: ${pubsubError.message}`);
+        }
       }
 
       return {
@@ -248,7 +240,7 @@ class RouterManager extends EventEmitter {
         router
       };
     } catch (error) {
-      log.error('❌ Failed to create router:', error);
+      console.error('❌ Failed to create router:', error);
       throw error;
     }
   }
@@ -298,11 +290,11 @@ class RouterManager extends EventEmitter {
       this.routers.delete(routerId);
       this.routerWorkerMap.delete(routerId);
 
-      log.info(`🗑️  Router closed: ${routerId}`);
+      console.log(`🗑️  Router closed: ${routerId}`);
       this.emit('routerClosed', { routerId });
       return true;
     } catch (error) {
-      log.error(`❌ Failed to close router ${routerId}:`, error);
+      console.error(`❌ Failed to close router ${routerId}:`, error);
       return false;
     }
   }
@@ -319,7 +311,7 @@ class RouterManager extends EventEmitter {
     try {
       return router.canConsume({ producerId, rtpCapabilities });
     } catch (error) {
-      log.error(`❌ Failed to check if router ${routerId} can consume producer ${producerId}:`, error);
+      console.error(`❌ Failed to check if router ${routerId} can consume producer ${producerId}:`, error);
       return false;
     }
   }
@@ -435,7 +427,7 @@ class RouterManager extends EventEmitter {
         srtpParameters: sourcePipeTransport.srtpParameters
       });
 
-      log.info(`🔗 Pipe created between routers ${sourceRouterId} and ${targetRouterId}`);
+      console.log(`🔗 Pipe created between routers ${sourceRouterId} and ${targetRouterId}`);
       
       // Store pipe transport information for tracking
       const pipeInfo = {
@@ -450,18 +442,18 @@ class RouterManager extends EventEmitter {
       
       this.emit('pipeCreated', pipeInfo);
       
-      // Register pipe with coordinator if possible
-      try {
-        await this.coordinatorClient.sendStats({
-          pipeCreated: {
+      // Publish pipe creation event via cluster PubSub if available
+      if (this._clusterAdapter && this._clusterAdapter.pubsub) {
+        try {
+          this._clusterAdapter.pubsub.publish('sfu:pipe:created', {
             sourceRouterId,
             targetRouterId,
             nodeId: this.nodeId,
-            timestamp: Date.now()
-          }
-        });
-      } catch (coordError) {
-        log.warn(`⚠️ Could not register pipe with coordinator: ${coordError.message}`);
+            timestamp: Date.now(),
+          });
+        } catch (pubsubError) {
+          console.warn(`[RouterManager] Could not publish pipe creation: ${pubsubError.message}`);
+        }
       }
 
       return {
@@ -470,7 +462,7 @@ class RouterManager extends EventEmitter {
         pipeInfo
       };
     } catch (error) {
-      log.error(`❌ Failed to create pipe between routers ${sourceRouterId} and ${targetRouterId}:`, error);
+      console.error(`❌ Failed to create pipe between routers ${sourceRouterId} and ${targetRouterId}:`, error);
       throw error;
     }
   }
@@ -494,7 +486,7 @@ class RouterManager extends EventEmitter {
         metadata: routerInfo.metadata
       };
     } catch (error) {
-      log.error(`❌ Failed to get stats for router ${routerId}:`, error);
+      console.error(`❌ Failed to get stats for router ${routerId}:`, error);
       return null;
     }
   }
@@ -560,7 +552,7 @@ class RouterManager extends EventEmitter {
    * Clean up all routers
    */
   async cleanup() {
-    log.info(`🧹 Cleaning up ${this.routers.size} routers`);
+    console.log(`🧹 Cleaning up ${this.routers.size} routers`);
     
     // Close all routers
     for (const [routerId, routerInfo] of this.routers.entries()) {
@@ -568,7 +560,7 @@ class RouterManager extends EventEmitter {
         routerInfo.router.close();
         this.emit('routerClosed', { routerId });
       } catch (err) {
-        log.error(`Error closing router ${routerId}:`, err);
+        console.error(`Error closing router ${routerId}:`, err);
       }
     }
     
@@ -579,70 +571,15 @@ class RouterManager extends EventEmitter {
     this.pipeTransports.clear();
     this.streamRoutes.clear();
     
-    // Stop coordinator client
-    if (this.coordinatorClient) {
-      try {
-        this.coordinatorClient.stop();
-      } catch (err) {
-        log.error('Error stopping coordinator client:', err);
-      }
-    }
-    
-    log.info('✅ All routers and tracking data cleaned up');
+    console.log('✅ All routers and tracking data cleaned up');
   }
 
   /**
-   * Initialize and connect to the coordinator
+   * Set the cluster adapter for distributed coordination.
+   * Called during app initialization after the ClusterAdapter is created.
    */
-  async initializeCoordinator() {
-    try {
-      await this.coordinatorClient.register();
-      
-      // Set up periodic reporting of router and stream stats
-      setInterval(() => this.reportRouterStats(), 10000);
-      
-      log.info('✅ RouterManager registered with coordinator');
-      return true;
-    } catch (error) {
-      log.error('❌ Failed to register RouterManager with coordinator:', error.message);
-      return false;
-    }
-  }
-  
-  /**
-   * Report router statistics to the coordinator
-   */
-  async reportRouterStats() {
-    try {
-      const routerStats = {
-        nodeId: this.nodeId,
-        totalRouters: this.routers.size,
-        totalWorkers: this.workers.length,
-        workerLoads: Object.fromEntries(
-          Array.from(this.workerLoadMap.entries()).map(([pid, info]) => [
-            pid, 
-            {
-              routerCount: info.routerCount,
-              transportCount: info.transportCount,
-              producerCount: info.producerCount,
-              consumerCount: info.consumerCount
-            }
-          ])
-        ),
-        streamRoutes: this.getStreamRoutesInfo(),
-        timestamp: Date.now()
-      };
-      
-      await this.coordinatorClient.sendStats({
-        routerStats,
-        timestamp: Date.now()
-      });
-      
-      return true;
-    } catch (error) {
-      log.error('❌ Failed to report router stats:', error.message);
-      return false;
-    }
+  setClusterAdapter(clusterAdapter) {
+    this._clusterAdapter = clusterAdapter;
   }
   
   /**
@@ -681,11 +618,11 @@ class RouterManager extends EventEmitter {
       crossNode: producerNodeId !== consumerNodeId
     });
     
-    log.info(`🔀 Stream route registered: ${routeKey}`);
-    log.info(`  🎬 Stream: ${streamId}`);
-    log.info(`  🎙️ Producer: ${producerId} (${producerNodeId})`);
-    log.info(`  🎧 Consumer: ${consumerId} (${consumerNodeId})`);
-    log.info(`  🏠 Room: ${roomId}`);
+    console.log(`🔀 Stream route registered: ${routeKey}`);
+    console.log(`  🎬 Stream: ${streamId}`);
+    console.log(`  🎙️ Producer: ${producerId} (${producerNodeId})`);
+    console.log(`  🎧 Consumer: ${consumerId} (${consumerNodeId})`);
+    console.log(`  🏠 Room: ${roomId}`);
     
     this.emit('streamRouteCreated', { routeKey, routeInfo: this.streamRoutes.get(routeKey) });
     return routeKey;
@@ -727,31 +664,33 @@ class RouterManager extends EventEmitter {
   }
 
   /**
-   * Fetch remote router information from the coordinator
+   * Fetch remote node information from the cluster adapter.
+   * Uses distributed-core's membership table instead of HTTP calls to coordinator.
    */
   async fetchRemoteRouters() {
     try {
-      // Get all nodes from coordinator
-      const nodes = await this.coordinatorClient.getAllNodes();
-      
-      // Skip our own node
-      const remoteNodes = nodes.filter(node => node.id !== this.nodeId);
-      
+      if (!this._clusterAdapter) {
+        console.warn('[RouterManager] No cluster adapter available for remote router discovery');
+        return false;
+      }
+
+      const aliveNodes = this._clusterAdapter.getAliveNodes();
+      const remoteNodes = aliveNodes.filter(node => node.nodeId !== this.nodeId);
+
       for (const node of remoteNodes) {
-        // We'll store basic info about remote routers for potential pipe creation
-        this.remoteRouters.set(node.id, {
-          nodeId: node.id,
+        this.remoteRouters.set(node.nodeId, {
+          nodeId: node.nodeId,
           host: node.host,
           port: node.port,
-          routers: node.stats?.routerStats?.routersByRoom || {},
-          lastUpdated: new Date()
+          routers: {},
+          lastUpdated: new Date(),
         });
       }
-      
-      log.info(`📡 Fetched remote router info for ${remoteNodes.length} nodes`);
+
+      console.log(`[RouterManager] Discovered ${remoteNodes.length} remote nodes via cluster membership`);
       return true;
     } catch (error) {
-      log.error('❌ Failed to fetch remote routers:', error.message);
+      console.error('[RouterManager] Failed to fetch remote routers:', error.message);
       return false;
     }
   }
@@ -936,7 +875,7 @@ class RouterManager extends EventEmitter {
       res.json(pipes);
     });
     
-    log.info('🔍 Router visualization endpoints registered');
+    console.log('🔍 Router visualization endpoints registered');
   }
   
   /**
@@ -958,7 +897,7 @@ class RouterManager extends EventEmitter {
       this.routerWorkerMap.set(routerId, options.workerId);
     }
     
-    log.info(`🔧 Router ${routerId} added to RouterManager (default: ${options.isDefault})`);
+    console.log(`🔧 Router ${routerId} added to RouterManager (default: ${options.isDefault})`);
     return routerId;
   }
   
