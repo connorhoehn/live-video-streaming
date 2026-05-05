@@ -247,9 +247,24 @@ function buildAnswer({ transport, producers, parsedOffer }) {
 
     const payloads = rtp.map(r => r.payload).join(' ');
 
+    // SSRCs — required for WHEP (sendonly) so Chrome can demux incoming RTP.
+    // Without these, Chrome receives bytes at the transport level but can't
+    // route packets to the correct inbound-rtp stream/transceiver.
+    const enc0 = (producer.rtpParameters.encodings || [])[0] || {};
+    const cname = (producer.rtpParameters.rtcp || {}).cname || `cname-${Date.now()}`;
+    const ssrcs = [];
+    const ssrcGroups = [];
+    if (enc0.ssrc) {
+      ssrcs.push({ id: enc0.ssrc, attribute: 'cname', value: cname });
+      if (enc0.rtx && enc0.rtx.ssrc) {
+        ssrcs.push({ id: enc0.rtx.ssrc, attribute: 'cname', value: cname });
+        ssrcGroups.push({ semantics: 'FID', ssrcs: `${enc0.ssrc} ${enc0.rtx.ssrc}` });
+      }
+    }
+
     const mediaSection = {
       type: offerM.type,
-      port: 9, // dummy, ICE handles the real port
+      port: 9,
       protocol: offerM.protocol || 'UDP/TLS/RTP/SAVPF',
       payloads,
       connection: { version: 4, ip: '0.0.0.0' },
@@ -258,8 +273,6 @@ function buildAnswer({ transport, producers, parsedOffer }) {
       icePwd: iceParameters.password,
       candidates: iceCandidates.map((c, idx) => {
         const cand = {
-          // Numeric foundation — Chrome's ICE agent has historical trouble with
-          // alphabetic foundations like "udpcandidate" and may silently drop them.
           foundation: String(idx + 1),
           component: c.component || 1,
           transport: c.protocol,
@@ -268,17 +281,11 @@ function buildAnswer({ transport, producers, parsedOffer }) {
           port: c.port,
           type: c.type,
         };
-        // TCP candidates MUST include tcptype (RFC 6544). sdp-transform's key
-        // is lowercase 'tcptype' (not camelCase). mediasoup exposes it as
-        // c.tcpType on the input side; we default to 'passive' for host.
         if (c.protocol === 'tcp') cand.tcptype = c.tcpType || 'passive';
         return cand;
       }),
       endOfCandidates: 'end-of-candidates',
       fingerprint: (() => {
-        // Chrome rejects SHA-1 DTLS fingerprints (deprecated since ~Chrome 80).
-        // mediasoup exposes multiple algorithms; pick the strongest available so
-        // the browser can validate the peer cert. Priority: sha-512 > sha-384 > sha-256 > sha-1.
         const fps = dtlsParameters.fingerprints || [];
         const priority = ['sha-512', 'sha-384', 'sha-256', 'sha-224', 'sha-1'];
         const chosen = priority.map(p => fps.find(f => f.algorithm === p)).find(Boolean) || fps[0];
@@ -292,7 +299,9 @@ function buildAnswer({ transport, producers, parsedOffer }) {
       rtp,
       fmtp,
       rtcpFb,
-      ext
+      ext,
+      ssrcs: ssrcs.length ? ssrcs : undefined,
+      ssrcGroups: ssrcGroups.length ? ssrcGroups : undefined
     };
     mediaSections.push(mediaSection);
   }

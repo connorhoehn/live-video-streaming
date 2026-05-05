@@ -26,6 +26,43 @@ test.describe('WebRTC end-to-end flow', () => {
     const publisherPage = await publisherContext.newPage();
     const viewerPage = await viewerContext.newPage();
 
+    // Mock getUserMedia to provide a fake media stream
+    await publisherPage.addInitScript(() => {
+      // Create a fake media stream with video and audio tracks
+      const canvas = document.createElement('canvas');
+      canvas.width = 640;
+      canvas.height = 480;
+      const ctx = canvas.getContext('2d');
+
+      // Draw a test pattern
+      let frame = 0;
+      const drawFrame = () => {
+        ctx.fillStyle = `hsl(${frame % 360}, 100%, 50%)`;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = 'white';
+        ctx.font = '48px Arial';
+        ctx.fillText(`Frame ${frame}`, 50, 50);
+        frame++;
+      };
+
+      // Create a stream from the canvas
+      const stream = canvas.captureStream(30);
+
+      // Add a fake audio track
+      const audioContext = new AudioContext();
+      const oscillator = audioContext.createOscillator();
+      const dest = audioContext.createMediaStreamDestination();
+      oscillator.connect(dest);
+      oscillator.start();
+      stream.addTrack(dest.stream.getAudioTracks()[0]);
+
+      // Start drawing frames
+      setInterval(drawFrame, 33); // ~30fps
+
+      // Override getUserMedia
+      navigator.mediaDevices.getUserMedia = async () => stream;
+    });
+
     try {
       // Step 1: Navigate to Studio and start publishing
       await publisherPage.goto(`${BASE_URL}/admin/studio.html`);
@@ -33,12 +70,25 @@ test.describe('WebRTC end-to-end flow', () => {
       // Wait for the page to load
       await publisherPage.waitForSelector('#btn-primary', { timeout: 5000 });
 
+      // Select a channel from the combobox
+      // First, click the channel input to open the dropdown
+      const channelInput = publisherPage.locator('.combobox input');
+      await channelInput.click();
+
+      // Wait for channel list to appear and select the first channel
+      await publisherPage.waitForSelector('.combobox-item', { timeout: 5000 });
+      const firstChannel = publisherPage.locator('.combobox-item').first();
+      await firstChannel.click();
+
+      // Wait a moment for the selection to register
+      await publisherPage.waitForTimeout(500);
+
       // Grant fake media stream (Playwright provides a fake camera/mic)
       await publisherPage.route('**/*', route => route.continue());
 
-      // Click "Go Live" button
+      // Click "Go Live" button (should now be enabled)
       const goLiveButton = publisherPage.locator('#btn-primary');
-      await expect(goLiveButton).toBeVisible();
+      await expect(goLiveButton).toBeEnabled({ timeout: 3000 });
       await goLiveButton.click();
 
       // Wait for stats to show bitrate > 0
@@ -61,24 +111,17 @@ test.describe('WebRTC end-to-end flow', () => {
 
       console.log('✓ Studio publishing with bitrate > 0');
 
-      // Get the channel ARN from the page (should be in the UI somewhere)
-      const channelArn = await publisherPage.evaluate(() => {
-        // Try to extract ARN from URL or page data
-        const urlParams = new URLSearchParams(window.location.search);
-        const arn = urlParams.get('channel');
-        if (arn) return arn;
+      // Get the channel name/ARN from the combobox input value
+      const channelValue = await channelInput.inputValue();
 
-        // Fallback: check if there's a global state or visible ARN in the page
-        if (window.channelArn) return window.channelArn;
+      if (!channelValue) {
+        throw new Error('Could not extract channel from Studio page');
+      }
 
-        // Last resort: look for ARN pattern in the page text
-        const bodyText = document.body.textContent || '';
-        const arnMatch = bodyText.match(/arn:local:ivs:channel\/[a-f0-9-]+/);
-        return arnMatch ? arnMatch[0] : null;
-      });
-
-      if (!channelArn) {
-        throw new Error('Could not extract channel ARN from Studio page');
+      // If it's just a name (not a full ARN), construct the ARN
+      let channelArn = channelValue;
+      if (!channelValue.startsWith('arn:')) {
+        channelArn = `arn:local:ivs:channel/${channelValue}`;
       }
 
       console.log(`  Channel ARN: ${channelArn}`);
