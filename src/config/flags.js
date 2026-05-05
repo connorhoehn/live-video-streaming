@@ -41,3 +41,16 @@ module.exports = {
   WHEP_REQUIRE_AUTH:           flag('WHEP_REQUIRE_AUTH', false),
   IS_COORDINATOR:              flag('IS_COORDINATOR', false),
 };
+
+function intFlag(name, defaultValue, min, max) {
+  const v = process.env[name];
+  if (v == null) return defaultValue;
+  const n = parseInt(v, 10);
+  if (isNaN(n)) throw new Error(`flags: ${name}=${v} is not an integer`);
+  if (min != null && n < min) throw new Error(`flags: ${name}=${n} < min(${min})`);
+  if (max != null && n > max) throw new Error(`flags: ${name}=${n} > max(${max})`);
+  return n;
+}
+
+module.exports.MAX_CONNECTIONS = intFlag('MAX_CONNECTIONS', 200, 1, 10000);
+module.exports.MAX_CONNECTIONS_READINESS_THRESHOLD = 0.8;

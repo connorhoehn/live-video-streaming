@@ -185,6 +185,10 @@ async function probeWorkers(deps) {
  * Build the express handler. Uses a tiny in-memory cache keyed on a 2-second
  * bucket so probe bursts (e.g. kubelet + coordinator both polling) don't
  * each round-trip every worker.
+ *
+ * Readiness logic: if current connections >= 80% of MAX_CONNECTIONS, the
+ * readinessProbe (if configured) will see this as unready. Liveness always
+ * passes if workers are healthy.
  */
 function createHealthHandler(dependencies) {
   let cacheBucket = -1;
@@ -259,6 +263,14 @@ function createHealthHandler(dependencies) {
           }
         : {};
 
+      // Readiness signal: if connections >= 80% of MAX_CONNECTIONS, mark as
+      // unready so kubelet stops routing new traffic to this pod.
+      const flags = require('../config/flags');
+      const connectionCapacity = transportCounts.transports || 0;
+      const maxConnections = flags.MAX_CONNECTIONS;
+      const readinessThreshold = maxConnections * flags.MAX_CONNECTIONS_READINESS_THRESHOLD;
+      const isReady = connectionCapacity < readinessThreshold;
+
       // ffmpeg snapshot — informational, doesn't fail health (TD-17). A
       // deadlocked ffmpeg is hard to detect from a single sample, so
       // exposing the children's pid/age lets operators correlate with
@@ -276,6 +288,7 @@ function createHealthHandler(dependencies) {
         // ops dashboard) check `.status === 'healthy'`, so preserve that
         // exact value on the happy path.
         status: 'healthy',
+        ready: isReady,
         timestamp: new Date().toISOString(),
         uptime: process.uptime(),
         cpu: Math.round(cpuPercent * 100) / 100,
@@ -286,6 +299,12 @@ function createHealthHandler(dependencies) {
         workers: probe.workers,
         redis: probe.redis || 'skipped',
         ffmpeg,
+        capacity: {
+          current: connectionCapacity,
+          max: maxConnections,
+          threshold: Math.round(readinessThreshold),
+          utilizationPercent: Math.round((connectionCapacity / maxConnections) * 100),
+        },
         system: {
           platform: process.platform,
           version: process.version,

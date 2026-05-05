@@ -6,10 +6,13 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const lifecycle = require('../../cluster/lifecycle');
+const { MAX_CONNECTIONS } = require('../../config/flags');
+const { whipRateLimit } = require('../../middleware/rateLimiter');
 
 module.exports = (deps) => {
   const auth = bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'publisher' });
-  return [auth, async (req, res) => {
+  const rateLimit = whipRateLimit();
+  return [rateLimit, auth, async (req, res) => {
   // Drain guard: once SIGTERM has fired we stop accepting new publishes so
   // existing recordings can flush. Client should retry against another pod.
   if (lifecycle.isDraining()) {
@@ -17,6 +20,19 @@ module.exports = (deps) => {
       .set('Retry-After', '5')
       .type('application/json')
       .send(JSON.stringify({ error: 'pod draining', retryAfter: 5 }));
+  }
+
+  // Connection limit guard: prevent single-pod overload. If the pod is at
+  // capacity, return 503 so the load balancer routes to other pods.
+  const currentConnections = deps.transportManager
+    ? deps.transportManager.getTransportCount()
+    : 0;
+  if (currentConnections >= MAX_CONNECTIONS) {
+    log.warn({ currentConnections, maxConnections: MAX_CONNECTIONS }, 'WHIP connection limit reached');
+    return res.status(503)
+      .set('Retry-After', '10')
+      .type('application/json')
+      .send(JSON.stringify({ error: 'connection limit reached', retryAfter: 10 }));
   }
   try {
     const arn = decodeURIComponent(req.params.arn);

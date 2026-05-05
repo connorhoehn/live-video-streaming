@@ -9,6 +9,7 @@ const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const lifecycle = require('../../cluster/lifecycle');
 const flags = require('../../config/flags');
+const { whepRateLimit } = require('../../middleware/rateLimiter');
 
 function findProducerOfKind(deps, arn, kind) {
   const room = deps.roomManager.getRoom(arn);
@@ -33,7 +34,8 @@ module.exports = (deps) => {
   const auth = requireAuth
     ? bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'subscriber' })
     : (req, res, next) => next();
-  return [auth, async (req, res) => {
+  const rateLimit = whepRateLimit();
+  return [rateLimit, auth, async (req, res) => {
   // Drain guard: don't bind new viewers to a pod that's about to exit —
   // the WHEP session would die seconds later. 503 + Retry-After bumps the
   // client to whichever pod replaces this one in the StatefulSet.
@@ -42,6 +44,19 @@ module.exports = (deps) => {
       .set('Retry-After', '5')
       .type('application/json')
       .send(JSON.stringify({ error: 'pod draining', retryAfter: 5 }));
+  }
+
+  // Connection limit guard: prevent single-pod overload. If the pod is at
+  // capacity, return 503 so the load balancer routes to other pods.
+  const currentConnections = deps.transportManager
+    ? deps.transportManager.getTransportCount()
+    : 0;
+  if (currentConnections >= flags.MAX_CONNECTIONS) {
+    log.warn({ currentConnections, maxConnections: flags.MAX_CONNECTIONS }, 'WHEP connection limit reached');
+    return res.status(503)
+      .set('Retry-After', '10')
+      .type('application/json')
+      .send(JSON.stringify({ error: 'connection limit reached', retryAfter: 10 }));
   }
   try {
     const arn = decodeURIComponent(req.params.arn);
