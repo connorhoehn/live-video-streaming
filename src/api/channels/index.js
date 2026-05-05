@@ -16,6 +16,7 @@ const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const metrics = require('../../observability/metrics');
 const { checkStreamQuota, checkViewerQuota } = require('../../middleware/quotaMiddleware');
+const { whipRateLimit, whepRateLimit } = require('../../middleware/rateLimit');
 
 // WHIP POST handler — inlined so admin-token bypass + producer auto-cleanup survive pod restarts
 // without needing a separate kubectl cp for whip.js.
@@ -245,8 +246,8 @@ module.exports = (deps) => {
     }
   });
 
-  // WHIP: raw SDP body with quota check (hub#798)
-  r.post('/:arn/whip', express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), checkStreamQuota(deps), makeWhipHandler(deps));
+  // WHIP: raw SDP body with quota check (hub#798) + rate limit (hub#1032)
+  r.post('/:arn/whip', whipRateLimit, express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), checkStreamQuota(deps), makeWhipHandler(deps));
   // WHIP teardown — close transport + remove participant so tick loop stops recording.
   r.delete('/:arn/whip/:transportId', async (req, res) => {
     try {
@@ -291,8 +292,8 @@ module.exports = (deps) => {
       res.status(500).type('text/plain').send(err.message);
     }
   });
-  // WHEP: raw SDP body (with playback auth + quota check, hub#798)
-  r.post('/:arn/whep', express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), playbackAuthMiddleware(deps), checkViewerQuota(deps), whepHandler(deps));
+  // WHEP: raw SDP body (with playback auth + quota check + rate limit, hub#798, hub#1032)
+  r.post('/:arn/whep', whepRateLimit, express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), playbackAuthMiddleware(deps), checkViewerQuota(deps), whepHandler(deps));
 
   // HLS playback (per-channel ffmpeg muxer; idempotent ensure on first playlist hit)
   // Apply playback auth + viewer quota (hub#798) to protect authorized channels
