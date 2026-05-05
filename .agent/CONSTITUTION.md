@@ -63,8 +63,8 @@ All 8 critical IVS-parity gaps shipped (hub#140-146, #235-236):
 
 VNL can now drop AWS IVS. Current work: production hardening
 (observability via structured logging migration hub#237 complete),
-distributed-core Phase 1 integration (hub#121 smoke regression
-resolved 2026-05-01; Phase 0 complete pending metrics wiring).
+distributed-core Phase 1+2 integration (hub#121 smoke regression
+resolved 2026-05-01; metrics wired 2026-05-05 in cluster-adapter.js).
 
 ## Self-driven backlog (ranked by strategic priority)
 
@@ -126,9 +126,9 @@ hardening + distributed-core integration.
     every 5s, shows member statuses + 5 metric tiles (owned/orphaned/
     duplicate-claim/locks).
 
-11. **validate-partition.sh** (multi-pod partition canary) (hub#132).
-    ~150–200 LOC. Phase 2 split-brain testing.
-    Pick-this-if: Phase 2 is on deck.
+11. ~~**validate-partition.sh** (multi-pod partition canary) (hub#132).~~
+    SHIPPED (commit b8d8fd1, 2026-05-05). 169 LOC, iptables-based
+    partition injection with automatic cleanup. Phase 2 split-brain testing.
 
 ## User-facing framing
 

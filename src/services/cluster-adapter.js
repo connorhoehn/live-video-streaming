@@ -13,6 +13,7 @@ const {
 } = require('distributed-core');
 
 const MediaSoupLoadPlacement = require('../placement/MediaSoupLoadPlacement');
+const clusterMetrics = require('../observability/cluster-metrics');
 
 class ClusterAdapter {
   /**
@@ -119,6 +120,9 @@ class ClusterAdapter {
     );
     await this._bridge.start();
 
+    // --- Prometheus metrics wiring (Phase 1 + 2) ---
+    this._wireMetrics();
+
     // Subscribe to cross-node load broadcasts so the placement strategy
     // can make informed decisions.
     this._cluster.pubsub.subscribe('sfu:metrics', (topic, payload) => {
@@ -143,6 +147,47 @@ class ClusterAdapter {
 
     this._started = true;
     console.log(`[ClusterAdapter] ${this.nodeId} initialized (port ${clusterPort}, seed: [${seedNodes.join(', ')}])`);
+  }
+
+  _wireMetrics() {
+    const cm = this._cluster.clusterManager;
+    const fd = this._cluster.failureDetector;
+    const router = this._cluster.router;
+
+    const syncMembership = () => {
+      const membership = cm.getMembership();
+      let size = 0;
+      for (const [id, info] of membership) {
+        size++;
+        const status = info.status === 'ALIVE' ? 2 : info.status === 'SUSPECT' ? 1 : 0;
+        clusterMetrics.setMemberStatus(id, status);
+      }
+      clusterMetrics.setClusterSize(size);
+    };
+
+    cm.on('member:joined', syncMembership);
+    cm.on('member:left', syncMembership);
+    cm.on('membership:updated', syncMembership);
+    syncMembership();
+
+    fd.on('node-failed', (nodeId) => {
+      clusterMetrics.setMemberStatus(nodeId, 0);
+    });
+    fd.on('node-recovered', (nodeId) => {
+      clusterMetrics.setMemberStatus(nodeId, 2);
+    });
+
+    router.on('resource:orphaned', () => {
+      clusterMetrics.incOrphaned();
+    });
+
+    const syncOwned = () => {
+      const all = router.getAllResources();
+      const local = all.filter(h => (h.ownerNodeId || h.owner) === this.nodeId);
+      clusterMetrics.setOwnedLocally(local.length);
+    };
+    router.on('resource:claimed', () => syncOwned());
+    syncOwned();
   }
 
   async shutdown() {

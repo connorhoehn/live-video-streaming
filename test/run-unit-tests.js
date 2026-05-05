@@ -36,6 +36,7 @@ const UNIT_TESTS = [
   'api-ice-servers.test.js',
   'api-clients.test.js',
   'api-admin-flags.test.js',
+  'api-health.test.js',
   // Add more as they're made mockable
 ];
 
