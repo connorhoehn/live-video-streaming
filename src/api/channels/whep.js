@@ -48,9 +48,9 @@ module.exports = (deps) => {
 
   // Connection limit guard: prevent single-pod overload. If the pod is at
   // capacity, return 503 so the load balancer routes to other pods.
-  const currentConnections = deps.transportManager
-    ? deps.transportManager.getTransportCount()
-    : 0;
+  const currentConnections = deps.getTotalTransportCount
+    ? deps.getTotalTransportCount()
+    : (deps.transportManager ? deps.transportManager.getTransportCount() : 0);
   if (currentConnections >= flags.MAX_CONNECTIONS) {
     log.warn({ currentConnections, maxConnections: flags.MAX_CONNECTIONS }, 'WHEP connection limit reached');
     return res.status(503)
@@ -83,10 +83,15 @@ module.exports = (deps) => {
 
     const { parsed, dtlsParameters } = parseOffer(sdp);
 
-    const tInfo = await deps.transportManager.createConsumerTransport({
+    // Round-robin across workers for load distribution
+    const { transportManager: tm, router: workerRouter } = deps.getNextTransportManager
+      ? deps.getNextTransportManager()
+      : { transportManager: deps.transportManager, router: deps.router };
+
+    const tInfo = await tm.createConsumerTransport({
       roomId: arn, participantId: `whep-${Date.now()}`
     });
-    await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
+    await tm.connectTransport(tInfo.id, dtlsParameters);
 
     // For each m-line in the offer, find a matching producer and consume.
     const consumers = [];
@@ -98,15 +103,15 @@ module.exports = (deps) => {
         producerSurrogates.push(null);
         continue;
       }
-      if (!deps.transportManager.canConsume(tInfo.id, {
-        producerId, rtpCapabilities: deps.router.rtpCapabilities
+      if (!tm.canConsume(tInfo.id, {
+        producerId, rtpCapabilities: workerRouter.rtpCapabilities
       })) {
         producerSurrogates.push(null);
         continue;
       }
-      const c = await deps.transportManager.createConsumer(tInfo.id, {
+      const c = await tm.createConsumer(tInfo.id, {
         producerId,
-        rtpCapabilities: deps.router.rtpCapabilities,
+        rtpCapabilities: workerRouter.rtpCapabilities,
         paused: false
       });
       consumers.push(c.consumer);
@@ -165,11 +170,54 @@ module.exports = (deps) => {
       setTimeout(requestKeyFrames, 3000);
     }
 
+    // ── WHEP session cleanup ──────────────────────────────────────────────────
+    // Monitor transport DTLS state. When it goes to 'closed' or 'failed',
+    // close all consumers and decrement the viewer counter. Also set a 60s
+    // timeout for transports stuck in 'connecting' that never complete.
+    const transport = tInfo.transport;
+    let sessionCleaned = false;
+    const cleanupSession = () => {
+      if (sessionCleaned) return;
+      sessionCleaned = true;
+      for (const c of consumers) {
+        try { c.close(); } catch (_) {}
+      }
+      if (deps.quotaEnforcer) {
+        deps.quotaEnforcer.decrementViewers(arn).catch(() => {});
+      }
+      try { transport.close(); } catch (_) {}
+      log.info({ arn, transportId: tInfo.id }, 'WHEP session cleaned up');
+    };
+
+    if (transport && typeof transport.on === 'function') {
+      transport.on('dtlsstatechange', (state) => {
+        if (state === 'closed' || state === 'failed') {
+          cleanupSession();
+        }
+      });
+    }
+
+    // 60s timeout: if transport is stuck in 'connecting', forcibly close it.
+    const connectingTimeout = setTimeout(() => {
+      if (sessionCleaned) return;
+      // Check if transport is still in a non-connected state
+      const dtlsState = transport && transport.dtlsState;
+      if (dtlsState === 'connecting' || dtlsState === 'new') {
+        log.warn({ arn, transportId: tInfo.id, dtlsState }, 'WHEP transport stuck in connecting, cleaning up');
+        cleanupSession();
+      }
+    }, 60000);
+    if (connectingTimeout.unref) connectingTimeout.unref();
+
     res.status(201)
       .set('Content-Type', 'application/sdp')
       .set('Location', `/api/channels/${encodeURIComponent(arn)}/whep/${tInfo.id}`)
       .send(answerSdp);
   } catch (err) {
+    // SDP validation errors → 400
+    if (err.code && err.code.startsWith('SDP_')) {
+      return res.status(400).type('text/plain').send(err.message);
+    }
     log.error({ err: err.message }, 'WHEP failed');
     res.status(500).type('text/plain').send(err.message);
   }

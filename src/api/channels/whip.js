@@ -24,9 +24,9 @@ module.exports = (deps) => {
 
   // Connection limit guard: prevent single-pod overload. If the pod is at
   // capacity, return 503 so the load balancer routes to other pods.
-  const currentConnections = deps.transportManager
-    ? deps.transportManager.getTransportCount()
-    : 0;
+  const currentConnections = deps.getTotalTransportCount
+    ? deps.getTotalTransportCount()
+    : (deps.transportManager ? deps.transportManager.getTransportCount() : 0);
   if (currentConnections >= MAX_CONNECTIONS) {
     log.warn({ currentConnections, maxConnections: MAX_CONNECTIONS }, 'WHIP connection limit reached');
     return res.status(503)
@@ -85,17 +85,22 @@ module.exports = (deps) => {
       });
     }
 
-    const tInfo = await deps.transportManager.createProducerTransport({
+    // Round-robin across workers for load distribution
+    const { transportManager: tm } = deps.getNextTransportManager
+      ? deps.getNextTransportManager()
+      : { transportManager: deps.transportManager };
+
+    const tInfo = await tm.createProducerTransport({
       roomId: arn, participantId
     });
-    await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
+    await tm.connectTransport(tInfo.id, dtlsParameters);
 
     const producers = [];
     for (const plan of mediaPlans) {
-      const p = await deps.transportManager.createProducer(tInfo.id, {
+      const p = await tm.createProducer(tInfo.id, {
         kind: plan.kind, rtpParameters: plan.rtpParameters
       });
-      const live = deps.transportManager.getProducer(p.id);
+      const live = tm.getProducer(p.id);
       producers.push(live);
       await deps.roomManager.addProducerToParticipant(arn, participantId, p.id, { kind: plan.kind });
       if (deps.meshPipeManager) {
@@ -143,6 +148,10 @@ module.exports = (deps) => {
       .set('Location', `/api/channels/${encodeURIComponent(arn)}/whip/${tInfo.id}`)
       .send(answerSdp);
   } catch (err) {
+    // SDP validation errors → 400
+    if (err.code && err.code.startsWith('SDP_')) {
+      return res.status(400).type('text/plain').send(err.message);
+    }
     log.error({ err: err.message }, 'WHIP failed');
     res.status(500).type('text/plain').send(err.message);
   }
