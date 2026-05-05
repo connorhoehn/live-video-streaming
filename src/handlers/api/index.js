@@ -32,9 +32,15 @@ const getProducers = require('../../api/producers/index');
 // Import signaling API handler
 const signalingApi = require('./signaling');
 
+// Channels sub-router (WHIP, WHEP, chat, HLS, etc.)
+const channelsRouter = require('../../api/channels/index');
+
 module.exports = (dependencies) => {
   // Mount signaling API routes
   router.use('/signaling', signalingApi(dependencies));
+
+  // Mount channels API
+  router.use('/channels', channelsRouter(dependencies));
 
   // Router RTP capabilities
   router.get('/router-rtp-capabilities', (req, res) => {
@@ -256,15 +262,74 @@ module.exports = (dependencies) => {
 
   // Cluster node discovery
   router.get('/nodes', (req, res) => {
-    // Use distributed-core membership if available
     if (dependencies.clusterAdapter) {
       return res.json(dependencies.clusterAdapter.getAliveNodes());
     }
-    // Legacy: coordinator or metrics discovery
     const nodes = dependencies.clusterCoordinator ?
       dependencies.clusterCoordinator.getNodes() :
       dependencies.metricsManager.getAllSfuNodes();
-    res.json(nodes);
+    // Always include self so local dev shows at least one node
+    const nodeId = dependencies.nodeId || process.env.NODE_ID || 'unknown';
+    const self = { id: nodeId, nodeId, host: process.env.POD_IP || '127.0.0.1', port: parseInt(process.env.PORT) || 3001, self: true };
+    const hasMe = nodes.some(n => (n.id || n.nodeId) === nodeId);
+    res.json(hasMe ? nodes : [self, ...nodes]);
+  });
+
+  // ICE servers config for WebRTC clients
+  router.get('/ice-servers', (req, res) => {
+    const servers = [];
+    if (process.env.TURN_PUBLIC_URL) {
+      servers.push({
+        urls: process.env.TURN_PUBLIC_URL,
+        username: process.env.TURN_PUBLIC_USER || '',
+        credential: process.env.TURN_PUBLIC_PASS || ''
+      });
+    }
+    res.json({
+      iceServers: servers.length ? servers : [{ urls: 'stun:stun.l.google.com:19302' }],
+      iceTransportPolicy: process.env.ICE_TRANSPORT_POLICY || 'all'
+    });
+  });
+
+  // Endpoint discovery for multi-pod load balancing
+  router.get('/endpoints', (req, res) => {
+    const nodeId = dependencies.nodeId || process.env.NODE_ID || 'unknown';
+    const port = parseInt(process.env.PORT) || 3001;
+    res.json([{
+      nodeId,
+      url: `http://localhost:${port}`,
+      connections: 0,
+      self: true
+    }]);
+  });
+
+  // Diagnostic: dump live transport/consumer/producer state
+  router.get('/diag', async (req, res) => {
+    const tm = dependencies.transportManager;
+    const entries = [];
+    for (const [id, info] of tm.transports) {
+      const t = info.transport;
+      const consumers = [];
+      const producers = [];
+      for (const p of (t._producers || t.producersForStats || [])) { producers.push({ id: p.id, kind: p.kind, paused: p.paused }); }
+      for (const c of (t._consumers || t.consumersForStats || [])) { consumers.push({ id: c.id, kind: c.kind, paused: c.paused, producerPaused: c.producerPaused }); }
+      // Try getStats
+      let stats = null;
+      try { stats = await t.getStats(); } catch (_) {}
+      entries.push({
+        id,
+        type: info.type,
+        iceState: t.iceState,
+        dtlsState: t.dtlsState,
+        producerCount: producers.length || (t._producers ? t._producers.size : '?'),
+        consumerCount: consumers.length || (t._consumers ? t._consumers.size : '?'),
+        producers,
+        consumers,
+        bytesRecv: stats?.[0]?.bytesReceived,
+        bytesSent: stats?.[0]?.bytesSent
+      });
+    }
+    res.json(entries);
   });
 
   // WebSocket client count

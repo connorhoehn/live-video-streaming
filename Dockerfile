@@ -54,6 +54,7 @@ RUN rm -rf /distributed-core/node_modules && ln -s /app/node_modules /distribute
 
 COPY config.json ./
 COPY src ./src
+RUN find src -name '*.js' -exec node --check {} +
 COPY scripts ./scripts
 COPY public ./public
 

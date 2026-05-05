@@ -38,7 +38,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: sfu
-          image: live-streaming/sfu:v7
+          image: live-streaming/sfu:v19
           imagePullPolicy: IfNotPresent
           env:
             - name: NODE_ID
@@ -77,7 +77,7 @@ spec:
             - name: COORDINATOR_URL
               value: http://coordinator:4000
             - name: REDIS_URL
-              value: redis://redis:6377
+              value: redis://redis.live-streaming.svc.cluster.local:6377
             # coturn (Phase E2) — enables NAT traversal for clients behind
             # symmetric NAT. Credentials are local-dev only; rotate for prod.
             # TURN is OFF by default. Local dev reaches the SFU via the

@@ -95,10 +95,13 @@ module.exports = (deps) => {
         paused: false
       });
       consumers.push(c.consumer);
-      // Surrogate "producer-shaped" object so buildAnswer renders the m-line
+      // Use the offer's mid so Chrome maps RTP to the correct transceiver.
+      // mediasoup's consumer.rtpParameters.mid is an internal value that won't
+      // match the browser's transceiver mid from the offer.
+      const offerMid = m.mid != null ? String(m.mid) : String(producerSurrogates.length);
       producerSurrogates.push({
         rtpParameters: {
-          mid: c.consumer.rtpParameters.mid || String(producerSurrogates.length - 1),
+          mid: offerMid,
           codecs: c.consumer.rtpParameters.codecs,
           headerExtensions: c.consumer.rtpParameters.headerExtensions,
           encodings: c.consumer.rtpParameters.encodings,
@@ -129,6 +132,22 @@ module.exports = (deps) => {
     // Increment viewer counter on successful WHEP connection (hub#798)
     if (deps.quotaEnforcer) {
       await deps.quotaEnforcer.incrementViewers(arn);
+    }
+
+    // Request keyframes after DTLS completes. mediasoup sends an initial PLI
+    // on consumer creation but the transport may not be connected yet (DTLS
+    // handshake happens after the browser processes the answer). Fire additional
+    // PLIs to ensure the decoder starts.
+    const videoConsumers = consumers.filter(c => c.kind === 'video');
+    if (videoConsumers.length) {
+      const requestKeyFrames = () => {
+        for (const c of videoConsumers) {
+          try { c.requestKeyFrame(); } catch (_) {}
+        }
+      };
+      setTimeout(requestKeyFrames, 500);
+      setTimeout(requestKeyFrames, 1500);
+      setTimeout(requestKeyFrames, 3000);
     }
 
     res.status(201)

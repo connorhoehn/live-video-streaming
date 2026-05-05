@@ -19,29 +19,44 @@ class RedisMeshState {
       this.client = createClient({
         url: this.redisUrl,
         socket: {
-          reconnectStrategy: (retries) => Math.min(retries * 50, 1000)
+          connectTimeout: 3000,
+          reconnectStrategy: false
         }
       });
 
-      this.client.on('error', (err) => {
-        log.error({ err: err.message }, 'connection error');
-      });
-
-      this.client.on('connect', () => {
-        log.info('connected to Redis');
-      });
-
-      this.client.on('reconnecting', () => {
-        log.info('reconnecting to Redis');
-      });
+      this.client.on('error', () => {});
 
       await this.client.connect();
       this.connected = true;
       log.info({ nodeId: this.nodeId }, 'mesh state manager connected');
     } catch (error) {
-      log.error({ err: error.message }, 'failed to connect');
+      log.warn({ err: error?.message || String(error) }, 'initial connect failed, will retry');
       this.connected = false;
+      this._retryConnect();
     }
+  }
+
+  _retryConnect() {
+    let attempts = 0;
+    const timer = setInterval(async () => {
+      attempts++;
+      if (attempts > 30) { clearInterval(timer); log.error('gave up reconnecting to Redis'); return; }
+      try {
+        const c = createClient({
+          url: this.redisUrl,
+          socket: { connectTimeout: 3000, reconnectStrategy: false }
+        });
+        c.on('error', () => {});
+        await c.connect();
+        this.client = c;
+        this.connected = true;
+        log.info({ nodeId: this.nodeId, attempts }, 'mesh state manager connected (retry)');
+        clearInterval(timer);
+      } catch (e) {
+        const msg = e?.message || (e?.errors ? e.errors.map(x => x.message).join('; ') : String(e));
+        log.warn({ attempt: attempts, err: msg, code: e?.code }, 'Redis retry failed');
+      }
+    }, 2000);
   }
 
   async disconnect() {
