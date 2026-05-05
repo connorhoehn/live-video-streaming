@@ -24,7 +24,7 @@ describe('useHls', () => {
     const { result } = renderHook(() => useHls());
 
     const mockVideo = document.createElement('video');
-    mockVideo.canPlayType = vi.fn(() => '');
+    mockVideo.canPlayType = vi.fn(() => '') as unknown as (type: string) => CanPlayTypeResult;
     Object.defineProperty(result.current.videoRef, 'current', {
       value: mockVideo,
       writable: true,
@@ -104,7 +104,7 @@ describe('useHls', () => {
     const { result } = renderHook(() => useHls());
 
     const mockVideo = document.createElement('video');
-    mockVideo.canPlayType = vi.fn(() => ''); // no native HLS
+    mockVideo.canPlayType = vi.fn(() => '') as unknown as (type: string) => CanPlayTypeResult; // no native HLS
     Object.defineProperty(result.current.videoRef, 'current', {
       value: mockVideo,
       writable: true,
@@ -133,7 +133,7 @@ describe('useHls', () => {
     const { result } = renderHook(() => useHls());
 
     const mockVideo = document.createElement('video');
-    mockVideo.canPlayType = vi.fn(() => '');
+    mockVideo.canPlayType = vi.fn(() => '') as unknown as (type: string) => CanPlayTypeResult;
     Object.defineProperty(result.current.videoRef, 'current', {
       value: mockVideo,
       writable: true,
@@ -174,7 +174,7 @@ describe('useHls', () => {
     const { result } = renderHook(() => useHls());
 
     const mockVideo = document.createElement('video');
-    mockVideo.canPlayType = vi.fn(() => '');
+    mockVideo.canPlayType = vi.fn(() => '') as unknown as (type: string) => CanPlayTypeResult;
     Object.defineProperty(result.current.videoRef, 'current', {
       value: mockVideo,
       writable: true,
@@ -216,7 +216,7 @@ describe('useHls', () => {
     const { result } = renderHook(() => useHls());
 
     const mockVideo = document.createElement('video');
-    mockVideo.canPlayType = vi.fn(() => '');
+    mockVideo.canPlayType = vi.fn(() => '') as unknown as (type: string) => CanPlayTypeResult;
     Object.defineProperty(result.current.videoRef, 'current', {
       value: mockVideo,
       writable: true,
@@ -251,7 +251,7 @@ describe('useHls', () => {
     const { result } = renderHook(() => useHls());
 
     const mockVideo = document.createElement('video');
-    mockVideo.canPlayType = vi.fn(() => '');
+    mockVideo.canPlayType = vi.fn(() => '') as unknown as (type: string) => CanPlayTypeResult;
     mockVideo.currentTime = 10;
     Object.defineProperty(mockVideo, 'buffered', {
       value: {
@@ -301,7 +301,7 @@ describe('useHls', () => {
     const { result, unmount } = renderHook(() => useHls());
 
     const mockVideo = document.createElement('video');
-    mockVideo.canPlayType = vi.fn(() => '');
+    mockVideo.canPlayType = vi.fn(() => '') as unknown as (type: string) => CanPlayTypeResult;
     Object.defineProperty(result.current.videoRef, 'current', {
       value: mockVideo,
       writable: true,

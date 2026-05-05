@@ -31,7 +31,7 @@ HTMLVideoElement.prototype.canPlayType = vi.fn((type: string) => {
 
 // Mock hls.js
 vi.mock('hls.js', () => {
-  const mockHls = vi.fn();
+  const mockHls = vi.fn() as any;
   mockHls.prototype.loadSource = vi.fn();
   mockHls.prototype.attachMedia = vi.fn();
   mockHls.prototype.destroy = vi.fn();
