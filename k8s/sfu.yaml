@@ -38,7 +38,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: sfu
-          image: live-streaming/sfu:v19
+          image: live-streaming/sfu:v20
           imagePullPolicy: IfNotPresent
           env:
             - name: NODE_ID
