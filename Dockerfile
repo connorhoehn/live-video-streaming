@@ -43,6 +43,7 @@ WORKDIR /app
 # Copy it into the build context, then install the main app's deps which
 # resolves the file: link. Finally symlink node_modules into distributed-core
 # so its peer deps (redis) resolve from the app's install.
+# v0.15.1: announceAddress transport config
 COPY distributed-core/ /distributed-core/
 
 COPY package*.json ./

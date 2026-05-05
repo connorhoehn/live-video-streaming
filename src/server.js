@@ -44,6 +44,11 @@ process.on('uncaughtException', async (error) => {
 });
 
 process.on('unhandledRejection', async (reason, promise) => {
+  const code = reason && reason.code;
+  if (code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'ETIMEDOUT') {
+    log.warn({ reason, promise }, 'Unhandled rejection (transient network error, not fatal)');
+    return;
+  }
   log.error({ reason, promise }, 'Unhandled rejection');
   await app.shutdown();
   process.exit(1);

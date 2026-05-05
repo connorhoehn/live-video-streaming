@@ -118,6 +118,15 @@ spec:
             # (or the built-in 1080p/720p/480p+audio default) and writes master.m3u8.
             - name: HLS_ABR_ENABLED
               value: "false"
+            # Distributed-core: peer-to-peer coordination for cross-pod pipe-pull.
+            # Enables Tier 3 WHEP (on-demand fan-out from producer's pod to viewer's pod).
+            - name: USE_DISTRIBUTED_CORE
+              value: "true"
+            # Seed node for gossip cluster. sfu-0 is always the first pod in the
+            # StatefulSet — new replicas (sfu-1, sfu-2, ..., sfu-N) discover the
+            # full cluster by joining through this single seed.
+            - name: SEED_NODES
+              value: "sfu-0.sfu.live-streaming.svc.cluster.local:4101"
             # Optional: JSON array override, e.g.
             #   [{"name":"720p","height":720,"width":1280,"bitrate":2500000,"codec":"avc1.4d401f"},
             #    {"name":"360p","height":360,"width":640,"bitrate":600000,"codec":"avc1.42c01e"}]
@@ -141,6 +150,9 @@ spec:
           ports:
             - name: http
               containerPort: 3001
+            - name: cluster
+              containerPort: 4101
+              protocol: TCP
             - name: rtmp
               containerPort: 1935
               protocol: TCP

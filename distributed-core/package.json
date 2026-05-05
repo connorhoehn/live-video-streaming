@@ -54,6 +54,28 @@
       "default": "./dist/*.js"
     }
   },
+  "scripts": {
+    "build": "tsc && cp -r src/controlplane/ui/static dist/controlplane/ui/ && node scripts/postbuild-esm.mjs",
+    "build:cjs": "tsc && cp -r src/controlplane/ui/static dist/controlplane/ui/",
+    "build:esm": "node scripts/postbuild-esm.mjs",
+    "watch": "tsc --watch",
+    "test": "jest",
+    "test:watch": "jest --watch",
+    "test:integration": "jest --config jest.integration.config.js",
+    "test:e2e": "jest --config jest.e2e.config.js",
+    "test:e2e:cluster": "jest --config jest.e2e.config.js test/e2e/cluster/",
+    "test:e2e:persistence": "jest --config jest.e2e.config.js test/e2e/persistence/",
+    "test:e2e:transport": "jest --config jest.e2e.config.js test/e2e/transport/",
+    "test:ui": "playwright test",
+    "lint": "eslint src/**/*.ts",
+    "lint:fix": "eslint src/**/*.ts --fix",
+    "clean": "rm -rf dist",
+    "prepublishOnly": "npm run clean && npm run build && npm test",
+    "bench": "npx ts-node benchmarks/run-all.ts",
+    "bench:one": "npx ts-node",
+    "docs:api": "typedoc",
+    "docs:api:watch": "typedoc --watch"
+  },
   "keywords": [
     "distributed",
     "gossip",
@@ -64,6 +86,8 @@
   "author": "",
   "license": "MIT",
   "devDependencies": {
+    "@eslint/js": "^9.0.0",
+    "@playwright/test": "^1.59.1",
     "@types/jest": "^29.5.14",
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^22.5.0",
@@ -73,7 +97,6 @@
     "benchmark": "^2.1.4",
     "esbuild": "^0.25.0",
     "eslint": "^9.0.0",
-    "@eslint/js": "^9.0.0",
     "globals": "^15.0.0",
     "jest": "^29.5.0",
     "ts-jest": "^29.1.0",

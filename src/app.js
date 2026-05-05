@@ -59,8 +59,10 @@ class Application {
     const nodeId = process.env.NODE_ID || 'sfu1';
     const sfuPort = parseInt(process.env.PORT) || 3001;
 
-    // Derive cluster port from SFU port offset (sfu1=4101, sfu2=4102, sfu3=4103)
-    const portOffset = sfuPort - 3000;
+    // Derive cluster port from node ordinal (sfu-0→4101, sfu-1→4102, sfu-2→4103)
+    // In k8s all pods use the same PORT so we extract ordinal from NODE_ID.
+    const ordinalMatch = nodeId.match(/(\d+)$/);
+    const portOffset = ordinalMatch ? parseInt(ordinalMatch[1]) + 1 : (sfuPort - 3000);
     const clusterPort = (clusterConfig.baseClusterPort || 4100) + portOffset;
 
     return {

@@ -67,6 +67,8 @@ class ClusterAdapter {
       pubsub: pubsubConfig,
       transport: {
         type: 'tcp',
+        address: '0.0.0.0',
+        announceAddress: process.env.MESH_ANNOUNCED_IP || process.env.POD_IP || '127.0.0.1',
         port: clusterPort,
         seedNodes,
       },
@@ -82,6 +84,31 @@ class ClusterAdapter {
     });
 
     await this._cluster.start();
+
+    // Log cluster membership events for debugging cross-pod gossip
+    this._cluster.clusterManager.on('member:joined', (info) => {
+      console.log(`[CLUSTER] member joined: ${info.id || info.nodeId || JSON.stringify(info)}`);
+    });
+    this._cluster.clusterManager.communication.on('communication-error', (evt) => {
+      console.error(`[CLUSTER] communication error: ${evt.operation} -> ${evt.target}: ${evt.error?.message}`);
+    });
+
+    // Retry cluster join if we haven't seen any peers after initial startup.
+    // Handles the race where all pods start simultaneously and the seed node
+    // isn't listening yet when non-seed pods first call joinCluster().
+    if (seedNodes.length > 0) {
+      const retryJoin = async (attempts = 3, delayMs = 3000) => {
+        for (let i = 0; i < attempts; i++) {
+          await new Promise(r => setTimeout(r, delayMs));
+          const membership = this._cluster.clusterManager.getMembership();
+          const peerCount = [...membership].filter(([id]) => id !== this.nodeId).length;
+          if (peerCount > 0) return;
+          console.log(`[CLUSTER] no peers after ${(i + 1) * delayMs}ms, re-joining...`);
+          await this._cluster.clusterManager.joinCluster().catch(() => {});
+        }
+      };
+      retryJoin().catch(() => {});
+    }
 
     // Wire FailureDetectorBridge — on node failure, automatically orphan
     // resources owned by the dead node so AutoReclaimPolicy can reclaim them.
@@ -194,8 +221,8 @@ class ClusterAdapter {
         members.push({
           id,
           nodeId: id,
-          host: info.address || 'localhost',
-          port: info.port || 0,
+          host: info.metadata?.address || info.address || 'localhost',
+          port: info.metadata?.port || info.port || 0,
           status: info.status === 'ALIVE' ? 'active' : 'suspect',
           load: this.placement.getNodeLoad(id),
         });
