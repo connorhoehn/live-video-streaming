@@ -657,6 +657,10 @@ module.exports = (deps) => {
   r.delete('/:arn/chat/ban/:userId', unbanUser(deps));
   r.get('/:arn/chat/bans', listBans(deps));
 
+  // Producers list API (hub#1063) — enumerate active producers for multi-stream WHEP
+  const producersHandler = require('./producers');
+  r.get('/:arn/producers', producersHandler(deps));
+
   // Channel-scoped media transport API (mediasoup-client compatible).
   r.use('/:arn', channelTransports(deps));
 
