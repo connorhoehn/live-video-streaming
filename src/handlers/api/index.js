@@ -13,6 +13,8 @@ const legacyRouter = require('../../api/legacy');
 
 // Single-endpoint handlers
 const cleanupAdmin = require('../../api/admin/cleanup');
+const disconnectAdmin = require('../../api/admin/disconnect');
+const rotateKeysAdmin = require('../../api/admin/rotate-keys');
 const clusterSnapshot = require('../../api/cluster/snapshot');
 const crossPodProxy = require('../../api/cross-pod-proxy');
 const diagHandler = require('../../api/diag');
@@ -20,6 +22,7 @@ const iceServersHandler = require('../../api/ice-servers');
 const infoHandler = require('../../api/info');
 const clientsHandler = require('../../api/clients');
 const getProducers = require('../../api/producers/index');
+const jwksHandler = require('../../api/jwks');
 const signalingApi = require('./signaling');
 
 module.exports = (dependencies) => {
@@ -32,6 +35,8 @@ module.exports = (dependencies) => {
   router.use('/stats', statsRouter(dependencies));
   router.use('/peers', peersRouter(dependencies));
   router.use('/admin/cleanup', cleanupAdmin(dependencies));
+  router.post('/admin/rotate-keys', rotateKeysAdmin());
+  router.use('/admin', disconnectAdmin(dependencies));
 
   // Cluster
   router.get('/cluster/snapshot', clusterSnapshot(dependencies));
@@ -67,6 +72,7 @@ module.exports = (dependencies) => {
   router.get('/info', infoHandler(dependencies));
   router.get('/clients', clientsHandler(dependencies));
   router.get('/producers', getProducers(dependencies));
+  router.get('/.well-known/jwks.json', jwksHandler());
   router.get('/stream-mappings', (req, res) => {
     const mappings = dependencies.peerManager.getAllStreamMappings();
     res.json(mappings);

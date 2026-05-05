@@ -26,6 +26,8 @@ const mediaCodecs = require('./config/mediaCodecs');
 
 // Recording
 const RecordingManager = require('./recording/RecordingManager');
+const RecordingGc = require('./workers/recording-gc');
+const SingletonManager = require('./cluster/singletons');
 
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
@@ -448,6 +450,19 @@ class Application {
       });
     }
 
+    // Wire RecordingGc + SingletonManager (leader-elected retention worker)
+    const recordingGc = new RecordingGc({
+      redisMesh: this.dependencies.redisMesh,
+      nodeId: this.config.nodeId,
+    });
+    const singletonManager = new SingletonManager({
+      clusterAdapter,
+      recordingGc,
+    });
+    await singletonManager.start();
+    this.dependencies.singletonManager = singletonManager;
+    this.dependencies.recordingGc = recordingGc;
+
     console.log('distributed-core cluster initialized');
   }
 
@@ -651,6 +666,11 @@ class Application {
 
   async shutdown() {
     console.log('Shutting down application...');
+
+    // Stop singleton workers before cluster leaves
+    if (this.dependencies.singletonManager) {
+      await this.dependencies.singletonManager.stop();
+    }
 
     // Stop distributed-core cluster (graceful leave)
     if (this.dependencies.clusterAdapter) {

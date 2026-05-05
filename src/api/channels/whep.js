@@ -11,31 +11,39 @@ const lifecycle = require('../../cluster/lifecycle');
 const flags = require('../../config/flags');
 const { whepRateLimit } = require('../../middleware/rateLimiter');
 
-async function findProducerOfKind(deps, arn, kind) {
+async function findProducerOfKind(deps, arn, kind, source) {
   // Tier 1: check local room producers
   const room = deps.roomManager.getRoom(arn);
   if (room) {
     for (const part of room.participants.values()) {
       for (const p of part.producers.values()) {
-        if (p.kind === kind) return p.id;
+        if (p.kind === kind) {
+          if (source && p.appData && p.appData.source && p.appData.source !== source) continue;
+          return p.id;
+        }
       }
     }
   }
   // Tier 2: piped producers from other nodes (registered in meshPipeManager).
   if (deps.meshPipeManager) {
     for (const [id, info] of deps.meshPipeManager.pipedProducers) {
-      if (info.roomId === arn && info.kind === kind) return id;
+      if (info.roomId === arn && info.kind === kind) {
+        if (source && info.source && info.source !== source) continue;
+        return id;
+      }
     }
   }
   // Tier 3: on-demand pipe-pull via PeerMessaging (cross-pod pull)
   if (deps.clusterAdapter && deps.clusterAdapter.peer && deps.clusterAdapter.sourceProducerScope) {
     try {
-      const prefix = `srcproducers:${arn}:${kind}:`;
+      const prefix = source
+        ? `srcproducers:${arn}:${kind}:${source}:`
+        : `srcproducers:${arn}:${kind}:`;
       const entities = deps.clusterAdapter.registry.getEntitiesByPrefix(prefix);
       for (const entity of entities) {
         const meta = entity.metadata;
         if (!meta || meta.ownerNodeId === deps.nodeId) continue;
-        // Request the owner pod to pipe this producer to us
+        if (source && meta.source && meta.source !== source) continue;
         try {
           const result = await deps.clusterAdapter.peer.requestPeer(
             meta.ownerNodeId,
@@ -48,7 +56,6 @@ async function findProducerOfKind(deps, arn, kind) {
             },
             { timeoutMs: 4000 }
           );
-          // Create local pipe producer from the returned RTP params
           if (result && deps.meshPipeManager) {
             const produced = await deps.meshPipeManager.handleRemoteProduce({
               sourceNodeId: result.sourceNodeId,
@@ -137,12 +144,17 @@ module.exports = (deps) => {
     });
     await tm.connectTransport(tInfo.id, dtlsParameters);
 
+    // Optional source filter: ?source=camera|screen|all (default: all)
+    const sourceFilter = req.query.source || null;
+
     // For each m-line in the offer, find a matching producer and consume.
     const consumers = [];
     const producerSurrogates = []; // shape buildAnswer expects
     for (const m of parsed.media) {
       if (m.type !== 'audio' && m.type !== 'video') continue;
-      const producerId = await findProducerOfKind(deps, arn, m.type);
+      const wantSource = (m.type === 'video' && sourceFilter && sourceFilter !== 'all')
+        ? sourceFilter : undefined;
+      const producerId = await findProducerOfKind(deps, arn, m.type, wantSource);
       if (!producerId) {
         producerSurrogates.push(null);
         continue;

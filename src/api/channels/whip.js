@@ -59,6 +59,7 @@ module.exports = (deps) => {
     const { parsed, dtlsParameters, mediaPlans } = parseOffer(sdp);
 
     const participantId = req.query.participantId || `whip-${Date.now()}`;
+    const sourceHint = req.query.source; // 'camera', 'screen', or undefined
     let room = deps.roomManager.getRoom(arn);
     const isNewRoom = !room;
     if (!room) {
@@ -96,25 +97,38 @@ module.exports = (deps) => {
     await tm.connectTransport(tInfo.id, dtlsParameters);
 
     const producers = [];
+    let videoIndex = 0;
     for (const plan of mediaPlans) {
+      // Determine source: query param override, SDP content attribute, or positional
+      let source = plan.source || 'camera';
+      if (plan.kind === 'video') {
+        if (sourceHint) {
+          source = videoIndex === 0 ? sourceHint : (sourceHint === 'screen' ? 'camera' : 'screen');
+        }
+        videoIndex++;
+      } else {
+        source = 'microphone';
+      }
+
       const p = await tm.createProducer(tInfo.id, {
-        kind: plan.kind, rtpParameters: plan.rtpParameters
+        kind: plan.kind, rtpParameters: plan.rtpParameters, appData: { source }
       });
       const live = tm.getProducer(p.id);
       producers.push(live);
-      await deps.roomManager.addProducerToParticipant(arn, participantId, p.id, { kind: plan.kind });
+      await deps.roomManager.addProducerToParticipant(arn, participantId, p.id, { kind: plan.kind, source });
       if (deps.meshPipeManager) {
         deps.meshPipeManager.fanOutProducer({ producer: live, roomId: arn, participantId })
           .catch(err => log.error({ err: err.message }, 'WHIP fan-out failed'));
       }
       // Register source producer in distributed-core for cross-pod pipe-pull discovery
       if (deps.clusterAdapter && deps.clusterAdapter.sourceProducerScope) {
-        const srcEntityId = `${arn}:${plan.kind}:${p.id}`;
+        const srcEntityId = `${arn}:${plan.kind}:${source}:${p.id}`;
         deps.clusterAdapter.sourceProducerScope.claim(srcEntityId, {
           metadata: {
             producerId: p.id,
             channelArn: arn,
             kind: plan.kind,
+            source,
             participantId,
             ownerNodeId: deps.nodeId,
             createdAt: Date.now(),

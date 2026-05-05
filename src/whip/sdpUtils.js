@@ -229,11 +229,15 @@ function parseOffer(sdp) {
     if (m.type !== 'audio' && m.type !== 'video') continue;
     const mid = m.mid != null ? String(m.mid) : String(midCounter);
     midCounter += 1;
+    // Detect screen share via a=content:slides (RFC 8843)
+    const content = m.content || null;
+    const isScreen = content === 'slides' || content === 'screen';
     mediaPlans.push({
       kind: m.type,
       mid,
       rtpParameters: buildRtpParameters(m, mid),
-      payloads: (m.payloads || '').toString()
+      payloads: (m.payloads || '').toString(),
+      source: isScreen ? 'screen' : (m.type === 'video' ? 'camera' : 'microphone'),
     });
   }
   return { parsed, dtlsParameters, iceParameters, mediaPlans };
