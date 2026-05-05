@@ -23,6 +23,7 @@ const UNIT_TESTS = [
   'utils-http.test.js',
   'api-health.test.js',
   'api-endpoints.test.js',
+  'api-qoe-streams.test.js',
   // Add more as they're made mockable
 ];
 
