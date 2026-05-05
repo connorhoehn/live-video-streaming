@@ -31,6 +31,7 @@ const RecordingManager = require('./recording/RecordingManager');
 const ThumbnailManager = require('./thumbnails/ThumbnailManager');
 const ClipManager = require('./clips/ClipManager');
 const ViewerTracker = require('./services/ViewerTracker');
+const QuotaEnforcer = require('./services/quotaEnforcer');
 const TapManager = require('./taps/TapManager');
 const StreamEventsHub = require('./ws/streamEvents');
 const CloudWatchExporter = require('./exporters/CloudWatchExporter');
@@ -346,6 +347,12 @@ class Application {
     } catch (err) {
       log.warn({ err: err.message }, 'cleanup helpers not available');
     }
+
+    // Quota enforcer (hub#798) — concurrent stream and viewer limits
+    this.dependencies.quotaEnforcer = new QuotaEnforcer({
+      redisMesh: this.dependencies.redisMesh,
+      rateLimiter: null // TODO: wire distributed-core RateLimiter when available
+    });
 
     // Coordination façade — single seam for cluster-state reads/writes.
     // See docs/proposals/distributed-core-integration/MIGRATION-READINESS.md §1.

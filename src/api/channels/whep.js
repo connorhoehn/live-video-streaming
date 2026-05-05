@@ -126,6 +126,11 @@ module.exports = (deps) => {
     // sdpUtils marks recvonly (it was built for WHIP); flip to sendonly for WHEP.
     answerSdp = answerSdp.replace(/a=recvonly/g, 'a=sendonly');
 
+    // Increment viewer counter on successful WHEP connection (hub#798)
+    if (deps.quotaEnforcer) {
+      await deps.quotaEnforcer.incrementViewers(arn);
+    }
+
     res.status(201)
       .set('Content-Type', 'application/sdp')
       .set('Location', `/api/channels/${encodeURIComponent(arn)}/whep/${tInfo.id}`)

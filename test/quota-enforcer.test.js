@@ -1,0 +1,328 @@
+/**
+ * Test: QuotaEnforcer service (hub#798)
+ *
+ * Verifies concurrent stream and viewer limit enforcement with Redis counters.
+ * Tests cover happy paths, Redis failures (fail-open), negative counter protection,
+ * and account-specific quota overrides.
+ */
+
+const assert = require('assert');
+const QuotaEnforcer = require('../src/services/quotaEnforcer');
+
+// Mock Redis client
+function mockRedis({ connected = true, initialData = {} } = {}) {
+  const data = { ...initialData };
+
+  return {
+    connected,
+    client: {
+      async get(key) {
+        return data[key] || null;
+      },
+      async set(key, value) {
+        data[key] = String(value);
+        return 'OK';
+      },
+      async incr(key) {
+        const current = parseInt(data[key], 10) || 0;
+        const newVal = current + 1;
+        data[key] = String(newVal);
+        return newVal;
+      },
+      async decr(key) {
+        const current = parseInt(data[key], 10) || 0;
+        const newVal = current - 1;
+        data[key] = String(newVal);
+        return newVal;
+      },
+      async keys(pattern) {
+        return Object.keys(data).filter(k => {
+          // Simple glob match for 'quota:viewers:*'
+          if (pattern.endsWith('*')) {
+            const prefix = pattern.slice(0, -1);
+            return k.startsWith(prefix);
+          }
+          return k === pattern;
+        });
+      }
+    }
+  };
+}
+
+// Test: Concurrent stream enforcement
+async function testConcurrentStreamLimit() {
+  console.log('🔍 Testing: concurrent stream limit enforcement');
+
+  const redis = mockRedis({ initialData: { 'quota:streams:default': '49' } });
+  const enforcer = new QuotaEnforcer({ redisMesh: redis });
+
+  // At limit-1: should allow
+  let result = await enforcer.checkConcurrentStreams('default');
+  assert.strictEqual(result.allowed, true, 'below limit should allow');
+  assert.strictEqual(result.current, 49);
+  assert.strictEqual(result.limit, 50);
+
+  // Increment to limit
+  await enforcer.incrementStreams('default');
+
+  // At limit: should deny
+  result = await enforcer.checkConcurrentStreams('default');
+  assert.strictEqual(result.allowed, false, 'at limit should deny');
+  assert.strictEqual(result.current, 50);
+
+  // Decrement
+  await enforcer.decrementStreams('default');
+
+  // Below limit again: should allow
+  result = await enforcer.checkConcurrentStreams('default');
+  assert.strictEqual(result.allowed, true, 'after decrement should allow');
+  assert.strictEqual(result.current, 49);
+
+  console.log('✅ concurrent stream limit works');
+}
+
+// Test: Negative counter protection
+async function testNegativeCounterProtection() {
+  console.log('🔍 Testing: negative counter protection for streams');
+
+  const redis = mockRedis({ initialData: { 'quota:streams:default': '0' } });
+  const enforcer = new QuotaEnforcer({ redisMesh: redis });
+
+  // Decrement from 0
+  const count = await enforcer.decrementStreams('default');
+  assert.strictEqual(count, 0, 'counter should not go negative');
+
+  // Verify Redis was corrected
+  const stored = await redis.client.get('quota:streams:default');
+  assert.strictEqual(stored, '0', 'Redis should be corrected to 0');
+
+  console.log('✅ negative counter protection works');
+}
+
+// Test: Account-specific quota overrides
+async function testAccountOverrides() {
+  console.log('🔍 Testing: account-specific quota overrides');
+
+  const redis = mockRedis({
+    initialData: {
+      'quota:streams:premium': '99',
+      'quota:streams:default': '99'
+    }
+  });
+  const enforcer = new QuotaEnforcer({ redisMesh: redis });
+
+  // Set premium account override
+  enforcer.setAccountQuota('premium', { MAX_CONCURRENT_STREAMS: 100 });
+
+  // At 99/100 for premium: should allow
+  let result = await enforcer.checkConcurrentStreams('premium');
+  assert.strictEqual(result.allowed, true, 'premium account below custom limit should allow');
+  assert.strictEqual(result.limit, 100);
+
+  // Default account at 99/50: should deny
+  result = await enforcer.checkConcurrentStreams('default');
+  assert.strictEqual(result.allowed, false, 'default account over limit should deny');
+  assert.strictEqual(result.limit, 50);
+
+  console.log('✅ account overrides work');
+}
+
+// Test: Redis unavailable (fail-open)
+async function testRedisUnavailable() {
+  console.log('🔍 Testing: Redis unavailable (fail-open behavior)');
+
+  const redis = mockRedis({ connected: false });
+  const enforcer = new QuotaEnforcer({ redisMesh: redis });
+
+  // Check should allow when Redis down
+  const result = await enforcer.checkConcurrentStreams('default');
+  assert.strictEqual(result.allowed, true, 'should fail open when Redis unavailable');
+
+  // Increment/decrement should not throw
+  const incCount = await enforcer.incrementStreams('default');
+  assert.strictEqual(incCount, 0, 'increment should return 0 when Redis down');
+
+  const decCount = await enforcer.decrementStreams('default');
+  assert.strictEqual(decCount, 0, 'decrement should return 0 when Redis down');
+
+  console.log('✅ fail-open behavior works');
+}
+
+// Test: Viewer limit per channel
+async function testViewerLimit() {
+  console.log('🔍 Testing: viewer limit per channel');
+
+  const redis = mockRedis({ initialData: { 'quota:viewers:arn:test:channel:1': '9999' } });
+  const enforcer = new QuotaEnforcer({ redisMesh: redis });
+
+  const arn = 'arn:test:channel:1';
+
+  // At limit-1: should allow
+  let result = await enforcer.checkViewerLimit(arn, 'default');
+  assert.strictEqual(result.allowed, true, 'below limit should allow');
+  assert.strictEqual(result.current, 9999);
+  assert.strictEqual(result.limit, 10000);
+
+  // Increment to limit
+  await enforcer.incrementViewers(arn);
+
+  // At limit: should deny
+  result = await enforcer.checkViewerLimit(arn, 'default');
+  assert.strictEqual(result.allowed, false, 'at limit should deny');
+  assert.strictEqual(result.current, 10000);
+
+  // Decrement
+  await enforcer.decrementViewers(arn);
+
+  // Below limit again: should allow
+  result = await enforcer.checkViewerLimit(arn, 'default');
+  assert.strictEqual(result.allowed, true, 'after decrement should allow');
+  assert.strictEqual(result.current, 9999);
+
+  console.log('✅ viewer limit per channel works');
+}
+
+// Test: Viewer negative counter protection
+async function testViewerNegativeProtection() {
+  console.log('🔍 Testing: negative counter protection for viewers');
+
+  const redis = mockRedis({ initialData: { 'quota:viewers:arn:test:channel:2': '0' } });
+  const enforcer = new QuotaEnforcer({ redisMesh: redis });
+
+  const arn = 'arn:test:channel:2';
+
+  // Decrement from 0
+  const count = await enforcer.decrementViewers(arn);
+  assert.strictEqual(count, 0, 'viewer counter should not go negative');
+
+  // Verify Redis was corrected
+  const stored = await redis.client.get('quota:viewers:arn:test:channel:2');
+  assert.strictEqual(stored, '0', 'Redis should be corrected to 0');
+
+  console.log('✅ viewer negative protection works');
+}
+
+// Test: getUsage aggregation
+async function testGetUsage() {
+  console.log('🔍 Testing: usage aggregation across channels');
+
+  const redis = mockRedis({
+    initialData: {
+      'quota:streams:default': '15',
+      'quota:viewers:arn:ch1': '500',
+      'quota:viewers:arn:ch2': '1200'
+    }
+  });
+  const enforcer = new QuotaEnforcer({ redisMesh: redis });
+
+  const usage = await enforcer.getUsage('default');
+
+  assert.strictEqual(usage.account, 'default');
+  assert.strictEqual(usage.streams.current, 15);
+  assert.strictEqual(usage.streams.limit, 50);
+  assert.strictEqual(usage.viewers.limit, 10000);
+  assert.strictEqual(usage.viewers.perChannel['arn:ch1'], 500);
+  assert.strictEqual(usage.viewers.perChannel['arn:ch2'], 1200);
+
+  console.log('✅ usage aggregation works');
+}
+
+// Test: Unlimited quota (limit=0)
+async function testUnlimitedQuota() {
+  console.log('🔍 Testing: unlimited quota (limit=0)');
+
+  const redis = mockRedis({ initialData: { 'quota:streams:unlimited': '9999' } });
+  const enforcer = new QuotaEnforcer({ redisMesh: redis });
+
+  // Set unlimited quota
+  enforcer.setAccountQuota('unlimited', { MAX_CONCURRENT_STREAMS: 0 });
+
+  // Even at 9999 streams, should allow
+  const result = await enforcer.checkConcurrentStreams('unlimited');
+  assert.strictEqual(result.allowed, true, 'limit=0 should allow unlimited');
+  assert.strictEqual(result.limit, 0);
+
+  console.log('✅ unlimited quota works');
+}
+
+// Test: Multiple independent accounts
+async function testMultipleAccounts() {
+  console.log('🔍 Testing: multiple independent accounts');
+
+  const redis = mockRedis({
+    initialData: {
+      'quota:streams:account1': '10',
+      'quota:streams:account2': '20'
+    }
+  });
+  const enforcer = new QuotaEnforcer({ redisMesh: redis });
+
+  // Different accounts have independent counters
+  const result1 = await enforcer.checkConcurrentStreams('account1');
+  assert.strictEqual(result1.current, 10);
+
+  const result2 = await enforcer.checkConcurrentStreams('account2');
+  assert.strictEqual(result2.current, 20);
+
+  // Increment account1 doesn't affect account2
+  await enforcer.incrementStreams('account1');
+  const result1After = await enforcer.checkConcurrentStreams('account1');
+  const result2After = await enforcer.checkConcurrentStreams('account2');
+
+  assert.strictEqual(result1After.current, 11);
+  assert.strictEqual(result2After.current, 20);
+
+  console.log('✅ multiple independent accounts work');
+}
+
+// Test: getEffectiveQuota precedence
+async function testEffectiveQuotaPrecedence() {
+  console.log('🔍 Testing: getEffectiveQuota override precedence');
+
+  const redis = mockRedis();
+  const enforcer = new QuotaEnforcer({ redisMesh: redis });
+
+  // Default quota
+  const defaultQuota = enforcer.getEffectiveQuota('default', 'MAX_CONCURRENT_STREAMS');
+  assert.strictEqual(defaultQuota, 50, 'default should be 50');
+
+  // Override for specific account
+  enforcer.setAccountQuota('special', { MAX_CONCURRENT_STREAMS: 200 });
+  const overrideQuota = enforcer.getEffectiveQuota('special', 'MAX_CONCURRENT_STREAMS');
+  assert.strictEqual(overrideQuota, 200, 'override should take precedence');
+
+  // Partial override (only one quota)
+  enforcer.setAccountQuota('partial', { MAX_VIEWERS_PER_CHANNEL: 50000 });
+  const partialStream = enforcer.getEffectiveQuota('partial', 'MAX_CONCURRENT_STREAMS');
+  const partialViewer = enforcer.getEffectiveQuota('partial', 'MAX_VIEWERS_PER_CHANNEL');
+  assert.strictEqual(partialStream, 50, 'unset override should fallback to default');
+  assert.strictEqual(partialViewer, 50000, 'set override should apply');
+
+  console.log('✅ effective quota precedence works');
+}
+
+async function run() {
+  console.log('🧪 QuotaEnforcer Tests\n');
+
+  try {
+    await testConcurrentStreamLimit();
+    await testNegativeCounterProtection();
+    await testAccountOverrides();
+    await testRedisUnavailable();
+    await testViewerLimit();
+    await testViewerNegativeProtection();
+    await testGetUsage();
+    await testUnlimitedQuota();
+    await testMultipleAccounts();
+    await testEffectiveQuotaPrecedence();
+
+    console.log('\n📊 All tests passed');
+    process.exit(0);
+  } catch (err) {
+    console.error('\n❌ Test failed:', err.message);
+    console.error(err.stack);
+    process.exit(1);
+  }
+}
+
+run();

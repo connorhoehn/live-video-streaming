@@ -15,6 +15,7 @@ const DvrPlaylist = require('../../dvr/DvrPlaylist');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const metrics = require('../../observability/metrics');
+const { checkStreamQuota, checkViewerQuota } = require('../../middleware/quotaMiddleware');
 
 // WHIP POST handler — inlined so admin-token bypass + producer auto-cleanup survive pod restarts
 // without needing a separate kubectl cp for whip.js.
@@ -39,6 +40,12 @@ function makeWhipHandler(deps) {
       if (typeof sdp !== 'string' || !sdp.includes('v=0')) {
         metrics.observeWhip('fail', (Date.now() - whipStart) / 1000);
         return res.status(415).type('text/plain').send('expected application/sdp body');
+      }
+
+      // Quota check: increment stream counter on success (hub#798)
+      const quotaAccount = req.quotaAccount || 'default';
+      if (deps.quotaEnforcer) {
+        await deps.quotaEnforcer.incrementStreams(quotaAccount);
       }
       // Phase 3: claim ownership BEFORE parsing/creating transport so any
       // concurrent request on another pod resolves the redirect target.
@@ -238,8 +245,8 @@ module.exports = (deps) => {
     }
   });
 
-  // WHIP: raw SDP body
-  r.post('/:arn/whip', express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), makeWhipHandler(deps));
+  // WHIP: raw SDP body with quota check (hub#798)
+  r.post('/:arn/whip', express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), checkStreamQuota(deps), makeWhipHandler(deps));
   // WHIP teardown — close transport + remove participant so tick loop stops recording.
   r.delete('/:arn/whip/:transportId', async (req, res) => {
     try {
@@ -271,6 +278,12 @@ module.exports = (deps) => {
       } else if (deps.channelOwnership) {
         deps.channelOwnership.release(arn).catch(() => {});
       }
+
+      // Decrement stream counter on teardown (hub#798)
+      if (deps.quotaEnforcer) {
+        await deps.quotaEnforcer.decrementStreams('default');
+      }
+
       log.info({ arn, transportId, participantId }, 'WHIP DELETE');
       res.status(200).end();
     } catch (err) {
@@ -278,12 +291,12 @@ module.exports = (deps) => {
       res.status(500).type('text/plain').send(err.message);
     }
   });
-  // WHEP: raw SDP body (with playback auth)
-  r.post('/:arn/whep', express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), playbackAuthMiddleware(deps), whepHandler(deps));
+  // WHEP: raw SDP body (with playback auth + quota check, hub#798)
+  r.post('/:arn/whep', express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), playbackAuthMiddleware(deps), checkViewerQuota(deps), whepHandler(deps));
 
   // HLS playback (per-channel ffmpeg muxer; idempotent ensure on first playlist hit)
-  // Apply playback auth to protect authorized channels
-  r.get('/:arn/hls/playlist.m3u8', playbackAuthMiddleware(deps), hlsPlaylist(deps));
+  // Apply playback auth + viewer quota (hub#798) to protect authorized channels
+  r.get('/:arn/hls/playlist.m3u8', playbackAuthMiddleware(deps), checkViewerQuota(deps), hlsPlaylist(deps));
   r.get('/:arn/hls/:segment', playbackAuthMiddleware(deps), hlsSegment(deps));
 
   // Timed-metadata injection (hub#141): payload appears as #EXT-X-DATERANGE on

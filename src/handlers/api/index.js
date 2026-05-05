@@ -245,6 +245,13 @@ module.exports = (dependencies) => {
   // Admin: lifecycle cleanup (dry-run + nodes/recordings/all). Bearer-auth'd.
   router.use('/admin/cleanup', adminCleanup(dependencies));
 
+  // Admin: quota management endpoints (hub#798)
+  {
+    const { getQuotas, setQuotas } = require('../../api/admin/quotas');
+    router.get('/admin/quotas', getQuotas(dependencies));
+    router.put('/admin/quotas', express.json({ limit: '4kb' }), setQuotas(dependencies));
+  }
+
   // Admin: moderation kick endpoints (hub#142).
   // - DisconnectParticipant (Stages):  DELETE /admin/channels/:arn/participants/:participantId
   // - DisconnectUser (Chat):           DELETE /admin/channels/:arn/chat-users/:userId
