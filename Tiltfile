@@ -19,7 +19,7 @@ if os.getenv('TILT_FORCE', '0') != '1':
 #
 #   Tilt UI    → http://localhost:10380
 #   Admin UI   → http://localhost:3901/admin/        (legacy vanilla pages)
-#   React UI   → http://localhost:5173/ui/           (DEV — Vite HMR, fast iteration)
+#   React UI   → http://localhost:5177/ui/           (DEV — Vite HMR, fast iteration)
 #              → http://localhost:3901/ui/           (PROD-style — served from SFU pod)
 #   SFU API    → http://localhost:3901/api/
 #   ICE-TCP    → localhost:40001 (direct to sfu-0, no TURN)
@@ -138,7 +138,7 @@ k8s_resource('wcli',   resource_deps=['sfu'], labels=['app'])
 
 # ---------------------------------------------------------------------------
 # React SPA dev-server (Vite, HMR). Independent of the cluster — open
-# http://localhost:5173/ui/ for the fast-iteration path. Vite proxies /api
+# http://localhost:5177/ui/ for the fast-iteration path. Vite proxies /api
 # and /admin to localhost:3901, so this depends on sfu-port-forwards being
 # up if you want API calls to work, but the dev-server itself can boot
 # without the cluster (you'll just see fetch errors until the SFU is ready).
@@ -147,7 +147,7 @@ local_resource(
     'ui-dev',
     serve_cmd='cd ui && npm install --no-audit --no-fund && npm run dev',
     serve_dir='.',
-    links=['http://localhost:5173/ui/'],
+    links=['http://localhost:5177/ui/'],
     labels=['app'],
     allow_parallel=True,
 )
