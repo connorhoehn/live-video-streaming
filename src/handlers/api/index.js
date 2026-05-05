@@ -303,7 +303,7 @@ module.exports = (dependencies) => {
     }]);
   });
 
-  // Diagnostic: dump live transport/consumer/producer state
+  // Diagnostic: dump live transport/consumer/producer state (hub#1040)
   router.get('/diag', async (req, res) => {
     const tm = dependencies.transportManager;
     const entries = [];
@@ -311,8 +311,19 @@ module.exports = (dependencies) => {
       const t = info.transport;
       const consumers = [];
       const producers = [];
-      for (const p of (t._producers || t.producersForStats || [])) { producers.push({ id: p.id, kind: p.kind, paused: p.paused }); }
-      for (const c of (t._consumers || t.consumersForStats || [])) { consumers.push({ id: c.id, kind: c.kind, paused: c.paused, producerPaused: c.producerPaused }); }
+
+      // Use appData maps where TransportManager stores producers/consumers (hub#1040)
+      if (t.appData && t.appData.producers) {
+        for (const p of t.appData.producers.values()) {
+          producers.push({ id: p.id, kind: p.kind, paused: p.paused });
+        }
+      }
+      if (t.appData && t.appData.consumers) {
+        for (const c of t.appData.consumers.values()) {
+          consumers.push({ id: c.id, kind: c.kind, paused: c.paused, producerPaused: c.producerPaused });
+        }
+      }
+
       // Try getStats
       let stats = null;
       try { stats = await t.getStats(); } catch (_) {}
@@ -321,8 +332,8 @@ module.exports = (dependencies) => {
         type: info.type,
         iceState: t.iceState,
         dtlsState: t.dtlsState,
-        producerCount: producers.length || (t._producers ? t._producers.size : '?'),
-        consumerCount: consumers.length || (t._consumers ? t._consumers.size : '?'),
+        producerCount: producers.length,
+        consumerCount: consumers.length,
         producers,
         consumers,
         bytesRecv: stats?.[0]?.bytesReceived,
