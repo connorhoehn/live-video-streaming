@@ -35,10 +35,14 @@ kernel boots on every pod when the flag is on; nothing uses it yet.
    ```js
    const { Cluster, HashPlacement } = require('distributed-core');
    module.exports = async function buildKernel(config) {
+     const pubsubType = config.pubsubType || 'memory';
+     const pubsub = pubsubType === 'redis'
+       ? { type: 'redis', url: config.redisUrl }
+       : { type: 'memory' };  // gossip-native, no Redis dependency
      return Cluster.create({
        nodeId: config.nodeId,
        topic: 'live-video:cluster',
-       transport: { type: 'redis', url: config.redisUrl },
+       pubsub,
        registry: { type: 'memory' },         // → wal at phase 4
        placement: new HashPlacement(),       // override the LocalPlacement default
        // failureDetection {1s, 6s, activeProbing} are the upstream defaults
@@ -49,12 +53,14 @@ kernel boots on every pod when the flag is on; nothing uses it yet.
    };
    ```
 
-   The transport, AutoReclaim, and FailureDetector defaults match
-   the spec we converged on with the upstream agent — no overrides
-   needed unless we tune.
-3. **RETIRED.** `src/cluster/pubsub-redis.js` is no longer needed —
-   `transport: { type: 'redis' }` is first-party in the library
-   (upstream §4 `RedisPubSubManager`). Our
+   As of 2026-05-05, PubSub defaults to `memory` (gossip-native).
+   Redis is no longer required for cluster coordination. Set
+   `CLUSTER_PUBSUB=redis` to revert. Redis remains only for
+   app-layer data (ChannelStore, chat, recordings, rate limiter).
+3. **RETIRED.** `src/cluster/pubsub-redis.js` is no longer needed.
+   Cluster PubSub now defaults to `{ type: 'memory' }` (gossip-native
+   fanout via TCP transport). Redis PubSub is available as fallback
+   via `CLUSTER_PUBSUB=redis` but is no longer the default.
    `RedisMeshState.duplicateForPubSub()` from TD-4 stays for
    direct-Redis subscribe paths (chat, taps).
 4. **DONE (`27709e0`).** `src/app.js` boots the kernel after
@@ -246,6 +252,7 @@ restart away:
 | Env var | Default at phase | Controls |
 |---|---|---|
 | `COORDINATION_KERNEL=on` | phase 0 | Whether to boot the kernel at all |
+| `CLUSTER_PUBSUB=memory` | phase 0 | PubSub backend: `memory` (gossip-native) or `redis` |
 | `COORDINATION_MEMBERSHIP=on` | phase 1 | Use cluster for `/api/endpoints` |
 | `COORDINATION_OWNERSHIP=on` | phase 2 | Use router for channel ownership |
 | `COORDINATION_PLACEMENT=hash` | phase 3 | `local` / `hash` / `least-loaded` |
