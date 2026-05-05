@@ -66,7 +66,7 @@ docker_build(
     'live-streaming/tester',
     '.',
     dockerfile='Dockerfile.tester',
-    only=['Dockerfile.tester'],
+    only=['Dockerfile.tester', 'package.json', 'package-lock.json', 'src', 'test'],
 )
 
 docker_build(
