@@ -29,6 +29,7 @@ const UNIT_TESTS = [
   'hls/llhls-utils.test.js',
   'api-srt.test.js',
   'api-metrics.test.js',
+  'api/producers.test.js',
   // Add more as they're made mockable
 ];
 
