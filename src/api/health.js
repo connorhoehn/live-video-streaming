@@ -282,6 +282,22 @@ function createHealthHandler(dependencies) {
         }
       } catch (_) { /* ignore — we already passed liveness */ }
 
+      // Cluster status — exposes peer count and health for operators and
+      // the distributed-core failure detector integration.
+      let clusterStatus = 'unavailable';
+      let clusterPeers = 0;
+      const ca = dependencies.clusterAdapter;
+      if (ca && ca._started) {
+        try {
+          const aliveNodes = ca.getAliveNodes();
+          clusterPeers = Math.max(0, aliveNodes.length - 1);
+          clusterStatus = clusterPeers >= 1 ? 'healthy' : 'degraded';
+        } catch (_) {
+          clusterStatus = 'unavailable';
+          clusterPeers = 0;
+        }
+      }
+
       return res.json({
         nodeId,
         // Existing clients (WebServer.performHealthChecks at line 379, the
@@ -298,6 +314,8 @@ function createHealthHandler(dependencies) {
         transports: transportCounts,
         workers: probe.workers,
         redis: probe.redis || 'skipped',
+        cluster: clusterStatus,
+        peers: clusterPeers,
         ffmpeg,
         capacity: {
           current: connectionCapacity,

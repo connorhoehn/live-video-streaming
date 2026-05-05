@@ -110,8 +110,14 @@ try:
       print(f'    {k[:60]} -> owner={v.get(\"ownerNodeId\",\"?\")}')
   else:
     print('  No source producer entities found in registry')
-  nodes = d.get('nodes',[])
-  print(f'  Cluster nodes: {[n.get(\"nodeId\",\"?\") for n in nodes]}')
+  nodes = [n for n in d.get('nodes',[]) if n.get('type') == 'sfu']
+  resources = [n for n in d.get('nodes',[]) if n.get('type') != 'sfu']
+  print(f'  Cluster nodes: {[n.get(\"id\",\"?\") for n in nodes]}')
+  src_res = [r for r in resources if 'srcproducers' in r.get('id','')]
+  if src_res:
+    print(f'  Source producer resources: {len(src_res)}')
+    for r in src_res[:5]:
+      print(f'    {r[\"id\"][:60]} -> owner={r.get(\"owner\",\"?\")}')
 except Exception as e: print(f'  visualization error: {e}')
 " 2>/dev/null || echo "  (visualization endpoint not available)"
 

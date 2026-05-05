@@ -405,10 +405,19 @@ class Application {
    * Replaces initializeMeshCoordination + registerWithCluster.
    */
   async initializeCluster() {
+    // Filter out self from seed nodes — prevents unnecessary self-connection.
+    // Matches when the seed hostname starts with this node's ID (e.g. sfu-0
+    // filters out "sfu-0.sfu.live-streaming.svc.cluster.local:4101").
+    const nodeId = this.config.nodeId;
+    const seedNodes = (this.config.seedNodes || []).filter(seed => {
+      const host = seed.split(':')[0];
+      return !host.startsWith(nodeId + '.');
+    });
+
     const clusterAdapter = new ClusterAdapter(this.config.nodeId, {
       redisUrl: this.config.redisUrl,
       clusterPort: this.config.clusterPort,
-      seedNodes: this.config.seedNodes,
+      seedNodes,
       failureDetection: this.config.failureDetection,
       registryType: this.config.registryType,
       pubsubType: this.config.pubsubType,
