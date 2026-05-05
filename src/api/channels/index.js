@@ -59,13 +59,9 @@ function makeWhipHandler(deps) {
       }
       const { parsed, dtlsParameters, mediaPlans } = parseOffer(sdp);
       const participantId = req.query.participantId || `whip-${Date.now()}`;
-      const room = deps.roomManager.getRoom(arn) || await deps.roomManager.createRoom({ roomId: arn });
-      if (!room.participants.has(participantId)) {
-        room.participants.set(participantId, {
-          id: participantId, transports: new Map(), producers: new Map(),
-          consumers: new Map(), metadata: { isPiped: false }
-        });
-      }
+      if (!deps.roomManager.getRoom(arn)) await deps.roomManager.createRoom({ roomId: arn });
+      try { await deps.roomManager.joinRoom(arn, participantId, { metadata: { isPiped: false } }); }
+      catch (_) { /* already joined */ }
       const tInfo = await deps.transportManager.createProducerTransport({ roomId: arn, participantId });
       await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
       const producers = [];
@@ -82,8 +78,9 @@ function makeWhipHandler(deps) {
             deps.roomManager.removeProducer(arn, participantId, p.id);
             const r2 = deps.roomManager.getRoom(arn);
             if (r2) {
-              const pt = r2.participants.get(participantId);
-              if (pt && pt.producers.size === 0) deps.roomManager.leaveRoom(participantId).catch(() => {});
+              const pt = r2.participants[participantId];
+              const prodCount = pt ? (pt.producers instanceof Map ? pt.producers.size : Object.keys(pt.producers || {}).length) : 0;
+              if (pt && prodCount === 0) deps.roomManager.leaveRoom(participantId).catch(() => {});
             }
           });
         }
@@ -282,13 +279,13 @@ module.exports = (deps) => {
       const entry = transportManager.transports.get(transportId);
       if (!entry) return res.status(404).type('text/plain').send('transport not found');
       const { participantId } = entry;
-      const room = roomManager.getRoom(arn);
       if (participantId) {
         const room = roomManager.getRoom(arn);
         if (room) {
-          const part = room.participants.get(participantId);
+          const part = room.participants[participantId];
           if (part) {
-            for (const [prodId] of part.producers) {
+            const prodEntries = part.producers instanceof Map ? [...part.producers.keys()] : Object.keys(part.producers || {});
+            for (const prodId of prodEntries) {
               const prod = transportManager.getProducer(prodId);
               if (prod) { try { prod.close(); } catch (_) {} }
             }

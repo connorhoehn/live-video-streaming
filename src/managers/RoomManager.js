@@ -258,9 +258,12 @@ class RoomManager extends EventEmitter {
       throw new Error(`Participant ${participantId} not found in room ${roomId}`);
     }
 
-    const participantProducers = room.producers.get(participantId);
-    participantProducers.add(producerId);
-    participant.producers.add(producerId);
+    if (!room.producers.has(participantId)) {
+      room.producers.set(participantId, new Map());
+    }
+    room.producers.get(participantId).set(producerId, { id: producerId, ...producerInfo });
+    if (!participant.producers) participant.producers = new Map();
+    participant.producers.set(producerId, { id: producerId, ...producerInfo });
 
     log.info(`📤 Producer ${producerId} added to room ${roomId} for participant ${participantId}`);
     this.emit('producerAdded', { roomId, participantId, producerId, ...producerInfo });

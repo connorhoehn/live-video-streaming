@@ -41,16 +41,14 @@ module.exports = (dependencies) => async (req, res) => {
 
     // Register the piped producer in the room so local viewers can discover and consume it
     if (roomId && participantId && roomManager) {
-      let room = roomManager.getRoom(roomId);
-      if (!room) {
-        room = await roomManager.createRoom({
-          roomId: roomId,
-          metadata: { name: roomId }
-        });
+      if (!roomManager.getRoom(roomId)) {
+        await roomManager.createRoom({ roomId, metadata: { name: roomId } });
         log.info(`🏠 [PIPE-PRODUCE] Created room ${roomId}`);
       }
 
-      if (!room.participants.has(participantId)) {
+      const existingRoom = roomManager.getRoom(roomId);
+      const hasParticipant = existingRoom && (participantId in existingRoom.participants);
+      if (!hasParticipant) {
         // Use joinRoom() so that participantToRoom and room.producers/consumers
         // are set up correctly, allowing getRoomProducers() to find piped producers.
         try {

@@ -27,31 +27,28 @@ module.exports = (dependencies) => async (req, res) => {
     // 1. Find and close the pipe producer in the room that was created from this originalProducerId
     const room = roomManager.getRoom(roomId);
     if (room) {
-      const participant = room.participants.get(participantId);
+      const participant = room.participants[participantId];
       if (participant && participant.producers) {
-        // Look through the participant's producers for one matching the originalProducerId
-        for (const [producerId, producerInfo] of participant.producers.entries()) {
+        const prodEntries = participant.producers instanceof Map
+          ? [...participant.producers.entries()]
+          : Object.entries(participant.producers);
+        for (const [producerId, producerInfo] of prodEntries) {
           if (producerInfo.originalProducerId === originalProducerId) {
             log.info(`🧹 [PIPE-CLEANUP] Removing piped producer ${producerId} from participant ${participantId}`);
-            participant.producers.delete(producerId);
-
-            // Also remove from the room-level producers map
-            const roomProducers = room.producers.get(participantId);
-            if (roomProducers) {
-              roomProducers.delete(producerId);
-            }
-
+            roomManager.removeProducer(roomId, participantId, producerId);
             producerClosed = true;
           }
         }
 
-        // If the participant has no more producers and is a piped participant, remove them
-        if (participant.producers.size === 0 &&
-            participant.metadata && participant.metadata.isPiped) {
+        // Re-fetch after mutations to check remaining producers
+        const updated = roomManager.getRoom(roomId);
+        const updatedPart = updated && updated.participants[participantId];
+        const remainingProds = updatedPart
+          ? (updatedPart.producers instanceof Map ? updatedPart.producers.size : Object.keys(updatedPart.producers || {}).length)
+          : 0;
+        if (remainingProds === 0 && participant.metadata && participant.metadata.isPiped) {
           log.info(`🧹 [PIPE-CLEANUP] Removing piped participant ${participantId} from room ${roomId} (no producers left)`);
-          room.participants.delete(participantId);
-          room.producers.delete(participantId);
-          room.consumers.delete(participantId);
+          await roomManager.leaveRoom(participantId).catch(() => {});
           participantRemoved = true;
         }
       }

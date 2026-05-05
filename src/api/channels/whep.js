@@ -14,9 +14,10 @@ const { whepRateLimit } = require('../../middleware/rateLimiter');
 async function findProducerOfKind(deps, arn, kind, source) {
   // Tier 1: check local room producers
   const room = deps.roomManager.getRoom(arn);
-  if (room) {
-    for (const part of room.participants.values()) {
-      for (const p of part.producers.values()) {
+  if (room && room.participants) {
+    for (const part of Object.values(room.participants)) {
+      const prods = part.producers instanceof Map ? part.producers.values() : Object.values(part.producers || {});
+      for (const p of prods) {
         if (p.kind === kind) {
           const pSource = (p.appData && p.appData.source) || p.source;
           if (source && pSource && pSource !== source) continue;

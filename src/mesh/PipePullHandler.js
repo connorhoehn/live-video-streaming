@@ -88,9 +88,9 @@ class PipePullHandler {
       const roomManager = this._roomManager;
       if (roomManager) {
         const room = roomManager.getRoom(channelArn);
-        if (room) {
-          for (const [pid, part] of room.participants) {
-            if (part.producers && part.producers.has(producerId)) {
+        if (room && room.participants) {
+          for (const [pid, part] of Object.entries(room.participants)) {
+            if (part.producers && (part.producers instanceof Map ? part.producers.has(producerId) : producerId in part.producers)) {
               participantId = pid;
               break;
             }

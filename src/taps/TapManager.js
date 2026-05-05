@@ -39,9 +39,10 @@ function findProducersForChannel({ roomManager, meshPipeManager }, arn, kinds) {
   const wanted = new Set(kinds);
   const out = { audio: null, video: null };
   const room = roomManager.getRoom(arn);
-  if (room) {
-    for (const part of room.participants.values()) {
-      for (const p of part.producers.values()) {
+  if (room && room.participants) {
+    for (const part of Object.values(room.participants)) {
+      const prods = part.producers instanceof Map ? part.producers.values() : Object.values(part.producers || {});
+      for (const p of prods) {
         if (wanted.has(p.kind) && !out[p.kind]) out[p.kind] = p.id;
       }
     }

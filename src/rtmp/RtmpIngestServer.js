@@ -136,15 +136,11 @@ class RtmpIngestServer {
     try {
       log.info({ arn }, 'post-publish step 1: ensure room');
       // Ensure channel-as-room exists with a participant entry (mirror WHIP).
-      let room = this.roomManager.getRoom(arn) || await this.roomManager.createRoom({ roomId: arn });
-      if (!room.participants.has(participantId)) {
-        room.participants.set(participantId, {
-          id: participantId,
-          transports: new Map(),
-          producers: new Map(),
-          consumers: new Map(),
-          metadata: { isPiped: false, source: 'rtmp' }
-        });
+      if (!this.roomManager.getRoom(arn)) await this.roomManager.createRoom({ roomId: arn });
+      const existingRoom = this.roomManager.getRoom(arn);
+      if (!existingRoom || !(participantId in existingRoom.participants)) {
+        try { await this.roomManager.joinRoom(arn, participantId, { metadata: { isPiped: false, source: 'rtmp' } }); }
+        catch (_) { /* already joined */ }
       }
 
       log.info('post-publish step 2: create video producer');
@@ -225,9 +221,7 @@ class RtmpIngestServer {
     transport.appData.producers.set(producer.id, producer);
 
     // Register on the room participant so channel-scoped /producers lists it.
-    this.roomManager.getRoom(roomId).participants.get(participantId).producers.set(producer.id, {
-      id: producer.id, kind, isPiped: false
-    });
+    await this.roomManager.addProducerToParticipant(roomId, participantId, producer.id, { kind, isPiped: false });
 
     return { transport, producer, rtpPort: transport.tuple.localPort };
   }
@@ -280,8 +274,7 @@ class RtmpIngestServer {
       } catch (_) {}
     }
     if (ctx.channel && ctx.participantId) {
-      const room = this.roomManager.getRoom(ctx.channel.arn);
-      if (room) room.participants.delete(ctx.participantId);
+      this.roomManager.leaveRoom(ctx.participantId).catch(() => {});
     }
   }
 }

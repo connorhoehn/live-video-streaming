@@ -29,9 +29,10 @@ function pickFreeUdpPort() {
 function findProducersForChannel({ roomManager, meshPipeManager }, arn) {
   const out = { video: null, audio: null };
   const room = roomManager.getRoom(arn);
-  if (room) {
-    for (const part of room.participants.values()) {
-      for (const p of part.producers.values()) {
+  if (room && room.participants) {
+    for (const part of Object.values(room.participants)) {
+      const prods = part.producers instanceof Map ? part.producers.values() : Object.values(part.producers || {});
+      for (const p of prods) {
         if (p.kind === 'video' && !out.video) out.video = p.id;
         if (p.kind === 'audio' && !out.audio) out.audio = p.id;
       }
@@ -50,8 +51,10 @@ function findProducersForChannel({ roomManager, meshPipeManager }, arn) {
 function countProducersForChannel({ roomManager, meshPipeManager }, arn) {
   let n = 0;
   const room = roomManager.getRoom(arn);
-  if (room) {
-    for (const part of room.participants.values()) n += part.producers.size;
+  if (room && room.participants) {
+    for (const part of Object.values(room.participants)) {
+      n += part.producers instanceof Map ? part.producers.size : Object.keys(part.producers || {}).length;
+    }
   }
   if (meshPipeManager) {
     for (const [, info] of meshPipeManager.pipedProducers) {
