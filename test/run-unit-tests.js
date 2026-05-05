@@ -32,6 +32,7 @@ const UNIT_TESTS = [
   'api/producers.test.js',
   'api/rooms.test.js',
   'api/streams.test.js',
+  'api/transports.test.js',
   // Add more as they're made mockable
 ];
 
