@@ -46,6 +46,7 @@ const UNIT_TESTS = [
   'api/qoeStreams.test.js',
   'api/stats/getStats.test.js',
   'api/mesh/mesh.test.js',
+  'api/mesh/produce.test.js',
   // Add more as they're made mockable
 ];
 
