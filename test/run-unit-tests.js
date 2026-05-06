@@ -69,6 +69,7 @@ const UNIT_TESTS = [
   'text-moderator.test.js',
   'agent-participant.test.js',
   'ics-builder.test.js',
+  'event-bus.test.js',
   // Add more as they're made mockable
 ];
 
