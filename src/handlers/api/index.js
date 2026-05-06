@@ -84,6 +84,32 @@ module.exports = (dependencies) => {
     res.json(mappings);
   });
 
+  // Global clip playback URL (hub#1189)
+  router.get('/clips/:clipId/playback', async (req, res) => {
+    try {
+      const { clipId } = req.params;
+      const redis = dependencies.redisMesh && dependencies.redisMesh.client;
+      if (!redis) return res.status(503).json({ error: 'unavailable' });
+      const raw = await redis.get(`clip:${clipId}`);
+      if (!raw) return res.status(404).json({ error: 'not found' });
+      const { arn } = JSON.parse(raw);
+      const clipData = await redis.hGetAll(`clips:${arn}:${clipId}`);
+      if (!clipData || !clipData.storageKey) return res.status(404).json({ error: 'not found' });
+      const { createBackend } = require('../../storage');
+      const backend = dependencies.storageBackend || createBackend({ destination: 'local', outputDir: dependencies.recordingDir || '/tmp/recordings' });
+      let url;
+      if (backend.getDownloadUrl) {
+        url = await backend.getDownloadUrl(clipData.storageKey, { ttlSeconds: 900 });
+      } else {
+        url = `/api/channels/${encodeURIComponent(arn)}/clips/${clipId}/download`;
+      }
+      const expiresAt = new Date(Date.now() + 900 * 1000).toISOString();
+      res.json({ url, expiresAt, clipId, arn });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   // Legacy deprecated endpoints (old signaling-style transport/room/stream routes)
   router.use('/', legacyRouter(dependencies));
 

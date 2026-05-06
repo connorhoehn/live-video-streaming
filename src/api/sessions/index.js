@@ -17,6 +17,7 @@ const { setSpotlight, clearSpotlight } = require('./spotlight');
 const { muteAll } = require('./muteAll');
 const { getTranscript } = require('./transcript');
 const { getRecordingDownloadUrl } = require('./recordingUrl');
+const { getAttendance } = require('./attendance');
 
 module.exports = (deps) => {
   const r = express.Router();
@@ -51,6 +52,7 @@ module.exports = (deps) => {
   r.post('/:id/mute-all', muteAll(deps));
   r.get('/:id/transcript', getTranscript(deps));
   r.get('/:id/recording-download-url', getRecordingDownloadUrl(deps));
+  r.get('/:id/attendance', getAttendance(deps));
 
   return r;
 };

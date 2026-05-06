@@ -677,6 +677,10 @@ module.exports = (deps) => {
   const { rotateKey } = require('./rotateKey');
   r.post('/:arn/rotate-key', express.json({ limit: '4kb' }), rotateKey(deps));
 
+  // Chat config: slow-mode + follower-only (hub#1261)
+  const { setChatConfig } = require('./chatConfig');
+  r.put('/:arn/chat-config', express.json({ limit: '4kb' }), setChatConfig(deps));
+
   // Chat bans API (hub#799) — ban/unban users, list bans
   const { banUser, unbanUser, listBans } = require('./chatBans');
   r.post('/:arn/chat/ban', express.json({ limit: '4kb' }), banUser(deps));

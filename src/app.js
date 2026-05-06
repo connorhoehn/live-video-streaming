@@ -28,6 +28,7 @@ const ScheduledSessionTracker = require('./workers/scheduled-session-tracker');
 const PollService = require('./services/pollService');
 const QAService = require('./services/qaService');
 const RsvpService = require('./services/rsvpService');
+const { RecordingTranscodeWorker } = require('./workers/recording-transcode');
 
 // Config
 const mediaCodecs = require('./config/mediaCodecs');
@@ -359,6 +360,15 @@ class Application {
     this.dependencies.pollService = new PollService({ redisMesh: this.dependencies.redisMesh });
     this.dependencies.qaService = new QAService({ redisMesh: this.dependencies.redisMesh });
     this.dependencies.rsvpService = new RsvpService({ redisMesh: this.dependencies.redisMesh });
+
+    const transcodeEnabled = (process.env.TRANSCODE_ENABLED || 'true') !== 'false';
+    if (transcodeEnabled) {
+      this.dependencies.recordingTranscodeWorker = new RecordingTranscodeWorker({
+        redisMesh: this.dependencies.redisMesh,
+        tempDir: this.dependencies.recordingDir,
+      });
+      this.dependencies.recordingTranscodeWorker.start();
+    }
 
     this.dependencies.roomManager = new RoomManager();
 

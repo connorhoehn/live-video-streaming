@@ -520,6 +520,10 @@ class RecordingManager {
     if (!redis || !redis.connected) return;
     try {
       await redis.client.rPush(`recordings:${arn}`, JSON.stringify(record));
+      // Enqueue for post-recording transcode (hub#1206)
+      if ((process.env.TRANSCODE_ENABLED || 'true') !== 'false') {
+        await redis.client.lPush('recording:transcode:queue', JSON.stringify(record)).catch(() => {});
+      }
     } catch (err) {
       log.error({ arn, err: err.message }, 'persist failed');
     }

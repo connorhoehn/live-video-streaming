@@ -11,6 +11,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { pipeline } = require('stream/promises');
 
 function stripSlashes(s) {
@@ -54,6 +55,18 @@ class LocalBackend {
 
   async delete(key) {
     try { fs.unlinkSync(this._abs(key)); } catch (_) {}
+  }
+
+  // Generate a HMAC-signed download URL valid for ttlSeconds (default 15min).
+  // The URL points to the internal storage download endpoint.
+  async getDownloadUrl(key, { ttlSeconds = 900, baseUrl } = {}) {
+    const expiresAt = Math.floor(Date.now() / 1000) + ttlSeconds;
+    const secret = process.env.JWT_SECRET || process.env.ADMIN_TOKEN || 'dev-secret';
+    const payload = `${key}:${expiresAt}`;
+    const sig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+    const token = `${Buffer.from(payload).toString('base64url')}.${sig}`;
+    const base = baseUrl || process.env.INGEST_ENDPOINT || `http://localhost:${process.env.PORT || 3001}`;
+    return `${base}/api/storage/download?key=${encodeURIComponent(key)}&token=${token}`;
   }
 
   async *list(prefix) {
