@@ -33,6 +33,7 @@ const adminApiKeys = require('../../api/admin/apiKeys');
 const { followRoutes } = require('../../api/users/follow');
 const groupsRouter = require('../../api/groups/index');
 const meBlocksRouter = require('../../api/me/blocks');
+const meNotificationsRouter = require('../../api/me/notifications');
 
 module.exports = (dependencies) => {
   // Sub-routers
@@ -53,6 +54,7 @@ module.exports = (dependencies) => {
   router.use('/users/:id', followRoutes(dependencies));
   router.use('/groups', groupsRouter(dependencies));
   router.use('/me/blocks', meBlocksRouter(dependencies));
+  router.use('/me/notifications', meNotificationsRouter(dependencies));
 
   // Cluster
   router.get('/cluster/snapshot', clusterSnapshot(dependencies));

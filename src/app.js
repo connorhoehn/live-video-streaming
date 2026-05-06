@@ -33,6 +33,9 @@ const { ClipExtractorWorker } = require('./workers/clip-extractor');
 const { EventBus } = require('./events/eventBus');
 const FollowService = require('./services/followService');
 const GroupService = require('./services/groupService');
+const ChatHub = require('./chat/ChatHub');
+const chatWsServer = require('./chat/chatWsServer');
+const notificationWsServer = require('./websocket/notificationWsServer');
 
 // Config
 const mediaCodecs = require('./config/mediaCodecs');
@@ -369,6 +372,7 @@ class Application {
     this.dependencies.rsvpService = new RsvpService({ redisMesh: this.dependencies.redisMesh });
     this.dependencies.followService = new FollowService({ redisMesh: this.dependencies.redisMesh });
     this.dependencies.groupService = new GroupService({ redisMesh: this.dependencies.redisMesh });
+    this.dependencies.chatHub = new ChatHub({ redisMesh: this.dependencies.redisMesh });
 
     const transcodeEnabled = (process.env.TRANSCODE_ENABLED || 'true') !== 'false';
     if (transcodeEnabled) {
@@ -619,6 +623,16 @@ class Application {
       this.dependencies
     );
     this.dependencies.webSocketHandler.initialize();
+
+    // IVS-compatible chat WebSocket + per-user notification WebSocket
+    chatWsServer.attach(this.servers.sfuServer, {
+      chatHub: this.dependencies.chatHub,
+      secret: process.env.JWT_SECRET,
+    });
+    notificationWsServer.attach(this.servers.sfuServer, {
+      redisMesh: this.dependencies.redisMesh,
+      secret: process.env.JWT_SECRET,
+    });
 
     if (this.useDistributedCore) {
       // Every node can serve visualization data — no dedicated coordinator needed
