@@ -94,6 +94,7 @@ const UNIT_TESTS = [
   'api-session-ops.test.js',
   'api-timed-metadata-handler.test.js',
   'push-dispatcher.test.js',
+  'stream-events-hub.test.js',
   // Add more as they're made mockable
 ];
 
