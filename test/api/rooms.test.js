@@ -27,6 +27,7 @@ const assert = require('assert');
 const createRoomHandler = require('../../src/api/rooms/createRoom');
 const getRoomInfoHandler = require('../../src/api/rooms/getRoomInfo');
 const deleteRoomHandler = require('../../src/api/rooms/deleteRoom');
+const joinRoomHandler = require('../../src/api/rooms/joinRoom');
 
 // ── Test doubles ─────────────────────────────────────────────────────────────
 
@@ -492,5 +493,127 @@ describe('DELETE /api/rooms/:roomId (deleteRoom)', () => {
     assert.strictEqual(res._getStatus(), 500);
     const body = res._getBody();
     assert.strictEqual(body.error, 'cleanup failed');
+  });
+});
+
+// ── Tests: joinRoom ──────────────────────────────────────────────────────────
+
+function makeJoinableRoomManager({ room = null, routerId = null } = {}) {
+  return {
+    getRoom: (id) => (room && room.id === id ? room : null),
+    joinRoom: async () => {},
+    getRoomRouterId: () => routerId,
+  };
+}
+
+function makeRouterManager({ router = null } = {}) {
+  return { getRouter: () => router };
+}
+
+describe('POST /api/rooms/:roomId/join (joinRoom)', () => {
+  it('returns 400 when roomId is missing', async () => {
+    const deps = {
+      roomManager: makeJoinableRoomManager(),
+      routerManager: makeRouterManager(),
+      router: null,
+      clusterAdapter: null,
+    };
+    const res = makeRes();
+    await joinRoomHandler(deps)(makeReq({ body: { participantId: 'p1' } }), res);
+    assert.strictEqual(res._getStatus(), 400);
+    assert.ok(res._getBody().error.includes('roomId'));
+  });
+
+  it('returns 400 when participantId is missing', async () => {
+    const deps = {
+      roomManager: makeJoinableRoomManager(),
+      routerManager: makeRouterManager(),
+      router: null,
+      clusterAdapter: null,
+    };
+    const res = makeRes();
+    await joinRoomHandler(deps)(makeReq({ body: { roomId: 'room-1' } }), res);
+    assert.strictEqual(res._getStatus(), 400);
+    assert.ok(res._getBody().error.includes('participantId'));
+  });
+
+  it('returns 307 redirect when clusterAdapter routes to another node', async () => {
+    const clusterAdapter = {
+      roomScope: {
+        isLocal: () => false,
+        route: async () => ({ isLocal: false, nodeId: 'remote-42', address: '10.0.0.2', port: 3002 }),
+      },
+    };
+    const deps = {
+      roomManager: makeJoinableRoomManager(),
+      routerManager: makeRouterManager(),
+      router: null,
+      clusterAdapter,
+    };
+    const res = makeRes();
+    await joinRoomHandler(deps)(makeReq({ body: { roomId: 'room-1', participantId: 'p1' } }), res);
+    assert.strictEqual(res._getStatus(), 307);
+    assert.strictEqual(res._getBody().redirect, true);
+    assert.strictEqual(res._getBody().nodeId, 'remote-42');
+    assert.strictEqual(res._getBody().roomId, 'room-1');
+  });
+
+  it('returns 404 when room not found locally', async () => {
+    const deps = {
+      roomManager: makeJoinableRoomManager({ room: null }),
+      routerManager: makeRouterManager(),
+      router: null,
+      clusterAdapter: null,
+    };
+    const res = makeRes();
+    await joinRoomHandler(deps)(makeReq({ body: { roomId: 'no-room', participantId: 'p1' } }), res);
+    assert.strictEqual(res._getStatus(), 404);
+    assert.strictEqual(res._getBody().error, 'Room not found');
+  });
+
+  it('returns 500 when no router available for room', async () => {
+    const room = makeRoom({ id: 'room-1' });
+    const deps = {
+      roomManager: makeJoinableRoomManager({ room, routerId: 'r1' }),
+      routerManager: makeRouterManager({ router: null }),
+      router: null,
+      clusterAdapter: null,
+    };
+    const res = makeRes();
+    await joinRoomHandler(deps)(makeReq({ body: { roomId: 'room-1', participantId: 'p1' } }), res);
+    assert.strictEqual(res._getStatus(), 500);
+    assert.ok(res._getBody().error.includes('Router not found'));
+  });
+
+  it('returns 200 with routerId and rtpCapabilities on success', async () => {
+    const room = makeRoom({ id: 'room-1' });
+    const mockRouter = { id: 'r1', rtpCapabilities: { codecs: ['VP8'] } };
+    const deps = {
+      roomManager: makeJoinableRoomManager({ room, routerId: 'r1' }),
+      routerManager: makeRouterManager({ router: mockRouter }),
+      router: null,
+      clusterAdapter: null,
+    };
+    const res = makeRes();
+    await joinRoomHandler(deps)(makeReq({ body: { roomId: 'room-1', participantId: 'p1', metadata: { name: 'Alice' } } }), res);
+    assert.strictEqual(res._getStatus(), 200);
+    assert.strictEqual(res._getBody().roomId, 'room-1');
+    assert.strictEqual(res._getBody().routerId, 'r1');
+    assert.deepStrictEqual(res._getBody().rtpCapabilities, { codecs: ['VP8'] });
+  });
+
+  it('falls back to dep.router when routerManager.getRouter returns null', async () => {
+    const room = makeRoom({ id: 'room-1' });
+    const fallback = { id: 'fb-r', rtpCapabilities: { codecs: ['H264'] } };
+    const deps = {
+      roomManager: makeJoinableRoomManager({ room, routerId: null }),
+      routerManager: makeRouterManager({ router: null }),
+      router: fallback,
+      clusterAdapter: null,
+    };
+    const res = makeRes();
+    await joinRoomHandler(deps)(makeReq({ body: { roomId: 'room-1', participantId: 'p1' } }), res);
+    assert.strictEqual(res._getStatus(), 200);
+    assert.deepStrictEqual(res._getBody().rtpCapabilities, { codecs: ['H264'] });
   });
 });

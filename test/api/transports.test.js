@@ -21,6 +21,8 @@
 const { describe, it } = require('node:test');
 const assert = require('assert');
 const createProducerTransportHandler = require('../../src/api/transports/createProducerTransport');
+const createConsumerTransportHandler = require('../../src/api/transports/createConsumerTransport');
+const consumeHandler = require('../../src/api/transports/consume');
 
 // ── Test doubles ─────────────────────────────────────────────────────────────
 
@@ -383,5 +385,181 @@ describe('POST /api/transports/connect', () => {
     assert.strictEqual(res._getStatus(), 500);
     const body = res._getBody();
     assert.strictEqual(body.error, 'DTLS handshake failed');
+  });
+});
+
+// ── POST /api/transports/consumer ────────────────────────────────────────────
+
+function makeConsumerTransportManager({ shouldFail = false, transportData = null } = {}) {
+  const data = transportData || {
+    id: 'ctransport-1',
+    iceParameters: { usernameFragment: 'u1', password: 'p1' },
+    iceCandidates: [{ ip: '10.0.0.1', port: 5001, protocol: 'udp' }],
+    dtlsParameters: { role: 'auto', fingerprints: [{ algorithm: 'sha-256', value: 'AB' }] },
+  };
+  return {
+    createConsumerTransport: async () => {
+      if (shouldFail) throw new Error('consumer transport failed');
+      return data;
+    },
+  };
+}
+
+describe('POST /api/transports/consumer (createConsumerTransport)', () => {
+  it('creates transport and returns shape without room context', async () => {
+    const deps = { transportManager: makeConsumerTransportManager(), roomManager: makeRoomManager() };
+    const res = makeRes();
+    await createConsumerTransportHandler(deps)({ method: 'POST', body: {} }, res);
+    assert.strictEqual(res._getStatus(), 200);
+    assert.strictEqual(res._getBody().id, 'ctransport-1');
+    assert.ok(res._getBody().iceParameters);
+    assert.ok(res._getBody().dtlsParameters);
+  });
+
+  it('tracks transport via addTransportToParticipant when roomId+participantId provided', async () => {
+    const calls = [];
+    const rm = makeRoomManager({
+      rooms: { 'room-1': { id: 'room-1' } },
+      participants: { 'room-1:p1': { id: 'p1' } },
+      addTransportCalls: calls,
+    });
+    const deps = { transportManager: makeConsumerTransportManager(), roomManager: rm };
+    const res = makeRes();
+    await createConsumerTransportHandler(deps)({ method: 'POST', body: { roomId: 'room-1', participantId: 'p1' } }, res);
+    assert.strictEqual(res._getStatus(), 200);
+    assert.strictEqual(calls.length, 1);
+    assert.strictEqual(calls[0].transportId, 'ctransport-1');
+    assert.strictEqual(calls[0].type, 'consumer');
+  });
+
+  it('returns 404 when room not found', async () => {
+    const deps = { transportManager: makeConsumerTransportManager(), roomManager: makeRoomManager({ rooms: {} }) };
+    const res = makeRes();
+    await createConsumerTransportHandler(deps)({ method: 'POST', body: { roomId: 'no-room', participantId: 'p1' } }, res);
+    assert.strictEqual(res._getStatus(), 404);
+    assert.strictEqual(res._getBody().error, 'Room not found');
+  });
+
+  it('returns 404 when participant not in room', async () => {
+    const deps = {
+      transportManager: makeConsumerTransportManager(),
+      roomManager: makeRoomManager({ rooms: { 'room-1': { id: 'room-1' } }, participants: {} }),
+    };
+    const res = makeRes();
+    await createConsumerTransportHandler(deps)({ method: 'POST', body: { roomId: 'room-1', participantId: 'nobody' } }, res);
+    assert.strictEqual(res._getStatus(), 404);
+    assert.strictEqual(res._getBody().error, 'Participant not found in room');
+  });
+
+  it('returns 500 on createConsumerTransport failure', async () => {
+    const deps = { transportManager: makeConsumerTransportManager({ shouldFail: true }), roomManager: makeRoomManager() };
+    const res = makeRes();
+    await createConsumerTransportHandler(deps)({ method: 'POST', body: {} }, res);
+    assert.strictEqual(res._getStatus(), 500);
+    assert.strictEqual(res._getBody().error, 'consumer transport failed');
+  });
+});
+
+// ── POST /api/transports/consume ─────────────────────────────────────────────
+
+function makeConsumeTransportManager({ producer = null, pipeConsumer = null, consumer = null, consumerError = null } = {}) {
+  const defaultConsumer = consumer || { id: 'c-1', kind: 'video', rtpParameters: {}, type: 'simple', producerPaused: false };
+  return {
+    getProducerById: async (id) => (producer && producer.id === id ? producer : null),
+    getPipeConsumerByOriginalProducerId: async () => pipeConsumer,
+    createConsumer: async () => {
+      if (consumerError) throw consumerError;
+      return defaultConsumer;
+    },
+  };
+}
+
+function makeConsumeRouter({ canConsumeResult = true } = {}) {
+  return { canConsume: () => canConsumeResult };
+}
+
+describe('POST /api/transports/consume (consume)', () => {
+  it('returns 400 when producerId is missing', async () => {
+    const deps = { transportManager: makeConsumeTransportManager(), router: makeConsumeRouter(), roomManager: makeRoomManager() };
+    const res = makeRes();
+    await consumeHandler(deps)({ body: { rtpCapabilities: { codecs: [] } } }, res);
+    assert.strictEqual(res._getStatus(), 400);
+    assert.ok(res._getBody().error.includes('Missing'));
+  });
+
+  it('returns 400 when rtpCapabilities is missing', async () => {
+    const deps = { transportManager: makeConsumeTransportManager(), router: makeConsumeRouter(), roomManager: makeRoomManager() };
+    const res = makeRes();
+    await consumeHandler(deps)({ body: { producerId: 'p-1' } }, res);
+    assert.strictEqual(res._getStatus(), 400);
+  });
+
+  it('returns 404 when producer not found locally and no pipe consumer', async () => {
+    const deps = { transportManager: makeConsumeTransportManager({ producer: null, pipeConsumer: null }), router: makeConsumeRouter(), roomManager: makeRoomManager() };
+    const res = makeRes();
+    await consumeHandler(deps)({ body: { producerId: 'p-1', rtpCapabilities: { codecs: [] } } }, res);
+    assert.strictEqual(res._getStatus(), 404);
+    assert.ok(res._getBody().error.includes('not found'));
+  });
+
+  it('returns 400 when canConsume returns false', async () => {
+    const producer = { id: 'p-1', kind: 'video' };
+    const deps = { transportManager: makeConsumeTransportManager({ producer }), router: makeConsumeRouter({ canConsumeResult: false }), roomManager: makeRoomManager() };
+    const res = makeRes();
+    await consumeHandler(deps)({ body: { producerId: 'p-1', rtpCapabilities: { codecs: [] } } }, res);
+    assert.strictEqual(res._getStatus(), 400);
+    assert.ok(res._getBody().error.includes('Cannot consume'));
+  });
+
+  it('returns 200 with consumer shape on success', async () => {
+    const producer = { id: 'p-1', kind: 'video' };
+    const consumer = { id: 'c-1', kind: 'video', rtpParameters: { codecs: [] }, type: 'simple', producerPaused: false };
+    const deps = { transportManager: makeConsumeTransportManager({ producer, consumer }), router: makeConsumeRouter(), roomManager: makeRoomManager() };
+    const res = makeRes();
+    await consumeHandler(deps)({ body: { transportId: 't-1', producerId: 'p-1', rtpCapabilities: { codecs: [] } } }, res);
+    assert.strictEqual(res._getStatus(), 200);
+    assert.strictEqual(res._getBody().id, 'c-1');
+    assert.strictEqual(res._getBody().producerId, 'p-1');
+    assert.strictEqual(res._getBody().kind, 'video');
+  });
+
+  it('resolves via pipe consumer when direct producer not found', async () => {
+    const mirroredProducer = { id: 'p-mirrored', kind: 'video' };
+    const consumer = { id: 'c-2', kind: 'video', rtpParameters: {}, type: 'simple', producerPaused: false };
+    const tm = {
+      getProducerById: async (id) => (id === 'p-mirrored' ? mirroredProducer : null),
+      getPipeConsumerByOriginalProducerId: async () => ({ producerId: 'p-mirrored' }),
+      createConsumer: async () => consumer,
+    };
+    const deps = { transportManager: tm, router: makeConsumeRouter(), roomManager: makeRoomManager() };
+    const res = makeRes();
+    await consumeHandler(deps)({ body: { producerId: 'p-original', rtpCapabilities: { codecs: [] } } }, res);
+    assert.strictEqual(res._getStatus(), 200);
+    assert.strictEqual(res._getBody().producerId, 'p-mirrored');
+  });
+
+  it('calls addConsumerToParticipant when room+participant provided', async () => {
+    const producer = { id: 'p-1', kind: 'video' };
+    const consumer = { id: 'c-1', kind: 'video', rtpParameters: {}, type: 'simple', producerPaused: false };
+    let addCall = null;
+    const rm = {
+      getRoom: (id) => (id === 'room-1' ? { id: 'room-1' } : null),
+      addConsumerToParticipant: async (roomId, participantId, consumerId, info) => { addCall = { roomId, participantId, consumerId }; },
+    };
+    const deps = { transportManager: makeConsumeTransportManager({ producer, consumer }), router: makeConsumeRouter(), roomManager: rm };
+    const res = makeRes();
+    await consumeHandler(deps)({ body: { producerId: 'p-1', rtpCapabilities: { codecs: [] }, roomId: 'room-1', participantId: 'u1' } }, res);
+    assert.strictEqual(res._getStatus(), 200);
+    assert.ok(addCall, 'addConsumerToParticipant should be called');
+    assert.strictEqual(addCall.consumerId, 'c-1');
+  });
+
+  it('returns 500 on createConsumer error', async () => {
+    const producer = { id: 'p-1', kind: 'video' };
+    const deps = { transportManager: makeConsumeTransportManager({ producer, consumerError: new Error('codec mismatch') }), router: makeConsumeRouter(), roomManager: makeRoomManager() };
+    const res = makeRes();
+    await consumeHandler(deps)({ body: { producerId: 'p-1', rtpCapabilities: { codecs: [] } } }, res);
+    assert.strictEqual(res._getStatus(), 500);
+    assert.strictEqual(res._getBody().error, 'codec mismatch');
   });
 });
