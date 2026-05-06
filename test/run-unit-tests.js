@@ -42,6 +42,8 @@ const UNIT_TESTS = [
   'api/channels/chatBans.test.js',
   'api/channels/whip.test.js',
   'api/channels/whep.test.js',
+  'api/producers/producers.test.js',
+  'api/health.test.js',
   'api/streams/getStreams.test.js',
   'api/streams/createStream.test.js',
   'api/cluster/snapshot.test.js',
