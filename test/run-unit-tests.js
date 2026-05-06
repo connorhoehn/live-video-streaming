@@ -64,6 +64,7 @@ const UNIT_TESTS = [
   'services-series-audit-geo.test.js',
   'services-scheduled-email-chapters.test.js',
   'workers-push-pool-mod.test.js',
+  'api-search-qoe.test.js',
   // Add more as they're made mockable
 ];
 
