@@ -39,6 +39,7 @@ const UNIT_TESTS = [
   'api/channels/chatTokens.test.js',
   'api/channels/timedMetadata.test.js',
   'api/channels/participantTokens.test.js',
+  'api/streams/getStreams.test.js',
   // Add more as they're made mockable
 ];
 
