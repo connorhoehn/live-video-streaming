@@ -25,6 +25,9 @@ const LobbyStore = require('./services/lobbyStore');
 const PoolService = require('./services/poolService');
 const PoolReplenishWorker = require('./workers/pool-replenish');
 const ScheduledSessionTracker = require('./workers/scheduled-session-tracker');
+const PollService = require('./services/pollService');
+const QAService = require('./services/qaService');
+const RsvpService = require('./services/rsvpService');
 
 // Config
 const mediaCodecs = require('./config/mediaCodecs');
@@ -352,6 +355,10 @@ class Application {
       redisMesh: this.dependencies.redisMesh,
     });
     this.dependencies.scheduledSessionTracker.start();
+
+    this.dependencies.pollService = new PollService({ redisMesh: this.dependencies.redisMesh });
+    this.dependencies.qaService = new QAService({ redisMesh: this.dependencies.redisMesh });
+    this.dependencies.rsvpService = new RsvpService({ redisMesh: this.dependencies.redisMesh });
 
     this.dependencies.roomManager = new RoomManager();
 

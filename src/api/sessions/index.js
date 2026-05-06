@@ -9,6 +9,10 @@ const { goLive } = require('./goLive');
 const { postReaction } = require('./reactions');
 const { getViewers } = require('./viewers');
 const { bounceUser } = require('./bounce');
+const { createPoll, listPolls, castVote, closePoll } = require('./polls');
+const { submitQuestion, listQuestions, updateQuestionStatus } = require('./qa');
+const { toggleCaptions, ingestCaption } = require('./captions');
+const { upsertRsvp, deleteRsvp, listRsvps } = require('./rsvp');
 
 module.exports = (deps) => {
   const r = express.Router();
@@ -26,6 +30,18 @@ module.exports = (deps) => {
   r.get('/:id/lobby', getLobby(deps));
   r.post('/:id/lobby/:userId/approve', approveLobby(deps));
   r.post('/:id/lobby/:userId/deny', denyLobby(deps));
+  r.post('/:id/polls', createPoll(deps));
+  r.get('/:id/polls', listPolls(deps));
+  r.post('/:id/polls/:pollId/votes', castVote(deps));
+  r.post('/:id/polls/:pollId/close', closePoll(deps));
+  r.post('/:id/questions', submitQuestion(deps));
+  r.get('/:id/questions', listQuestions(deps));
+  r.post('/:id/questions/:qid/status', updateQuestionStatus(deps));
+  r.post('/:id/captions/toggle', toggleCaptions(deps));
+  r.post('/:id/captions', ingestCaption(deps));
+  r.post('/:id/rsvp', upsertRsvp(deps));
+  r.delete('/:id/rsvp', deleteRsvp(deps));
+  r.get('/:id/rsvps', listRsvps(deps));
 
   return r;
 };

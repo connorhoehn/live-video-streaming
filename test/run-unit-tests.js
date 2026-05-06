@@ -42,6 +42,7 @@ const UNIT_TESTS = [
   'pool-service.test.js',
   'sessions-lobby.test.js',
   'sessions-go-live.test.js',
+  'sessions-polls-qa-rsvp.test.js',
   // Add more as they're made mockable
 ];
 
