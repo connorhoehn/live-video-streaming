@@ -45,6 +45,9 @@ const UNIT_TESTS = [
   'sessions-polls-qa-rsvp.test.js',
   'services-new.test.js',
   'api-me-new.test.js',
+  'api-admin-apikeys.test.js',
+  'api-chat-pinning.test.js',
+  'api-uploads.test.js',
   // Add more as they're made mockable
 ];
 
