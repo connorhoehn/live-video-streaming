@@ -6,9 +6,8 @@ const fs = require('fs');
  * Create a clip from a time range
  */
 const createClip = (deps) => async (req, res) => {
-  let arn;
   try {
-    arn = decodeURIComponent(req.params.arn);
+    const arn = decodeURIComponent(req.params.arn);
     const { startTime, endTime, name } = req.body || {};
 
     if (!startTime || !endTime) {

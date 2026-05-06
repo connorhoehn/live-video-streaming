@@ -12,17 +12,6 @@ const MAX_ATTEMPTS = 5;
 const WORKER_TICK_MS = 2000;
 const POST_TIMEOUT_MS = 4000;
 const WEBHOOK_FORMAT = (process.env.WEBHOOK_FORMAT || 'native').toLowerCase();
-const DLQ_KEY = 'webhook:dlq';
-const DLQ_CAP = 1000;
-
-function webhookSecret() {
-  return process.env.WEBHOOK_SECRET || process.env.ADMIN_TOKEN || 'dev-secret';
-}
-
-function signPayload(body) {
-  const sig = crypto.createHmac('sha256', webhookSecret()).update(body).digest('hex');
-  return `sha256=${sig}`;
-}
 
 function retryKey(arn) { return `webhook:retry:${arn}`; }
 
@@ -96,11 +85,7 @@ class WebhookDispatcher {
         path: u.pathname + u.search,
         method: 'POST',
         timeout: POST_TIMEOUT_MS,
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(body),
-          'X-LVS-Signature': signPayload(body)
-        }
+        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
       }, body);
       log.info({ eventType: event.type, channelArn, attempt }, 'delivered');
     } catch (err) {
@@ -112,13 +97,7 @@ class WebhookDispatcher {
   async _enqueueRetry(channelArn, url, event, attempt) {
     if (!this.connected) return;
     if (attempt >= MAX_ATTEMPTS) {
-      log.error({ eventType: event.type, channelArn, attempts: attempt }, 'giving up after max attempts — sending to DLQ');
-      if (this.connected) {
-        const dlqItem = JSON.stringify({ url, event, channelArn, attempts: attempt, failedAt: new Date().toISOString() });
-        this.client.lPush(DLQ_KEY, dlqItem)
-          .then(() => this.client.lTrim(DLQ_KEY, 0, DLQ_CAP - 1))
-          .catch(() => {});
-      }
+      log.error({ eventType: event.type, channelArn, attempts: attempt }, 'giving up after max attempts');
       return;
     }
     const nextAttempt = attempt + 1;

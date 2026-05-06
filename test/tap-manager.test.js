@@ -164,14 +164,14 @@ async function testCreateRtpTap() {
   const channelStore = mockChannelStore();
   const roomManager = mockRoomManager({
     'arn:test': {
-      participants: {
-        part1: {
+      participants: new Map([
+        ['part1', {
           producers: new Map([
             ['prod_audio', { id: 'prod_audio', kind: 'audio' }],
             ['prod_video', { id: 'prod_video', kind: 'video' }]
           ])
-        }
-      }
+        }]
+      ])
     }
   });
   const meshPipeManager = mockMeshPipeManager([]);
@@ -220,13 +220,13 @@ async function testCreateWebhookPcmTap() {
   const channelStore = mockChannelStore();
   const roomManager = mockRoomManager({
     'arn:pcm': {
-      participants: {
-        part1: {
+      participants: new Map([
+        ['part1', {
           producers: new Map([
             ['prod_audio', { id: 'prod_audio', kind: 'audio' }]
           ])
-        }
-      }
+        }]
+      ])
     }
   });
   const meshPipeManager = mockMeshPipeManager([]);
@@ -269,13 +269,13 @@ async function testCreateWhipTap() {
   const channelStore = mockChannelStore();
   const roomManager = mockRoomManager({
     'arn:whip': {
-      participants: {
-        part1: {
+      participants: new Map([
+        ['part1', {
           producers: new Map([
             ['prod_audio', { id: 'prod_audio', kind: 'audio' }]
           ])
-        }
-      }
+        }]
+      ])
     }
   });
   const meshPipeManager = mockMeshPipeManager([]);
@@ -311,13 +311,13 @@ async function testDeleteTapCleanup() {
   const channelStore = mockChannelStore();
   const roomManager = mockRoomManager({
     'arn:del': {
-      participants: {
-        part1: {
+      participants: new Map([
+        ['part1', {
           producers: new Map([
             ['prod_audio', { id: 'prod_audio', kind: 'audio' }]
           ])
-        }
-      }
+        }]
+      ])
     }
   });
   const meshPipeManager = mockMeshPipeManager([]);
@@ -370,22 +370,22 @@ async function testListTaps() {
   const channelStore = mockChannelStore();
   const roomManager = mockRoomManager({
     'arn:a': {
-      participants: {
-        part1: {
+      participants: new Map([
+        ['part1', {
           producers: new Map([
             ['prod_audio', { id: 'prod_audio', kind: 'audio' }]
           ])
-        }
-      }
+        }]
+      ])
     },
     'arn:b': {
-      participants: {
-        part1: {
+      participants: new Map([
+        ['part1', {
           producers: new Map([
             ['prod_video', { id: 'prod_video', kind: 'video' }]
           ])
-        }
-      }
+        }]
+      ])
     }
   });
   const meshPipeManager = mockMeshPipeManager([]);
@@ -428,7 +428,7 @@ async function testNoProducersError() {
   const channelStore = mockChannelStore();
   // Empty room — no producers
   const roomManager = mockRoomManager({
-    'arn:empty': { participants: {} }
+    'arn:empty': { participants: new Map() }
   });
   const meshPipeManager = mockMeshPipeManager([]);
   const redisMesh = mockRedisMesh();
@@ -463,13 +463,13 @@ async function testRedisPersistAndRestore() {
   const channelStore = mockChannelStore();
   const roomManager = mockRoomManager({
     'arn:persist': {
-      participants: {
-        part1: {
+      participants: new Map([
+        ['part1', {
           producers: new Map([
             ['prod_audio', { id: 'prod_audio', kind: 'audio' }]
           ])
-        }
-      }
+        }]
+      ])
     }
   });
   const meshPipeManager = mockMeshPipeManager([]);
@@ -517,7 +517,7 @@ async function testFindProducersForChannelMeshPipe() {
   const channelStore = mockChannelStore();
   // No local producers
   const roomManager = mockRoomManager({
-    'arn:mesh': { participants: {} }
+    'arn:mesh': { participants: new Map() }
   });
   // But we have piped producers from remote node
   const meshPipeManager = mockMeshPipeManager([

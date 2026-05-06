@@ -4,9 +4,10 @@
  * Builds a `Cluster` facade per the canonical
  * `examples/cluster-facade/run.ts` shape, with our project-specific defaults:
  *
- *   - pubsub: gossip-native 'memory' by default (no external dependency).
- *     Set CLUSTER_PUBSUB=redis to use Redis as the PubSub fabric instead
- *     (fallback during migration).
+ *   - pubsub: Redis (we have `redis@^5` as a hard dep already; matches our
+ *     existing single-Redis backplane for chat, recordings, and channel
+ *     metadata). The `pubsub` field is the cross-node PubSub fabric
+ *     (renamed from `transport` in distributed-core v0.4.0).
  *   - registry: in-memory at phase 0 (swap to WAL at phase 4 per
  *     `04-migration-phases.md`)
  *   - placement: HashPlacement (deterministic; consistent across pods)
@@ -21,8 +22,7 @@
  *
  * Reads:
  *   - config.nodeId        (required)  pod identity (process.env.NODE_ID)
- *   - config.redisUrl      (optional)  only used when pubsubType='redis'
- *   - config.pubsubType    (optional)  'memory' (default, gossip-native) or 'redis'
+ *   - config.redisUrl      (required)  same URL the rest of the app uses
  *   - config.metricsRegistry  (opt)    PromMetricsRegistry adapter from
  *                                      `src/cluster/metrics-prom.js`
  *   - config.logger        (optional)  pino-shaped logger; defaults to console
@@ -69,20 +69,14 @@ async function buildKernel(config) {
   if (!config.nodeId) {
     throw new Error('buildKernel: config.nodeId is required');
   }
-
-  const pubsubType = config.pubsubType || 'memory';
-  if (pubsubType === 'redis' && !config.redisUrl) {
-    throw new Error('buildKernel: config.redisUrl is required when pubsubType is redis');
+  if (!config.redisUrl) {
+    throw new Error('buildKernel: config.redisUrl is required');
   }
-
-  const pubsubConfig = pubsubType === 'redis'
-    ? { type: 'redis', url: config.redisUrl }
-    : { type: 'memory' };
 
   return Cluster.create({
     nodeId: config.nodeId,
     topic: config.topic || DEFAULT_TOPIC,
-    pubsub: pubsubConfig,
+    pubsub: { type: 'redis', url: config.redisUrl },
     registry: { type: 'memory' },               // phase-4 will flip to 'wal'
     placement: HashPlacement ? new HashPlacement() : undefined,
     metrics: config.metricsRegistry,            // optional — PromMetricsRegistry adapter

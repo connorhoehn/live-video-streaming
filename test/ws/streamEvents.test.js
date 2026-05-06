@@ -28,7 +28,7 @@ function makeMockSocket() {
   };
 }
 
-function makeFaultySocket() {
+function makeFaultySock et() {
   return {
     emit() {
       throw new Error('Socket disconnected');

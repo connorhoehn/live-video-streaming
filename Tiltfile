@@ -9,7 +9,7 @@ allow_k8s_contexts('colima')
 # runs tilt up in another project that happens to share the colima context, and
 # Tilt silently rewrites the image tags.
 if os.getenv('TILT_FORCE', '0') != '1':
-    result = str(local('kubectl get statefulset sfu -n live-streaming -o jsonpath="{.metadata.labels.managed-by}" 2>/dev/null || echo ""', quiet=True, echo_off=True)).strip()
+    result = local('kubectl get statefulset sfu -n live-streaming -o jsonpath="{.metadata.labels.managed-by}" 2>/dev/null || echo ""', quiet=True, echo_off=True)
     if result and result != 'tilt':
         fail('SFU statefulset exists in live-streaming namespace but is not managed by Tilt (found managed-by=' + result + '). ' +
              'If you want Tilt to take over, delete the existing deployment or set TILT_FORCE=1.')
@@ -19,7 +19,7 @@ if os.getenv('TILT_FORCE', '0') != '1':
 #
 #   Tilt UI    → http://localhost:10380
 #   Admin UI   → http://localhost:3901/admin/        (legacy vanilla pages)
-#   React UI   → http://localhost:5177/ui/           (DEV — Vite HMR, fast iteration)
+#   React UI   → http://localhost:5173/ui/           (DEV — Vite HMR, fast iteration)
 #              → http://localhost:3901/ui/           (PROD-style — served from SFU pod)
 #   SFU API    → http://localhost:3901/api/
 #   ICE-TCP    → localhost:40001 (direct to sfu-0, no TURN)
@@ -29,7 +29,7 @@ if os.getenv('TILT_FORCE', '0') != '1':
 #   Redis      → localhost:6377
 #
 # React SPA (ui/) — two modes:
-#   1. Dev: `ui-dev` local_resource runs `npm run dev` at :5177. Vite proxies
+#   1. Dev: `ui-dev` local_resource runs `npm run dev` at :5173. Vite proxies
 #      /api and /admin to localhost:3901 so the SPA talks to the real SFU pod.
 #      HMR works for .tsx/.ts edits — no Docker rebuild.
 #   2. Prod-style: the Dockerfile's ui-build stage runs `npm run build` and
@@ -39,26 +39,33 @@ if os.getenv('TILT_FORCE', '0') != '1':
 update_settings(max_parallel_updates=4)
 
 # ---------------------------------------------------------------------------
-# Image builds — live_update syncs src/, scripts/, public/ into running pods
-# then sends SIGHUP to the dev-entrypoint wrapper which restarts node. This
-# gives ~2-3s reload on code changes without a full Docker rebuild. Dockerfile
-# or package.json changes still trigger a full image build.
+# Image builds — live_update syncs src/ and public/ into running pods. On
+# code change, Tilt copies the file then restarts the container so Node
+# re-evaluates the require cache. Dockerfile / package.json changes fall back
+# to a full image rebuild.
 # ---------------------------------------------------------------------------
 docker_build(
     'live-streaming/sfu',
     '.',
     dockerfile='Dockerfile',
-    ignore=['node_modules', '.git', '*.log', 'k8s', '.claude', 'test',
+    # NOTE: 'ui' is intentionally NOT ignored — the Dockerfile's ui-build
+    # stage needs ui/package*.json + ui/src to produce dist/. We do skip
+    # ui/node_modules and ui/dist so a local `npm install` or stale build
+    # output doesn't bloat the build context.
+    ignore=['node_modules', '.git', '*.log', 'k8s', '.claude',
             'ui/node_modules', 'ui/dist'],
-    entrypoint=['/app/hack/dev-entrypoint.sh'],
+    # NOTE: restart_container() was deprecated for k8s resources in Tilt
+    # 0.27+. We dropped it in favor of full image rebuild on Dockerfile/
+    # package*.json changes (handled by fall_back_on) plus naive sync for
+    # src/ + public/ changes. The synced files require an in-process
+    # SIGHUP/restart to take effect — we restart pods manually via
+    # `kubectl rollout restart statefulset/sfu -n live-streaming` when
+    # we want code changes to apply without a full rebuild. Future:
+    # adopt the restart_process extension if we want hot reload again.
     live_update=[
-        fall_back_on(['Dockerfile', 'package.json', 'package-lock.json',
-                      'ui/package.json', 'ui/package-lock.json']),
+        fall_back_on(['Dockerfile', 'package.json', 'package-lock.json']),
         sync('./src', '/app/src'),
-        sync('./scripts', '/app/scripts'),
         sync('./public', '/app/public'),
-        sync('./hack/dev-entrypoint.sh', '/app/hack/dev-entrypoint.sh'),
-        run('kill -HUP 1', trigger=['./src', './scripts', './hack']),
     ],
 )
 
@@ -66,7 +73,7 @@ docker_build(
     'live-streaming/tester',
     '.',
     dockerfile='Dockerfile.tester',
-    only=['Dockerfile.tester', 'package.json', 'package-lock.json', 'src', 'test'],
+    only=['Dockerfile.tester'],
 )
 
 docker_build(
@@ -99,11 +106,11 @@ k8s_yaml([
     'k8s/wcli.yaml',
     'k8s/prometheus.yaml',
     'k8s/grafana.yaml',
+    # cert-manager.yaml is NOT here — it's a one-off install via the
+    # install-cert-manager local_resource below.
+    'k8s/cert-issuer.yaml',
+    'k8s/ingress.yaml',
 ])
-
-# cert-manager resources applied separately (only if CRDs are present)
-if str(local('kubectl get crd certificates.cert-manager.io 2>/dev/null && echo "yes" || echo "no"', quiet=True, echo_off=True)).strip() == 'yes':
-    k8s_yaml(['k8s/cert-issuer.yaml', 'k8s/ingress.yaml'])
 
 # ---------------------------------------------------------------------------
 # Infra port-forwards
@@ -130,7 +137,7 @@ k8s_resource('wcli',   resource_deps=['sfu'], labels=['app'])
 
 # ---------------------------------------------------------------------------
 # React SPA dev-server (Vite, HMR). Independent of the cluster — open
-# http://localhost:5177/ui/ for the fast-iteration path. Vite proxies /api
+# http://localhost:5173/ui/ for the fast-iteration path. Vite proxies /api
 # and /admin to localhost:3901, so this depends on sfu-port-forwards being
 # up if you want API calls to work, but the dev-server itself can boot
 # without the cluster (you'll just see fetch errors until the SFU is ready).
@@ -139,7 +146,7 @@ local_resource(
     'ui-dev',
     serve_cmd='cd ui && npm install --no-audit --no-fund && npm run dev',
     serve_dir='.',
-    links=['http://localhost:5177/ui/'],
+    links=['http://localhost:5173/ui/'],
     labels=['app'],
     allow_parallel=True,
 )

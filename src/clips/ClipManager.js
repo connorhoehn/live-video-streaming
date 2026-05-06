@@ -152,11 +152,6 @@ class ClipManager {
 
       await this.redis.hSet(`clips:${arn}:${clipId}`, clip);
       await this.redis.sAdd(`clips-index:${arn}`, clipId);
-      // Global lookup and user index
-      await this.redis.set(`clip:${clipId}`, JSON.stringify({ arn }));
-      if (options && options.userId) {
-        await this.redis.zAdd(`clips:user:${options.userId}`, { score: Date.now(), value: clipId });
-      }
 
       log.info({ clipId, arn, source, durationMs }, 'clip created');
 

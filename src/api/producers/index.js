@@ -1,23 +1,20 @@
 // Get all producers endpoint
 const log = require('../../log').child({ subsystem: 'api-producers' });
 
-function entries(mapOrObj) {
-  if (mapOrObj instanceof Map) return mapOrObj.entries();
-  if (mapOrObj && typeof mapOrObj === 'object') return Object.entries(mapOrObj);
-  return [][Symbol.iterator]();
-}
-
 module.exports = (dependencies) => async (req, res) => {
   try {
     const { roomManager, nodeId } = dependencies;
-
+    
     const allProducers = [];
-
+    
+    // Get all rooms
     const rooms = roomManager.getAllRooms();
-
+    
+    // Iterate through all rooms and participants to collect producers
     for (const [roomId, room] of Object.entries(rooms)) {
-      for (const [participantId, participant] of entries(room.participants)) {
-        for (const [producerId, producer] of entries(participant.producers)) {
+      for (const [participantId, participant] of Object.entries(room.participants)) {
+        for (const [producerId, producer] of Object.entries(participant.producers || {})) {
+          // Only include local producers (not piped ones)
           if (!producer.isPiped) {
             allProducers.push({
               id: producerId,

@@ -338,23 +338,11 @@ class MeshPipeManager {
 
   /**
    * Target side: receive RTP on the pipe and republish as a local producer.
-   * Idempotent: if a piped producer already exists for the same
-   * originalProducerId + roomId, the existing entry is returned instead of
-   * creating a duplicate.
    */
   async handleRemoteProduce({
     sourceNodeId, originalProducerId, id, kind, rtpParameters, paused,
     roomId, participantId
   }) {
-    // Idempotency check: avoid creating duplicate pipe producers for the same
-    // original producer in the same room.
-    for (const [existingId, existingInfo] of this.pipedProducers) {
-      if (existingInfo.originalProducerId === originalProducerId && existingInfo.roomId === roomId) {
-        log.info({ originalProducerId, roomId, existingId }, 'pipe producer already exists; returning existing');
-        return { id: existingId };
-      }
-    }
-
     const pipe = this.pipes.get(sourceNodeId);
     if (!pipe) throw new Error(`No pipe from ${sourceNodeId}`);
     const info = this.transportManager.getPipeTransport(pipe.localTransportId);

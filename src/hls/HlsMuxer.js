@@ -49,7 +49,7 @@ function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio }) {
         '-c:a', 'aac',
         '-b:a', `${Math.round((r.bitrate || 96000) / 1000)}k`,
         '-hls_time', '2',
-        '-hls_list_size', '30',
+        '-hls_list_size', '6',
         '-hls_flags', 'delete_segments+independent_segments',
         '-hls_segment_filename', path.join(dir, `${r.name}_%05d.ts`),
         '-f', 'hls',
@@ -106,7 +106,7 @@ function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio }) {
       }
       args.push(
         '-hls_time', '2',
-        '-hls_list_size', '30',
+        '-hls_list_size', '6',
         '-hls_flags', 'delete_segments+independent_segments',
         '-f', 'hls',
         path.join(dir, `${r.name}.m3u8`)
@@ -159,10 +159,9 @@ function pickFreeUdpPortRange(count) {
 function findProducersForChannel({ roomManager, meshPipeManager }, arn) {
   const out = { video: null, audio: null };
   const room = roomManager.getRoom(arn);
-  if (room && room.participants) {
-    for (const part of Object.values(room.participants)) {
-      const prods = part.producers instanceof Map ? part.producers.values() : Object.values(part.producers || {});
-      for (const p of prods) {
+  if (room) {
+    for (const part of room.participants.values()) {
+      for (const p of part.producers.values()) {
         if (p.kind === 'video' && !out.video) out.video = p.id;
         if (p.kind === 'audio' && !out.audio) out.audio = p.id;
       }
@@ -350,7 +349,7 @@ class HlsMuxer {
             '-c:a', 'aac', '-b:a', '96k',
             '-f', 'hls',
             '-hls_time', '1',
-            '-hls_list_size', '30',
+            '-hls_list_size', '6',
             '-hls_segment_type', 'fmp4',
             '-hls_fmp4_init_filename', 'init.mp4',
             '-ldash', '1',
@@ -381,7 +380,7 @@ class HlsMuxer {
             '-c:a', 'aac', '-b:a', '96k',
             '-f', 'hls',
             '-hls_time', '2',
-            '-hls_list_size', '30'
+            '-hls_list_size', '6'
           );
           if (useFmp4) {
             ffmpegArgs.push(

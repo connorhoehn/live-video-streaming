@@ -43,7 +43,6 @@ WORKDIR /app
 # Copy it into the build context, then install the main app's deps which
 # resolves the file: link. Finally symlink node_modules into distributed-core
 # so its peer deps (redis) resolve from the app's install.
-# v0.15.1: announceAddress transport config
 COPY distributed-core/ /distributed-core/
 
 COPY package*.json ./
@@ -58,7 +57,6 @@ COPY src ./src
 RUN find src -name '*.js' -exec node --check {} +
 COPY scripts ./scripts
 COPY public ./public
-COPY hack ./hack
 
 # React SPA — built in the ui-build stage above. Served by express at /ui/*.
 COPY --from=ui-build /ui/dist ./public/ui

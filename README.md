@@ -187,24 +187,7 @@ launches Vite for the React SPA.
 `ADMIN_TOKEN` defaults to `admin`. Pass it as `Authorization: Bearer admin`
 to the `/api/*` routes.
 
-## 5. Developer workflow
-
-### Pre-push checklist
-
-Before pushing changes that touch the `ui/` directory:
-
-```bash
-cd ui && npm run typecheck
-```
-
-This catches TypeScript errors that would otherwise fail in CI or production builds.
-
-## 6. Testing
-
-Run `npm test` from the repo root to lint, run unit tests, and typecheck the
-React UI in one shot (`cd ui && npm run typecheck` is chained in automatically).
-Run `cd ui && npm run typecheck` directly to check UI types without the full
-test suite.
+## 5. Testing
 
 All scripts are black-box and run against the local cluster.
 
@@ -236,7 +219,7 @@ All scripts are black-box and run against the local cluster.
 There is no `validate-full-lifecycle.sh` in the repo today; `validate-all.sh`
 is the closest equivalent.
 
-## 7. Environment matrix
+## 6. Environment matrix
 
 Mirrors `k8s/README.md`:
 
@@ -250,7 +233,7 @@ Mirrors `k8s/README.md`:
 EC2 prerequisites (EIP allocations, ingress-nginx, cert-manager, IAM/IRSA
 for `ec2:Associate/DisassociateAddress`) are listed in `k8s/README.md`.
 
-## 8. Config reference
+## 7. Config reference
 
 The most important env vars on the SFU pod. Defaults applied in
 `k8s/base/sfu.yaml`; per-environment overrides live in
@@ -272,7 +255,7 @@ The most important env vars on the SFU pod. Defaults applied in
 | `REDIS_URL`                          | e.g. `redis://redis:6379`. Source of channels, owner pins, mesh state.   |
 | `ADMIN_TOKEN`                        | Bearer token for `/api/admin/*`. Default `admin` in dev.                 |
 
-## 9. Troubleshooting
+## 8. Troubleshooting
 
 ```bash
 # First step for every "it broke" report: it diagnoses 90% of dev-loop issues without grep-ing logs.
@@ -290,7 +273,7 @@ The most important env vars on the SFU pod. Defaults applied in
 | Recordings produce 0-byte MP4                               | Keyframe never requested, or ffmpeg buffered final packets at exit                                    | Both fixed in current code (see `src/recording/RecordingManager.js` — requestKeyFrame + `flush_packets`). |
 | Grafana iframe blank in dashboard                           | `GF_SECURITY_ALLOW_EMBEDDING` not set                                                                  | Already on in `k8s/grafana.yaml`; if you patched the manifest, restore.                    |
 
-## 10. Roadmap
+## 9. Roadmap
 
 Tracked in detail in `ROADMAP.md`. High-level status:
 

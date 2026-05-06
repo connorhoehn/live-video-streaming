@@ -96,11 +96,11 @@ function mockRoomManager() {
       return rooms.get(arn) || null;
     },
     addRoom(arn, producers) {
-      const participants = {};
+      const participants = new Map();
       if (producers.length > 0) {
-        participants['participant-1'] = {
+        participants.set('participant-1', {
           producers: new Map(producers.map(p => [p.id, p]))
-        };
+        });
       }
       rooms.set(arn, { participants });
     }

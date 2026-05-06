@@ -47,7 +47,7 @@ a=ssrc:2001 cname:test-video
 // ── Test doubles ─────────────────────────────────────────────────────────────
 
 function makeReq({ method = 'POST', headers = {}, body = '', params = {}, query = {} } = {}) {
-  return { method, headers, body, params, query, ip: '127.0.0.1' };
+  return { method, headers, body, params, query };
 }
 
 function makeRes() {
@@ -142,7 +142,6 @@ function mockTransportManager() {
       return p;
     },
     getProducer(id) { return producers.get(id) || null; },
-    getTransportCount() { return transports.size; },
     _transports: transports,
     _producers: producers,
   };

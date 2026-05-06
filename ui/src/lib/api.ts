@@ -72,7 +72,6 @@ export interface Channel {
     s3?: { bucket: string; region: string };
   };
   thumbnailConfig?: { enabled: boolean; intervalSeconds: number };
-  concurrent_viewers?: number;
   _optimistic?: boolean;
   _error?: boolean;
 }

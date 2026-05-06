@@ -29,10 +29,9 @@ function pickFreeUdpPort() {
 function findProducersForChannel({ roomManager, meshPipeManager }, arn) {
   const out = { video: null, audio: null };
   const room = roomManager.getRoom(arn);
-  if (room && room.participants) {
-    for (const part of Object.values(room.participants)) {
-      const prods = part.producers instanceof Map ? part.producers.values() : Object.values(part.producers || {});
-      for (const p of prods) {
+  if (room) {
+    for (const part of room.participants.values()) {
+      for (const p of part.producers.values()) {
         if (p.kind === 'video' && !out.video) out.video = p.id;
         if (p.kind === 'audio' && !out.audio) out.audio = p.id;
       }
@@ -51,10 +50,8 @@ function findProducersForChannel({ roomManager, meshPipeManager }, arn) {
 function countProducersForChannel({ roomManager, meshPipeManager }, arn) {
   let n = 0;
   const room = roomManager.getRoom(arn);
-  if (room && room.participants) {
-    for (const part of Object.values(room.participants)) {
-      n += part.producers instanceof Map ? part.producers.size : Object.keys(part.producers || {}).length;
-    }
+  if (room) {
+    for (const part of room.participants.values()) n += part.producers.size;
   }
   if (meshPipeManager) {
     for (const [, info] of meshPipeManager.pipedProducers) {
@@ -520,10 +517,6 @@ class RecordingManager {
     if (!redis || !redis.connected) return;
     try {
       await redis.client.rPush(`recordings:${arn}`, JSON.stringify(record));
-      // Enqueue for post-recording transcode (hub#1206)
-      if ((process.env.TRANSCODE_ENABLED || 'true') !== 'false') {
-        await redis.client.lPush('recording:transcode:queue', JSON.stringify(record)).catch(() => {});
-      }
     } catch (err) {
       log.error({ arn, err: err.message }, 'persist failed');
     }

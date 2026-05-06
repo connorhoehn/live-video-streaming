@@ -1,10 +1,5 @@
 const log = require('../log').child({ subsystem: 'peer-load' });
 /**
- * @deprecated LEGACY — Redis-backed load gossip. Superseded by
- * ClusterAdapter.publishLoad() which uses gossip-native PubSub
- * (no Redis dependency). This file is retained only for the legacy
- * (USE_DISTRIBUTED_CORE=false) path. New code should not import this.
- *
  * Peer-load Gossip (TD-20)
  *
  * Pre-wiring for the upstream `distributed-core` `RebalancePolicy`. Each pod

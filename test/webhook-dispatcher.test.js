@@ -35,10 +35,6 @@ function mockRedisMesh() {
         if (!lists[key]) lists[key] = [];
         lists[key].push(value);
       },
-      async lPush(key, value) {
-        if (!lists[key]) lists[key] = [];
-        lists[key].unshift(value);
-      },
       async lLen(key) {
         return lists[key] ? lists[key].length : 0;
       },

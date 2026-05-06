@@ -181,14 +181,16 @@ module.exports = (dependencies) => async (req, res) => {
 
     // Register in room
     if (streamId && participantId && roomId && roomManager) {
-      if (!roomManager.getRoom(roomId)) {
-        await roomManager.createRoom({ roomId, metadata: { name: roomId } });
+      let room = roomManager.getRoom(roomId);
+      if (!room) {
+        room = await roomManager.createRoom({
+          roomId: roomId,
+          metadata: { name: roomId }
+        });
         log.info(`🏠 [ROOM] Created room ${roomId}`);
       }
 
-      const existingRoom = roomManager.getRoom(roomId);
-      const hasParticipant = existingRoom && (participantId in existingRoom.participants);
-      if (!hasParticipant) {
+      if (!room.participants.has(participantId)) {
         try {
           await roomManager.joinRoom(roomId, participantId, {
             metadata: {

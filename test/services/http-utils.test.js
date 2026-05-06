@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * Unit tests for http-utils makeHttpRequest helper (hub#558).
  *
@@ -7,9 +5,11 @@
  * service calls (coordinator-client, webhooks, etc.).
  */
 
-const { describe, it, beforeEach, afterEach } = require('node:test');
+'use strict';
+
 const assert = require('assert');
 const http = require('http');
+const https = require('https');
 const { makeHttpRequest } = require('../../src/services/http-utils');
 
 describe('http-utils', () => {
@@ -17,53 +17,60 @@ describe('http-utils', () => {
     let server;
     let serverUrl;
 
-    beforeEach(async () => {
-      await new Promise((resolve) => {
-        server = http.createServer((req, res) => {
-          let body = '';
-          req.on('data', chunk => body += chunk);
-          req.on('end', () => {
-            const pathname = req.url.split('?')[0];
+    beforeEach((done) => {
+      server = http.createServer((req, res) => {
+        // Echo server that reflects request details
+        let body = '';
+        req.on('data', chunk => body += chunk);
+        req.on('end', () => {
+          const path = req.url;
+          const pathname = path.split('?')[0]; // Strip query params for routing
 
-            if (pathname === '/json') {
-              res.writeHead(200, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ success: true, echo: body }));
-            } else if (pathname === '/text') {
-              res.writeHead(200, { 'Content-Type': 'text/plain' });
-              res.end('plain text response');
-            } else if (pathname === '/error') {
-              res.writeHead(500, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ error: 'server error' }));
-            } else if (pathname === '/not-found') {
-              res.writeHead(404, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ error: 'not found' }));
-            } else if (pathname === '/headers') {
-              res.writeHead(200, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ headers: req.headers }));
-            } else if (pathname === '/method') {
-              res.writeHead(200, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ method: req.method, body }));
-            } else {
-              res.writeHead(404);
-              res.end();
-            }
-          });
+          if (pathname === '/json') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ success: true, echo: body }));
+          } else if (pathname === '/text') {
+            res.writeHead(200, { 'Content-Type': 'text/plain' });
+            res.end('plain text response');
+          } else if (pathname === '/error') {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'server error' }));
+          } else if (pathname === '/not-found') {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'not found' }));
+          } else if (pathname === '/headers') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ headers: req.headers }));
+          } else if (pathname === '/method') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ method: req.method, body }));
+          } else {
+            res.writeHead(404);
+            res.end();
+          }
         });
-        server.listen(0, () => {
-          serverUrl = `http://localhost:${server.address().port}`;
-          resolve();
-        });
+      });
+
+      server.listen(0, () => {
+        const port = server.address().port;
+        serverUrl = `http://localhost:${port}`;
+        done();
       });
     });
 
-    afterEach(async () => {
-      if (server) await new Promise((resolve) => server.close(resolve));
+    afterEach((done) => {
+      if (server) {
+        server.close(done);
+      } else {
+        done();
+      }
     });
 
     it('should make GET request and return JSON response', async () => {
       const res = await makeHttpRequest(`${serverUrl}/json`);
       assert.strictEqual(res.ok, true);
       assert.strictEqual(res.status, 200);
+
       const data = await res.json();
       assert.strictEqual(data.success, true);
     });
@@ -71,8 +78,9 @@ describe('http-utils', () => {
     it('should make POST request with JSON body', async () => {
       const res = await makeHttpRequest(`${serverUrl}/method`, {
         method: 'POST',
-        body: { test: 'data' },
+        body: { test: 'data' }
       });
+
       assert.strictEqual(res.ok, true);
       const data = await res.json();
       assert.strictEqual(data.method, 'POST');
@@ -82,8 +90,9 @@ describe('http-utils', () => {
     it('should make POST request with string body', async () => {
       const res = await makeHttpRequest(`${serverUrl}/method`, {
         method: 'POST',
-        body: 'raw string data',
+        body: 'raw string data'
       });
+
       assert.strictEqual(res.ok, true);
       const data = await res.json();
       assert.strictEqual(data.method, 'POST');
@@ -93,6 +102,7 @@ describe('http-utils', () => {
     it('should return text response via text()', async () => {
       const res = await makeHttpRequest(`${serverUrl}/text`);
       assert.strictEqual(res.ok, true);
+
       const text = await res.text();
       assert.strictEqual(text, 'plain text response');
     });
@@ -101,6 +111,7 @@ describe('http-utils', () => {
       const res = await makeHttpRequest(`${serverUrl}/not-found`);
       assert.strictEqual(res.ok, false);
       assert.strictEqual(res.status, 404);
+
       const data = await res.json();
       assert.strictEqual(data.error, 'not found');
     });
@@ -109,6 +120,7 @@ describe('http-utils', () => {
       const res = await makeHttpRequest(`${serverUrl}/error`);
       assert.strictEqual(res.ok, false);
       assert.strictEqual(res.status, 500);
+
       const data = await res.json();
       assert.strictEqual(data.error, 'server error');
     });
@@ -117,9 +129,10 @@ describe('http-utils', () => {
       const res = await makeHttpRequest(`${serverUrl}/headers`, {
         headers: {
           'X-Custom-Header': 'custom-value',
-          Authorization: 'Bearer token123',
-        },
+          'Authorization': 'Bearer token123'
+        }
       });
+
       assert.strictEqual(res.ok, true);
       const data = await res.json();
       assert.strictEqual(data.headers['x-custom-header'], 'custom-value');
@@ -129,42 +142,68 @@ describe('http-utils', () => {
     it('should default to GET method', async () => {
       const res = await makeHttpRequest(`${serverUrl}/method`);
       assert.strictEqual(res.ok, true);
+
       const data = await res.json();
       assert.strictEqual(data.method, 'GET');
     });
 
     it('should support query parameters in URL', async () => {
-      const res = await makeHttpRequest(`${serverUrl}/json?foo=bar`);
+      const res = await makeHttpRequest(`${serverUrl}/json?foo=bar&baz=qux`);
       assert.strictEqual(res.ok, true);
+      assert.strictEqual(res.status, 200);
       const data = await res.json();
       assert.strictEqual(data.success, true);
     });
 
-    it('should reject on connection refused', async () => {
+    it('should reject on connection error', async () => {
+      // Try to connect to a port that won't respond
       await assert.rejects(
-        () => makeHttpRequest('http://localhost:1', { timeout: 100 }),
+        async () => {
+          await makeHttpRequest('http://localhost:1', { timeout: 100 });
+        },
         (err) => {
+          // Should reject with connection error
           assert(err.code === 'ECONNREFUSED' || err.message.includes('connect'));
           return true;
-        },
+        }
       );
     });
 
-    it('should reject on invalid hostname', { timeout: 8000 }, async () => {
+    it('should reject on invalid hostname', async function() {
+      this.timeout(5000); // DNS lookups can be slow
       await assert.rejects(
-        () => makeHttpRequest('http://invalid-hostname-definitely-does-not-exist-12345.test'),
+        async () => {
+          await makeHttpRequest('http://invalid-hostname-definitely-does-not-exist-12345.test');
+        },
         (err) => {
+          // Should reject with DNS error
           assert(err.code === 'ENOTFOUND' || err.code === 'EAI_AGAIN' || err.message.includes('getaddrinfo'));
           return true;
-        },
+        }
       );
     });
 
     it('should handle empty response body', async () => {
-      const res = await makeHttpRequest(`${serverUrl}/method`, { method: 'DELETE' });
+      const res = await makeHttpRequest(`${serverUrl}/method`, {
+        method: 'DELETE'
+      });
+
       assert.strictEqual(res.ok, true);
       const data = await res.json();
+      // Empty body should parse as empty object
       assert(typeof data === 'object');
     });
+
+    it('should select http module for http:// URLs', async () => {
+      // Test that http:// URLs work (already tested above, but explicit check)
+      const res = await makeHttpRequest(`${serverUrl}/json`);
+      assert.strictEqual(res.ok, true);
+      assert(serverUrl.startsWith('http://'));
+    });
+
+    // Note: HTTPS testing would require setting up a self-signed cert server
+    // which is beyond the scope of a simple unit test. The protocol selection
+    // logic is straightforward (urlObj.protocol === 'https:' ? https : http)
+    // and can be verified via code inspection.
   });
 });

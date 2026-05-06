@@ -6,7 +6,6 @@ import { Dashboard } from './routes/Dashboard';
 import { Studio } from './routes/Studio';
 import { TestClient } from './routes/TestClient';
 import { Watch } from './routes/Watch';
-import { HlsWatch } from './routes/HlsWatch';
 import { UIProvider } from './components/UIProvider';
 import { ThemeToggle } from './components/ThemeToggle';
 
@@ -20,7 +19,6 @@ export function App() {
             <NavLink to="/dashboard" className={({ isActive }) => (isActive ? 'active' : '')}>Dashboard</NavLink>
             <NavLink to="/studio"    className={({ isActive }) => (isActive ? 'active' : '')}>Studio</NavLink>
             <NavLink to="/watch"     className={({ isActive }) => (isActive ? 'active' : '')}>Watch</NavLink>
-            <NavLink to="/watch-hls" className={({ isActive }) => (isActive ? 'active' : '')}>Watch (HLS)</NavLink>
             <NavLink to="/test"      className={({ isActive }) => (isActive ? 'active' : '')}>Test client</NavLink>
           </div>
           <div className="spacer" />
@@ -32,7 +30,6 @@ export function App() {
             <Route path="/dashboard" element={<Dashboard />} />
             <Route path="/studio"    element={<Studio />} />
             <Route path="/watch"     element={<Watch />} />
-            <Route path="/watch-hls" element={<HlsWatch />} />
             <Route path="/test"      element={<TestClient />} />
             <Route path="*"          element={<div className="empty">Not found</div>} />
           </Routes>

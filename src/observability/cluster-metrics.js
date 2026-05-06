@@ -15,10 +15,12 @@ const log = require('../log').child({ subsystem: 'cluster-metrics' });
 //   dcore_lock_held_locally          gauge   distributed locks held by this node
 //   dcore_election_leader{group}     gauge   1 if this node is the elected leader for the group, 0 otherwise
 //
-// Phase 1+2 wired in cluster-adapter.js:_wireMetrics() — membership, failure
-// detection, owned resources, and orphan tracking are live. Remaining:
+// TODO(distributed-core): wiring is left for the migration phases.
+//   - Phase 1: failure-detector callback wires setClusterSize / setMemberStatus.
+//   - Phase 2: ownership/router primitives wire setOwnedLocally / incOrphaned /
+//              incDuplicateClaim.
 //   - Phase 2+: lock + election primitives wire setLockHeldLocally /
-//               setElectionLeader (not yet used in the SFU cluster).
+//               setElectionLeader.
 
 // Defensive prom-client import. During a rolling deploy the dep may briefly
 // be missing from node_modules; fall back to no-op stubs so requiring this

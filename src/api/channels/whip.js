@@ -6,13 +6,10 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const lifecycle = require('../../cluster/lifecycle');
-const { MAX_CONNECTIONS } = require('../../config/flags');
-const { whipRateLimit } = require('../../middleware/rateLimiter');
 
 module.exports = (deps) => {
   const auth = bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'publisher' });
-  const rateLimit = whipRateLimit();
-  return [rateLimit, auth, async (req, res) => {
+  return [auth, async (req, res) => {
   // Drain guard: once SIGTERM has fired we stop accepting new publishes so
   // existing recordings can flush. Client should retry against another pod.
   if (lifecycle.isDraining()) {
@@ -20,19 +17,6 @@ module.exports = (deps) => {
       .set('Retry-After', '5')
       .type('application/json')
       .send(JSON.stringify({ error: 'pod draining', retryAfter: 5 }));
-  }
-
-  // Connection limit guard: prevent single-pod overload. If the pod is at
-  // capacity, return 503 so the load balancer routes to other pods.
-  const currentConnections = deps.getTotalTransportCount
-    ? deps.getTotalTransportCount()
-    : (deps.transportManager ? deps.transportManager.getTransportCount() : 0);
-  if (currentConnections >= MAX_CONNECTIONS) {
-    log.warn({ currentConnections, maxConnections: MAX_CONNECTIONS }, 'WHIP connection limit reached');
-    return res.status(503)
-      .set('Retry-After', '10')
-      .type('application/json')
-      .send(JSON.stringify({ error: 'connection limit reached', retryAfter: 10 }));
   }
   try {
     const arn = decodeURIComponent(req.params.arn);
@@ -59,7 +43,6 @@ module.exports = (deps) => {
     const { parsed, dtlsParameters, mediaPlans } = parseOffer(sdp);
 
     const participantId = req.query.participantId || `whip-${Date.now()}`;
-    const sourceHint = req.query.source; // 'camera', 'screen', or undefined
     let room = deps.roomManager.getRoom(arn);
     const isNewRoom = !room;
     if (!room) {
@@ -86,61 +69,22 @@ module.exports = (deps) => {
       });
     }
 
-    // Round-robin across workers for load distribution
-    const { transportManager: tm } = deps.getNextTransportManager
-      ? deps.getNextTransportManager()
-      : { transportManager: deps.transportManager };
-
-    const tInfo = await tm.createProducerTransport({
+    const tInfo = await deps.transportManager.createProducerTransport({
       roomId: arn, participantId
     });
-    await tm.connectTransport(tInfo.id, dtlsParameters);
+    await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
 
     const producers = [];
-    let videoIndex = 0;
     for (const plan of mediaPlans) {
-      // Determine source: query param override, SDP content attribute, or positional
-      let source = plan.source || 'camera';
-      if (plan.kind === 'video') {
-        if (sourceHint) {
-          source = videoIndex === 0 ? sourceHint : (sourceHint === 'screen' ? 'camera' : 'screen');
-        }
-        videoIndex++;
-      } else {
-        source = 'microphone';
-      }
-
-      const p = await tm.createProducer(tInfo.id, {
-        kind: plan.kind, rtpParameters: plan.rtpParameters, appData: { source }
+      const p = await deps.transportManager.createProducer(tInfo.id, {
+        kind: plan.kind, rtpParameters: plan.rtpParameters
       });
-      const live = tm.getProducer(p.id);
+      const live = deps.transportManager.getProducer(p.id);
       producers.push(live);
-      await deps.roomManager.addProducerToParticipant(arn, participantId, p.id, { kind: plan.kind, source });
+      await deps.roomManager.addProducerToParticipant(arn, participantId, p.id, { kind: plan.kind });
       if (deps.meshPipeManager) {
         deps.meshPipeManager.fanOutProducer({ producer: live, roomId: arn, participantId })
           .catch(err => log.error({ err: err.message }, 'WHIP fan-out failed'));
-      }
-      // Register source producer in distributed-core for cross-pod pipe-pull discovery
-      if (deps.clusterAdapter && deps.clusterAdapter.sourceProducerScope) {
-        const srcEntityId = `${arn}:${plan.kind}:${source}:${p.id}`;
-        deps.clusterAdapter.sourceProducerScope.claim(srcEntityId, {
-          metadata: {
-            producerId: p.id,
-            channelArn: arn,
-            kind: plan.kind,
-            source,
-            participantId,
-            ownerNodeId: deps.nodeId,
-            createdAt: Date.now(),
-          }
-        }).catch(err => log.warn({ err: err.message }, 'source producer claim failed'));
-        // Release entity when producer closes
-        if (live && live.observer) {
-          live.observer.once('close', () => {
-            deps.clusterAdapter.sourceProducerScope.release(srcEntityId)
-              .catch(() => {});
-          });
-        }
       }
       if (deps.streamEventsHub) {
         deps.streamEventsHub.emit(arn, 'producer.added', {
@@ -183,10 +127,6 @@ module.exports = (deps) => {
       .set('Location', `/api/channels/${encodeURIComponent(arn)}/whip/${tInfo.id}`)
       .send(answerSdp);
   } catch (err) {
-    // SDP validation errors → 400
-    if (err.code && err.code.startsWith('SDP_')) {
-      return res.status(400).type('text/plain').send(err.message);
-    }
     log.error({ err: err.message }, 'WHIP failed');
     res.status(500).type('text/plain').send(err.message);
   }

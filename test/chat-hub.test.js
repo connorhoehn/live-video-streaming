@@ -413,30 +413,6 @@ async function main() {
     assert.strictEqual(hub._busSubArns.size, 0);
   })) pass++; else fail++;
 
-  if (await runTest('sendSystemMessage: broadcasts EVENT payload to subscribers', async () => {
-    const hub = new ChatHub();
-    const ws = mockWebSocket();
-    const userInfo = { userId: 'u1', attributes: {} };
-    await hub.subscribe('arn:sys:1', ws, userInfo);
-
-    await hub.sendSystemMessage('arn:sys:1', { type: 'reaction_sent', emoji: '👍', userId: 'u1' });
-
-    assert.strictEqual(ws._sentMessages.length, 1);
-    const msg = JSON.parse(ws._sentMessages[0]);
-    assert.strictEqual(msg.Type, 'EVENT');
-    assert.strictEqual(msg.type, 'reaction_sent');
-    assert.strictEqual(msg.emoji, '👍');
-    assert.ok(msg.SendTime, 'SendTime should be set');
-
-    hub.closeAll();
-  })) pass++; else fail++;
-
-  if (await runTest('sendSystemMessage: returns 0 when no subscribers', async () => {
-    const hub = new ChatHub();
-    const sent = await hub.sendSystemMessage('arn:nosubs', { type: 'ping' });
-    assert.strictEqual(sent, 0);
-  })) pass++; else fail++;
-
   console.log(`\n${pass}/${pass + fail} passed`);
   process.exit(fail > 0 ? 1 : 0);
 }

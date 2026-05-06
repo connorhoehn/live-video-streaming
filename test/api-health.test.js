@@ -525,54 +525,6 @@ async function run() {
     assert.strictEqual(callCount, 2); // re-probed
   }
 
-  console.log('  ✓ createHealthHandler includes cluster status when clusterAdapter available');
-  {
-    const worker = makeWorker();
-    const clusterAdapter = {
-      _started: true,
-      getAliveNodes: () => [
-        { id: 'sfu-0', nodeId: 'sfu-0', status: 'active' },
-        { id: 'sfu-1', nodeId: 'sfu-1', status: 'active' },
-        { id: 'sfu-2', nodeId: 'sfu-2', status: 'active' },
-      ],
-    };
-    const handler = createHealthHandler({ worker, clusterAdapter });
-    const req = makeReq();
-    const res = makeRes();
-    await handler(req, res);
-    assert.strictEqual(res.body.cluster, 'healthy');
-    assert.strictEqual(res.body.peers, 2);
-  }
-
-  console.log('  ✓ createHealthHandler reports cluster degraded when single node');
-  {
-    const worker = makeWorker();
-    const clusterAdapter = {
-      _started: true,
-      getAliveNodes: () => [
-        { id: 'sfu-0', nodeId: 'sfu-0', status: 'active' },
-      ],
-    };
-    const handler = createHealthHandler({ worker, clusterAdapter });
-    const req = makeReq();
-    const res = makeRes();
-    await handler(req, res);
-    assert.strictEqual(res.body.cluster, 'degraded');
-    assert.strictEqual(res.body.peers, 0);
-  }
-
-  console.log('  ✓ createHealthHandler reports cluster unavailable when adapter not started');
-  {
-    const worker = makeWorker();
-    const clusterAdapter = { _started: false };
-    const handler = createHealthHandler({ worker, clusterAdapter });
-    const req = makeReq();
-    const res = makeRes();
-    await handler(req, res);
-    assert.strictEqual(res.body.cluster, 'unavailable');
-    assert.strictEqual(res.body.peers, 0);
-  }
-
   console.log('api/health.js: passed');
 }
 

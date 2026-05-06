@@ -69,7 +69,7 @@ async function testGetRoom() {
   assert.strictEqual(room.id, 'room4');
 
   const notFound = mgr.getRoom('nonexistent');
-  assert.strictEqual(notFound, null, 'nonexistent room returns null');
+  assert.strictEqual(notFound, undefined, 'nonexistent room returns undefined');
 }
 
 async function testJoinRoomBasic() {
@@ -84,7 +84,7 @@ async function testJoinRoomBasic() {
   assert.strictEqual(participant.metadata.name, 'Alice');
 
   const room = mgr.getRoom('room5');
-  assert.strictEqual(Object.keys(room.participants).length, 1);
+  assert.strictEqual(room.participants.size, 1);
 }
 
 async function testJoinRoomNotFound() {
@@ -164,7 +164,7 @@ async function testLeaveRoomBasic() {
   assert.strictEqual(participant.id, 'user1');
 
   const room = mgr.getRoom('room10');
-  assert.strictEqual(room, null, 'room should be auto-closed when last participant leaves');
+  assert.strictEqual(room, undefined, 'room should be auto-closed when last participant leaves');
 }
 
 async function testLeaveRoomNotFound() {
@@ -197,11 +197,11 @@ async function testLeaveRoomAutoClose() {
   await mgr.leaveRoom('user1');
   let room = mgr.getRoom('room12');
   assert.ok(room, 'room should still exist with 1 participant');
-  assert.strictEqual(Object.keys(room.participants).length, 1);
+  assert.strictEqual(room.participants.size, 1);
 
   await mgr.leaveRoom('user2');
   room = mgr.getRoom('room12');
-  assert.strictEqual(room, null, 'room should auto-close when last participant leaves');
+  assert.strictEqual(room, undefined, 'room should auto-close when last participant leaves');
 }
 
 async function testCloseRoomBasic() {
@@ -212,7 +212,7 @@ async function testCloseRoomBasic() {
   assert.strictEqual(closed, true, 'closeRoom should return true');
 
   const room = mgr.getRoom('room13');
-  assert.strictEqual(room, null, 'room should be deleted');
+  assert.strictEqual(room, undefined, 'room should be deleted');
 }
 
 async function testCloseRoomNotFound() {
@@ -231,7 +231,7 @@ async function testCloseRoomWithParticipants() {
   await mgr.closeRoom('room14');
 
   const room = mgr.getRoom('room14');
-  assert.strictEqual(room, null, 'room should be deleted');
+  assert.strictEqual(room, undefined, 'room should be deleted');
 
   // participantToRoom mappings should be cleaned up
   assert.strictEqual(mgr.participantToRoom.has('user1'), false);

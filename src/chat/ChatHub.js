@@ -193,17 +193,6 @@ class ChatHub {
   async sendMessage({ arn, userInfo, content, attributes, requestId }) {
     if (!arn || typeof content !== 'string') throw new Error('arn and content required');
     const userId = (userInfo && userInfo.userId) || null;
-    // Text moderation pre-fanout
-    const { moderate, BACKEND: MOD_BACKEND } = require('./textModerator');
-    if (MOD_BACKEND !== 'none') {
-      const redis = this.redisMesh && this.redisMesh.connected ? this.redisMesh.client : null;
-      const modResult = await moderate(redis, { arn, userId, content, messageId: null, chatHub: this }).catch(() => ({ allow: true }));
-      if (!modResult.allow) {
-        const err = new Error('Message blocked by moderation');
-        err.code = 'CONTENT_MODERATED';
-        throw err;
-      }
-    }
     // Check if user is banned before allowing message send (hub#799)
     if (userId && this.redisMesh && this.redisMesh.connected) {
       const { isUserBanned } = require('../api/channels/chatBans');
@@ -213,25 +202,7 @@ class ChatHub {
         err.code = 'USER_BANNED';
         throw err;
       }
-      // Session-owner block list: look up owner for this channel ARN
-      const ownerKey = `chan:${arn}:owner`;
-      const ownerId = await this.redisMesh.client.get(ownerKey).catch(() => null);
-      if (ownerId && ownerId !== userId) {
-        const { isBlocked } = require('../services/blockListService');
-        const blocked = await isBlocked(this.redisMesh.client, ownerId, userId);
-        if (blocked) {
-          const err = new Error('User is blocked by the session owner');
-          err.code = 'USER_BLOCKED';
-          throw err;
-        }
-      }
     }
-    // Resolve custom emoji tokens pre-broadcast
-    const { resolveEmojis } = require('./emojiResolver');
-    const resolvedContent = (this.redisMesh && this.redisMesh.connected)
-      ? await resolveEmojis(this.redisMesh.client, arn, content).catch(() => content)
-      : content;
-
     const id = crypto.randomBytes(12).toString('hex');
     const message = {
       Type: 'MESSAGE',
@@ -241,7 +212,7 @@ class ChatHub {
         UserId: userId || 'server',
         Attributes: (userInfo && userInfo.attributes) || {}
       },
-      Content: resolvedContent,
+      Content: content,
       Attributes: attributes || {},
       SendTime: new Date().toISOString()
     };
@@ -283,15 +254,6 @@ class ChatHub {
       if (s.size === 0) this.channels.delete(arn);
     }
     this._publishCluster(arn, payload).catch(() => {});
-    return sent;
-  }
-
-  // Broadcast a system-generated event to all channel subscribers.
-  // Bypasses moderation, ban checks, and emoji resolution — internal use only.
-  async sendSystemMessage(arn, payload) {
-    const event = { Type: 'EVENT', SendTime: new Date().toISOString(), ...payload };
-    const sent = this._broadcast(arn, event);
-    this._publishCluster(arn, event).catch(() => {});
     return sent;
   }
 

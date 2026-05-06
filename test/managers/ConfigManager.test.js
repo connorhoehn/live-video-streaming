@@ -7,7 +7,6 @@
 
 'use strict';
 
-const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('assert');
 
 describe('ConfigManager', () => {

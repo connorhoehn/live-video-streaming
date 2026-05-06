@@ -166,61 +166,9 @@ function fmtpString(params) {
     .join(';');
 }
 
-// Maximum allowed SDP size: 64KB. Rejects oversized payloads before parsing.
-const MAX_SDP_SIZE = 64 * 1024;
-
 // Parse a WHIP offer. Returns { dtlsParameters, mediaPlans: [{ kind, mid, rtpParameters }] }
-// Throws descriptive errors on invalid input (caught by callers to return 400).
 function parseOffer(sdp) {
-  // Size check: reject oversized SDP to prevent DoS via large payloads
-  if (!sdp || typeof sdp !== 'string') {
-    const err = new Error('SDP must be a non-empty string');
-    err.code = 'SDP_INVALID';
-    throw err;
-  }
-  if (Buffer.byteLength(sdp, 'utf8') > MAX_SDP_SIZE) {
-    const err = new Error(`SDP exceeds maximum allowed size of ${MAX_SDP_SIZE} bytes`);
-    err.code = 'SDP_TOO_LARGE';
-    throw err;
-  }
-
-  // Parse with try/catch for malformed SDP
-  let parsed;
-  try {
-    parsed = sdpTransform.parse(sdp);
-  } catch (parseErr) {
-    const err = new Error(`SDP parse failed: ${parseErr.message}`);
-    err.code = 'SDP_PARSE_ERROR';
-    throw err;
-  }
-
-  // Validate parsed structure
-  if (!parsed || typeof parsed !== 'object') {
-    const err = new Error('SDP parse produced invalid result');
-    err.code = 'SDP_PARSE_ERROR';
-    throw err;
-  }
-  if (!Array.isArray(parsed.media) || parsed.media.length === 0) {
-    const err = new Error('SDP must contain at least one media section (m-line)');
-    err.code = 'SDP_NO_MEDIA';
-    throw err;
-  }
-
-  // Validate each media section has expected structure
-  for (let i = 0; i < parsed.media.length; i++) {
-    const m = parsed.media[i];
-    if (!m || typeof m !== 'object') {
-      const err = new Error(`SDP media section ${i} is malformed`);
-      err.code = 'SDP_INVALID_MEDIA';
-      throw err;
-    }
-    if (!m.type || (m.type !== 'audio' && m.type !== 'video' && m.type !== 'application')) {
-      const err = new Error(`SDP media section ${i} has unsupported type: ${m.type || 'undefined'}`);
-      err.code = 'SDP_INVALID_MEDIA';
-      throw err;
-    }
-  }
-
+  const parsed = sdpTransform.parse(sdp);
   const dtlsParameters = extractDtlsParameters(parsed);
   const iceParameters = pickIce(parsed.media[0] || {});
   const mediaPlans = [];
@@ -229,15 +177,11 @@ function parseOffer(sdp) {
     if (m.type !== 'audio' && m.type !== 'video') continue;
     const mid = m.mid != null ? String(m.mid) : String(midCounter);
     midCounter += 1;
-    // Detect screen share via a=content:slides (RFC 8843)
-    const content = m.content || null;
-    const isScreen = content === 'slides' || content === 'screen';
     mediaPlans.push({
       kind: m.type,
       mid,
       rtpParameters: buildRtpParameters(m, mid),
-      payloads: (m.payloads || '').toString(),
-      source: isScreen ? 'screen' : (m.type === 'video' ? 'camera' : 'microphone'),
+      payloads: (m.payloads || '').toString()
     });
   }
   return { parsed, dtlsParameters, iceParameters, mediaPlans };

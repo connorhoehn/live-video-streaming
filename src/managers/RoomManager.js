@@ -46,23 +46,9 @@ class RoomManager extends EventEmitter {
 
   /**
    * Get room by ID
-   * Returns room with Maps normalized to Objects (consistent with getAllRooms)
    */
   getRoom(roomId) {
-    const room = this.rooms.get(roomId);
-    if (!room) return null;
-
-    return {
-      id: room.id,
-      routerId: room.routerId,
-      participants: Object.fromEntries(room.participants),
-      producers: Object.fromEntries(room.producers),
-      consumers: Object.fromEntries(room.consumers),
-      transports: Object.fromEntries(room.transports),
-      metadata: room.metadata,
-      createdAt: room.createdAt,
-      settings: room.settings
-    };
+    return this.rooms.get(roomId);
   }
 
   /**
@@ -90,7 +76,7 @@ class RoomManager extends EventEmitter {
    * Get participant from a room
    */
   getParticipant(roomId, participantId) {
-    const room = this.rooms.get(roomId);
+    const room = this.getRoom(roomId);
     if (!room) return null;
     return room.participants.get(participantId);
   }
@@ -99,7 +85,7 @@ class RoomManager extends EventEmitter {
    * Join a participant to a room
    */
   async joinRoom(roomId, participantId, participantInfo = {}) {
-    const room = this.rooms.get(roomId);
+    const room = this.getRoom(roomId);
     if (!room) {
       throw new Error(`Room ${roomId} not found`);
     }
@@ -143,7 +129,7 @@ class RoomManager extends EventEmitter {
       return null;
     }
 
-    const room = this.rooms.get(roomId);
+    const room = this.getRoom(roomId);
     if (!room) {
       return null;
     }
@@ -174,7 +160,7 @@ class RoomManager extends EventEmitter {
    * Close a room and clean up resources
    */
   async closeRoom(roomId) {
-    const room = this.rooms.get(roomId);
+    const room = this.getRoom(roomId);
     if (!room) {
       return false;
     }
@@ -197,7 +183,7 @@ class RoomManager extends EventEmitter {
    * Add transport to room
    */
   addTransport(roomId, participantId, transportId, transportInfo) {
-    const room = this.rooms.get(roomId);
+    const room = this.getRoom(roomId);
     if (!room) {
       throw new Error(`Room ${roomId} not found`);
     }
@@ -224,7 +210,7 @@ class RoomManager extends EventEmitter {
    * Remove transport from room
    */
   removeTransport(roomId, transportId) {
-    const room = this.rooms.get(roomId);
+    const room = this.getRoom(roomId);
     if (!room) {
       return false;
     }
@@ -248,7 +234,7 @@ class RoomManager extends EventEmitter {
    * Add producer to room
    */
   addProducer(roomId, participantId, producerId, producerInfo) {
-    const room = this.rooms.get(roomId);
+    const room = this.getRoom(roomId);
     if (!room) {
       throw new Error(`Room ${roomId} not found`);
     }
@@ -258,12 +244,9 @@ class RoomManager extends EventEmitter {
       throw new Error(`Participant ${participantId} not found in room ${roomId}`);
     }
 
-    if (!room.producers.has(participantId)) {
-      room.producers.set(participantId, new Map());
-    }
-    room.producers.get(participantId).set(producerId, { id: producerId, ...producerInfo });
-    if (!participant.producers) participant.producers = new Map();
-    participant.producers.set(producerId, { id: producerId, ...producerInfo });
+    const participantProducers = room.producers.get(participantId);
+    participantProducers.add(producerId);
+    participant.producers.add(producerId);
 
     log.info(`📤 Producer ${producerId} added to room ${roomId} for participant ${participantId}`);
     this.emit('producerAdded', { roomId, participantId, producerId, ...producerInfo });
@@ -273,7 +256,7 @@ class RoomManager extends EventEmitter {
    * Remove producer from room
    */
   removeProducer(roomId, participantId, producerId) {
-    const room = this.rooms.get(roomId);
+    const room = this.getRoom(roomId);
     if (!room) {
       return false;
     }
@@ -296,7 +279,7 @@ class RoomManager extends EventEmitter {
    * Add consumer to room
    */
   addConsumer(roomId, participantId, consumerId, consumerInfo) {
-    const room = this.rooms.get(roomId);
+    const room = this.getRoom(roomId);
     if (!room) {
       throw new Error(`Room ${roomId} not found`);
     }
@@ -306,12 +289,9 @@ class RoomManager extends EventEmitter {
       throw new Error(`Participant ${participantId} not found in room ${roomId}`);
     }
 
-    if (!room.consumers.has(participantId)) {
-      room.consumers.set(participantId, new Map());
-    }
-    room.consumers.get(participantId).set(consumerId, { id: consumerId, ...consumerInfo });
-    if (!participant.consumers) participant.consumers = new Map();
-    participant.consumers.set(consumerId, { id: consumerId, ...consumerInfo });
+    const participantConsumers = room.consumers.get(participantId);
+    participantConsumers.add(consumerId);
+    participant.consumers.add(consumerId);
 
     log.info(`📥 Consumer ${consumerId} added to room ${roomId} for participant ${participantId}`);
     this.emit('consumerAdded', { roomId, participantId, consumerId, ...consumerInfo });
@@ -321,7 +301,7 @@ class RoomManager extends EventEmitter {
    * Remove consumer from room
    */
   removeConsumer(roomId, participantId, consumerId) {
-    const room = this.rooms.get(roomId);
+    const room = this.getRoom(roomId);
     if (!room) {
       return false;
     }
@@ -352,7 +332,7 @@ class RoomManager extends EventEmitter {
    * Get all producers in a room (for consumers to subscribe to)
    */
   getRoomProducers(roomId, excludeParticipantId = null) {
-    const room = this.rooms.get(roomId);
+    const room = this.getRoom(roomId);
     if (!room) {
       return [];
     }
@@ -380,11 +360,11 @@ class RoomManager extends EventEmitter {
    * Set router for a room
    */
   async setRoomRouter(roomId, routerId) {
-    const room = this.rooms.get(roomId);
+    const room = this.getRoom(roomId);
     if (!room) {
       throw new Error(`Room ${roomId} not found`);
     }
-
+    
     room.routerId = routerId;
     this.roomRouters.set(roomId, routerId);
     return true;
@@ -394,14 +374,18 @@ class RoomManager extends EventEmitter {
    * Get router ID for a room
    */
   getRoomRouterId(roomId) {
-    return this.roomRouters.get(roomId) || null;
+    const room = this.getRoom(roomId);
+    if (!room) {
+      return null;
+    }
+    return room.routerId;
   }
   
   /**
    * Add transport to participant
    */
   async addTransportToParticipant(roomId, participantId, transportId, transportType) {
-    const room = this.rooms.get(roomId);
+    const room = this.getRoom(roomId);
     if (!room) {
       throw new Error(`Room ${roomId} not found`);
     }
@@ -431,8 +415,8 @@ class RoomManager extends EventEmitter {
    */
   async addProducerToParticipant(roomId, participantId, producerId, metadata = {}) {
     log.info(`🔍 [DEBUG] Adding producer ${producerId} to participant ${participantId} in room ${roomId}`);
-
-    const room = this.rooms.get(roomId);
+    
+    const room = this.getRoom(roomId);
     if (!room) {
       throw new Error(`Room ${roomId} not found`);
     }
@@ -475,7 +459,7 @@ class RoomManager extends EventEmitter {
    * Add consumer to participant
    */
   async addConsumerToParticipant(roomId, participantId, consumerId, metadata = {}) {
-    const room = this.rooms.get(roomId);
+    const room = this.getRoom(roomId);
     if (!room) {
       throw new Error(`Room ${roomId} not found`);
     }
@@ -523,7 +507,7 @@ class RoomManager extends EventEmitter {
    * Get room statistics
    */
   getRoomStats(roomId) {
-    const room = this.rooms.get(roomId);
+    const room = this.getRoom(roomId);
     if (!room) {
       return null;
     }
