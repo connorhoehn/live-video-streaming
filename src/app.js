@@ -274,12 +274,24 @@ class Application {
       } catch (error) {
         console.warn('Redis mesh state connection failed:', error.message);
       }
+    } else {
+      // distributed-core mode still needs Redis for channel metadata (HASH store).
+      // Connect a lightweight RedisMeshState for ChannelStore; pipe/room state
+      // goes through EntityRegistryMeshAdapter (wired in initializeCluster).
+      this.dependencies._channelRedis = new RedisMeshState({
+        nodeId: this.config.nodeId,
+        redisUrl: this.config.redisUrl,
+      });
+      try {
+        await this.dependencies._channelRedis.connect();
+        console.log('Channel metadata Redis connected');
+      } catch (error) {
+        console.warn('Channel metadata Redis connection failed:', error.message);
+      }
     }
-    // When useDistributedCore is true, redisMesh is wired as
-    // EntityRegistryMeshAdapter in initializeCluster() after the cluster starts.
 
     this.dependencies.channelStore = new ChannelStore({
-      redisMesh: this.dependencies.redisMesh,
+      redisMesh: this.useDistributedCore ? this.dependencies._channelRedis : this.dependencies.redisMesh,
       ingestEndpoint: `http://localhost:${this.config.sfuPort}`,
       playbackBase: `http://localhost:${this.config.sfuPort}`
     });
@@ -579,9 +591,12 @@ class Application {
       this.dependencies.clusterCoordinator.stopTimeoutEnforcement();
     }
 
-    // Disconnect from Redis (legacy path only; EntityRegistryMeshAdapter is a no-op)
+    // Disconnect from Redis
     if (this.dependencies.redisMesh && this.dependencies.redisMesh.disconnect) {
       await this.dependencies.redisMesh.disconnect();
+    }
+    if (this.dependencies._channelRedis && this.dependencies._channelRedis.disconnect) {
+      await this.dependencies._channelRedis.disconnect();
     }
 
     // Close MediaSoup worker
