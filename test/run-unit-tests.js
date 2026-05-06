@@ -75,6 +75,7 @@ const UNIT_TESTS = [
   'rotate-keys.test.js',
   'api-create-stream.test.js',
   'api-playback-tokens.test.js',
+  'pool-replenish.test.js',
   // Add more as they're made mockable
 ];
 
