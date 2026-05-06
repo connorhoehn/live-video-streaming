@@ -56,6 +56,7 @@ const UNIT_TESTS = [
   'api-groups.test.js',
   'sessions-moderation.test.js',
   'sessions-engagement.test.js',
+  'sessions-misc.test.js',
   // Add more as they're made mockable
 ];
 

@@ -72,4 +72,6 @@ function listSessions(deps) {
   };
 }
 
-module.exports = { listSessions };
+function _clearCache() { _cache = null; _cacheKey = ''; _cacheExpiry = 0; }
+
+module.exports = { listSessions, _clearCache };
