@@ -265,8 +265,8 @@ async function testSetRecordingConfiguration() {
   const store = new ChannelStore({ redisMesh, ingestEndpoint: 'http://local', playbackBase: 'http://local' });
 
   const ch = await store.create({ name: 'rec-test' });
-  // Default recording config
-  assert.strictEqual(ch.recordingConfiguration.enabled, false);
+  // Default recording config (DEFAULT_RECORDING_CONFIG has enabled:true)
+  assert.strictEqual(ch.recordingConfiguration.enabled, true);
   assert.strictEqual(ch.recordingConfiguration.destination, 'local');
 
   const updated = await store.setRecordingConfiguration(ch.arn, {
@@ -329,15 +329,15 @@ async function testConfigurationEncodingEdgeCases() {
 
   const ch = await store.get(arn);
   assert.ok(ch, 'should decode despite invalid JSON');
-  // Should fall back to defaults
-  assert.strictEqual(ch.recordingConfiguration.enabled, false);
+  // Should fall back to DEFAULT_RECORDING_CONFIG (enabled:true, destination:'local')
+  assert.strictEqual(ch.recordingConfiguration.enabled, true);
   assert.strictEqual(ch.recordingConfiguration.destination, 'local');
   assert.strictEqual(ch.thumbnailConfig.enabled, true);
   assert.strictEqual(ch.thumbnailConfig.intervalSeconds, 10);
 
   // Create channel with no configuration fields — should get defaults
   const ch2 = await store.create({ name: 'no-config' });
-  assert.strictEqual(ch2.recordingConfiguration.enabled, false);
+  assert.strictEqual(ch2.recordingConfiguration.enabled, true);
   assert.strictEqual(ch2.thumbnailConfig.enabled, true);
   assert.strictEqual(ch2.thumbnailConfig.intervalSeconds, 10);
 }
