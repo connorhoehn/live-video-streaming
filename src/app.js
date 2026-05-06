@@ -19,6 +19,8 @@ const RedisMeshState = require('./services/redis-mesh-state');
 const ClusterAdapter = require('./services/cluster-adapter');
 const EntityRegistryMeshAdapter = require('./services/entity-registry-mesh-adapter');
 const ChannelStore = require('./services/channelStore');
+const ChannelOwnershipRouter = require('./cluster/channel-ownership-router');
+const buildCoordination = require('./cluster/coordination');
 
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
@@ -351,6 +353,45 @@ class Application {
 
     // Also expose on dependencies for API handlers
     this.dependencies.nodeId = this.config.nodeId;
+
+    // Phase 2: Wire ChannelOwnershipRouter backed by ResourceRouter.
+    // COORDINATION_OWNERSHIP=on activates; otherwise falls back to no-op
+    // (channelOwnership is not set in distributed-core mode without this).
+    const ownershipFlag = (process.env.COORDINATION_OWNERSHIP || 'on').toLowerCase();
+    if (ownershipFlag === 'on' && clusterAdapter.router) {
+      const ownershipRouter = new ChannelOwnershipRouter({
+        router: clusterAdapter.router,
+        nodeId: this.config.nodeId,
+      });
+      this.dependencies._channelOwnershipRouter = ownershipRouter;
+      this.dependencies.channelOwnership = ownershipRouter;
+
+      // Wire resource:orphaned → tear down pipes for dead channels
+      clusterAdapter.router.on('resource:orphaned', (handle) => {
+        const resourceId = handle.resourceId || handle.entityId;
+        if (!resourceId || !resourceId.startsWith('channels:')) return;
+        const arn = resourceId.slice(9);
+        console.log(`[Phase2] Channel orphaned: ${arn} (was on ${handle.ownerNodeId})`);
+        const mpm = this.dependencies.meshPipeManager;
+        if (mpm && typeof mpm.teardownPipesForRoom === 'function') {
+          mpm.teardownPipesForRoom(arn).catch(err => {
+            console.error(`[Phase2] Failed to tear down pipes for orphaned channel ${arn}:`, err.message);
+          });
+        }
+      });
+
+      // Channel reclaim: when AutoReclaimPolicy claims a dead node's channel
+      // on this node, log it. The channel won't have active media (mediasoup
+      // transports aren't transferable), but ownership is preserved so the
+      // next WHIP publish on this ARN doesn't 307 to a dead node.
+      clusterAdapter.onChannelReclaimed = (arn, metadata) => {
+        console.log(`[Phase2] Channel ${arn} reclaimed on ${this.config.nodeId}`);
+      };
+    }
+
+    // Build coordination façade — unified interface for all callers
+    this.dependencies._clusterAdapter = clusterAdapter;
+    this.dependencies.coordination = buildCoordination(this.dependencies);
 
     console.log('distributed-core cluster initialized');
   }

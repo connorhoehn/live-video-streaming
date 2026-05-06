@@ -2,30 +2,16 @@
  * Cluster Coordination Façade
  *
  * Single seam between application code and the underlying coordination
- * backend (Redis today; `distributed-core` after migration §1).
- *
- * Read first: `docs/proposals/distributed-core-integration/MIGRATION-READINESS.md` §1.
- *
- * Today this delegates to the existing services (`redisMesh`,
- * `channelOwnership`, `channelStore`, etc). Phase 1 of the migration plan
- * swaps the implementations behind these same method signatures.
+ * backend. Phase 2 (COORDINATION_OWNERSHIP=on) uses distributed-core's
+ * ResourceRouter via ChannelOwnershipRouter; legacy path uses Redis.
  *
  * Usage (in `src/app.js`):
  *
  *     const buildCoordination = require('./cluster/coordination');
- *     // after services are initialized:
  *     deps.coordination = buildCoordination(deps);
  *
  * Once a caller depends on a specific method here, do **not** silently
  * change its return shape — it is the migration contract.
- *
- * **Future replacement (upstream Tier 2, post-publish):** when
- * `distributed-core` ships `cluster.scope('domain')` returning a sealed
- * { router, lock, election } trio (per the 2026-04-26 cross-team agreement),
- * this ~150-line façade collapses to ~10 lines wrapping
- * `cluster.scope('channels')`. We keep the file as the swap point —
- * callers continue to import `coordination.claimChannel(arn)` etc.,
- * the body just becomes a one-line delegation per method.
  */
 
 'use strict';
@@ -79,51 +65,50 @@ function buildCoordination(deps) {
   }
 
   // ── Channel ownership ─────────────────────────────────────────────────────
-  // Today: thin pass-throughs to deps.channelOwnership (when present).
-  // Future: distributed-core ResourceRouter.
+  // Phase 2 (COORDINATION_OWNERSHIP=on): delegates to ChannelOwnershipRouter
+  // backed by distributed-core ResourceRouter. Legacy: Redis channelOwnership.
+  const ownershipBackend = deps._channelOwnershipRouter || deps.channelOwnership;
 
   async function claimChannel(arn) {
-    if (!deps.channelOwnership || typeof deps.channelOwnership.claim !== 'function') {
+    if (!ownershipBackend || typeof ownershipBackend.claim !== 'function') {
       throw new NotWiredError('claimChannel', 'channelOwnership.claim');
     }
-    return deps.channelOwnership.claim(arn);
+    return ownershipBackend.claim(arn);
   }
 
   async function releaseChannel(arn) {
-    if (!deps.channelOwnership || typeof deps.channelOwnership.release !== 'function') {
+    if (!ownershipBackend || typeof ownershipBackend.release !== 'function') {
       throw new NotWiredError('releaseChannel', 'channelOwnership.release');
     }
-    return deps.channelOwnership.release(arn);
+    return ownershipBackend.release(arn);
   }
 
   async function routeChannel(arn) {
-    if (!deps.channelOwnership || typeof deps.channelOwnership.resolve !== 'function') {
+    if (!ownershipBackend || typeof ownershipBackend.resolve !== 'function') {
       throw new NotWiredError('routeChannel', 'channelOwnership.resolve');
     }
-    return deps.channelOwnership.resolve(arn);
+    return ownershipBackend.resolve(arn);
   }
 
   async function refreshChannel(arn) {
-    if (!deps.channelOwnership || typeof deps.channelOwnership.refresh !== 'function') {
+    if (!ownershipBackend || typeof ownershipBackend.refresh !== 'function') {
       throw new NotWiredError('refreshChannel', 'channelOwnership.refresh');
     }
-    return deps.channelOwnership.refresh(arn);
+    return ownershipBackend.refresh(arn);
   }
 
-  // Fencing helpers — writers stamp currentEpoch on persisted state, readers
-  // call validateEpoch to detect stale-leader writes (TD-6 / split-brain).
   async function currentEpoch(arn) {
-    if (!deps.channelOwnership || typeof deps.channelOwnership.currentEpoch !== 'function') {
+    if (!ownershipBackend || typeof ownershipBackend.currentEpoch !== 'function') {
       throw new NotWiredError('currentEpoch', 'channelOwnership.currentEpoch');
     }
-    return deps.channelOwnership.currentEpoch(arn);
+    return ownershipBackend.currentEpoch(arn);
   }
 
   async function validateEpoch(arn, presentedEpoch) {
-    if (!deps.channelOwnership || typeof deps.channelOwnership.validateEpoch !== 'function') {
+    if (!ownershipBackend || typeof ownershipBackend.validateEpoch !== 'function') {
       throw new NotWiredError('validateEpoch', 'channelOwnership.validateEpoch');
     }
-    return deps.channelOwnership.validateEpoch(arn, presentedEpoch);
+    return ownershipBackend.validateEpoch(arn, presentedEpoch);
   }
 
   // ── Recording owner lookup ────────────────────────────────────────────────

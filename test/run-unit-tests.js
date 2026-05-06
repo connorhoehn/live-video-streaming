@@ -63,6 +63,7 @@ const UNIT_TESTS = [
   'metrics-bridge.test.js',
   'worker-pool.test.js',
   'cluster/peerLoad.test.js',
+  'channel-ownership-router.test.js',
   // Add more as they're made mockable
 ];
 

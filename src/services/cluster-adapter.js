@@ -108,6 +108,12 @@ class ClusterAdapter {
         if (this._onRoomReclaimed) {
           this._onRoomReclaimed(roomId, handle.metadata);
         }
+      } else if (resourceId && resourceId.startsWith('channels:')) {
+        const arn = resourceId.slice(9);
+        console.log(`[ClusterAdapter] Channel reclaimed on ${this.nodeId}: ${arn}`);
+        if (this._onChannelReclaimed) {
+          this._onChannelReclaimed(arn, handle.metadata);
+        }
       }
     });
 
@@ -136,6 +142,15 @@ class ClusterAdapter {
    */
   set onRoomReclaimed(fn) {
     this._onRoomReclaimed = fn;
+  }
+
+  /**
+   * Register a callback for when an orphaned channel is reclaimed on this node
+   * after the original owning node failed. The callback receives (arn, metadata).
+   * Phase 2: used to re-establish channel state after node failure.
+   */
+  set onChannelReclaimed(fn) {
+    this._onChannelReclaimed = fn;
   }
 
   // --- Accessors ---
