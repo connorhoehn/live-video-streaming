@@ -51,6 +51,7 @@ const UNIT_TESTS = [
   'api-channels-extras.test.js',
   'api-chat-config.test.js',
   'api-me-social.test.js',
+  'api-follow-qoe.test.js',
   // Add more as they're made mockable
 ];
 
