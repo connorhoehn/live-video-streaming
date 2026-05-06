@@ -136,6 +136,20 @@ const UNIT_TESTS = [
   'api-pipe-transports.test.js',
   'api-channel-rotatekey-peers.test.js',
   'api-pipe-produce-nodes.test.js',
+  'cross-pod-proxy.test.js',
+  'channelOwnership.test.js',
+  'channelOwnership-epoch.test.js',
+  'id3-segment-injector.test.js',
+  'cluster-metrics.test.js',
+  'admin-cleanup.test.js',
+  'metrics-bridge.test.js',
+  'self-healing.test.js',
+  'StreamEventsHub.test.js',
+  'meshpipe-idempotency.test.js',
+  'managers/MetricsManager.test.js',
+  'cluster/lifecycle.test.js',
+  'clips/ClipManager.test.js',
+  'config/flags.test.js',
   // Add more as they're made mockable
 ];
 
