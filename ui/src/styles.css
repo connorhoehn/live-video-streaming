@@ -967,3 +967,96 @@ table.channels-table tbody tr.optimistic { opacity: 0.55; }
 
 /* Co-host badge in chat (hub#1242) */
 .cohost-badge { font-size: 12px; margin-right: 3px; }
+
+/* ============================================================================
+   Settings page
+   ============================================================================ */
+.settings-page { max-width: 680px; margin: 0 auto; }
+.settings-tabs {
+  display: flex; gap: 4px; border-bottom: 1px solid var(--border);
+  margin-bottom: 20px; padding-bottom: 0;
+}
+.settings-tab {
+  background: transparent; border: 1px solid transparent; border-bottom: none;
+  color: var(--muted); padding: 7px 14px; border-radius: 6px 6px 0 0;
+  cursor: pointer; font: inherit; font-size: 13px; margin-bottom: -1px;
+}
+.settings-tab:hover { color: var(--text); }
+.settings-tab.active {
+  color: var(--text); background: var(--panel); border-color: var(--border);
+  border-bottom-color: var(--panel);
+}
+.settings-section { padding: 4px 0 16px; }
+.settings-form { display: flex; flex-direction: column; gap: 14px; }
+.settings-field { display: flex; flex-direction: column; gap: 5px; }
+.settings-label { font-size: 13px; color: var(--text); }
+.settings-input {
+  background: var(--panel); border: 1px solid var(--border); color: var(--text);
+  padding: 8px 10px; border-radius: 6px; font: inherit; font-size: 13px; width: 100%;
+}
+.settings-input:focus { outline: none; border-color: var(--accent); }
+.settings-textarea {
+  background: var(--panel); border: 1px solid var(--border); color: var(--text);
+  padding: 8px 10px; border-radius: 6px; font: inherit; font-size: 13px;
+  width: 100%; resize: vertical;
+}
+.settings-textarea:focus { outline: none; border-color: var(--accent); }
+.settings-save-btn {
+  background: var(--accent); border: none; color: #fff; padding: 8px 16px;
+  border-radius: 6px; cursor: pointer; font: inherit; font-size: 13px;
+  font-weight: 600; align-self: flex-start;
+}
+.settings-save-btn:hover:not(:disabled) { opacity: 0.88; }
+.settings-save-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.settings-toast {
+  margin-top: 10px; padding: 8px 12px; border-radius: 6px; font-size: 13px;
+}
+.settings-toast-success { background: rgba(63,185,80,0.12); border: 1px solid rgba(63,185,80,0.4); color: var(--green); }
+.settings-toast-error   { background: rgba(248,81,73,0.12);  border: 1px solid rgba(248,81,73,0.4);  color: var(--red); }
+.settings-block-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.settings-block-item {
+  display: flex; align-items: center; justify-content: space-between;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+  padding: 8px 12px; font-size: 13px;
+}
+
+/* ============================================================================
+   Audit log
+   ============================================================================ */
+.audit-log { }
+.audit-filters {
+  display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
+  margin-bottom: 16px;
+}
+.audit-filters .settings-input { width: auto; }
+.audit-table { font-size: 13px; }
+.audit-table th { color: var(--muted); font-weight: 500; }
+.audit-row:hover { background: var(--row-hover); }
+.audit-details-toggle {
+  background: transparent; border: 1px solid var(--border); color: var(--accent);
+  padding: 2px 7px; border-radius: 4px; cursor: pointer; font: inherit; font-size: 11px;
+}
+.audit-details-toggle:hover { background: var(--panel); }
+
+/* ============================================================================
+   Moderation queue
+   ============================================================================ */
+.moderation-queue { }
+.mod-tabs {
+  display: flex; gap: 4px; border-bottom: 1px solid var(--border);
+  margin-bottom: 16px;
+}
+.mod-tab {
+  background: transparent; border: 1px solid transparent; border-bottom: none;
+  color: var(--muted); padding: 7px 14px; border-radius: 6px 6px 0 0;
+  cursor: pointer; font: inherit; font-size: 13px; margin-bottom: -1px;
+}
+.mod-tab:hover { color: var(--text); }
+.mod-tab.active {
+  color: var(--text); background: var(--panel); border-color: var(--border);
+  border-bottom-color: var(--panel);
+}
+.mod-table { font-size: 13px; }
+.mod-table th { color: var(--muted); font-weight: 500; }
+.mod-table tr:hover td { background: var(--row-hover); }
+.mod-actions { display: flex; gap: 6px; align-items: center; }
