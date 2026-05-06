@@ -65,6 +65,20 @@ function goLive(deps) {
         webhookDispatcher.emit(channelArn, 'session.went_live', { sessionId: session.id }).catch(() => {});
       }
 
+      // Notify followers: creator.went_live
+      if (deps.followService && session.ownerId) {
+        deps.followService.getFollowers(session.ownerId).then(followerIds => {
+          if (!followerIds.length) return;
+          const redis = deps.redisMesh && deps.redisMesh.client;
+          if (!redis) return;
+          const notif = JSON.stringify({ type: 'creator.went_live', creatorId: session.ownerId, sessionId: session.id, occurredAt: new Date().toISOString() });
+          for (const fId of followerIds) {
+            redis.lPush(`notifications:${fId}`, notif).catch(() => {});
+            redis.lTrim(`notifications:${fId}`, 0, 199).catch(() => {});
+          }
+        }).catch(() => {});
+      }
+
       res.json({
         status: 'CREATING',
         ingestEndpoint: encodedArn ? `${ingestBase}/api/channels/${encodedArn}/whip` : null,

@@ -23,11 +23,15 @@ const { getRecordingManifest } = require('./recordingManifest');
 const { setLock } = require('./lock');
 const { addCohost, removeCohost, listCohosts } = require('./cohosts');
 const { createInvite, redeemInvite } = require('./invites');
+const { listSessions } = require('./list');
+const { getIcs } = require('./ics');
+const { submitReport } = require('./report');
 
 module.exports = (deps) => {
   const r = express.Router();
   r.use(express.json({ limit: '32kb' }));
 
+  r.get('/', listSessions(deps));
   r.post('/', createSession(deps));
   r.get('/:id', getSession(deps));
   r.post('/:id/end', endSession(deps));
@@ -67,6 +71,8 @@ module.exports = (deps) => {
   r.get('/:id/cohosts', listCohosts(deps));
   r.post('/:id/invites', createInvite(deps));
   r.get('/:id/redeem', redeemInvite(deps));
+  r.get('/:id/ics', getIcs(deps));
+  r.post('/:id/report', submitReport(deps));
 
   return r;
 };

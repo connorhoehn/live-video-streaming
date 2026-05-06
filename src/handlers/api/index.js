@@ -28,6 +28,8 @@ const clientsHandler = require('../../api/clients');
 const getProducers = require('../../api/producers/index');
 const jwksHandler = require('../../api/jwks');
 const signalingApi = require('./signaling');
+const adminReports = require('../../api/admin/reports');
+const { followRoutes } = require('../../api/users/follow');
 
 module.exports = (dependencies) => {
   // Sub-routers
@@ -43,6 +45,8 @@ module.exports = (dependencies) => {
   router.post('/admin/rotate-keys', rotateKeysAdmin());
   router.post('/admin/pool/replenish', poolReplenishAdmin(dependencies));
   router.use('/admin', disconnectAdmin(dependencies));
+  router.use('/admin/reports', adminReports(dependencies));
+  router.use('/users/:id', followRoutes(dependencies));
 
   // Cluster
   router.get('/cluster/snapshot', clusterSnapshot(dependencies));
