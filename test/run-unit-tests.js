@@ -62,6 +62,7 @@ const UNIT_TESTS = [
   'sessions-recording-clips.test.js',
   'sessions-ads-analytics.test.js',
   'services-series-audit-geo.test.js',
+  'services-scheduled-email-chapters.test.js',
   // Add more as they're made mockable
 ];
 
