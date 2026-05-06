@@ -1,3 +1,5 @@
+const log = require('../../log').child({ subsystem: 'api-pipe' });
+
 // Produce on pipe transport endpoint
 module.exports = (transportManager) => async (req, res) => {
   try {
