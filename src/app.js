@@ -24,6 +24,7 @@ const SessionStore = require('./services/sessionStore');
 const LobbyStore = require('./services/lobbyStore');
 const PoolService = require('./services/poolService');
 const PoolReplenishWorker = require('./workers/pool-replenish');
+const ScheduledSessionTracker = require('./workers/scheduled-session-tracker');
 
 // Config
 const mediaCodecs = require('./config/mediaCodecs');
@@ -343,6 +344,14 @@ class Application {
       });
       this.dependencies.poolReplenishWorker.start();
     }
+
+    this.dependencies.scheduledSessionTracker = new ScheduledSessionTracker({
+      sessionStore: this.dependencies.sessionStore,
+      webhookDispatcher: this.dependencies.webhookDispatcher,
+      poolService: this.dependencies.poolService,
+      redisMesh: this.dependencies.redisMesh,
+    });
+    this.dependencies.scheduledSessionTracker.start();
 
     this.dependencies.roomManager = new RoomManager();
 
