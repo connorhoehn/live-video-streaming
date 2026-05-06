@@ -73,6 +73,7 @@ const UNIT_TESTS = [
   'post-recording-summarize.test.js',
   'notification-ws-server.test.js',
   'rotate-keys.test.js',
+  'api-create-stream.test.js',
   // Add more as they're made mockable
 ];
 
