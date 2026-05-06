@@ -67,6 +67,7 @@ const UNIT_TESTS = [
   'api-search-qoe.test.js',
   'api-me-profile-push-admin.test.js',
   'text-moderator.test.js',
+  'agent-participant.test.js',
   // Add more as they're made mockable
 ];
 
