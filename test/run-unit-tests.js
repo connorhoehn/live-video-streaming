@@ -31,6 +31,7 @@ const UNIT_TESTS = [
   'api-metrics.test.js',
   'whep-pt-alignment.test.js',
   'rate-limit.test.js',
+  'api/channels/playbackTokens.test.js',
   // Add more as they're made mockable
 ];
 
