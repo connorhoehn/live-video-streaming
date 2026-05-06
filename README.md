@@ -189,6 +189,11 @@ to the `/api/*` routes.
 
 ## 5. Testing
 
+Run `npm test` from the repo root to lint, run unit tests, and typecheck the
+React UI in one shot (`cd ui && npm run typecheck` is chained in automatically).
+Run `cd ui && npm run typecheck` directly to check UI types without the full
+test suite.
+
 All scripts are black-box and run against the local cluster.
 
 ```bash

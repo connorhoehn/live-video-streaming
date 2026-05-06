@@ -13,7 +13,7 @@
     "monitor": "node src/monitoring-server.js",
     "dashboard": "open public/cluster-dashboard.html",
     "lint": "node scripts/lint.js",
-    "test": "npm run lint && node test/run-unit-tests.js",
+    "test": "npm run lint && node test/run-unit-tests.js && (cd ui && npm run typecheck)",
     "test:integration": "node test/cluster-test.js",
     "test:e2e": "playwright test",
     "test:e2e:load": "playwright test test/e2e/sustained-load.spec.js",
