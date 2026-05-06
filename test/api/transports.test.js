@@ -23,6 +23,7 @@ const assert = require('assert');
 const createProducerTransportHandler = require('../../src/api/transports/createProducerTransport');
 const createConsumerTransportHandler = require('../../src/api/transports/createConsumerTransport');
 const consumeHandler = require('../../src/api/transports/consume');
+const produceHandler = require('../../src/api/transports/produce');
 
 // ── Test doubles ─────────────────────────────────────────────────────────────
 
@@ -561,5 +562,75 @@ describe('POST /api/transports/consume (consume)', () => {
     await consumeHandler(deps)({ body: { producerId: 'p-1', rtpCapabilities: { codecs: [] } } }, res);
     assert.strictEqual(res._getStatus(), 500);
     assert.strictEqual(res._getBody().error, 'codec mismatch');
+  });
+});
+
+// ── POST /api/transports/produce ─────────────────────────────────────────────
+
+function makeProduceTransportManager({ producer = null, createError = null } = {}) {
+  const defaultProducer = producer || { id: 'producer-1', rtpParameters: { codecs: [] } };
+  return {
+    createProducer: async () => { if (createError) throw createError; return defaultProducer; },
+    pipeTransports: new Map(),
+    getProducer: () => null,
+  };
+}
+
+describe('POST /api/transports/produce (produce)', () => {
+  const noMesh = { meshCoordinator: null, clusterAdapter: null, redisMesh: null };
+
+  it('returns 400 when kind is missing', async () => {
+    const deps = { ...noMesh, transportManager: makeProduceTransportManager(), roomManager: { getRoom: () => null } };
+    const res = makeRes();
+    await produceHandler(deps)({ body: { rtpParameters: { codecs: [] } } }, res);
+    assert.strictEqual(res._getStatus(), 400);
+    assert.ok(res._getBody().error.includes('Missing'));
+  });
+
+  it('returns 400 when rtpParameters is missing', async () => {
+    const deps = { ...noMesh, transportManager: makeProduceTransportManager(), roomManager: { getRoom: () => null } };
+    const res = makeRes();
+    await produceHandler(deps)({ body: { kind: 'video' } }, res);
+    assert.strictEqual(res._getStatus(), 400);
+  });
+
+  it('returns 200 with producer id when no room context', async () => {
+    const deps = { ...noMesh, transportManager: makeProduceTransportManager(), roomManager: { getRoom: () => null } };
+    const res = makeRes();
+    await produceHandler(deps)({ body: { transportId: 't-1', kind: 'video', rtpParameters: { codecs: [] } } }, res);
+    assert.strictEqual(res._getStatus(), 200);
+    assert.strictEqual(res._getBody().id, 'producer-1');
+  });
+
+  it('calls addProducerToParticipant when room+participant found', async () => {
+    let addCall = null;
+    const rm = {
+      getRoom: (id) => (id === 'room-1' ? { id: 'room-1' } : null),
+      addProducerToParticipant: async (roomId, participantId, producerId) => { addCall = { roomId, participantId, producerId }; },
+    };
+    const deps = { ...noMesh, transportManager: makeProduceTransportManager(), roomManager: rm };
+    const res = makeRes();
+    await produceHandler(deps)({ body: { transportId: 't-1', kind: 'video', rtpParameters: {}, roomId: 'room-1', participantId: 'u1' } }, res);
+    assert.strictEqual(res._getStatus(), 200);
+    assert.ok(addCall, 'addProducerToParticipant should be called');
+    assert.strictEqual(addCall.producerId, 'producer-1');
+  });
+
+  it('returns 200 without room registration when room not found', async () => {
+    let addCalled = false;
+    const rm = { getRoom: () => null, addProducerToParticipant: async () => { addCalled = true; } };
+    const deps = { ...noMesh, transportManager: makeProduceTransportManager(), roomManager: rm };
+    const res = makeRes();
+    await produceHandler(deps)({ body: { kind: 'audio', rtpParameters: {}, roomId: 'no-room', participantId: 'u1' } }, res);
+    assert.strictEqual(res._getStatus(), 200);
+    assert.strictEqual(addCalled, false);
+  });
+
+  it('returns 500 on createProducer error', async () => {
+    const deps = { ...noMesh, transportManager: makeProduceTransportManager({ createError: new Error('worker crashed') }), roomManager: { getRoom: () => null } };
+    const res = makeRes();
+    await produceHandler(deps)({ body: { kind: 'video', rtpParameters: {} } }, res);
+    assert.strictEqual(res._getStatus(), 500);
+    assert.strictEqual(res._getBody().error, 'worker crashed');
   });
 });
