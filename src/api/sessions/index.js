@@ -26,6 +26,8 @@ const { createInvite, redeemInvite } = require('./invites');
 const { listSessions } = require('./list');
 const { getIcs } = require('./ics');
 const { submitReport } = require('./report');
+const { inviteGroup } = require('./inviteGroup');
+const { getCaptionCredentials } = require('./captionCredentials');
 
 module.exports = (deps) => {
   const r = express.Router();
@@ -73,6 +75,8 @@ module.exports = (deps) => {
   r.get('/:id/redeem', redeemInvite(deps));
   r.get('/:id/ics', getIcs(deps));
   r.post('/:id/report', submitReport(deps));
+  r.post('/:id/invite-group', inviteGroup(deps));
+  r.get('/:id/caption-credentials', getCaptionCredentials(deps));
 
   return r;
 };

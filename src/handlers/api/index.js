@@ -30,6 +30,7 @@ const jwksHandler = require('../../api/jwks');
 const signalingApi = require('./signaling');
 const adminReports = require('../../api/admin/reports');
 const { followRoutes } = require('../../api/users/follow');
+const groupsRouter = require('../../api/groups/index');
 
 module.exports = (dependencies) => {
   // Sub-routers
@@ -47,6 +48,7 @@ module.exports = (dependencies) => {
   router.use('/admin', disconnectAdmin(dependencies));
   router.use('/admin/reports', adminReports(dependencies));
   router.use('/users/:id', followRoutes(dependencies));
+  router.use('/groups', groupsRouter(dependencies));
 
   // Cluster
   router.get('/cluster/snapshot', clusterSnapshot(dependencies));

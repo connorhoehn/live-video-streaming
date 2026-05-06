@@ -32,6 +32,7 @@ const { RecordingTranscodeWorker } = require('./workers/recording-transcode');
 const { ClipExtractorWorker } = require('./workers/clip-extractor');
 const { EventBus } = require('./events/eventBus');
 const FollowService = require('./services/followService');
+const GroupService = require('./services/groupService');
 
 // Config
 const mediaCodecs = require('./config/mediaCodecs');
@@ -367,6 +368,7 @@ class Application {
     this.dependencies.qaService = new QAService({ redisMesh: this.dependencies.redisMesh });
     this.dependencies.rsvpService = new RsvpService({ redisMesh: this.dependencies.redisMesh });
     this.dependencies.followService = new FollowService({ redisMesh: this.dependencies.redisMesh });
+    this.dependencies.groupService = new GroupService({ redisMesh: this.dependencies.redisMesh });
 
     const transcodeEnabled = (process.env.TRANSCODE_ENABLED || 'true') !== 'false';
     if (transcodeEnabled) {
