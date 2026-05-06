@@ -108,6 +108,18 @@ player.setMuted(true);
 await player.play();
 ```
 
+## Session resilience
+
+### Pod restarts and reconnect behavior
+
+When the backend pod serving your HLS session restarts (e.g., during a rolling update), the playlist endpoint returns 404 until a new publisher connects. The player handles this automatically via hls.js's built-in error recovery:
+
+- **Automatic retry**: On fatal `NETWORK_ERROR` (including 404 responses), hls.js retries the playlist fetch with exponential backoff
+- **No manual intervention needed**: The player continues retrying until the stream becomes available again
+- **Graceful drain**: Backend pods release ownership claims before shutdown, minimizing disruption during rolling updates
+
+This behavior aligns with the AWS IVS Player SDK — brief network disruptions are transparent to the application. For extended outages, listen to `PlayerEventType.ERROR` events and implement application-specific UI feedback.
+
 ## Smoke test
 
 A static page is included at `test/smoke.html`. Open it directly in a browser
