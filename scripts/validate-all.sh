@@ -31,11 +31,11 @@ run recording      validate-recording.sh
 run full-lifecycle validate-full-lifecycle.sh
 run chaos          validate-chaos.sh
 
-# Optional: partition canary (requires docker-compose)
-if command -v docker-compose &>/dev/null; then
+# Optional: partition canary (requires kubectl + 3-pod cluster)
+if command -v kubectl &>/dev/null && kubectl get pod -n live-streaming sfu-0 sfu-1 sfu-2 &>/dev/null; then
   run partition      validate-partition.sh
 else
-  echo "SKIP   partition (docker-compose not available)"
+  echo "SKIP   partition (kubectl or 3-pod cluster not available)"
 fi
 
 echo
