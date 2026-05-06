@@ -5,9 +5,8 @@
 # succeeds (channel-scoped /api/channels/<arn>/producers shows ≥1 live
 # producer with isPiped=false).
 #
-# Baseline today: TTR is dominated by ICE-disconnect + Redis owner-key
-# expiry. Phase 1 sets the baseline (~30-60s); phase 2 should halve it.
-# Pass threshold: 60s (env: TTR_BUDGET).
+# Phase 2 landed: FailureDetector (6s DEAD) + AutoReclaimPolicy (500ms)
+# + ~5s WHIP retry = ~12s recovery. Pass threshold: 12s (env: TTR_BUDGET).
 #
 # Modeled on scripts/validate-full-lifecycle.sh — same colour helpers,
 # same trap-based cleanup, same wcli driver pod.
@@ -17,7 +16,7 @@ set -euo pipefail
 NS=${NS:-live-streaming}
 ADMIN_TOKEN=${ADMIN_TOKEN:-admin}
 PUBLISH_SECS=${PUBLISH_SECS:-90}
-TTR_BUDGET=${TTR_BUDGET:-60}
+TTR_BUDGET=${TTR_BUDGET:-12}
 MESH_WAIT_SECS=${MESH_WAIT_SECS:-15}
 
 # tty colour helpers (mirror validate-full-lifecycle.sh)

@@ -12,9 +12,8 @@ improvements.
 
 | Phase     | TTR_BUDGET | Why |
 |-----------|------------|-----|
-| current   | **>60s** (measured 2026-04-25)  | Run on fresh image `tilt-f1d27755f0b14b8a` exceeded the 60s budget at all 18 retry attempts. Real baseline is dominated by 30s Redis owner-key TTL + wcli WHIP retry cadence; the 60s budget was optimistic. Bump `TTR_BUDGET=120` for honest pre-migration runs until phase 2 lands. |
 | phase 1   | >60s       | No change — failure detection swap doesn't shorten the TTL-based recovery path by itself. |
-| phase 2   | 12s        | `FailureDetector` (6s to DEAD) + `AutoReclaimPolicy` (500ms jitter) + ~5s WHIP retry. |
+| phase 2   | **12s** (active, set 2026-05-06) | `FailureDetector` (6s to DEAD) + `AutoReclaimPolicy` (500ms jitter) + ~5s WHIP retry. Phase 2 landed via hub#793. |
 | phase 3   | 8s         | `LeastLoadedPlacement` re-claim is fast; client retry remains the dominant factor. |
 
 ## validate-rolling-restart.sh — does a publish stream survive `kubectl rollout restart statefulset/sfu`
