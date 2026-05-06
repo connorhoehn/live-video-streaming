@@ -3,9 +3,13 @@
  * Security-critical: rate limiting prevents resource exhaustion DoS
  */
 
-const { describe, it, beforeEach, afterEach } = require('node:test');
+const { describe, it, beforeEach, afterEach, after } = require('node:test');
 const assert = require('node:assert');
-const { _RateLimiter, rateLimitMiddleware } = require('../src/middleware/rateLimit');
+const { _RateLimiter, _globalLimiter, rateLimitMiddleware } = require('../src/middleware/rateLimit');
+
+after(() => {
+  _globalLimiter.destroy();
+});
 
 describe('RateLimiter', () => {
   let limiter;
