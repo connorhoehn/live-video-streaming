@@ -42,6 +42,7 @@ function normalize(data) {
     description: data.description || '',
     coverImageUrl: data.coverImageUrl || '',
     tags: data.tags ? JSON.parse(data.tags) : [],
+    category: data.category || null,
     visibility: data.visibility || 'private',
     scheduledFor: data.scheduledFor || null,
     scheduledEndsAt: data.scheduledEndsAt || null,
@@ -64,7 +65,7 @@ class SessionStore {
   get connected() { return !!(this.redis && this.redis.connected); }
   get client() { return this.redis.client; }
 
-  async create({ sessionType = 'BROADCAST', ownerId, title, description, coverImageUrl, tags, visibility, scheduledFor, scheduledEndsAt, requireApproval, captionsEnabled, moderationEnabled } = {}) {
+  async create({ sessionType = 'BROADCAST', ownerId, title, description, coverImageUrl, tags, category, visibility, scheduledFor, scheduledEndsAt, requireApproval, captionsEnabled, moderationEnabled } = {}) {
     if (!this.connected) throw new Error('Redis not connected');
     if (!SESSION_TYPES.has(sessionType)) throw new Error(`invalid sessionType: ${sessionType}`);
     if (!ownerId) throw new Error('ownerId required');
@@ -89,6 +90,7 @@ class SessionStore {
       description: description || '',
       coverImageUrl: coverImageUrl || '',
       tags: JSON.stringify(Array.isArray(tags) ? tags : []),
+      category: category || '',
       visibility: VISIBILITIES.has(visibility) ? visibility : 'private',
       scheduledFor: scheduledFor || '',
       scheduledEndsAt: scheduledEndsAt || '',

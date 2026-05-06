@@ -838,3 +838,40 @@ table.channels-table tbody tr.optimistic { opacity: 0.55; }
   border-radius: 8px; cursor: pointer; font-size: 14px;
 }
 .raid-decline-btn:hover { background: var(--border); }
+
+/* ============================================================
+   Breakout Panel
+   ============================================================ */
+.breakout-panel {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 12px;
+}
+.breakout-title { font-size: 14px; font-weight: 600; margin: 0; }
+.breakout-error { color: var(--error, #f87171); font-size: 13px; margin: 0; }
+.breakout-config { display: flex; flex-direction: column; gap: 10px; }
+.breakout-label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.breakout-input {
+  padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--surface2); color: var(--text); font-size: 13px;
+}
+.breakout-start-btn {
+  padding: 9px; background: var(--accent); color: #fff; border: none;
+  border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
+}
+.breakout-start-btn:disabled { opacity: 0.6; cursor: default; }
+.breakout-status { display: flex; flex-direction: column; gap: 10px; }
+.breakout-meta { display: flex; gap: 8px; align-items: center; }
+.breakout-mode-badge {
+  padding: 2px 8px; background: var(--surface2); border-radius: 999px; font-size: 11px;
+}
+.breakout-rooms { display: flex; flex-direction: column; gap: 6px; }
+.breakout-room-row {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 8px 10px; background: var(--surface2); border-radius: 8px; font-size: 13px;
+}
+.breakout-end-btn {
+  padding: 9px; background: transparent; color: var(--accent);
+  border: 1px solid var(--accent); border-radius: 8px; cursor: pointer; font-size: 13px;
+}
+.breakout-end-btn:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.breakout-end-btn:disabled { opacity: 0.6; cursor: default; }

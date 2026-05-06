@@ -56,6 +56,7 @@ module.exports = (dependencies) => {
   router.use('/me/blocks', meBlocksRouter(dependencies));
   router.use('/me/notifications', meNotificationsRouter(dependencies));
   router.get('/search', require('../../api/search')(dependencies));
+  router.use('/series', require('../../api/series')(dependencies));
 
   // Cluster
   router.get('/cluster/snapshot', clusterSnapshot(dependencies));

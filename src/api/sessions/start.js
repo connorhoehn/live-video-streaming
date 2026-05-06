@@ -43,6 +43,11 @@ function startSession(deps) {
       // Optionally transition to LIVE when goLive flag is set
       if (req.body && req.body.goLive === true && session.status === 'CREATING') {
         await sessionStore.setStatus(session.id, 'LIVE');
+        // Category live index
+        if (session.category) {
+          const redis = deps.redisMesh && deps.redisMesh.client;
+          if (redis) redis.sAdd(`category:${session.category}:live`, session.id).catch(() => {});
+        }
       }
 
       const ingestBase = process.env.INGEST_ENDPOINT || `http://localhost:${process.env.PORT || 3001}`;

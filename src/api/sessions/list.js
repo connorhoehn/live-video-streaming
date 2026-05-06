@@ -1,7 +1,8 @@
 'use strict';
 
-// GET /api/sessions?status=LIVE&visibility=public&cursor=<sessionId>&limit=20
+// GET /api/sessions?status=LIVE&visibility=public&category=Music&tag=jazz&cursor=<id>&limit=20
 // Discovery feed — cursor-paginated, sorted by viewerCount desc (hub#1204).
+// Category enum from CATEGORIES_JSON env var. Tags are string[] on session metadata.
 // Cache 10s in-process to reduce Redis scan pressure.
 
 const CACHE_TTL_MS = 10_000;
@@ -20,10 +21,12 @@ function listSessions(deps) {
 
       const status = (req.query.status || 'LIVE').toUpperCase();
       const visibility = req.query.visibility || null;
+      const category = req.query.category || null;
+      const tag = req.query.tag || null;
       const cursor = req.query.cursor || null;
       const limit = Math.min(parseInt(req.query.limit, 10) || DEFAULT_LIMIT, MAX_LIMIT);
 
-      const cacheKey = `${status}:${visibility || '*'}`;
+      const cacheKey = `${status}:${visibility || '*'}:${category || '*'}:${tag || '*'}`;
       const now = Date.now();
 
       let sessions;
@@ -33,6 +36,8 @@ function listSessions(deps) {
         const raw = await sessionStore.listByStatus(status);
         sessions = raw
           .filter(s => !visibility || s.visibility === visibility)
+          .filter(s => !category || s.category === category)
+          .filter(s => !tag || (Array.isArray(s.tags) && s.tags.includes(tag)))
           .map(s => {
             const { streamKey, ...pub } = s;
             return pub;

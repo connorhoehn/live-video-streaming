@@ -23,8 +23,8 @@ function createSession(deps) {
       try {
         session = await sessionStore.create({
           sessionType, ownerId, title, description, coverImageUrl,
-          tags, visibility, scheduledFor, scheduledEndsAt,
-          requireApproval, captionsEnabled, moderationEnabled,
+          tags, category: req.body && req.body.category, visibility,
+          scheduledFor, scheduledEndsAt, requireApproval, captionsEnabled, moderationEnabled,
         });
       } catch (err) {
         if (err.message.includes('required') || err.message.includes('invalid')) {
@@ -104,6 +104,12 @@ function endSession(deps) {
         if (channelArn) await poolService.release('CHANNEL', channelArn).catch(() => {});
         if (stageId) await poolService.release('STAGE', stageId).catch(() => {});
         if (chatRoomArn) await poolService.release('ROOM', chatRoomArn).catch(() => {});
+      }
+
+      // Remove from category live index
+      if (session.category) {
+        const redis = deps.redisMesh && deps.redisMesh.client;
+        if (redis) redis.sRem(`category:${session.category}:live`, session.id).catch(() => {});
       }
 
       // Emit session.ended via webhookDispatcher if available
