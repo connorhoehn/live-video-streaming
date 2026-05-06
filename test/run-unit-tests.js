@@ -72,6 +72,7 @@ const UNIT_TESTS = [
   'event-bus.test.js',
   'post-recording-summarize.test.js',
   'notification-ws-server.test.js',
+  'rotate-keys.test.js',
   // Add more as they're made mockable
 ];
 
