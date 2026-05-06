@@ -148,6 +148,7 @@ const UNIT_TESTS = [
   'meshpipe-idempotency.test.js',
   'managers/MetricsManager.test.js',
   'cluster/lifecycle.test.js',
+  'cluster/kernel.test.js',
   'clips/ClipManager.test.js',
   'config/flags.test.js',
   // Add more as they're made mockable

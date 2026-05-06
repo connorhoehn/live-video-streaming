@@ -68,14 +68,13 @@ describe('cluster/kernel', () => {
       const buildKernel = require('../../src/cluster/kernel');
       const config = {
         nodeId: 'sfu1',
-        redisUrl: 'redis://localhost:6379',
       };
 
       const kernel = await buildKernel(config);
 
       assert.strictEqual(kernel.nodeId, 'sfu1');
       assert.strictEqual(kernel.topic, 'live-video:cluster');
-      assert.deepStrictEqual(kernel.pubsub, { type: 'redis', url: 'redis://localhost:6379' });
+      assert.deepStrictEqual(kernel.pubsub, { type: 'memory' });
       assert.deepStrictEqual(kernel.registry, { type: 'memory' });
       assert.strictEqual(mockCluster.create.mock.calls.length, 1);
     });
@@ -179,10 +178,11 @@ describe('cluster/kernel', () => {
       );
     });
 
-    it('should throw when config.redisUrl is missing', async () => {
+    it('should throw when config.redisUrl is missing and pubsubType is redis', async () => {
       const buildKernel = require('../../src/cluster/kernel');
       const config = {
         nodeId: 'sfu1',
+        pubsubType: 'redis',
       };
 
       await assert.rejects(
