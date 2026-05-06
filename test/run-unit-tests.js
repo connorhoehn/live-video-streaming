@@ -51,6 +51,10 @@ const UNIT_TESTS = [
   'api/pipe-transports/cleanup-pipe-produce.test.js',
   'api/endpoints.test.js',
   'api/jwks-metrics.test.js',
+  'admin-cleanup.test.js',
+  'channel-store.test.js',
+  'entity-registry-mesh-adapter.test.js',
+  'metrics-bridge.test.js',
   // Add more as they're made mockable
 ];
 
