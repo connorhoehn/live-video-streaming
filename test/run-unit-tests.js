@@ -58,6 +58,7 @@ const UNIT_TESTS = [
   'sessions-engagement.test.js',
   'sessions-misc.test.js',
   'sessions-core.test.js',
+  'sessions-breakouts-captions.test.js',
   // Add more as they're made mockable
 ];
 

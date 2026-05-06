@@ -5,7 +5,7 @@
 // Emits session_invite notification to each member's notification queue.
 
 const crypto = require('crypto');
-const { requireOwner } = require('./auth');
+const { requireOwner, resolveOwnerId, isAdminToken } = require('./auth');
 
 const INVITE_TTL_SEC = 24 * 3600;
 
@@ -19,14 +19,17 @@ function inviteGroup(deps) {
       const session = await sessionStore.get(req.params.id);
       if (!session) return res.status(404).json({ error: 'not found' });
 
-      const owner = await requireOwner(req, session);
-      if (!owner) return res.status(403).json({ error: 'forbidden' });
+      const authorized = await requireOwner(req, session);
+      if (!authorized) return res.status(403).json({ error: 'forbidden' });
 
       const { groupId } = req.body || {};
       if (!groupId) return res.status(400).json({ error: 'groupId required' });
 
       const group = await groupService.get(groupId);
       if (!group) return res.status(404).json({ error: 'group not found' });
+
+      // Resolve the actual ownerId string for group ownership check
+      const owner = isAdminToken(req) ? session.ownerId : await resolveOwnerId(req);
       if (group.ownerId !== owner) return res.status(403).json({ error: 'not your group' });
 
       const members = await groupService.getMembers(groupId);
