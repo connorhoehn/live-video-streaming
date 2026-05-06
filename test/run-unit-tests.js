@@ -76,6 +76,7 @@ const UNIT_TESTS = [
   'api-create-stream.test.js',
   'api-playback-tokens.test.js',
   'pool-replenish.test.js',
+  'post-recording-chapters.test.js',
   // Add more as they're made mockable
 ];
 
