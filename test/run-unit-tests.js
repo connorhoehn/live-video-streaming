@@ -61,6 +61,7 @@ const UNIT_TESTS = [
   'channel-store.test.js',
   'entity-registry-mesh-adapter.test.js',
   'metrics-bridge.test.js',
+  'worker-pool.test.js',
   // Add more as they're made mockable
 ];
 

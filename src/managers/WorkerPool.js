@@ -18,6 +18,7 @@ class WorkerPool {
     this.routers = [];
     this.webRtcServers = [];
     this.nextWorkerIndex = 0;
+    this._config = null;
   }
 
   /**
@@ -31,43 +32,70 @@ class WorkerPool {
     const numWorkers = parseInt(process.env.MEDIASOUP_WORKERS) || os.cpus().length;
     log.info({ numWorkers, baseRtcPort }, 'initializing worker pool');
 
+    this._config = { workerConfig, routerConfig, announcedIp, baseRtcPort, enableUdp };
+
     for (let i = 0; i < numWorkers; i++) {
-      try {
-        // Create worker
-        const worker = await mediasoup.createWorker(workerConfig);
-        worker.on('died', () => {
-          log.error({ workerIndex: i, pid: worker.pid }, 'mediasoup worker died');
-          // TODO: implement worker restart logic
-        });
-
-        // Create router
-        const router = await worker.createRouter({ mediaCodecs: routerConfig.mediaCodecs });
-
-        // Create WebRtcServer with unique port per worker
-        const tcpPort = baseRtcPort + i;
-        const listenInfos = [
-          { protocol: 'tcp', ip: '0.0.0.0', announcedAddress: announcedIp, port: tcpPort }
-        ];
-
-        if (enableUdp) {
-          const udpPort = (baseRtcPort - 1) + i; // e.g. 40000, 40001, 40002...
-          listenInfos.unshift({ protocol: 'udp', ip: '0.0.0.0', announcedAddress: announcedIp, port: udpPort });
-        }
-
-        const webRtcServer = await worker.createWebRtcServer({ listenInfos });
-
-        this.workers.push(worker);
-        this.routers.push(router);
-        this.webRtcServers.push(webRtcServer);
-
-        log.info({ workerIndex: i, pid: worker.pid, tcpPort, udpPort: enableUdp ? udpPort : null }, 'worker initialized');
-      } catch (err) {
-        log.error({ workerIndex: i, err: err.message }, 'failed to initialize worker');
-        throw err;
-      }
+      await this._createWorker(i);
     }
 
     log.info({ numWorkers: this.workers.length }, 'worker pool initialized');
+  }
+
+  async _createWorker(index) {
+    const { workerConfig, routerConfig, announcedIp, baseRtcPort, enableUdp } = this._config;
+
+    try {
+      // Create worker
+      const worker = await mediasoup.createWorker(workerConfig);
+      worker.on('died', async () => {
+        log.error({ workerIndex: index, pid: worker.pid }, 'mediasoup worker died, restarting');
+        try {
+          await this._restartWorker(index);
+          log.info({ workerIndex: index }, 'worker restarted successfully');
+        } catch (err) {
+          log.error({ workerIndex: index, err: err.message }, 'failed to restart worker');
+        }
+      });
+
+      // Create router
+      const router = await worker.createRouter({ mediaCodecs: routerConfig.mediaCodecs });
+
+      // Create WebRtcServer with unique port per worker
+      const tcpPort = baseRtcPort + index;
+      let udpPort = null;
+      const listenInfos = [
+        { protocol: 'tcp', ip: '0.0.0.0', announcedAddress: announcedIp, port: tcpPort }
+      ];
+
+      if (enableUdp) {
+        udpPort = (baseRtcPort - 1) + index; // e.g. 40000, 40001, 40002...
+        listenInfos.unshift({ protocol: 'udp', ip: '0.0.0.0', announcedAddress: announcedIp, port: udpPort });
+      }
+
+      const webRtcServer = await worker.createWebRtcServer({ listenInfos });
+
+      this.workers[index] = worker;
+      this.routers[index] = router;
+      this.webRtcServers[index] = webRtcServer;
+
+      log.info({ workerIndex: index, pid: worker.pid, tcpPort, udpPort }, 'worker initialized');
+    } catch (err) {
+      log.error({ workerIndex: index, err: err.message }, 'failed to create worker');
+      throw err;
+    }
+  }
+
+  async _restartWorker(index) {
+    const oldWorker = this.workers[index];
+    if (oldWorker && !oldWorker.closed) {
+      try {
+        oldWorker.close();
+      } catch (err) {
+        log.warn({ workerIndex: index, err: err.message }, 'error closing dead worker');
+      }
+    }
+
+    await this._createWorker(index);
   }
 
   /**
