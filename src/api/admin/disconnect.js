@@ -1,7 +1,6 @@
 'use strict';
 
 const express = require('express');
-const router = express.Router();
 const log = require('../../log').child({ subsystem: 'api-admin-disconnect' });
 
 function isAuthorized(req) {
@@ -12,6 +11,8 @@ function isAuthorized(req) {
 }
 
 module.exports = (deps) => {
+  const router = express.Router();
+
   // DELETE /api/admin/channels/:arn/participants/:participantId
   router.delete('/channels/:arn/participants/:participantId', async (req, res) => {
     if (!isAuthorized(req)) return res.status(401).json({ error: 'unauthorized' });
