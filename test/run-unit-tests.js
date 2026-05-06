@@ -62,6 +62,7 @@ const UNIT_TESTS = [
   'entity-registry-mesh-adapter.test.js',
   'metrics-bridge.test.js',
   'worker-pool.test.js',
+  'cluster/peerLoad.test.js',
   // Add more as they're made mockable
 ];
 

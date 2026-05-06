@@ -1,0 +1,515 @@
+/**
+ * Unit tests for src/cluster/peerLoad.js (TD-20)
+ * Cluster coordination infrastructure for RebalancePolicy
+ */
+
+const { describe, it, beforeEach, afterEach, mock } = require('node:test');
+const assert = require('node:assert');
+const { PeerLoadGossip, defaultLoadSampler, KEY_PREFIX } = require('../../src/cluster/peerLoad');
+
+// Mock Redis client
+function createMockRedis() {
+  const store = new Map();
+  const expirations = new Map();
+
+  return {
+    connected: true,
+    client: {
+      hSet: mock.fn(async (key, payload) => {
+        store.set(key, { ...payload });
+      }),
+      hGetAll: mock.fn(async (key) => {
+        return store.get(key) || null;
+      }),
+      del: mock.fn(async (key) => {
+        store.delete(key);
+        expirations.delete(key);
+      }),
+      expire: mock.fn(async (key, seconds) => {
+        expirations.set(key, seconds);
+      }),
+      keys: mock.fn(async (pattern) => {
+        const regex = new RegExp('^' + pattern.replace('*', '.*') + '$');
+        return Array.from(store.keys()).filter(k => regex.test(k));
+      }),
+    },
+    _store: store,
+    _expirations: expirations,
+  };
+}
+
+describe('PeerLoadGossip', () => {
+  describe('constructor', () => {
+    it('requires nodeId', () => {
+      assert.throws(() => new PeerLoadGossip(), /nodeId is required/);
+      assert.throws(() => new PeerLoadGossip({}), /nodeId is required/);
+    });
+
+    it('accepts minimal config', () => {
+      const gossip = new PeerLoadGossip({ nodeId: 'node-1' });
+      assert.strictEqual(gossip.nodeId, 'node-1');
+      assert.strictEqual(gossip.intervalMs, 5000);
+      assert.strictEqual(gossip.staleAfterMs, 30000);
+    });
+
+    it('allows custom intervals', () => {
+      const gossip = new PeerLoadGossip({
+        nodeId: 'node-1',
+        intervalMs: 10000,
+        staleAfterMs: 60000,
+      });
+      assert.strictEqual(gossip.intervalMs, 10000);
+      assert.strictEqual(gossip.staleAfterMs, 60000);
+    });
+
+    it('calculates TTL as 3x stale window', () => {
+      const gossip = new PeerLoadGossip({ nodeId: 'node-1', staleAfterMs: 30000 });
+      assert.strictEqual(gossip._ttlSeconds, 90); // 30000 / 1000 * 3
+    });
+
+    it('sets correct Redis key', () => {
+      const gossip = new PeerLoadGossip({ nodeId: 'test-node' });
+      assert.strictEqual(gossip._key, `${KEY_PREFIX}test-node`);
+    });
+  });
+
+  describe('start() and stop()', () => {
+    let redisMock;
+    let gossip;
+
+    beforeEach(() => {
+      redisMock = createMockRedis();
+      gossip = new PeerLoadGossip({
+        redisMesh: redisMock,
+        nodeId: 'node-1',
+        intervalMs: 100, // fast interval for testing
+      });
+    });
+
+    afterEach(async () => {
+      if (gossip) {
+        await gossip.stop();
+      }
+    });
+
+    it('requires loadSampler function', () => {
+      assert.throws(() => gossip.start(), /loadSampler must be a function/);
+      assert.throws(() => gossip.start('not-a-function'), /loadSampler must be a function/);
+    });
+
+    it('publishes immediately on start', async () => {
+      const sampler = () => ({ egressBps: 1000, channelCount: 5, cpuPct: 25 });
+      gossip.start(sampler);
+
+      // Give time for immediate tick
+      await new Promise(resolve => setTimeout(resolve, 10));
+
+      assert.strictEqual(redisMock.client.hSet.mock.calls.length, 1);
+      const [key, payload] = redisMock.client.hSet.mock.calls[0].arguments;
+      assert.strictEqual(key, `${KEY_PREFIX}node-1`);
+      assert.strictEqual(payload.egressBps, '1000');
+      assert.strictEqual(payload.channelCount, '5');
+      assert.strictEqual(payload.cpuPct, '25');
+      assert.ok(Number(payload.ts) > 0);
+    });
+
+    it('publishes periodically', async () => {
+      let callCount = 0;
+      const sampler = () => {
+        callCount++;
+        return { egressBps: callCount * 100, channelCount: callCount, cpuPct: 10 };
+      };
+
+      gossip.start(sampler);
+      await new Promise(resolve => setTimeout(resolve, 250)); // 2-3 ticks at 100ms interval
+
+      assert.ok(callCount >= 2, `expected at least 2 calls, got ${callCount}`);
+    });
+
+    it('sets TTL on publish', async () => {
+      const sampler = () => ({ egressBps: 500, channelCount: 2, cpuPct: 15 });
+      gossip.start(sampler);
+
+      await new Promise(resolve => setTimeout(resolve, 10));
+
+      assert.strictEqual(redisMock.client.expire.mock.calls.length, 1);
+      const [key, ttl] = redisMock.client.expire.mock.calls[0].arguments;
+      assert.strictEqual(key, `${KEY_PREFIX}node-1`);
+      assert.strictEqual(ttl, 90); // 30000ms * 3 / 1000
+    });
+
+    it('stop() clears interval and deletes key', async () => {
+      const sampler = () => ({ egressBps: 100, channelCount: 1, cpuPct: 5 });
+      gossip.start(sampler);
+
+      await new Promise(resolve => setTimeout(resolve, 10));
+      assert.ok(gossip.timer, 'timer should be set');
+
+      await gossip.stop();
+
+      assert.strictEqual(gossip.timer, null);
+      assert.strictEqual(redisMock.client.del.mock.calls.length, 1);
+      assert.strictEqual(redisMock.client.del.mock.calls[0].arguments[0], `${KEY_PREFIX}node-1`);
+    });
+
+    it('stop() is idempotent', async () => {
+      const sampler = () => ({ egressBps: 100, channelCount: 1, cpuPct: 5 });
+      gossip.start(sampler);
+
+      await gossip.stop();
+      await gossip.stop(); // should not throw
+
+      assert.strictEqual(gossip.timer, null);
+    });
+
+    it('handles sampler errors gracefully', async () => {
+      const sampler = () => {
+        throw new Error('sampler explosion');
+      };
+
+      gossip.start(sampler);
+      await new Promise(resolve => setTimeout(resolve, 10));
+
+      // Should not crash; publish should not have been called
+      assert.strictEqual(redisMock.client.hSet.mock.calls.length, 0);
+    });
+
+    it('no-ops when Redis not connected', async () => {
+      const disconnectedGossip = new PeerLoadGossip({
+        redisMesh: { connected: false, client: null },
+        nodeId: 'node-2',
+      });
+
+      const sampler = () => ({ egressBps: 100, channelCount: 1, cpuPct: 5 });
+      disconnectedGossip.start(sampler); // should not throw
+      await disconnectedGossip.stop(); // should not throw
+
+      assert.strictEqual(disconnectedGossip.timer, null);
+    });
+
+    it('coerces malformed samples to safe values', async () => {
+      const sampler = () => ({ egressBps: 'not-a-number', channelCount: null, cpuPct: undefined });
+      gossip.start(sampler);
+
+      await new Promise(resolve => setTimeout(resolve, 10));
+
+      const [, payload] = redisMock.client.hSet.mock.calls[0].arguments;
+      assert.strictEqual(payload.egressBps, '0');
+      assert.strictEqual(payload.channelCount, '0');
+      assert.strictEqual(payload.cpuPct, '0');
+    });
+  });
+
+  describe('getPeerLoadMap()', () => {
+    let redisMock;
+    let gossip;
+
+    beforeEach(() => {
+      redisMock = createMockRedis();
+      gossip = new PeerLoadGossip({
+        redisMesh: redisMock,
+        nodeId: 'node-1',
+        staleAfterMs: 30000,
+      });
+    });
+
+    it('returns empty map when Redis not connected', async () => {
+      const disconnectedGossip = new PeerLoadGossip({
+        redisMesh: null,
+        nodeId: 'node-2',
+      });
+
+      const map = await disconnectedGossip.getPeerLoadMap();
+      assert.strictEqual(map.size, 0);
+    });
+
+    it('returns peer load for all live nodes', async () => {
+      const now = Date.now();
+      redisMock._store.set(`${KEY_PREFIX}node-a`, {
+        egressBps: '1000',
+        channelCount: '5',
+        cpuPct: '25',
+        ts: String(now - 1000),
+      });
+      redisMock._store.set(`${KEY_PREFIX}node-b`, {
+        egressBps: '2000',
+        channelCount: '10',
+        cpuPct: '50',
+        ts: String(now - 2000),
+      });
+
+      const map = await gossip.getPeerLoadMap();
+
+      assert.strictEqual(map.size, 2);
+      assert.deepStrictEqual(map.get('node-a'), {
+        egressBps: 1000,
+        channelCount: 5,
+        cpuPct: 25,
+        ts: now - 1000,
+      });
+      assert.deepStrictEqual(map.get('node-b'), {
+        egressBps: 2000,
+        channelCount: 10,
+        cpuPct: 50,
+        ts: now - 2000,
+      });
+    });
+
+    it('filters stale entries', async () => {
+      const now = Date.now();
+      redisMock._store.set(`${KEY_PREFIX}node-fresh`, {
+        egressBps: '1000',
+        channelCount: '5',
+        cpuPct: '25',
+        ts: String(now - 5000), // 5 seconds ago (fresh)
+      });
+      redisMock._store.set(`${KEY_PREFIX}node-stale`, {
+        egressBps: '2000',
+        channelCount: '10',
+        cpuPct: '50',
+        ts: String(now - 35000), // 35 seconds ago (stale with 30s threshold)
+      });
+
+      const map = await gossip.getPeerLoadMap();
+
+      assert.strictEqual(map.size, 1);
+      assert.ok(map.has('node-fresh'));
+      assert.ok(!map.has('node-stale'));
+    });
+
+    it('skips entries with missing ts', async () => {
+      redisMock._store.set(`${KEY_PREFIX}node-no-ts`, {
+        egressBps: '1000',
+        channelCount: '5',
+        cpuPct: '25',
+        // ts missing
+      });
+
+      const map = await gossip.getPeerLoadMap();
+      assert.strictEqual(map.size, 0);
+    });
+
+    it('skips entries with invalid ts', async () => {
+      redisMock._store.set(`${KEY_PREFIX}node-bad-ts`, {
+        egressBps: '1000',
+        channelCount: '5',
+        cpuPct: '25',
+        ts: 'not-a-timestamp',
+      });
+
+      const map = await gossip.getPeerLoadMap();
+      assert.strictEqual(map.size, 0);
+    });
+
+    it('handles keys() error gracefully', async () => {
+      redisMock.client.keys = mock.fn(async () => {
+        throw new Error('Redis keys failed');
+      });
+
+      const map = await gossip.getPeerLoadMap();
+      assert.strictEqual(map.size, 0);
+    });
+
+    it('handles hGetAll() error gracefully', async () => {
+      const now = Date.now();
+      redisMock._store.set(`${KEY_PREFIX}node-1`, {
+        egressBps: '1000',
+        channelCount: '5',
+        cpuPct: '25',
+        ts: String(now),
+      });
+
+      redisMock.client.hGetAll = mock.fn(async () => {
+        throw new Error('hGetAll failed');
+      });
+
+      const map = await gossip.getPeerLoadMap();
+      assert.strictEqual(map.size, 0);
+    });
+  });
+
+  describe('peerLoadProvider()', () => {
+    let redisMock;
+    let gossip;
+
+    beforeEach(() => {
+      redisMock = createMockRedis();
+      gossip = new PeerLoadGossip({
+        redisMesh: redisMock,
+        nodeId: 'node-1',
+      });
+    });
+
+    it('returns Map<nodeId, egressBps>', async () => {
+      const now = Date.now();
+      redisMock._store.set(`${KEY_PREFIX}node-a`, {
+        egressBps: '5000',
+        channelCount: '10',
+        cpuPct: '30',
+        ts: String(now),
+      });
+      redisMock._store.set(`${KEY_PREFIX}node-b`, {
+        egressBps: '3000',
+        channelCount: '5',
+        cpuPct: '20',
+        ts: String(now),
+      });
+
+      const loadMap = await gossip.peerLoadProvider();
+
+      assert.ok(loadMap instanceof Map);
+      assert.strictEqual(loadMap.size, 2);
+      assert.strictEqual(loadMap.get('node-a'), 5000);
+      assert.strictEqual(loadMap.get('node-b'), 3000);
+    });
+
+    it('returns empty map when Redis not connected', async () => {
+      const disconnectedGossip = new PeerLoadGossip({
+        redisMesh: null,
+        nodeId: 'node-2',
+      });
+
+      const loadMap = await disconnectedGossip.peerLoadProvider();
+      assert.strictEqual(loadMap.size, 0);
+    });
+  });
+});
+
+describe('defaultLoadSampler', () => {
+  it('returns zeros for deps fields when deps is missing', () => {
+    const sample = defaultLoadSampler();
+    assert.strictEqual(sample.egressBps, 0);
+    assert.strictEqual(sample.channelCount, 0);
+    assert.ok(typeof sample.cpuPct === 'number' && sample.cpuPct >= 0 && sample.cpuPct <= 100);
+  });
+
+  it('returns zeros for deps fields when deps is empty object', () => {
+    const sample = defaultLoadSampler({});
+    assert.strictEqual(sample.egressBps, 0);
+    assert.strictEqual(sample.channelCount, 0);
+    assert.ok(typeof sample.cpuPct === 'number' && sample.cpuPct >= 0 && sample.cpuPct <= 100);
+  });
+
+  it('aggregates egressBps from transportManager array', () => {
+    const deps = {
+      transportManager: {
+        getProducerStats: () => [
+          { egressBps: 1000 },
+          { egressBps: 2000 },
+          { egressBps: 1500 },
+        ],
+      },
+    };
+
+    const sample = defaultLoadSampler(deps);
+    assert.strictEqual(sample.egressBps, 4500);
+  });
+
+  it('handles single number from transportManager', () => {
+    const deps = {
+      transportManager: {
+        getProducerStats: () => 5000,
+      },
+    };
+
+    const sample = defaultLoadSampler(deps);
+    assert.strictEqual(sample.egressBps, 5000);
+  });
+
+  it('handles bitrate field fallback', () => {
+    const deps = {
+      transportManager: {
+        getProducerStats: () => [
+          { bitrate: 1000 },
+          { bytesPerSec: 2000 },
+        ],
+      },
+    };
+
+    const sample = defaultLoadSampler(deps);
+    assert.strictEqual(sample.egressBps, 3000);
+  });
+
+  it('handles object format from transportManager', () => {
+    const deps = {
+      transportManager: {
+        getProducerStats: () => ({
+          producer1: { egressBps: 1000 },
+          producer2: { egressBps: 2000 },
+        }),
+      },
+    };
+
+    const sample = defaultLoadSampler(deps);
+    assert.strictEqual(sample.egressBps, 3000);
+  });
+
+  it('gets channelCount from channelOwnership', () => {
+    const deps = {
+      channelOwnership: {
+        list: () => ['arn1', 'arn2', 'arn3'],
+      },
+    };
+
+    const sample = defaultLoadSampler(deps);
+    assert.strictEqual(sample.channelCount, 3);
+  });
+
+  it('handles missing channelOwnership gracefully', () => {
+    const deps = {
+      channelOwnership: null,
+    };
+
+    const sample = defaultLoadSampler(deps);
+    assert.strictEqual(sample.channelCount, 0);
+  });
+
+  it('calculates cpuPct from os.loadavg()', () => {
+    // Can't mock os.loadavg directly, but we can verify the field exists
+    const sample = defaultLoadSampler({});
+    assert.ok(typeof sample.cpuPct === 'number');
+    assert.ok(sample.cpuPct >= 0 && sample.cpuPct <= 100);
+  });
+
+  it('handles transportManager errors gracefully', () => {
+    const deps = {
+      transportManager: {
+        getProducerStats: () => {
+          throw new Error('stats explosion');
+        },
+      },
+    };
+
+    const sample = defaultLoadSampler(deps);
+    assert.strictEqual(sample.egressBps, 0);
+  });
+
+  it('handles channelOwnership errors gracefully', () => {
+    const deps = {
+      channelOwnership: {
+        list: () => {
+          throw new Error('list explosion');
+        },
+      },
+    };
+
+    const sample = defaultLoadSampler(deps);
+    assert.strictEqual(sample.channelCount, 0);
+  });
+
+  it('produces complete sample with all deps wired', () => {
+    const deps = {
+      transportManager: {
+        getProducerStats: () => [{ egressBps: 1000 }, { egressBps: 2000 }],
+      },
+      channelOwnership: {
+        list: () => ['arn1', 'arn2'],
+      },
+    };
+
+    const sample = defaultLoadSampler(deps);
+    assert.strictEqual(sample.egressBps, 3000);
+    assert.strictEqual(sample.channelCount, 2);
+    assert.ok(typeof sample.cpuPct === 'number');
+  });
+});
