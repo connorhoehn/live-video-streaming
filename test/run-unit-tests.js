@@ -130,6 +130,7 @@ const UNIT_TESTS = [
   'api-mesh-handlers.test.js',
   'api-pipe-transports.test.js',
   'api-channel-rotatekey-peers.test.js',
+  'api-pipe-produce-nodes.test.js',
   // Add more as they're made mockable
 ];
 

@@ -1,7 +1,7 @@
 const express = require('express');
-const router = express.Router();
 
 module.exports = (dependencies) => {
+  const router = express.Router();
   router.get('/', (req, res) => {
     const peers = dependencies.peerManager.getAllPeers();
     res.json(peers);

@@ -1,8 +1,8 @@
 const express = require('express');
 const http = require('http');
-const router = express.Router();
 
 module.exports = (dependencies) => {
+  const router = express.Router();
   // GET /nodes — cluster node discovery
   router.get('/', (req, res) => {
     if (dependencies.clusterAdapter) {
