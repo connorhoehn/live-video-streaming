@@ -35,6 +35,7 @@ const UNIT_TESTS = [
   'api/channels/clips.test.js',
   'api/admin/cleanup.test.js',
   'api/admin/quotas.test.js',
+  'api/channels/producers.test.js',
   // Add more as they're made mockable
 ];
 
