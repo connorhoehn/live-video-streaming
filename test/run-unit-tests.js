@@ -147,6 +147,8 @@ const UNIT_TESTS = [
   'StreamEventsHub.test.js',
   'meshpipe-idempotency.test.js',
   'managers/MetricsManager.test.js',
+  'managers/PeerManager.test.js',
+  'managers/ConfigManager.test.js',
   'cluster/lifecycle.test.js',
   'cluster/kernel.test.js',
   'clips/ClipManager.test.js',
