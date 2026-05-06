@@ -77,6 +77,7 @@ const UNIT_TESTS = [
   'api-playback-tokens.test.js',
   'pool-replenish.test.js',
   'post-recording-chapters.test.js',
+  'scheduled-session-tracker.test.js',
   // Add more as they're made mockable
 ];
 
