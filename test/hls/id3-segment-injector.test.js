@@ -83,6 +83,21 @@ function makeQueue() {
   };
 }
 
+// Returns a mock watcher EventEmitter and wires fs.watch so that
+// emitting ('rename', name) or ('change', name) on the watcher
+// forwards to the callback the source passes to watch(dir, cb).
+function makeWatchSeam(fsImpl) {
+  const watcher = new EventEmitter();
+  fsImpl.watch = (dir, cb) => {
+    if (cb) {
+      watcher.on('rename', (name) => cb('rename', name));
+      watcher.on('change', (name) => cb('change', name));
+    }
+    return watcher;
+  };
+  return watcher;
+}
+
 // ── Tests: buildId3v2 ──────────────────────────────────────────────────
 
 async function testBuildId3v2EmptyArray() {
@@ -473,8 +488,7 @@ async function testProcessesValidSegmentAfterDebounce() {
   const fs = makeFsMock();
   fs.dirs.add('/segments');
   fs.files.set('/segments/seg_00001.ts', Buffer.from('fake ts'));
-  const watcher = new EventEmitter();
-  fs.watch = () => watcher;
+  const watcher = makeWatchSeam(fs);
 
   let drainCallCount = 0;
   let drainArgs = null;
@@ -513,8 +527,7 @@ async function testDebounceMultipleRenames() {
   const fs = makeFsMock();
   fs.dirs.add('/segments');
   fs.files.set('/segments/seg_00001.ts', Buffer.from('fake ts'));
-  const watcher = new EventEmitter();
-  fs.watch = () => watcher;
+  const watcher = makeWatchSeam(fs);
 
   let drainCallCount = 0;
   const queue = {
@@ -604,8 +617,7 @@ async function testWritesId3AndSpawnsFfmpeg() {
   const fs = makeFsMock();
   fs.dirs.add('/segments');
   fs.files.set('/segments/seg_00001.ts', Buffer.from('fake ts'));
-  const watcher = new EventEmitter();
-  fs.watch = () => watcher;
+  const watcher = makeWatchSeam(fs);
 
   const queue = { drainForSegment: () => [{ payload: 'ad-marker' }] };
   const spawn = makeSpawnMock();
@@ -655,8 +667,7 @@ async function testHandlesFfmpegFailure() {
   const fs = makeFsMock();
   fs.dirs.add('/segments');
   fs.files.set('/segments/seg_00002.ts', Buffer.from('fake ts'));
-  const watcher = new EventEmitter();
-  fs.watch = () => watcher;
+  const watcher = makeWatchSeam(fs);
 
   const queue = { drainForSegment: () => [{ payload: 'test' }] };
   const spawn = makeSpawnMock();
@@ -692,8 +703,7 @@ async function testCleansUpAfterRenameFailure() {
   const fs = makeFsMock();
   fs.dirs.add('/segments');
   fs.files.set('/segments/seg_00003.ts', Buffer.from('fake ts'));
-  const watcher = new EventEmitter();
-  fs.watch = () => watcher;
+  const watcher = makeWatchSeam(fs);
 
   const queue = { drainForSegment: () => [{ payload: 'test' }] };
   const spawn = makeSpawnMock();
@@ -732,8 +742,7 @@ async function testDoesNotReprocessSegments() {
   const fs = makeFsMock();
   fs.dirs.add('/segments');
   fs.files.set('/segments/seg_00004.ts', Buffer.from('fake ts'));
-  const watcher = new EventEmitter();
-  fs.watch = () => watcher;
+  const watcher = makeWatchSeam(fs);
 
   let drainCallCount = 0;
   const queue = {
