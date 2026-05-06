@@ -68,6 +68,7 @@ const UNIT_TESTS = [
   'api-me-profile-push-admin.test.js',
   'text-moderator.test.js',
   'agent-participant.test.js',
+  'ics-builder.test.js',
   // Add more as they're made mockable
 ];
 
