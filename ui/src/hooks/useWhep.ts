@@ -57,6 +57,9 @@ const INITIAL_STATS: WhepStats = {
 
 const INITIAL_CONN: WhepConnectionState = { ice: 'new', conn: 'new' };
 
+const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 16000, 30000];
+const MAX_RECONNECT_ATTEMPTS = 5;
+
 export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
   const [phase, setPhase] = useState<WhepPhase>('idle');
   const [error, setError] = useState<string | null>(null);
@@ -70,6 +73,10 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
   const resourceRef = useRef<string | null>(null);
   const statsTimerRef = useRef<number | null>(null);
   const watchdogRef = useRef<number | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectAttemptRef = useRef(0);
+  const arnRef = useRef<string | null>(null);
+  const stoppedRef = useRef(false);
   const debugRef = useRef(opts.debug ?? true);
   debugRef.current = opts.debug ?? true;
 
@@ -92,9 +99,15 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
       window.clearTimeout(watchdogRef.current);
       watchdogRef.current = null;
     }
+    if (reconnectTimerRef.current != null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
   }, []);
 
   const stop = useCallback(async () => {
+    stoppedRef.current = true;
+    reconnectAttemptRef.current = 0;
     clearTimers();
     const resource = resourceRef.current;
     resourceRef.current = null;
@@ -154,11 +167,46 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
     }, 1000);
   }, []);
 
+  const scheduleReconnect = useCallback((arn: string) => {
+    if (stoppedRef.current) return;
+    const attempt = reconnectAttemptRef.current;
+    if (attempt >= MAX_RECONNECT_ATTEMPTS) {
+      const msg = `gave up after ${MAX_RECONNECT_ATTEMPTS} reconnect attempts`;
+      append(msg, 'err');
+      setError(msg);
+      setPhase('failed');
+      return;
+    }
+    const delayMs = RECONNECT_DELAYS_MS[Math.min(attempt, RECONNECT_DELAYS_MS.length - 1)];
+    reconnectAttemptRef.current = attempt + 1;
+    append(`reconnecting in ${delayMs / 1000}s (attempt ${attempt + 1}/${MAX_RECONNECT_ATTEMPTS})`, 'warn');
+    reconnectTimerRef.current = window.setTimeout(() => {
+      if (!stoppedRef.current) {
+        // Tear down the old PC/resource before reconnecting
+        const resource = resourceRef.current;
+        resourceRef.current = null;
+        if (resource) void whepTeardown(resource);
+        const pc = pcRef.current;
+        pcRef.current = null;
+        if (pc) { try { pc.close(); } catch { /* ignore */ } }
+        void startRef.current(arn);
+      }
+    }, delayMs);
+  }, [append]);
+
+  // startRef avoids stale closure in scheduleReconnect
+  const startRef = useRef<(arn: string) => Promise<void>>(async () => {});
+
   const start = useCallback(async (arn: string) => {
     if (!arn) return;
-    setError(null);
+    stoppedRef.current = false;
+    arnRef.current = arn;
+    // Reset attempt counter only on explicit user-initiated start (not reconnects)
+    if (reconnectAttemptRef.current === 0) {
+      setError(null);
+    }
     setPhase('connecting');
-    append('=== start ===');
+    append(reconnectAttemptRef.current === 0 ? '=== start ===' : `=== reconnect attempt ${reconnectAttemptRef.current} ===`);
 
     try {
       const ice = await api.iceServers().catch((e: Error) => {
@@ -207,6 +255,7 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
         const lvl: LogLevel = s === 'failed' ? 'err' : 'info';
         append(`connectionState → ${s}`, lvl);
         if (s === 'connected') {
+          reconnectAttemptRef.current = 0; // reset on successful connect
           setPhase('live');
           if (watchdogRef.current != null) {
             window.clearTimeout(watchdogRef.current);
@@ -214,8 +263,7 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
           }
         }
         if (s === 'failed') {
-          setPhase('failed');
-          setError('peer connection failed');
+          scheduleReconnect(arn);
         }
       });
 
@@ -276,7 +324,10 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
       setError(msg);
       setPhase('failed');
     }
-  }, [append, opts, startStatsPolling]);
+  }, [append, opts, startStatsPolling, scheduleReconnect]);
+
+  // Keep startRef current so scheduleReconnect can call it without stale closure
+  useEffect(() => { startRef.current = start; }, [start]);
 
   // Cleanup on unmount.
   useEffect(() => {
