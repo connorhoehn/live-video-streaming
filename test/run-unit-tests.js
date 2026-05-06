@@ -83,6 +83,7 @@ const UNIT_TESTS = [
   'clip-extractor.test.js',
   'block-list-service.test.js',
   'audit-log.test.js',
+  'lobby-store.test.js',
   // Add more as they're made mockable
 ];
 
