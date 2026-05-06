@@ -44,7 +44,7 @@ a=rtpmap:96 VP8/90000
 // ── Test doubles ─────────────────────────────────────────────────────────────
 
 function makeReq({ method = 'POST', headers = {}, body = '', params = {}, query = {} } = {}) {
-  return { method, headers, body, params, query };
+  return { method, headers, body, params, query, ip: '127.0.0.1' };
 }
 
 function makeRes() {
