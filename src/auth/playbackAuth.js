@@ -26,7 +26,7 @@ const keys = require('./keys');
  */
 function generatePlaybackToken(channelArn, options = {}) {
   const ttlSeconds = options.ttlSeconds || 3600;
-  const keyData = keys.load();
+  const activeKey = keys.activeKey();
 
   const payload = {
     channelArn,
@@ -38,9 +38,9 @@ function generatePlaybackToken(channelArn, options = {}) {
     payload.viewerSession = options.viewerSession;
   }
 
-  const token = jwt.sign(payload, keyData.activeKey.privateKey, {
+  const token = jwt.sign(payload, activeKey.privateKey, {
     algorithm: 'RS256',
-    keyid: keyData.activeKey.kid,
+    keyid: activeKey.kid,
   });
 
   return token;
@@ -53,10 +53,10 @@ function generatePlaybackToken(channelArn, options = {}) {
  */
 function verifyPlaybackToken(token) {
   try {
-    const keyData = keys.load();
+    const publicKeys = keys.allPublicKeys();
 
     // Try each public key (supports rotation)
-    for (const keyInfo of keyData.allPublicKeys) {
+    for (const keyInfo of publicKeys) {
       try {
         const decoded = jwt.verify(token, keyInfo.publicKey, {
           algorithms: ['RS256'],

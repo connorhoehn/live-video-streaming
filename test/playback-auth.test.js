@@ -13,11 +13,8 @@ const mockKeys = (() => {
   const kid = crypto.createHash('sha256').update(publicKey).digest('hex').slice(0, 16);
 
   return {
-    activeKey: { privateKey, publicKey, kid },
-    allPublicKeys: [{ publicKey, kid }],
-    load: function () {
-      return this;
-    },
+    activeKey: () => ({ privateKey, publicKey, kid }),
+    allPublicKeys: () => [{ publicKey, kid }],
   };
 })();
 
@@ -71,7 +68,7 @@ describe('🧪 Playback Auth Tests', () => {
     assert.ok(decoded.payload.exp);
     assert.ok(decoded.payload.iat);
     assert.strictEqual(decoded.header.alg, 'RS256');
-    assert.strictEqual(decoded.header.kid, mockKeys.activeKey.kid);
+    assert.strictEqual(decoded.header.kid, mockKeys.activeKey().kid);
   });
 
   it('generatePlaybackToken respects ttlSeconds option', () => {
@@ -110,9 +107,9 @@ describe('🧪 Playback Auth Tests', () => {
       iat: Math.floor(Date.now() / 1000) - 7200,
     };
 
-    const token = jwt.sign(payload, mockKeys.activeKey.privateKey, {
+    const token = jwt.sign(payload, mockKeys.activeKey().privateKey, {
       algorithm: 'RS256',
-      keyid: mockKeys.activeKey.kid,
+      keyid: mockKeys.activeKey().kid,
     });
 
     const decoded = verifyPlaybackToken(token);

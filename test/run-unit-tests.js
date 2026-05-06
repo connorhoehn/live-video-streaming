@@ -74,6 +74,7 @@ const UNIT_TESTS = [
   'notification-ws-server.test.js',
   'rotate-keys.test.js',
   'api-create-stream.test.js',
+  'api-playback-tokens.test.js',
   // Add more as they're made mockable
 ];
 
