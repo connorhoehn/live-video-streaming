@@ -86,6 +86,7 @@ const UNIT_TESTS = [
   'lobby-store.test.js',
   'geo-tracker.test.js',
   'analytics-collector.test.js',
+  'api-admin-sessions.test.js',
   // Add more as they're made mockable
 ];
 
