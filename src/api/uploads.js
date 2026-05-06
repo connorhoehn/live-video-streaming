@@ -125,6 +125,47 @@ module.exports = (deps) => {
   return r;
 };
 
+// GET /api/videos — cursor-paginated list (newest first), optional ownerId filter
+module.exports.listVideosHandler = (deps) => async (req, res) => {
+  try {
+    const redis = deps.redisMesh && deps.redisMesh.client;
+    if (!redis) return res.status(503).json({ error: 'unavailable' });
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
+    const cursor = req.query.cursor ? parseInt(req.query.cursor, 10) : '+Inf';
+    const ownerId = req.query.ownerId || null;
+    const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
+    const requesterId = m ? m[1].slice(0, 64) : null;
+    const isAdmin = requesterId === (process.env.ADMIN_TOKEN || 'admin');
+
+    // ZREVRANGEBYSCORE for cursor pagination (score = createdAt ms)
+    const ids = await redis.zRangeByScore(VIDEOS_SET, '-inf', cursor === '+Inf' ? '+inf' : String(cursor), {
+      REV: true, LIMIT: { offset: 0, count: limit + 1 },
+    }).catch(() => []);
+
+    const videos = [];
+    for (const id of ids.slice(0, limit)) {
+      const v = await redis.hGetAll(VIDEO_KEY(id)).catch(() => null);
+      if (!v || !v.id) continue;
+      if (ownerId && v.ownerId !== ownerId) continue;
+      if (v.visibility === 'private' && !isAdmin && requesterId !== v.ownerId) continue;
+      videos.push({
+        id: v.id, title: v.title || '', visibility: v.visibility || 'public',
+        status: v.status || 'unknown', ownerId: v.ownerId || '',
+        posterUrl: v.posterUrl || null, createdAt: v.createdAt || null,
+      });
+    }
+
+    const hasMore = ids.length > limit;
+    const nextCursor = hasMore && videos.length ? videos[videos.length - 1].createdAt
+      ? String(new Date(videos[videos.length - 1].createdAt).getTime() - 1)
+      : null : null;
+
+    res.json({ videos, nextCursor });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
 // GET /api/videos/:id handler (separate export for router wiring)
 module.exports.videoHandler = (deps) => async (req, res) => {
   try {

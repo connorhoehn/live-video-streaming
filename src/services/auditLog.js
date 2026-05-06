@@ -28,7 +28,8 @@ async function query(redis, { cursor, actorId, sessionId, actionType, since, unt
   if (!redis) return { entries: [], nextCursor: null };
   const n = Math.min(MAX_LIMIT, Math.max(1, parseInt(limit, 10) || DEFAULT_LIMIT));
   // XREVRANGE gives newest-first; cursor is the last stream ID we saw
-  const start = cursor || '+';
+  // Use exclusive range start when paginating so the boundary entry isn't re-returned
+  const start = cursor ? `(${cursor}` : '+';
   const end = since ? `${since}-0` : '-';
   try {
     // Fetch more than needed to allow client-side filtering, then trim

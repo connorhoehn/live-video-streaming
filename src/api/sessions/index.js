@@ -86,5 +86,9 @@ module.exports = (deps) => {
   r.post('/:id/ads', require('./ads')(deps));
   r.post('/:id/promo/click', require('./promoClick')(deps));
 
+  const { postFeedback, getFeedback } = require('./feedback');
+  r.post('/:id/feedback', express.json({ limit: '4kb' }), postFeedback(deps));
+  r.get('/:id/feedback', getFeedback(deps));
+
   return r;
 };

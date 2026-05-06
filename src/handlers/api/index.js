@@ -62,6 +62,7 @@ module.exports = (dependencies) => {
   router.use('/me/push-subscriptions', require('../../api/me/pushSubscriptions')(dependencies));
   router.use('/me', require('../../api/me/profile')(dependencies));
   router.use('/uploads', require('../../api/uploads')(dependencies));
+  router.get('/videos', require('../../api/uploads').listVideosHandler(dependencies));
   router.get('/videos/:id', require('../../api/uploads').videoHandler(dependencies));
   router.get('/admin/audit-log', require('../../api/admin/auditLog')(dependencies));
 
