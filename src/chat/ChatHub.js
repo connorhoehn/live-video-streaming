@@ -193,6 +193,17 @@ class ChatHub {
   async sendMessage({ arn, userInfo, content, attributes, requestId }) {
     if (!arn || typeof content !== 'string') throw new Error('arn and content required');
     const userId = (userInfo && userInfo.userId) || null;
+    // Text moderation pre-fanout
+    const { moderate, BACKEND: MOD_BACKEND } = require('./textModerator');
+    if (MOD_BACKEND !== 'none') {
+      const redis = this.redisMesh && this.redisMesh.connected ? this.redisMesh.client : null;
+      const modResult = await moderate(redis, { arn, userId, content, messageId: null, chatHub: this }).catch(() => ({ allow: true }));
+      if (!modResult.allow) {
+        const err = new Error('Message blocked by moderation');
+        err.code = 'CONTENT_MODERATED';
+        throw err;
+      }
+    }
     // Check if user is banned before allowing message send (hub#799)
     if (userId && this.redisMesh && this.redisMesh.connected) {
       const { isUserBanned } = require('../api/channels/chatBans');

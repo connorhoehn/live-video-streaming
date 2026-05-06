@@ -82,6 +82,8 @@ module.exports = (deps) => {
   r.use('/:id/raid', raidRoutes(deps));
   r.use('/:id/breakouts', breakoutRoutes(deps));
   r.get('/:id/analytics', require('./analytics')(deps));
+  r.post('/:id/ads', require('./ads')(deps));
+  r.post('/:id/promo/click', require('./promoClick')(deps));
 
   return r;
 };
