@@ -36,6 +36,7 @@ const UNIT_TESTS = [
   'api/admin/cleanup.test.js',
   'api/admin/quotas.test.js',
   'api/channels/producers.test.js',
+  'api/channels/chatTokens.test.js',
   // Add more as they're made mockable
 ];
 
