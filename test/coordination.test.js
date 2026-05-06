@@ -234,6 +234,56 @@ async function run() {
     ['extend', { id: 'h2' }, 3000]
   ]);
 
+  // ── Phase 2: _channelOwnershipRouter delegation ──────────────────────────
+  console.log('  Phase 2 – _channelOwnershipRouter delegates claim/release/resolve/refresh');
+  const routerCalls = [];
+  const channelOwnershipRouter = {
+    claim:   (a)    => { routerCalls.push(['claim', a]);         return Promise.resolve({ ok: true }); },
+    release: (a)    => { routerCalls.push(['release', a]);       return Promise.resolve({ ok: true }); },
+    resolve: (a)    => { routerCalls.push(['resolve', a]);       return Promise.resolve({ nodeId: 'r1' }); },
+    refresh: (a)    => { routerCalls.push(['refresh', a]);       return Promise.resolve({ ok: true }); },
+    currentEpoch:  (a)    => { routerCalls.push(['current', a]);         return Promise.resolve(7); },
+    validateEpoch: (a, e) => { routerCalls.push(['validate', a, e]);     return Promise.resolve(true); },
+  };
+  const cRouter = buildCoordination({ _channelOwnershipRouter: channelOwnershipRouter });
+  await cRouter.claimChannel('arn:r1');
+  await cRouter.releaseChannel('arn:r2');
+  await cRouter.routeChannel('arn:r3');
+  await cRouter.refreshChannel('arn:r4');
+  assert.deepStrictEqual(routerCalls, [
+    ['claim',   'arn:r1'],
+    ['release', 'arn:r2'],
+    ['resolve', 'arn:r3'],
+    ['refresh', 'arn:r4'],
+  ]);
+
+  console.log('  Phase 2 – _channelOwnershipRouter delegates currentEpoch/validateEpoch');
+  const epoch2 = await cRouter.currentEpoch('arn:r5');
+  assert.strictEqual(epoch2, 7);
+  const valid2 = await cRouter.validateEpoch('arn:r5', 7);
+  assert.strictEqual(valid2, true);
+  assert.deepStrictEqual(routerCalls.slice(4), [
+    ['current',  'arn:r5'],
+    ['validate', 'arn:r5', 7],
+  ]);
+
+  console.log('  Phase 2 – _channelOwnershipRouter takes precedence over channelOwnership');
+  const legacyCalls = [];
+  const legacyOwnership = {
+    claim:   (a) => { legacyCalls.push(a); return Promise.resolve({ ok: true }); },
+    release: (a) => { legacyCalls.push(a); return Promise.resolve({ ok: true }); },
+    resolve: (a) => { legacyCalls.push(a); return Promise.resolve({ nodeId: 'legacy' }); },
+    refresh: (a) => { legacyCalls.push(a); return Promise.resolve({ ok: true }); },
+  };
+  const cBoth = buildCoordination({
+    _channelOwnershipRouter: channelOwnershipRouter,
+    channelOwnership: legacyOwnership,
+  });
+  const beforeLen = routerCalls.length;
+  await cBoth.claimChannel('arn:both');
+  assert.strictEqual(routerCalls.length, beforeLen + 1, 'router should receive the call');
+  assert.strictEqual(legacyCalls.length, 0, 'legacy channelOwnership must not be called');
+
   // ── Error class export ───────────────────────────────────────────────────
   console.log('  NotWiredError – exported on factory');
   assert.strictEqual(typeof buildCoordination.NotWiredError, 'function');
