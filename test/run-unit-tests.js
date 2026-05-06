@@ -76,6 +76,8 @@ const UNIT_TESTS = [
   'hls/id3-segment-injector.test.js',
   'log.test.js',
   'whip-sdp-utils.test.js',
+  'api/event-subscriptions.test.js',
+  'stream-health-monitor.test.js',
   // Add more as they're made mockable
 ];
 
