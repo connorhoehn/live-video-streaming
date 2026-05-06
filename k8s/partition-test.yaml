@@ -1,0 +1,134 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: partition-test
+spec:
+  selector:
+    app: redis
+  ports:
+    - port: 6377
+      targetPort: 6379
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: partition-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          ports:
+            - containerPort: 6379
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sfu
+  namespace: partition-test
+spec:
+  clusterIP: None
+  selector:
+    app: sfu
+  ports:
+    - name: http
+      port: 3001
+      targetPort: 3001
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sfu
+  namespace: partition-test
+spec:
+  serviceName: sfu
+  replicas: 3
+  selector:
+    matchLabels:
+      app: sfu
+  template:
+    metadata:
+      labels:
+        app: sfu
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: sfu
+          image: live-streaming/sfu:latest
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            capabilities:
+              add: ["NET_ADMIN"]
+          env:
+            - name: NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: MEDIASOUP_ANNOUNCED_IP
+              value: "127.0.0.1"
+            - name: ENABLE_UDP
+              value: "false"
+            - name: MEDIASOUP_RTC_TCP_PORT
+              value: "40001"
+            - name: PORT
+              value: "3001"
+            - name: REDIS_URL
+              value: redis://redis.partition-test.svc.cluster.local:6377
+            - name: USE_DISTRIBUTED_CORE
+              value: "true"
+            - name: COORDINATION_OWNERSHIP
+              value: "on"
+            - name: SEED_NODES
+              value: "sfu-0.sfu.partition-test.svc.cluster.local:4101,sfu-1.sfu.partition-test.svc.cluster.local:4102,sfu-2.sfu.partition-test.svc.cluster.local:4103"
+            - name: ADMIN_TOKEN
+              value: "admin"
+          ports:
+            - name: http
+              containerPort: 3001
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: 3001
+            initialDelaySeconds: 5
+            periodSeconds: 3
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wcli
+  namespace: partition-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: wcli
+  template:
+    metadata:
+      labels:
+        app: wcli
+    spec:
+      containers:
+        - name: wcli
+          image: live-streaming/wcli
+          imagePullPolicy: IfNotPresent

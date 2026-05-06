@@ -29,7 +29,7 @@ ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 ENV REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-pip make g++ \
+    python3 python3-pip make g++ iptables \
   && rm -rf /var/lib/apt/lists/*
 
 # Use static ffmpeg 7.1 instead of the bullseye 4.x package — needed for
