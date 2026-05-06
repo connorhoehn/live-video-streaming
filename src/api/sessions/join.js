@@ -26,6 +26,17 @@ function joinSession(deps) {
       const { userId, displayName } = req.body || {};
       if (!userId) return res.status(400).json({ error: 'userId required' });
 
+      // Block list: session owner can prevent specific users from joining
+      if (session.ownerId && !isAdminToken(req) && userId !== session.ownerId) {
+        const redis = deps.redisMesh && deps.redisMesh.client;
+        if (redis) {
+          const { isBlocked } = require('../../services/blockListService');
+          if (await isBlocked(redis, session.ownerId, userId)) {
+            return res.status(403).json({ error: 'not permitted to join this session' });
+          }
+        }
+      }
+
       const participantId = `part_${crypto.randomBytes(8).toString('base64url')}`;
       const isOwner = isAdminToken(req) || userId === session.ownerId;
 

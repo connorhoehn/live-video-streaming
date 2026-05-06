@@ -29,8 +29,10 @@ const getProducers = require('../../api/producers/index');
 const jwksHandler = require('../../api/jwks');
 const signalingApi = require('./signaling');
 const adminReports = require('../../api/admin/reports');
+const adminApiKeys = require('../../api/admin/apiKeys');
 const { followRoutes } = require('../../api/users/follow');
 const groupsRouter = require('../../api/groups/index');
+const meBlocksRouter = require('../../api/me/blocks');
 
 module.exports = (dependencies) => {
   // Sub-routers
@@ -47,8 +49,10 @@ module.exports = (dependencies) => {
   router.post('/admin/pool/replenish', poolReplenishAdmin(dependencies));
   router.use('/admin', disconnectAdmin(dependencies));
   router.use('/admin/reports', adminReports(dependencies));
+  router.use('/admin/api-keys', adminApiKeys(dependencies));
   router.use('/users/:id', followRoutes(dependencies));
   router.use('/groups', groupsRouter(dependencies));
+  router.use('/me/blocks', meBlocksRouter(dependencies));
 
   // Cluster
   router.get('/cluster/snapshot', clusterSnapshot(dependencies));

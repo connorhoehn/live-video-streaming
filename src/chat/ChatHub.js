@@ -202,6 +202,18 @@ class ChatHub {
         err.code = 'USER_BANNED';
         throw err;
       }
+      // Session-owner block list: look up owner for this channel ARN
+      const ownerKey = `chan:${arn}:owner`;
+      const ownerId = await this.redisMesh.client.get(ownerKey).catch(() => null);
+      if (ownerId && ownerId !== userId) {
+        const { isBlocked } = require('../services/blockListService');
+        const blocked = await isBlocked(this.redisMesh.client, ownerId, userId);
+        if (blocked) {
+          const err = new Error('User is blocked by the session owner');
+          err.code = 'USER_BLOCKED';
+          throw err;
+        }
+      }
     }
     const id = crypto.randomBytes(12).toString('hex');
     const message = {
