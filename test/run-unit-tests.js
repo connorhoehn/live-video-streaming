@@ -87,6 +87,8 @@ const UNIT_TESTS = [
   'geo-tracker.test.js',
   'analytics-collector.test.js',
   'api-admin-sessions.test.js',
+  'api-sessions-handlers.test.js',
+  'rsvp-service.test.js',
   // Add more as they're made mockable
 ];
 
