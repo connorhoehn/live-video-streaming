@@ -28,6 +28,10 @@ const INITIAL_STATS: HlsStats = {
   droppedFrames: 0,
 };
 
+// Backoff delays for 404/pod-restart recovery (ms). Cap at 30s.
+const RECOVER_DELAYS_MS = [2000, 4000, 8000, 16000, 30000];
+const MAX_RECOVER_ATTEMPTS = 5;
+
 export function useHls(): UseHlsResult {
   const [phase, setPhase] = useState<HlsPhase>('idle');
   const [error, setError] = useState<string | null>(null);
@@ -36,15 +40,25 @@ export function useHls(): UseHlsResult {
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const statsTimerRef = useRef<number | null>(null);
+  const recoverTimerRef = useRef<number | null>(null);
+  const recoverAttemptRef = useRef(0);
+  const arnRef = useRef<string | null>(null);
+  const stoppedRef = useRef(false);
 
   const clearTimers = useCallback(() => {
     if (statsTimerRef.current != null) {
       window.clearInterval(statsTimerRef.current);
       statsTimerRef.current = null;
     }
+    if (recoverTimerRef.current != null) {
+      window.clearTimeout(recoverTimerRef.current);
+      recoverTimerRef.current = null;
+    }
   }, []);
 
   const stop = useCallback(() => {
+    stoppedRef.current = true;
+    recoverAttemptRef.current = 0;
     clearTimers();
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -60,9 +74,15 @@ export function useHls(): UseHlsResult {
     setError(null);
   }, [clearTimers]);
 
+  // startRef avoids stale closure in the recovery timer
+  const startRef = useRef<(arn: string) => void>(() => {});
+
   const start = useCallback((arn: string) => {
     if (!arn) return;
-    stop();
+    stoppedRef.current = false;
+    arnRef.current = arn;
+    // Reset attempt counter only on explicit user-initiated start
+    if (recoverAttemptRef.current === 0) stop();
 
     const url = `/api/channels/${encodeURIComponent(arn)}/hls/playlist.m3u8`;
     setPhase('loading');
@@ -120,18 +140,36 @@ export function useHls(): UseHlsResult {
     hlsRef.current = hls;
 
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      recoverAttemptRef.current = 0;
       video.muted = true;
       video.play().catch(() => {});
       setPhase('live');
     });
 
     hls.on(Hls.Events.ERROR, (_event, data) => {
-      if (data.fatal) {
-        setError(`HLS error: ${data.type} / ${data.details}`);
-        setPhase('failed');
-        hls.destroy();
-        hlsRef.current = null;
+      if (!data.fatal) return;
+      // Try hls.js built-in recovery first for media errors
+      if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+        hls.recoverMediaError();
+        return;
       }
+      // Network errors (404, pod restart) → tear down and retry with backoff
+      hls.destroy();
+      hlsRef.current = null;
+      if (stoppedRef.current) return;
+      const attempt = recoverAttemptRef.current;
+      if (attempt >= MAX_RECOVER_ATTEMPTS) {
+        const msg = `HLS failed after ${MAX_RECOVER_ATTEMPTS} retries: ${data.type}/${data.details}`;
+        setError(msg);
+        setPhase('failed');
+        return;
+      }
+      const delayMs = RECOVER_DELAYS_MS[Math.min(attempt, RECOVER_DELAYS_MS.length - 1)];
+      recoverAttemptRef.current = attempt + 1;
+      setPhase('loading');
+      recoverTimerRef.current = window.setTimeout(() => {
+        if (!stoppedRef.current && arnRef.current) startRef.current(arnRef.current);
+      }, delayMs);
     });
 
     hls.loadSource(url);
@@ -162,6 +200,8 @@ export function useHls(): UseHlsResult {
       });
     }, 1000);
   }, [stop]);
+
+  useEffect(() => { startRef.current = start; }, [start]);
 
   useEffect(() => {
     return () => {

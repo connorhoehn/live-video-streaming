@@ -49,7 +49,7 @@ function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio }) {
         '-c:a', 'aac',
         '-b:a', `${Math.round((r.bitrate || 96000) / 1000)}k`,
         '-hls_time', '2',
-        '-hls_list_size', '6',
+        '-hls_list_size', '30',
         '-hls_flags', 'delete_segments+independent_segments',
         '-hls_segment_filename', path.join(dir, `${r.name}_%05d.ts`),
         '-f', 'hls',
@@ -106,7 +106,7 @@ function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio }) {
       }
       args.push(
         '-hls_time', '2',
-        '-hls_list_size', '6',
+        '-hls_list_size', '30',
         '-hls_flags', 'delete_segments+independent_segments',
         '-f', 'hls',
         path.join(dir, `${r.name}.m3u8`)
@@ -350,7 +350,7 @@ class HlsMuxer {
             '-c:a', 'aac', '-b:a', '96k',
             '-f', 'hls',
             '-hls_time', '1',
-            '-hls_list_size', '6',
+            '-hls_list_size', '30',
             '-hls_segment_type', 'fmp4',
             '-hls_fmp4_init_filename', 'init.mp4',
             '-ldash', '1',
@@ -381,7 +381,7 @@ class HlsMuxer {
             '-c:a', 'aac', '-b:a', '96k',
             '-f', 'hls',
             '-hls_time', '2',
-            '-hls_list_size', '6'
+            '-hls_list_size', '30'
           );
           if (useFmp4) {
             ffmpegArgs.push(
