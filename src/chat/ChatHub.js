@@ -286,6 +286,15 @@ class ChatHub {
     return sent;
   }
 
+  // Broadcast a system-generated event to all channel subscribers.
+  // Bypasses moderation, ban checks, and emoji resolution — internal use only.
+  async sendSystemMessage(arn, payload) {
+    const event = { Type: 'EVENT', SendTime: new Date().toISOString(), ...payload };
+    const sent = this._broadcast(arn, event);
+    this._publishCluster(arn, event).catch(() => {});
+    return sent;
+  }
+
   closeAll() {
     for (const [, s] of this.channels) {
       for (const { ws } of s) {
