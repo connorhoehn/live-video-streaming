@@ -78,7 +78,44 @@ const UNIT_TESTS = [
   'whip-sdp-utils.test.js',
   'api/event-subscriptions.test.js',
   'stream-health-monitor.test.js',
-  // Add more as they're made mockable
+  // Wired hub#2160 — all verified standalone-green 2026-05-06
+  'admin-disconnect.test.js',
+  'admin-quotas.test.js',
+  'api-chat-bans.test.js',
+  'api-chat-tokens.test.js',
+  'api-cluster-snapshot.test.js',
+  'api-endpoints.test.js',
+  'api-health.test.js',
+  'api-proxy.test.js',
+  'api-qoe-streams.test.js',
+  'chat-hub.test.js',
+  'cluster-snapshot.test.js',
+  'hls-id3-injector.test.js',
+  'http-utils.test.js',
+  'jwks.test.js',
+  'jwt-metrics.test.js',
+  'MediaSoupLoadPlacement.test.js',
+  'meshpipe-idempotency.test.js',
+  'metrics-prom.test.js',
+  'participant-tokens.test.js',
+  'peer-load.test.js',
+  'player-shim-metadata.test.js',
+  'qoe-collector.test.js',
+  'quota-middleware.test.js',
+  'rateLimit.test.js',
+  'recording-gc.test.js',
+  'recording-manager.test.js',
+  'redis-pubsub-duplicate.test.js',
+  'rtmp-ingest.test.js',
+  'self-healing.test.js',
+  'storage-local.test.js',
+  'StreamEventsHub.test.js',
+  'tap-manager.test.js',
+  'thumbnail-manager.test.js',
+  'utils-http.test.js',
+  'ViewerTracker.test.js',
+  'web-broadcast-reconnect.test.js',
+  'webhook-dispatcher.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
@@ -89,7 +126,7 @@ const INTEGRATION_TESTS = [
   'distributed-core-smoke.test.js',
   'chat-hub-fanout.test.js',
   'api-timed-metadata.test.js',
-  // Add more as identified
+  'integration.test.js',
 ];
 
 async function runTest(file) {
