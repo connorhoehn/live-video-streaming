@@ -875,3 +875,76 @@ table.channels-table tbody tr.optimistic { opacity: 0.55; }
 }
 .breakout-end-btn:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .breakout-end-btn:disabled { opacity: 0.6; cursor: default; }
+
+/* ============================================================
+   API Keys Admin Page
+   ============================================================ */
+.apikeys-page { max-width: 800px; padding: 24px; }
+.apikeys-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+.apikeys-title { margin: 0; font-size: 20px; font-weight: 700; }
+.apikeys-create-btn {
+  padding: 8px 16px; background: var(--accent); color: #fff; border: none;
+  border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
+}
+.apikeys-error { color: var(--error, #f87171); margin-bottom: 12px; }
+
+.apikeys-reveal {
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  border: 1px solid var(--accent); border-radius: 10px; padding: 16px; margin-bottom: 20px;
+}
+.apikeys-secret {
+  display: block; word-break: break-all; font-size: 13px; padding: 10px;
+  background: var(--surface2); border-radius: 6px; margin: 8px 0;
+}
+.apikeys-reveal-actions { display: flex; gap: 8px; }
+.apikeys-copy-btn {
+  padding: 6px 14px; background: var(--accent); color: #fff; border: none;
+  border-radius: 6px; cursor: pointer; font-size: 13px;
+}
+.apikeys-dismiss-btn {
+  padding: 6px 14px; background: var(--surface2); border: 1px solid var(--border);
+  border-radius: 6px; cursor: pointer; font-size: 13px; color: var(--text);
+}
+
+.apikeys-dialog {
+  position: fixed; inset: 0; z-index: 9000; display: flex; align-items: center; justify-content: center;
+  background: rgba(0,0,0,0.5);
+}
+.apikeys-dialog-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  padding: 24px; width: 400px; max-width: 95vw; display: flex; flex-direction: column; gap: 14px;
+}
+.apikeys-dialog-title { margin: 0; font-size: 16px; font-weight: 700; }
+.apikeys-label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.apikeys-input {
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--surface2); color: var(--text); font-size: 13px;
+}
+.apikeys-scopes-fieldset { border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; }
+.apikeys-scopes-legend { font-size: 12px; color: var(--text-secondary); padding: 0 4px; }
+.apikeys-scope-check { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; margin: 4px 0; }
+.apikeys-dialog-actions { display: flex; gap: 8px; }
+.apikeys-create-submit {
+  padding: 9px 20px; background: var(--accent); color: #fff; border: none;
+  border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px; flex: 1;
+}
+.apikeys-create-submit:disabled { opacity: 0.6; cursor: default; }
+.apikeys-cancel-btn {
+  padding: 9px 16px; background: var(--surface2); border: 1px solid var(--border);
+  border-radius: 8px; cursor: pointer; font-size: 13px; color: var(--text);
+}
+
+.apikeys-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.apikeys-table th { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--border); font-weight: 600; color: var(--text-secondary); }
+.apikeys-table td { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+.apikeys-table tr:last-child td { border-bottom: none; }
+.apikeys-scope-tags { display: flex; gap: 4px; flex-wrap: wrap; }
+.apikeys-scope-tag {
+  padding: 2px 6px; background: var(--surface2); border-radius: 4px; font-size: 11px; font-family: monospace;
+}
+.apikeys-revoke-btn {
+  padding: 4px 10px; background: transparent; border: 1px solid var(--error, #f87171);
+  border-radius: 6px; color: var(--error, #f87171); cursor: pointer; font-size: 12px;
+}
+.apikeys-revoke-btn:hover { background: color-mix(in srgb, var(--error, #f87171) 12%, transparent); }
+.apikeys-revoke-btn:disabled { opacity: 0.5; cursor: default; }

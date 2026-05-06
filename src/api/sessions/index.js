@@ -79,6 +79,7 @@ module.exports = (deps) => {
   r.post('/:id/report', submitReport(deps));
   r.post('/:id/invite-group', inviteGroup(deps));
   r.get('/:id/caption-credentials', getCaptionCredentials(deps));
+  r.get('/:id/chapters', require('../../workers/post-recording-chapters').chaptersHandler(deps));
   r.use('/:id/raid', raidRoutes(deps));
   r.use('/:id/breakouts', breakoutRoutes(deps));
   r.get('/:id/analytics', require('./analytics')(deps));
