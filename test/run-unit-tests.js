@@ -78,6 +78,7 @@ const UNIT_TESTS = [
   'pool-replenish.test.js',
   'post-recording-chapters.test.js',
   'scheduled-session-tracker.test.js',
+  'frame-moderator.test.js',
   // Add more as they're made mockable
 ];
 
