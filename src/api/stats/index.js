@@ -1,8 +1,8 @@
 const express = require('express');
-const router = express.Router();
 const getStats = require('./getStats');
 
 module.exports = (dependencies) => {
+  const router = express.Router();
   router.get('/', getStats(dependencies));
 
   router.get('/node', (req, res) => {

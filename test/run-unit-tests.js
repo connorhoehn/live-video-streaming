@@ -31,6 +31,7 @@ const UNIT_TESTS = [
   'api-metrics.test.js',
   'api/producers.test.js',
   'api/rooms.test.js',
+  'api/stats.test.js',
   'api/streams.test.js',
   'api/transports.test.js',
   'api-ice-servers.test.js',
