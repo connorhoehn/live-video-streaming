@@ -55,6 +55,7 @@ const UNIT_TESTS = [
   'api-followsvc-dataexport.test.js',
   'api-groups.test.js',
   'sessions-moderation.test.js',
+  'sessions-engagement.test.js',
   // Add more as they're made mockable
 ];
 
