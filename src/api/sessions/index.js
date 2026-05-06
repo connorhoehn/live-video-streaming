@@ -18,6 +18,10 @@ const { muteAll } = require('./muteAll');
 const { getTranscript } = require('./transcript');
 const { getRecordingDownloadUrl } = require('./recordingUrl');
 const { getAttendance } = require('./attendance');
+const { postLiveClip, listSessionClips } = require('./clips');
+const { getRecordingManifest } = require('./recordingManifest');
+const { setLock } = require('./lock');
+const { addCohost, removeCohost, listCohosts } = require('./cohosts');
 
 module.exports = (deps) => {
   const r = express.Router();
@@ -53,6 +57,13 @@ module.exports = (deps) => {
   r.get('/:id/transcript', getTranscript(deps));
   r.get('/:id/recording-download-url', getRecordingDownloadUrl(deps));
   r.get('/:id/attendance', getAttendance(deps));
+  r.post('/:id/clips/live', postLiveClip(deps));
+  r.get('/:id/clips', listSessionClips(deps));
+  r.get('/:id/recording', getRecordingManifest(deps));
+  r.post('/:id/lock', setLock(deps));
+  r.post('/:id/cohosts', addCohost(deps));
+  r.delete('/:id/cohosts/:userId', removeCohost(deps));
+  r.get('/:id/cohosts', listCohosts(deps));
 
   return r;
 };

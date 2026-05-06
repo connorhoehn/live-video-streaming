@@ -29,6 +29,7 @@ const PollService = require('./services/pollService');
 const QAService = require('./services/qaService');
 const RsvpService = require('./services/rsvpService');
 const { RecordingTranscodeWorker } = require('./workers/recording-transcode');
+const { ClipExtractorWorker } = require('./workers/clip-extractor');
 
 // Config
 const mediaCodecs = require('./config/mediaCodecs');
@@ -369,6 +370,12 @@ class Application {
       });
       this.dependencies.recordingTranscodeWorker.start();
     }
+
+    this.dependencies.clipExtractorWorker = new ClipExtractorWorker({
+      redisMesh: this.dependencies.redisMesh,
+      recordingDir: this.dependencies.recordingDir,
+    });
+    this.dependencies.clipExtractorWorker.start();
 
     this.dependencies.roomManager = new RoomManager();
 
