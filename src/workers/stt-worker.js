@@ -137,7 +137,7 @@ async function stopSession(sessionId) {
 async function feedAudio(sessionId, participantId, pcmChunk) {
   const key = `${sessionId}:${participantId || 'main'}`;
   const inst = instances.get(key);
-  if (inst && inst._backend) {
+  if (inst && inst._backend && typeof inst._backend.feedAudio === 'function') {
     await inst._backend.feedAudio(pcmChunk).catch(() => {});
   }
 }
