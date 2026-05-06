@@ -11,6 +11,10 @@ const statsRouter = require('../../api/stats/index');
 const peersRouter = require('../../api/peers/index');
 const legacyRouter = require('../../api/legacy');
 
+// Session and pool handlers
+const sessionsRouter = require('../../api/sessions/index');
+const poolReplenishAdmin = require('../../api/admin/pool');
+
 // Single-endpoint handlers
 const cleanupAdmin = require('../../api/admin/cleanup');
 const disconnectAdmin = require('../../api/admin/disconnect');
@@ -28,6 +32,7 @@ const signalingApi = require('./signaling');
 module.exports = (dependencies) => {
   // Sub-routers
   router.use('/signaling', signalingApi(dependencies));
+  router.use('/sessions', sessionsRouter(dependencies));
   router.use('/channels', channelsRouter(dependencies));
   router.use('/transports', transportsRouter(dependencies));
   router.use('/pipe-transports', pipeTransportsRouter(dependencies));
@@ -36,6 +41,7 @@ module.exports = (dependencies) => {
   router.use('/peers', peersRouter(dependencies));
   router.use('/admin/cleanup', cleanupAdmin(dependencies));
   router.post('/admin/rotate-keys', rotateKeysAdmin());
+  router.post('/admin/pool/replenish', poolReplenishAdmin(dependencies));
   router.use('/admin', disconnectAdmin(dependencies));
 
   // Cluster

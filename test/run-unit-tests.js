@@ -38,6 +38,9 @@ const UNIT_TESTS = [
   'api-admin-flags.test.js',
   'api-health.test.js',
   'pipe-pull-handler.test.js',
+  'sessions-store.test.js',
+  'pool-service.test.js',
+  'sessions-lobby.test.js',
   // Add more as they're made mockable
 ];
 

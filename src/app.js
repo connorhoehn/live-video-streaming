@@ -20,6 +20,10 @@ const RedisMeshState = require('./services/redis-mesh-state');
 const ClusterAdapter = require('./services/cluster-adapter');
 const EntityRegistryMeshAdapter = require('./services/entity-registry-mesh-adapter');
 const ChannelStore = require('./services/channelStore');
+const SessionStore = require('./services/sessionStore');
+const LobbyStore = require('./services/lobbyStore');
+const PoolService = require('./services/poolService');
+const PoolReplenishWorker = require('./workers/pool-replenish');
 
 // Config
 const mediaCodecs = require('./config/mediaCodecs');
@@ -317,6 +321,28 @@ class Application {
       ingestEndpoint: `http://localhost:${this.config.sfuPort}`,
       playbackBase: `http://localhost:${this.config.sfuPort}`
     });
+
+    this.dependencies.sessionStore = new SessionStore({ redisMesh: this.dependencies.redisMesh });
+    this.dependencies.lobbyStore = new LobbyStore({ redisMesh: this.dependencies.redisMesh });
+
+    const channelStore = this.dependencies.channelStore;
+    this.dependencies.poolService = new PoolService({
+      redisMesh: this.dependencies.redisMesh,
+      creators: {
+        CHANNEL: async () => { const ch = await channelStore.create({ name: `pool-${Date.now()}` }); return ch.arn; },
+        STAGE: async () => { const { randomUUID } = require('crypto'); return `stage_${randomUUID()}`; },
+        ROOM: async () => { const { randomUUID } = require('crypto'); return `room_${randomUUID()}`; },
+      },
+    });
+
+    const poolEnabled = (process.env.POOL_ENABLED || 'true') !== 'false';
+    if (poolEnabled) {
+      this.dependencies.poolReplenishWorker = new PoolReplenishWorker({
+        poolService: this.dependencies.poolService,
+        channelStore: this.dependencies.channelStore,
+      });
+      this.dependencies.poolReplenishWorker.start();
+    }
 
     this.dependencies.roomManager = new RoomManager();
 
