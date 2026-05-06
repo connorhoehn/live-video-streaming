@@ -18,6 +18,13 @@ function retryKey(arn) { return `webhook:retry:${arn}`; }
 const EB_DETAIL_TYPES = {
   'stream.started': 'IVS Stream State Change',
   'stream.ended': 'IVS Stream State Change',
+  'stream.health.degraded': 'IVS Stream Health Change',
+  'stream.health.recovered': 'IVS Stream Health Change',
+  'session.created': 'IVS Session State Change',
+  'session.ended': 'IVS Session State Change',
+  'channel.created': 'IVS Channel State Change',
+  'channel.updated': 'IVS Channel State Change',
+  'channel.deleted': 'IVS Channel State Change',
   'recording.started': 'IVS Recording State Change',
   'recording.completed': 'IVS Recording State Change',
   'stream.thumbnail.updated': 'IVS Stream Thumbnail Update'
@@ -46,17 +53,49 @@ class WebhookDispatcher {
     this.channelStore = channelStore;
     this.redisMesh = redisMesh;
     this._workerTimer = null;
+    // Global subscriptions: consumers that receive events for ALL channels
+    // matching their filter pattern (IVS EventBridge-style rules).
+    // Array of { id, url, filter } where filter is a detail-type string or '*'.
+    this._globalSubs = [];
   }
 
   get connected() { return this.redisMesh && this.redisMesh.connected; }
   get client() { return this.redisMesh && this.redisMesh.client; }
 
+  /**
+   * Register a global event subscription. Events matching the filter
+   * are POSTed to `url` for ALL channels (no per-channel webhookUrl needed).
+   * @param {string} url - Endpoint to POST events to
+   * @param {string} [filter='*'] - detail-type filter ('*' = all events,
+   *   or a specific detail-type like 'IVS Stream State Change')
+   * @returns {{ id: string }} subscription handle
+   */
+  subscribe(url, filter = '*') {
+    const id = crypto.randomUUID();
+    this._globalSubs.push({ id, url, filter });
+    log.info({ id, url, filter }, 'global subscription registered');
+    return { id };
+  }
+
+  unsubscribe(id) {
+    const idx = this._globalSubs.findIndex(s => s.id === id);
+    if (idx >= 0) {
+      this._globalSubs.splice(idx, 1);
+      log.info({ id }, 'global subscription removed');
+      return true;
+    }
+    return false;
+  }
+
+  getSubscriptions() {
+    return this._globalSubs.map(s => ({ id: s.id, url: s.url, filter: s.filter }));
+  }
+
   async emit(channelArn, eventType, payload) {
     try {
-      const ch = await this.channelStore.get(channelArn);
-      if (!ch || !ch.webhookUrl) return;
       let event;
       if (WEBHOOK_FORMAT === 'eventbridge') {
+        const ch = channelArn ? await this.channelStore.get(channelArn).catch(() => null) : null;
         event = buildEventBridgePayload(eventType, channelArn, ch, payload);
         Object.defineProperty(event, 'type', { value: eventType, enumerable: false });
       } else {
@@ -68,7 +107,20 @@ class WebhookDispatcher {
           data: payload || {}
         };
       }
-      await this._deliver(ch.webhookUrl, event, 1, channelArn);
+
+      // Deliver to per-channel webhookUrl
+      const ch = await this.channelStore.get(channelArn).catch(() => null);
+      if (ch && ch.webhookUrl) {
+        await this._deliver(ch.webhookUrl, event, 1, channelArn);
+      }
+
+      // Deliver to global subscribers matching the event's detail-type
+      const detailType = EB_DETAIL_TYPES[eventType] || 'IVS Custom Event';
+      for (const sub of this._globalSubs) {
+        if (sub.filter === '*' || sub.filter === detailType || sub.filter === eventType) {
+          this._deliver(sub.url, event, 1, channelArn).catch(() => {});
+        }
+      }
     } catch (err) {
       log.error({ err: err.message }, 'emit failed');
     }

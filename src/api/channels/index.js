@@ -68,6 +68,20 @@ function makeWhipHandler(deps) {
       }
       const tInfo = await deps.transportManager.createProducerTransport({ roomId: arn, participantId });
       await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
+      const sessionId = tInfo.id;
+      const sessionStart = Date.now();
+      if (deps.webhookDispatcher) {
+        deps.webhookDispatcher.emit(arn, 'session.created', { sessionId, participantId }).catch(() => {});
+      }
+      if (tInfo.transport && tInfo.transport.observer) {
+        tInfo.transport.observer.once('close', () => {
+          if (deps.webhookDispatcher) {
+            deps.webhookDispatcher.emit(arn, 'session.ended', {
+              sessionId, participantId, durationMs: Date.now() - sessionStart
+            }).catch(() => {});
+          }
+        });
+      }
       const producers = [];
       for (const plan of mediaPlans) {
         const p = await deps.transportManager.createProducer(tInfo.id, {
@@ -386,6 +400,11 @@ module.exports = (deps) => {
         authorized: req.body && req.body.authorized,
         type: req.body && req.body.type
       });
+      if (deps.webhookDispatcher) {
+        deps.webhookDispatcher.emit(channel.arn, 'channel.created', {
+          name: channel.name, type: channel.type || 'STANDARD'
+        }).catch(() => {});
+      }
       res.status(201).json(channel);
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
@@ -477,6 +496,9 @@ module.exports = (deps) => {
       if (azure) cfg.azure = azure;
       const updated = await channelStore.setRecordingConfiguration(arn, cfg);
       if (!updated) return res.status(404).json({ error: 'not found' });
+      if (deps.webhookDispatcher) {
+        deps.webhookDispatcher.emit(arn, 'channel.updated', { field: 'recordingConfiguration' }).catch(() => {});
+      }
       // If enabling while a stream is active on this pod, kick off recording now
       // instead of waiting for the next WHIP publish. Silent on NO_PRODUCERS (the
       // stream may be live on a different pod, which will pick up the config via Redis).
@@ -501,6 +523,9 @@ module.exports = (deps) => {
       if (typeof url !== 'string') return res.status(400).json({ error: 'url required' });
       const updated = await channelStore.setWebhookUrl(arn, url);
       if (!updated) return res.status(404).json({ error: 'not found' });
+      if (deps.webhookDispatcher) {
+        deps.webhookDispatcher.emit(arn, 'channel.updated', { field: 'webhookUrl' }).catch(() => {});
+      }
       res.json(updated);
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
@@ -539,8 +564,12 @@ module.exports = (deps) => {
 
   r.delete('/:arn', async (req, res) => {
     try {
-      const ok = await channelStore.delete(decodeURIComponent(req.params.arn));
+      const arn = decodeURIComponent(req.params.arn);
+      const ok = await channelStore.delete(arn);
       if (!ok) return res.status(404).json({ error: 'not found' });
+      if (deps.webhookDispatcher) {
+        deps.webhookDispatcher.emit(arn, 'channel.deleted', {}).catch(() => {});
+      }
       res.status(204).end();
     } catch (e) { res.status(500).json({ error: e.message }); }
   });

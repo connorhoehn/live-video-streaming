@@ -21,6 +21,9 @@ const EntityRegistryMeshAdapter = require('./services/entity-registry-mesh-adapt
 const ChannelStore = require('./services/channelStore');
 const ChannelOwnershipRouter = require('./cluster/channel-ownership-router');
 const buildCoordination = require('./cluster/coordination');
+const QoeCollector = require('./services/qoeCollector');
+const WebhookDispatcher = require('./services/webhookDispatcher');
+const StreamHealthMonitor = require('./services/streamHealthMonitor');
 
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
@@ -315,6 +318,24 @@ class Application {
       workerId: this.dependencies.worker.pid
     });
 
+    // QoE collector — polls mediasoup stats per-stream
+    this.dependencies.qoeCollector = new QoeCollector({ nodeId: this.config.nodeId });
+
+    // Webhook dispatcher — delivers stream lifecycle events
+    const redisMeshForWebhooks = this.useDistributedCore
+      ? this.dependencies._channelRedis
+      : this.dependencies.redisMesh;
+    this.dependencies.webhookDispatcher = new WebhookDispatcher({
+      channelStore: this.dependencies.channelStore,
+      redisMesh: redisMeshForWebhooks,
+    });
+
+    // Stream health monitor — emits health events based on QoE thresholds
+    this.dependencies.streamHealthMonitor = new StreamHealthMonitor({
+      webhookDispatcher: this.dependencies.webhookDispatcher,
+      qoeCollector: this.dependencies.qoeCollector,
+    });
+
     console.log('Services initialized');
   }
 
@@ -481,6 +502,14 @@ class Application {
         await this.startClusterCoordinator();
       }
     }
+
+    // Start QoE collector and stream health monitor now that transports are ready
+    this.dependencies.qoeCollector.start({
+      transportManager: this.dependencies.transportManager,
+      meshPipeManager: this.dependencies.meshPipeManager,
+    });
+    this.dependencies.streamHealthMonitor.start();
+    this.dependencies.webhookDispatcher.startRetryWorker();
   }
 
   async startClusterCoordinator() {
@@ -580,6 +609,11 @@ class Application {
 
   async shutdown() {
     console.log('Shutting down application...');
+
+    // Stop health monitor and QoE collector
+    if (this.dependencies.streamHealthMonitor) this.dependencies.streamHealthMonitor.stop();
+    if (this.dependencies.qoeCollector) this.dependencies.qoeCollector.stop();
+    if (this.dependencies.webhookDispatcher) this.dependencies.webhookDispatcher.stop();
 
     // Stop distributed-core cluster (graceful leave)
     if (this.dependencies.clusterAdapter) {
