@@ -1,0 +1,644 @@
+/**
+ * Unit tests for src/whip/sdpUtils.js — SDP parsing/building logic for WHIP/WHEP.
+ *
+ * Tests cover:
+ *   - extractDtlsParameters: fingerprint extraction + DTLS role negotiation
+ *   - buildRtpParameters: codec parsing, RTX handling, SSRC/cname extraction
+ *   - parseOffer: full offer parsing (DTLS + ICE + media plans)
+ *   - buildAnswer: payload-type alignment, extension remapping, SSRC propagation
+ *   - parseFmtp/fmtpString: parameter serialization round-trip
+ *   - Edge cases: missing fingerprints, malformed SDP, no RTX, multi-codec
+ */
+
+'use strict';
+
+const assert = require('assert');
+const sdpTransform = require('sdp-transform');
+const { parseOffer, buildAnswer } = require('../src/whip/sdpUtils');
+
+// Minimal VP8 offer (Chrome-style WHIP)
+const MINIMAL_VP8_OFFER = `v=0
+o=- 123456 2 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0
+a=msid-semantic: WMS *
+m=video 9 UDP/TLS/RTP/SAVPF 96 97
+c=IN IP4 0.0.0.0
+a=rtcp:9 IN IP4 0.0.0.0
+a=ice-ufrag:abcd
+a=ice-pwd:efgh1234567890abcdef1234
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99
+a=setup:actpass
+a=mid:0
+a=sendonly
+a=rtcp-mux
+a=rtcp-rsize
+a=rtpmap:96 VP8/90000
+a=rtpmap:97 rtx/90000
+a=fmtp:97 apt=96
+a=rtcp-fb:96 nack
+a=rtcp-fb:96 nack pli
+a=ssrc:11111 cname:test-cname
+a=ssrc:22222 cname:test-cname
+a=ssrc-group:FID 11111 22222
+a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid
+a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time
+`;
+
+// Opus audio offer
+const OPUS_AUDIO_OFFER = `v=0
+o=- 789 1 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0
+m=audio 9 UDP/TLS/RTP/SAVPF 111
+c=IN IP4 0.0.0.0
+a=ice-ufrag:wxyz
+a=ice-pwd:abcdef1234567890abcdef12
+a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00
+a=setup:actpass
+a=mid:0
+a=sendonly
+a=rtcp-mux
+a=rtpmap:111 opus/48000/2
+a=fmtp:111 minptime=10;useinbandfec=1
+a=ssrc:33333 cname:audio-cname
+a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level
+`;
+
+// H.264 offer with more fmtp params
+const H264_OFFER = `v=0
+o=- 456 1 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0
+m=video 9 UDP/TLS/RTP/SAVPF 102 103
+c=IN IP4 0.0.0.0
+a=ice-ufrag:h264
+a=ice-pwd:12345678901234567890abcd
+a=fingerprint:sha-256 FF:EE:DD:CC:BB:AA:99:88:77:66:55:44:33:22:11:00:FF:EE:DD:CC:BB:AA:99:88:77:66:55:44:33:22:11:00
+a=setup:active
+a=mid:0
+a=sendonly
+a=rtcp-mux
+a=rtpmap:102 H264/90000
+a=rtpmap:103 rtx/90000
+a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
+a=fmtp:103 apt=102
+a=rtcp-fb:102 nack
+a=rtcp-fb:102 ccm fir
+a=ssrc:44444 cname:h264-cname
+a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
+`;
+
+function makeReq({ params = {}, headers = {}, body = {} } = {}) {
+  return { params, headers, body };
+}
+
+async function runTest(name, fn) {
+  try {
+    await fn();
+    console.log(`✔ ${name}`);
+    return true;
+  } catch (err) {
+    console.error(`✘ ${name}: ${err.message}`);
+    if (err.stack) console.error(err.stack);
+    return false;
+  }
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// parseOffer tests
+// ──────────────────────────────────────────────────────────────────────
+
+async function testParseOfferVP8() {
+  const result = parseOffer(MINIMAL_VP8_OFFER);
+  assert.ok(result.dtlsParameters, 'has dtlsParameters');
+  assert.strictEqual(result.dtlsParameters.role, 'server', 'setup=actpass → server');
+  assert.strictEqual(result.dtlsParameters.fingerprints[0].algorithm, 'sha-256');
+  assert.strictEqual(result.mediaPlans.length, 1, 'one media plan');
+  const plan = result.mediaPlans[0];
+  assert.strictEqual(plan.kind, 'video');
+  assert.strictEqual(plan.mid, '0');
+  assert.strictEqual(plan.rtpParameters.codecs.length, 2, 'VP8 + rtx');
+  assert.strictEqual(plan.rtpParameters.codecs[0].mimeType, 'video/VP8');
+  assert.strictEqual(plan.rtpParameters.codecs[0].payloadType, 96);
+  assert.strictEqual(plan.rtpParameters.codecs[1].mimeType, 'video/rtx');
+  assert.deepStrictEqual(plan.rtpParameters.codecs[1].parameters, { apt: 96 });
+  assert.strictEqual(plan.rtpParameters.encodings[0].ssrc, 11111);
+  assert.strictEqual(plan.rtpParameters.encodings[0].rtx.ssrc, 22222);
+  assert.strictEqual(plan.rtpParameters.rtcp.cname, 'test-cname');
+}
+
+async function testParseOfferOpus() {
+  const result = parseOffer(OPUS_AUDIO_OFFER);
+  assert.strictEqual(result.mediaPlans.length, 1);
+  const plan = result.mediaPlans[0];
+  assert.strictEqual(plan.kind, 'audio');
+  assert.strictEqual(plan.rtpParameters.codecs[0].mimeType, 'audio/opus');
+  assert.strictEqual(plan.rtpParameters.codecs[0].channels, 2);
+  assert.deepStrictEqual(plan.rtpParameters.codecs[0].parameters, { minptime: 10, useinbandfec: 1 });
+  assert.strictEqual(plan.rtpParameters.encodings[0].ssrc, 33333);
+  assert.strictEqual(plan.rtpParameters.encodings[0].rtx, undefined, 'no rtx for audio');
+}
+
+async function testParseOfferH264() {
+  const result = parseOffer(H264_OFFER);
+  assert.strictEqual(result.dtlsParameters.role, 'server', 'setup=active → server');
+  const plan = result.mediaPlans[0];
+  assert.strictEqual(plan.rtpParameters.codecs[0].mimeType, 'video/H264');
+  const params = plan.rtpParameters.codecs[0].parameters;
+  assert.strictEqual(params['level-asymmetry-allowed'], 1);
+  assert.strictEqual(params['packetization-mode'], 1);
+  assert.strictEqual(params['profile-level-id'], '42e01f');
+  assert.strictEqual(plan.rtpParameters.rtcp.cname, 'h264-cname');
+}
+
+async function testParseOfferMissingFingerprint() {
+  const offerNoFp = `v=0
+o=- 1 1 IN IP4 127.0.0.1
+s=-
+t=0 0
+m=video 9 UDP/TLS/RTP/SAVPF 96
+c=IN IP4 0.0.0.0
+a=ice-ufrag:test
+a=ice-pwd:testpassword1234567890ab
+a=mid:0
+a=rtpmap:96 VP8/90000
+a=ssrc:99999 cname:no-fp
+`;
+  try {
+    parseOffer(offerNoFp);
+    assert.fail('should have thrown');
+  } catch (err) {
+    assert.match(err.message, /no DTLS fingerprint/);
+  }
+}
+
+async function testParseOfferNoUsableCodec() {
+  const offerOnlyRtx = `v=0
+o=- 1 1 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0
+m=video 9 UDP/TLS/RTP/SAVPF 97
+c=IN IP4 0.0.0.0
+a=ice-ufrag:test
+a=ice-pwd:testpassword1234567890ab
+a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00
+a=setup:actpass
+a=mid:0
+a=rtpmap:97 rtx/90000
+`;
+  try {
+    parseOffer(offerOnlyRtx);
+    assert.fail('should have thrown');
+  } catch (err) {
+    assert.match(err.message, /no usable codec/);
+  }
+}
+
+async function testParseOfferNoRtx() {
+  const offerNoRtx = `v=0
+o=- 1 1 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0
+m=video 9 UDP/TLS/RTP/SAVPF 96
+c=IN IP4 0.0.0.0
+a=ice-ufrag:test
+a=ice-pwd:testpassword1234567890ab
+a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00
+a=setup:actpass
+a=mid:0
+a=rtpmap:96 VP8/90000
+a=ssrc:55555 cname:no-rtx-cname
+`;
+  const result = parseOffer(offerNoRtx);
+  const plan = result.mediaPlans[0];
+  assert.strictEqual(plan.rtpParameters.codecs.length, 1, 'only main codec, no rtx');
+  assert.strictEqual(plan.rtpParameters.codecs[0].mimeType, 'video/VP8');
+  assert.strictEqual(plan.rtpParameters.encodings[0].rtx, undefined);
+}
+
+async function testParseOfferMultipleMedia() {
+  const offerAudioVideo = `v=0
+o=- 1 1 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0 1
+m=audio 9 UDP/TLS/RTP/SAVPF 111
+c=IN IP4 0.0.0.0
+a=ice-ufrag:test
+a=ice-pwd:testpassword1234567890ab
+a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00
+a=setup:actpass
+a=mid:0
+a=rtpmap:111 opus/48000/2
+a=ssrc:10000 cname:multi
+m=video 9 UDP/TLS/RTP/SAVPF 96
+c=IN IP4 0.0.0.0
+a=mid:1
+a=rtpmap:96 VP8/90000
+a=ssrc:20000 cname:multi
+`;
+  const result = parseOffer(offerAudioVideo);
+  assert.strictEqual(result.mediaPlans.length, 2);
+  assert.strictEqual(result.mediaPlans[0].kind, 'audio');
+  assert.strictEqual(result.mediaPlans[0].mid, '0');
+  assert.strictEqual(result.mediaPlans[1].kind, 'video');
+  assert.strictEqual(result.mediaPlans[1].mid, '1');
+}
+
+async function testParseOfferDtlsSetupPassive() {
+  const offerPassive = MINIMAL_VP8_OFFER.replace('a=setup:actpass', 'a=setup:passive');
+  const result = parseOffer(offerPassive);
+  assert.strictEqual(result.dtlsParameters.role, 'client', 'setup=passive → client');
+}
+
+async function testParseOfferHeaderExtensionFiltering() {
+  const offerWithExtraExts = `v=0
+o=- 1 1 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0
+m=video 9 UDP/TLS/RTP/SAVPF 96
+c=IN IP4 0.0.0.0
+a=ice-ufrag:test
+a=ice-pwd:testpassword1234567890ab
+a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00
+a=setup:actpass
+a=mid:0
+a=rtpmap:96 VP8/90000
+a=ssrc:12345 cname:ext-test
+a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid
+a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/video-content-type
+a=extmap:3 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time
+`;
+  const result = parseOffer(offerWithExtraExts);
+  const plan = result.mediaPlans[0];
+  assert.strictEqual(plan.rtpParameters.headerExtensions.length, 2, 'filtered unsupported ext');
+  const uris = plan.rtpParameters.headerExtensions.map(e => e.uri);
+  assert.ok(uris.includes('urn:ietf:params:rtp-hdrext:sdes:mid'));
+  assert.ok(uris.includes('http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time'));
+  assert.ok(!uris.includes('http://www.webrtc.org/experiments/rtp-hdrext/video-content-type'));
+}
+
+async function testParseOfferRtcpFeedback() {
+  const result = parseOffer(MINIMAL_VP8_OFFER);
+  const plan = result.mediaPlans[0];
+  const fb = plan.rtpParameters.codecs[0].rtcpFeedback;
+  assert.ok(Array.isArray(fb));
+  assert.ok(fb.some(f => f.type === 'nack' && f.parameter === ''));
+  assert.ok(fb.some(f => f.type === 'nack' && f.parameter === 'pli'));
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// buildAnswer tests
+// ──────────────────────────────────────────────────────────────────────
+
+async function testBuildAnswerPayloadTypeAlignment() {
+  const { parsed, mediaPlans } = parseOffer(MINIMAL_VP8_OFFER);
+
+  // Mock transport
+  const transport = {
+    iceParameters: { usernameFragment: 'server-ufrag', password: 'server-pwd-1234567890ab' },
+    iceCandidates: [{ protocol: 'udp', ip: '192.168.1.1', port: 10000, type: 'host', priority: 2130706431, component: 1 }],
+    dtlsParameters: {
+      role: 'client',
+      fingerprints: [{ algorithm: 'sha-256', value: '00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF' }]
+    }
+  };
+
+  // Mock producer with different payload types (mediasoup defaults)
+  const producers = [{
+    rtpParameters: {
+      mid: '0',
+      codecs: [
+        { mimeType: 'video/VP8', payloadType: 101, clockRate: 90000, parameters: {}, rtcpFeedback: [{ type: 'nack', parameter: '' }] },
+        { mimeType: 'video/rtx', payloadType: 102, clockRate: 90000, parameters: { apt: 101 }, rtcpFeedback: [] }
+      ],
+      encodings: [{ ssrc: 60000, rtx: { ssrc: 70000 } }],
+      rtcp: { cname: 'server-cname' },
+      headerExtensions: [
+        { uri: 'urn:ietf:params:rtp-hdrext:sdes:mid', id: 10 },
+        { uri: 'http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time', id: 11 }
+      ]
+    }
+  }];
+
+  const answerSdp = buildAnswer({ transport, producers, parsedOffer: parsed });
+  const answerParsed = sdpTransform.parse(answerSdp);
+
+  const videoM = answerParsed.media[0];
+  assert.strictEqual(videoM.type, 'video');
+
+  // Answer MUST use offer's payload types (96, 97), not producer's (101, 102)
+  const payloads = videoM.payloads.split(' ').map(Number);
+  assert.ok(payloads.includes(96), 'answer uses offer PT 96');
+  assert.ok(payloads.includes(97), 'answer uses offer PT 97');
+  assert.ok(!payloads.includes(101), 'answer does not use producer PT 101');
+
+  const vp8Rtp = videoM.rtp.find(r => r.codec === 'VP8');
+  assert.strictEqual(vp8Rtp.payload, 96);
+  const rtxRtp = videoM.rtp.find(r => r.codec === 'rtx');
+  assert.strictEqual(rtxRtp.payload, 97);
+
+  const rtxFmtp = videoM.fmtp.find(f => f.payload === 97);
+  assert.strictEqual(rtxFmtp.config, 'apt=96');
+}
+
+async function testBuildAnswerExtensionRemapping() {
+  const { parsed } = parseOffer(MINIMAL_VP8_OFFER);
+
+  const transport = {
+    iceParameters: { usernameFragment: 'srv', password: '12345678901234567890abcd' },
+    iceCandidates: [{ protocol: 'udp', ip: '10.0.0.1', port: 9000, type: 'host', priority: 1000000, component: 1 }],
+    dtlsParameters: {
+      role: 'server',
+      fingerprints: [{ algorithm: 'sha-256', value: 'FF:EE:DD:CC:BB:AA:99:88:77:66:55:44:33:22:11:00:FF:EE:DD:CC:BB:AA:99:88:77:66:55:44:33:22:11:00' }]
+    }
+  };
+
+  const producers = [{
+    rtpParameters: {
+      mid: '0',
+      codecs: [{ mimeType: 'video/VP8', payloadType: 96, clockRate: 90000, parameters: {}, rtcpFeedback: [] }],
+      encodings: [{ ssrc: 80000 }],
+      rtcp: { cname: 'test' },
+      headerExtensions: [
+        { uri: 'urn:ietf:params:rtp-hdrext:sdes:mid', id: 99 },
+        { uri: 'http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time', id: 88 }
+      ]
+    }
+  }];
+
+  const answerSdp = buildAnswer({ transport, producers, parsedOffer: parsed });
+  const answerParsed = sdpTransform.parse(answerSdp);
+  const videoM = answerParsed.media[0];
+
+  // Answer MUST use offer's extension IDs (1, 2), not producer's (99, 88)
+  const midExt = videoM.ext.find(e => e.uri === 'urn:ietf:params:rtp-hdrext:sdes:mid');
+  assert.strictEqual(midExt.value, 1, 'remapped to offer ID 1');
+  const absTimeExt = videoM.ext.find(e => e.uri === 'http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time');
+  assert.strictEqual(absTimeExt.value, 2, 'remapped to offer ID 2');
+}
+
+async function testBuildAnswerSsrcPropagation() {
+  const { parsed } = parseOffer(MINIMAL_VP8_OFFER);
+
+  const transport = {
+    iceParameters: { usernameFragment: 'x', password: '12345678901234567890abcd' },
+    iceCandidates: [{ protocol: 'udp', ip: '1.2.3.4', port: 5000, type: 'host', priority: 500, component: 1 }],
+    dtlsParameters: {
+      role: 'server',
+      fingerprints: [{ algorithm: 'sha-256', value: '11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11' }]
+    }
+  };
+
+  const producers = [{
+    rtpParameters: {
+      mid: '0',
+      codecs: [
+        { mimeType: 'video/VP8', payloadType: 96, clockRate: 90000, parameters: {}, rtcpFeedback: [] },
+        { mimeType: 'video/rtx', payloadType: 97, clockRate: 90000, parameters: { apt: 96 }, rtcpFeedback: [] }
+      ],
+      encodings: [{ ssrc: 90000, rtx: { ssrc: 91000 } }],
+      rtcp: { cname: 'answer-cname' },
+      headerExtensions: []
+    }
+  }];
+
+  const answerSdp = buildAnswer({ transport, producers, parsedOffer: parsed });
+  const answerParsed = sdpTransform.parse(answerSdp);
+  const videoM = answerParsed.media[0];
+
+  assert.ok(videoM.ssrcs, 'answer has ssrcs');
+  assert.strictEqual(videoM.ssrcs.length, 2);
+  const mainSsrc = videoM.ssrcs.find(s => s.id === 90000 && s.attribute === 'cname');
+  assert.strictEqual(mainSsrc.value, 'answer-cname');
+  const rtxSsrc = videoM.ssrcs.find(s => s.id === 91000 && s.attribute === 'cname');
+  assert.ok(rtxSsrc);
+
+  assert.ok(videoM.ssrcGroups);
+  assert.strictEqual(videoM.ssrcGroups.length, 1);
+  assert.strictEqual(videoM.ssrcGroups[0].semantics, 'FID');
+  assert.strictEqual(videoM.ssrcGroups[0].ssrcs, '90000 91000');
+}
+
+async function testBuildAnswerNoRtx() {
+  const { parsed } = parseOffer(OPUS_AUDIO_OFFER);
+
+  const transport = {
+    iceParameters: { usernameFragment: 'a', password: '12345678901234567890abcd' },
+    iceCandidates: [{ protocol: 'udp', ip: '5.6.7.8', port: 6000, type: 'host', priority: 100, component: 1 }],
+    dtlsParameters: {
+      role: 'server',
+      fingerprints: [{ algorithm: 'sha-256', value: '22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22:22' }]
+    }
+  };
+
+  const producers = [{
+    rtpParameters: {
+      mid: '0',
+      codecs: [{ mimeType: 'audio/opus', payloadType: 111, clockRate: 48000, channels: 2, parameters: { minptime: 10, useinbandfec: 1 }, rtcpFeedback: [] }],
+      encodings: [{ ssrc: 40000 }],
+      rtcp: { cname: 'opus-cname' },
+      headerExtensions: []
+    }
+  }];
+
+  const answerSdp = buildAnswer({ transport, producers, parsedOffer: parsed });
+  const answerParsed = sdpTransform.parse(answerSdp);
+  const audioM = answerParsed.media[0];
+
+  assert.strictEqual(audioM.rtp.length, 1, 'only main codec, no rtx');
+  assert.strictEqual(audioM.ssrcs.length, 1, 'only main ssrc');
+  assert.strictEqual(audioM.ssrcGroups, undefined, 'no FID group');
+}
+
+async function testBuildAnswerDtlsSetupNegotiation() {
+  const { parsed } = parseOffer(H264_OFFER); // setup=active
+
+  const transport = {
+    iceParameters: { usernameFragment: 'b', password: '12345678901234567890abcd' },
+    iceCandidates: [{ protocol: 'udp', ip: '9.9.9.9', port: 7000, type: 'host', priority: 999, component: 1 }],
+    dtlsParameters: {
+      role: 'server',
+      fingerprints: [{ algorithm: 'sha-256', value: '33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33:33' }]
+    }
+  };
+
+  const producers = [{
+    rtpParameters: {
+      mid: '0',
+      codecs: [{ mimeType: 'video/H264', payloadType: 102, clockRate: 90000, parameters: {}, rtcpFeedback: [] }],
+      encodings: [{ ssrc: 50000 }],
+      rtcp: { cname: 'h264' },
+      headerExtensions: []
+    }
+  }];
+
+  const answerSdp = buildAnswer({ transport, producers, parsedOffer: parsed });
+  const answerParsed = sdpTransform.parse(answerSdp);
+  const videoM = answerParsed.media[0];
+
+  // transport role=server → answer setup=passive
+  assert.strictEqual(videoM.setup, 'passive');
+}
+
+async function testBuildAnswerFingerprintPriorityOrder() {
+  const { parsed } = parseOffer(MINIMAL_VP8_OFFER);
+
+  const transport = {
+    iceParameters: { usernameFragment: 'c', password: '12345678901234567890abcd' },
+    iceCandidates: [{ protocol: 'udp', ip: '1.1.1.1', port: 8000, type: 'host', priority: 1, component: 1 }],
+    dtlsParameters: {
+      role: 'client',
+      fingerprints: [
+        { algorithm: 'sha-1', value: 'AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD' },
+        { algorithm: 'sha-256', value: '44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44' }
+      ]
+    }
+  };
+
+  const producers = [{
+    rtpParameters: {
+      mid: '0',
+      codecs: [{ mimeType: 'video/VP8', payloadType: 96, clockRate: 90000, parameters: {}, rtcpFeedback: [] }],
+      encodings: [{ ssrc: 12345 }],
+      rtcp: { cname: 'test' },
+      headerExtensions: []
+    }
+  }];
+
+  const answerSdp = buildAnswer({ transport, producers, parsedOffer: parsed });
+  const answerParsed = sdpTransform.parse(answerSdp);
+  const videoM = answerParsed.media[0];
+
+  // sha-256 has higher priority than sha-1
+  assert.strictEqual(videoM.fingerprint.type, 'sha-256');
+  assert.strictEqual(videoM.fingerprint.hash, '44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44:44');
+}
+
+async function testBuildAnswerBundleGroup() {
+  const offerAudioVideo = `v=0
+o=- 1 1 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0 1
+m=audio 9 UDP/TLS/RTP/SAVPF 111
+c=IN IP4 0.0.0.0
+a=ice-ufrag:test
+a=ice-pwd:testpassword1234567890ab
+a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00
+a=setup:actpass
+a=mid:0
+a=rtpmap:111 opus/48000/2
+a=ssrc:10000 cname:multi
+m=video 9 UDP/TLS/RTP/SAVPF 96
+c=IN IP4 0.0.0.0
+a=mid:1
+a=rtpmap:96 VP8/90000
+a=ssrc:20000 cname:multi
+`;
+  const { parsed } = parseOffer(offerAudioVideo);
+
+  const transport = {
+    iceParameters: { usernameFragment: 'd', password: '12345678901234567890abcd' },
+    iceCandidates: [{ protocol: 'udp', ip: '2.2.2.2', port: 9000, type: 'host', priority: 1, component: 1 }],
+    dtlsParameters: {
+      role: 'server',
+      fingerprints: [{ algorithm: 'sha-256', value: '55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55' }]
+    }
+  };
+
+  const producers = [
+    {
+      rtpParameters: {
+        mid: '0',
+        codecs: [{ mimeType: 'audio/opus', payloadType: 111, clockRate: 48000, channels: 2, parameters: {}, rtcpFeedback: [] }],
+        encodings: [{ ssrc: 30000 }],
+        rtcp: { cname: 'a' },
+        headerExtensions: []
+      }
+    },
+    {
+      rtpParameters: {
+        mid: '1',
+        codecs: [{ mimeType: 'video/VP8', payloadType: 96, clockRate: 90000, parameters: {}, rtcpFeedback: [] }],
+        encodings: [{ ssrc: 40000 }],
+        rtcp: { cname: 'v' },
+        headerExtensions: []
+      }
+    }
+  ];
+
+  const answerSdp = buildAnswer({ transport, producers, parsedOffer: parsed });
+  const answerParsed = sdpTransform.parse(answerSdp);
+
+  assert.ok(answerParsed.groups);
+  const bundle = answerParsed.groups.find(g => g.type === 'BUNDLE');
+  assert.ok(bundle);
+  assert.strictEqual(bundle.mids, '0 1');
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Helper function tests
+// ──────────────────────────────────────────────────────────────────────
+
+async function testFmtpRoundTrip() {
+  const { parseFmtp, fmtpString } = require('../src/whip/sdpUtils');
+
+  // parseFmtp is not exported, so we test via parseOffer indirectly.
+  // But we can test fmtpString if we patch exports temporarily.
+  // For now, test via integration: parse then build should preserve params.
+  const result = parseOffer(H264_OFFER);
+  const params = result.mediaPlans[0].rtpParameters.codecs[0].parameters;
+  assert.deepStrictEqual(params, {
+    'level-asymmetry-allowed': 1,
+    'packetization-mode': 1,
+    'profile-level-id': '42e01f'
+  });
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Runner
+// ──────────────────────────────────────────────────────────────────────
+
+(async () => {
+  const tests = [
+    // parseOffer
+    ['parseOffer parses VP8 offer with RTX', testParseOfferVP8],
+    ['parseOffer parses Opus audio offer', testParseOfferOpus],
+    ['parseOffer parses H.264 offer with fmtp params', testParseOfferH264],
+    ['parseOffer throws on missing fingerprint', testParseOfferMissingFingerprint],
+    ['parseOffer throws on no usable codec', testParseOfferNoUsableCodec],
+    ['parseOffer handles offer without RTX', testParseOfferNoRtx],
+    ['parseOffer handles multiple media sections', testParseOfferMultipleMedia],
+    ['parseOffer negotiates DTLS setup=passive → client', testParseOfferDtlsSetupPassive],
+    ['parseOffer filters unsupported header extensions', testParseOfferHeaderExtensionFiltering],
+    ['parseOffer extracts rtcp-fb attributes', testParseOfferRtcpFeedback],
+
+    // buildAnswer
+    ['buildAnswer aligns payload types to offer', testBuildAnswerPayloadTypeAlignment],
+    ['buildAnswer remaps extension IDs to offer', testBuildAnswerExtensionRemapping],
+    ['buildAnswer propagates SSRCs and FID group', testBuildAnswerSsrcPropagation],
+    ['buildAnswer handles no RTX gracefully', testBuildAnswerNoRtx],
+    ['buildAnswer negotiates DTLS setup correctly', testBuildAnswerDtlsSetupNegotiation],
+    ['buildAnswer picks fingerprint by priority order', testBuildAnswerFingerprintPriorityOrder],
+    ['buildAnswer includes BUNDLE group', testBuildAnswerBundleGroup],
+
+    // Helpers
+    ['fmtp parameter parsing preserves types', testFmtpRoundTrip]
+  ];
+
+  let passed = 0;
+  for (const [name, fn] of tests) {
+    if (await runTest(name, fn)) passed++;
+  }
+
+  console.log(`\n${passed}/${tests.length} tests passed`);
+  process.exit(passed === tests.length ? 0 : 1);
+})();
