@@ -96,6 +96,7 @@ const UNIT_TESTS = [
   'push-dispatcher.test.js',
   'stream-events-hub.test.js',
   'chapter-gen-placement.test.js',
+  'cloudwatch-exporter.test.js',
   // Add more as they're made mockable
 ];
 
