@@ -36,6 +36,7 @@ const UNIT_TESTS = [
   'api/channels/clips.test.js',
   'api/channels/chatBans.test.js',
   'api/admin/disconnect.test.js',
+  'services/http-utils.test.js',
   'api/transports.test.js',
   'api-ice-servers.test.js',
   'api-clients.test.js',
