@@ -798,3 +798,43 @@ table.channels-table tbody tr.optimistic { opacity: 0.55; }
 .notif-body { display: flex; flex-direction: column; gap: 2px; }
 .notif-msg { font-size: 13px; color: var(--text); }
 .notif-age { font-size: 11px; }
+
+/* ============================================================
+   Raid Overlay
+   ============================================================ */
+.raid-overlay {
+  position: fixed; inset: 0; z-index: 9000;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0,0,0,0.6); backdrop-filter: blur(4px);
+  animation: fade-in 0.2s ease;
+}
+.raid-overlay-card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 16px; padding: 32px 28px; max-width: 360px; width: 90%;
+  text-align: center; box-shadow: 0 16px 48px rgba(0,0,0,0.5);
+  display: flex; flex-direction: column; align-items: center; gap: 12px;
+}
+.raid-icon { font-size: 40px; }
+.raid-heading { font-size: 18px; font-weight: 600; margin: 0; }
+.raid-msg, .raid-count { font-size: 13px; margin: 0; }
+.raid-countdown {
+  position: relative; width: 72px; height: 72px; margin: 4px 0;
+}
+.raid-ring { transform: rotate(-90deg); }
+.raid-ring-bg { fill: none; stroke: var(--border); stroke-width: 3; }
+.raid-ring-fill { fill: none; stroke: var(--accent); stroke-width: 3; stroke-linecap: round; transition: stroke-dasharray 0.9s linear; }
+.raid-countdown-num {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  font-size: 24px; font-weight: 700;
+}
+.raid-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+.raid-join-btn {
+  padding: 10px 20px; background: var(--accent); color: #fff; border: none;
+  border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 14px;
+}
+.raid-join-btn:hover { opacity: 0.88; }
+.raid-decline-btn {
+  padding: 10px 20px; background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 8px; cursor: pointer; font-size: 14px;
+}
+.raid-decline-btn:hover { background: var(--border); }
