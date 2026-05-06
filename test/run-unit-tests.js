@@ -49,6 +49,7 @@ const UNIT_TESTS = [
   'api/mesh/produce.test.js',
   'api/pipe-transports/pipe-transports.test.js',
   'api/pipe-transports/cleanup-pipe-produce.test.js',
+  'api/endpoints.test.js',
   // Add more as they're made mockable
 ];
 
