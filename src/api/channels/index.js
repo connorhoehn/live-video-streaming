@@ -673,6 +673,10 @@ module.exports = (deps) => {
   r.get('/:arn/clips/:clipId/download', downloadClip(deps));
   r.delete('/:arn/clips/:clipId', deleteClip(deps));
 
+  // Stream key rotation with auth + audit + webhook (hub#1247)
+  const { rotateKey } = require('./rotateKey');
+  r.post('/:arn/rotate-key', express.json({ limit: '4kb' }), rotateKey(deps));
+
   // Chat bans API (hub#799) — ban/unban users, list bans
   const { banUser, unbanUser, listBans } = require('./chatBans');
   r.post('/:arn/chat/ban', express.json({ limit: '4kb' }), banUser(deps));

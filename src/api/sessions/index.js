@@ -13,6 +13,10 @@ const { createPoll, listPolls, castVote, closePoll } = require('./polls');
 const { submitQuestion, listQuestions, updateQuestionStatus } = require('./qa');
 const { toggleCaptions, ingestCaption } = require('./captions');
 const { upsertRsvp, deleteRsvp, listRsvps } = require('./rsvp');
+const { setSpotlight, clearSpotlight } = require('./spotlight');
+const { muteAll } = require('./muteAll');
+const { getTranscript } = require('./transcript');
+const { getRecordingDownloadUrl } = require('./recordingUrl');
 
 module.exports = (deps) => {
   const r = express.Router();
@@ -42,6 +46,11 @@ module.exports = (deps) => {
   r.post('/:id/rsvp', upsertRsvp(deps));
   r.delete('/:id/rsvp', deleteRsvp(deps));
   r.get('/:id/rsvps', listRsvps(deps));
+  r.put('/:id/spotlight', setSpotlight(deps));
+  r.delete('/:id/spotlight', clearSpotlight(deps));
+  r.post('/:id/mute-all', muteAll(deps));
+  r.get('/:id/transcript', getTranscript(deps));
+  r.get('/:id/recording-download-url', getRecordingDownloadUrl(deps));
 
   return r;
 };
