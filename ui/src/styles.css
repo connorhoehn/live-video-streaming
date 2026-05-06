@@ -1060,3 +1060,63 @@ table.channels-table tbody tr.optimistic { opacity: 0.55; }
 .mod-table th { color: var(--muted); font-weight: 500; }
 .mod-table tr:hover td { background: var(--row-hover); }
 .mod-actions { display: flex; gap: 6px; align-items: center; }
+
+/* ============================================================================
+   FilterTray
+   ============================================================================ */
+.filter-tray {
+  display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 10px;
+}
+.filter-btn {
+  background: var(--surface2, var(--panel2)); border: 1px solid var(--border);
+  color: var(--text); padding: 5px 12px; border-radius: 5px;
+  cursor: pointer; font: inherit; font-size: 12px;
+}
+.filter-btn:hover:not(.active) { background: var(--row-hover); border-color: #3a414d; }
+.filter-btn.active {
+  background: var(--accent2); border-color: var(--accent2); color: #fff;
+}
+
+/* ============================================================================
+   BackgroundTray
+   ============================================================================ */
+.bg-tray {
+  display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 10px;
+}
+.bg-preset-btn {
+  background: var(--surface2, var(--panel2)); border: 1px solid var(--border);
+  color: var(--text); padding: 5px 12px; border-radius: 5px;
+  cursor: pointer; font: inherit; font-size: 12px;
+}
+.bg-preset-btn:hover:not(.active) { background: var(--row-hover); border-color: #3a414d; }
+.bg-preset-btn.active {
+  background: var(--accent2); border-color: var(--accent2); color: #fff;
+}
+.bg-upload-input {
+  background: var(--panel2); border: 1px solid var(--border);
+  color: var(--text); border-radius: 5px; padding: 4px 8px;
+  font: inherit; font-size: 12px; cursor: pointer;
+}
+
+/* ============================================================================
+   SceneSwitcher
+   ============================================================================ */
+.scene-switcher {
+  display: flex; gap: 6px; align-items: center;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 10px;
+}
+.scene-btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  background: var(--surface2, var(--panel2)); border: 1px solid var(--border);
+  color: var(--text); padding: 5px 12px; border-radius: 5px;
+  cursor: pointer; font: inherit; font-size: 12px;
+}
+.scene-btn:hover:not(.active) { background: var(--row-hover); border-color: #3a414d; }
+.scene-btn.active {
+  background: var(--accent2); border-color: var(--accent2); color: #fff;
+}
