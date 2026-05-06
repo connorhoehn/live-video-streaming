@@ -180,9 +180,22 @@ async function isUserBanned(redis, arn, userId) {
   }
 }
 
+// Direct ban function for internal callers (e.g. textModerator).
+// banUser above is an Express middleware factory — not callable as banUser(redis, arn, userId).
+async function banUserDirect(redis, arn, userId) {
+  await redis.sAdd(`chatbans:${arn}`, userId);
+  await redis.hSet(`chatban:${arn}:${userId}`, {
+    userId,
+    reason: 'auto_moderation',
+    bannedAt: new Date().toISOString(),
+    expiresAt: null,
+  });
+}
+
 module.exports = {
   banUser,
   unbanUser,
   listBans,
-  isUserBanned
+  isUserBanned,
+  banUserDirect,
 };

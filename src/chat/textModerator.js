@@ -101,8 +101,8 @@ async function moderate(redis, { arn, userId, content, messageId, chatHub }) {
 
   // 3 strikes → session-scope ban
   if (strikes >= STRIKE_THRESHOLD && redis && userId) {
-    const { banUser } = require('../api/channels/chatBans');
-    await banUser(redis, arn, userId).catch(() => {});
+    const { banUserDirect } = require('../api/channels/chatBans');
+    await banUserDirect(redis, arn, userId).catch(() => {});
     if (chatHub) {
       chatHub.disconnectUser({ arn, userId, reason: 'moderation_auto_ban' }).catch(() => {});
     }

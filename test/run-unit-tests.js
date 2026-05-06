@@ -66,6 +66,7 @@ const UNIT_TESTS = [
   'workers-push-pool-mod.test.js',
   'api-search-qoe.test.js',
   'api-me-profile-push-admin.test.js',
+  'text-moderator.test.js',
   // Add more as they're made mockable
 ];
 
