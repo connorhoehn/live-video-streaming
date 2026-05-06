@@ -33,6 +33,7 @@ const UNIT_TESTS = [
   'api/rooms.test.js',
   'api/stats.test.js',
   'api/streams.test.js',
+  'api/channels/clips.test.js',
   'api/transports.test.js',
   'api-ice-servers.test.js',
   'api-clients.test.js',
