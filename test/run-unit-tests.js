@@ -91,6 +91,7 @@ const UNIT_TESTS = [
   'rsvp-service.test.js',
   'emoji-resolver.test.js',
   'api-chat-report.test.js',
+  'api-session-ops.test.js',
   // Add more as they're made mockable
 ];
 
