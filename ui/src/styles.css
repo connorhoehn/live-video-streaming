@@ -1120,3 +1120,35 @@ table.channels-table tbody tr.optimistic { opacity: 0.55; }
 .scene-btn.active {
   background: var(--accent2); border-color: var(--accent2); color: #fff;
 }
+
+/* Share link button + QR modal (hub#1219) */
+.share-link-btn-wrap { position: relative; display: inline-flex; gap: 4px; align-items: center; }
+.share-btn, .copy-btn { font-size: 16px; }
+.share-toast {
+  position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%);
+  background: var(--surface2, #2a2a2a); color: var(--text); border-radius: 6px;
+  padding: 5px 10px; font-size: 12px; white-space: nowrap; pointer-events: none;
+  z-index: 100; box-shadow: 0 2px 8px rgba(0,0,0,.3);
+}
+.share-toast.error { background: var(--error, #f87171); color: #fff; }
+.share-qr-backdrop {
+  position: fixed; inset: 0; background: rgba(0,0,0,.6); display: flex;
+  align-items: center; justify-content: center; z-index: 1000;
+}
+.share-qr-modal {
+  background: var(--surface, #1e1e1e); border: 1px solid var(--border);
+  border-radius: 12px; padding: 20px; width: 280px; display: flex;
+  flex-direction: column; align-items: center; gap: 14px;
+  box-shadow: 0 8px 32px rgba(0,0,0,.5);
+}
+.share-qr-header { width: 100%; display: flex; justify-content: space-between; align-items: center; }
+.share-qr-title { font-weight: 600; font-size: 15px; }
+.share-qr-close { font-size: 20px; line-height: 1; }
+.share-qr-canvas { border-radius: 8px; }
+.share-qr-url-row { display: flex; gap: 6px; width: 100%; }
+.share-qr-url-input {
+  flex: 1; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border);
+  background: var(--surface2, #2a2a2a); color: var(--text); font-size: 12px;
+  font-family: monospace; overflow: hidden; text-overflow: ellipsis;
+}
+.share-qr-hint { font-size: 12px; margin: 0; }
