@@ -201,6 +201,7 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
     if (!arn) return;
     stoppedRef.current = false;
     arnRef.current = arn;
+    clearTimers(); // cancel any watchdog/stats/reconnect timer left by a prior attempt
     // Reset attempt counter only on explicit user-initiated start (not reconnects)
     if (reconnectAttemptRef.current === 0) {
       setError(null);
