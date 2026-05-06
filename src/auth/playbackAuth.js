@@ -20,27 +20,29 @@ const keys = require('./keys');
  * Generate a playback token for a channel.
  * @param {string} channelArn - Channel ARN
  * @param {object} options
- * @param {number} [options.ttlSeconds=3600] - Token validity duration
+ * @param {number} [options.ttlSeconds=300] - Token validity duration (default 5min for viewers)
  * @param {string} [options.viewerSession] - Viewer session ID for tracking
  * @returns {string} Signed JWT token
  */
 function generatePlaybackToken(channelArn, options = {}) {
-  const ttlSeconds = options.ttlSeconds || 3600;
-  const activeKey = keys.activeKey();
+  const ttlSeconds = options.ttlSeconds || 300; // 5 minutes default (hub#1031)
+  const keyData = keys.load();
 
   const payload = {
     channelArn,
     exp: Math.floor(Date.now() / 1000) + ttlSeconds,
     iat: Math.floor(Date.now() / 1000),
+    aud: 'playback', // Prevent token replay across different endpoints (hub#1031)
+    iss: 'live-video-streaming', // Issuer validation (hub#1031)
   };
 
   if (options.viewerSession) {
     payload.viewerSession = options.viewerSession;
   }
 
-  const token = jwt.sign(payload, activeKey.privateKey, {
+  const token = jwt.sign(payload, keyData.activeKey.privateKey, {
     algorithm: 'RS256',
-    keyid: activeKey.kid,
+    keyid: keyData.activeKey.kid,
   });
 
   return token;
@@ -53,13 +55,15 @@ function generatePlaybackToken(channelArn, options = {}) {
  */
 function verifyPlaybackToken(token) {
   try {
-    const publicKeys = keys.allPublicKeys();
+    const keyData = keys.load();
 
     // Try each public key (supports rotation)
-    for (const keyInfo of publicKeys) {
+    for (const keyInfo of keyData.allPublicKeys) {
       try {
         const decoded = jwt.verify(token, keyInfo.publicKey, {
           algorithms: ['RS256'],
+          audience: 'playback', // Validate audience (hub#1031)
+          issuer: 'live-video-streaming', // Validate issuer (hub#1031)
         });
         return decoded;
       } catch (err) {

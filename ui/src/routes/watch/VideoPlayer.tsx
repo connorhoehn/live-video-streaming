@@ -10,14 +10,16 @@ interface Props {
 
 export const VideoPlayer = forwardRef<HTMLVideoElement, Props>(function VideoPlayer({ phase, error }, ref) {
   const overlayText =
-    phase === 'live'       ? '● live' :
-    phase === 'connecting' ? 'connecting' :
-    phase === 'failed'     ? (error?.slice(0, 80) || 'failed') :
-                             'idle';
+    phase === 'live'         ? '● live' :
+    phase === 'connecting'   ? 'connecting' :
+    phase === 'reconnecting' ? 'reconnecting...' :
+    phase === 'failed'       ? (error?.slice(0, 80) || 'failed') :
+                               'idle';
   const overlayClass =
-    phase === 'live'       ? 'ok' :
-    phase === 'connecting' ? 'info' :
-    phase === 'failed'     ? 'err' : '';
+    phase === 'live'         ? 'ok' :
+    phase === 'connecting'   ? 'info' :
+    phase === 'reconnecting' ? 'warn' :
+    phase === 'failed'       ? 'err' : '';
 
   return (
     <div className="watch-player">

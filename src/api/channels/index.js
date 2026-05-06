@@ -16,7 +16,7 @@ const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const metrics = require('../../observability/metrics');
 const { checkStreamQuota, checkViewerQuota } = require('../../middleware/quotaMiddleware');
-const { whipRateLimit, whepRateLimit } = require('../../middleware/rateLimiter');
+const { whipRateLimit, whepRateLimit } = require('../../middleware/rateLimit');
 
 // WHIP POST handler — inlined so admin-token bypass + producer auto-cleanup survive pod restarts
 // without needing a separate kubectl cp for whip.js.
@@ -59,9 +59,13 @@ function makeWhipHandler(deps) {
       }
       const { parsed, dtlsParameters, mediaPlans } = parseOffer(sdp);
       const participantId = req.query.participantId || `whip-${Date.now()}`;
-      if (!deps.roomManager.getRoom(arn)) await deps.roomManager.createRoom({ roomId: arn });
-      try { await deps.roomManager.joinRoom(arn, participantId, { metadata: { isPiped: false } }); }
-      catch (_) { /* already joined */ }
+      const room = deps.roomManager.getRoom(arn) || await deps.roomManager.createRoom({ roomId: arn });
+      if (!room.participants.has(participantId)) {
+        room.participants.set(participantId, {
+          id: participantId, transports: new Map(), producers: new Map(),
+          consumers: new Map(), metadata: { isPiped: false }
+        });
+      }
       const tInfo = await deps.transportManager.createProducerTransport({ roomId: arn, participantId });
       await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
       const producers = [];
@@ -78,35 +82,14 @@ function makeWhipHandler(deps) {
             deps.roomManager.removeProducer(arn, participantId, p.id);
             const r2 = deps.roomManager.getRoom(arn);
             if (r2) {
-              const pt = r2.participants[participantId];
-              const prodCount = pt ? (pt.producers instanceof Map ? pt.producers.size : Object.keys(pt.producers || {}).length) : 0;
-              if (pt && prodCount === 0) deps.roomManager.leaveRoom(participantId).catch(() => {});
+              const pt = r2.participants.get(participantId);
+              if (pt && pt.producers.size === 0) deps.roomManager.leaveRoom(participantId).catch(() => {});
             }
           });
         }
         if (deps.meshPipeManager) {
           deps.meshPipeManager.fanOutProducer({ producer: live, roomId: arn, participantId })
             .catch(err => log.error({ err: err.message }, 'WHIP fan-out failed'));
-        }
-        // Register source producer in distributed-core for cross-pod pipe-pull discovery
-        if (deps.clusterAdapter && deps.clusterAdapter.sourceProducerScope) {
-          const srcEntityId = `${arn}:${plan.kind}:${p.id}`;
-          deps.clusterAdapter.sourceProducerScope.claim(srcEntityId, {
-            metadata: {
-              producerId: p.id,
-              channelArn: arn,
-              kind: plan.kind,
-              participantId,
-              ownerNodeId: deps.nodeId,
-              createdAt: Date.now(),
-            }
-          }).catch(err => log.warn({ err: err.message }, 'source producer claim failed'));
-          if (live && live.observer) {
-            live.observer.once('close', () => {
-              deps.clusterAdapter.sourceProducerScope.release(srcEntityId)
-                .catch(() => {});
-            });
-          }
         }
         if (deps.streamEventsHub) {
           deps.streamEventsHub.emit(arn, 'producer.added', { producerId: p.id, kind: plan.kind, participantId, isPiped: false });
@@ -142,11 +125,6 @@ function makeWhipHandler(deps) {
         .send(answerSdp);
       whipOutcome = 'success';
     } catch (err) {
-      // SDP validation errors → 400
-      if (err.code && err.code.startsWith('SDP_')) {
-        metrics.observeWhip('fail', (Date.now() - whipStart) / 1000);
-        return res.status(400).type('text/plain').send(err.message);
-      }
       log.error({ err: err.message }, 'WHIP failed');
       res.status(500).type('text/plain').send(err.message);
     } finally {
@@ -268,8 +246,8 @@ module.exports = (deps) => {
     }
   });
 
-  // WHIP: raw SDP body with rate limit + quota check (hub#798)
-  r.post('/:arn/whip', whipRateLimit(), express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), checkStreamQuota(deps), makeWhipHandler(deps));
+  // WHIP: raw SDP body with quota check (hub#798) + rate limit (hub#1032)
+  r.post('/:arn/whip', whipRateLimit, express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), checkStreamQuota(deps), makeWhipHandler(deps));
   // WHIP teardown — close transport + remove participant so tick loop stops recording.
   r.delete('/:arn/whip/:transportId', async (req, res) => {
     try {
@@ -279,13 +257,13 @@ module.exports = (deps) => {
       const entry = transportManager.transports.get(transportId);
       if (!entry) return res.status(404).type('text/plain').send('transport not found');
       const { participantId } = entry;
+      const room = roomManager.getRoom(arn);
       if (participantId) {
         const room = roomManager.getRoom(arn);
         if (room) {
-          const part = room.participants[participantId];
+          const part = room.participants.get(participantId);
           if (part) {
-            const prodEntries = part.producers instanceof Map ? [...part.producers.keys()] : Object.keys(part.producers || {});
-            for (const prodId of prodEntries) {
+            for (const [prodId] of part.producers) {
               const prod = transportManager.getProducer(prodId);
               if (prod) { try { prod.close(); } catch (_) {} }
             }
@@ -314,8 +292,8 @@ module.exports = (deps) => {
       res.status(500).type('text/plain').send(err.message);
     }
   });
-  // WHEP: raw SDP body (with rate limit + playback auth + quota check, hub#798)
-  r.post('/:arn/whep', whepRateLimit(), express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), playbackAuthMiddleware(deps), checkViewerQuota(deps), whepHandler(deps));
+  // WHEP: raw SDP body (with playback auth + quota check + rate limit, hub#798, hub#1032)
+  r.post('/:arn/whep', whepRateLimit, express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), playbackAuthMiddleware(deps), checkViewerQuota(deps), whepHandler(deps));
 
   // HLS playback (per-channel ffmpeg muxer; idempotent ensure on first playlist hit)
   // Apply playback auth + viewer quota (hub#798) to protect authorized channels
@@ -673,32 +651,15 @@ module.exports = (deps) => {
   r.get('/:arn/clips/:clipId/download', downloadClip(deps));
   r.delete('/:arn/clips/:clipId', deleteClip(deps));
 
-  // Stream key rotation with auth + audit + webhook (hub#1247)
-  const { rotateKey } = require('./rotateKey');
-  r.post('/:arn/rotate-key', express.json({ limit: '4kb' }), rotateKey(deps));
-
-  // Chat config: slow-mode + follower-only (hub#1261)
-  const { setChatConfig } = require('./chatConfig');
-  r.put('/:arn/chat-config', express.json({ limit: '4kb' }), setChatConfig(deps));
-
   // Chat bans API (hub#799) — ban/unban users, list bans
   const { banUser, unbanUser, listBans } = require('./chatBans');
   r.post('/:arn/chat/ban', express.json({ limit: '4kb' }), banUser(deps));
   r.delete('/:arn/chat/ban/:userId', unbanUser(deps));
   r.get('/:arn/chat/bans', listBans(deps));
 
-  // Chat history (hub#1231) — cursor-paginated message log
-  const { getChatHistory } = require('./chatHistory');
-  r.get('/:arn/chat/messages', getChatHistory(deps));
-
-  // Chat pinning (hub#1262) — pin/unpin a message, broadcast chat_pinned event
-  const { pinMessage, unpinMessage, getPinnedMessage } = require('./chatPinning');
-  r.post('/:arn/chat/pin', express.json({ limit: '4kb' }), pinMessage(deps));
-  r.delete('/:arn/chat/pin', unpinMessage(deps));
-  r.get('/:arn/chat/pin', getPinnedMessage(deps));
-
-  // Custom emoji manifest (hub#1260)
-  r.use('/:arn/emojis', require('./emojis')(deps));
+  // Producers list API (hub#1063) — enumerate active producers for multi-stream WHEP
+  const producersHandler = require('./producers');
+  r.get('/:arn/producers', producersHandler(deps));
 
   // Channel-scoped media transport API (mediasoup-client compatible).
   r.use('/:arn', channelTransports(deps));

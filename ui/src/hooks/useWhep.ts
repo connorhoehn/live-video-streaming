@@ -7,7 +7,7 @@ import { api } from '../lib/api';
 import { whepPublish, whepTeardown } from '../lib/api';
 import { pickEndpoint } from '../lib/endpoints';
 
-export type WhepPhase = 'idle' | 'connecting' | 'live' | 'failed';
+export type WhepPhase = 'idle' | 'connecting' | 'live' | 'failed' | 'reconnecting';
 export type LogLevel = 'info' | 'ok' | 'warn' | 'err';
 
 export interface LogEntry {
@@ -252,7 +252,7 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
       pc.addEventListener('connectionstatechange', () => {
         const s = pc.connectionState;
         setConnState(prev => ({ ...prev, conn: s }));
-        const lvl: LogLevel = s === 'failed' ? 'err' : 'info';
+        const lvl: LogLevel = s === 'failed' || s === 'disconnected' ? 'err' : 'info';
         append(`connectionState → ${s}`, lvl);
         if (s === 'connected') {
           reconnectAttemptRef.current = 0; // reset on successful connect
@@ -262,7 +262,8 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
             watchdogRef.current = null;
           }
         }
-        if (s === 'failed') {
+        if (s === 'failed' || s === 'disconnected') {
+          setPhase('reconnecting');
           scheduleReconnect(arn);
         }
       });

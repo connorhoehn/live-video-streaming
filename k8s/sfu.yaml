@@ -38,7 +38,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: sfu
-          image: live-streaming/sfu:v21
+          image: live-streaming/sfu:v19
           imagePullPolicy: IfNotPresent
           env:
             - name: NODE_ID
@@ -70,15 +70,6 @@ spec:
               value: "40000"
             - name: MEDIASOUP_RTC_TCP_PORT
               value: "40001"
-            # Multi-worker: number of mediasoup workers per pod. Each worker
-            # gets its own WebRtcServer on sequential ports starting from
-            # MEDIASOUP_RTC_TCP_PORT (40001, 40002, ...). Default: CPU count.
-            - name: NUM_WORKERS
-              value: "4"
-            # Per-pod connection limit. WHIP/WHEP return 503+Retry-After
-            # when exceeded. /api/health reports unhealthy at 80%.
-            - name: MAX_CONNECTIONS
-              value: "200"
             - name: MEDIASOUP_ANNOUNCED_IP_TCP
               value: "127.0.0.1"
             - name: PORT
@@ -104,29 +95,11 @@ spec:
               value: turnuser
             - name: TURN_PASS
               value: turnpass
-            # Recording: default on. Set to "false" to disable auto-recording
-            # on WHIP publish. When enabled, RecordingManager spawns ffmpeg to
-            # write /tmp/recordings/{channelArn}/{timestamp}.mp4 for each stream.
-            - name: RECORDING_ENABLED
-              value: "true"
-            # Low-Latency HLS: CMAF partial segments + blocking playlist reload.
-            # Enables sub-2s glass-to-glass for HLS viewers (near-real-time mode).
-            - name: HLS_LOW_LATENCY
-              value: "true"
             # HLS ABR (Phase D5). Default off — x264 transcode is CPU-heavy.
             # When enabled, HlsMuxer transcodes the ladder defined by HLS_LADDER
             # (or the built-in 1080p/720p/480p+audio default) and writes master.m3u8.
             - name: HLS_ABR_ENABLED
               value: "false"
-            # Distributed-core: peer-to-peer coordination for cross-pod pipe-pull.
-            # Enables Tier 3 WHEP (on-demand fan-out from producer's pod to viewer's pod).
-            - name: USE_DISTRIBUTED_CORE
-              value: "true"
-            # Seed node for gossip cluster. sfu-0 is always the first pod in the
-            # StatefulSet — new replicas (sfu-1, sfu-2, ..., sfu-N) discover the
-            # full cluster by joining through this single seed.
-            - name: SEED_NODES
-              value: "sfu-0.sfu.live-streaming.svc.cluster.local:4101"
             # Optional: JSON array override, e.g.
             #   [{"name":"720p","height":720,"width":1280,"bitrate":2500000,"codec":"avc1.4d401f"},
             #    {"name":"360p","height":360,"width":640,"bitrate":600000,"codec":"avc1.42c01e"}]
@@ -150,42 +123,17 @@ spec:
           ports:
             - name: http
               containerPort: 3001
-            - name: cluster
-              containerPort: 4101
-              protocol: TCP
             - name: rtmp
               containerPort: 1935
               protocol: TCP
-            # WebRTC ICE endpoints (WebRtcServer). Multi-worker: each worker
-            # gets sequential ports starting from MEDIASOUP_RTC_PORT (UDP) and
-            # MEDIASOUP_RTC_TCP_PORT (TCP). With NUM_WORKERS=4:
-            #   Worker 0: UDP 40000, TCP 40001
-            #   Worker 1: UDP 40001, TCP 40002
-            #   Worker 2: UDP 40002, TCP 40003
-            #   Worker 3: UDP 40003, TCP 40004
-            - name: rtc-udp-0
+            # WebRTC ICE endpoints (WebRtcServer). Port-forward TCP 40001
+            # locally so the browser's ICE-TCP candidate resolves to a reachable
+            # address — no TURN needed in local dev.
+            - name: rtc-udp
               containerPort: 40000
               protocol: UDP
-            - name: rtc-tcp-0
+            - name: rtc-tcp
               containerPort: 40001
-              protocol: TCP
-            - name: rtc-udp-1
-              containerPort: 40001
-              protocol: UDP
-            - name: rtc-tcp-1
-              containerPort: 40002
-              protocol: TCP
-            - name: rtc-udp-2
-              containerPort: 40002
-              protocol: UDP
-            - name: rtc-tcp-2
-              containerPort: 40003
-              protocol: TCP
-            - name: rtc-udp-3
-              containerPort: 40003
-              protocol: UDP
-            - name: rtc-tcp-3
-              containerPort: 40004
               protocol: TCP
           resources:
             requests:

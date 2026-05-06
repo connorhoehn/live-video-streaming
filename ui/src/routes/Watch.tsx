@@ -64,7 +64,7 @@ export function Watch() {
     window.history.replaceState(null, '', u.toString());
   }
 
-  const isLive = whep.phase === 'live' || whep.phase === 'connecting';
+  const isLive = whep.phase === 'live' || whep.phase === 'connecting' || whep.phase === 'reconnecting';
 
   return (
     <div className="watch">

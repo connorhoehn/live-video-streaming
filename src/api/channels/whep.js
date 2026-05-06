@@ -9,74 +9,20 @@ const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const lifecycle = require('../../cluster/lifecycle');
 const flags = require('../../config/flags');
-const { whepRateLimit } = require('../../middleware/rateLimiter');
 
-async function findProducerOfKind(deps, arn, kind, source) {
-  // Tier 1: check local room producers
+function findProducerOfKind(deps, arn, kind) {
   const room = deps.roomManager.getRoom(arn);
-  if (room && room.participants) {
-    for (const part of Object.values(room.participants)) {
-      const prods = part.producers instanceof Map ? part.producers.values() : Object.values(part.producers || {});
-      for (const p of prods) {
-        if (p.kind === kind) {
-          const pSource = (p.appData && p.appData.source) || p.source;
-          if (source && pSource && pSource !== source) continue;
-          return p.id;
-        }
+  if (room) {
+    for (const part of room.participants.values()) {
+      for (const p of part.producers.values()) {
+        if (p.kind === kind) return p.id;
       }
     }
   }
-  // Tier 2: piped producers from other nodes (registered in meshPipeManager).
+  // Fallback: piped producers from other nodes (registered in meshPipeManager).
   if (deps.meshPipeManager) {
     for (const [id, info] of deps.meshPipeManager.pipedProducers) {
-      if (info.roomId === arn && info.kind === kind) {
-        if (source && info.source && info.source !== source) continue;
-        return id;
-      }
-    }
-  }
-  // Tier 3: on-demand pipe-pull via PeerMessaging (cross-pod pull)
-  if (deps.clusterAdapter && deps.clusterAdapter.peer && deps.clusterAdapter.sourceProducerScope) {
-    try {
-      const prefix = source
-        ? `srcproducers:${arn}:${kind}:${source}:`
-        : `srcproducers:${arn}:${kind}:`;
-      const entities = deps.clusterAdapter.registry.getEntitiesByPrefix(prefix);
-      for (const entity of entities) {
-        const meta = entity.metadata;
-        if (!meta || meta.ownerNodeId === deps.nodeId) continue;
-        if (source && meta.source && meta.source !== source) continue;
-        try {
-          const result = await deps.clusterAdapter.peer.requestPeer(
-            meta.ownerNodeId,
-            'sfu:pipe:pull',
-            {
-              producerId: meta.producerId,
-              channelArn: arn,
-              kind,
-              requesterNodeId: deps.nodeId,
-            },
-            { timeoutMs: 4000 }
-          );
-          if (result && deps.meshPipeManager) {
-            const produced = await deps.meshPipeManager.handleRemoteProduce({
-              sourceNodeId: result.sourceNodeId,
-              originalProducerId: result.originalProducerId,
-              id: result.id,
-              kind: result.kind,
-              rtpParameters: result.rtpParameters,
-              paused: result.paused,
-              roomId: arn,
-              participantId: result.participantId,
-            });
-            return produced.id;
-          }
-        } catch (pullErr) {
-          log.warn({ err: pullErr.message, ownerNodeId: meta.ownerNodeId, producerId: meta.producerId }, 'pipe-pull request failed');
-        }
-      }
-    } catch (err) {
-      log.warn({ err: err.message }, 'Tier 3 pipe-pull discovery failed');
+      if (info.roomId === arn && info.kind === kind) return id;
     }
   }
   return null;
@@ -87,8 +33,7 @@ module.exports = (deps) => {
   const auth = requireAuth
     ? bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'subscriber' })
     : (req, res, next) => next();
-  const rateLimit = whepRateLimit();
-  return [rateLimit, auth, async (req, res) => {
+  return [auth, async (req, res) => {
   // Drain guard: don't bind new viewers to a pod that's about to exit —
   // the WHEP session would die seconds later. 503 + Retry-After bumps the
   // client to whichever pod replaces this one in the StatefulSet.
@@ -97,19 +42,6 @@ module.exports = (deps) => {
       .set('Retry-After', '5')
       .type('application/json')
       .send(JSON.stringify({ error: 'pod draining', retryAfter: 5 }));
-  }
-
-  // Connection limit guard: prevent single-pod overload. If the pod is at
-  // capacity, return 503 so the load balancer routes to other pods.
-  const currentConnections = deps.getTotalTransportCount
-    ? deps.getTotalTransportCount()
-    : (deps.transportManager ? deps.transportManager.getTransportCount() : 0);
-  if (currentConnections >= flags.MAX_CONNECTIONS) {
-    log.warn({ currentConnections, maxConnections: flags.MAX_CONNECTIONS }, 'WHEP connection limit reached');
-    return res.status(503)
-      .set('Retry-After', '10')
-      .type('application/json')
-      .send(JSON.stringify({ error: 'connection limit reached', retryAfter: 10 }));
   }
   try {
     const arn = decodeURIComponent(req.params.arn);
@@ -136,40 +68,30 @@ module.exports = (deps) => {
 
     const { parsed, dtlsParameters } = parseOffer(sdp);
 
-    // Round-robin across workers for load distribution
-    const { transportManager: tm, router: workerRouter } = deps.getNextTransportManager
-      ? deps.getNextTransportManager()
-      : { transportManager: deps.transportManager, router: deps.router };
-
-    const tInfo = await tm.createConsumerTransport({
+    const tInfo = await deps.transportManager.createConsumerTransport({
       roomId: arn, participantId: `whep-${Date.now()}`
     });
-    await tm.connectTransport(tInfo.id, dtlsParameters);
-
-    // Optional source filter: ?source=camera|screen|all (default: all)
-    const sourceFilter = req.query.source || null;
+    await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
 
     // For each m-line in the offer, find a matching producer and consume.
     const consumers = [];
     const producerSurrogates = []; // shape buildAnswer expects
     for (const m of parsed.media) {
       if (m.type !== 'audio' && m.type !== 'video') continue;
-      const wantSource = (m.type === 'video' && sourceFilter && sourceFilter !== 'all')
-        ? sourceFilter : undefined;
-      const producerId = await findProducerOfKind(deps, arn, m.type, wantSource);
+      const producerId = findProducerOfKind(deps, arn, m.type);
       if (!producerId) {
         producerSurrogates.push(null);
         continue;
       }
-      if (!tm.canConsume(tInfo.id, {
-        producerId, rtpCapabilities: workerRouter.rtpCapabilities
+      if (!deps.transportManager.canConsume(tInfo.id, {
+        producerId, rtpCapabilities: deps.router.rtpCapabilities
       })) {
         producerSurrogates.push(null);
         continue;
       }
-      const c = await tm.createConsumer(tInfo.id, {
+      const c = await deps.transportManager.createConsumer(tInfo.id, {
         producerId,
-        rtpCapabilities: workerRouter.rtpCapabilities,
+        rtpCapabilities: deps.router.rtpCapabilities,
         paused: false
       });
       consumers.push(c.consumer);
@@ -212,6 +134,49 @@ module.exports = (deps) => {
       await deps.quotaEnforcer.incrementViewers(arn);
     }
 
+    // Session cleanup on transport disconnect/timeout (hub#1033)
+    const cleanupSession = () => {
+      log.info({ arn, transportId: tInfo.id }, 'WHEP session cleanup triggered');
+      // Tear down consumers
+      for (const c of consumers) {
+        try { c.close(); } catch (_) {}
+      }
+      // Decrement viewer counter
+      if (deps.quotaEnforcer) {
+        deps.quotaEnforcer.decrementViewers(arn).catch(() => {});
+      }
+      // Remove transport from manager
+      if (deps.transportManager) {
+        deps.transportManager.transports.delete(tInfo.id);
+      }
+    };
+
+    // Listen for transport state changes (hub#1033)
+    if (tInfo.transport && tInfo.transport.observer) {
+      tInfo.transport.observer.on('dtlsstatechange', (state) => {
+        if (state === 'closed' || state === 'failed') {
+          log.info({ arn, transportId: tInfo.id, dtlsState: state }, 'WHEP transport closed/failed');
+          cleanupSession();
+        }
+      });
+    }
+
+    // Watchdog: cleanup if transport stuck in 'connecting' for >60s (hub#1033)
+    const watchdogTimer = setTimeout(() => {
+      if (tInfo.transport && tInfo.transport.dtlsState === 'connecting') {
+        log.warn({ arn, transportId: tInfo.id }, 'WHEP transport stuck in connecting state, cleaning up');
+        try { tInfo.transport.close(); } catch (_) {}
+        cleanupSession();
+      }
+    }, 60000);
+
+    // Clear watchdog if session closes normally
+    if (tInfo.transport && tInfo.transport.observer) {
+      tInfo.transport.observer.once('close', () => {
+        clearTimeout(watchdogTimer);
+      });
+    }
+
     // Request keyframes after DTLS completes. mediasoup sends an initial PLI
     // on consumer creation but the transport may not be connected yet (DTLS
     // handshake happens after the browser processes the answer). Fire additional
@@ -228,54 +193,11 @@ module.exports = (deps) => {
       setTimeout(requestKeyFrames, 3000);
     }
 
-    // ── WHEP session cleanup ──────────────────────────────────────────────────
-    // Monitor transport DTLS state. When it goes to 'closed' or 'failed',
-    // close all consumers and decrement the viewer counter. Also set a 60s
-    // timeout for transports stuck in 'connecting' that never complete.
-    const transport = tInfo.transport;
-    let sessionCleaned = false;
-    const cleanupSession = () => {
-      if (sessionCleaned) return;
-      sessionCleaned = true;
-      for (const c of consumers) {
-        try { c.close(); } catch (_) {}
-      }
-      if (deps.quotaEnforcer) {
-        deps.quotaEnforcer.decrementViewers(arn).catch(() => {});
-      }
-      try { transport.close(); } catch (_) {}
-      log.info({ arn, transportId: tInfo.id }, 'WHEP session cleaned up');
-    };
-
-    if (transport && typeof transport.on === 'function') {
-      transport.on('dtlsstatechange', (state) => {
-        if (state === 'closed' || state === 'failed') {
-          cleanupSession();
-        }
-      });
-    }
-
-    // 60s timeout: if transport is stuck in 'connecting', forcibly close it.
-    const connectingTimeout = setTimeout(() => {
-      if (sessionCleaned) return;
-      // Check if transport is still in a non-connected state
-      const dtlsState = transport && transport.dtlsState;
-      if (dtlsState === 'connecting' || dtlsState === 'new') {
-        log.warn({ arn, transportId: tInfo.id, dtlsState }, 'WHEP transport stuck in connecting, cleaning up');
-        cleanupSession();
-      }
-    }, 60000);
-    if (connectingTimeout.unref) connectingTimeout.unref();
-
     res.status(201)
       .set('Content-Type', 'application/sdp')
       .set('Location', `/api/channels/${encodeURIComponent(arn)}/whep/${tInfo.id}`)
       .send(answerSdp);
   } catch (err) {
-    // SDP validation errors → 400
-    if (err.code && err.code.startsWith('SDP_')) {
-      return res.status(400).type('text/plain').send(err.message);
-    }
     log.error({ err: err.message }, 'WHEP failed');
     res.status(500).type('text/plain').send(err.message);
   }

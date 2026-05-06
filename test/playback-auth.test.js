@@ -71,6 +71,15 @@ describe('🧪 Playback Auth Tests', () => {
     assert.strictEqual(decoded.header.kid, mockKeys.activeKey().kid);
   });
 
+  it('generatePlaybackToken defaults to 5 minute TTL (hub#1031)', () => {
+    const arn = 'arn:test:channel:default-ttl';
+    const token = generatePlaybackToken(arn);
+
+    const decoded = jwt.decode(token);
+    const expectedExp = Math.floor(Date.now() / 1000) + 300; // 5 minutes
+    assert.ok(Math.abs(decoded.exp - expectedExp) <= 1); // Allow 1s drift
+  });
+
   it('generatePlaybackToken respects ttlSeconds option', () => {
     const arn = 'arn:test:channel:ttl';
     const ttlSeconds = 600;
@@ -79,6 +88,15 @@ describe('🧪 Playback Auth Tests', () => {
     const decoded = jwt.decode(token);
     const expectedExp = Math.floor(Date.now() / 1000) + ttlSeconds;
     assert.ok(Math.abs(decoded.exp - expectedExp) <= 1); // Allow 1s drift
+  });
+
+  it('generatePlaybackToken includes audience and issuer claims (hub#1031)', () => {
+    const arn = 'arn:test:channel:aud-iss';
+    const token = generatePlaybackToken(arn);
+
+    const decoded = jwt.decode(token);
+    assert.strictEqual(decoded.aud, 'playback');
+    assert.strictEqual(decoded.iss, 'live-video-streaming');
   });
 
   it('generatePlaybackToken includes viewerSession when provided', () => {
@@ -141,6 +159,44 @@ describe('🧪 Playback Auth Tests', () => {
     };
 
     const token = jwt.sign(payload, privateKey, { algorithm: 'RS256' });
+
+    const decoded = verifyPlaybackToken(token);
+    assert.strictEqual(decoded, null);
+  });
+
+  it('verifyPlaybackToken rejects tokens with wrong audience (hub#1031)', () => {
+    const arn = 'arn:test:channel:wrong-aud';
+    const payload = {
+      channelArn: arn,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+      iat: Math.floor(Date.now() / 1000),
+      aud: 'admin', // Wrong audience
+      iss: 'live-video-streaming',
+    };
+
+    const token = jwt.sign(payload, mockKeys.activeKey.privateKey, {
+      algorithm: 'RS256',
+      keyid: mockKeys.activeKey.kid,
+    });
+
+    const decoded = verifyPlaybackToken(token);
+    assert.strictEqual(decoded, null);
+  });
+
+  it('verifyPlaybackToken rejects tokens with wrong issuer (hub#1031)', () => {
+    const arn = 'arn:test:channel:wrong-iss';
+    const payload = {
+      channelArn: arn,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+      iat: Math.floor(Date.now() / 1000),
+      aud: 'playback',
+      iss: 'evil-service', // Wrong issuer
+    };
+
+    const token = jwt.sign(payload, mockKeys.activeKey.privateKey, {
+      algorithm: 'RS256',
+      keyid: mockKeys.activeKey.kid,
+    });
 
     const decoded = verifyPlaybackToken(token);
     assert.strictEqual(decoded, null);
