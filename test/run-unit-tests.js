@@ -80,6 +80,7 @@ const UNIT_TESTS = [
   'scheduled-session-tracker.test.js',
   'frame-moderator.test.js',
   'stt-worker.test.js',
+  'clip-extractor.test.js',
   // Add more as they're made mockable
 ];
 
