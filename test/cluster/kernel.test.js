@@ -64,10 +64,26 @@ describe('cluster/kernel', () => {
   });
 
   describe('buildKernel happy path', () => {
-    it('should build kernel with required config', async () => {
+    it('should build kernel with memory pubsub by default', async () => {
       const buildKernel = require('../../src/cluster/kernel');
       const config = {
         nodeId: 'sfu1',
+      };
+
+      const kernel = await buildKernel(config);
+
+      assert.strictEqual(kernel.nodeId, 'sfu1');
+      assert.strictEqual(kernel.topic, 'live-video:cluster');
+      assert.deepStrictEqual(kernel.pubsub, { type: 'memory' });
+      assert.deepStrictEqual(kernel.registry, { type: 'memory' });
+      assert.strictEqual(mockCluster.create.mock.calls.length, 1);
+    });
+
+    it('should build kernel with redis pubsub when specified', async () => {
+      const buildKernel = require('../../src/cluster/kernel');
+      const config = {
+        nodeId: 'sfu1',
+        pubsubType: 'redis',
         redisUrl: 'redis://localhost:6379',
       };
 
@@ -84,7 +100,6 @@ describe('cluster/kernel', () => {
       const buildKernel = require('../../src/cluster/kernel');
       const config = {
         nodeId: 'sfu1',
-        redisUrl: 'redis://localhost:6379',
         topic: 'custom-topic',
       };
 
@@ -97,7 +112,6 @@ describe('cluster/kernel', () => {
       const buildKernel = require('../../src/cluster/kernel');
       const config = {
         nodeId: 'sfu1',
-        redisUrl: 'redis://localhost:6379',
       };
 
       const kernel = await buildKernel(config);
@@ -111,7 +125,6 @@ describe('cluster/kernel', () => {
       const mockMetrics = { register: {}, incCounter: () => {} };
       const config = {
         nodeId: 'sfu1',
-        redisUrl: 'redis://localhost:6379',
         metricsRegistry: mockMetrics,
       };
 
@@ -125,7 +138,6 @@ describe('cluster/kernel', () => {
       const mockLogger = { info: () => {}, warn: () => {}, error: () => {} };
       const config = {
         nodeId: 'sfu1',
-        redisUrl: 'redis://localhost:6379',
         logger: mockLogger,
       };
 
@@ -138,7 +150,6 @@ describe('cluster/kernel', () => {
       const buildKernel = require('../../src/cluster/kernel');
       const config = {
         nodeId: 'sfu1',
-        redisUrl: 'redis://localhost:6379',
       };
 
       const kernel = await buildKernel(config);
@@ -169,9 +180,7 @@ describe('cluster/kernel', () => {
 
     it('should throw when config.nodeId is missing', async () => {
       const buildKernel = require('../../src/cluster/kernel');
-      const config = {
-        redisUrl: 'redis://localhost:6379',
-      };
+      const config = {};
 
       await assert.rejects(
         async () => buildKernel(config),
@@ -179,15 +188,16 @@ describe('cluster/kernel', () => {
       );
     });
 
-    it('should throw when config.redisUrl is missing', async () => {
+    it('should throw when pubsubType is redis but redisUrl is missing', async () => {
       const buildKernel = require('../../src/cluster/kernel');
       const config = {
         nodeId: 'sfu1',
+        pubsubType: 'redis',
       };
 
       await assert.rejects(
         async () => buildKernel(config),
-        /config\.redisUrl is required/
+        /config\.redisUrl is required when pubsubType is redis/
       );
     });
   });
@@ -210,7 +220,6 @@ describe('cluster/kernel', () => {
       const buildKernel = require('../../src/cluster/kernel');
       const config = {
         nodeId: 'sfu1',
-        redisUrl: 'redis://localhost:6379',
       };
 
       await assert.rejects(
@@ -225,7 +234,6 @@ describe('cluster/kernel', () => {
       const buildKernel = require('../../src/cluster/kernel');
       const config = {
         nodeId: 'sfu1',
-        redisUrl: 'redis://localhost:6379',
       };
 
       const kernel = await buildKernel(config);

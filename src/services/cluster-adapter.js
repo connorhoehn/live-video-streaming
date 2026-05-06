@@ -17,7 +17,8 @@ class ClusterAdapter {
   /**
    * @param {string} nodeId
    * @param {object} config
-   * @param {string} config.redisUrl - Redis connection URL for PubSub
+   * @param {string} [config.pubsubType='memory'] - PubSub type: 'memory' (gossip-native) or 'redis'
+   * @param {string} [config.redisUrl] - Redis connection URL (required when pubsubType='redis')
    * @param {number} config.clusterPort - TCP port for gossip transport
    * @param {string[]} config.seedNodes - Peer addresses for cluster discovery (e.g. ['localhost:4101'])
    * @param {object} [config.failureDetection] - Override failure detection timing
@@ -42,6 +43,7 @@ class ClusterAdapter {
     if (this._started) return;
 
     const {
+      pubsubType = process.env.CLUSTER_PUBSUB || 'memory',
       redisUrl = 'redis://localhost:6377',
       clusterPort = 4100,
       seedNodes = [],
@@ -49,10 +51,18 @@ class ClusterAdapter {
       registryType = 'crdt',
     } = this.config;
 
+    if (pubsubType === 'redis' && !redisUrl) {
+      throw new Error('ClusterAdapter: redisUrl is required when pubsubType is redis');
+    }
+
+    const pubsubConfig = pubsubType === 'redis'
+      ? { type: 'redis', url: redisUrl }
+      : { type: 'memory' };
+
     this._cluster = await Cluster.create({
       nodeId: this.nodeId,
       topic: 'sfu-cluster',
-      pubsub: { type: 'redis', url: redisUrl },
+      pubsub: pubsubConfig,
       transport: {
         type: 'tcp',
         port: clusterPort,
