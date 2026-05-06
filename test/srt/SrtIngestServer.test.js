@@ -56,14 +56,32 @@ function mockRoomManager() {
   const rooms = new Map();
   return {
     rooms,
-    getRoom: (roomId) => rooms.get(roomId) || null,
+    getRoom: (roomId) => {
+      const room = rooms.get(roomId);
+      if (!room) return null;
+      return { ...room, participants: Object.fromEntries(room.participants) };
+    },
     createRoom: async ({ roomId }) => {
-      const room = {
-        id: roomId,
-        participants: new Map(),
-      };
+      const room = { id: roomId, participants: new Map() };
       rooms.set(roomId, room);
-      return room;
+      return { ...room, participants: Object.fromEntries(room.participants) };
+    },
+    joinRoom: async (roomId, participantId, opts) => {
+      const room = rooms.get(roomId);
+      if (room && !room.participants.has(participantId)) {
+        room.participants.set(participantId, { id: participantId, producers: new Map(), ...opts });
+      }
+    },
+    addProducerToParticipant: async (roomId, participantId, producerId, opts) => {
+      const room = rooms.get(roomId);
+      if (!room) return;
+      const part = room.participants.get(participantId);
+      if (part) part.producers.set(producerId, { id: producerId, ...opts });
+    },
+    leaveRoom: async (participantId) => {
+      for (const room of rooms.values()) {
+        room.participants.delete(participantId);
+      }
     },
   };
 }
@@ -432,10 +450,10 @@ function teardownSpawnMock() {
 
   const room = roomManager.getRoom('arn:channel:123');
   assert.ok(room);
-  assert.ok(room.participants.size > 0);
+  assert.ok(Object.keys(room.participants).length > 0);
 
   const session = server.sessions.get('key123');
-  const participant = room.participants.get(session.participantId);
+  const participant = room.participants[session.participantId];
   assert.ok(participant);
   assert.strictEqual(participant.metadata.source, 'srt');
   assert.strictEqual(participant.metadata.isPiped, false);
@@ -466,7 +484,7 @@ function teardownSpawnMock() {
 
   const session = server.sessions.get('key123');
   const room = roomManager.getRoom('arn:channel:123');
-  const participant = room.participants.get(session.participantId);
+  const participant = room.participants[session.participantId];
 
   assert.strictEqual(participant.producers.size, 2); // video + audio
   const producerKinds = Array.from(participant.producers.values()).map(p => p.kind);

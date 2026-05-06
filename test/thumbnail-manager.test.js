@@ -165,12 +165,12 @@ async function testEnsureChannelStartsPipeline() {
   const roomManager = mockRoomManager({
     rooms: {
       [arn]: {
-        participants: new Map([
-          ['p1', {
+        participants: {
+          p1: {
             id: 'p1',
             producers: new Map([['video-1', { id: 'video-1', kind: 'video' }]]),
-          }],
-        ]),
+          },
+        },
       },
     },
   });
@@ -217,12 +217,12 @@ async function testStopCleansUpPipeline() {
   const roomManager = mockRoomManager({
     rooms: {
       [arn]: {
-        participants: new Map([
-          ['p1', {
+        participants: {
+          p1: {
             id: 'p1',
             producers: new Map([['video-1', { id: 'video-1', kind: 'video' }]]),
-          }],
-        ]),
+          },
+        },
       },
     },
   });
@@ -268,7 +268,7 @@ async function testNoProducersThrowsError() {
   const roomManager = mockRoomManager({
     rooms: {
       [arn]: {
-        participants: new Map(),
+        participants: {},
       },
     },
   });
@@ -306,12 +306,12 @@ async function testFfmpegExitTriggersCleanup() {
   const roomManager = mockRoomManager({
     rooms: {
       [arn]: {
-        participants: new Map([
-          ['p1', {
+        participants: {
+          p1: {
             id: 'p1',
             producers: new Map([['video-1', { id: 'video-1', kind: 'video' }]]),
-          }],
-        ]),
+          },
+        },
       },
     },
   });
@@ -359,12 +359,12 @@ async function testEnsureChannelIsIdempotent() {
   const roomManager = mockRoomManager({
     rooms: {
       [arn]: {
-        participants: new Map([
-          ['p1', {
+        participants: {
+          p1: {
             id: 'p1',
             producers: new Map([['video-1', { id: 'video-1', kind: 'video' }]]),
-          }],
-        ]),
+          },
+        },
       },
     },
   });
@@ -402,12 +402,12 @@ async function testTickStopsChannelsWithNoProducers() {
     },
   });
   const room = {
-    participants: new Map([
-      ['p1', {
+    participants: {
+      p1: {
         id: 'p1',
         producers: new Map([['video-1', { id: 'video-1', kind: 'video' }]]),
-      }],
-    ]),
+      },
+    },
   };
   const roomManager = mockRoomManager({
     rooms: { [arn]: room },
@@ -434,7 +434,7 @@ async function testTickStopsChannelsWithNoProducers() {
   assert.strictEqual(mgr.isRunning(arn), true, 'should be running');
 
   // Simulate all producers removed
-  room.participants.clear();
+  room.participants = {};
 
   await mgr.tick();
 
@@ -458,12 +458,12 @@ async function testTickEmitsWebhookOnMtimeChange() {
   const roomManager = mockRoomManager({
     rooms: {
       [arn]: {
-        participants: new Map([
-          ['p1', {
+        participants: {
+          p1: {
             id: 'p1',
             producers: new Map([['video-1', { id: 'video-1', kind: 'video' }]]),
-          }],
-        ]),
+          },
+        },
       },
     },
   });

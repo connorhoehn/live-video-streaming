@@ -30,15 +30,31 @@ function makeMockRoomManager() {
   return {
     rooms,
     getRoom(roomId) {
-      return rooms.get(roomId) || null;
+      const room = rooms.get(roomId);
+      if (!room) return null;
+      return { ...room, participants: Object.fromEntries(room.participants) };
     },
     async createRoom({ roomId }) {
-      const room = {
-        id: roomId,
-        participants: new Map()
-      };
+      const room = { id: roomId, participants: new Map() };
       rooms.set(roomId, room);
-      return room;
+      return { ...room, participants: Object.fromEntries(room.participants) };
+    },
+    async joinRoom(roomId, participantId, opts) {
+      const room = rooms.get(roomId);
+      if (room && !room.participants.has(participantId)) {
+        room.participants.set(participantId, { id: participantId, producers: new Map() });
+      }
+    },
+    async addProducerToParticipant(roomId, participantId, producerId, opts) {
+      const room = rooms.get(roomId);
+      if (!room) return;
+      const part = room.participants.get(participantId);
+      if (part) part.producers.set(producerId, { id: producerId, ...opts });
+    },
+    async leaveRoom(participantId) {
+      for (const room of rooms.values()) {
+        room.participants.delete(participantId);
+      }
     }
   };
 }
@@ -295,7 +311,7 @@ async function testPostPublishCreatesRoomAndProducers() {
   // Room should be created.
   const room = roomManager.getRoom('arn:channel:post');
   assert.ok(room, 'room should exist');
-  assert.ok(room.participants.size >= 1, 'room should have participant');
+  assert.ok(Object.keys(room.participants).length >= 1, 'room should have participant');
 
   // FFmpeg should be spawned.
   assert.strictEqual(spawnedFfmpegs.length, 1, 'ffmpeg should be spawned once');
