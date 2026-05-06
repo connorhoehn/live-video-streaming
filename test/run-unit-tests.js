@@ -184,6 +184,8 @@ const UNIT_TESTS = [
   'cluster/kernel.test.js',
   'clips/ClipManager.test.js',
   'config/flags.test.js',
+  '../player-shim/test/text-metadata-cue.test.js',
+  '../web-broadcast-shim/test/stage-lifecycle.test.js',
   // Add more as they're made mockable
 ];
 
