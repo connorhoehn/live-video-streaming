@@ -30,6 +30,7 @@ export function ViewerPage({ channelArn, sessionId, authToken: authProp }: Viewe
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState('');
   const [useHls, setUseHls] = useState(false);
+  const [pipActive, setPipActive] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
   const chatBottomRef = useRef<HTMLDivElement>(null);
   const onMessageHandlers = useRef<Set<(event: { type: string; [k: string]: unknown }) => void>>(new Set());
@@ -88,6 +89,18 @@ export function ViewerPage({ channelArn, sessionId, authToken: authProp }: Viewe
     },
     []
   );
+
+  async function togglePip() {
+    const video = whep.videoRef.current;
+    if (!video) return;
+    if (document.pictureInPictureElement) {
+      await document.exitPictureInPicture().catch(() => {});
+      setPipActive(false);
+    } else if (document.pictureInPictureEnabled) {
+      await video.requestPictureInPicture().catch(() => {});
+      setPipActive(!!document.pictureInPictureElement);
+    }
+  }
 
   function sendReaction(emojiType: string) {
     if (!sessionId) return;
@@ -162,6 +175,17 @@ export function ViewerPage({ channelArn, sessionId, authToken: authProp }: Viewe
           >
             💬
           </button>
+          {document.pictureInPictureEnabled && (
+            <button
+              className={`btn icon-btn${pipActive ? ' active' : ''}`}
+              onClick={() => void togglePip()}
+              aria-label={pipActive ? 'Exit picture-in-picture' : 'Picture-in-picture'}
+              aria-pressed={pipActive}
+              title="Picture-in-picture"
+            >
+              ⧉
+            </button>
+          )}
         </div>
       </div>
 

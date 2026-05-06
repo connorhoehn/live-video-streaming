@@ -58,6 +58,8 @@ module.exports = (dependencies) => {
   router.get('/search', require('../../api/search')(dependencies));
   router.use('/series', require('../../api/series')(dependencies));
   router.use('/me/data-export', require('../../api/me/dataExport')(dependencies));
+  router.get('/me/qoe-history', require('../../api/me/qoeHistory')(dependencies));
+  router.use('/me/push-subscriptions', require('../../api/me/pushSubscriptions')(dependencies));
 
   // Cluster
   router.get('/cluster/snapshot', clusterSnapshot(dependencies));

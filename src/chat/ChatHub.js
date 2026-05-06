@@ -226,6 +226,12 @@ class ChatHub {
         }
       }
     }
+    // Resolve custom emoji tokens pre-broadcast
+    const { resolveEmojis } = require('./emojiResolver');
+    const resolvedContent = (this.redisMesh && this.redisMesh.connected)
+      ? await resolveEmojis(this.redisMesh.client, arn, content).catch(() => content)
+      : content;
+
     const id = crypto.randomBytes(12).toString('hex');
     const message = {
       Type: 'MESSAGE',
@@ -235,7 +241,7 @@ class ChatHub {
         UserId: userId || 'server',
         Attributes: (userInfo && userInfo.attributes) || {}
       },
-      Content: content,
+      Content: resolvedContent,
       Attributes: attributes || {},
       SendTime: new Date().toISOString()
     };

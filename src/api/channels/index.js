@@ -691,6 +691,15 @@ module.exports = (deps) => {
   const { getChatHistory } = require('./chatHistory');
   r.get('/:arn/chat/messages', getChatHistory(deps));
 
+  // Chat pinning (hub#1262) — pin/unpin a message, broadcast chat_pinned event
+  const { pinMessage, unpinMessage, getPinnedMessage } = require('./chatPinning');
+  r.post('/:arn/chat/pin', express.json({ limit: '4kb' }), pinMessage(deps));
+  r.delete('/:arn/chat/pin', unpinMessage(deps));
+  r.get('/:arn/chat/pin', getPinnedMessage(deps));
+
+  // Custom emoji manifest (hub#1260)
+  r.use('/:arn/emojis', require('./emojis')(deps));
+
   // Channel-scoped media transport API (mediasoup-client compatible).
   r.use('/:arn', channelTransports(deps));
 

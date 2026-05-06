@@ -948,3 +948,22 @@ table.channels-table tbody tr.optimistic { opacity: 0.55; }
 }
 .apikeys-revoke-btn:hover { background: color-mix(in srgb, var(--error, #f87171) 12%, transparent); }
 .apikeys-revoke-btn:disabled { opacity: 0.5; cursor: default; }
+
+/* QoE History (hub#1269) */
+.qoe-history { padding: 20px; max-width: 900px; margin: 0 auto; }
+.qoe-history.loading, .qoe-history.error, .qoe-history.empty { padding: 32px 20px; text-align: center; }
+.qoe-title { font-size: 18px; font-weight: 600; margin-bottom: 20px; }
+.qoe-chart { display: flex; align-items: flex-end; gap: 8px; height: 140px; margin-bottom: 24px; overflow-x: auto; }
+.qoe-bar-col { display: flex; flex-direction: column; align-items: center; gap: 4px; flex: 0 0 auto; min-width: 40px; }
+.qoe-bar-wrap { height: 110px; display: flex; align-items: flex-end; width: 100%; }
+.qoe-bar { width: 100%; background: var(--accent); border-radius: 4px 4px 0 0; transition: height 0.3s; min-height: 2px; }
+.qoe-bar-label { font-size: 10px; color: var(--text-secondary); text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 48px; }
+.qoe-table-wrap { overflow-x: auto; }
+.qoe-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.qoe-table th { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--border); font-weight: 600; color: var(--text-secondary); }
+.qoe-table td { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+.qoe-table tr:last-child td { border-bottom: none; }
+.qoe-session-title { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Co-host badge in chat (hub#1242) */
+.cohost-badge { font-size: 12px; margin-right: 3px; }

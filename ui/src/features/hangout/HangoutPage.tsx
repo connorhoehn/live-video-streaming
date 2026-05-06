@@ -180,6 +180,7 @@ function VideoGrid({ participants, localParticipantId, pinnedId, onPin }: VideoG
 interface ChatMessage {
   id: string;
   senderName: string;
+  senderId: string;
   content: string;
   ts: number;
 }
@@ -190,10 +191,11 @@ interface HangoutChatPanelProps {
   sessionId: string;
   channelArn: string;
   authToken: string;
+  cohosts: Set<string>;
   onMessage: (handler: (event: { type: string; [k: string]: unknown }) => void) => () => void;
 }
 
-function HangoutChatPanel({ sessionId, channelArn, authToken, onMessage }: HangoutChatPanelProps) {
+function HangoutChatPanel({ sessionId, channelArn, authToken, cohosts, onMessage }: HangoutChatPanelProps) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState('');
   const wsRef = useRef<WebSocket | null>(null);
@@ -216,10 +218,11 @@ function HangoutChatPanel({ sessionId, channelArn, authToken, onMessage }: Hango
         const type = (msg.Type ?? msg.type ?? '').toLowerCase();
         if (type === 'message' || type === 'chat') {
           const displayName = msg.Sender?.Attributes?.['displayName'] ?? msg.Sender?.UserId ?? 'guest';
+          const senderId = msg.Sender?.UserId ?? '';
           const content = msg.Content ?? msg.content ?? '';
           const id = msg.id ?? `${Date.now()}-${Math.random()}`;
           setMessages(prev => {
-            const next = [...prev, { id, senderName: displayName, content, ts: Date.now() }];
+            const next = [...prev, { id, senderName: displayName, senderId, content, ts: Date.now() }];
             return next.length > CHAT_MAX ? next.slice(next.length - CHAT_MAX) : next;
           });
         }
@@ -235,6 +238,7 @@ function HangoutChatPanel({ sessionId, channelArn, authToken, onMessage }: Hango
           const msg: ChatMessage = {
             id: String(event.id ?? `${Date.now()}-${Math.random()}`),
             senderName: String(event.senderName ?? 'guest'),
+            senderId: String(event.senderId ?? ''),
             content: event.content as string,
             ts: Date.now(),
           };
@@ -261,7 +265,10 @@ function HangoutChatPanel({ sessionId, channelArn, authToken, onMessage }: Hango
       <div className="chat-messages">
         {messages.map(m => (
           <div key={m.id} className="chat-msg">
-            <span className="chat-sender">{m.senderName}</span>
+            <span className="chat-sender">
+                {cohosts.has(m.senderId) && <span className="cohost-badge" aria-label="co-host" title="Co-host">⭐</span>}
+                {m.senderName}
+              </span>
             <span className="chat-content">{m.content}</span>
           </div>
         ))}
@@ -534,6 +541,7 @@ export function HangoutPage({ sessionId, authToken: authProp }: HangoutPageProps
             sessionId={sessionId}
             channelArn={channelArn}
             authToken={auth}
+            cohosts={new Set(participants.filter(p => p.role === 'cohost').map(p => p.id))}
             onMessage={onMessage}
           />
         )}
