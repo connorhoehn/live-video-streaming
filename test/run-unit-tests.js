@@ -48,6 +48,8 @@ const UNIT_TESTS = [
   'api-admin-apikeys.test.js',
   'api-chat-pinning.test.js',
   'api-uploads.test.js',
+  'api-channels-extras.test.js',
+  'api-chat-config.test.js',
   // Add more as they're made mockable
 ];
 
