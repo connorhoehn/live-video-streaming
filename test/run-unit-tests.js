@@ -71,6 +71,7 @@ const UNIT_TESTS = [
   'ics-builder.test.js',
   'event-bus.test.js',
   'post-recording-summarize.test.js',
+  'notification-ws-server.test.js',
   // Add more as they're made mockable
 ];
 
