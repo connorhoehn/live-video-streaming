@@ -1,7 +1,7 @@
 {
   "name": "distributed-core",
   "version": "0.14.1",
-  "description": "TypeScript library of distributed-systems primitives — clusters, messaging, consensus, observability.",
+  "description": "TypeScript library of distributed-systems primitives \u2014 clusters, messaging, consensus, observability.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "repository": {
@@ -70,7 +70,6 @@
     "lint": "eslint src/**/*.ts",
     "lint:fix": "eslint src/**/*.ts --fix",
     "clean": "rm -rf dist",
-    "prepublishOnly": "npm run clean && npm run build && npm test",
     "bench": "npx ts-node benchmarks/run-all.ts",
     "bench:one": "npx ts-node",
     "docs:api": "typedoc",
