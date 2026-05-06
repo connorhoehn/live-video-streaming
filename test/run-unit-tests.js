@@ -125,6 +125,7 @@ const UNIT_TESTS = [
   'api/ice-servers.test.js',
   'audio-level-observer.test.js',
   'coordinator-client.test.js',
+  'api/signaling.test.js',
   // Add more as they're made mockable
 ];
 
