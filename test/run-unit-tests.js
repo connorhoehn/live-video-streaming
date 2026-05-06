@@ -33,6 +33,7 @@ const UNIT_TESTS = [
   'rate-limit.test.js',
   'api/channels/playbackTokens.test.js',
   'api/channels/clips.test.js',
+  'api/admin/cleanup.test.js',
   // Add more as they're made mockable
 ];
 
