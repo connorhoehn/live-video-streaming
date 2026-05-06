@@ -151,6 +151,16 @@ brew install colima docker tilt kubectl
 colima start --kubernetes
 ```
 
+### Git hooks (optional)
+
+```bash
+# Install pre-push hook to catch TypeScript errors before pushing
+ln -sf ../../scripts/pre-push-hook.sh .git/hooks/pre-push
+```
+
+The hook runs `npm run typecheck` in the `ui/` directory to catch type errors
+that were removed from the Docker build (hub#1123) but should still be validated.
+
 ### Run
 
 ```bash
