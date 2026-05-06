@@ -22,6 +22,7 @@ const { postLiveClip, listSessionClips } = require('./clips');
 const { getRecordingManifest } = require('./recordingManifest');
 const { setLock } = require('./lock');
 const { addCohost, removeCohost, listCohosts } = require('./cohosts');
+const { createInvite, redeemInvite } = require('./invites');
 
 module.exports = (deps) => {
   const r = express.Router();
@@ -64,6 +65,8 @@ module.exports = (deps) => {
   r.post('/:id/cohosts', addCohost(deps));
   r.delete('/:id/cohosts/:userId', removeCohost(deps));
   r.get('/:id/cohosts', listCohosts(deps));
+  r.post('/:id/invites', createInvite(deps));
+  r.get('/:id/redeem', redeemInvite(deps));
 
   return r;
 };

@@ -687,6 +687,10 @@ module.exports = (deps) => {
   r.delete('/:arn/chat/ban/:userId', unbanUser(deps));
   r.get('/:arn/chat/bans', listBans(deps));
 
+  // Chat history (hub#1231) — cursor-paginated message log
+  const { getChatHistory } = require('./chatHistory');
+  r.get('/:arn/chat/messages', getChatHistory(deps));
+
   // Channel-scoped media transport API (mediasoup-client compatible).
   r.use('/:arn', channelTransports(deps));
 

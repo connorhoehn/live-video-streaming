@@ -30,6 +30,7 @@ const QAService = require('./services/qaService');
 const RsvpService = require('./services/rsvpService');
 const { RecordingTranscodeWorker } = require('./workers/recording-transcode');
 const { ClipExtractorWorker } = require('./workers/clip-extractor');
+const { EventBus } = require('./events/eventBus');
 
 // Config
 const mediaCodecs = require('./config/mediaCodecs');
@@ -321,6 +322,9 @@ class Application {
     }
     // When useDistributedCore is true, redisMesh is wired as
     // EntityRegistryMeshAdapter in initializeCluster() after the cluster starts.
+
+    this.dependencies.eventBus = new EventBus({ redisMesh: this.dependencies.redisMesh });
+    this.dependencies.eventBus.start().catch(err => console.warn('eventBus start failed:', err.message));
 
     this.dependencies.channelStore = new ChannelStore({
       redisMesh: this.dependencies.redisMesh,
@@ -787,6 +791,11 @@ class Application {
     // Stop active recordings so ffmpeg flushes final segments
     if (this.dependencies.recordingManager) {
       await this.dependencies.recordingManager.stopAll();
+    }
+
+    // Stop event bus
+    if (this.dependencies.eventBus) {
+      await this.dependencies.eventBus.stop();
     }
 
     // Disconnect from Redis (legacy path only; EntityRegistryMeshAdapter is a no-op)
