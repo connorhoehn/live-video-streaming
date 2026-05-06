@@ -42,6 +42,7 @@ const UNIT_TESTS = [
   'api/streams/getStreams.test.js',
   'api/streams/createStream.test.js',
   'api/cluster/snapshot.test.js',
+  'api/rooms/rooms.test.js',
   // Add more as they're made mockable
 ];
 
