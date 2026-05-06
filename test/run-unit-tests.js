@@ -95,6 +95,7 @@ const UNIT_TESTS = [
   'api-timed-metadata-handler.test.js',
   'push-dispatcher.test.js',
   'stream-events-hub.test.js',
+  'chapter-gen-placement.test.js',
   // Add more as they're made mockable
 ];
 
