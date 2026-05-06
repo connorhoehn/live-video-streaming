@@ -41,6 +41,7 @@ const UNIT_TESTS = [
   'api/channels/participantTokens.test.js',
   'api/streams/getStreams.test.js',
   'api/streams/createStream.test.js',
+  'api/cluster/snapshot.test.js',
   // Add more as they're made mockable
 ];
 
