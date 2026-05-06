@@ -50,6 +50,7 @@ const UNIT_TESTS = [
   'api-uploads.test.js',
   'api-channels-extras.test.js',
   'api-chat-config.test.js',
+  'api-me-social.test.js',
   // Add more as they're made mockable
 ];
 
