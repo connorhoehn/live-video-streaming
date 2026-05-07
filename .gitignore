@@ -194,6 +194,7 @@ $RECYCLE.BIN/
 # Temporary files
 temp/
 tmp/
+.tmp/
 
 # Build artifacts
 build/
