@@ -45,29 +45,7 @@ a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 code { font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 0.85em; }
 
-.app { min-height: 100vh; display: flex; flex-direction: column; }
-
-.topnav {
-  background: var(--panel); border-bottom: 1px solid var(--border);
-  padding: 10px 20px; display: flex; align-items: center; gap: 16px;
-}
-.topnav h1 { margin: 0; font-size: 16px; font-weight: 600; }
-.topnav .nav-links { display: flex; gap: 4px; }
-.topnav a {
-  background: transparent; border: 1px solid transparent; color: var(--muted);
-  padding: 6px 12px; border-radius: 6px; font: inherit;
-}
-.topnav a:hover { color: var(--text); text-decoration: none; }
-.topnav a.active { color: var(--text); background: var(--panel2); border-color: var(--border); }
-.topnav .spacer { flex: 1; }
-
-.icon-btn {
-  background: transparent; border: 1px solid transparent; color: var(--muted);
-  padding: 4px 8px; border-radius: 6px; cursor: pointer; font: inherit; font-size: 14px;
-}
-.icon-btn:hover { color: var(--text); background: var(--panel2); border-color: var(--border); }
-
-main { padding: 16px 20px; max-width: 1280px; margin: 0 auto; width: 100%; flex: 1; }
+/* Layout shell now uses Tailwind classes in App.tsx */
 
 h1 { margin: 0 0 1rem; }
 h2 { margin: 1.5rem 0 0.75rem; }

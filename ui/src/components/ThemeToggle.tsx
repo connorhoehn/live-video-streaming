@@ -1,7 +1,5 @@
-// Dark/light theme toggle. Reads + writes the same localStorage key as the
-// vanilla admin pages so the user's choice persists across both UIs.
-
 import { useEffect, useState } from 'react';
+import { Button } from '@connorhoehn/ui-components/shared';
 import { getTheme, setTheme, type Theme } from '../lib/storage';
 
 function applyTheme(t: Theme) {
@@ -17,8 +15,8 @@ export function ThemeToggle() {
     setLocal(next);
   };
   return (
-    <button className="icon-btn" title="Toggle theme" onClick={toggle}>
+    <Button variant="ghost" size="sm" title="Toggle theme" onClick={toggle}>
       {theme === 'light' ? '☾' : '☀'}
-    </button>
+    </Button>
   );
 }
