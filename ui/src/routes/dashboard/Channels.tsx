@@ -1,9 +1,7 @@
-// Channels tab — table + mobile card list of channels with optimistic CRUD
-// and an inline "+ New Channel" form. Polls every 5s while visible.
-
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router';
 import { Button } from '@connorhoehn/ui-components/shared';
+import { cn } from '../../lib/cn';
 import { api, type Channel } from '../../lib/api';
 import { getKey, deleteKey, saveKey } from '../../lib/storage';
 import type { UseChannelsResult } from '../../hooks/useChannels';
@@ -105,40 +103,44 @@ export function Channels({ channels, search, onSearch }: Props) {
   if (channels.channels.length === 0) {
     return (
       <>
-        <div className="dash-toolbar">
+        <div className="flex gap-2 mb-3 items-center flex-wrap">
           <NewChannelForm channels={channels} onCreated={() => void channels.refresh()} />
-          <span className="muted" />
-          <span className="grow" />
+          <span className="flex-1" />
         </div>
-        <div className="empty-state">
-          <h3>No channels yet</h3>
-          <p>Click "+ New Channel" to create one and get an ingest URL + stream key.</p>
+        <div className="py-10 px-5 text-center text-[var(--muted)] bg-[var(--panel)] border border-[var(--border)] rounded-md">
+          <h3 className="m-0 mb-1.5 text-[var(--text)] text-base font-semibold">No channels yet</h3>
+          <p className="m-0 mb-3.5">Click "+ New Channel" to create one and get an ingest URL + stream key.</p>
         </div>
       </>
     );
   }
 
+  const dotBase = 'inline-block w-2 h-2 rounded-full shrink-0';
+  const dotLive = 'bg-[var(--green)] shadow-[0_0_8px_var(--green)] animate-[pulse_1.6s_ease-in-out_infinite]';
+  const dotIdle = 'bg-[#4a5260]';
+  const btnLink = 'inline-flex items-center gap-1.5 bg-[var(--panel2)] border border-[var(--border)] text-[var(--text)] px-3 py-1.5 rounded-md text-[13px] cursor-pointer no-underline hover:bg-[var(--row-hover)] hover:border-[#3a414d]';
+
   return (
     <>
-      <div className="dash-toolbar">
+      <div className="flex gap-2 mb-3 items-center flex-wrap">
         <NewChannelForm channels={channels} onCreated={() => void channels.refresh()} />
-        <span className="grow" />
-        <div style={{ position: 'relative' }}>
+        <span className="flex-1" />
+        <div className="relative">
           <input
             id="search-box"
+            className="bg-[var(--panel)] border border-[var(--border)] text-[var(--text)] px-2.5 py-1.5 rounded-[5px] w-60 pr-9 focus:outline-none focus:border-[var(--accent)]"
             placeholder="search name or ARN"
-            style={{ width: 240, paddingRight: 36 }}
             value={search}
             onChange={e => onSearch(e.target.value)}
           />
-          <span className="kbd" style={{ position: 'absolute', right: 8, top: '50%', transform: 'translateY(-50%)', pointerEvents: 'none' }}>/</span>
+          <span className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none inline-block px-1.5 py-px bg-[var(--kbd-bg)] border border-[var(--border)] border-b-2 rounded font-mono text-[11px] text-[var(--muted)]">/</span>
         </div>
         <select value={statusFilter} onChange={e => setStatusFilter(e.target.value as 'all' | 'live' | 'idle')}>
           <option value="all">All statuses</option>
           <option value="live">Live only</option>
           <option value="idle">Idle only</option>
         </select>
-        <span className="muted">
+        <span className="text-[var(--muted)] text-xs">
           {channels.channels.length === list.length
             ? `${channels.channels.length} channel(s)`
             : `${list.length} of ${channels.channels.length} channel(s)`}
@@ -146,76 +148,74 @@ export function Channels({ channels, search, onSearch }: Props) {
       </div>
 
       {list.length === 0 ? (
-        <div className="empty-state">
-          <h3>No matches</h3>
-          <p>No channels match the current search/filter.</p>
+        <div className="py-10 px-5 text-center text-[var(--muted)] bg-[var(--panel)] border border-[var(--border)] rounded-md">
+          <h3 className="m-0 mb-1.5 text-[var(--text)] text-base font-semibold">No matches</h3>
+          <p className="m-0 mb-3.5">No channels match the current search/filter.</p>
           <Button variant="ghost" size="sm" onClick={() => { onSearch(''); setStatusFilter('all'); }}>Clear filters</Button>
         </div>
       ) : (
-        <div className="dash">
-          <table className="channels-table">
-            <thead><tr>
-              <th>Preview</th><th>Name / ARN</th><th>Status</th><th>Viewers</th>
-              <th>Watch</th><th>Stream Key</th><th>Actions</th>
-            </tr></thead>
-            <tbody>
-              {list.map(ch => {
-                const prods = producersFor(ch.arn);
-                const s = statusOf(ch);
-                const haveKey = !!getKey(ch.arn);
-                const cachedKey = getKey(ch.arn) || '';
-                const isLive = s === 'live';
-                const viewers = (ch as any).concurrent_viewers ?? 0;
-                const arnParam = encodeURIComponent(ch.arn);
-                return (
-                  <tr key={ch.arn} className={ch._optimistic ? 'optimistic' : ''}>
-                    <td>
-                      {ch._optimistic
-                        ? <div className="thumb empty">pending</div>
-                        : <ThumbCell arn={ch.arn} ts={ts} />}
-                    </td>
-                    <td><strong>{ch.name}</strong><br /><span className="muted mono">{shortArn(ch.arn)}</span></td>
-                    <td><StatusBadge status={s} count={isLive ? prods.length : null} /></td>
-                    <td>
-                      {isLive
-                        ? <span className="viewer-count">{viewers}</span>
-                        : <span className="muted">—</span>}
-                    </td>
-                    <td>
-                      <div className="btn-row">
-                        <Link to={`/watch?arn=${arnParam}`} className={`btn btn-watch ${isLive ? 'live' : ''}`} title="Watch (WebRTC, real-time)">
-                          <span className={`dot ${isLive ? 'live' : 'idle'}`} /> WebRTC
-                        </Link>
-                        <Link to={`/hls?arn=${arnParam}`} className={`btn btn-watch ${isLive ? 'live' : ''}`} title="Watch (LL-HLS, near-real-time)">
-                          <span className={`dot ${isLive ? 'live' : 'idle'}`} /> HLS
-                        </Link>
-                        <Link to={`/studio?arn=${arnParam}`} className="btn" title="Open Studio to publish">
-                          Publish
-                        </Link>
-                      </div>
-                    </td>
-                    <td>
-                      {haveKey
-                        ? <code className="copy" onClick={() => void copy(cachedKey)}>sk_•••{cachedKey.slice(-6)}</code>
-                        : <span className="muted">unknown</span>}
-                    </td>
-                    <td>
-                      <div className="btn-row">
-                        <Button variant="ghost" size="sm" disabled={!!ch._optimistic} onClick={() => setOpenArn(ch.arn)}>Configure</Button>
-                        <Button variant="ghost" size="sm" disabled={!!ch._optimistic || busyAct === `rotate:${ch.arn}`} onClick={() => void rotate(ch.arn)}>
-                          {busyAct === `rotate:${ch.arn}` ? <span className="spinner" /> : null}Rotate
-                        </Button>
-                        <Button variant="danger" size="sm" disabled={busyAct === `delete:${ch.arn}`} onClick={() => void deleteChannel(ch.arn)}>
-                          {busyAct === `delete:${ch.arn}` ? <span className="spinner" /> : null}Delete
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        <table className="bg-[var(--panel)] border border-[var(--border)] rounded-md overflow-hidden [&_th]:bg-[var(--panel2)] [&_th]:font-semibold [&_th]:text-xs [&_th]:uppercase [&_th]:text-[var(--muted)] [&_th]:tracking-wider [&_th]:px-2.5 [&_th]:py-2 [&_th]:text-left [&_th]:border-b [&_th]:border-[var(--border)] [&_td]:px-2.5 [&_td]:py-2 [&_td]:text-left [&_td]:border-b [&_td]:border-[var(--border)] [&_td]:align-middle [&_tbody_tr:nth-child(even)]:bg-[var(--panel2)] [&_tbody_tr:hover]:bg-[var(--row-hover)] [&_tbody_tr:last-child_td]:border-b-0">
+          <thead><tr>
+            <th>Preview</th><th>Name / ARN</th><th>Status</th><th>Viewers</th>
+            <th>Watch</th><th>Stream Key</th><th>Actions</th>
+          </tr></thead>
+          <tbody>
+            {list.map(ch => {
+              const prods = producersFor(ch.arn);
+              const s = statusOf(ch);
+              const haveKey = !!getKey(ch.arn);
+              const cachedKey = getKey(ch.arn) || '';
+              const isLive = s === 'live';
+              const viewers = (ch as any).concurrent_viewers ?? 0;
+              const arnParam = encodeURIComponent(ch.arn);
+              return (
+                <tr key={ch.arn} className={ch._optimistic ? 'opacity-55' : ''}>
+                  <td>
+                    {ch._optimistic
+                      ? <div className="w-20 h-[45px] inline-block text-[var(--muted)] text-center leading-[45px] text-[10px] border border-[var(--border)] rounded-[3px] bg-black">pending</div>
+                      : <ThumbCell arn={ch.arn} ts={ts} />}
+                  </td>
+                  <td><strong>{ch.name}</strong><br /><span className="text-[var(--muted)] text-xs font-mono">{shortArn(ch.arn)}</span></td>
+                  <td><StatusBadge status={s} count={isLive ? prods.length : null} /></td>
+                  <td>
+                    {isLive
+                      ? <span className="font-semibold tabular-nums">{viewers}</span>
+                      : <span className="text-[var(--muted)] text-xs">—</span>}
+                  </td>
+                  <td>
+                    <div className="flex gap-1 flex-wrap">
+                      <Link to={`/watch?arn=${arnParam}`} className={cn(btnLink, isLive && 'font-semibold')} title="Watch (WebRTC, real-time)">
+                        <span className={cn(dotBase, 'w-1.5 h-1.5', isLive ? dotLive : dotIdle)} /> WebRTC
+                      </Link>
+                      <Link to={`/hls?arn=${arnParam}`} className={cn(btnLink, isLive && 'font-semibold')} title="Watch (LL-HLS, near-real-time)">
+                        <span className={cn(dotBase, 'w-1.5 h-1.5', isLive ? dotLive : dotIdle)} /> HLS
+                      </Link>
+                      <Link to={`/studio?arn=${arnParam}`} className={btnLink} title="Open Studio to publish">
+                        Publish
+                      </Link>
+                    </div>
+                  </td>
+                  <td>
+                    {haveKey
+                      ? <code className="cursor-pointer hover:text-[var(--accent)]" onClick={() => void copy(cachedKey)}>sk_•••{cachedKey.slice(-6)}</code>
+                      : <span className="text-[var(--muted)] text-xs">unknown</span>}
+                  </td>
+                  <td>
+                    <div className="flex gap-1 flex-wrap">
+                      <Button variant="ghost" size="sm" disabled={!!ch._optimistic} onClick={() => setOpenArn(ch.arn)}>Configure</Button>
+                      <Button variant="ghost" size="sm" disabled={!!ch._optimistic || busyAct === `rotate:${ch.arn}`} onClick={() => void rotate(ch.arn)}>
+                        {busyAct === `rotate:${ch.arn}` ? <span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /> : null}Rotate
+                      </Button>
+                      <Button variant="danger" size="sm" disabled={busyAct === `delete:${ch.arn}`} onClick={() => void deleteChannel(ch.arn)}>
+                        {busyAct === `delete:${ch.arn}` ? <span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /> : null}Delete
+                      </Button>
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
       )}
 
       {openArn ? (
@@ -231,18 +231,19 @@ export function Channels({ channels, search, onSearch }: Props) {
 }
 
 function StatusBadge({ status, count }: { status: 'live' | 'idle' | 'pending' | 'error'; count: number | null }) {
-  if (status === 'live')    return <><span className="dot live" />live{count != null ? <span className="muted"> ({count})</span> : null}</>;
-  if (status === 'error')   return <><span className="dot error" />error</>;
-  if (status === 'pending') return <><span className="dot warn" /><span className="spinner" /> pending</>;
-  return <><span className="dot idle" />idle</>;
+  const dot = 'inline-block w-2 h-2 rounded-full shrink-0';
+  if (status === 'live')    return <><span className={`${dot} bg-[var(--green)] shadow-[0_0_8px_var(--green)] animate-[pulse_1.6s_ease-in-out_infinite]`} />live{count != null ? <span className="text-[var(--muted)] text-xs"> ({count})</span> : null}</>;
+  if (status === 'error')   return <><span className={`${dot} bg-[var(--red)] shadow-[0_0_8px_var(--red)]`} />error</>;
+  if (status === 'pending') return <><span className={`${dot} bg-[var(--yellow)] animate-[pulseY_1.4s_ease-in-out_infinite]`} /><span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /> pending</>;
+  return <><span className={`${dot} bg-[#4a5260]`} />idle</>;
 }
 
 function ThumbCell({ arn, ts }: { arn: string; ts: number }) {
   const [broken, setBroken] = useState(false);
-  if (broken) return <span className="thumb empty">no preview</span>;
+  if (broken) return <span className="w-20 h-[45px] inline-block text-[var(--muted)] text-center leading-[45px] text-[10px] border border-[var(--border)] rounded-[3px] bg-black">no preview</span>;
   return (
     <img
-      className="thumb"
+      className="w-20 h-[45px] object-cover bg-black border border-[var(--border)] rounded-[3px]"
       src={`/api/channels/${encodeURIComponent(arn)}/thumbnail.jpg?t=${ts}`}
       onError={() => setBroken(true)}
       alt=""

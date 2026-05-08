@@ -41,7 +41,7 @@ export function HlsWatch() {
   return (
     <div className="flex flex-col gap-3">
       <div className="flex gap-2 items-center flex-wrap">
-        <label htmlFor="hls-channel" className="muted">Channel:</label>
+        <label htmlFor="hls-channel" className="text-[var(--muted)] text-xs">Channel:</label>
         <select
           id="hls-channel"
           className="bg-[var(--panel)] border border-[var(--border)] text-[var(--text)] px-2.5 py-1.5 rounded-[5px] font-[inherit] min-w-[260px] focus:outline-none focus:border-[var(--accent)]"
@@ -59,10 +59,10 @@ export function HlsWatch() {
         {isLive
           ? <Button variant="danger-solid" size="sm" onClick={hls.stop}>Stop</Button>
           : <Button variant="primary" size="sm" disabled={!arn} onClick={() => hls.start(arn)}>Watch (HLS)</Button>}
-        <span className="badge">LL-HLS</span>
+        <span className="text-[var(--muted)] text-xs font-medium">LL-HLS</span>
       </div>
 
-      {loadErr && <div className="errors">failed to load channels: {loadErr}</div>}
+      {loadErr && <div className="px-3 py-2.5 bg-[#2c1414] border border-[#5c2222] rounded-md text-[#f5b8b8] text-xs whitespace-pre-wrap break-words">failed to load channels: {loadErr}</div>}
 
       <div className="relative bg-black border border-[var(--border)] rounded-md overflow-hidden flex items-center justify-center aspect-video max-h-[75vh]">
         <video ref={hls.videoRef} autoPlay playsInline controls className="w-full h-full" />
@@ -78,7 +78,7 @@ export function HlsWatch() {
         </div>
       </div>
 
-      {hls.error && <div className="errors">{hls.error}</div>}
+      {hls.error && <div className="px-3 py-2.5 bg-[#2c1414] border border-[#5c2222] rounded-md text-[#f5b8b8] text-xs whitespace-pre-wrap break-words">{hls.error}</div>}
 
       <div className="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-3">
         <div className="bg-[var(--panel)] border border-[var(--border)] rounded-md p-3">

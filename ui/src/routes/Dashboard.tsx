@@ -86,13 +86,13 @@ export function Dashboard() {
           <button className={cn('bg-transparent border border-transparent text-[var(--muted)] px-3 py-1.5 rounded-md cursor-pointer font-[inherit] hover:text-[var(--text)]', tab === 'metrics' && 'text-[var(--text)] bg-[var(--panel2)] border-[var(--border)]')} onClick={() => setTab('metrics')}>Metrics</button>
           <button className={cn('bg-transparent border border-transparent text-[var(--muted)] px-3 py-1.5 rounded-md cursor-pointer font-[inherit] hover:text-[var(--text)]', tab === 'cluster' && 'text-[var(--text)] bg-[var(--panel2)] border-[var(--border)]')} onClick={() => setTab('cluster')}>Cluster</button>
         </div>
-        <span style={{ marginLeft: 'auto' }} className="muted">
+        <span className="ml-auto text-[var(--muted)] text-xs">
           {channels.error ? `error: ${channels.error}` : `${channels.channels.length} channel(s) — ${lastPolled}`}
         </span>
-        <button className="icon-btn" title="Toggle theme (t)" onClick={() => setThemeState(t => t === 'light' ? 'dark' : 'light')}>
+        <button className="bg-transparent border-none text-[var(--muted)] cursor-pointer text-base p-1 hover:text-[var(--text)]" title="Toggle theme (t)" onClick={() => setThemeState(t => t === 'light' ? 'dark' : 'light')}>
           {theme === 'light' ? '☽' : '☀'}
         </button>
-        <button className="icon-btn" title="Keyboard shortcuts (?)" onClick={() => setShortcutsOpen(true)}>?</button>
+        <button className="bg-transparent border-none text-[var(--muted)] cursor-pointer text-base p-1 hover:text-[var(--text)]" title="Keyboard shortcuts (?)" onClick={() => setShortcutsOpen(true)}>?</button>
       </div>
 
       {tab === 'channels'   ? <Channels channels={channels} search={search} onSearch={setSearch} /> : null}
@@ -102,17 +102,11 @@ export function Dashboard() {
       {tab === 'cluster'    ? <Cluster /> : null}
 
       <Modal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} title="Keyboard Shortcuts" maxWidth={440}>
-        <table className="shortcuts-table">
+        <table className="w-full">
           <tbody>
-            <tr><td><span className="kbd">?</span></td><td>Show this overlay</td></tr>
-            <tr><td><span className="kbd">/</span></td><td>Focus search</td></tr>
-            <tr><td><span className="kbd">t</span></td><td>Toggle theme</td></tr>
-            <tr><td><span className="kbd">Esc</span></td><td>Close modal</td></tr>
-            <tr><td><span className="kbd">c</span></td><td>Channels tab</td></tr>
-            <tr><td><span className="kbd">r</span></td><td>Recordings tab</td></tr>
-            <tr><td><span className="kbd">n</span></td><td>Nodes tab</td></tr>
-            <tr><td><span className="kbd">m</span></td><td>Metrics tab</td></tr>
-            <tr><td><span className="kbd">l</span></td><td>Cluster tab</td></tr>
+            {[['?', 'Show this overlay'], ['/', 'Focus search'], ['t', 'Toggle theme'], ['Esc', 'Close modal'], ['c', 'Channels tab'], ['r', 'Recordings tab'], ['n', 'Nodes tab'], ['m', 'Metrics tab'], ['l', 'Cluster tab']].map(([key, desc]) => (
+              <tr key={key}><td className="py-1.5 px-1 border-b border-[var(--border)] w-[110px]"><span className="inline-block px-1.5 py-px bg-[var(--kbd-bg)] border border-[var(--border)] border-b-2 rounded font-mono text-[11px] text-[var(--muted)]">{key}</span></td><td className="py-1.5 px-1 border-b border-[var(--border)]">{desc}</td></tr>
+            ))}
           </tbody>
         </table>
       </Modal>

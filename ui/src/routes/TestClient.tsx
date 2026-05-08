@@ -60,11 +60,11 @@ export function TestClient() {
   }
 
   return (
-    <div className="test-client">
+    <div>
       <h1>Test client</h1>
-      <p className="muted">Minimal WHIP publisher for stress-testing the SFU. No preview chrome, no pause button, no recording badge — this is a test rig.</p>
+      <p className="text-[var(--muted)] text-xs">Minimal WHIP publisher for stress-testing the SFU. No preview chrome, no pause button, no recording badge — this is a test rig.</p>
 
-      <div className="form-row">
+      <div className="flex gap-4 items-end mb-4 flex-wrap">
         <label>Channel
           <select value={arn} onChange={e => setArn(e.target.value)} disabled={running}>
             <option value="">— pick a channel —</option>

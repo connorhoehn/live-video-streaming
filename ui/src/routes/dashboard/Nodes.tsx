@@ -84,47 +84,49 @@ export function Nodes() {
     finally { setBusy(null); }
   }
 
+  const emptyState = 'py-10 px-5 text-center text-[var(--muted)] bg-[var(--panel)] border border-[var(--border)] rounded-md';
+
   return (
     <>
-      <div className="dash-toolbar">
-        <span className="muted">Node health polled every 3s via /api/health and /api/mesh/pipe/producers.</span>
-        <span className="grow" />
+      <div className="flex gap-2 mb-3 items-center flex-wrap">
+        <span className="text-[var(--muted)] text-xs">Node health polled every 3s via /api/health and /api/mesh/pipe/producers.</span>
+        <span className="flex-1" />
         <Button variant="ghost" size="sm" disabled={busy === 'dry'} onClick={() => void dryRun()} title="Preview what Prune would remove">
-          {busy === 'dry' ? <span className="spinner" /> : null}Preview stale
+          {busy === 'dry' ? <span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /> : null}Preview stale
         </Button>
         <Button variant="danger" size="sm" disabled={busy === 'prune'} onClick={() => void prune()} title="Remove stale node + recording entries from Redis">
-          {busy === 'prune' ? <span className="spinner" /> : null}Prune now
+          {busy === 'prune' ? <span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /> : null}Prune now
         </Button>
       </div>
 
       {error ? (
-        <div className="empty-state"><h3>Discovery failed</h3><p>{error.message}</p></div>
+        <div className={emptyState}><h3 className="m-0 mb-1.5 text-[var(--text)] text-base font-semibold">Discovery failed</h3><p className="m-0">{error.message}</p></div>
       ) : cards.length === 0 ? (
-        <div className="empty-state"><h3>No SFU nodes discovered</h3><p>Cluster may still be starting up.</p></div>
+        <div className={emptyState}><h3 className="m-0 mb-1.5 text-[var(--text)] text-base font-semibold">No SFU nodes discovered</h3><p className="m-0">Cluster may still be starting up.</p></div>
       ) : (
-        <div className="cards">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(240px,1fr))] gap-3">
           {cards.map(({ node, health, pipeCount }) => {
             const id = node.id || node.nodeId || 'unknown';
             const host = node.host || node.address || 'unknown';
             const port = node.port || 3001;
             const t = health?.transports || {};
+            const tagClass = health
+              ? 'inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#1d4029] rounded-[3px] text-[11px] text-[var(--green)]'
+              : 'inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#5a4310] rounded-[3px] text-[11px] text-[var(--yellow)]';
             return (
-              <div className="card" key={id}>
-                <h4>{id} <span className={`tag ${health ? 'green' : 'yellow'}`}>{health ? 'up' : 'unreachable'}</span></h4>
-                <div className="muted mono" style={{ marginBottom: 6 }}>{host}:{port}</div>
-                <div className="stat"><span>producers</span><span>{t.producers ?? '–'}</span></div>
-                <div className="stat"><span>consumers</span><span>{t.consumers ?? '–'}</span></div>
-                <div className="stat"><span>transports</span><span>{t.transports ?? '–'}</span></div>
-                <div className="stat"><span>pipe producers</span><span>{pipeCount}</span></div>
-                <div className="stat"><span>cpu</span><span>{health ? String(health.cpu) : '–'}</span></div>
-                <div className="stat"><span>memory</span><span>{health ? String(health.memory) : '–'}</span></div>
+              <div className="bg-[var(--panel)] border border-[var(--border)] rounded-md p-3" key={id}>
+                <h4 className="m-0 mb-2 text-sm">{id} <span className={tagClass}>{health ? 'up' : 'unreachable'}</span></h4>
+                <div className="text-[var(--muted)] font-mono text-xs mb-1.5">{host}:{port}</div>
+                {[['producers', t.producers], ['consumers', t.consumers], ['transports', t.transports], ['pipe producers', pipeCount], ['cpu', health ? String(health.cpu) : '–'], ['memory', health ? String(health.memory) : '–']].map(([label, val]) => (
+                  <div className="flex justify-between py-0.5 text-[13px]" key={label as string}><span className="text-[var(--muted)]">{label}</span><span>{val ?? '–'}</span></div>
+                ))}
               </div>
             );
           })}
         </div>
       )}
 
-      {report ? <pre className="cleanup-report">{report}</pre> : null}
+      {report ? <pre className="mt-3 whitespace-pre-wrap p-2.5 border border-[var(--border)] rounded text-xs font-mono text-[var(--muted)]">{report}</pre> : null}
 
       <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginTop: 20 }}>
         <RegisterExternalNode onRegistered={() => void refresh()} />
@@ -184,9 +186,9 @@ function RegisterExternalNode({ onRegistered }: { onRegistered: () => void }) {
   }
 
   return (
-    <div className="card" style={{ flex: 1, minWidth: 300, maxWidth: 460 }}>
-      <h4>Register External Node</h4>
-      <p className="muted" style={{ fontSize: 12, margin: '4px 0 10px' }}>
+    <div className="bg-[var(--panel)] border border-[var(--border)] rounded-md p-3 flex-1 min-w-[300px] max-w-[460px]">
+      <h4 className="m-0 mb-2 text-sm">Register External Node</h4>
+      <p className="text-[var(--muted)] text-xs my-1 mb-2.5">
         Manually register a standalone SFU node not managed by Kubernetes. It will appear in the node list above.
       </p>
       <div className="kv">
@@ -208,15 +210,15 @@ function RegisterExternalNode({ onRegistered }: { onRegistered: () => void }) {
             readOnly={portReadonly}
           />
           <Button variant="ghost" size="sm" disabled={busy === 'detect'} onClick={() => void detect()} title="Auto-detect port by probing the node">
-            {busy === 'detect' ? <span className="spinner" /> : null}Detect
+            {busy === 'detect' ? <span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /> : null}Detect
           </Button>
         </div>
         <label></label>
         <div>
           <Button variant="primary" size="sm" disabled={busy === 'register'} onClick={() => void register()}>
-            {busy === 'register' ? <span className="spinner" /> : null}Register
+            {busy === 'register' ? <span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /> : null}Register
           </Button>
-          <span className="error-text" style={{ marginLeft: 8 }}>{err}</span>
+          <span className="text-[var(--red)] text-xs min-h-3.5 ml-2">{err}</span>
         </div>
       </div>
     </div>
@@ -234,9 +236,9 @@ function ScaleClusterCard() {
   }
 
   return (
-    <div className="card" style={{ flex: 1, minWidth: 300, maxWidth: 520 }}>
-      <h4>Scale Cluster (kubectl)</h4>
-      <p className="muted" style={{ fontSize: 12, margin: '4px 0 10px' }}>
+    <div className="bg-[var(--panel)] border border-[var(--border)] rounded-md p-3 flex-1 min-w-[300px] max-w-[520px]">
+      <h4 className="m-0 mb-2 text-sm">Scale Cluster (kubectl)</h4>
+      <p className="text-[var(--muted)] text-xs my-1 mb-2.5">
         New pods self-register with Redis on startup. Adjust replica count and copy the command to run in your terminal.
       </p>
       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>

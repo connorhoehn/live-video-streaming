@@ -54,7 +54,7 @@ export function NewChannelForm({ channels, onCreated, onError }: Props) {
         disabled={busy}
         onClick={() => void create()}
       >
-        {busy ? <span className="spinner" /> : null}+ New Channel
+        {busy ? <span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /> : null}+ New Channel
       </Button>
       <input
         id="new-channel-name"

@@ -81,7 +81,7 @@ export function ChannelModal({ arn, producers, onClose, onChange }: Props) {
   if (loadErr) {
     return (
       <Modal open onClose={onClose} title="Channel" maxWidth={900}>
-        <p className="error-text">Failed to load: {loadErr}</p>
+        <p className="text-[var(--red)] text-xs min-h-3.5">Failed to load: {loadErr}</p>
       </Modal>
     );
   }
@@ -187,9 +187,9 @@ export function ChannelModal({ arn, producers, onClose, onChange }: Props) {
   return (
     <Modal open onClose={onClose} title={`${ch.name}`} maxWidth={900}>
         <div className="flex items-center gap-2 mb-1">
-          <h2 className="m-0 text-lg">{ch.name} {myProds.length ? <span className="tag green">live</span> : <span className="tag">idle</span>}</h2>
+          <h2 className="m-0 text-lg">{ch.name} {myProds.length ? <span className="inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#1d4029] rounded-[3px] text-[11px] text-[var(--green)]">live</span> : <span className="inline-block px-1.5 py-px bg-[var(--panel2)] border border-[var(--border)] rounded-[3px] text-[11px] text-[var(--muted)]">idle</span>}</h2>
         </div>
-        <div className="muted mono" style={{ marginBottom: 8 }}>{ch.arn}</div>
+        <div className="text-[var(--muted)] text-xs font-mono mb-2">{ch.arn}</div>
 
         <h3>Stream Keys</h3>
         <div className="grid grid-cols-[160px_1fr] gap-y-1.5 gap-x-3 items-center text-[13px]">
@@ -215,7 +215,7 @@ export function ChannelModal({ arn, producers, onClose, onChange }: Props) {
               />
               <Button variant="primary" size="sm" onClick={() => void saveWebhook()}>Save</Button>
             </div>
-            <div className="error-text">{webhookErr}</div>
+            <div className="text-[var(--red)] text-xs min-h-3.5">{webhookErr}</div>
           </div>
         </div>
 
@@ -235,7 +235,7 @@ export function ChannelModal({ arn, producers, onClose, onChange }: Props) {
           <label className="text-[var(--muted)]"></label>
           <div>
             <Button variant="primary" size="sm" onClick={() => void saveRecConfig()}>Save Recording Config</Button>
-            <div className="error-text">{recErr}</div>
+            <div className="text-[var(--red)] text-xs min-h-3.5">{recErr}</div>
           </div>
         </div>
 
@@ -256,8 +256,8 @@ export function ChannelModal({ arn, producers, onClose, onChange }: Props) {
             ? <div className="p-3 text-[var(--muted)] text-center text-xs">No active producers on this pod yet — start publishing from the Studio page or your encoder.</div>
             : myProds.map(p => (
                 <div className="px-2.5 py-1.5 border-b border-[var(--border)] last:border-b-0 flex justify-between items-center gap-2.5" key={p.id}>
-                  <div><span className="tag green">{p.kind}</span> <code>{p.id}</code></div>
-                  <div className="muted">participant: {p.participantId} · node: {p.nodeId}</div>
+                  <div><span className="inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#1d4029] rounded-[3px] text-[11px] text-[var(--green)]">{p.kind}</span> <code>{p.id}</code></div>
+                  <div className="text-[var(--muted)] text-xs">participant: {p.participantId} · node: {p.nodeId}</div>
                 </div>
               ))}
         </div>
@@ -272,8 +272,8 @@ export function ChannelModal({ arn, producers, onClose, onChange }: Props) {
                   <div className="px-2.5 py-1.5 border-b border-[var(--border)] last:border-b-0 flex justify-between items-center gap-2.5" key={id}>
                     <div>
                       <code>{id}</code>{' '}
-                      <span className="tag">{t.destination?.type || '?'}</span>{' '}
-                      <span className="muted mono">{t.destination?.target || t.destination?.url || ''}</span>
+                      <span className="inline-block px-1.5 py-px bg-[var(--panel2)] border border-[var(--border)] rounded-[3px] text-[11px] text-[var(--muted)]">{t.destination?.type || '?'}</span>{' '}
+                      <span className="text-[var(--muted)] text-xs font-mono">{t.destination?.target || t.destination?.url || ''}</span>
                     </div>
                     <Button variant="danger" size="sm" onClick={() => void deleteTap(id)}>Delete</Button>
                   </div>
@@ -301,7 +301,7 @@ export function ChannelModal({ arn, producers, onClose, onChange }: Props) {
               />
               <Button variant="primary" size="sm" disabled={!tapTarget.trim()} onClick={() => void addTap()}>Add Tap</Button>
             </div>
-            <div className="error-text">{tapErr}</div>
+            <div className="text-[var(--red)] text-xs min-h-3.5">{tapErr}</div>
           </div>
         </div>
 
@@ -314,16 +314,16 @@ export function ChannelModal({ arn, producers, onClose, onChange }: Props) {
                 const id = r.id || r.recordingId || (url.split('/').pop() || '');
                 return (
                   <div className="px-2.5 py-1.5 border-b border-[var(--border)] last:border-b-0 flex justify-between items-center gap-2.5" key={id || url}>
-                    <div><code>{id}</code> <span className="muted">{r.startedAt || r.createdAt || ''}</span></div>
-                    <div className="btn-row">
-                      {url ? <a className="btn" href={url} target="_blank" rel="noreferrer">Open</a> : null}
-                      {url ? <a className="btn" href={url} download>Download</a> : null}
+                    <div><code>{id}</code> <span className="text-[var(--muted)] text-xs">{r.startedAt || r.createdAt || ''}</span></div>
+                    <div className="flex gap-1 flex-wrap">
+                      {url ? <a className="inline-flex items-center gap-1.5 bg-[var(--panel2)] border border-[var(--border)] text-[var(--text)] px-3 py-1.5 rounded-md text-[13px] no-underline hover:bg-[var(--row-hover)]" href={url} target="_blank" rel="noreferrer">Open</a> : null}
+                      {url ? <a className="inline-flex items-center gap-1.5 bg-[var(--panel2)] border border-[var(--border)] text-[var(--text)] px-3 py-1.5 rounded-md text-[13px] no-underline hover:bg-[var(--row-hover)]" href={url} download>Download</a> : null}
                     </div>
                   </div>
                 );
               })}
         </div>
-        <span className="muted mono" style={{ display: 'none' }}>{shortArn(arn)}</span>
+        <span className="text-[var(--muted)] text-xs font-mono" style={{ display: 'none' }}>{shortArn(arn)}</span>
     </Modal>
   );
 }

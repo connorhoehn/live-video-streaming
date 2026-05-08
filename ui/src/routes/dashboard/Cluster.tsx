@@ -62,11 +62,11 @@ export function Cluster() {
   );
 
   if (loading && !data) {
-    return <div className="empty">Loading cluster snapshot…</div>;
+    return <div className="text-[var(--muted)] py-12 text-center">Loading cluster snapshot…</div>;
   }
   if (error && !data) {
     return (
-      <div className="empty">
+      <div className="text-[var(--muted)] py-12 text-center">
         <p>Cluster snapshot unavailable: {error.message}</p>
         <button onClick={() => { void refresh(); }}>Retry</button>
       </div>
@@ -78,10 +78,10 @@ export function Cluster() {
   const sortedMembers = [...members].sort((a, b) => a.nodeId.localeCompare(b.nodeId));
 
   return (
-    <div className="dash-cluster">
+    <div className="">
       <div style={{ display: 'flex', alignItems: 'baseline', gap: 12, marginBottom: 12 }}>
         <h2 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>Cluster</h2>
-        <span className="muted" style={{ fontSize: 12 }}>
+        <span className="text-[var(--muted)] text-xs">
           source: <strong>{data.source}</strong> · last seen {new Date(data.ts).toLocaleTimeString()}
         </span>
         <span style={{ marginLeft: 'auto' }}>
@@ -98,13 +98,13 @@ export function Cluster() {
       </div>
 
       {sortedMembers.length === 0 ? (
-        <div className="empty">
+        <div className="text-[var(--muted)] py-12 text-center">
           {data.source === 'none'
             ? 'No coordination backend wired (single-pod dev).'
             : 'No members reported.'}
         </div>
       ) : (
-        <table className="dash-table" style={{ width: '100%' }}>
+        <table className="w-full">
           <thead>
             <tr>
               <th style={{ textAlign: 'left' }}>Node</th>
