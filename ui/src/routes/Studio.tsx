@@ -1,11 +1,7 @@
-// Studio page — full port of public/admin/studio.html. Wires the channel
-// combobox + source/audio toggles + primary go/stop button into the
-// useStudioPublisher hook, and renders the preview, status strip, details
-// panel, and stats/netq overlays.
-
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@connorhoehn/ui-components/shared';
 import { api } from '../lib/api';
+import { cn } from '../lib/cn';
 import { clearToken } from '../lib/storage';
 import { useUI } from '../components/UIProvider';
 import { useStudioPublisher } from '../hooks/useStudioPublisher';
@@ -80,7 +76,7 @@ export function Studio() {
   const primaryDisabled = !selectedArn && !isBusy;
   const primaryVariant = isBusy ? 'danger-solid' : 'primary';
   const primaryLabel = state.phase === 'connecting'
-    ? <><span className="spinner" /><span>Connecting</span></>
+    ? <><span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /><span>Connecting</span></>
     : isBusy ? 'Stop' : 'Go Live';
 
   function onPrimary() {
@@ -89,9 +85,9 @@ export function Studio() {
   }
 
   return (
-    <div className="studio">
-      <div className="top-bar">
-        <div className="channel-wrap">
+    <div className="flex flex-col gap-3">
+      <div className="flex gap-2.5 items-stretch flex-wrap max-md:flex-col max-md:gap-2">
+        <div className="flex-1 min-w-[240px] relative">
           <ChannelCombobox
             channels={channels}
             selectedArn={selectedArn}
@@ -100,32 +96,40 @@ export function Studio() {
             disabled={isBusy}
           />
         </div>
-        <div className="segmented">
+        <div className="inline-flex bg-[var(--panel2)] border border-[var(--border)] rounded-md p-0.5 gap-0.5">
           <button
-            className={state.source === 'cam' ? 'active' : ''}
+            className={cn(
+              'bg-transparent border-0 text-[var(--muted)] px-3 py-1.5 rounded cursor-pointer text-xs',
+              state.source === 'cam' && 'bg-[var(--accent2)] text-white',
+              state.source !== 'cam' && 'hover:text-[var(--text)]',
+            )}
             onClick={() => void setSource('cam')}
           >Camera</button>
           <button
-            className={state.source === 'screen' ? 'active' : ''}
+            className={cn(
+              'bg-transparent border-0 text-[var(--muted)] px-3 py-1.5 rounded cursor-pointer text-xs',
+              state.source === 'screen' && 'bg-[var(--accent2)] text-white',
+              state.source !== 'screen' && 'hover:text-[var(--text)]',
+            )}
             onClick={() => void setSource('screen')}
           >Screen</button>
         </div>
-        <label className="switch" title="Toggle audio">
-          <input type="checkbox" checked={state.audio} onChange={e => setAudio(e.target.checked)} />
-          <span className="track" />
-          <span className="lbl">Audio</span>
+        <label className="inline-flex items-center gap-1.5 cursor-pointer select-none" title="Toggle audio">
+          <input type="checkbox" className="absolute opacity-0 w-0 h-0 peer" checked={state.audio} onChange={e => setAudio(e.target.checked)} />
+          <span className="w-8 h-[18px] bg-[#4a5260] rounded-full relative transition-colors peer-checked:bg-[var(--green)] after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-3.5 after:h-3.5 after:bg-white after:rounded-full after:transition-transform peer-checked:after:translate-x-3.5" />
+          <span className="text-xs text-[var(--text)]">Audio</span>
         </label>
         <Button
           variant={primaryVariant}
           size="sm"
-          className="primary-go"
+          className="flex-none min-w-[130px] justify-center text-sm font-semibold px-4.5 py-2.5 max-md:w-full"
           disabled={primaryDisabled}
           onClick={onPrimary}
         >{primaryLabel}</Button>
       </div>
 
-      <div className="preview-wrap">
-        <video ref={videoRef} autoPlay muted playsInline />
+      <div className="relative w-full">
+        <video ref={videoRef} className="w-full aspect-video bg-black border border-[var(--border)] rounded-lg block max-h-[70vh] max-md:max-h-[50vh] object-contain" autoPlay muted playsInline />
         <PreviewOverlays stats={state.stats} paused={state.paused} />
       </div>
 
@@ -139,7 +143,7 @@ export function Studio() {
       {detailsOpen && <DetailsPanel state={state} />}
 
       {state.publishing && (
-        <div className="toolbar">
+        <div className="flex gap-2 items-center flex-wrap bg-[var(--panel)] border border-[var(--border)] rounded-lg px-3 py-2">
           <Button
             variant={state.paused ? 'primary' : 'ghost'}
             size="sm"

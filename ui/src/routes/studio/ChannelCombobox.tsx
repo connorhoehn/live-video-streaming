@@ -1,7 +1,5 @@
-// Channel picker — searchable combobox with keyboard navigation. Sorts most
-// recent at the top (a la public/admin/studio/channels.js).
-
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { cn } from '../../lib/cn';
 import type { Channel } from '../../lib/api';
 import { arnTail } from '../../lib/media';
 import { loadRecent } from '../../lib/storage';
@@ -94,12 +92,13 @@ export function ChannelCombobox({ channels, selectedArn, onSelect, placeholder, 
   }
 
   return (
-    <div className="combobox" ref={containerRef}>
+    <div className="relative" ref={containerRef}>
       <input
         ref={inputRef}
         type="text"
         autoComplete="off"
         spellCheck={false}
+        className="w-full bg-[var(--panel2)] border border-[var(--border)] text-[var(--text)] px-3 pr-8 py-2.5 rounded-md text-sm focus:outline-none focus:border-[var(--accent)]"
         placeholder={placeholder ?? 'Search channels…'}
         defaultValue={selectedName}
         disabled={disabled}
@@ -112,28 +111,31 @@ export function ChannelCombobox({ channels, selectedArn, onSelect, placeholder, 
           }
         }}
       />
-      <span className="caret">&#9662;</span>
+      <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[var(--muted)] pointer-events-none text-[10px]">&#9662;</span>
       {open && (
-        <div className="combobox-menu" role="listbox">
-          {groups.length === 0 && <div className="combobox-empty">No matches.</div>}
+        <div className="absolute top-[calc(100%+4px)] left-0 right-0 bg-[var(--panel)] border border-[var(--border)] rounded-md max-h-80 overflow-y-auto z-50 shadow-[0_8px_24px_rgba(0,0,0,0.35)]" role="listbox">
+          {groups.length === 0 && <div className="px-3 py-2.5 text-[var(--muted)] text-xs text-center">No matches.</div>}
           {(() => {
             let i = 0;
             return groups.map((g, gi) => (
               <div key={gi}>
-                {g.label && <div className="group-label">{g.label}</div>}
+                {g.label && <div className="px-3 py-1.5 text-[11px] uppercase tracking-wide text-[var(--muted)] bg-[var(--panel2)] border-b border-[var(--border)] sticky top-0">{g.label}</div>}
                 {g.items.map(c => {
                   const idx = i++;
                   return (
                     <div
                       key={c.arn}
-                      className={`combobox-item${idx === activeIdx ? ' active' : ''}`}
+                      className={cn(
+                        'px-3 py-2 cursor-pointer border-b border-[var(--border)] last:border-b-0',
+                        idx === activeIdx ? 'bg-[var(--row-hover)]' : 'hover:bg-[var(--row-hover)]',
+                      )}
                       role="option"
                       aria-selected={idx === activeIdx}
                       onMouseEnter={() => setActive(idx)}
                       onMouseDown={e => { e.preventDefault(); select(c.arn); }}
                     >
-                      <div className="name">{c.name}</div>
-                      <div className="arn">{arnTail(c.arn)}</div>
+                      <div className="text-[var(--text)] text-[13px]">{c.name}</div>
+                      <div className="text-[var(--muted)] text-[11px] font-mono mt-0.5">{arnTail(c.arn)}</div>
                     </div>
                   );
                 })}
