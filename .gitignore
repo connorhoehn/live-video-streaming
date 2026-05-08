@@ -62,7 +62,6 @@ web_modules/
 
 # Output of 'npm pack'
 *.tgz
-!ui/*.tgz
 
 # Yarn Integrity file
 .yarn-integrity
@@ -264,3 +263,6 @@ local/
 .agent-hub/*.db-shm
 # but DO track the shard itself (overrides earlier *.db rule)
 !.agent-hub/*.db
+
+# Synced copy of ui-components for Docker builds (created by Tiltfile)
+.ui-components/
