@@ -4,6 +4,8 @@
 // so the Recordings dropdown can reuse it.
 
 import { useEffect, useState } from 'react';
+import { Modal } from '@connorhoehn/ui-components/shared';
+import { cn } from '../lib/cn';
 import { useChannels } from '../hooks/useChannels';
 import { usePolling } from '../hooks/usePolling';
 import { Channels } from './dashboard/Channels';
@@ -77,12 +79,12 @@ export function Dashboard() {
     <div className="dash">
       <div className="topnav" style={{ marginBottom: 16 }}>
         <h1 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>Ops Dashboard</h1>
-        <div className="dash-tabs">
-          <button className={tab === 'channels' ? 'active' : ''} onClick={() => setTab('channels')}>Channels</button>
-          <button className={tab === 'recordings' ? 'active' : ''} onClick={() => setTab('recordings')}>Recordings</button>
-          <button className={tab === 'nodes' ? 'active' : ''} onClick={() => setTab('nodes')}>Nodes</button>
-          <button className={tab === 'metrics' ? 'active' : ''} onClick={() => setTab('metrics')}>Metrics</button>
-          <button className={tab === 'cluster' ? 'active' : ''} onClick={() => setTab('cluster')}>Cluster</button>
+        <div className="flex gap-1">
+          <button className={cn('bg-transparent border border-transparent text-[var(--muted)] px-3 py-1.5 rounded-md cursor-pointer font-[inherit] hover:text-[var(--text)]', tab === 'channels' && 'text-[var(--text)] bg-[var(--panel2)] border-[var(--border)]')} onClick={() => setTab('channels')}>Channels</button>
+          <button className={cn('bg-transparent border border-transparent text-[var(--muted)] px-3 py-1.5 rounded-md cursor-pointer font-[inherit] hover:text-[var(--text)]', tab === 'recordings' && 'text-[var(--text)] bg-[var(--panel2)] border-[var(--border)]')} onClick={() => setTab('recordings')}>Recordings</button>
+          <button className={cn('bg-transparent border border-transparent text-[var(--muted)] px-3 py-1.5 rounded-md cursor-pointer font-[inherit] hover:text-[var(--text)]', tab === 'nodes' && 'text-[var(--text)] bg-[var(--panel2)] border-[var(--border)]')} onClick={() => setTab('nodes')}>Nodes</button>
+          <button className={cn('bg-transparent border border-transparent text-[var(--muted)] px-3 py-1.5 rounded-md cursor-pointer font-[inherit] hover:text-[var(--text)]', tab === 'metrics' && 'text-[var(--text)] bg-[var(--panel2)] border-[var(--border)]')} onClick={() => setTab('metrics')}>Metrics</button>
+          <button className={cn('bg-transparent border border-transparent text-[var(--muted)] px-3 py-1.5 rounded-md cursor-pointer font-[inherit] hover:text-[var(--text)]', tab === 'cluster' && 'text-[var(--text)] bg-[var(--panel2)] border-[var(--border)]')} onClick={() => setTab('cluster')}>Cluster</button>
         </div>
         <span style={{ marginLeft: 'auto' }} className="muted">
           {channels.error ? `error: ${channels.error}` : `${channels.channels.length} channel(s) — ${lastPolled}`}
@@ -99,27 +101,21 @@ export function Dashboard() {
       {tab === 'metrics'    ? <Metrics /> : null}
       {tab === 'cluster'    ? <Cluster /> : null}
 
-      {shortcutsOpen ? (
-        <div className="dash-modal-bg" onClick={e => { if (e.target === e.currentTarget) setShortcutsOpen(false); }}>
-          <div className="dash-modal" style={{ maxWidth: 440 }}>
-            <button className="close" onClick={() => setShortcutsOpen(false)}>&times;</button>
-            <h2>Keyboard Shortcuts</h2>
-            <table className="shortcuts-table">
-              <tbody>
-                <tr><td><span className="kbd">?</span></td><td>Show this overlay</td></tr>
-                <tr><td><span className="kbd">/</span></td><td>Focus search</td></tr>
-                <tr><td><span className="kbd">t</span></td><td>Toggle theme</td></tr>
-                <tr><td><span className="kbd">Esc</span></td><td>Close modal</td></tr>
-                <tr><td><span className="kbd">c</span></td><td>Channels tab</td></tr>
-                <tr><td><span className="kbd">r</span></td><td>Recordings tab</td></tr>
-                <tr><td><span className="kbd">n</span></td><td>Nodes tab</td></tr>
-                <tr><td><span className="kbd">m</span></td><td>Metrics tab</td></tr>
-                <tr><td><span className="kbd">l</span></td><td>Cluster tab</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      ) : null}
+      <Modal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} title="Keyboard Shortcuts" maxWidth={440}>
+        <table className="shortcuts-table">
+          <tbody>
+            <tr><td><span className="kbd">?</span></td><td>Show this overlay</td></tr>
+            <tr><td><span className="kbd">/</span></td><td>Focus search</td></tr>
+            <tr><td><span className="kbd">t</span></td><td>Toggle theme</td></tr>
+            <tr><td><span className="kbd">Esc</span></td><td>Close modal</td></tr>
+            <tr><td><span className="kbd">c</span></td><td>Channels tab</td></tr>
+            <tr><td><span className="kbd">r</span></td><td>Recordings tab</td></tr>
+            <tr><td><span className="kbd">n</span></td><td>Nodes tab</td></tr>
+            <tr><td><span className="kbd">m</span></td><td>Metrics tab</td></tr>
+            <tr><td><span className="kbd">l</span></td><td>Cluster tab</td></tr>
+          </tbody>
+        </table>
+      </Modal>
     </div>
   );
 }

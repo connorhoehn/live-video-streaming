@@ -1,6 +1,7 @@
 // VideoPlayer — black-letterbox <video> with status overlay (idle/connecting/live/failed).
 
 import { forwardRef } from 'react';
+import { cn } from '../../lib/cn';
 import type { WhepPhase } from '../../hooks/useWhep';
 
 interface Props {
@@ -15,16 +16,15 @@ export const VideoPlayer = forwardRef<HTMLVideoElement, Props>(function VideoPla
     phase === 'reconnecting' ? 'reconnecting...' :
     phase === 'failed'       ? (error?.slice(0, 80) || 'failed') :
                                'idle';
-  const overlayClass =
-    phase === 'live'         ? 'ok' :
-    phase === 'connecting'   ? 'info' :
-    phase === 'reconnecting' ? 'warn' :
-    phase === 'failed'       ? 'err' : '';
 
   return (
-    <div className="watch-player">
-      <video ref={ref} autoPlay playsInline controls />
-      <div className={`watch-overlay ${overlayClass}`}>{overlayText}</div>
+    <div className="relative bg-black border border-[var(--border)] rounded-md overflow-hidden flex items-center justify-center aspect-video max-h-[75vh]">
+      <video ref={ref} autoPlay playsInline controls className="w-full h-full" />
+      <div className={cn(
+        'absolute top-3 left-3 bg-black/70 px-2.5 py-1.5 rounded font-mono text-xs leading-tight text-white',
+        phase === 'live' && 'bg-[rgba(0,80,0,0.7)] text-[#b9f5c2]',
+        phase === 'failed' && 'bg-[rgba(115,0,0,0.85)] text-[#ffb4b4]',
+      )}>{overlayText}</div>
     </div>
   );
 });

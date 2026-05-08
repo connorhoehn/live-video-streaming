@@ -68,12 +68,13 @@ export function Watch() {
   const isLive = whep.phase === 'live' || whep.phase === 'connecting' || whep.phase === 'reconnecting';
 
   return (
-    <div className="watch">
+    <div className="flex flex-col gap-3">
       {/* TODO: replace with shared <ThemeToggle> + admin header when components/ exists. */}
-      <div className="watch-toolbar">
+      <div className="flex gap-2 items-center flex-wrap">
         <label htmlFor="watch-channel" className="muted">Channel:</label>
         <select
           id="watch-channel"
+          className="bg-[var(--panel)] border border-[var(--border)] text-[var(--text)] px-2.5 py-1.5 rounded-[5px] font-[inherit] min-w-[260px] focus:outline-none focus:border-[var(--accent)]"
           value={arn}
           onChange={e => onChannelChange(e.target.value)}
           disabled={isLive}
@@ -88,8 +89,8 @@ export function Watch() {
         {isLive
           ? <Button variant="danger-solid" size="sm" onClick={() => { void whep.stop(); }}>Stop</Button>
           : <Button variant="primary" size="sm" disabled={!arn} onClick={() => { void whep.start(arn); }}>Watch</Button>}
-        <span style={{ flex: 1 }} />
-        <span className="watch-arn-display muted">{arn}</span>
+        <span className="flex-1" />
+        <span className="font-mono text-xs text-[var(--muted)]">{arn}</span>
         <button
           className="icon-btn"
           title="Toggle theme"
