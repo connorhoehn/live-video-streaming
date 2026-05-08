@@ -289,14 +289,31 @@ module.exports = (dependencies) => {
   router.get('/producers', getProducers(dependencies));
 
   // Cluster node discovery
-  router.get('/nodes', (req, res) => {
+  router.get('/nodes', async (req, res) => {
+    // Try distributed-core gossip membership first
     if (dependencies.clusterAdapter) {
-      return res.json(dependencies.clusterAdapter.getAliveNodes());
+      const nodes = dependencies.clusterAdapter.getAliveNodes();
+      if (nodes.length > 1) return res.json(nodes);
     }
+    // Fallback: coordination façade (Redis-backed)
+    if (dependencies.coordination && dependencies.coordination.isConnected()) {
+      try {
+        const members = await dependencies.coordination.getMembers();
+        const nodeId = dependencies.nodeId || process.env.NODE_ID || 'unknown';
+        const nodes = members.map(m => ({
+          id: m.id || m.nodeId,
+          nodeId: m.id || m.nodeId,
+          host: m.host,
+          port: m.port || 3001,
+          self: (m.id || m.nodeId) === nodeId
+        }));
+        if (nodes.length > 0) return res.json(nodes);
+      } catch (_) {}
+    }
+    // Last resort: just self
     const nodes = dependencies.clusterCoordinator ?
       dependencies.clusterCoordinator.getNodes() :
       dependencies.metricsManager.getAllSfuNodes();
-    // Always include self so local dev shows at least one node
     const nodeId = dependencies.nodeId || process.env.NODE_ID || 'unknown';
     const self = { id: nodeId, nodeId, host: process.env.POD_IP || '127.0.0.1', port: parseInt(process.env.PORT) || 3001, self: true };
     const hasMe = nodes.some(n => (n.id || n.nodeId) === nodeId);

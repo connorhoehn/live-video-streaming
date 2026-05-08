@@ -167,7 +167,12 @@ function findProducersForChannel({ roomManager, meshPipeManager, transportManage
         if (p.kind === 'video' && !out.video) {
           const live = transportManager && transportManager.getProducer(p.id);
           if (live && !live.closed) {
-            out.video = p.id;
+            const tInfo = transportManager.getTransportForProducer(p.id);
+            if (tInfo && tInfo.transport && tInfo.transport.dtlsState !== 'connected') {
+              skipped.push({ id: p.id, kind: p.kind, reason: 'transport-not-connected' });
+            } else {
+              out.video = p.id;
+            }
           } else {
             skipped.push({ id: p.id, kind: p.kind, reason: live ? 'closed' : 'not-in-transport-manager' });
           }
@@ -175,7 +180,12 @@ function findProducersForChannel({ roomManager, meshPipeManager, transportManage
         if (p.kind === 'audio' && !out.audio) {
           const live = transportManager && transportManager.getProducer(p.id);
           if (live && !live.closed) {
-            out.audio = p.id;
+            const tInfo = transportManager.getTransportForProducer(p.id);
+            if (tInfo && tInfo.transport && tInfo.transport.dtlsState !== 'connected') {
+              skipped.push({ id: p.id, kind: p.kind, reason: 'transport-not-connected' });
+            } else {
+              out.audio = p.id;
+            }
           } else {
             skipped.push({ id: p.id, kind: p.kind, reason: live ? 'closed' : 'not-in-transport-manager' });
           }

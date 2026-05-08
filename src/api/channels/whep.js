@@ -17,7 +17,12 @@ function findProducerOfKind(deps, arn, kind) {
       for (const p of part.producers.values()) {
         if (p.kind !== kind) continue;
         const live = deps.transportManager && deps.transportManager.getProducer(p.id);
-        if (live && !live.closed) return p.id;
+        if (!live || live.closed) continue;
+        // Verify the producer's transport actually completed DTLS — a producer
+        // on a transport stuck in "new" will never deliver media.
+        const tInfo = deps.transportManager.getTransportForProducer(p.id);
+        if (tInfo && tInfo.transport && tInfo.transport.dtlsState !== 'connected') continue;
+        return p.id;
       }
     }
   }

@@ -35,11 +35,17 @@ function findProducersForChannel({ roomManager, meshPipeManager, transportManage
         if (out.video && out.audio) break;
         if (p.kind === 'video' && !out.video) {
           const live = transportManager && transportManager.getProducer(p.id);
-          if (live && !live.closed) out.video = p.id;
+          if (live && !live.closed) {
+            const tInfo = transportManager.getTransportForProducer(p.id);
+            if (!tInfo || !tInfo.transport || tInfo.transport.dtlsState === 'connected') out.video = p.id;
+          }
         }
         if (p.kind === 'audio' && !out.audio) {
           const live = transportManager && transportManager.getProducer(p.id);
-          if (live && !live.closed) out.audio = p.id;
+          if (live && !live.closed) {
+            const tInfo = transportManager.getTransportForProducer(p.id);
+            if (!tInfo || !tInfo.transport || tInfo.transport.dtlsState === 'connected') out.audio = p.id;
+          }
         }
       }
     }

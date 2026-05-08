@@ -779,6 +779,17 @@ class TransportManager extends EventEmitter {
     return null;
   }
 
+  getTransportForProducer(producerId) {
+    for (const [, transportInfo] of this.transports.entries()) {
+      if (transportInfo.transport && transportInfo.transport.appData && transportInfo.transport.appData.producers) {
+        if (transportInfo.transport.appData.producers.has(producerId)) {
+          return transportInfo;
+        }
+      }
+    }
+    return null;
+  }
+
   /**
    * Get producer by ID (alias for compatibility)
    */
