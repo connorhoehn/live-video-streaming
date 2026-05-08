@@ -15,7 +15,9 @@ function findProducerOfKind(deps, arn, kind) {
   if (room) {
     for (const part of room.participants.values()) {
       for (const p of part.producers.values()) {
-        if (p.kind === kind) return p.id;
+        if (p.kind !== kind) continue;
+        const live = deps.transportManager && deps.transportManager.getProducer(p.id);
+        if (live && !live.closed) return p.id;
       }
     }
   }

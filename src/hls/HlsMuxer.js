@@ -156,14 +156,21 @@ function pickFreeUdpPortRange(count) {
   });
 }
 
-function findProducersForChannel({ roomManager, meshPipeManager }, arn) {
+function findProducersForChannel({ roomManager, meshPipeManager, transportManager }, arn) {
   const out = { video: null, audio: null };
   const room = roomManager.getRoom(arn);
   if (room) {
     for (const part of room.participants.values()) {
       for (const p of part.producers.values()) {
-        if (p.kind === 'video' && !out.video) out.video = p.id;
-        if (p.kind === 'audio' && !out.audio) out.audio = p.id;
+        if (out.video && out.audio) break;
+        if (p.kind === 'video' && !out.video) {
+          const live = transportManager && transportManager.getProducer(p.id);
+          if (live && !live.closed) out.video = p.id;
+        }
+        if (p.kind === 'audio' && !out.audio) {
+          const live = transportManager && transportManager.getProducer(p.id);
+          if (live && !live.closed) out.audio = p.id;
+        }
       }
     }
   }
@@ -240,7 +247,13 @@ class HlsMuxer {
   }
 
   async ensureChannel(arn) {
-    if (this.isRunning(arn)) return this.sessions.get(arn).dir;
+    if (this.isRunning(arn)) {
+      const s = this.sessions.get(arn);
+      const allDead = s.consumers.every(c => c.closed || c.producerPaused);
+      if (!allDead) return s.dir;
+      log.info({ arn }, 'HLS consumers dead, restarting session');
+      await this.stop(arn);
+    }
     if (this.pending.has(arn)) return this.pending.get(arn);
 
     const promise = (async () => {

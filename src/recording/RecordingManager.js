@@ -26,14 +26,21 @@ function pickFreeUdpPort() {
   });
 }
 
-function findProducersForChannel({ roomManager, meshPipeManager }, arn) {
+function findProducersForChannel({ roomManager, meshPipeManager, transportManager }, arn) {
   const out = { video: null, audio: null };
   const room = roomManager.getRoom(arn);
   if (room) {
     for (const part of room.participants.values()) {
       for (const p of part.producers.values()) {
-        if (p.kind === 'video' && !out.video) out.video = p.id;
-        if (p.kind === 'audio' && !out.audio) out.audio = p.id;
+        if (out.video && out.audio) break;
+        if (p.kind === 'video' && !out.video) {
+          const live = transportManager && transportManager.getProducer(p.id);
+          if (live && !live.closed) out.video = p.id;
+        }
+        if (p.kind === 'audio' && !out.audio) {
+          const live = transportManager && transportManager.getProducer(p.id);
+          if (live && !live.closed) out.audio = p.id;
+        }
       }
     }
   }
