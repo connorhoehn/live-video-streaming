@@ -2,6 +2,7 @@
 // channel picker, status overlay, debug log, stats card and pod card.
 
 import { useEffect, useMemo, useState } from 'react';
+import { Button } from '@connorhoehn/ui-components/shared';
 import { api, type Channel } from '../lib/api';
 import { useWhep } from '../hooks/useWhep';
 import { DebugLog } from './watch/DebugLog';
@@ -85,8 +86,8 @@ export function Watch() {
           ))}
         </select>
         {isLive
-          ? <button className="btn stop" onClick={() => { void whep.stop(); }}>Stop</button>
-          : <button className="btn primary" disabled={!arn} onClick={() => { void whep.start(arn); }}>Watch</button>}
+          ? <Button variant="danger-solid" size="sm" onClick={() => { void whep.stop(); }}>Stop</Button>
+          : <Button variant="primary" size="sm" disabled={!arn} onClick={() => { void whep.start(arn); }}>Watch</Button>}
         <span style={{ flex: 1 }} />
         <span className="watch-arn-display muted">{arn}</span>
         <button

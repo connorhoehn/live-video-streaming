@@ -3,6 +3,7 @@
 // stale buttons that hit the cleanup admin endpoints.
 
 import { useCallback, useState } from 'react';
+import { Button } from '@connorhoehn/ui-components/shared';
 import { ApiError, api, proxyFetch, type CleanupReport, type NodeHealth, type NodeInfo } from '../../lib/api';
 import { usePolling } from '../../hooks/usePolling';
 import { useUI } from '../../components/UIProvider';
@@ -88,12 +89,12 @@ export function Nodes() {
       <div className="dash-toolbar">
         <span className="muted">Node health polled every 3s via /api/health and /api/mesh/pipe/producers.</span>
         <span className="grow" />
-        <button className="btn" disabled={busy === 'dry'} onClick={() => void dryRun()} title="Preview what Prune would remove">
+        <Button variant="ghost" size="sm" disabled={busy === 'dry'} onClick={() => void dryRun()} title="Preview what Prune would remove">
           {busy === 'dry' ? <span className="spinner" /> : null}Preview stale
-        </button>
-        <button className="btn danger" disabled={busy === 'prune'} onClick={() => void prune()} title="Remove stale node + recording entries from Redis">
+        </Button>
+        <Button variant="danger" size="sm" disabled={busy === 'prune'} onClick={() => void prune()} title="Remove stale node + recording entries from Redis">
           {busy === 'prune' ? <span className="spinner" /> : null}Prune now
-        </button>
+        </Button>
       </div>
 
       {error ? (
@@ -206,15 +207,15 @@ function RegisterExternalNode({ onRegistered }: { onRegistered: () => void }) {
             onChange={e => setPort(e.target.value)}
             readOnly={portReadonly}
           />
-          <button className="btn" disabled={busy === 'detect'} onClick={() => void detect()} title="Auto-detect port by probing the node">
+          <Button variant="ghost" size="sm" disabled={busy === 'detect'} onClick={() => void detect()} title="Auto-detect port by probing the node">
             {busy === 'detect' ? <span className="spinner" /> : null}Detect
-          </button>
+          </Button>
         </div>
         <label></label>
         <div>
-          <button className="btn primary" disabled={busy === 'register'} onClick={() => void register()}>
+          <Button variant="primary" size="sm" disabled={busy === 'register'} onClick={() => void register()}>
             {busy === 'register' ? <span className="spinner" /> : null}Register
-          </button>
+          </Button>
           <span className="error-text" style={{ marginLeft: 8 }}>{err}</span>
         </div>
       </div>
@@ -246,7 +247,7 @@ function ScaleClusterCard() {
           onChange={e => setReplicas(parseInt(e.target.value, 10) || 1)}
           style={{ width: 64 }}
         />
-        <button className="btn" onClick={() => void copy()}>Copy command</button>
+        <Button variant="ghost" size="sm" onClick={() => void copy()}>Copy command</Button>
       </div>
       <code style={{ display: 'block', marginTop: 10, fontSize: 11, color: 'var(--muted)', wordBreak: 'break-all', lineHeight: 1.6 }}>
         {cmd}

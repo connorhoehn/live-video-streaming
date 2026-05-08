@@ -3,6 +3,7 @@
 // reconciles after the POST resolves.
 
 import { useState, type KeyboardEvent } from 'react';
+import { Button } from '@connorhoehn/ui-components/shared';
 import { api } from '../../lib/api';
 import { saveKey } from '../../lib/storage';
 import type { UseChannelsResult } from '../../hooks/useChannels';
@@ -45,15 +46,16 @@ export function NewChannelForm({ channels, onCreated, onError }: Props) {
 
   return (
     <>
-      <button
-        className="btn primary"
+      <Button
+        variant="primary"
+        size="sm"
         id="new-channel-btn"
         title="Create channel"
         disabled={busy}
         onClick={() => void create()}
       >
         {busy ? <span className="spinner" /> : null}+ New Channel
-      </button>
+      </Button>
       <input
         id="new-channel-name"
         placeholder="channel name"

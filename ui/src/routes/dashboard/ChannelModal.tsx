@@ -3,6 +3,7 @@
 // 2.5s while open (matches vanilla renderModalLive cadence).
 
 import { useCallback, useEffect, useState } from 'react';
+import { Button } from '@connorhoehn/ui-components/shared';
 import { api, type Channel, type Producer, type Recording, type Tap } from '../../lib/api';
 import { getKey, saveKey } from '../../lib/storage';
 import { usePolling } from '../../hooks/usePolling';
@@ -202,8 +203,8 @@ export function ChannelModal({ arn, producers, onClose, onChange }: Props) {
           <label>Current key</label>
           <div className="field-row">
             <input readOnly value={haveKey ? cachedKey : '(not cached locally — rotate to reveal)'} />
-            {haveKey ? <button className="btn" onClick={() => void copy(cachedKey)}>Copy</button> : null}
-            <button className="btn" onClick={() => void rotate()}>Rotate</button>
+            {haveKey ? <Button variant="ghost" size="sm" onClick={() => void copy(cachedKey)}>Copy</Button> : null}
+            <Button variant="ghost" size="sm" onClick={() => void rotate()}>Rotate</Button>
           </div>
         </div>
 
@@ -219,7 +220,7 @@ export function ChannelModal({ arn, producers, onClose, onChange }: Props) {
                 placeholder="https://example.com/hook"
                 className={webhookErr ? 'invalid' : ''}
               />
-              <button className="btn primary" onClick={() => void saveWebhook()}>Save</button>
+              <Button variant="primary" size="sm" onClick={() => void saveWebhook()}>Save</Button>
             </div>
             <div className="error-text">{webhookErr}</div>
           </div>
@@ -240,7 +241,7 @@ export function ChannelModal({ arn, producers, onClose, onChange }: Props) {
           <input value={recRegion} onChange={e => setRecRegion(e.target.value)} placeholder="us-east-1" />
           <label></label>
           <div>
-            <button className="btn primary" onClick={() => void saveRecConfig()}>Save Recording Config</button>
+            <Button variant="primary" size="sm" onClick={() => void saveRecConfig()}>Save Recording Config</Button>
             <div className="error-text">{recErr}</div>
           </div>
         </div>
@@ -252,7 +253,7 @@ export function ChannelModal({ arn, producers, onClose, onChange }: Props) {
           <label>Interval (seconds)</label>
           <div className="field-row">
             <input type="number" min={1} max={3600} value={thumbInterval} onChange={e => setThumbInterval(parseInt(e.target.value, 10) || 10)} />
-            <button className="btn primary" onClick={() => void saveThumb()}>Save</button>
+            <Button variant="primary" size="sm" onClick={() => void saveThumb()}>Save</Button>
           </div>
         </div>
 
@@ -281,7 +282,7 @@ export function ChannelModal({ arn, producers, onClose, onChange }: Props) {
                       <span className="tag">{t.destination?.type || '?'}</span>{' '}
                       <span className="muted mono">{t.destination?.target || t.destination?.url || ''}</span>
                     </div>
-                    <button className="btn danger" onClick={() => void deleteTap(id)}>Delete</button>
+                    <Button variant="danger" size="sm" onClick={() => void deleteTap(id)}>Delete</Button>
                   </div>
                 );
               })}
@@ -305,7 +306,7 @@ export function ChannelModal({ arn, producers, onClose, onChange }: Props) {
                 onBlur={validateTap}
                 className={tapErr ? 'invalid' : ''}
               />
-              <button className="btn primary" disabled={!tapTarget.trim()} onClick={() => void addTap()}>Add Tap</button>
+              <Button variant="primary" size="sm" disabled={!tapTarget.trim()} onClick={() => void addTap()}>Add Tap</Button>
             </div>
             <div className="error-text">{tapErr}</div>
           </div>

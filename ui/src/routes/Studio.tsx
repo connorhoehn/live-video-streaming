@@ -4,6 +4,7 @@
 // panel, and stats/netq overlays.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { Button } from '@connorhoehn/ui-components/shared';
 import { api } from '../lib/api';
 import { clearToken } from '../lib/storage';
 import { useUI } from '../components/UIProvider';
@@ -77,9 +78,7 @@ export function Studio() {
 
   const isBusy = state.publishing || state.phase === 'connecting';
   const primaryDisabled = !selectedArn && !isBusy;
-  const primaryClass = isBusy
-    ? 'btn stop primary-go'
-    : 'btn primary go primary-go';
+  const primaryVariant = isBusy ? 'danger-solid' : 'primary';
   const primaryLabel = state.phase === 'connecting'
     ? <><span className="spinner" /><span>Connecting</span></>
     : isBusy ? 'Stop' : 'Go Live';
@@ -116,11 +115,13 @@ export function Studio() {
           <span className="track" />
           <span className="lbl">Audio</span>
         </label>
-        <button
-          className={primaryClass}
+        <Button
+          variant={primaryVariant}
+          size="sm"
+          className="primary-go"
           disabled={primaryDisabled}
           onClick={onPrimary}
-        >{primaryLabel}</button>
+        >{primaryLabel}</Button>
       </div>
 
       <div className="preview-wrap">
@@ -139,10 +140,11 @@ export function Studio() {
 
       {state.publishing && (
         <div className="toolbar">
-          <button
-            className={`btn${state.paused ? ' primary' : ''}`}
+          <Button
+            variant={state.paused ? 'primary' : 'ghost'}
+            size="sm"
             onClick={togglePause}
-          >{state.paused ? 'Resume' : 'Pause'}</button>
+          >{state.paused ? 'Resume' : 'Pause'}</Button>
         </div>
       )}
     </div>

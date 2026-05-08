@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Button } from '@connorhoehn/ui-components/shared';
 import { api, type Channel } from '../lib/api';
 import { useHls } from '../hooks/useHls';
 
@@ -54,8 +55,8 @@ export function HlsWatch() {
           ))}
         </select>
         {isLive
-          ? <button className="btn stop" onClick={hls.stop}>Stop</button>
-          : <button className="btn primary" disabled={!arn} onClick={() => hls.start(arn)}>Watch (HLS)</button>}
+          ? <Button variant="danger-solid" size="sm" onClick={hls.stop}>Stop</Button>
+          : <Button variant="primary" size="sm" disabled={!arn} onClick={() => hls.start(arn)}>Watch (HLS)</Button>}
         <span className="badge">LL-HLS</span>
       </div>
 

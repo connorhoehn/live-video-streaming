@@ -3,6 +3,7 @@
 
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router';
+import { Button } from '@connorhoehn/ui-components/shared';
 import { api, type Channel } from '../../lib/api';
 import { getKey, deleteKey, saveKey } from '../../lib/storage';
 import type { UseChannelsResult } from '../../hooks/useChannels';
@@ -148,7 +149,7 @@ export function Channels({ channels, search, onSearch }: Props) {
         <div className="empty-state">
           <h3>No matches</h3>
           <p>No channels match the current search/filter.</p>
-          <button className="btn" onClick={() => { onSearch(''); setStatusFilter('all'); }}>Clear filters</button>
+          <Button variant="ghost" size="sm" onClick={() => { onSearch(''); setStatusFilter('all'); }}>Clear filters</Button>
         </div>
       ) : (
         <div className="dash">
@@ -200,13 +201,13 @@ export function Channels({ channels, search, onSearch }: Props) {
                     </td>
                     <td>
                       <div className="btn-row">
-                        <button className="btn" disabled={!!ch._optimistic} onClick={() => setOpenArn(ch.arn)}>Configure</button>
-                        <button className="btn" disabled={!!ch._optimistic || busyAct === `rotate:${ch.arn}`} onClick={() => void rotate(ch.arn)}>
+                        <Button variant="ghost" size="sm" disabled={!!ch._optimistic} onClick={() => setOpenArn(ch.arn)}>Configure</Button>
+                        <Button variant="ghost" size="sm" disabled={!!ch._optimistic || busyAct === `rotate:${ch.arn}`} onClick={() => void rotate(ch.arn)}>
                           {busyAct === `rotate:${ch.arn}` ? <span className="spinner" /> : null}Rotate
-                        </button>
-                        <button className="btn danger" disabled={busyAct === `delete:${ch.arn}`} onClick={() => void deleteChannel(ch.arn)}>
+                        </Button>
+                        <Button variant="danger" size="sm" disabled={busyAct === `delete:${ch.arn}`} onClick={() => void deleteChannel(ch.arn)}>
                           {busyAct === `delete:${ch.arn}` ? <span className="spinner" /> : null}Delete
-                        </button>
+                        </Button>
                       </div>
                     </td>
                   </tr>

@@ -3,6 +3,7 @@
 // the explicit Refresh button.
 
 import { useEffect, useState } from 'react';
+import { Button } from '@connorhoehn/ui-components/shared';
 import { api, type Recording } from '../../lib/api';
 import type { UseChannelsResult } from '../../hooks/useChannels';
 
@@ -59,7 +60,7 @@ export function Recordings({ channels }: Props) {
             <option key={ch.arn} value={ch.arn}>{ch.name || shortArn(ch.arn)}</option>
           ))}
         </select>
-        <button className="btn" onClick={() => void load()}>Refresh</button>
+        <Button variant="ghost" size="sm" onClick={() => void load()}>Refresh</Button>
         <span className="muted">{status}</span>
         <span className="grow" />
       </div>
