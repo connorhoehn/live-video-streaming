@@ -13,7 +13,10 @@ module.exports = (dependencies) => async (req, res) => {
     // Iterate through all rooms and participants to collect producers
     for (const [roomId, room] of Object.entries(rooms)) {
       for (const [participantId, participant] of Object.entries(room.participants)) {
-        for (const [producerId, producer] of Object.entries(participant.producers || {})) {
+        const prods = participant.producers instanceof Map
+          ? participant.producers
+          : Object.entries(participant.producers || {});
+        for (const [producerId, producer] of prods) {
           // Only include local producers (not piped ones)
           if (!producer.isPiped) {
             allProducers.push({
