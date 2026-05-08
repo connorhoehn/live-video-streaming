@@ -310,6 +310,21 @@ module.exports = (dependencies) => {
         if (nodes.length > 0) return res.json(nodes);
       } catch (_) {}
     }
+    // Fallback: redisMesh directly
+    if (dependencies.redisMesh && dependencies.redisMesh.connected) {
+      try {
+        const members = await dependencies.redisMesh.getActiveNodes();
+        const nodeId = dependencies.nodeId || process.env.NODE_ID || 'unknown';
+        const nodes = members.map(m => ({
+          id: m.id || m.nodeId,
+          nodeId: m.id || m.nodeId,
+          host: m.host,
+          port: m.port || 3001,
+          self: (m.id || m.nodeId) === nodeId
+        }));
+        if (nodes.length > 0) return res.json(nodes);
+      } catch (_) {}
+    }
     // Last resort: just self
     const nodes = dependencies.clusterCoordinator ?
       dependencies.clusterCoordinator.getNodes() :
