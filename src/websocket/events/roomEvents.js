@@ -37,7 +37,7 @@ module.exports = (roomManager, routerManager, router, nodeId) => {
           nodeInfo: {
             id: nodeId,
             port: process.env.SFU_PORT || 3001,
-            host: 'localhost'
+            host: process.env.POD_IP || 'localhost'
           }
         });
         

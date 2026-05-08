@@ -18,7 +18,7 @@ class MeshCoordinator {
         headers: { 'Content-Type': 'application/json' },
         body: {
           nodeId: this.nodeId,
-          host: nodeInfo.host || 'localhost',
+          host: nodeInfo.host || process.env.POD_IP || 'localhost',
           port: nodeInfo.port,
           capacity: nodeInfo.capacity || 100
         }
@@ -41,7 +41,7 @@ class MeshCoordinator {
         headers: { 'Content-Type': 'application/json' },
         body: {
           nodeId: this.nodeId,
-          host: 'localhost',
+          host: nodeInfo.host || process.env.POD_IP || 'localhost',
           port: nodeInfo.port,
           capabilities: nodeInfo.capabilities
         }

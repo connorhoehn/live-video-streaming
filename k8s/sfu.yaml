@@ -49,6 +49,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            - name: HOST
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: MESH_HOST
               valueFrom:
                 fieldRef:

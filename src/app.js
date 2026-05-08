@@ -358,7 +358,7 @@ class Application {
       transportManager: this.dependencies.transportManager,
       redisMesh: this.useDistributedCore ? this.dependencies._channelRedis : this.dependencies.redisMesh,
       coordination: this.dependencies.coordination || null,
-      announcedIp: this.config.mediasoupAnnouncedIp,
+      announcedIp: process.env.MESH_ANNOUNCED_IP || this.config.mediasoupAnnouncedIp,
     });
 
     // ViewerTracker — concurrent viewer counts per channel

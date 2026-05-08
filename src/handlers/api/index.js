@@ -29,6 +29,11 @@ const getStreams = require('../../api/streams/getStreams');
 
 const getProducers = require('../../api/producers/index');
 
+// Mesh pipe API (inter-node fan-out)
+const meshHandshake = require('../../api/mesh/handshake');
+const meshProduce = require('../../api/mesh/produce');
+const meshReset = require('../../api/mesh/reset');
+
 // Import signaling API handler
 const signalingApi = require('./signaling');
 
@@ -169,7 +174,7 @@ module.exports = (dependencies) => {
 
       res.json({
         nodeId: selectedNode.nodeId,
-        host: 'localhost',
+        host: process.env.POD_IP || 'localhost',
         port: selectedNode.port,
         capabilities: selectedNode.capabilities
       });
@@ -311,9 +316,10 @@ module.exports = (dependencies) => {
   router.get('/endpoints', (req, res) => {
     const nodeId = dependencies.nodeId || process.env.NODE_ID || 'unknown';
     const port = parseInt(process.env.PORT) || 3001;
+    const host = process.env.POD_IP || 'localhost';
     res.json([{
       nodeId,
-      url: `http://localhost:${port}`,
+      url: `http://${host}:${port}`,
       connections: 0,
       self: true
     }]);
@@ -382,6 +388,11 @@ module.exports = (dependencies) => {
     const mappings = dependencies.peerManager.getAllStreamMappings();
     res.json(mappings);
   });
+
+  // Mesh pipe routes (inter-node fan-out)
+  router.post('/mesh/pipe/handshake', meshHandshake(dependencies));
+  router.post('/mesh/pipe/produce', meshProduce(dependencies));
+  router.post('/mesh/pipe/reset', meshReset(dependencies));
 
   return router;
 };

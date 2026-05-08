@@ -196,8 +196,8 @@ class ClusterAdapter {
         members.push({
           id,
           nodeId: id,
-          host: info.address || 'localhost',
-          port: info.port || 0,
+          host: info.address || process.env.POD_IP || 'localhost',
+          port: info.port || parseInt(process.env.PORT) || 3001,
           status: info.status === 'ALIVE' ? 'active' : 'suspect',
           load: this.placement.getNodeLoad(id),
         });

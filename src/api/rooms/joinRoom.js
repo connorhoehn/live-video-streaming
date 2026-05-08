@@ -23,7 +23,7 @@ module.exports = (dependencies) => {
             return res.status(307).json({
               redirect: true,
               nodeId: target.nodeId,
-              host: target.address || 'localhost',
+              host: target.address || process.env.POD_IP || 'localhost',
               port: target.port,
               roomId,
             });
