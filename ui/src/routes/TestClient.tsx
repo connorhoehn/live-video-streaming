@@ -80,23 +80,23 @@ export function TestClient() {
           </select>
         </label>
         {running
-          ? <button onClick={stop} className="danger">Stop</button>
-          : <button onClick={start} disabled={!arn} className="primary">Start publishing</button>}
+          ? <button onClick={stop} className="bg-[var(--red)] border border-[var(--red)] text-white px-3 py-1.5 rounded-md text-[13px] cursor-pointer">Stop</button>
+          : <button onClick={start} disabled={!arn} className="bg-[var(--accent2)] border border-[var(--accent2)] text-white px-3 py-1.5 rounded-md text-[13px] cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed">Start publishing</button>}
       </div>
 
-      <div className="status-grid">
-        <div><span className="label">ICE</span>  <code>{status.ice}</code></div>
-        <div><span className="label">Conn</span> <code>{status.conn}</code></div>
-        <div><span className="label">Bytes</span><code>{bytes.toLocaleString()}</code></div>
+      <div className="flex gap-4 items-center flex-wrap my-3">
+        <div><span className="text-[var(--muted)] text-xs mr-1">ICE</span>  <code>{status.ice}</code></div>
+        <div><span className="text-[var(--muted)] text-xs mr-1">Conn</span> <code>{status.conn}</code></div>
+        <div><span className="text-[var(--muted)] text-xs mr-1">Bytes</span><code>{bytes.toLocaleString()}</code></div>
       </div>
 
       {endpoints.length > 0 && (
-        <details className="endpoints">
+        <details className="my-3">
           <summary>Cluster endpoints ({endpoints.length})</summary>
           <table>
             <thead><tr><th>nodeId</th><th>url</th><th>healthy</th><th>cpu</th><th>conn</th></tr></thead>
             <tbody>{endpoints.map(e => (
-              <tr key={e.nodeId} className={e.self ? 'self' : ''}>
+              <tr key={e.nodeId} className={e.self ? 'bg-[rgba(155,255,187,0.06)]' : ''}>
                 <td>{e.nodeId}{e.self && ' (this pod)'}</td>
                 <td><code>{e.url}</code></td>
                 <td>{e.healthy ? '✓' : '✗'}</td>
@@ -108,7 +108,7 @@ export function TestClient() {
         </details>
       )}
 
-      {err && <div className="error">{err}</div>}
+      {err && <div className="text-[var(--red)] text-xs">{err}</div>}
     </div>
   );
 }

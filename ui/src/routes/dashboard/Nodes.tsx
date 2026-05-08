@@ -191,7 +191,7 @@ function RegisterExternalNode({ onRegistered }: { onRegistered: () => void }) {
       <p className="text-[var(--muted)] text-xs my-1 mb-2.5">
         Manually register a standalone SFU node not managed by Kubernetes. It will appear in the node list above.
       </p>
-      <div className="kv">
+      <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 items-center text-[13px]">
         <label>Node ID</label>
         <input
           placeholder="sfu-ext-1"
@@ -200,7 +200,7 @@ function RegisterExternalNode({ onRegistered }: { onRegistered: () => void }) {
           onBlur={() => { if (nodeId.trim() && !port) void detect(); }}
         />
         <label>Port</label>
-        <div className="field-row">
+        <div className="flex gap-2 items-center">
           <input
             type="number"
             placeholder="auto"

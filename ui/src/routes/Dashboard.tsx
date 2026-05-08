@@ -76,9 +76,9 @@ export function Dashboard() {
     : 'connecting…';
 
   return (
-    <div className="dash">
-      <div className="topnav" style={{ marginBottom: 16 }}>
-        <h1 style={{ margin: 0, fontSize: 16, fontWeight: 600 }}>Ops Dashboard</h1>
+    <div>
+      <div className="flex items-center gap-3 flex-wrap mb-4">
+        <h1 className="m-0 text-base font-semibold">Ops Dashboard</h1>
         <div className="flex gap-1">
           <button className={cn('bg-transparent border border-transparent text-[var(--muted)] px-3 py-1.5 rounded-md cursor-pointer font-[inherit] hover:text-[var(--text)]', tab === 'channels' && 'text-[var(--text)] bg-[var(--panel2)] border-[var(--border)]')} onClick={() => setTab('channels')}>Channels</button>
           <button className={cn('bg-transparent border border-transparent text-[var(--muted)] px-3 py-1.5 rounded-md cursor-pointer font-[inherit] hover:text-[var(--text)]', tab === 'recordings' && 'text-[var(--text)] bg-[var(--panel2)] border-[var(--border)]')} onClick={() => setTab('recordings')}>Recordings</button>
