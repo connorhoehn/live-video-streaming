@@ -260,48 +260,16 @@ html[data-theme="light"] .btn.danger:hover:not(:disabled) { background: #ffeceb;
 .netq.poor   .netq-bars span:nth-child(-n+2) { background: var(--red); }
 .netq.dead   .netq-bars span:nth-child(-n+1) { background: var(--red); }
 
-/* Errors */
+/* Inline error display (route-level, not the global banner) */
 .errors {
   padding: 10px 12px;
   background: #2c1414; border: 1px solid #5c2222; border-radius: 6px; color: #f5b8b8;
   font-size: 12px; white-space: pre-wrap; word-break: break-word;
 }
 html[data-theme="light"] .errors { background: #ffeceb; border-color: #ffb3ad; color: #82071e; }
-.errors .err-actions { margin-top: 8px; display: flex; gap: 6px; }
 .muted { color: var(--muted); font-size: 12px; }
 
-/* Toasts */
-.toast-container {
-  position: fixed; top: 16px; right: 16px; z-index: 300;
-  display: flex; flex-direction: column; gap: 8px; max-width: 380px;
-  pointer-events: none;
-}
-.toast {
-  background: var(--panel2); border: 1px solid var(--border); padding: 10px 14px;
-  border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,0.45);
-  display: flex; align-items: flex-start; gap: 10px;
-  animation: slidein 0.18s ease-out; pointer-events: auto;
-  font-size: 13px; word-break: break-word;
-}
-.toast.fade { opacity: 0; transition: opacity 0.25s; }
-.toast.success { border-left: 3px solid var(--green); }
-.toast.error   { border-left: 3px solid var(--red); }
-.toast.info    { border-left: 3px solid var(--accent); }
-.toast.warn    { border-left: 3px solid var(--yellow); }
-.toast .body { flex: 1; }
-.toast .title { font-weight: 600; margin-bottom: 2px; }
-.toast .close { background: transparent; border: 0; color: var(--muted); cursor: pointer; padding: 0 0 0 4px; font-size: 14px; line-height: 1; }
-@keyframes slidein { from { transform: translateX(20px); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
-
-/* Confirm modal */
-.modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.6); display: flex; align-items: flex-start; justify-content: center; padding: 40px 20px; overflow-y: auto; z-index: 100; }
-.modal {
-  background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
-  width: 100%; max-width: 440px; padding: 20px; box-shadow: 0 16px 48px rgba(0,0,0,0.5);
-}
-.modal h2 { margin: 0 0 8px 0; font-size: 18px; }
-.modal p { margin: 0 0 18px 0; }
-.modal .actions { display: flex; gap: 8px; justify-content: flex-end; }
+/* Toast + confirm modal now provided by @connorhoehn/ui-components */
 
 /* Legacy/dashboard helpers */
 .form-row { display: flex; gap: 1rem; align-items: flex-end; margin-bottom: 1rem; flex-wrap: wrap; }

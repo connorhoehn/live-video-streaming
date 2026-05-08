@@ -1,26 +1,12 @@
-// Root-level UI primitives: toast notifications, confirm modal, and a
-// persistent error banner. Mirrors the API of public/admin/shared/ui.js so
-// the porting work is mostly mechanical: notify(msg, type), confirmAction(),
-// showError(msg, actions), clearError().
-
 import {
-  createContext, useCallback, useContext, useEffect, useMemo, useRef, useState,
+  createContext, useCallback, useContext, useMemo, useState,
   type ReactNode,
 } from 'react';
+import { ToastProvider, useToast, ConfirmDialog, Banner } from '@connorhoehn/ui-components/shared';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warn';
-
 export interface ToastOpts { title?: string; duration?: number }
-interface Toast {
-  id: number;
-  msg: string;
-  type: ToastType;
-  title?: string;
-  fading?: boolean;
-}
-
 export interface ErrorAction { label: string; primary?: boolean; onClick: () => void }
-
 export interface ConfirmOpts {
   title?: string;
   body?: string;
@@ -43,33 +29,40 @@ export function useUI(): UICtx {
   return v;
 }
 
-interface ConfirmState extends Required<ConfirmOpts> {
+interface ConfirmState {
+  title: string;
+  body: string;
+  confirmText: string;
+  destructive: boolean;
   resolve: (v: boolean) => void;
 }
 
 export function UIProvider({ children }: { children: ReactNode }) {
-  const [toasts, setToasts]       = useState<Toast[]>([]);
-  const [error, setError]         = useState<{ msg: string; actions: ErrorAction[] } | null>(null);
-  const [confirm, setConfirm]     = useState<ConfirmState | null>(null);
-  const idRef = useRef(0);
+  return (
+    <ToastProvider>
+      <UIProviderInner>{children}</UIProviderInner>
+    </ToastProvider>
+  );
+}
 
-  const removeToast = useCallback((id: number) => {
-    setToasts(ts => ts.filter(t => t.id !== id));
-  }, []);
+function UIProviderInner({ children }: { children: ReactNode }) {
+  const { toast } = useToast();
+  const [error, setError] = useState<{ msg: string; actions: ErrorAction[] } | null>(null);
+  const [confirm, setConfirm] = useState<ConfirmState | null>(null);
+
+  const TYPE_MAP: Record<ToastType, 'info' | 'success' | 'warning' | 'error'> = {
+    success: 'success',
+    error: 'error',
+    info: 'info',
+    warn: 'warning',
+  };
 
   const notify = useCallback((msg: string, type: ToastType = 'info', opts: ToastOpts = {}) => {
-    const id = ++idRef.current;
-    const title = opts.title
-      ?? ({ success: 'Success', error: 'Error', warn: 'Warning', info: '' } as Record<ToastType, string>)[type];
-    setToasts(ts => [...ts, { id, msg, type, title }]);
-    if (type !== 'error') {
-      const ms = opts.duration ?? 4000;
-      window.setTimeout(() => {
-        setToasts(ts => ts.map(t => t.id === id ? { ...t, fading: true } : t));
-        window.setTimeout(() => removeToast(id), 250);
-      }, ms);
-    }
-  }, [removeToast]);
+    toast(opts.title ? `${opts.title}: ${msg}` : msg, {
+      type: TYPE_MAP[type],
+      durationMs: opts.duration,
+    });
+  }, [toast]);
 
   const showError = useCallback((msg: string, actions: ErrorAction[] = []) => {
     setError({ msg, actions });
@@ -88,17 +81,6 @@ export function UIProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  // Esc/Enter for confirm modal
-  useEffect(() => {
-    if (!confirm) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { e.preventDefault(); confirm.resolve(false); setConfirm(null); }
-      else if (e.key === 'Enter') { e.preventDefault(); confirm.resolve(true); setConfirm(null); }
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [confirm]);
-
   const value = useMemo<UICtx>(() => ({ notify, showError, clearError, confirmAction }),
     [notify, showError, clearError, confirmAction]);
 
@@ -106,74 +88,36 @@ export function UIProvider({ children }: { children: ReactNode }) {
     <Ctx.Provider value={value}>
       {children}
 
-      {/* Error banner — rendered into the page flow by ErrorBanner where used */}
       {error && (
-        <ErrorBanner
-          msg={error.msg}
-          actions={error.actions}
-          onDismiss={clearError}
+        <div className="fixed left-4 right-4 bottom-4 z-[200] max-w-[640px] mx-auto">
+          <Banner variant="error" onDismiss={clearError}>
+            <div>{error.msg}</div>
+            {error.actions.length > 0 && (
+              <div className="flex gap-2 mt-2">
+                {error.actions.map((a, i) => (
+                  <button
+                    key={i}
+                    className={`px-3 py-1 text-xs rounded border ${a.primary ? 'bg-blue-600 text-white border-blue-600' : 'bg-transparent text-current border-current'}`}
+                    onClick={a.onClick}
+                  >{a.label}</button>
+                ))}
+              </div>
+            )}
+          </Banner>
+        </div>
+      )}
+
+      {confirm && (
+        <ConfirmDialog
+          open={true}
+          title={confirm.title}
+          body={confirm.body}
+          confirmLabel={confirm.confirmText}
+          tone={confirm.destructive ? 'destructive' : 'info'}
+          onConfirm={() => { confirm.resolve(true); setConfirm(null); }}
+          onCancel={() => { confirm.resolve(false); setConfirm(null); }}
         />
       )}
-
-      {/* Confirm modal */}
-      {confirm && (
-        <div
-          className="modal-bg"
-          onMouseDown={e => {
-            if ((e.target as HTMLElement).classList.contains('modal-bg')) {
-              confirm.resolve(false);
-              setConfirm(null);
-            }
-          }}
-        >
-          <div className="modal" role="dialog" aria-modal="true">
-            <h2>{confirm.title}</h2>
-            {confirm.body && <p className="muted">{confirm.body}</p>}
-            <div className="actions">
-              <button
-                className="btn"
-                onClick={() => { confirm.resolve(false); setConfirm(null); }}
-              >Cancel</button>
-              <button
-                className={`btn ${confirm.destructive ? 'danger' : 'primary'}`}
-                autoFocus
-                onClick={() => { confirm.resolve(true); setConfirm(null); }}
-              >{confirm.confirmText}</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Toast container */}
-      <div className="toast-container" aria-live="polite">
-        {toasts.map(t => (
-          <div key={t.id} className={`toast ${t.type}${t.fading ? ' fade' : ''}`}>
-            <div className="body">
-              {t.title && <div className="title">{t.title}</div>}
-              <div>{t.msg}</div>
-            </div>
-            <button className="close" aria-label="Dismiss" onClick={() => removeToast(t.id)}>&times;</button>
-          </div>
-        ))}
-      </div>
     </Ctx.Provider>
-  );
-}
-
-function ErrorBanner({ msg, actions }: { msg: string; actions: ErrorAction[]; onDismiss: () => void }) {
-  // Floats above the page near the bottom so it doesn't displace layout.
-  return (
-    <div className="errors" style={{
-      position: 'fixed', left: 16, right: 16, bottom: 16, zIndex: 200, maxWidth: 640, margin: '0 auto',
-    }}>
-      <div>{msg}</div>
-      {actions.length > 0 && (
-        <div className="err-actions">
-          {actions.map((a, i) => (
-            <button key={i} className={`btn ${a.primary ? 'primary' : ''}`} onClick={a.onClick}>{a.label}</button>
-          ))}
-        </div>
-      )}
-    </div>
   );
 }
