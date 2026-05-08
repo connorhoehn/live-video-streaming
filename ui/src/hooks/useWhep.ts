@@ -46,6 +46,7 @@ export interface UseWhepResult {
   stats: WhepStats;
   connState: WhepConnectionState;
   pod: WhepPodInfo;
+  sfuNode: string | null;
   start: (arn: string) => Promise<void>;
   stop: () => Promise<void>;
   videoRef: React.RefObject<HTMLVideoElement | null>;
@@ -67,6 +68,7 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
   const [stats, setStats] = useState<WhepStats>(INITIAL_STATS);
   const [connState, setConnState] = useState<WhepConnectionState>(INITIAL_CONN);
   const [pod, setPod] = useState<WhepPodInfo>({ nodeId: null, url: null });
+  const [sfuNode, setSfuNode] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
@@ -118,6 +120,7 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
     if (videoRef.current) videoRef.current.srcObject = null;
     setStats(INITIAL_STATS);
     setConnState(INITIAL_CONN);
+    setSfuNode(null);
     setPhase('idle');
     setError(null);
     append('stopped');
@@ -303,9 +306,10 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
       const sdp = pc.localDescription?.sdp;
       if (!sdp) throw new Error('failed to generate local SDP');
       append(`POST ${url}`);
-      const { answerSdp, location } = await whepPublish(url, sdp);
+      const { answerSdp, location, sfuNode: node } = await whepPublish(url, sdp);
       resourceRef.current = location;
-      append(`WHEP 201 (resource=${location ?? 'none'})`, 'ok');
+      setSfuNode(node);
+      append(`WHEP 201 (resource=${location ?? 'none'}, node=${node ?? '?'})`, 'ok');
       await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
 
       startStatsPolling(pc);
@@ -344,7 +348,7 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
     };
   }, [clearTimers]);
 
-  return { phase, error, log, stats, connState, pod, start, stop, videoRef };
+  return { phase, error, log, stats, connState, pod, sfuNode, start, stop, videoRef };
 }
 
 function waitForIce(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {

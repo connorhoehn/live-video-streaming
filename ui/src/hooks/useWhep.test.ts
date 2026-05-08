@@ -54,7 +54,7 @@ describe('useWhep', () => {
       return pc;
     }));
     vi.mocked(api.iceServers).mockResolvedValue({ iceServers: [] });
-    vi.mocked(whepPublish).mockResolvedValue({ answerSdp: 'answer-sdp', location: '/whep/r/1' });
+    vi.mocked(whepPublish).mockResolvedValue({ answerSdp: 'answer-sdp', location: '/whep/r/1', sfuNode: 'node-1' });
     vi.mocked(whepTeardown).mockResolvedValue(undefined);
     vi.mocked(pickEndpoint).mockResolvedValue(null);
   });

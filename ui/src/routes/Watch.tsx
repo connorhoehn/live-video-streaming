@@ -90,6 +90,11 @@ export function Watch() {
           ? <Button variant="danger-solid" size="sm" onClick={() => { void whep.stop(); }}>Stop</Button>
           : <Button variant="primary" size="sm" disabled={!arn} onClick={() => { void whep.start(arn); }}>Watch</Button>}
         <span className="flex-1" />
+        {whep.sfuNode && (
+          <span className="inline-flex items-center px-1.5 py-0.5 text-[10px] font-mono rounded bg-[var(--panel2)] text-[var(--muted)] border border-[var(--border)]">
+            {whep.sfuNode}
+          </span>
+        )}
         <span className="font-mono text-xs text-[var(--muted)]">{arn}</span>
         <button
           className="bg-transparent border-none text-[var(--muted)] cursor-pointer text-base p-1 hover:text-[var(--text)]"

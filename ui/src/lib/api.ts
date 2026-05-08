@@ -130,6 +130,7 @@ export interface NodeInfo {
   host?: string;
   address?: string;
   port?: number;
+  self?: boolean;
 }
 
 export interface NodeHealth {
@@ -161,6 +162,43 @@ export interface CleanupReport {
   recordings?: { removed: { arn?: string; recordingId?: string }[] };
 }
 
+export interface DebugStatePipe {
+  id: string;
+  type: 'pipe';
+  direction: string | null;
+  localIp: string | null;
+  localPort: number | null;
+  sourceNode: string | null;
+  destinationNode: string | null;
+}
+
+export interface DebugStateMesh {
+  pipes: Record<string, { transportId?: string; failures?: number }>;
+  pipedProducers: Array<{
+    id: string;
+    kind: string;
+    roomId: string;
+    sourceNode: string;
+    originalProducerId: string;
+  }>;
+}
+
+export interface DebugState {
+  nodeId: string;
+  uptime: number;
+  rooms: Record<string, { participants: Array<{ id: string; producers: Array<{ id: string; kind: string; closed: boolean }> }> }>;
+  transports: {
+    total: number;
+    byState: Record<string, number>;
+    webrtc: unknown[];
+    pipe: DebugStatePipe[];
+  };
+  producers: { total: number; alive: number; closed: number; list: unknown[] };
+  consumers: { total: number; alive: number; paused: number; closed: number };
+  mesh: DebugStateMesh;
+  hls: { activeSessions: string[] };
+}
+
 export const api = {
   listChannels:   ()             => call<Channel[]>('/api/channels'),
   getChannel:     (arn: string)  => call<Channel>(`/api/channels/${encodeURIComponent(arn)}`),
@@ -182,6 +220,7 @@ export const api = {
     body: { nodeId, port, capabilities: {} },
   }),
   clusterSnapshot:()             => call<ClusterSnapshot>('/api/cluster/snapshot'),
+  debugState:     ()             => call<DebugState>('/api/debug/state'),
   cleanupDryRun:  ()             => call<CleanupReport>('/api/admin/cleanup/dry-run'),
   cleanupAll:     ()             => call<CleanupReport>('/api/admin/cleanup/all', { method: 'POST' }),
 
@@ -237,7 +276,7 @@ export async function whipTeardown(resourceUrl: string, streamKey?: string) {
 // (with two recvonly transceivers) and gets the answer SDP back as text.
 // We allow the caller to pass an explicit URL because /api/endpoints may
 // pin viewers to a specific pod (different origin) — see lib/endpoints.ts.
-export async function whepPublish(url: string, offerSdp: string): Promise<{ answerSdp: string; location: string | null }> {
+export async function whepPublish(url: string, offerSdp: string): Promise<{ answerSdp: string; location: string | null; sfuNode: string | null }> {
   const r = await fetch(url, {
     method: 'POST',
     headers: {
@@ -251,7 +290,7 @@ export async function whepPublish(url: string, offerSdp: string): Promise<{ answ
     const body = await r.text().catch(() => '');
     throw new ApiError(`${r.status} ${r.statusText}`.trim() + (body ? ` — ${body.slice(0, 200)}` : ''), r.status, url);
   }
-  return { answerSdp: await r.text(), location: r.headers.get('Location') };
+  return { answerSdp: await r.text(), location: r.headers.get('Location'), sfuNode: r.headers.get('X-SFU-Node') };
 }
 
 export async function whepTeardown(resourceUrl: string): Promise<void> {

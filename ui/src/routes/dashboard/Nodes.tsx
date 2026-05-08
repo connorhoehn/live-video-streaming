@@ -33,21 +33,42 @@ function formatCleanupReport(data: CleanupReport): string {
   return lines.join('\n') || '(nothing to clean up)';
 }
 
-async function fetchNodes(): Promise<NodeCard[]> {
-  const nodes = await api.listNodes();
-  return Promise.all(nodes.map(async n => {
-    const id = n.id || n.nodeId || 'unknown';
-    const [health, pipes] = await Promise.all([
+// For the self node, call APIs directly instead of routing through the proxy
+// (the proxy requires cluster coordination to resolve the node, which may not
+// be connected in single-pod dev or when the node is the one serving the request).
+async function fetchNodeData(n: NodeInfo): Promise<NodeCard> {
+  const id = n.id || n.nodeId || 'unknown';
+  let health: NodeHealth | null;
+  let pipes: unknown;
+
+  if (n.self) {
+    // Self node: call local endpoints directly
+    const [h, p] = await Promise.all([
+      fetch('/api/health', { headers: { Authorization: `Bearer ${localStorage.getItem('admin-bearer') || 'admin'}` } })
+        .then(r => r.ok ? r.json() as Promise<NodeHealth> : null).catch(() => null),
+      fetch('/api/mesh/pipe/producers', { headers: { Authorization: `Bearer ${localStorage.getItem('admin-bearer') || 'admin'}` } })
+        .then(r => r.ok ? r.json() : null).catch(() => null),
+    ]);
+    health = h;
+    pipes = p;
+  } else {
+    [health, pipes] = await Promise.all([
       proxyFetch<NodeHealth>(id, '/api/health'),
       proxyFetch<unknown>(id, '/api/mesh/pipe/producers'),
     ]);
-    let pipeCount = 0;
-    if (Array.isArray(pipes)) pipeCount = pipes.length;
-    else if (pipes && typeof pipes === 'object' && Array.isArray((pipes as { producers?: unknown[] }).producers)) {
-      pipeCount = (pipes as { producers: unknown[] }).producers.length;
-    }
-    return { node: n, health, pipeCount };
-  }));
+  }
+
+  let pipeCount = 0;
+  if (Array.isArray(pipes)) pipeCount = pipes.length;
+  else if (pipes && typeof pipes === 'object' && Array.isArray((pipes as { producers?: unknown[] }).producers)) {
+    pipeCount = (pipes as { producers: unknown[] }).producers.length;
+  }
+  return { node: n, health, pipeCount };
+}
+
+async function fetchNodes(): Promise<NodeCard[]> {
+  const nodes = await api.listNodes();
+  return Promise.all(nodes.map(fetchNodeData));
 }
 
 export function Nodes() {

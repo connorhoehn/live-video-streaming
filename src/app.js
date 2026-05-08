@@ -25,6 +25,7 @@ const buildCoordination = require('./cluster/coordination');
 const QoeCollector = require('./services/qoeCollector');
 const WebhookDispatcher = require('./services/webhookDispatcher');
 const StreamHealthMonitor = require('./services/streamHealthMonitor');
+const ClusterEventStream = require('./services/clusterEventStream');
 
 // Recording & media pipeline
 const RecordingManager = require('./recording/RecordingManager');
@@ -551,7 +552,17 @@ class Application {
       this.servers.sfuServer,
       this.dependencies
     );
-    this.dependencies.webSocketHandler.initialize();
+    const io = this.dependencies.webSocketHandler.initialize();
+
+    // Cluster event stream — aggregates all state changes for dashboard clients
+    this.dependencies.clusterEventStream = new ClusterEventStream({
+      io,
+      roomManager: this.dependencies.roomManager,
+      meshPipeManager: this.dependencies.meshPipeManager,
+      transportManager: this.dependencies.transportManager,
+      clusterAdapter: this.dependencies.clusterAdapter || null,
+      hlsMuxer: this.dependencies.hlsMuxer,
+    });
 
     if (this.useDistributedCore) {
       // Every node can serve visualization data — no dedicated coordinator needed
@@ -704,6 +715,9 @@ class Application {
 
     // Stop transport health logger
     stopTransportHealthLog();
+
+    // Stop cluster event stream
+    if (this.dependencies.clusterEventStream) this.dependencies.clusterEventStream.stop();
 
     // Stop health monitor and QoE collector
     if (this.dependencies.streamHealthMonitor) this.dependencies.streamHealthMonitor.stop();

@@ -60,6 +60,11 @@ export function HlsWatch() {
           ? <Button variant="danger-solid" size="sm" onClick={hls.stop}>Stop</Button>
           : <Button variant="primary" size="sm" disabled={!arn} onClick={() => hls.start(arn)}>Watch (HLS)</Button>}
         <span className="text-[var(--muted)] text-xs font-medium">LL-HLS</span>
+        {hls.sfuNode && (
+          <span className="inline-flex items-center px-1.5 py-0.5 text-[10px] font-mono rounded bg-[var(--panel2)] text-[var(--muted)] border border-[var(--border)]">
+            {hls.sfuNode}
+          </span>
+        )}
       </div>
 
       {loadErr && <div className="px-3 py-2.5 bg-[#2c1414] border border-[#5c2222] rounded-md text-[#f5b8b8] text-xs whitespace-pre-wrap break-words">failed to load channels: {loadErr}</div>}

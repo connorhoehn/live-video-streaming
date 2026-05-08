@@ -15,6 +15,7 @@ export interface UseHlsResult {
   phase: HlsPhase;
   error: string | null;
   stats: HlsStats;
+  sfuNode: string | null;
   start: (arn: string) => void;
   stop: () => void;
   videoRef: React.RefObject<HTMLVideoElement | null>;
@@ -32,6 +33,7 @@ export function useHls(): UseHlsResult {
   const [phase, setPhase] = useState<HlsPhase>('idle');
   const [error, setError] = useState<string | null>(null);
   const [stats, setStats] = useState<HlsStats>(INITIAL_STATS);
+  const [sfuNode, setSfuNode] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
@@ -56,6 +58,7 @@ export function useHls(): UseHlsResult {
       videoRef.current.load();
     }
     setStats(INITIAL_STATS);
+    setSfuNode(null);
     setPhase('idle');
     setError(null);
   }, [clearTimers]);
@@ -126,6 +129,12 @@ export function useHls(): UseHlsResult {
       setPhase('live');
     });
 
+    // Capture X-SFU-Node from a HEAD request to the playlist URL.
+    void fetch(url, { method: 'HEAD' }).then(r => {
+      const node = r.headers.get('X-SFU-Node');
+      if (node) setSfuNode(node);
+    }).catch(() => { /* best-effort */ });
+
     hls.on(Hls.Events.ERROR, (_event, data) => {
       if (data.fatal) {
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
@@ -178,5 +187,5 @@ export function useHls(): UseHlsResult {
     };
   }, [clearTimers]);
 
-  return { phase, error, stats, start, stop, videoRef };
+  return { phase, error, stats, sfuNode, start, stop, videoRef };
 }

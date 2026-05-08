@@ -133,12 +133,19 @@ export function Studio() {
         <PreviewOverlays stats={state.stats} paused={state.paused} />
       </div>
 
-      <StatusStrip
-        state={state}
-        recEnabled={recEnabled}
-        detailsOpen={detailsOpen}
-        onToggleDetails={() => setDetailsOpen(v => !v)}
-      />
+      <div className="flex items-center gap-2">
+        <StatusStrip
+          state={state}
+          recEnabled={recEnabled}
+          detailsOpen={detailsOpen}
+          onToggleDetails={() => setDetailsOpen(v => !v)}
+        />
+        {state.sfuNode && (
+          <span className="inline-flex items-center px-1.5 py-0.5 text-[10px] font-mono rounded bg-[var(--panel2)] text-[var(--muted)] border border-[var(--border)]">
+            {state.sfuNode}
+          </span>
+        )}
+      </div>
 
       {detailsOpen && <DetailsPanel state={state} />}
 

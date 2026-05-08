@@ -78,6 +78,17 @@ class WebSocketHandler {
       );
       this.registerEventHandlers(socket, callEventHandlers);
 
+      // Dashboard event stream subscription
+      socket.on('dashboard:subscribe', () => {
+        socket.join('dashboard');
+        // Replay recent events from the ClusterEventStream buffer
+        const clusterEventStream = this.dependencies.clusterEventStream;
+        if (clusterEventStream) {
+          const recent = clusterEventStream.getRecentEvents();
+          socket.emit('cluster:replay', recent);
+        }
+      });
+
       // Handle disconnection
       socket.on('disconnect', () => {
         console.log(`🔌 Client disconnected: ${socket.id}`);

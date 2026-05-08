@@ -38,6 +38,7 @@ export interface PublisherState {
   pubState: 'not-published' | 'published' | 'publish-error';
   stats: StatsSnapshot | null;
   whipResource: string | null;
+  sfuNode: string | null;
   trackInfo: string;
   hasVideo: boolean;
   hasAudio: boolean;
@@ -80,6 +81,7 @@ export function useStudioPublisher({ selectedArn, videoRef }: UseStudioPublisher
   const [pubState, setPubState]     = useState<PublisherState['pubState']>('not-published');
   const [stats, setStats]           = useState<StatsSnapshot | null>(null);
   const [whipResource, setWhipRes]  = useState<string | null>(null);
+  const [sfuNode, setSfuNode]       = useState<string | null>(null);
   const [trackInfo, setTrackInfo]   = useState('–');
   const [hasVideo, setHasVideo]     = useState(false);
   const [hasAudio, setHasAudio]     = useState(false);
@@ -177,6 +179,7 @@ export function useStudioPublisher({ selectedArn, videoRef }: UseStudioPublisher
     whipResRef.current = null;
     pausedRef.current = false;
     setWhipRes(null);
+    setSfuNode(null);
     setPaused(false);
     setPublishing(false);
     setPubState('not-published');
@@ -347,6 +350,7 @@ export function useStudioPublisher({ selectedArn, videoRef }: UseStudioPublisher
       const loc = res.headers.get('Location');
       whipResRef.current = loc;
       setWhipRes(loc);
+      setSfuNode(res.headers.get('X-SFU-Node'));
       await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
 
       setPubState('published');
@@ -463,7 +467,7 @@ export function useStudioPublisher({ selectedArn, videoRef }: UseStudioPublisher
   const state: PublisherState = {
     phase, publishing, paused, source, audio,
     iceState, connState, pubState,
-    stats, whipResource, trackInfo, hasVideo, hasAudio,
+    stats, whipResource, sfuNode, trackInfo, hasVideo, hasAudio,
     badgeText,
   };
 

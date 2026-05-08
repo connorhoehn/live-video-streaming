@@ -138,6 +138,7 @@ module.exports = (deps) => {
     res.status(201)
       .set('Content-Type', 'application/sdp')
       .set('Location', `/api/channels/${encodeURIComponent(arn)}/whip/${tInfo.id}`)
+      .set('X-SFU-Node', process.env.NODE_ID || 'unknown')
       .send(answerSdp);
   } catch (err) {
     log.error({ err: err.message, stack: err.stack }, 'WHIP failed — 500');

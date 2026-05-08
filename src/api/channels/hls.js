@@ -142,6 +142,7 @@ const playlist = (deps) => async (req, res) => {
 
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
     res.setHeader('Cache-Control', hasBlocking ? 'no-cache' : 'public, max-age=1');
+    res.setHeader('X-SFU-Node', process.env.NODE_ID || 'unknown');
     // Add #EXT-X-SERVER-CONTROL tags to support delta playlists (hub#814)
     if (!hasBlocking) {
       res.setHeader('X-HLS-Can-Block-Reload', 'YES');

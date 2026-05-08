@@ -37,6 +37,10 @@ const meshReset = require('../../api/mesh/reset');
 // Debug state snapshot
 const debugState = require('../../api/debug/state');
 
+// Proxy + cluster snapshot (dashboard observability)
+const proxyHandler = require('../../api/proxy');
+const clusterSnapshot = require('../../api/cluster/snapshot');
+
 // Import signaling API handler
 const signalingApi = require('./signaling');
 
@@ -399,6 +403,12 @@ module.exports = (dependencies) => {
   router.post('/mesh/pipe/handshake', meshHandshake(dependencies));
   router.post('/mesh/pipe/produce', meshProduce(dependencies));
   router.post('/mesh/pipe/reset', meshReset(dependencies));
+
+  // Cluster snapshot (dashboard Cluster tab)
+  router.get('/cluster/snapshot', clusterSnapshot(dependencies));
+
+  // Proxy — lets browser reach peer SFU pods through this node
+  router.all('/proxy/:nodeId/*', proxyHandler(dependencies));
 
   return router;
 };
