@@ -19,6 +19,15 @@ class WorkerPool {
     this.webRtcServers = [];
     this.nextWorkerIndex = 0;
     this._config = null;
+    this._clusterEventStream = null;
+    this._io = null;
+    this._roomManager = null;
+  }
+
+  setDependencies({ clusterEventStream, io, roomManager }) {
+    this._clusterEventStream = clusterEventStream;
+    this._io = io;
+    this._roomManager = roomManager;
   }
 
   /**
@@ -49,9 +58,37 @@ class WorkerPool {
       const worker = await mediasoup.createWorker(workerConfig);
       worker.on('died', async () => {
         log.error({ workerIndex: index, pid: worker.pid }, 'mediasoup worker died, restarting');
+
+        // Notify dashboard via ClusterEventStream
+        if (this._clusterEventStream) {
+          this._clusterEventStream._push(
+            this._clusterEventStream._makeEvent('router.crashed', {
+              workerIndex: index,
+              pid: worker.pid,
+              routerId: this.routers[index]?.id,
+            })
+          );
+        }
+
+        // Notify consumers on affected rooms via Socket.IO
+        if (this._io && this._roomManager) {
+          const rooms = this._roomManager.getAllRooms ? this._roomManager.getAllRooms() : [];
+          for (const room of rooms) {
+            const roomId = room.id || room.roomId;
+            if (roomId) {
+              this._io.to(`room:${roomId}`).emit('router:crashed', { roomId, workerIndex: index });
+            }
+          }
+        }
+
         try {
           await this._restartWorker(index);
           log.info({ workerIndex: index }, 'worker restarted successfully');
+          if (this._clusterEventStream) {
+            this._clusterEventStream._push(
+              this._clusterEventStream._makeEvent('router.recovered', { workerIndex: index })
+            );
+          }
         } catch (err) {
           log.error({ workerIndex: index, err: err.message }, 'failed to restart worker');
         }

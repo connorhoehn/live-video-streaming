@@ -21,17 +21,17 @@ export function App() {
         {/* Main layout with sidebar */}
         <Route element={<DashboardLayout />}>
           <Route index element={<Navigate to="/channels" replace />} />
-          <Route path="/channels" element={<ChannelList />} handle={{ crumb: 'Channels' }} />
-          <Route path="/channels/:arn" element={<ChannelDetail />} handle={{ crumb: 'Detail' }} />
-          <Route path="/channels/:arn/studio" element={<ChannelStudio />} handle={{ crumb: 'Studio' }} />
-          <Route path="/channels/:arn/watch" element={<ChannelWatch />} handle={{ crumb: 'Watch' }} />
-          <Route path="/channels/:arn/hls" element={<ChannelHls />} handle={{ crumb: 'HLS' }} />
-          <Route path="/nodes" element={<NodeList />} handle={{ crumb: 'Nodes' }} />
-          <Route path="/nodes/:nodeId" element={<NodeDetail />} handle={{ crumb: 'Detail' }} />
-          <Route path="/cluster" element={<ClusterOverview />} handle={{ crumb: 'Cluster' }} />
-          <Route path="/recordings" element={<RecordingList />} handle={{ crumb: 'Recordings' }} />
-          <Route path="/metrics" element={<MetricsOverview />} handle={{ crumb: 'Metrics' }} />
-          <Route path="/test" element={<TestClient />} handle={{ crumb: 'Test' }} />
+          <Route path="/channels" element={<ChannelList />} />
+          <Route path="/channels/:arn" element={<ChannelDetail />} />
+          <Route path="/channels/:arn/studio" element={<ChannelStudio />} />
+          <Route path="/channels/:arn/watch" element={<ChannelWatch />} />
+          <Route path="/channels/:arn/hls" element={<ChannelHls />} />
+          <Route path="/nodes" element={<NodeList />} />
+          <Route path="/nodes/:nodeId" element={<NodeDetail />} />
+          <Route path="/cluster" element={<ClusterOverview />} />
+          <Route path="/recordings" element={<RecordingList />} />
+          <Route path="/metrics" element={<MetricsOverview />} />
+          <Route path="/test" element={<TestClient />} />
         </Route>
 
         {/* Legacy redirects */}

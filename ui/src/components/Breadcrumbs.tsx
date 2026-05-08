@@ -1,19 +1,30 @@
-import { Link, useMatches } from 'react-router';
+import { Link, useLocation } from 'react-router';
 
-interface CrumbHandle {
-  crumb?: string;
-}
+const ROUTE_LABELS: Record<string, string> = {
+  channels: 'Channels',
+  nodes: 'Nodes',
+  cluster: 'Cluster',
+  recordings: 'Recordings',
+  metrics: 'Metrics',
+  test: 'Test',
+  studio: 'Studio',
+  watch: 'Watch',
+  hls: 'HLS',
+};
 
 export function Breadcrumbs() {
-  const matches = useMatches();
-  const crumbs = matches
-    .filter((m) => (m.handle as CrumbHandle | undefined)?.crumb)
-    .map((m) => ({
-      label: (m.handle as CrumbHandle).crumb!,
-      path: m.pathname,
-    }));
+  const { pathname } = useLocation();
+  const segments = pathname.split('/').filter(Boolean);
 
-  if (crumbs.length <= 1) return null;
+  if (segments.length <= 1) return null;
+
+  const crumbs: { label: string; path: string }[] = [];
+  let path = '';
+  for (const seg of segments) {
+    path += '/' + seg;
+    const label = ROUTE_LABELS[seg] || decodeURIComponent(seg).split('/').pop() || seg;
+    crumbs.push({ label, path });
+  }
 
   return (
     <nav aria-label="breadcrumb" className="text-xs text-[var(--muted)] flex gap-1 items-center">

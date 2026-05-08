@@ -36,6 +36,7 @@ const meshReset = require('../../api/mesh/reset');
 
 // Debug state snapshot
 const debugState = require('../../api/debug/state');
+const debugAggregate = require('../../api/debug/aggregate');
 
 // Proxy + cluster snapshot (dashboard observability)
 const proxyHandler = require('../../api/proxy');
@@ -362,6 +363,8 @@ module.exports = (dependencies) => {
 
   // Full pipeline state snapshot (one curl to see everything)
   router.get('/debug/state', debugState(dependencies));
+  // Aggregated state from all cluster nodes
+  router.get('/debug/aggregate', debugAggregate(dependencies));
 
   // Diagnostic: dump live transport/consumer/producer state (hub#1040)
   router.get('/diag', async (req, res) => {
