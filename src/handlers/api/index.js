@@ -35,6 +35,7 @@ const signalingApi = require('./signaling');
 // Channels sub-router (WHIP, WHEP, chat, HLS, etc.)
 const channelsRouter = require('../../api/channels/index');
 const eventSubscriptionsRouter = require('../../api/event-subscriptions');
+const callsRouter = require('../../api/calls/index');
 
 module.exports = (dependencies) => {
   // Mount signaling API routes
@@ -45,6 +46,9 @@ module.exports = (dependencies) => {
 
   // Global event subscriptions (IVS EventBridge equivalent)
   router.use('/event-subscriptions', eventSubscriptionsRouter(dependencies));
+
+  // Voice calling API
+  router.use('/calls', callsRouter(dependencies));
 
   // Router RTP capabilities
   router.get('/router-rtp-capabilities', (req, res) => {

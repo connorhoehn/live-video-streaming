@@ -2,6 +2,7 @@
 // and an inline "+ New Channel" form. Polls every 5s while visible.
 
 import { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { api, type Channel } from '../../lib/api';
 import { getKey, deleteKey, saveKey } from '../../lib/storage';
 import type { UseChannelsResult } from '../../hooks/useChannels';
@@ -153,8 +154,8 @@ export function Channels({ channels, search, onSearch }: Props) {
         <div className="dash">
           <table className="channels-table">
             <thead><tr>
-              <th>Preview</th><th>Name / ARN</th><th>Status</th><th>Stream Key</th>
-              <th>Ingest</th><th>Playback</th><th>Actions</th>
+              <th>Preview</th><th>Name / ARN</th><th>Status</th><th>Viewers</th>
+              <th>Watch</th><th>Stream Key</th><th>Actions</th>
             </tr></thead>
             <tbody>
               {list.map(ch => {
@@ -162,6 +163,9 @@ export function Channels({ channels, search, onSearch }: Props) {
                 const s = statusOf(ch);
                 const haveKey = !!getKey(ch.arn);
                 const cachedKey = getKey(ch.arn) || '';
+                const isLive = s === 'live';
+                const viewers = (ch as any).concurrent_viewers ?? 0;
+                const arnParam = encodeURIComponent(ch.arn);
                 return (
                   <tr key={ch.arn} className={ch._optimistic ? 'optimistic' : ''}>
                     <td>
@@ -170,27 +174,35 @@ export function Channels({ channels, search, onSearch }: Props) {
                         : <ThumbCell arn={ch.arn} ts={ts} />}
                     </td>
                     <td><strong>{ch.name}</strong><br /><span className="muted mono">{shortArn(ch.arn)}</span></td>
-                    <td><StatusBadge status={s} count={s === 'live' ? prods.length : null} /></td>
+                    <td><StatusBadge status={s} count={isLive ? prods.length : null} /></td>
+                    <td>
+                      {isLive
+                        ? <span className="viewer-count">{viewers}</span>
+                        : <span className="muted">—</span>}
+                    </td>
+                    <td>
+                      <div className="btn-row">
+                        <Link to={`/watch?arn=${arnParam}`} className={`btn btn-watch ${isLive ? 'live' : ''}`} title="Watch (WebRTC, real-time)">
+                          <span className={`dot ${isLive ? 'live' : 'idle'}`} /> WebRTC
+                        </Link>
+                        <Link to={`/hls?arn=${arnParam}`} className={`btn btn-watch ${isLive ? 'live' : ''}`} title="Watch (LL-HLS, near-real-time)">
+                          <span className={`dot ${isLive ? 'live' : 'idle'}`} /> HLS
+                        </Link>
+                        <Link to={`/studio?arn=${arnParam}`} className="btn" title="Open Studio to publish">
+                          Publish
+                        </Link>
+                      </div>
+                    </td>
                     <td>
                       {haveKey
                         ? <code className="copy" onClick={() => void copy(cachedKey)}>sk_•••{cachedKey.slice(-6)}</code>
                         : <span className="muted">unknown</span>}
                     </td>
                     <td>
-                      {ch.ingestEndpoint
-                        ? <span className="muted mono copy" title={ch.ingestEndpoint} onClick={() => void copy(ch.ingestEndpoint!)}>ingest URL</span>
-                        : <span className="muted">—</span>}
-                    </td>
-                    <td>
-                      {ch.playbackUrl
-                        ? <span className="muted mono copy" title={ch.playbackUrl} onClick={() => void copy(ch.playbackUrl!)}>playback URL</span>
-                        : <span className="muted">—</span>}
-                    </td>
-                    <td>
                       <div className="btn-row">
                         <button className="btn" disabled={!!ch._optimistic} onClick={() => setOpenArn(ch.arn)}>Configure</button>
                         <button className="btn" disabled={!!ch._optimistic || busyAct === `rotate:${ch.arn}`} onClick={() => void rotate(ch.arn)}>
-                          {busyAct === `rotate:${ch.arn}` ? <span className="spinner" /> : null}Rotate Key
+                          {busyAct === `rotate:${ch.arn}` ? <span className="spinner" /> : null}Rotate
                         </button>
                         <button className="btn danger" disabled={busyAct === `delete:${ch.arn}`} onClick={() => void deleteChannel(ch.arn)}>
                           {busyAct === `delete:${ch.arn}` ? <span className="spinner" /> : null}Delete

@@ -314,6 +314,22 @@ module.exports = (deps) => {
   r.get('/:arn/hls/playlist.m3u8', playbackAuthMiddleware(deps), checkViewerQuota(deps), hlsPlaylist(deps));
   r.get('/:arn/hls/:segment', playbackAuthMiddleware(deps), hlsSegment(deps));
 
+  r.get('/:arn/hls/debug', async (req, res) => {
+    const arn = decodeURIComponent(req.params.arn);
+    const session = deps.hlsMuxer.sessions.get(arn);
+    if (!session) return res.json({ status: 'no session' });
+    const info = { status: 'active', dir: session.dir, startedAt: session.startedAt, videoPort: session.videoPort, audioPort: session.audioPort };
+    for (const c of session.consumers) {
+      const stats = await c.getStats().catch(() => []);
+      info[`consumer_${c.kind}`] = { id: c.id, paused: c.paused, producerPaused: c.producerPaused, score: c.score, stats };
+    }
+    for (const t of session.transports) {
+      const tuple = t.tuple;
+      info[`transport_${t.id.slice(0,8)}`] = { tuple, rtcpTuple: t.rtcpTuple };
+    }
+    res.json(info);
+  });
+
   // Timed-metadata injection (hub#141): payload appears as #EXT-X-DATERANGE on
   // the next playlist serve. Admin-token gated.
   r.post('/:arn/timed-metadata', express.json({ limit: '4kb' }), timedMetadataPost(deps));

@@ -21,7 +21,7 @@ metadata:
     managed-by: tilt
 spec:
   serviceName: sfu
-  replicas: 3
+  replicas: 1
   selector:
     matchLabels:
       app: sfu

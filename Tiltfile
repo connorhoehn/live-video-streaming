@@ -1,3 +1,4 @@
+load('ext://restart_process', 'docker_build_with_restart')
 allow_k8s_contexts('colima')
 
 # Guard: if the live-streaming namespace already has SFU pods but this Tiltfile
@@ -9,7 +10,7 @@ allow_k8s_contexts('colima')
 # runs tilt up in another project that happens to share the colima context, and
 # Tilt silently rewrites the image tags.
 if os.getenv('TILT_FORCE', '0') != '1':
-    result = local('kubectl get statefulset sfu -n live-streaming -o jsonpath="{.metadata.labels.managed-by}" 2>/dev/null || echo ""', quiet=True, echo_off=True)
+    result = str(local('kubectl get statefulset sfu -n live-streaming -o jsonpath="{.metadata.labels.managed-by}" 2>/dev/null || echo ""', quiet=True, echo_off=True)).strip()
     if result and result != 'tilt':
         fail('SFU statefulset exists in live-streaming namespace but is not managed by Tilt (found managed-by=' + result + '). ' +
              'If you want Tilt to take over, delete the existing deployment or set TILT_FORCE=1.')
@@ -19,13 +20,13 @@ if os.getenv('TILT_FORCE', '0') != '1':
 #
 #   Tilt UI    → http://localhost:10380
 #   Admin UI   → http://localhost:3901/admin/        (legacy vanilla pages)
-#   React UI   → http://localhost:5173/ui/           (DEV — Vite HMR, fast iteration)
+#   React UI   → http://localhost:5199/ui/           (DEV — Vite HMR, fast iteration)
 #              → http://localhost:3901/ui/           (PROD-style — served from SFU pod)
 #   SFU API    → http://localhost:3901/api/
 #   ICE-TCP    → localhost:40001 (direct to sfu-0, no TURN)
 #   Coordinator→ http://localhost:4000
-#   Grafana    → http://localhost:3000
-#   Prom       → http://localhost:9090
+#   Grafana    → http://localhost:3800
+#   Prom       → http://localhost:9190
 #   Redis      → localhost:6377
 #
 # React SPA (ui/) — two modes:
@@ -39,29 +40,21 @@ if os.getenv('TILT_FORCE', '0') != '1':
 update_settings(max_parallel_updates=4)
 
 # ---------------------------------------------------------------------------
-# Image builds — live_update syncs src/ and public/ into running pods. On
-# code change, Tilt copies the file then restarts the container so Node
-# re-evaluates the require cache. Dockerfile / package.json changes fall back
-# to a full image rebuild.
+# Image builds — restart_process extension: on src/ or public/ change, Tilt
+# syncs the file into the running pod then kills+restarts `node src/server.js`
+# (~2-5s). Dockerfile / package.json changes fall back to full image rebuild.
 # ---------------------------------------------------------------------------
-docker_build(
+docker_build_with_restart(
     'live-streaming/sfu',
     '.',
     dockerfile='Dockerfile',
+    entrypoint=['node', 'src/server.js'],
     # NOTE: 'ui' is intentionally NOT ignored — the Dockerfile's ui-build
     # stage needs ui/package*.json + ui/src to produce dist/. We do skip
     # ui/node_modules and ui/dist so a local `npm install` or stale build
     # output doesn't bloat the build context.
     ignore=['node_modules', '.git', '*.log', 'k8s', '.claude',
             'ui/node_modules', 'ui/dist'],
-    # NOTE: restart_container() was deprecated for k8s resources in Tilt
-    # 0.27+. We dropped it in favor of full image rebuild on Dockerfile/
-    # package*.json changes (handled by fall_back_on) plus naive sync for
-    # src/ + public/ changes. The synced files require an in-process
-    # SIGHUP/restart to take effect — we restart pods manually via
-    # `kubectl rollout restart statefulset/sfu -n live-streaming` when
-    # we want code changes to apply without a full rebuild. Future:
-    # adopt the restart_process extension if we want hot reload again.
     live_update=[
         fall_back_on(['Dockerfile', 'package.json', 'package-lock.json']),
         sync('./src', '/app/src'),
@@ -146,7 +139,7 @@ local_resource(
     'ui-dev',
     serve_cmd='cd ui && npm install --no-audit --no-fund && npm run dev',
     serve_dir='.',
-    links=['http://localhost:5173/ui/'],
+    links=['http://localhost:5199/ui/'],
     labels=['app'],
     allow_parallel=True,
 )
@@ -175,8 +168,8 @@ local_resource(
 # ---------------------------------------------------------------------------
 # Observability
 # ---------------------------------------------------------------------------
-k8s_resource('prometheus', port_forwards=['9090:9090'], resource_deps=['sfu'], labels=['observability'])
-k8s_resource('grafana',    port_forwards=['3000:3000'], resource_deps=['prometheus'], labels=['observability'])
+k8s_resource('prometheus', port_forwards=['9190:9090'], resource_deps=['sfu'], labels=['observability'])
+k8s_resource('grafana',    port_forwards=['3800:3000'], resource_deps=['prometheus'], labels=['observability'])
 
 # ---------------------------------------------------------------------------
 # One-off / manual triggers

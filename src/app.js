@@ -13,6 +13,7 @@ const MetricsManager = require('./managers/MetricsManager');
 const RoomManager = require('./managers/RoomManager');
 const TransportManager = require('./managers/TransportManager');
 const RouterManager = require('./managers/RouterManager');
+const CallManager = require('./managers/CallManager');
 
 // Services
 const RedisMeshState = require('./services/redis-mesh-state');
@@ -24,6 +25,13 @@ const buildCoordination = require('./cluster/coordination');
 const QoeCollector = require('./services/qoeCollector');
 const WebhookDispatcher = require('./services/webhookDispatcher');
 const StreamHealthMonitor = require('./services/streamHealthMonitor');
+
+// Recording & media pipeline
+const RecordingManager = require('./recording/RecordingManager');
+const MeshPipeManager = require('./mesh/MeshPipeManager');
+const ViewerTracker = require('./services/ViewerTracker');
+const ThumbnailManager = require('./thumbnails/ThumbnailManager');
+const HlsMuxer = require('./hls/HlsMuxer');
 
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
@@ -336,6 +344,70 @@ class Application {
       qoeCollector: this.dependencies.qoeCollector,
     });
 
+    // Call manager — voice call lifecycle (ring, accept, hangup)
+    this.dependencies.callManager = new CallManager({
+      roomManager: this.dependencies.roomManager,
+      transportManager: this.dependencies.transportManager,
+      webhookDispatcher: this.dependencies.webhookDispatcher,
+    });
+
+    // MeshPipeManager — cross-node producer fan-out for multi-pod streaming
+    this.dependencies.meshPipeManager = new MeshPipeManager({
+      nodeId: this.config.nodeId,
+      router: this.dependencies.router,
+      transportManager: this.dependencies.transportManager,
+      redisMesh: this.useDistributedCore ? this.dependencies._channelRedis : this.dependencies.redisMesh,
+      coordination: this.dependencies.coordination || null,
+      announcedIp: this.config.mediasoupAnnouncedIp,
+    });
+
+    // ViewerTracker — concurrent viewer counts per channel
+    const viewerRedis = this.useDistributedCore
+      ? this.dependencies._channelRedis
+      : this.dependencies.redisMesh;
+    this.dependencies.viewerTracker = new ViewerTracker({
+      redis: viewerRedis,
+      transportManager: this.dependencies.transportManager,
+    });
+
+    // RecordingManager — auto-record streams to disk/S3
+    const recordingEnabled = (process.env.RECORDING_ENABLED || 'true') !== 'false';
+    if (recordingEnabled) {
+      this.dependencies.recordingManager = new RecordingManager({
+        router: this.dependencies.router,
+        transportManager: this.dependencies.transportManager,
+        channelStore: this.dependencies.channelStore,
+        roomManager: this.dependencies.roomManager,
+        meshPipeManager: this.dependencies.meshPipeManager,
+        webhookDispatcher: this.dependencies.webhookDispatcher,
+        coordination: this.dependencies.coordination || null,
+        outputDir: process.env.RECORDING_DIR || '/tmp/recordings',
+      });
+      this.dependencies.recordingManager.startTickLoop(3000);
+    }
+
+    // ThumbnailManager — periodic JPEG snapshots per channel for dashboard previews
+    this.dependencies.thumbnailManager = new ThumbnailManager({
+      router: this.dependencies.router,
+      transportManager: this.dependencies.transportManager,
+      channelStore: this.dependencies.channelStore,
+      roomManager: this.dependencies.roomManager,
+      meshPipeManager: this.dependencies.meshPipeManager,
+      webhookDispatcher: this.dependencies.webhookDispatcher,
+      outputDir: process.env.THUMBNAIL_DIR || '/tmp/thumbnails',
+    });
+    this.dependencies.thumbnailManager.startTickLoop(5000);
+
+    // HlsMuxer — per-channel LL-HLS pipeline (PlainTransport → FFmpeg → .m3u8)
+    this.dependencies.hlsMuxer = new HlsMuxer({
+      router: this.dependencies.router,
+      transportManager: this.dependencies.transportManager,
+      channelStore: this.dependencies.channelStore,
+      roomManager: this.dependencies.roomManager,
+      meshPipeManager: this.dependencies.meshPipeManager,
+      outputDir: process.env.HLS_DIR || '/tmp/hls',
+    });
+
     console.log('Services initialized');
   }
 
@@ -426,6 +498,11 @@ class Application {
     this.dependencies._clusterAdapter = clusterAdapter;
     this.dependencies.coordination = buildCoordination(this.dependencies);
 
+    // Re-wire meshPipeManager with coordination now that it's available
+    if (this.dependencies.meshPipeManager) {
+      this.dependencies.meshPipeManager.coordination = this.dependencies.coordination;
+    }
+
     console.log('distributed-core cluster initialized');
   }
 
@@ -501,6 +578,11 @@ class Application {
 
         await this.startClusterCoordinator();
       }
+    }
+
+    // Start mesh pipe manager for cross-node fan-out
+    if (this.dependencies.meshPipeManager) {
+      this.dependencies.meshPipeManager.start();
     }
 
     // Start QoE collector and stream health monitor now that transports are ready
@@ -614,6 +696,8 @@ class Application {
     if (this.dependencies.streamHealthMonitor) this.dependencies.streamHealthMonitor.stop();
     if (this.dependencies.qoeCollector) this.dependencies.qoeCollector.stop();
     if (this.dependencies.webhookDispatcher) this.dependencies.webhookDispatcher.stop();
+    if (this.dependencies.meshPipeManager) this.dependencies.meshPipeManager.stop();
+    if (this.dependencies.recordingManager) await this.dependencies.recordingManager.stopAll();
 
     // Stop distributed-core cluster (graceful leave)
     if (this.dependencies.clusterAdapter) {

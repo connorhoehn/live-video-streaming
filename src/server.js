@@ -43,10 +43,8 @@ process.on('uncaughtException', async (error) => {
   process.exit(1);
 });
 
-process.on('unhandledRejection', async (reason, promise) => {
-  log.error({ reason, promise }, 'Unhandled rejection');
-  await app.shutdown();
-  process.exit(1);
+process.on('unhandledRejection', (reason, promise) => {
+  log.error({ reason: reason instanceof Error ? reason.message : reason, stack: reason?.stack }, 'Unhandled rejection');
 });
 
 // Start the application

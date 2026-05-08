@@ -6,7 +6,7 @@ import react from '@vitejs/plugin-react';
 // gets copied into the Docker image under /app/public/ui.
 export default defineConfig({
   server: {
-    port: 5173,
+    port: 5199,
     strictPort: true,
     proxy: {
       '/api':   { target: 'http://localhost:3901', changeOrigin: true, ws: true },

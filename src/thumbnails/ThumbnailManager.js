@@ -172,6 +172,11 @@ class ThumbnailManager {
           }
         });
 
+        // Request keyframe after FFmpeg has time to bind UDP port.
+        setTimeout(() => {
+          try { consumer.requestKeyFrame(); } catch (_) {}
+        }, 500);
+
         const session = {
           transport, consumer, ffmpegProc,
           path: outPath, intervalSeconds,

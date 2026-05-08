@@ -412,6 +412,19 @@ class HlsMuxer {
           }
         });
 
+        // Request keyframes after a short delay to ensure FFmpeg has bound
+        // its UDP ports. The consumer starts immediately (paused: false) so
+        // mediasoup sends a PLI on creation, but FFmpeg may not be listening
+        // yet. Fire additional PLIs to guarantee decoder start.
+        if (videoConsumer) {
+          setTimeout(() => {
+            try { videoConsumer.requestKeyFrame(); } catch (_) {}
+          }, 500);
+          setTimeout(() => {
+            try { videoConsumer.requestKeyFrame(); } catch (_) {}
+          }, 1500);
+        }
+
         // Optional in-band ID3 injection (hub#148) — operator opts in via
         // HLS_INBAND_METADATA_ENABLED. Watcher attaches per-channel and runs
         // a post-segment ffmpeg remux when entries are pending in the queue.

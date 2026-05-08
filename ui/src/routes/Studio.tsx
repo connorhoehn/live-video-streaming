@@ -45,14 +45,18 @@ export function Studio() {
         }));
         setChannels(opts);
         setPlaceholder(opts.length ? 'Search channels…' : '(no channels — create one in Channels tab)');
-        // Pre-select most-recent if available
         if (!retry) {
-          const recent = (() => {
-            try { return JSON.parse(localStorage.getItem('admin-channel-recent') || '[]') as string[]; }
-            catch { return []; }
-          })();
-          const auto = recent.find((arn: string) => opts.some(c => c.arn === arn));
-          if (auto) setSelectedArn(auto);
+          const urlArn = new URLSearchParams(window.location.search).get('arn');
+          if (urlArn && opts.some(c => c.arn === urlArn)) {
+            setSelectedArn(urlArn);
+          } else {
+            const recent = (() => {
+              try { return JSON.parse(localStorage.getItem('admin-channel-recent') || '[]') as string[]; }
+              catch { return []; }
+            })();
+            const auto = recent.find((arn: string) => opts.some(c => c.arn === arn));
+            if (auto) setSelectedArn(auto);
+          }
         }
       } catch (e) {
         const err = e as { status?: number; message: string };

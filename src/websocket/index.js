@@ -1,6 +1,7 @@
 const socketIo = require('socket.io');
 const roomEvents = require('./events/roomEvents');
 const webrtcEvents = require('./events/webrtcEvents');
+const callEvents = require('./events/callEvents');
 const { makeHttpRequest } = require('../utils/http');
 
 class WebSocketHandler {
@@ -67,6 +68,15 @@ class WebSocketHandler {
       // Register all event handlers
       this.registerEventHandlers(socket, roomEventHandlers);
       this.registerEventHandlers(socket, webrtcEventHandlers);
+
+      // Register call events
+      const callEventHandlers = callEvents(
+        this.dependencies.callManager,
+        this.transportManager,
+        this.roomManager,
+        this.dependencies
+      );
+      this.registerEventHandlers(socket, callEventHandlers);
 
       // Handle disconnection
       socket.on('disconnect', () => {

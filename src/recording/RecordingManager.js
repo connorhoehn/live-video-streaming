@@ -300,6 +300,13 @@ class RecordingManager {
           if (s) log.debug({ arn, output: s.split('\n').pop() }, 'ffmpeg output');
         });
 
+        // Request keyframe after FFmpeg has time to bind UDP ports.
+        if (videoConsumer) {
+          setTimeout(() => {
+            try { videoConsumer.requestKeyFrame(); } catch (_) {}
+          }, 500);
+        }
+
         const session = {
           recordingId, segDir, sdpPath, startedAt,
           transports, consumers, ffmpegProc, config: cfg,
