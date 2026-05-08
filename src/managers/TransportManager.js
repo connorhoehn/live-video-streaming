@@ -52,6 +52,11 @@ function _attachWebRtcMetrics(transport) {
     log.debug({ transportId: transport.id, iceState: state }, 'ICE state change');
     if (state === 'disconnected' || state === 'failed') {
       log.warn({ transportId: transport.id, iceState: state }, 'ICE connectivity lost');
+      // Auto-close: when ICE fails (tab closed, network loss), tear down the
+      // transport so producers/consumers don't linger as orphans.
+      if (state === 'failed') {
+        try { transport.close(); } catch (_) {}
+      }
     }
     if (state === 'connected' || state === 'completed') {
       onTupleChange(transport.iceSelectedTuple);

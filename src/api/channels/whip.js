@@ -134,6 +134,42 @@ module.exports = (deps) => {
 
     const answerSdp = buildAnswer({ transport: tInfo, producers, parsedOffer: parsed });
 
+    // Session cleanup on transport close (tab close, ICE failure, network loss)
+    const cleanupWhipSession = () => {
+      log.info({ arn, transportId: tInfo.id, participantId }, 'WHIP session cleanup triggered');
+      for (const p of producers) {
+        try { if (!p.closed) p.close(); } catch (_) {}
+      }
+      deps.roomManager.leaveRoom(arn, participantId).catch(() => {});
+      if (deps.transportManager) {
+        deps.transportManager.transports.delete(tInfo.id);
+      }
+      if (deps.coordination) {
+        deps.coordination.releaseChannel(arn).catch(() => {});
+      }
+    };
+
+    if (tInfo.transport && tInfo.transport.observer) {
+      tInfo.transport.observer.on('dtlsstatechange', (state) => {
+        if (state === 'closed' || state === 'failed') {
+          log.info({ arn, transportId: tInfo.id, dtlsState: state }, 'WHIP transport closed/failed');
+          cleanupWhipSession();
+        }
+      });
+    }
+
+    // Watchdog: cleanup if transport stuck in 'connecting' for >60s
+    const whipWatchdog = setTimeout(() => {
+      if (tInfo.transport && tInfo.transport.dtlsState === 'connecting') {
+        log.warn({ arn, transportId: tInfo.id }, 'WHIP transport stuck in connecting, cleaning up');
+        try { tInfo.transport.close(); } catch (_) {}
+        cleanupWhipSession();
+      }
+    }, 60000);
+    if (tInfo.transport && tInfo.transport.observer) {
+      tInfo.transport.observer.once('close', () => clearTimeout(whipWatchdog));
+    }
+
     log.info({ arn, transportId: tInfo.id, producerCount: producers.length }, 'WHIP response sent — 201');
     res.status(201)
       .set('Content-Type', 'application/sdp')

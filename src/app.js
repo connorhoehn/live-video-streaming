@@ -36,6 +36,7 @@ const HlsMuxer = require('./hls/HlsMuxer');
 
 // Diagnostics
 const { startTransportHealthLog, stopTransportHealthLog } = require('./diagnostics/transportHealthLog');
+const { startTransportReaper, stopTransportReaper } = require('./diagnostics/transportReaper');
 
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
@@ -613,6 +614,12 @@ class Application {
       roomManager: this.dependencies.roomManager,
       meshPipeManager: this.dependencies.meshPipeManager,
     });
+
+    // Background reaper — cleans stuck transports and empty rooms every 30s
+    startTransportReaper({
+      transportManager: this.dependencies.transportManager,
+      roomManager: this.dependencies.roomManager,
+    });
   }
 
   async startClusterCoordinator() {
@@ -713,8 +720,9 @@ class Application {
   async shutdown() {
     console.log('Shutting down application...');
 
-    // Stop transport health logger
+    // Stop transport health logger and reaper
     stopTransportHealthLog();
+    stopTransportReaper();
 
     // Stop cluster event stream
     if (this.dependencies.clusterEventStream) this.dependencies.clusterEventStream.stop();
