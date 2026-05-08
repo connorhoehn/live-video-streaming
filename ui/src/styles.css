@@ -45,8 +45,6 @@ a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 code { font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 0.85em; }
 
-/* Layout shell now uses Tailwind classes in App.tsx */
-
 h1 { margin: 0 0 1rem; }
 h2 { margin: 1.5rem 0 0.75rem; }
 
@@ -247,9 +245,7 @@ html[data-theme="light"] .btn.danger:hover:not(:disabled) { background: #ffeceb;
 html[data-theme="light"] .errors { background: #ffeceb; border-color: #ffb3ad; color: #82071e; }
 .muted { color: var(--muted); font-size: 12px; }
 
-/* Toast + confirm modal now provided by @connorhoehn/ui-components */
-
-/* Legacy/dashboard helpers */
+/* Form helpers */
 .form-row { display: flex; gap: 1rem; align-items: flex-end; margin-bottom: 1rem; flex-wrap: wrap; }
 .form-row label { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.85em; color: var(--muted); }
 select, input {
@@ -259,30 +255,15 @@ select, input {
   border: 1px solid var(--border);
   border-radius: 4px;
 }
-.error {
-  padding: 0.75rem 1rem;
-  background: #3b0f10;
-  color: #ffb4b4;
-  border-left: 3px solid #dc2626;
-  border-radius: 4px;
-  margin: 1rem 0;
-}
 .empty { color: var(--muted); padding: 3rem; text-align: center; }
 
 @media (max-width: 700px) {
-  main { padding: 10px; }
-  .topnav { flex-wrap: wrap; gap: 8px; padding: 8px 12px; }
   .top-bar { flex-direction: column; gap: 8px; }
   .top-bar .primary-go { width: 100%; }
   .preview-wrap video { max-height: 50vh; }
 }
 
-/* Watch route — migrated to Tailwind in Wave 5 (Watch.tsx, HlsWatch.tsx, VideoPlayer, StatsCard, DebugLog). */
-
-/* ============================================================================
-   Dashboard (ported from public/admin/index.html)
-   ============================================================================ */
-/* .dash-tabs — migrated to Tailwind in Wave 5 (Dashboard.tsx). */
+/* Dashboard */
 
 .dash-toolbar {
   display: flex; gap: 8px; margin-bottom: 12px; align-items: center; flex-wrap: wrap;
@@ -351,7 +332,6 @@ table.channels-table tbody tr.optimistic { opacity: 0.55; }
 
 .dash iframe { width: 100%; height: 80vh; border: 1px solid var(--border); border-radius: 6px; background: #fff; }
 
-/* Dashboard channel modal — migrated to Tailwind + Modal component in Wave 5 (ChannelModal.tsx). */
 .error-text { color: var(--red); font-size: 12px; min-height: 14px; }
 
 .kbd {
@@ -368,4 +348,3 @@ table.channels-table tbody tr.optimistic { opacity: 0.55; }
   border: 1px solid var(--border); border-radius: 4px; font-size: 12px;
   font-family: ui-monospace, "SF Mono", Menlo, monospace; color: var(--muted);
 }
-/* .watch-log-ts — migrated to Tailwind in Wave 5 */
