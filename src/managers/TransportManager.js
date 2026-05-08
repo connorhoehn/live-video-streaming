@@ -1,4 +1,4 @@
-const log = require('../log').child({ subsystem: 'transport-manager' });
+const log = require('../log').child({ subsystem: 'transport' });
 /**
  * Enhanced Transport Manager - Handles WebRTC and Pipe transports
  * Integrated from sample_cluster architecture
@@ -22,8 +22,12 @@ function _attachWebRtcMetrics(transport) {
     try { metrics.observeDtlsHandshake(result, dur); } catch (_) {}
   };
   transport.on('dtlsstatechange', (state) => {
+    log.debug({ transportId: transport.id, dtlsState: state }, 'DTLS state change');
     if (state === 'connected') resolve('success');
-    else if (state === 'failed') resolve('error');
+    else if (state === 'failed') {
+      log.warn({ transportId: transport.id, dtlsState: state }, 'DTLS handshake failed');
+      resolve('error');
+    }
     else if (state === 'closed' && !settled) resolve('timeout');
   });
   // Mediasoup observer fires close for the transport lifecycle itself —
@@ -45,6 +49,10 @@ function _attachWebRtcMetrics(transport) {
   transport.on('iceselectedtuplechange', onTupleChange);
   // On first ICE-connected, the tuple is attached to the transport.
   transport.on('icestatechange', (state) => {
+    log.debug({ transportId: transport.id, iceState: state }, 'ICE state change');
+    if (state === 'disconnected' || state === 'failed') {
+      log.warn({ transportId: transport.id, iceState: state }, 'ICE connectivity lost');
+    }
     if (state === 'connected' || state === 'completed') {
       onTupleChange(transport.iceSelectedTuple);
     }
@@ -114,7 +122,7 @@ class TransportManager extends EventEmitter {
         try {
           await transport.setMaxIncomingBitrate(this.config.maxIncomingBitrate);
         } catch (error) {
-          log.warn(`⚠️  Failed to set maxIncomingBitrate: ${error.message}`);
+          log.warn({ err: error, transportId: transport.id }, 'failed to set maxIncomingBitrate');
         }
       }
 
@@ -127,7 +135,7 @@ class TransportManager extends EventEmitter {
       });
       _attachWebRtcMetrics(transport);
 
-      log.info(`🚛 Producer transport created: ${transport.id}`);
+      log.info({ transportId: transport.id, type: 'producer', roomId: options.roomId, participantId: options.participantId }, 'WebRTC transport created');
       this.emit('transportCreated', {
         transportId: transport.id,
         type: 'producer',
@@ -144,7 +152,7 @@ class TransportManager extends EventEmitter {
         transport
       };
     } catch (error) {
-      log.error('❌ Failed to create producer transport:', error);
+      log.error({ err: error }, 'failed to create producer transport');
       throw error;
     }
   }
@@ -174,7 +182,7 @@ class TransportManager extends EventEmitter {
         try {
           await transport.setMaxIncomingBitrate(this.config.maxIncomingBitrate);
         } catch (error) {
-          log.warn(`⚠️  Failed to set maxIncomingBitrate: ${error.message}`);
+          log.warn({ err: error, transportId: transport.id }, 'failed to set maxIncomingBitrate');
         }
       }
 
@@ -187,7 +195,7 @@ class TransportManager extends EventEmitter {
       });
       _attachWebRtcMetrics(transport);
 
-      log.info(`🚛 Consumer transport created: ${transport.id}`);
+      log.info({ transportId: transport.id, type: 'consumer', roomId: options.roomId, participantId: options.participantId }, 'WebRTC transport created');
       this.emit('transportCreated', {
         transportId: transport.id,
         type: 'consumer',
@@ -204,7 +212,7 @@ class TransportManager extends EventEmitter {
         transport
       };
     } catch (error) {
-      log.error('❌ Failed to create consumer transport:', error);
+      log.error({ err: error }, 'failed to create consumer transport');
       throw error;
     }
   }
@@ -222,13 +230,7 @@ class TransportManager extends EventEmitter {
         throw new Error(`Invalid router provided to createPipeTransport. Router must be a Mediasoup Router instance.`);
       }
       
-      // Debug: Check router methods to ensure it's a proper Mediasoup router
-      log.info(`🔍 [DEBUG] Creating pipe transport with router ${router.id}`);
-      log.info(`🔍 [DEBUG] Router has required methods:`, {
-        createPipeTransport: typeof router.createPipeTransport === 'function',
-        getProducers: typeof router.getProducers === 'function',
-        canConsume: typeof router.canConsume === 'function'
-      });
+      log.debug({ routerId: router.id }, 'creating pipe transport');
       
       // Create pipe transport using proper Mediasoup v3 API
       const listenInfo = {
@@ -260,7 +262,7 @@ class TransportManager extends EventEmitter {
         destinationNode: options.destinationNode
       });
 
-      log.info(`🔗 Pipe transport created: ${transport.id} for router ${router.id}`);
+      log.info({ transportId: transport.id, sourceNode: options.sourceNode, destNode: options.destinationNode, routerId: router.id }, 'pipe transport created');
       this.emit('pipeTransportCreated', {
         transportId: transport.id,
         sourceNode: options.sourceNode,
@@ -275,7 +277,7 @@ class TransportManager extends EventEmitter {
         transport
       };
     } catch (error) {
-      log.error('❌ Failed to create pipe transport:', error);
+      log.error({ err: error }, 'failed to create pipe transport');
       throw error;
     }
   }
@@ -291,11 +293,11 @@ class TransportManager extends EventEmitter {
 
     try {
       await transportInfo.transport.connect({ dtlsParameters });
-      log.info(`🔗 Transport connected: ${transportId}`);
+      log.info({ transportId, dtlsRole: dtlsParameters.role }, 'transport connected');
       this.emit('transportConnected', { transportId, type: transportInfo.type });
       return { success: true };
     } catch (error) {
-      log.error(`❌ Failed to connect transport ${transportId}:`, error);
+      log.error({ err: error, transportId }, 'failed to connect transport');
       throw error;
     }
   }
@@ -311,11 +313,11 @@ class TransportManager extends EventEmitter {
 
     try {
       await transportInfo.transport.connect(connectOptions);
-      log.info(`🔗 Pipe transport connected: ${transportId}`);
+      log.info({ transportId }, 'pipe transport connected');
       this.emit('pipeTransportConnected', { transportId });
       return { success: true };
     } catch (error) {
-      log.error(`❌ Failed to connect pipe transport ${transportId}:`, error);
+      log.error({ err: error, transportId }, 'failed to connect pipe transport');
       throw error;
     }
   }
@@ -345,7 +347,19 @@ class TransportManager extends EventEmitter {
       }
       transportInfo.transport.appData.producers.set(producer.id, producer);
       
-      log.info(`📤 Producer created: ${producer.id} on transport ${transportId}`);
+      const codecName = (producer.rtpParameters && producer.rtpParameters.codecs && producer.rtpParameters.codecs[0])
+        ? producer.rtpParameters.codecs[0].mimeType
+        : null;
+      log.info({ producerId: producer.id, kind: producer.kind, transportId, codec: codecName }, 'producer created');
+
+      // Log when producer closes
+      producer.on('transportclose', () => {
+        log.warn({ producerId: producer.id, kind: producer.kind, reason: 'transport-closed' }, 'producer closed');
+      });
+      producer.observer.on('close', () => {
+        log.info({ producerId: producer.id, kind: producer.kind }, 'producer closed');
+      });
+
       this.emit('producerCreated', {
         producerId: producer.id,
         transportId,
@@ -360,7 +374,7 @@ class TransportManager extends EventEmitter {
         producer
       };
     } catch (error) {
-      log.error(`❌ Failed to create producer on transport ${transportId}:`, error);
+      log.error({ err: error, transportId }, 'failed to create producer');
       throw error;
     }
   }
@@ -390,7 +404,16 @@ class TransportManager extends EventEmitter {
       }
       transportInfo.transport.appData.consumers.set(consumer.id, consumer);
       
-      log.info(`📥 Consumer created: ${consumer.id} on transport ${transportId}`);
+      log.info({ consumerId: consumer.id, producerId: consumerOptions.producerId, kind: consumer.kind, transportId }, 'consumer created');
+
+      // Log when consumer closes
+      consumer.on('transportclose', () => {
+        log.warn({ consumerId: consumer.id, kind: consumer.kind, reason: 'transport-closed' }, 'consumer closed');
+      });
+      consumer.on('producerclose', () => {
+        log.info({ consumerId: consumer.id, kind: consumer.kind, reason: 'producer-closed' }, 'consumer closed');
+      });
+
       this.emit('consumerCreated', {
         consumerId: consumer.id,
         transportId,
@@ -409,7 +432,7 @@ class TransportManager extends EventEmitter {
         consumer
       };
     } catch (error) {
-      log.error(`❌ Failed to create consumer on transport ${transportId}:`, error);
+      log.error({ err: error, transportId }, 'failed to create consumer');
       throw error;
     }
   }
@@ -426,7 +449,7 @@ class TransportManager extends EventEmitter {
     try {
       const pipeProducer = await transportInfo.transport.produce(pipeOptions);
       
-      log.info(`🔗 Pipe producer created: ${pipeProducer.id} on transport ${transportId}`);
+      log.info({ producerId: pipeProducer.id, kind: pipeProducer.kind, transportId, originalProducerId: pipeOptions.id }, 'pipe producer created');
       this.emit('pipeProducerCreated', {
         pipeProducerId: pipeProducer.id,
         transportId,
@@ -439,7 +462,7 @@ class TransportManager extends EventEmitter {
         producer: pipeProducer
       };
     } catch (error) {
-      log.error(`❌ Failed to create pipe producer on transport ${transportId}:`, error);
+      log.error({ err: error, transportId }, 'failed to create pipe producer');
       throw error;
     }
   }
@@ -453,31 +476,25 @@ class TransportManager extends EventEmitter {
    * connected to the pipe transport (either locally or piped from another router)
    */
   async createPipeConsumer(transportId, consumerOptions) {
-    log.info(`🔍 [TRANSPORT] Creating pipe consumer:`, {
-      transportId,
-      consumerOptions,
-      optionsType: typeof consumerOptions
-    });
-
     const transportInfo = this.pipeTransports.get(transportId);
     if (!transportInfo) {
-      log.error(`❌ [TRANSPORT] Pipe transport ${transportId} not found.`);
+      log.warn({ transportId }, 'pipe transport not found for consumer creation');
       throw new Error(`Pipe transport ${transportId} not found`);
     }
 
     try {
       const producerId = consumerOptions.producerId || consumerOptions;
-      log.info(`🔍 [TRANSPORT] Creating pipe consumer with producerId: ${producerId}`);
+      log.debug({ transportId, producerId }, 'creating pipe consumer');
 
       // Follow the canonical Mediasoup v3 pattern: transport.consume({ producerId })
       const pipeConsumer = await transportInfo.transport.consume({ producerId });
       
       if (!pipeConsumer) {
-        log.error(`❌ [TRANSPORT] Pipe consumer creation returned undefined for producer ${producerId}`);
+        log.error({ transportId, producerId }, 'pipe consumer creation returned undefined');
         throw new Error(`Failed to create pipe consumer for producer ${producerId}`);
       }
 
-      log.info(`🔗 Pipe consumer created: ${pipeConsumer.id} on transport ${transportId}`);
+      log.info({ consumerId: pipeConsumer.id, producerId, kind: pipeConsumer.kind, transportId }, 'pipe consumer created');
       this.emit('pipeConsumerCreated', {
         pipeConsumerId: pipeConsumer.id,
         transportId,
@@ -492,7 +509,7 @@ class TransportManager extends EventEmitter {
         consumer: pipeConsumer
       };
     } catch (error) {
-      log.error(`❌ Failed to create pipe consumer on transport ${transportId}:`, error);
+      log.error({ err: error, transportId }, 'failed to create pipe consumer');
       throw error;
     }
   }
@@ -511,18 +528,18 @@ class TransportManager extends EventEmitter {
 
     try {
       transportInfo.transport.close();
-      
+
       if (webrtcTransport) {
         this.transports.delete(transportId);
       } else {
         this.pipeTransports.delete(transportId);
       }
 
-      log.info(`🗑️  Transport closed: ${transportId}`);
+      log.info({ transportId, type: transportInfo.type }, 'transport closed');
       this.emit('transportClosed', { transportId, type: transportInfo.type });
       return true;
     } catch (error) {
-      log.error(`❌ Failed to close transport ${transportId}:`, error);
+      log.error({ err: error, transportId }, 'failed to close transport');
       return false;
     }
   }
@@ -588,7 +605,7 @@ class TransportManager extends EventEmitter {
         stats
       };
     } catch (error) {
-      log.error(`❌ Failed to get stats for transport ${transportId}:`, error);
+      log.error({ err: error, transportId }, 'failed to get transport stats');
       return null;
     }
   }
@@ -651,34 +668,34 @@ class TransportManager extends EventEmitter {
    * Clean up all transports
    */
   async cleanup() {
-    log.info(`🧹 Cleaning up ${this.transports.size} WebRTC transports and ${this.pipeTransports.size} pipe transports`);
-    
+    log.info({ webrtcCount: this.transports.size, pipeCount: this.pipeTransports.size }, 'cleaning up all transports');
+
     // Close all WebRTC transports
     for (const [transportId, transport] of this.transports) {
       try {
         transport.close();
         this.emit('transportClosed', { transportId });
       } catch (err) {
-        log.error(`Error closing transport ${transportId}:`, err);
+        log.error({ err, transportId }, 'error closing transport during cleanup');
       }
     }
-    
+
     // Clear the transports map
     this.transports.clear();
-    
+
     // Close all pipe transports
     for (const [transportId, transport] of this.pipeTransports) {
       try {
         transport.close();
       } catch (err) {
-        log.error(`Error closing pipe transport ${transportId}:`, err);
+        log.error({ err, transportId }, 'error closing pipe transport during cleanup');
       }
     }
-    
+
     // Clear the pipe transports map
     this.pipeTransports.clear();
-    
-    log.info('✅ All transports cleaned up');
+
+    log.info('all transports cleaned up');
   }
   
   /**
@@ -723,7 +740,7 @@ class TransportManager extends EventEmitter {
     try {
       return this.router.canConsume({ producerId, rtpCapabilities });
     } catch (error) {
-      log.error(`❌ Router canConsume failed:`, error);
+      log.error({ err: error, transportId, producerId }, 'router canConsume check failed');
       return false;
     }
   }

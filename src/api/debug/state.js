@@ -1,0 +1,187 @@
+/**
+ * GET /api/debug/state — full media pipeline state snapshot.
+ * "One curl to see everything." Read-only, no auth required.
+ */
+
+module.exports = (deps) => async (req, res) => {
+  try {
+    const {
+      transportManager,
+      roomManager,
+      meshPipeManager,
+      hlsMuxer,
+      nodeId: depNodeId,
+    } = deps;
+
+    const nodeId = depNodeId || process.env.NODE_ID || 'unknown';
+
+    // --- Rooms ---
+    const rooms = {};
+    if (roomManager && roomManager.rooms) {
+      for (const [roomId, room] of roomManager.rooms) {
+        const participants = [];
+        for (const [participantId, participant] of room.participants) {
+          const producers = [];
+          if (participant.producers && participant.producers.size > 0) {
+            for (const [producerId, meta] of participant.producers) {
+              // Try to resolve the live mediasoup producer for closed state
+              const live = transportManager && transportManager.getProducer(producerId);
+              producers.push({
+                id: producerId,
+                kind: meta.kind || (live && live.kind) || 'unknown',
+                closed: live ? live.closed : true,
+              });
+            }
+          }
+          participants.push({ id: participantId, producers });
+        }
+        rooms[roomId] = { participants };
+      }
+    }
+
+    // --- Transports ---
+    const webrtcList = [];
+    const pipeList = [];
+    const byState = {};
+    let totalTransports = 0;
+
+    if (transportManager) {
+      // WebRTC transports
+      for (const [id, info] of transportManager.transports) {
+        totalTransports++;
+        const t = info.transport;
+        const dtlsState = t.dtlsState || 'unknown';
+        const iceState = t.iceState || undefined;
+        const state = dtlsState;
+        byState[state] = (byState[state] || 0) + 1;
+        webrtcList.push({
+          id,
+          type: 'webrtc',
+          direction: info.type, // 'producer' or 'consumer' or 'plain-hls'
+          dtlsState,
+          iceState,
+          roomId: info.roomId || null,
+          participantId: info.participantId || null,
+        });
+      }
+
+      // Pipe transports
+      for (const [id, info] of transportManager.pipeTransports) {
+        totalTransports++;
+        const t = info.transport;
+        const tuple = t.tuple;
+        pipeList.push({
+          id,
+          type: 'pipe',
+          direction: null,
+          localIp: tuple ? tuple.localIp : null,
+          localPort: tuple ? tuple.localPort : null,
+          sourceNode: info.sourceNode || null,
+          destinationNode: info.destinationNode || null,
+        });
+      }
+    }
+
+    // --- Producers ---
+    const producerList = [];
+    let producersAlive = 0;
+    let producersClosed = 0;
+
+    if (transportManager) {
+      for (const [transportId, info] of transportManager.transports) {
+        const t = info.transport;
+        if (t.appData && t.appData.producers) {
+          for (const [producerId, producer] of t.appData.producers) {
+            const closed = producer.closed;
+            if (closed) producersClosed++;
+            else producersAlive++;
+            producerList.push({
+              id: producerId,
+              kind: producer.kind,
+              closed,
+              paused: producer.paused,
+              roomId: info.roomId || null,
+              transportId,
+            });
+          }
+        }
+      }
+    }
+
+    // --- Consumers ---
+    let consumersTotal = 0;
+    let consumersAlive = 0;
+    let consumersPaused = 0;
+    let consumersClosed = 0;
+
+    if (transportManager) {
+      for (const [transportId, info] of transportManager.transports) {
+        const t = info.transport;
+        if (t.appData && t.appData.consumers) {
+          for (const [consumerId, consumer] of t.appData.consumers) {
+            consumersTotal++;
+            if (consumer.closed) consumersClosed++;
+            else if (consumer.paused || consumer.producerPaused) consumersPaused++;
+            else consumersAlive++;
+          }
+        }
+      }
+    }
+
+    // --- Mesh ---
+    const mesh = { pipes: {}, pipedProducers: [] };
+    if (meshPipeManager) {
+      for (const [remoteId, pipe] of meshPipeManager.pipes) {
+        mesh.pipes[remoteId] = {
+          transportId: pipe.localTransportId,
+          failures: pipe.failures || 0,
+        };
+      }
+      for (const [id, info] of meshPipeManager.pipedProducers) {
+        mesh.pipedProducers.push({
+          id,
+          kind: info.kind,
+          roomId: info.roomId,
+          sourceNode: info.sourceNodeId,
+          originalProducerId: info.originalProducerId,
+        });
+      }
+    }
+
+    // --- HLS ---
+    const hls = { activeSessions: [] };
+    if (hlsMuxer && hlsMuxer.sessions) {
+      for (const arn of hlsMuxer.sessions.keys()) {
+        hls.activeSessions.push(arn);
+      }
+    }
+
+    res.json({
+      nodeId,
+      uptime: Math.round(process.uptime()),
+      rooms,
+      transports: {
+        total: totalTransports,
+        byState,
+        webrtc: webrtcList,
+        pipe: pipeList,
+      },
+      producers: {
+        total: producerList.length,
+        alive: producersAlive,
+        closed: producersClosed,
+        list: producerList,
+      },
+      consumers: {
+        total: consumersTotal,
+        alive: consumersAlive,
+        paused: consumersPaused,
+        closed: consumersClosed,
+      },
+      mesh,
+      hls,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};

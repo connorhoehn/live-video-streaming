@@ -34,6 +34,9 @@ const meshHandshake = require('../../api/mesh/handshake');
 const meshProduce = require('../../api/mesh/produce');
 const meshReset = require('../../api/mesh/reset');
 
+// Debug state snapshot
+const debugState = require('../../api/debug/state');
+
 // Import signaling API handler
 const signalingApi = require('./signaling');
 
@@ -324,6 +327,9 @@ module.exports = (dependencies) => {
       self: true
     }]);
   });
+
+  // Full pipeline state snapshot (one curl to see everything)
+  router.get('/debug/state', debugState(dependencies));
 
   // Diagnostic: dump live transport/consumer/producer state (hub#1040)
   router.get('/diag', async (req, res) => {

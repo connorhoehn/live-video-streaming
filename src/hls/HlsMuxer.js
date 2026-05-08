@@ -158,6 +158,7 @@ function pickFreeUdpPortRange(count) {
 
 function findProducersForChannel({ roomManager, meshPipeManager, transportManager }, arn) {
   const out = { video: null, audio: null };
+  const skipped = [];
   const room = roomManager.getRoom(arn);
   if (room) {
     for (const part of room.participants.values()) {
@@ -165,11 +166,19 @@ function findProducersForChannel({ roomManager, meshPipeManager, transportManage
         if (out.video && out.audio) break;
         if (p.kind === 'video' && !out.video) {
           const live = transportManager && transportManager.getProducer(p.id);
-          if (live && !live.closed) out.video = p.id;
+          if (live && !live.closed) {
+            out.video = p.id;
+          } else {
+            skipped.push({ id: p.id, kind: p.kind, reason: live ? 'closed' : 'not-in-transport-manager' });
+          }
         }
         if (p.kind === 'audio' && !out.audio) {
           const live = transportManager && transportManager.getProducer(p.id);
-          if (live && !live.closed) out.audio = p.id;
+          if (live && !live.closed) {
+            out.audio = p.id;
+          } else {
+            skipped.push({ id: p.id, kind: p.kind, reason: live ? 'closed' : 'not-in-transport-manager' });
+          }
         }
       }
     }
@@ -180,6 +189,10 @@ function findProducersForChannel({ roomManager, meshPipeManager, transportManage
       if (info.kind === 'video' && !out.video) out.video = id;
       if (info.kind === 'audio' && !out.audio) out.audio = id;
     }
+  }
+  log.info({ arn, videoProducerId: out.video || null, audioProducerId: out.audio || null, skippedCount: skipped.length }, 'HLS findProducersForChannel result');
+  if (skipped.length > 0) {
+    log.warn({ arn, skipped }, 'HLS producers skipped as dead');
   }
   return out;
 }
@@ -249,12 +262,28 @@ class HlsMuxer {
   async ensureChannel(arn) {
     if (this.isRunning(arn)) {
       const s = this.sessions.get(arn);
+      const consumerStates = s.consumers.map(c => ({
+        id: c.id,
+        kind: c.kind,
+        closed: c.closed,
+        producerPaused: c.producerPaused
+      }));
       const allDead = s.consumers.every(c => c.closed || c.producerPaused);
-      if (!allDead) return s.dir;
-      log.info({ arn }, 'HLS consumers dead, restarting session');
+      if (!allDead) {
+        log.info({ arn }, 'HLS ensureChannel — session already running');
+        return s.dir;
+      }
+      log.warn({ arn, consumerStates }, 'HLS dead consumers detected, restarting session');
       await this.stop(arn);
+    } else if (this.sessions.has(arn)) {
+      log.info({ arn }, 'HLS ensureChannel — session exists but not running, will recreate');
+    } else {
+      log.info({ arn }, 'HLS ensureChannel — no existing session, creating new');
     }
-    if (this.pending.has(arn)) return this.pending.get(arn);
+    if (this.pending.has(arn)) {
+      log.info({ arn }, 'HLS ensureChannel — creation already pending, deduplicating');
+      return this.pending.get(arn);
+    }
 
     const promise = (async () => {
       const producers = findProducersForChannel(this, arn);
@@ -279,6 +308,7 @@ class HlsMuxer {
             rtcpMux: true,
             comedia: false
           });
+          log.info({ arn, transportId: t.id, kind: 'video' }, 'HLS PlainTransport created');
           videoPort = await pickFreeUdpPortRange(1);
           await t.connect({ ip: '127.0.0.1', port: videoPort });
           const c = await t.consume({
@@ -286,6 +316,7 @@ class HlsMuxer {
             rtpCapabilities: this.router.rtpCapabilities,
             paused: false
           });
+          log.info({ arn, consumerId: c.id, producerId: producers.video, kind: 'video', transportId: t.id }, 'HLS consumer created');
           this.transportManager.transports.set(t.id, {
             transport: t, type: 'plain-hls', createdAt: new Date(), roomId: arn
           });
@@ -299,6 +330,7 @@ class HlsMuxer {
             rtcpMux: true,
             comedia: false
           });
+          log.info({ arn, transportId: t.id, kind: 'audio' }, 'HLS PlainTransport created');
           audioPort = await pickFreeUdpPortRange(1);
           await t.connect({ ip: '127.0.0.1', port: audioPort });
           const c = await t.consume({
@@ -306,6 +338,7 @@ class HlsMuxer {
             rtpCapabilities: this.router.rtpCapabilities,
             paused: false
           });
+          log.info({ arn, consumerId: c.id, producerId: producers.audio, kind: 'audio', transportId: t.id }, 'HLS consumer created');
           this.transportManager.transports.set(t.id, {
             transport: t, type: 'plain-hls', createdAt: new Date(), roomId: arn
           });
@@ -412,12 +445,36 @@ class HlsMuxer {
           );
         }
         const ffmpegProc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+        log.info({ arn, pid: ffmpegProc.pid, outputDir: dir, codecArgs: ffmpegArgs.slice(0, 12).join(' ') }, 'HLS ffmpeg spawned');
+        let stderrFirstLine = true;
         ffmpegProc.stderr.on('data', d => {
           const s = d.toString().trim();
-          if (s) log.debug({ arn, output: s.split('\n').pop() }, 'ffmpeg output');
+          if (!s) return;
+          const lastLine = s.split('\n').pop();
+          // Log first stderr line at info level for visibility, subsequent at debug
+          if (stderrFirstLine) {
+            log.info({ arn, pid: ffmpegProc.pid, output: lastLine }, 'HLS ffmpeg first stderr');
+            stderrFirstLine = false;
+          } else {
+            log.debug({ arn, output: lastLine }, 'ffmpeg output');
+          }
+          // Detect segment file writes from ffmpeg output
+          if (lastLine.includes('.ts') || lastLine.includes('.m4s')) {
+            const segMatch = lastLine.match(/(seg_\d+\.\w+|[a-z0-9]+_\d+\.\w+)/);
+            if (segMatch) {
+              log.info({ arn, segment: segMatch[1] }, 'HLS segment written');
+            }
+          }
+          // Surface error-level lines from ffmpeg
+          if (/error|failed|unable/i.test(lastLine) && !/hide_banner/.test(lastLine)) {
+            log.warn({ arn, pid: ffmpegProc.pid, ffmpegError: lastLine }, 'HLS ffmpeg error output');
+          }
         });
         ffmpegProc.on('exit', (code, sig) => {
-          log.info({ arn, code, signal: sig }, 'ffmpeg exited');
+          log.info({ arn, pid: ffmpegProc.pid, code, signal: sig }, 'HLS ffmpeg exited');
+          if (code !== 0 && code !== null) {
+            log.error({ arn, pid: ffmpegProc.pid, exitCode: code, signal: sig }, 'HLS ffmpeg exited with error');
+          }
           // Auto-cleanup if not already stopped.
           const s = this.sessions.get(arn);
           if (s && s.ffmpegProc === ffmpegProc) {
@@ -466,6 +523,9 @@ class HlsMuxer {
         return dir;
       } catch (err) {
         // Best-effort cleanup on partial init failure.
+        const consumerIds = consumers.map(c => c.id);
+        const transportIds = transports.map(t => t.id);
+        log.error({ arn, err: err.message, stack: err.stack, consumerIds, transportIds }, 'HLS session creation failed, cleaning up');
         for (const c of consumers) { try { c.close(); } catch (_) {} }
         for (const t of transports) {
           try { this.transportManager.transports.delete(t.id); } catch (_) {}
@@ -498,6 +558,9 @@ class HlsMuxer {
   async stop(arn) {
     const s = this.sessions.get(arn);
     if (!s) return false;
+    const consumerIds = s.consumers.map(c => c.id);
+    const transportIds = s.transports.map(t => t.id);
+    log.info({ arn, consumerIds, transportIds, pid: s.ffmpegProc && s.ffmpegProc.pid }, 'HLS stop called — tearing down session');
     if (s.ffmpegProc && !s.ffmpegProc.killed) {
       try { s.ffmpegProc.kill('SIGTERM'); } catch (_) {}
     }

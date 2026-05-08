@@ -40,6 +40,7 @@ module.exports = (deps) => {
   // the WHEP session would die seconds later. 503 + Retry-After bumps the
   // client to whichever pod replaces this one in the StatefulSet.
   if (lifecycle.isDraining()) {
+    log.warn('WHEP request rejected — pod draining');
     return res.status(503)
       .set('Retry-After', '5')
       .type('application/json')
@@ -47,8 +48,13 @@ module.exports = (deps) => {
   }
   try {
     const arn = decodeURIComponent(req.params.arn);
+    const clientIp = req.headers['x-forwarded-for'] || req.socket?.remoteAddress;
+    log.info({ arn, clientIp }, 'WHEP request received');
     const ch = await deps.channelStore.get(arn);
-    if (!ch) return res.status(404).type('text/plain').send('channel not found');
+    if (!ch) {
+      log.warn({ arn }, 'WHEP channel not found');
+      return res.status(404).type('text/plain').send('channel not found');
+    }
 
     // Phase 2: If distributed-core is active, redirect to owner if channel is on another node
     if (deps.clusterAdapter) {
@@ -65,29 +71,38 @@ module.exports = (deps) => {
 
     const sdp = req.body;
     if (typeof sdp !== 'string' || !sdp.includes('v=0')) {
+      log.warn({ arn }, 'WHEP invalid SDP body');
       return res.status(415).type('text/plain').send('expected application/sdp body');
     }
 
     const { parsed, dtlsParameters } = parseOffer(sdp);
 
+    const participantId = `whep-${Date.now()}`;
     const tInfo = await deps.transportManager.createConsumerTransport({
-      roomId: arn, participantId: `whep-${Date.now()}`
+      roomId: arn, participantId
     });
+    log.info({ arn, transportId: tInfo.id, participantId }, 'WHEP transport created');
     await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
+    log.info({ arn, transportId: tInfo.id }, 'WHEP DTLS connect success');
 
     // For each m-line in the offer, find a matching producer and consume.
     const consumers = [];
     const producerSurrogates = []; // shape buildAnswer expects
+    const room = deps.roomManager.getRoom(arn);
+    const roomParticipantCount = room ? room.participants.size : 0;
     for (const m of parsed.media) {
       if (m.type !== 'audio' && m.type !== 'video') continue;
       const producerId = findProducerOfKind(deps, arn, m.type);
       if (!producerId) {
+        log.info({ arn, transportId: tInfo.id, kind: m.type, roomParticipantCount }, 'WHEP producer lookup — none available');
         producerSurrogates.push(null);
         continue;
       }
+      log.info({ arn, transportId: tInfo.id, producerId, kind: m.type, roomParticipantCount }, 'WHEP producer found');
       if (!deps.transportManager.canConsume(tInfo.id, {
         producerId, rtpCapabilities: deps.router.rtpCapabilities
       })) {
+        log.warn({ arn, transportId: tInfo.id, producerId, kind: m.type }, 'WHEP canConsume returned false');
         producerSurrogates.push(null);
         continue;
       }
@@ -96,6 +111,7 @@ module.exports = (deps) => {
         rtpCapabilities: deps.router.rtpCapabilities,
         paused: false
       });
+      log.info({ arn, transportId: tInfo.id, consumerId: c.consumer.id, producerId, kind: m.type }, 'WHEP consumer created');
       consumers.push(c.consumer);
       // Use the offer's mid so Chrome maps RTP to the correct transceiver.
       // mediasoup's consumer.rtpParameters.mid is an internal value that won't
@@ -113,6 +129,7 @@ module.exports = (deps) => {
     }
 
     if (consumers.length === 0) {
+      log.warn({ arn, transportId: tInfo.id }, 'WHEP no producers available — returning 409');
       return res.status(409).type('text/plain').send('no producers available in channel');
     }
 
@@ -138,13 +155,15 @@ module.exports = (deps) => {
 
     // Session cleanup on transport disconnect/timeout (hub#1033)
     const cleanupSession = () => {
-      log.info({ arn, transportId: tInfo.id }, 'WHEP session cleanup triggered');
+      const consumerIds = consumers.map(c => c.id);
+      log.info({ arn, transportId: tInfo.id, consumerIds, consumerCount: consumers.length }, 'WHEP session cleanup triggered — closing consumers');
       // Tear down consumers
       for (const c of consumers) {
         try { c.close(); } catch (_) {}
       }
       // Decrement viewer counter
       if (deps.quotaEnforcer) {
+        log.info({ arn, transportId: tInfo.id }, 'WHEP decrementing viewer count');
         deps.quotaEnforcer.decrementViewers(arn).catch(() => {});
       }
       // Remove transport from manager
@@ -185,6 +204,7 @@ module.exports = (deps) => {
     // PLIs to ensure the decoder starts.
     const videoConsumers = consumers.filter(c => c.kind === 'video');
     if (videoConsumers.length) {
+      log.info({ arn, transportId: tInfo.id, videoConsumerCount: videoConsumers.length }, 'WHEP scheduling keyframe requests');
       const requestKeyFrames = () => {
         for (const c of videoConsumers) {
           try { c.requestKeyFrame(); } catch (_) {}
@@ -195,12 +215,13 @@ module.exports = (deps) => {
       setTimeout(requestKeyFrames, 3000);
     }
 
+    log.info({ arn, transportId: tInfo.id, consumerCount: consumers.length }, 'WHEP response sent — 201');
     res.status(201)
       .set('Content-Type', 'application/sdp')
       .set('Location', `/api/channels/${encodeURIComponent(arn)}/whep/${tInfo.id}`)
       .send(answerSdp);
   } catch (err) {
-    log.error({ err: err.message }, 'WHEP failed');
+    log.error({ err: err.message, stack: err.stack }, 'WHEP failed — 500');
     res.status(500).type('text/plain').send(err.message);
   }
   }];

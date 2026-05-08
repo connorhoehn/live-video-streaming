@@ -13,6 +13,7 @@ module.exports = (deps) => {
   // Drain guard: once SIGTERM has fired we stop accepting new publishes so
   // existing recordings can flush. Client should retry against another pod.
   if (lifecycle.isDraining()) {
+    log.warn('WHIP request rejected — pod draining');
     return res.status(503)
       .set('Retry-After', '5')
       .type('application/json')
@@ -20,9 +21,12 @@ module.exports = (deps) => {
   }
   try {
     const arn = decodeURIComponent(req.params.arn);
+    const clientIp = req.headers['x-forwarded-for'] || req.socket?.remoteAddress;
+    log.info({ arn, clientIp }, 'WHIP request received');
 
     const sdp = req.body;
     if (typeof sdp !== 'string' || !sdp.includes('v=0')) {
+      log.warn({ arn }, 'WHIP invalid SDP body');
       return res.status(415).type('text/plain').send('expected application/sdp body');
     }
 
@@ -72,19 +76,27 @@ module.exports = (deps) => {
     const tInfo = await deps.transportManager.createProducerTransport({
       roomId: arn, participantId
     });
+    log.info({ arn, transportId: tInfo.id, participantId }, 'WHIP transport created');
     await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
+    log.info({ arn, transportId: tInfo.id }, 'WHIP DTLS connect success');
 
     const producers = [];
     for (const plan of mediaPlans) {
       const p = await deps.transportManager.createProducer(tInfo.id, {
         kind: plan.kind, rtpParameters: plan.rtpParameters
       });
+      const codecInfo = plan.rtpParameters && plan.rtpParameters.codecs && plan.rtpParameters.codecs[0]
+        ? plan.rtpParameters.codecs[0].mimeType
+        : undefined;
+      log.info({ arn, transportId: tInfo.id, producerId: p.id, kind: plan.kind, codec: codecInfo }, 'WHIP producer created');
       const live = deps.transportManager.getProducer(p.id);
       producers.push(live);
       await deps.roomManager.addProducerToParticipant(arn, participantId, p.id, { kind: plan.kind });
       if (deps.meshPipeManager) {
+        const remoteNodeCount = deps.meshPipeManager.remoteNodes ? deps.meshPipeManager.remoteNodes.size : 0;
+        log.info({ arn, transportId: tInfo.id, producerId: p.id, remoteNodeCount }, 'WHIP fan-out triggered');
         deps.meshPipeManager.fanOutProducer({ producer: live, roomId: arn, participantId })
-          .catch(err => log.error({ err: err.message }, 'WHIP fan-out failed'));
+          .catch(err => log.error({ err: err.message, arn, transportId: tInfo.id, producerId: p.id }, 'WHIP fan-out failed'));
       }
       if (deps.streamEventsHub) {
         deps.streamEventsHub.emit(arn, 'producer.added', {
@@ -122,12 +134,13 @@ module.exports = (deps) => {
 
     const answerSdp = buildAnswer({ transport: tInfo, producers, parsedOffer: parsed });
 
+    log.info({ arn, transportId: tInfo.id, producerCount: producers.length }, 'WHIP response sent — 201');
     res.status(201)
       .set('Content-Type', 'application/sdp')
       .set('Location', `/api/channels/${encodeURIComponent(arn)}/whip/${tInfo.id}`)
       .send(answerSdp);
   } catch (err) {
-    log.error({ err: err.message }, 'WHIP failed');
+    log.error({ err: err.message, stack: err.stack }, 'WHIP failed — 500');
     res.status(500).type('text/plain').send(err.message);
   }
   }];

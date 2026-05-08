@@ -1,4 +1,4 @@
-const log = require('../log').child({ subsystem: 'manager' });
+const log = require('../log').child({ subsystem: 'room' });
 /**
  * Room Manager - Handles room lifecycle and participant management
  * Integrated from sample_cluster architecture
@@ -38,8 +38,8 @@ class RoomManager extends EventEmitter {
     };
 
     this.rooms.set(roomId, room);
-    log.info(`🏠 Room created: ${roomId}`);
-    
+    log.info({ roomId, triggeredBy: roomOptions.participantId || null }, 'room created');
+
     this.emit('roomCreated', { roomId, room });
     return room;
   }
@@ -114,7 +114,7 @@ class RoomManager extends EventEmitter {
     room.producers.set(participantId, new Map()); // Changed from Set to Map
     room.consumers.set(participantId, new Map()); // Changed from Set to Map
 
-    log.info(`👤 Participant ${participantId} joined room ${roomId}`);
+    log.info({ roomId, participantId, participantCount: room.participants.size }, 'participant joined');
     this.emit('participantJoined', { roomId, participantId, participant });
 
     return participant;
@@ -145,7 +145,7 @@ class RoomManager extends EventEmitter {
     room.consumers.delete(participantId);
     this.participantToRoom.delete(participantId);
 
-    log.info(`👤 Participant ${participantId} left room ${roomId}`);
+    log.info({ roomId, participantId, remainingCount: room.participants.size }, 'participant left');
     this.emit('participantLeft', { roomId, participantId, participant });
 
     // Auto-close empty rooms
@@ -159,11 +159,13 @@ class RoomManager extends EventEmitter {
   /**
    * Close a room and clean up resources
    */
-  async closeRoom(roomId) {
+  async closeRoom(roomId, reason) {
     const room = this.getRoom(roomId);
     if (!room) {
       return false;
     }
+
+    const closeReason = reason || (room.participants.size === 0 ? 'empty' : 'explicit-close');
 
     // Remove all participants
     for (const participantId of room.participants.keys()) {
@@ -173,7 +175,7 @@ class RoomManager extends EventEmitter {
     this.rooms.delete(roomId);
     this.roomRouters.delete(roomId);
 
-    log.info(`🏠 Room closed: ${roomId}`);
+    log.info({ roomId, reason: closeReason }, 'room destroyed');
     this.emit('roomClosed', { roomId, room });
 
     return true;
@@ -203,7 +205,7 @@ class RoomManager extends EventEmitter {
     });
 
     participant.transports.add(transportId);
-    log.info(`🚛 Transport ${transportId} added to room ${roomId} for participant ${participantId}`);
+    log.debug({ roomId, participantId, transportId, type: transportInfo.type }, 'transport added to room');
   }
 
   /**
@@ -226,7 +228,7 @@ class RoomManager extends EventEmitter {
     }
 
     room.transports.delete(transportId);
-    log.info(`🚛 Transport ${transportId} removed from room ${roomId}`);
+    log.debug({ roomId, transportId }, 'transport removed from room');
     return true;
   }
 
@@ -248,7 +250,7 @@ class RoomManager extends EventEmitter {
     participantProducers.add(producerId);
     participant.producers.add(producerId);
 
-    log.info(`📤 Producer ${producerId} added to room ${roomId} for participant ${participantId}`);
+    log.info({ roomId, participantId, producerId, kind: producerInfo && producerInfo.kind }, 'producer registered to participant');
     this.emit('producerAdded', { roomId, participantId, producerId, ...producerInfo });
   }
 
@@ -270,7 +272,7 @@ class RoomManager extends EventEmitter {
     participantProducers.delete(producerId);
     participant.producers.delete(producerId);
 
-    log.info(`📤 Producer ${producerId} removed from room ${roomId} for participant ${participantId}`);
+    log.info({ roomId, participantId, producerId }, 'producer removed from participant');
     this.emit('producerRemoved', { roomId, participantId, producerId });
     return true;
   }
@@ -293,7 +295,7 @@ class RoomManager extends EventEmitter {
     participantConsumers.add(consumerId);
     participant.consumers.add(consumerId);
 
-    log.info(`📥 Consumer ${consumerId} added to room ${roomId} for participant ${participantId}`);
+    log.debug({ roomId, participantId, consumerId }, 'consumer registered to participant');
     this.emit('consumerAdded', { roomId, participantId, consumerId, ...consumerInfo });
   }
 
@@ -315,7 +317,7 @@ class RoomManager extends EventEmitter {
     participantConsumers.delete(consumerId);
     participant.consumers.delete(consumerId);
 
-    log.info(`📥 Consumer ${consumerId} removed from room ${roomId} for participant ${participantId}`);
+    log.debug({ roomId, participantId, consumerId }, 'consumer removed from participant');
     this.emit('consumerRemoved', { roomId, participantId, consumerId });
     return true;
   }
@@ -414,7 +416,7 @@ class RoomManager extends EventEmitter {
    * Add producer to participant
    */
   async addProducerToParticipant(roomId, participantId, producerId, metadata = {}) {
-    log.info(`🔍 [DEBUG] Adding producer ${producerId} to participant ${participantId} in room ${roomId}`);
+    log.debug({ roomId, participantId, producerId, kind: metadata.kind }, 'adding producer to participant');
     
     const room = this.getRoom(roomId);
     if (!room) {
@@ -450,7 +452,7 @@ class RoomManager extends EventEmitter {
       timestamp: new Date()
     });
     
-    log.info(`✅ [DEBUG] Producer ${producerId} added successfully. Participant now has ${participant.producers.size} producers`);
+    log.info({ roomId, participantId, producerId, kind: metadata.kind, producerCount: participant.producers.size }, 'producer registered to participant');
     
     return true;
   }

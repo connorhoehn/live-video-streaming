@@ -33,6 +33,9 @@ const ViewerTracker = require('./services/ViewerTracker');
 const ThumbnailManager = require('./thumbnails/ThumbnailManager');
 const HlsMuxer = require('./hls/HlsMuxer');
 
+// Diagnostics
+const { startTransportHealthLog, stopTransportHealthLog } = require('./diagnostics/transportHealthLog');
+
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
 const MeshCoordinator = require('./mesh/index');
@@ -592,6 +595,13 @@ class Application {
     });
     this.dependencies.streamHealthMonitor.start();
     this.dependencies.webhookDispatcher.startRetryWorker();
+
+    // Periodic transport health logger — single structured log line every 30s
+    startTransportHealthLog({
+      transportManager: this.dependencies.transportManager,
+      roomManager: this.dependencies.roomManager,
+      meshPipeManager: this.dependencies.meshPipeManager,
+    });
   }
 
   async startClusterCoordinator() {
@@ -691,6 +701,9 @@ class Application {
 
   async shutdown() {
     console.log('Shutting down application...');
+
+    // Stop transport health logger
+    stopTransportHealthLog();
 
     // Stop health monitor and QoE collector
     if (this.dependencies.streamHealthMonitor) this.dependencies.streamHealthMonitor.stop();
