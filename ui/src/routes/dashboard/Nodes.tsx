@@ -3,6 +3,7 @@
 // stale buttons that hit the cleanup admin endpoints.
 
 import { useCallback, useState } from 'react';
+import { Link } from 'react-router';
 import { Button } from '@connorhoehn/ui-components/shared';
 import { ApiError, api, proxyFetch, type CleanupReport, type NodeHealth, type NodeInfo } from '../../lib/api';
 import { usePolling } from '../../hooks/usePolling';
@@ -136,7 +137,7 @@ export function Nodes() {
               : 'inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#5a4310] rounded-[3px] text-[11px] text-[var(--yellow)]';
             return (
               <div className="bg-[var(--panel)] border border-[var(--border)] rounded-md p-3" key={id}>
-                <h4 className="m-0 mb-2 text-sm">{id} <span className={tagClass}>{health ? 'up' : 'unreachable'}</span></h4>
+                <h4 className="m-0 mb-2 text-sm"><Link to={`/nodes/${id}`} className="text-inherit no-underline hover:text-[var(--accent)]">{id}</Link> <span className={tagClass}>{health ? 'up' : 'unreachable'}</span></h4>
                 <div className="text-[var(--muted)] font-mono text-xs mb-1.5">{host}:{port}</div>
                 {[['producers', t.producers], ['consumers', t.consumers], ['transports', t.transports], ['pipe producers', pipeCount], ['cpu', health ? String(health.cpu) : '–'], ['memory', health ? String(health.memory) : '–']].map(([label, val]) => (
                   <div className="flex justify-between py-0.5 text-[13px]" key={label as string}><span className="text-[var(--muted)]">{label}</span><span>{val ?? '–'}</span></div>

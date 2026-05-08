@@ -290,49 +290,45 @@ module.exports = (dependencies) => {
 
   // Cluster node discovery
   router.get('/nodes', async (req, res) => {
-    // Try distributed-core gossip membership first
+    const nodeId = dependencies.nodeId || process.env.NODE_ID || 'unknown';
+    const seen = new Map();
+
+    // Source 1: distributed-core gossip membership
     if (dependencies.clusterAdapter) {
-      const nodes = dependencies.clusterAdapter.getAliveNodes();
-      if (nodes.length > 1) return res.json(nodes);
+      for (const n of dependencies.clusterAdapter.getAliveNodes()) {
+        const id = n.id || n.nodeId;
+        if (id && !seen.has(id)) seen.set(id, { id, nodeId: id, host: n.host || n.address, port: n.port || 3001, self: id === nodeId });
+      }
     }
-    // Fallback: coordination façade (Redis-backed)
+
+    // Source 2: coordination façade (Redis-backed)
     if (dependencies.coordination && dependencies.coordination.isConnected()) {
       try {
         const members = await dependencies.coordination.getMembers();
-        const nodeId = dependencies.nodeId || process.env.NODE_ID || 'unknown';
-        const nodes = members.map(m => ({
-          id: m.id || m.nodeId,
-          nodeId: m.id || m.nodeId,
-          host: m.host,
-          port: m.port || 3001,
-          self: (m.id || m.nodeId) === nodeId
-        }));
-        if (nodes.length > 0) return res.json(nodes);
+        for (const m of members) {
+          const id = m.id || m.nodeId;
+          if (id && !seen.has(id)) seen.set(id, { id, nodeId: id, host: m.host, port: m.port || 3001, self: id === nodeId });
+        }
       } catch (_) {}
     }
-    // Fallback: redisMesh directly
+
+    // Source 3: redisMesh directly
     if (dependencies.redisMesh && dependencies.redisMesh.connected) {
       try {
         const members = await dependencies.redisMesh.getActiveNodes();
-        const nodeId = dependencies.nodeId || process.env.NODE_ID || 'unknown';
-        const nodes = members.map(m => ({
-          id: m.id || m.nodeId,
-          nodeId: m.id || m.nodeId,
-          host: m.host,
-          port: m.port || 3001,
-          self: (m.id || m.nodeId) === nodeId
-        }));
-        if (nodes.length > 0) return res.json(nodes);
+        for (const m of members) {
+          const id = m.id || m.nodeId;
+          if (id && !seen.has(id)) seen.set(id, { id, nodeId: id, host: m.host, port: m.port || 3001, self: id === nodeId });
+        }
       } catch (_) {}
     }
-    // Last resort: just self
-    const nodes = dependencies.clusterCoordinator ?
-      dependencies.clusterCoordinator.getNodes() :
-      dependencies.metricsManager.getAllSfuNodes();
-    const nodeId = dependencies.nodeId || process.env.NODE_ID || 'unknown';
-    const self = { id: nodeId, nodeId, host: process.env.POD_IP || '127.0.0.1', port: parseInt(process.env.PORT) || 3001, self: true };
-    const hasMe = nodes.some(n => (n.id || n.nodeId) === nodeId);
-    res.json(hasMe ? nodes : [self, ...nodes]);
+
+    // Ensure self is always present
+    if (!seen.has(nodeId)) {
+      seen.set(nodeId, { id: nodeId, nodeId, host: process.env.POD_IP || '127.0.0.1', port: parseInt(process.env.PORT) || 3001, self: true });
+    }
+
+    res.json([...seen.values()]);
   });
 
   // ICE servers config for WebRTC clients

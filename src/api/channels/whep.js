@@ -8,6 +8,7 @@ const sdpTransform = require('sdp-transform');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const lifecycle = require('../../cluster/lifecycle');
+const { proxySignalingRequest } = require('../../services/signaling-proxy');
 const flags = require('../../config/flags');
 
 function findProducerOfKind(deps, arn, kind) {
@@ -61,15 +62,15 @@ module.exports = (deps) => {
       return res.status(404).type('text/plain').send('channel not found');
     }
 
-    // Phase 2: If distributed-core is active, redirect to owner if channel is on another node
-    if (deps.clusterAdapter) {
+    // Phase 2: If distributed-core is active, proxy to owner if channel is on another node
+    if (deps.clusterAdapter && !req.headers['x-sfu-proxied']) {
       const entity = deps.clusterAdapter.roomScope.getEntity(arn);
       if (entity && !deps.clusterAdapter.roomScope.isLocal(arn)) {
-        log.info({ arn, ownerNodeId: entity.ownerNodeId }, 'WHEP redirecting to owner');
-        return res.status(307).json({
-          redirect: true,
-          nodeId: entity.ownerNodeId,
-          channelArn: arn
+        log.info({ arn, ownerNodeId: entity.ownerNodeId }, 'WHEP proxying to owner');
+        return proxySignalingRequest(req, res, {
+          coordination: deps.coordination,
+          targetNodeId: entity.ownerNodeId,
+          path: `/api/channels/${encodeURIComponent(arn)}/whep`,
         });
       }
     }

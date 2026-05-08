@@ -11,7 +11,7 @@ import { VideoPlayer } from './watch/VideoPlayer';
 
 const T_KEY = 'admin-theme';
 
-export function Watch() {
+export function Watch({ defaultArn }: { defaultArn?: string } = {}) {
   const [channels, setChannels] = useState<Channel[]>([]);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [arn, setArn] = useState('');
@@ -44,10 +44,9 @@ export function Watch() {
     api.listChannels().then(list => {
       if (cancelled) return;
       setChannels(list);
-      const preselect = new URLSearchParams(window.location.search).get('arn');
+      const preselect = defaultArn || new URLSearchParams(window.location.search).get('arn');
       if (preselect && list.some(c => c.arn === preselect)) {
         setArn(preselect);
-        // Defer to next tick so `arn` is committed before `start` reads it.
         window.setTimeout(() => { void whep.start(preselect); }, 0);
       }
     }).catch((e: Error) => {

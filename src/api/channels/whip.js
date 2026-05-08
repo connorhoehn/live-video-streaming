@@ -6,6 +6,17 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const lifecycle = require('../../cluster/lifecycle');
+const { proxySignalingRequest } = require('../../services/signaling-proxy');
+
+const channelLocks = new Map();
+async function withChannelLock(arn, fn) {
+  while (channelLocks.has(arn)) {
+    await channelLocks.get(arn);
+  }
+  const p = fn().finally(() => channelLocks.delete(arn));
+  channelLocks.set(arn, p);
+  return p;
+}
 
 module.exports = (deps) => {
   const auth = bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'publisher' });
@@ -30,22 +41,22 @@ module.exports = (deps) => {
       return res.status(415).type('text/plain').send('expected application/sdp body');
     }
 
-    // Phase 2: If distributed-core is active, check room ownership and redirect if needed
-    if (deps.clusterAdapter) {
+    // Phase 2: If distributed-core is active, proxy to owner if channel is on another node
+    if (deps.clusterAdapter && !req.headers['x-sfu-proxied']) {
       const existingEntity = deps.clusterAdapter.roomScope.getEntity(arn);
       if (existingEntity && !deps.clusterAdapter.roomScope.isLocal(arn)) {
-        // Channel exists on another node - redirect there
-        log.info({ arn, ownerNodeId: existingEntity.ownerNodeId }, 'WHIP redirecting to owner');
-        return res.status(307).json({
-          redirect: true,
-          nodeId: existingEntity.ownerNodeId,
-          channelArn: arn
+        log.info({ arn, ownerNodeId: existingEntity.ownerNodeId }, 'WHIP proxying to owner');
+        return proxySignalingRequest(req, res, {
+          coordination: deps.coordination,
+          targetNodeId: existingEntity.ownerNodeId,
+          path: `/api/channels/${encodeURIComponent(arn)}/whip`,
         });
       }
     }
 
     const { parsed, dtlsParameters, mediaPlans } = parseOffer(sdp);
 
+    await withChannelLock(arn, async () => {
     const participantId = req.query.participantId || `whip-${Date.now()}`;
     let room = deps.roomManager.getRoom(arn);
     const isNewRoom = !room;
@@ -176,6 +187,7 @@ module.exports = (deps) => {
       .set('Location', `/api/channels/${encodeURIComponent(arn)}/whip/${tInfo.id}`)
       .set('X-SFU-Node', process.env.NODE_ID || 'unknown')
       .send(answerSdp);
+    }); // end withChannelLock
   } catch (err) {
     log.error({ err: err.message, stack: err.stack }, 'WHIP failed — 500');
     res.status(500).type('text/plain').send(err.message);

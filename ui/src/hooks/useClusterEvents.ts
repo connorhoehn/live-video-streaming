@@ -8,10 +8,17 @@ export interface ClusterEvent {
   data: Record<string, unknown>;
 }
 
-export function useClusterEvents() {
+interface UseClusterEventsOpts {
+  scope?: 'channel' | 'node';
+  id?: string;
+}
+
+export function useClusterEvents(opts?: UseClusterEventsOpts) {
   const [events, setEvents] = useState<ClusterEvent[]>([]);
   const [connected, setConnected] = useState(false);
   const socketRef = useRef<Socket | null>(null);
+  const optsRef = useRef(opts);
+  optsRef.current = opts;
 
   useEffect(() => {
     const socket = io(window.location.origin, { transports: ['websocket'] });
@@ -19,22 +26,25 @@ export function useClusterEvents() {
 
     socket.on('connect', () => {
       setConnected(true);
-      socket.emit('dashboard:subscribe');
+      const subOpts: Record<string, unknown> = {};
+      if (optsRef.current?.scope && optsRef.current?.id) {
+        subOpts.scope = optsRef.current.scope;
+        subOpts.id = optsRef.current.id;
+      }
+      socket.emit('dashboard:subscribe', subOpts);
     });
     socket.on('disconnect', () => setConnected(false));
 
-    // Replay buffer on subscribe
     socket.on('cluster:replay', (buf: ClusterEvent[]) => {
       setEvents(buf.reverse());
     });
 
-    // Live events
     socket.on('cluster:event', (evt: ClusterEvent) => {
       setEvents(prev => [evt, ...prev].slice(0, 200));
     });
 
     return () => { socket.disconnect(); };
-  }, []);
+  }, [opts?.scope, opts?.id]);
 
   return { events, connected };
 }

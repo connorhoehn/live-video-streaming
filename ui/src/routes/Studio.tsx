@@ -9,7 +9,7 @@ import { ChannelCombobox, type ChannelOption } from './studio/ChannelCombobox';
 import { StatusStrip, DetailsPanel } from './studio/StatusStrip';
 import { PreviewOverlays } from './studio/PreviewOverlays';
 
-export function Studio() {
+export function Studio({ defaultArn }: { defaultArn?: string } = {}) {
   const { notify } = useUI();
   const [channels, setChannels]       = useState<ChannelOption[]>([]);
   const [selectedArn, setSelectedArn] = useState('');
@@ -43,7 +43,7 @@ export function Studio() {
         setChannels(opts);
         setPlaceholder(opts.length ? 'Search channels…' : '(no channels — create one in Channels tab)');
         if (!retry) {
-          const urlArn = new URLSearchParams(window.location.search).get('arn');
+          const urlArn = defaultArn || new URLSearchParams(window.location.search).get('arn');
           if (urlArn && opts.some(c => c.arn === urlArn)) {
             setSelectedArn(urlArn);
           } else {

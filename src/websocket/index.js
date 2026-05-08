@@ -78,14 +78,35 @@ class WebSocketHandler {
       );
       this.registerEventHandlers(socket, callEventHandlers);
 
-      // Dashboard event stream subscription
-      socket.on('dashboard:subscribe', () => {
+      // Dashboard event stream subscription (supports scoped filtering)
+      socket.on('dashboard:subscribe', (opts) => {
+        opts = opts || {};
         socket.join('dashboard');
-        // Replay recent events from the ClusterEventStream buffer
+        if (opts.scope === 'channel' && opts.id) {
+          socket.join(`dashboard:channel:${opts.id}`);
+        }
+        if (opts.scope === 'node' && opts.id) {
+          socket.join(`dashboard:node:${opts.id}`);
+        }
         const clusterEventStream = this.dependencies.clusterEventStream;
         if (clusterEventStream) {
-          const recent = clusterEventStream.getRecentEvents();
+          let recent = clusterEventStream.getRecentEvents();
+          if (opts.scope === 'channel' && opts.id) {
+            recent = recent.filter(e => e.data && (e.data.roomId === opts.id || e.data.channelArn === opts.id));
+          } else if (opts.scope === 'node' && opts.id) {
+            recent = recent.filter(e => e.nodeId === opts.id);
+          }
           socket.emit('cluster:replay', recent);
+        }
+      });
+
+      socket.on('dashboard:unsubscribe', (opts) => {
+        opts = opts || {};
+        if (opts.scope === 'channel' && opts.id) {
+          socket.leave(`dashboard:channel:${opts.id}`);
+        }
+        if (opts.scope === 'node' && opts.id) {
+          socket.leave(`dashboard:node:${opts.id}`);
         }
       });
 

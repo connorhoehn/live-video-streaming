@@ -1,49 +1,48 @@
-import { Routes, Route, Navigate, NavLink } from 'react-router';
-import { Dashboard } from './routes/Dashboard';
-import { Studio } from './routes/Studio';
-import { TestClient } from './routes/TestClient';
-import { Watch } from './routes/Watch';
-import { HlsWatch } from './routes/HlsWatch';
+import { Routes, Route, Navigate } from 'react-router';
 import { UIProvider } from './components/UIProvider';
-import { ThemeToggle } from './components/ThemeToggle';
-import { cn } from './lib/cn';
-
-const navLinkClass = ({ isActive }: { isActive: boolean }) =>
-  cn(
-    'px-3 py-1.5 rounded-md text-sm no-underline transition-colors',
-    isActive
-      ? 'bg-[var(--panel2)] border border-[var(--border)] text-[var(--text)]'
-      : 'border border-transparent text-[var(--muted)] hover:text-[var(--text)]',
-  );
+import { DashboardLayout } from './layouts/DashboardLayout';
+import { ChannelList } from './routes/channels/ChannelList';
+import { ChannelDetail } from './routes/channels/ChannelDetail';
+import { ChannelStudio } from './routes/channels/ChannelStudio';
+import { ChannelWatch } from './routes/channels/ChannelWatch';
+import { ChannelHls } from './routes/channels/ChannelHls';
+import { NodeList } from './routes/nodes/NodeList';
+import { NodeDetail } from './routes/nodes/NodeDetail';
+import { ClusterOverview } from './routes/cluster/ClusterOverview';
+import { RecordingList } from './routes/recordings/RecordingList';
+import { MetricsOverview } from './routes/metrics/MetricsOverview';
+import { TestClient } from './routes/TestClient';
+import { DashboardRedirect, StudioRedirect, WatchRedirect, HlsRedirect } from './routes/redirects';
 
 export function App() {
   return (
     <UIProvider>
-      <div className="min-h-screen flex flex-col bg-[var(--bg)] text-[var(--text)]">
-        <header className="sticky top-0 z-50 bg-[var(--panel)] border-b border-[var(--border)] px-5 py-2.5 flex items-center gap-4">
-          <h1 className="m-0 text-base font-semibold whitespace-nowrap">Ops Dashboard</h1>
-          <nav className="flex gap-1">
-            <NavLink to="/dashboard" className={navLinkClass}>Dashboard</NavLink>
-            <NavLink to="/studio"    className={navLinkClass}>Studio</NavLink>
-            <NavLink to="/watch"     className={navLinkClass}>Watch (WebRTC)</NavLink>
-            <NavLink to="/hls"       className={navLinkClass}>Watch (HLS)</NavLink>
-            <NavLink to="/test"      className={navLinkClass}>Test client</NavLink>
-          </nav>
-          <div className="flex-1" />
-          <ThemeToggle />
-        </header>
-        <main className="flex-1 max-w-[1280px] mx-auto w-full px-5 py-4">
-          <Routes>
-            <Route path="/"          element={<Navigate to="/dashboard" replace />} />
-            <Route path="/dashboard" element={<Dashboard />} />
-            <Route path="/studio"    element={<Studio />} />
-            <Route path="/watch"     element={<Watch />} />
-            <Route path="/hls"       element={<HlsWatch />} />
-            <Route path="/test"      element={<TestClient />} />
-            <Route path="*"          element={<div className="text-center text-[var(--muted)] py-12">Not found</div>} />
-          </Routes>
-        </main>
-      </div>
+      <Routes>
+        {/* Main layout with sidebar */}
+        <Route element={<DashboardLayout />}>
+          <Route index element={<Navigate to="/channels" replace />} />
+          <Route path="/channels" element={<ChannelList />} handle={{ crumb: 'Channels' }} />
+          <Route path="/channels/:arn" element={<ChannelDetail />} handle={{ crumb: 'Detail' }} />
+          <Route path="/channels/:arn/studio" element={<ChannelStudio />} handle={{ crumb: 'Studio' }} />
+          <Route path="/channels/:arn/watch" element={<ChannelWatch />} handle={{ crumb: 'Watch' }} />
+          <Route path="/channels/:arn/hls" element={<ChannelHls />} handle={{ crumb: 'HLS' }} />
+          <Route path="/nodes" element={<NodeList />} handle={{ crumb: 'Nodes' }} />
+          <Route path="/nodes/:nodeId" element={<NodeDetail />} handle={{ crumb: 'Detail' }} />
+          <Route path="/cluster" element={<ClusterOverview />} handle={{ crumb: 'Cluster' }} />
+          <Route path="/recordings" element={<RecordingList />} handle={{ crumb: 'Recordings' }} />
+          <Route path="/metrics" element={<MetricsOverview />} handle={{ crumb: 'Metrics' }} />
+          <Route path="/test" element={<TestClient />} handle={{ crumb: 'Test' }} />
+        </Route>
+
+        {/* Legacy redirects */}
+        <Route path="/dashboard" element={<DashboardRedirect />} />
+        <Route path="/studio" element={<StudioRedirect />} />
+        <Route path="/watch" element={<WatchRedirect />} />
+        <Route path="/hls" element={<HlsRedirect />} />
+
+        {/* Catch-all */}
+        <Route path="*" element={<Navigate to="/channels" replace />} />
+      </Routes>
     </UIProvider>
   );
 }

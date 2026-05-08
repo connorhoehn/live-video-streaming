@@ -175,7 +175,7 @@ export function Channels({ channels, search, onSearch }: Props) {
                       ? <div className="w-20 h-[45px] inline-block text-[var(--muted)] text-center leading-[45px] text-[10px] border border-[var(--border)] rounded-[3px] bg-black">pending</div>
                       : <ThumbCell arn={ch.arn} ts={ts} />}
                   </td>
-                  <td><strong>{ch.name}</strong><br /><span className="text-[var(--muted)] text-xs font-mono">{shortArn(ch.arn)}</span></td>
+                  <td><Link to={`/channels/${arnParam}`} className="no-underline hover:underline text-inherit"><strong>{ch.name}</strong><br /><span className="text-[var(--muted)] text-xs font-mono">{shortArn(ch.arn)}</span></Link></td>
                   <td><StatusBadge status={s} count={isLive ? prods.length : null} /></td>
                   <td>
                     {isLive
@@ -184,13 +184,13 @@ export function Channels({ channels, search, onSearch }: Props) {
                   </td>
                   <td>
                     <div className="flex gap-1 flex-wrap">
-                      <Link to={`/watch?arn=${arnParam}`} className={cn(btnLink, isLive && 'font-semibold')} title="Watch (WebRTC, real-time)">
+                      <Link to={`/channels/${arnParam}/watch`} className={cn(btnLink, isLive && 'font-semibold')} title="Watch (WebRTC, real-time)">
                         <span className={cn(dotBase, 'w-1.5 h-1.5', isLive ? dotLive : dotIdle)} /> WebRTC
                       </Link>
-                      <Link to={`/hls?arn=${arnParam}`} className={cn(btnLink, isLive && 'font-semibold')} title="Watch (LL-HLS, near-real-time)">
+                      <Link to={`/channels/${arnParam}/hls`} className={cn(btnLink, isLive && 'font-semibold')} title="Watch (LL-HLS, near-real-time)">
                         <span className={cn(dotBase, 'w-1.5 h-1.5', isLive ? dotLive : dotIdle)} /> HLS
                       </Link>
-                      <Link to={`/studio?arn=${arnParam}`} className={btnLink} title="Open Studio to publish">
+                      <Link to={`/channels/${arnParam}/studio`} className={btnLink} title="Open Studio to publish">
                         Publish
                       </Link>
                     </div>
@@ -202,7 +202,7 @@ export function Channels({ channels, search, onSearch }: Props) {
                   </td>
                   <td>
                     <div className="flex gap-1 flex-wrap">
-                      <Button variant="ghost" size="sm" disabled={!!ch._optimistic} onClick={() => setOpenArn(ch.arn)}>Configure</Button>
+                      <Link to={`/channels/${arnParam}`} className="inline-flex items-center gap-1.5 bg-[var(--panel2)] border border-[var(--border)] text-[var(--text)] px-3 py-1.5 rounded-md text-[13px] no-underline hover:bg-[var(--row-hover)]">Details</Link>
                       <Button variant="ghost" size="sm" disabled={!!ch._optimistic || busyAct === `rotate:${ch.arn}`} onClick={() => void rotate(ch.arn)}>
                         {busyAct === `rotate:${ch.arn}` ? <span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /> : null}Rotate
                       </Button>

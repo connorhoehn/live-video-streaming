@@ -4,7 +4,7 @@ import { cn } from '../lib/cn';
 import { api, type Channel } from '../lib/api';
 import { useHls } from '../hooks/useHls';
 
-export function HlsWatch() {
+export function HlsWatch({ defaultArn }: { defaultArn?: string } = {}) {
   const [channels, setChannels] = useState<Channel[]>([]);
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [arn, setArn] = useState('');
@@ -16,7 +16,7 @@ export function HlsWatch() {
     api.listChannels().then(list => {
       if (cancelled) return;
       setChannels(list);
-      const preselect = new URLSearchParams(window.location.search).get('arn');
+      const preselect = defaultArn || new URLSearchParams(window.location.search).get('arn');
       if (preselect && list.some(c => c.arn === preselect)) {
         setArn(preselect);
         window.setTimeout(() => hls.start(preselect), 0);

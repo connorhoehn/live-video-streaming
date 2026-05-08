@@ -29,6 +29,14 @@ class ClusterEventStream {
     this.buffer.push(event);
     if (this.buffer.length > BUFFER_MAX) this.buffer.shift();
     this.io.to('dashboard').emit('cluster:event', event);
+    // Scoped emission for detail page subscriptions
+    const roomId = event.data && (event.data.roomId || event.data.channelArn || event.data.resourceId);
+    if (roomId) {
+      this.io.to(`dashboard:channel:${roomId}`).emit('cluster:event', event);
+    }
+    if (event.nodeId) {
+      this.io.to(`dashboard:node:${event.nodeId}`).emit('cluster:event', event);
+    }
   }
 
   _makeEvent(type, data) {
