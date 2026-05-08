@@ -9,14 +9,17 @@ FROM node:20-bookworm AS ui-build
 COPY proxy-ca.pem /usr/local/share/ca-certificates/proxy-ca.crt
 RUN update-ca-certificates
 ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+RUN npm install -g npm@latest
 # ui-components is a sibling repo; .ui-components/ is a stripped copy placed
 # by the build system (Tiltfile local_resource) so the file: dep resolves.
 COPY .ui-components/ /ui-components/
 WORKDIR /ui
 COPY ui/package*.json ./
 # Rewrite the file: dep to point at /ui-components inside the container.
-RUN sed -i 's|file:../../ui-components|file:/ui-components|' package.json
-RUN npm install --no-audit --no-fund
+RUN sed -i 's|file:../../ui-components|file:/ui-components|' package.json \
+    && rm -f package-lock.json \
+    && npm install --no-audit --no-fund \
+    && ln -s /ui/node_modules /ui-components/node_modules
 # Now copy the rest of the SPA source and build it. vite.config.ts pins
 # base: '/ui/' so all asset URLs are correctly prefixed.
 COPY ui/ ./
