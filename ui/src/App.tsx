@@ -1,7 +1,7 @@
 // SPA root: nav, theme toggle, and the route-tree wrapped in <UIProvider>
 // so toast/error/confirm primitives are available everywhere.
 
-import { Routes, Route, Navigate, NavLink } from 'react-router-dom';
+import { Routes, Route, Navigate, NavLink } from 'react-router';
 import { Dashboard } from './routes/Dashboard';
 import { Studio } from './routes/Studio';
 import { TestClient } from './routes/TestClient';

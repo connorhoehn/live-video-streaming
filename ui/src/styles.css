@@ -1,3 +1,6 @@
+@import "tailwindcss";
+@import "@connorhoehn/ui-components/styles.css";
+
 /* Design tokens + primitives for the SPA. Mirrors public/admin/*.html so the
    ported routes match the vanilla pages visually. Dark by default; light via
    document.documentElement.dataset.theme = 'light'. */

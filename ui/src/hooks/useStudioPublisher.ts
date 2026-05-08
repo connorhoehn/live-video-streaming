@@ -52,7 +52,7 @@ interface RawStats { bytes: number; packets: number; lost: number; ts: number }
 export interface UseStudioPublisherArgs {
   selectedArn: string;
   recEnabled: boolean;
-  videoRef: React.RefObject<HTMLVideoElement>;
+  videoRef: React.RefObject<HTMLVideoElement | null>;
 }
 
 export function useStudioPublisher({ selectedArn, videoRef }: UseStudioPublisherArgs) {

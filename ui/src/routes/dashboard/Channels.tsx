@@ -2,7 +2,7 @@
 // and an inline "+ New Channel" form. Polls every 5s while visible.
 
 import { useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link } from 'react-router';
 import { api, type Channel } from '../../lib/api';
 import { getKey, deleteKey, saveKey } from '../../lib/storage';
 import type { UseChannelsResult } from '../../hooks/useChannels';

@@ -62,7 +62,7 @@ function makeStream() {
 }
 
 const ARN = 'arn:test:ch1';
-const hookArgs = { selectedArn: ARN, recEnabled: false, videoRef: { current: null } as React.RefObject<HTMLVideoElement> };
+const hookArgs = { selectedArn: ARN, recEnabled: false, videoRef: { current: null } as React.RefObject<HTMLVideoElement | null> };
 
 function okFetch() {
   return vi.fn().mockResolvedValue({

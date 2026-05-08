@@ -17,7 +17,7 @@ export interface UseHlsResult {
   stats: HlsStats;
   start: (arn: string) => void;
   stop: () => void;
-  videoRef: React.RefObject<HTMLVideoElement>;
+  videoRef: React.RefObject<HTMLVideoElement | null>;
 }
 
 const INITIAL_STATS: HlsStats = {

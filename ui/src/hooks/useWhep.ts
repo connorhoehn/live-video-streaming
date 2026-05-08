@@ -48,7 +48,7 @@ export interface UseWhepResult {
   pod: WhepPodInfo;
   start: (arn: string) => Promise<void>;
   stop: () => Promise<void>;
-  videoRef: React.RefObject<HTMLVideoElement>;
+  videoRef: React.RefObject<HTMLVideoElement | null>;
 }
 
 const INITIAL_STATS: WhepStats = {
