@@ -40,6 +40,8 @@ a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 code { font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 0.85em; }
 
+table { border-collapse: collapse; width: 100%; }
+
 select, input {
   padding: 0.4rem 0.5rem;
   background: var(--panel2);
