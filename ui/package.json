@@ -11,7 +11,7 @@
     "test": "vitest"
   },
   "dependencies": {
-    "@connorhoehn/ui-components": "file:../../ui-components",
+    "@connorhoehn/ui-components": "file:connorhoehn-ui-components-2.0.0.tgz",
     "clsx": "^2.1.1",
     "hls.js": "^1.5.17",
     "react": "^19.0.0",

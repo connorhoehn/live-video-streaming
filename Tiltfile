@@ -54,7 +54,7 @@ docker_build_with_restart(
     # ui/node_modules and ui/dist so a local `npm install` or stale build
     # output doesn't bloat the build context.
     ignore=['node_modules', '.git', '*.log', 'k8s', '.claude',
-            'ui/node_modules', 'ui/dist'],
+            'ui/node_modules', 'ui/dist', 'ui-components/node_modules'],
     live_update=[
         fall_back_on(['Dockerfile', 'package.json', 'package-lock.json']),
         sync('./src', '/app/src'),
