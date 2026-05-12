@@ -16,11 +16,18 @@ function metrics() {
   return _metrics;
 }
 
-function sign({ arn, role, ttlSeconds = 3600 }) {
+function sign({ arn, role, participantId, ttlSeconds = 3600 }) {
   if (!arn) throw new Error('arn required');
   if (role !== 'publisher' && role !== 'subscriber') throw new Error('invalid role');
   const k = activeKey();
-  const tok = jwt.sign({ arn, role }, k.privateKey, {
+  // participantId is included in the claim so the @local-ivs/web-broadcast
+  // shim's isLocal detection works correctly. Without it the shim falls back
+  // to the ARN, which never matches the SFU's participantId-keyed producer
+  // events — every self-published producer appears "remote", inflating
+  // participant counts and triggering self-WHEP 409s.
+  const claims = { arn, role };
+  if (participantId) claims.participantId = String(participantId);
+  const tok = jwt.sign(claims, k.privateKey, {
     algorithm: 'RS256',
     expiresIn: ttlSeconds,
     keyid: k.kid
@@ -116,6 +123,7 @@ function verify(token, _opts) {
         arn: decoded.arn,
         role: decoded.role,
         sub: decoded.sub,
+        participantId: decoded.participantId,
         capabilities: Array.isArray(decoded.capabilities) ? decoded.capabilities.slice() : [],
         attributes: decoded.attributes || {},
         exp: decoded.exp,

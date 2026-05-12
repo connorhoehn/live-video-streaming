@@ -63,19 +63,29 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            # Announce the pod's own IP, not 127.0.0.1. Cross-pod WHEP
+            # depends on this: a viewer's wcli/browser in pod-B receives
+            # ICE candidates pointing at sfu-1's pod IP and can actually
+            # reach it. The previous hardcoded 127.0.0.1 broke "publisher
+            # on A, viewer on B" — wcli resolved the candidates to its
+            # own loopback and packets never left.
+            #
+            # The legacy single-pod kubectl-port-forward dev workflow
+            # (where 127.0.0.1 + ENABLE_UDP=false made sense) is dead
+            # once we run >1 SFU replica.
             - name: MEDIASOUP_ANNOUNCED_IP
-              value: "127.0.0.1"
-            # kubectl port-forward only supports TCP — disable UDP ICE
-            # candidates so the browser doesn't waste time trying unreachable
-            # UDP and failing. Prod/EC2 should remove this or set to "true".
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: ENABLE_UDP
-              value: "false"
+              value: "true"
             - name: MEDIASOUP_RTC_PORT
               value: "40000"
             - name: MEDIASOUP_RTC_TCP_PORT
               value: "40001"
-            - name: MEDIASOUP_ANNOUNCED_IP_TCP
-              value: "127.0.0.1"
+            # MEDIASOUP_ANNOUNCED_IP_TCP defaults to MEDIASOUP_ANNOUNCED_IP
+            # when unset — let it inherit so TCP candidates also use the
+            # per-pod IP.
             - name: PORT
               value: "3001"
             - name: COORDINATOR_URL

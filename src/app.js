@@ -602,6 +602,8 @@ class Application {
     // upgrade listener fires first; non-matching paths fall through.
     stageWsServer.attach(this.servers.sfuServer, {
       streamEventsHub: this.dependencies.streamEventsHub,
+      // roomManager enables producer replay to late joiners (see stageWsServer).
+      roomManager: this.dependencies.roomManager,
     });
 
     // IVS Chat-compatible WS — /api/channels/:arn/chat/socket. Disjoint path

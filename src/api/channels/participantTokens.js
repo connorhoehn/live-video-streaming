@@ -1,10 +1,26 @@
 const log = require('../../log').child({ subsystem: 'api-channels' });
 // POST /api/channels/:arn/participant-tokens
 // Auth: Bearer streamKey (channel owner only).
-// Body: { role: 'publisher'|'subscriber', ttlSeconds?: number }
+// Body: { role: 'publisher'|'subscriber', participantId?: string, ttlSeconds?: number }
+//
+// Response:
+//   { token, participantId, expiresAt, role, arn }
+//
+// Caller-supplied participantId wins (stable IDs across reconnects). When
+// omitted, a UUID is minted. The id is embedded in the JWT claim so the
+// SFU's WHIP handler can attribute the producer to the right participant
+// and the @local-ivs/web-broadcast shim's isLocal detection works.
 
+const crypto = require('crypto');
 const { sign } = require('../../auth/participantTokens');
 const bearerAuthFactory = require('../../auth/bearerAuth');
+
+function mintParticipantId() {
+  // crypto.randomUUID is available on node 14.17+. Use it directly rather
+  // than pulling in a dep.
+  return (crypto.randomUUID && crypto.randomUUID())
+    || `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 module.exports = (deps) => {
   const auth = bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: false });
@@ -14,12 +30,17 @@ module.exports = (deps) => {
       const arn = decodeURIComponent(req.params.arn);
       const role = (req.body && req.body.role) || 'subscriber';
       const ttlSeconds = (req.body && req.body.ttlSeconds) || 3600;
+      const participantId = (req.body && typeof req.body.participantId === 'string' && req.body.participantId.trim())
+        || mintParticipantId();
       if (role !== 'publisher' && role !== 'subscriber') {
         return res.status(400).json({ error: 'invalid role' });
       }
-      const token = sign({ arn, role, ttlSeconds });
+      const token = sign({ arn, role, participantId, ttlSeconds });
       const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
-      res.json({ token, expiresAt, role, arn });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+      res.json({ token, participantId, expiresAt, role, arn });
+    } catch (e) {
+      log.error({ err: e.message }, 'participant-token mint failed');
+      res.status(500).json({ error: e.message });
+    }
   }];
 };

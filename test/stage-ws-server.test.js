@@ -34,7 +34,7 @@ function freshRequire(p) {
   return require(p);
 }
 
-function setupServer({ arn }) {
+function setupServer({ arn, roomManager } = {}) {
   // Re-require so each test starts from clean module state (keys cache,
   // _jwksCache in bearerAuth, etc.).
   freshRequire('../src/auth/keys');
@@ -47,7 +47,7 @@ function setupServer({ arn }) {
 
   const streamEventsHub = new StreamEventsHub();
   const httpServer = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
-  stageWsServer.attach(httpServer, { streamEventsHub });
+  stageWsServer.attach(httpServer, { streamEventsHub, roomManager });
 
   return { httpServer, streamEventsHub };
 }
@@ -211,6 +211,126 @@ async function testParseUrlExtraction() {
   assert.strictEqual(parseUrl('/ws'), null);
 }
 
+async function testLateJoinerReceivesReplayedProducers() {
+  // Locks the late-joiner replay contract in stageWsServer (the live-patched
+  // path on lines ~130-155). When subscribe-channel arrives and the channel
+  // already has producers, the server must synthesize per-producer
+  // `producer.added` frames so the joining Stage SDK can auto-subscribe.
+  const arn = 'arn:test:stage-replay';
+  const calls = [];
+  const roomManager = {
+    getRoomProducers(roomArn, selfParticipantId) {
+      calls.push({ roomArn, selfParticipantId });
+      return [
+        { id: 'pr-existing-vid', participantId: 'p-bob',     kind: 'video' },
+        { id: 'pr-existing-aud', participantId: 'p-charlie', kind: 'audio' },
+      ];
+    },
+  };
+  const { httpServer, streamEventsHub } = setupServer({ arn, roomManager });
+  const pt = require('../src/auth/participantTokens');
+  const token = pt.sign({ arn, role: 'subscriber' });
+
+  const port = await listen(httpServer);
+  const { ws, messages } = openWs(port, arn);
+  await waitFor(ws, 'open');
+
+  ws.send(JSON.stringify({
+    type: 'subscribe-channel',
+    channelArn: arn,
+    participantId: 'p-alice',
+    token,
+  }));
+
+  // Ack arrives first.
+  await waitForMessage(messages, (m) => m.type === 'subscribed');
+
+  // Both synthetic producer.added frames are replayed.
+  const vid = await waitForMessage(
+    messages,
+    (m) => m.type === 'producer.added' && m.producerId === 'pr-existing-vid',
+  );
+  const aud = await waitForMessage(
+    messages,
+    (m) => m.type === 'producer.added' && m.producerId === 'pr-existing-aud',
+  );
+
+  // Self-exclusion contract: getRoomProducers called with the joiner's own id
+  // so the SDK doesn't get a frame for its own producer.
+  assert.strictEqual(calls.length, 1, 'getRoomProducers should be called once');
+  assert.strictEqual(calls[0].roomArn, arn);
+  assert.strictEqual(calls[0].selfParticipantId, 'p-alice');
+
+  // Frame shape must match _fanOutLocal (makeHubSubscriber.emit) output:
+  // flat top-level fields, channelArn, occurredAt.
+  for (const frame of [vid, aud]) {
+    assert.strictEqual(frame.type, 'producer.added');
+    assert.strictEqual(frame.channelArn, arn);
+    assert.ok(frame.occurredAt, 'occurredAt should be present');
+    assert.ok(typeof frame.producerId === 'string', 'producerId at top level');
+    assert.ok(typeof frame.participantId === 'string', 'participantId at top level');
+    assert.ok(typeof frame.kind === 'string', 'kind at top level');
+  }
+  assert.strictEqual(vid.participantId, 'p-bob');
+  assert.strictEqual(vid.kind, 'video');
+  assert.strictEqual(aud.participantId, 'p-charlie');
+  assert.strictEqual(aud.kind, 'audio');
+
+  // No extra replay frames beyond ack + 2 producers within a short settle window.
+  await new Promise((r) => setTimeout(r, 80));
+  const replayCount = messages.filter((m) => m.type === 'producer.added').length;
+  assert.strictEqual(replayCount, 2, `expected exactly 2 replayed frames; got ${replayCount}`);
+
+  ws.close();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.strictEqual(streamEventsHub.subscriberCount(arn), 0);
+  await new Promise((r) => httpServer.close(r));
+}
+
+async function testNoReplayWhenRoomEmpty() {
+  // Negative case: empty getRoomProducers result => only the `subscribed`
+  // ack arrives, no synthetic frames.
+  const arn = 'arn:test:stage-replay-empty';
+  const calls = [];
+  const roomManager = {
+    getRoomProducers(roomArn, selfParticipantId) {
+      calls.push({ roomArn, selfParticipantId });
+      return [];
+    },
+  };
+  const { httpServer } = setupServer({ arn, roomManager });
+  const pt = require('../src/auth/participantTokens');
+  const token = pt.sign({ arn, role: 'publisher' });
+
+  const port = await listen(httpServer);
+  const { ws, messages } = openWs(port, arn);
+  await waitFor(ws, 'open');
+
+  ws.send(JSON.stringify({
+    type: 'subscribe-channel',
+    channelArn: arn,
+    participantId: 'p-solo',
+    token,
+  }));
+
+  await waitForMessage(messages, (m) => m.type === 'subscribed');
+
+  // Settle window — any spurious replay frames would land here.
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.strictEqual(calls.length, 1, 'getRoomProducers still queried even when empty');
+  assert.strictEqual(calls[0].selfParticipantId, 'p-solo');
+
+  const added = messages.filter((m) => m.type === 'producer.added');
+  assert.strictEqual(added.length, 0,
+    `expected no producer.added frames; got ${JSON.stringify(added)}`);
+  assert.strictEqual(messages.length, 1,
+    `expected only the subscribed ack; got ${JSON.stringify(messages)}`);
+
+  ws.close();
+  await new Promise((r) => httpServer.close(r));
+}
+
 async function main() {
   console.log('\n=== stage WS discovery (hub#146 G1) ===');
   const results = [];
@@ -219,6 +339,8 @@ async function main() {
   results.push(await runTest('invalid token closes connection with 401', testInvalidTokenIsRejected));
   results.push(await runTest('arn mismatch closes connection with 403', testArnMismatchIsRejected));
   results.push(await runTest('parseUrl claims only /api/channels/:arn/ws', testParseUrlExtraction));
+  results.push(await runTest('late joiner receives replayed producer.added frames', testLateJoinerReceivesReplayedProducers));
+  results.push(await runTest('empty room => no replay, only subscribed ack', testNoReplayWhenRoomEmpty));
 
   const passed = results.filter(Boolean).length;
   const total = results.length;

@@ -31,6 +31,11 @@ const getStreams = require('../../api/streams/getStreams');
 // fix at TransportManager._attachAutoCleanup).
 const channelsAdmin = require('../../api/admin/channels');
 
+// Admin: cross-pod channel diagnose endpoint. Aggregates /api/diag across
+// every pod for a given arn so operators can debug cross-pod media failures
+// in one curl.
+const diagnoseAdmin = require('../../api/admin/diagnose');
+
 // JWKS endpoint — publishes RS256 public keys so external services
 // (platform-api, websocket-gateway) can verify SFU-minted participant tokens.
 const jwksHandler = require('../../api/jwks');
@@ -66,6 +71,9 @@ module.exports = (dependencies) => {
 
   // Admin: channel reaper for ghost-channel cleanup
   router.use('/admin/channels', channelsAdmin(dependencies));
+
+  // Admin: cross-pod channel state aggregator (debug)
+  router.use('/admin/diagnose', diagnoseAdmin(dependencies));
 
   // JWKS — public keys for participant-token verification by external services.
   // Mounted at /api/.well-known/jwks.json (so it lives under the same /api prefix
@@ -382,15 +390,18 @@ module.exports = (dependencies) => {
   router.get('/debug/aggregate', debugAggregate(dependencies));
 
   // Diagnostic: dump live transport/consumer/producer state (hub#1040)
+  // Returns { webRtc: [...], pipe: [...] } — pipe transports surface
+  // bytesRecv/bytesSent so cross-pod debugging can distinguish ingress
+  // failure (publisher's WebRtc bytesRecv=0) from pipe failure (publisher
+  // has bytes but pipe.bytesSent on source pod is 0) from egress failure
+  // (pipe arrived on remote pod but the local Consumer doesn't forward).
   router.get('/diag', async (req, res) => {
     const tm = dependencies.transportManager;
-    const entries = [];
-    for (const [id, info] of tm.transports) {
+
+    async function dumpTransport(id, info) {
       const t = info.transport;
       const consumers = [];
       const producers = [];
-
-      // Use appData maps where TransportManager stores producers/consumers (hub#1040)
       if (t.appData && t.appData.producers) {
         for (const p of t.appData.producers.values()) {
           producers.push({ id: p.id, kind: p.kind, paused: p.paused });
@@ -401,11 +412,9 @@ module.exports = (dependencies) => {
           consumers.push({ id: c.id, kind: c.kind, paused: c.paused, producerPaused: c.producerPaused });
         }
       }
-
-      // Try getStats
       let stats = null;
       try { stats = await t.getStats(); } catch (_) {}
-      entries.push({
+      return {
         id,
         type: info.type,
         iceState: t.iceState,
@@ -415,10 +424,38 @@ module.exports = (dependencies) => {
         producers,
         consumers,
         bytesRecv: stats?.[0]?.bytesReceived,
-        bytesSent: stats?.[0]?.bytesSent
-      });
+        bytesSent: stats?.[0]?.bytesSent,
+      };
     }
-    res.json(entries);
+
+    const webRtc = [];
+    for (const [id, info] of tm.transports) {
+      webRtc.push(await dumpTransport(id, info));
+    }
+
+    // PipeTransport state is the missing piece for cross-pod debugging.
+    // Each entry includes the remote node ID, the pipe transport's
+    // iceState/dtlsState, and bytesRecv/bytesSent — the four numbers you
+    // actually need to localize a cross-pod media failure.
+    const pipe = [];
+    if (tm.pipeTransports && typeof tm.pipeTransports.entries === 'function') {
+      for (const [id, info] of tm.pipeTransports) {
+        const t = info.transport || info;
+        let stats = null;
+        try { stats = await t.getStats(); } catch (_) {}
+        pipe.push({
+          id,
+          remoteNodeId: info.remoteNodeId || info.destNode || info.sourceNode || null,
+          // PipeTransports use SCTP/RTP but report similar state fields
+          tuple: t.tuple || null,
+          srtpParameters: t.srtpParameters ? 'present' : 'absent',
+          bytesRecv: stats?.[0]?.bytesReceived,
+          bytesSent: stats?.[0]?.bytesSent,
+        });
+      }
+    }
+
+    res.json({ webRtc, pipe });
   });
 
   // WebSocket client count

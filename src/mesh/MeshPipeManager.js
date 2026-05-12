@@ -266,13 +266,13 @@ class MeshPipeManager {
         }
       }
       if (!pipe) {
-        log.warn({ remoteId: remote.id, producerId: producer.id }, 'no pipe yet, skipping fan-out');
+        log.warn({ arn: roomId, remoteId: remote.id, producerId: producer.id }, 'no pipe yet, skipping fan-out');
         continue;
       }
       try {
         const info = this.transportManager.getPipeTransport(pipe.localTransportId);
         if (!info) {
-          log.error({ transportId: pipe.localTransportId }, 'local pipe transport missing');
+          log.error({ arn: roomId, transportId: pipe.localTransportId }, 'local pipe transport missing');
           this.evictPipe(remote.id, 'local transport missing');
           continue;
         }
@@ -299,10 +299,10 @@ class MeshPipeManager {
         if (result.error) throw new Error(result.error);
 
         pipe.failures = 0;
-        log.info({ producerId: producer.id, remoteId: remote.id, remoteProducerId: result.id }, 'fanned out producer');
+        log.info({ arn: roomId, producerId: producer.id, remoteId: remote.id, remoteProducerId: result.id }, 'fanned out producer');
       } catch (err) {
         pipe.failures = (pipe.failures || 0) + 1;
-        log.error({ remoteId: remote.id, failures: pipe.failures, maxFailures: MAX_PIPE_FAILURES, err: err.message }, 'fan-out failed');
+        log.error({ arn: roomId, remoteId: remote.id, failures: pipe.failures, maxFailures: MAX_PIPE_FAILURES, err: err.message }, 'fan-out failed');
         // "No pipe from <self>" means peer evicted their side; our pipe is
         // half-broken — evict + re-handshake immediately, retry once inline.
         const peerEvicted = /No pipe from /.test(err.message);

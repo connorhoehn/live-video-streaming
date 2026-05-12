@@ -52,9 +52,12 @@ function makeHubSubscriber(ws, arn) {
   };
 }
 
-function attach(httpServer, { streamEventsHub }) {
+function attach(httpServer, { streamEventsHub, roomManager }) {
   if (!streamEventsHub) {
     throw new Error('stageWsServer.attach: streamEventsHub is required');
+  }
+  if (!roomManager) {
+    log.warn('stageWsServer.attach: roomManager not provided — late-joiner replay disabled');
   }
 
   const wss = new WebSocketServer({ noServer: true });
@@ -121,6 +124,36 @@ function attach(httpServer, { streamEventsHub }) {
       try {
         ws.send(JSON.stringify({ type: 'subscribed', channelArn: arn }));
       } catch (_) { /* */ }
+
+      // Replay existing producer state so late joiners discover publishers
+      // that started BEFORE their subscribe. Without this, the second-to-join
+      // browser sees "1 in call" (only itself) while the first-to-join
+      // correctly sees "2 in call" — asymmetric because the SFU only
+      // delivered events post-subscribe by default.
+      if (roomManager && typeof roomManager.getRoomProducers === 'function') {
+        try {
+          const selfId = msg.participantId || null;
+          const existing = roomManager.getRoomProducers(arn, selfId);
+          for (const p of existing) {
+            try {
+              ws.send(JSON.stringify({
+                type: 'producer.added',
+                channelArn: arn,
+                occurredAt: new Date().toISOString(),
+                producerId: p.id,
+                participantId: p.participantId,
+                kind: p.kind,
+                isPiped: false,
+              }));
+            } catch (_) { /* */ }
+          }
+          if (existing.length > 0) {
+            log.info({ arn, replayed: existing.length }, 'replayed existing producers to late joiner');
+          }
+        } catch (e) {
+          log.warn({ arn, err: e.message }, 'producer replay failed');
+        }
+      }
     });
 
     ws.on('close', () => {
