@@ -44,6 +44,8 @@ const MeshCoordinator = require('./mesh/index');
 const WebSocketHandler = require('./websocket/index');
 const StreamEventsHub = require('./ws/streamEvents');
 const stageWsServer = require('./ws/stageWsServer');
+const ChatHub = require('./chat/ChatHub');
+const chatWsServer = require('./chat/chatWsServer');
 const apiRoutes = require('./handlers/api/index');
 
 // Load cluster config from config.json
@@ -321,6 +323,12 @@ class Application {
     //  - stageWsServer (/api/channels/:arn/ws) — fan-out to Stage SDK clients
     this.dependencies.streamEventsHub = new StreamEventsHub();
 
+    // IVS Chat-compatible hub. Cross-pod fan-out via redisMesh pub/sub when
+    // present; in-process only when redisMesh is null (single-pod / tests).
+    this.dependencies.chatHub = new ChatHub({
+      redisMesh: this.dependencies.redisMesh,
+    });
+
     this.dependencies.transportManager = new TransportManager(
       this.dependencies.router,
       this.dependencies.mediasoupConfig
@@ -561,6 +569,12 @@ class Application {
     // upgrade listener fires first; non-matching paths fall through.
     stageWsServer.attach(this.servers.sfuServer, {
       streamEventsHub: this.dependencies.streamEventsHub,
+    });
+
+    // IVS Chat-compatible WS — /api/channels/:arn/chat/socket. Disjoint path
+    // from stageWsServer and Socket.IO, so they coexist on the same http server.
+    chatWsServer.attach(this.servers.sfuServer, {
+      chatHub: this.dependencies.chatHub,
     });
 
     // Initialize WebSocket handler

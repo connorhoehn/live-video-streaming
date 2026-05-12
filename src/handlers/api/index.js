@@ -30,6 +30,10 @@ const getStreams = require('../../api/streams/getStreams');
 // Admin: channel reaper (ghost-channel cleanup; complements the lifecycle
 // fix at TransportManager._attachAutoCleanup).
 const channelsAdmin = require('../../api/admin/channels');
+
+// JWKS endpoint — publishes RS256 public keys so external services
+// (platform-api, websocket-gateway) can verify SFU-minted participant tokens.
+const jwksHandler = require('../../api/jwks');
 const getProducers = require('../../api/producers/index');
 
 // Mesh pipe API (inter-node fan-out)
@@ -62,6 +66,11 @@ module.exports = (dependencies) => {
 
   // Admin: channel reaper for ghost-channel cleanup
   router.use('/admin/channels', channelsAdmin(dependencies));
+
+  // JWKS — public keys for participant-token verification by external services.
+  // Mounted at /api/.well-known/jwks.json (so it lives under the same /api prefix
+  // as the rest of the channel/token API).
+  router.get('/.well-known/jwks.json', jwksHandler());
 
   // Global event subscriptions (IVS EventBridge equivalent)
   router.use('/event-subscriptions', eventSubscriptionsRouter(dependencies));
