@@ -1,0 +1,86 @@
+# Channel reaper CronJob — sweeps idle channels via the existing admin
+# endpoint (POST /api/admin/channels/prune) that ships in src/api/admin/channels.js.
+#
+# Logic on the SFU side:
+#   - list all channels from channelStore
+#   - for each, check Redis `channel:owner:<arn>` (60s TTL written on WHIP heartbeat)
+#   - if absent (no pod has had an active publisher in the last minute)
+#     AND createdAt > olderThanSec → DELETE the channel
+#
+# olderThanSec=300 (5 min) is the design target from the hangout work: users
+# who rejoin within 5 min after the last leave land in the same channel; after
+# 5 min the channel is gone and the next click creates a fresh one. Matches
+# Zoom/Teams "rejoin same call within grace window" UX.
+#
+# Cadence: every 5 minutes (cron */5). Aligned with olderThanSec so a freshly
+# orphaned channel gets reaped within ~10 min worst case.
+#
+# Token: ADMIN_TOKEN, injected from the `admin-token` Secret. Generate via
+# hack/genadmin.sh once per cluster.
+
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: channel-reaper
+  namespace: live-streaming
+  labels:
+    managed-by: tilt
+    component: reaper
+spec:
+  # Every 5 minutes. Light enough that we don't burn cluster cycles; aligned
+  # with the 5-min grace window so cleanup latency stays bounded.
+  schedule: "*/5 * * * *"
+  # Don't pile up Jobs if a run drags — the reaper is idempotent, but two of
+  # them DELETE'ing the same channels would just race harmlessly. Forbid keeps
+  # things tidy.
+  concurrencyPolicy: Forbid
+  # Bounded history so old completed/failed Jobs don't accumulate in etcd.
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  startingDeadlineSeconds: 60
+  jobTemplate:
+    spec:
+      # Don't retry a failed sweep — if the SFU is down, the NEXT run in 5 min
+      # will catch up. Avoids tight crash-loops.
+      backoffLimit: 0
+      ttlSecondsAfterFinished: 600
+      template:
+        metadata:
+          labels:
+            component: reaper
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: reaper
+              image: curlimages/curl:8.10.1
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: ADMIN_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: admin-token
+                      key: token
+              # In-cluster SFU URL. Service is headless ClusterIP — DNS
+              # round-robins across pods, which is fine: the reaper endpoint is
+              # idempotent and any pod can serve it (channelStore is Redis-backed).
+              args:
+                - -sS
+                - --fail-with-body
+                - --max-time
+                - "60"
+                - -X
+                - POST
+                - -H
+                - "Authorization: Bearer $(ADMIN_TOKEN)"
+                - -H
+                - "Content-Type: application/json"
+                - -d
+                - '{"olderThanSec": 300, "dryRun": false, "limit": 500}'
+                - http://sfu.live-streaming.svc.cluster.local:3001/api/admin/channels/prune
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 16Mi
+                limits:
+                  cpu: 100m
+                  memory: 32Mi
