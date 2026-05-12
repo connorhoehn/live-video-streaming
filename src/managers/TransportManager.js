@@ -7,6 +7,69 @@ const log = require('../log').child({ subsystem: 'transport' });
 const EventEmitter = require('events');
 const metrics = require('../observability/metrics');
 
+// Grace window after ICE goes 'disconnected' before we force-close the transport.
+// Mediasoup's 'disconnected' is recoverable (consecutive STUN check failures); a
+// real browser refresh / network drop will follow with 'closed' or stay stuck.
+// 12s matches the chrome WebRTC reconnect attempt window.
+const ICE_DISCONNECT_GRACE_MS = parseInt(process.env.ICE_DISCONNECT_GRACE_MS, 10) || 12000;
+
+/**
+ * Auto-close a transport when its peer has gone away. Without this, a browser
+ * refresh (no DELETE sent on the WHIP resource) leaks the transport, its
+ * producer(s), the room participant, recording session, and any source-producer
+ * registry claims — the next publish attempt then conflicts with the held
+ * resources. The actual cleanup chain lives on producer.observer.once('close')
+ * in src/api/channels/whip.js; this just ensures it fires.
+ *
+ * Triggers:
+ *   - icestatechange === 'closed'  → terminal, close immediately
+ *   - icestatechange === 'disconnected' → start grace timer; cancel on reconnect
+ *   - dtlsstatechange === 'failed' | 'closed' → close immediately
+ */
+function _attachAutoCleanup(transport) {
+  let graceTimer = null;
+  let closed = false;
+
+  const close = (reason) => {
+    if (closed) return;
+    closed = true;
+    if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+    log.info({ transportId: transport.id, reason }, 'auto-closing transport (peer gone)');
+    try { transport.close(); } catch (e) {
+      log.warn({ transportId: transport.id, err: e.message }, 'transport.close() threw');
+    }
+  };
+
+  transport.on('icestatechange', (state) => {
+    if (state === 'connected' || state === 'completed') {
+      if (graceTimer) {
+        log.info({ transportId: transport.id }, 'ICE recovered — cancelling auto-close timer');
+        clearTimeout(graceTimer); graceTimer = null;
+      }
+      return;
+    }
+    if (state === 'disconnected') {
+      if (graceTimer || closed) return;
+      log.info({ transportId: transport.id, graceMs: ICE_DISCONNECT_GRACE_MS }, 'ICE disconnected — arming auto-close timer');
+      graceTimer = setTimeout(() => close('ice-disconnect-grace-expired'), ICE_DISCONNECT_GRACE_MS);
+      return;
+    }
+    if (state === 'closed') return close('ice-closed');
+  });
+
+  transport.on('dtlsstatechange', (state) => {
+    if (state === 'failed' || state === 'closed') return close(`dtls-${state}`);
+  });
+
+  // If the transport closes for any other reason (manual, router shutdown,
+  // worker died), clear our timer to avoid a stray close() on an already-dead
+  // transport.
+  transport.observer.once('close', () => {
+    closed = true;
+    if (graceTimer) { clearTimeout(graceTimer); graceTimer = null; }
+  });
+}
+
 /**
  * Attach DTLS + ICE observers to a freshly-created WebRtcTransport so we can
  * record handshake latency + selected candidate-pair type in Prometheus.
@@ -48,15 +111,13 @@ function _attachWebRtcMetrics(transport) {
   };
   transport.on('iceselectedtuplechange', onTupleChange);
   // On first ICE-connected, the tuple is attached to the transport.
+  // Note: terminal-state close-on-fail logic lives in _attachAutoCleanup,
+  // which catches a strictly larger set of cases (disconnected-with-grace,
+  // closed, dtls-failed/closed). Don't duplicate it here.
   transport.on('icestatechange', (state) => {
     log.debug({ transportId: transport.id, iceState: state }, 'ICE state change');
     if (state === 'disconnected' || state === 'failed') {
       log.warn({ transportId: transport.id, iceState: state }, 'ICE connectivity lost');
-      // Auto-close: when ICE fails (tab closed, network loss), tear down the
-      // transport so producers/consumers don't linger as orphans.
-      if (state === 'failed') {
-        try { transport.close(); } catch (_) {}
-      }
     }
     if (state === 'connected' || state === 'completed') {
       onTupleChange(transport.iceSelectedTuple);
@@ -139,6 +200,7 @@ class TransportManager extends EventEmitter {
         participantId: options.participantId
       });
       _attachWebRtcMetrics(transport);
+      _attachAutoCleanup(transport);
 
       log.info({ transportId: transport.id, type: 'producer', roomId: options.roomId, participantId: options.participantId }, 'WebRTC transport created');
       this.emit('transportCreated', {
@@ -199,6 +261,7 @@ class TransportManager extends EventEmitter {
         participantId: options.participantId
       });
       _attachWebRtcMetrics(transport);
+      _attachAutoCleanup(transport);
 
       log.info({ transportId: transport.id, type: 'consumer', roomId: options.roomId, participantId: options.participantId }, 'WebRTC transport created');
       this.emit('transportCreated', {
@@ -827,3 +890,5 @@ class TransportManager extends EventEmitter {
 }
 
 module.exports = TransportManager;
+// Exported for direct unit testing — production callers go through the class.
+module.exports._attachAutoCleanup = _attachAutoCleanup;

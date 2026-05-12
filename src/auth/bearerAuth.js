@@ -65,3 +65,6 @@ module.exports = (channelStore) => ({ allowStreamKey, allowJwt, requireRole } = 
       return res.status(403).json({ error: 'invalid credentials' });
     } catch (e) { res.status(500).json({ error: e.message }); }
   };
+
+// Exported for non-middleware consumers (e.g. stage WS upgrade handler).
+module.exports.verifyAny = verifyAny;

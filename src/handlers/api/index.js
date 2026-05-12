@@ -27,6 +27,9 @@ const getStats = require('../../api/stats/getStats');
 const createStream = require('../../api/streams/createStream');
 const getStreams = require('../../api/streams/getStreams');
 
+// Admin: channel reaper (ghost-channel cleanup; complements the lifecycle
+// fix at TransportManager._attachAutoCleanup).
+const channelsAdmin = require('../../api/admin/channels');
 const getProducers = require('../../api/producers/index');
 
 // Mesh pipe API (inter-node fan-out)
@@ -56,6 +59,9 @@ module.exports = (dependencies) => {
 
   // Mount channels API
   router.use('/channels', channelsRouter(dependencies));
+
+  // Admin: channel reaper for ghost-channel cleanup
+  router.use('/admin/channels', channelsAdmin(dependencies));
 
   // Global event subscriptions (IVS EventBridge equivalent)
   router.use('/event-subscriptions', eventSubscriptionsRouter(dependencies));

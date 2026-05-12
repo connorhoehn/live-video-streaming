@@ -42,6 +42,8 @@ const { startTransportReaper, stopTransportReaper } = require('./diagnostics/tra
 const { makeHttpRequest } = require('./utils/http');
 const MeshCoordinator = require('./mesh/index');
 const WebSocketHandler = require('./websocket/index');
+const StreamEventsHub = require('./ws/streamEvents');
+const stageWsServer = require('./ws/stageWsServer');
 const apiRoutes = require('./handlers/api/index');
 
 // Load cluster config from config.json
@@ -313,6 +315,12 @@ class Application {
     });
 
     this.dependencies.roomManager = new RoomManager();
+
+    // Per-channel realtime push hub. Consumed by:
+    //  - WHIP / channel transport handlers (producer.added / removed)
+    //  - stageWsServer (/api/channels/:arn/ws) — fan-out to Stage SDK clients
+    this.dependencies.streamEventsHub = new StreamEventsHub();
+
     this.dependencies.transportManager = new TransportManager(
       this.dependencies.router,
       this.dependencies.mediasoupConfig
@@ -546,6 +554,13 @@ class Application {
 
     this.servers.sfuServer = sfuApp.listen(this.config.sfuPort, () => {
       console.log(`SFU server running on port ${this.config.sfuPort}`);
+    });
+
+    // Stage discovery WS — IVS-compat /ws endpoint consumed by web-broadcast-shim
+    // Stage SDK. Must be attached before WebSocketHandler/Socket.IO so its
+    // upgrade listener fires first; non-matching paths fall through.
+    stageWsServer.attach(this.servers.sfuServer, {
+      streamEventsHub: this.dependencies.streamEventsHub,
     });
 
     // Initialize WebSocket handler

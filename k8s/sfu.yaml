@@ -119,6 +119,15 @@ spec:
             - name: dtls-cert
               mountPath: /app/dtls
               readOnly: true
+            # Shared RS256 JWT signing keypair. Every replica mounts the same
+            # Secret so a participant token minted on one pod verifies on any
+            # other — without this, the headless Service round-robins requests
+            # across pods that each generated their own ephemeral keypair on
+            # startup (see src/auth/keys.js:73-87), causing intermittent 403s
+            # on WHIP/WHEP. Provision the Secret out-of-band via hack/genkeys.sh.
+            - name: jwt-keys
+              mountPath: /etc/jwt-keys
+              readOnly: true
             # Recording output: emptyDir so the MP4 survives container restart
             # (mediasoup crash/restart). Pod delete still wipes it — fine for
             # dev; prod uses destination=s3 so the source of truth is S3.
@@ -167,5 +176,9 @@ spec:
         - name: dtls-cert
           secret:
             secretName: dtls-cert
+        - name: jwt-keys
+          secret:
+            secretName: jwt-keys
+            optional: true  # falls back to ephemeral per-pod keys if absent
         - name: recordings
           emptyDir: {}

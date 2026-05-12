@@ -136,6 +136,13 @@ class Emitter {
     if (set) set.delete(handler);
   }
 
+  // amazon-ivs-web-broadcast exposes both DOM-style (addEventListener) and
+  // EventEmitter-style (.on / .off) APIs. Keep both aliased so consumer code
+  // written against either flavor (including the IVS reference samples) works
+  // unmodified against the shim.
+  on(type, handler) { this.addEventListener(type, handler); }
+  off(type, handler) { this.removeEventListener(type, handler); }
+
   _emit(type, ...args) {
     const set = this._listeners.get(type);
     if (!set) return;

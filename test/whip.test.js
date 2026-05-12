@@ -142,6 +142,7 @@ function mockTransportManager() {
       return p;
     },
     getProducer(id) { return producers.get(id) || null; },
+    getTransportCount() { return transports.size; },
     _transports: transports,
     _producers: producers,
   };
@@ -232,13 +233,10 @@ async function testHappyPath() {
   // whipHandler returns [auth, handler] array
   const [authMiddleware, handler] = whipHandler;
 
-  // Run auth middleware first
   let authPassed = false;
-  const next = () => { authPassed = true; };
-  await authMiddleware(req, res, next);
+  await authMiddleware(req, res, () => { authPassed = true; });
   assert.strictEqual(authPassed, true, 'auth should pass with valid streamKey');
 
-  // Run handler
   await handler(req, res);
 
   // Verify response
@@ -288,13 +286,11 @@ async function testAuthRejectsMissingToken() {
     body: VALID_SDP_OFFER,
   });
   const res = makeRes();
-  let nextCalled = false;
-  const next = () => { nextCalled = true; };
-
-  await authMiddleware(req, res, next);
+  let authNext = false;
+  await authMiddleware(req, res, () => { authNext = true; });
 
   assert.strictEqual(res.statusCode, 401, 'should return 401 Unauthorized');
-  assert.strictEqual(nextCalled, false, 'next should not be called');
+  assert.strictEqual(authNext, false, 'next should not be called past auth');
 }
 
 async function testAuthRejectsInvalidToken() {
@@ -309,13 +305,11 @@ async function testAuthRejectsInvalidToken() {
     body: VALID_SDP_OFFER,
   });
   const res = makeRes();
-  let nextCalled = false;
-  const next = () => { nextCalled = true; };
-
-  await authMiddleware(req, res, next);
+  let authNext = false;
+  await authMiddleware(req, res, () => { authNext = true; });
 
   assert.strictEqual(res.statusCode, 403, 'should return 403 for invalid token');
-  assert.strictEqual(nextCalled, false, 'next should not be called');
+  assert.strictEqual(authNext, false, 'next should not be called past auth');
 }
 
 async function testDrainGuard() {
@@ -328,7 +322,7 @@ async function testDrainGuard() {
 
     const channelStore = mockChannelStore();
     const whipHandler = require('../src/api/channels/whip')({ channelStore });
-    const [authMiddleware, handler] = whipHandler;
+    const handler = whipHandler[whipHandler.length - 1];
 
     const req = makeReq({
       params: { arn: encodeURIComponent('arn:test') },
@@ -359,7 +353,7 @@ async function testInvalidSdpReturns415() {
     roomManager,
     transportManager,
   });
-  const [authMiddleware, handler] = whipHandler;
+  const handler = whipHandler[whipHandler.length - 1];
 
   const req = makeReq({
     params: { arn: encodeURIComponent('arn:test') },
@@ -380,7 +374,7 @@ async function testInvalidSdpReturns415() {
 async function testEmptySdpReturns415() {
   const channelStore = mockChannelStore();
   const whipHandler = require('../src/api/channels/whip')({ channelStore });
-  const [authMiddleware, handler] = whipHandler;
+  const handler = whipHandler[whipHandler.length - 1];
 
   const req = makeReq({
     params: { arn: encodeURIComponent('arn:test') },
@@ -404,7 +398,7 @@ async function testParticipantIdFromQuery() {
     roomManager,
     transportManager,
   });
-  const [authMiddleware, handler] = whipHandler;
+  const handler = whipHandler[whipHandler.length - 1];
 
   const customParticipantId = 'custom-participant-123';
   const arn = 'arn:test';
@@ -433,7 +427,7 @@ async function testLocationHeaderFormat() {
     roomManager,
     transportManager,
   });
-  const [authMiddleware, handler] = whipHandler;
+  const handler = whipHandler[whipHandler.length - 1];
 
   const arn = 'arn:local:channel:test/special-chars/channel';
   const req = makeReq({

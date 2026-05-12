@@ -57,6 +57,11 @@ All 8 critical IVS-parity gaps shipped (hub#140-146, #235-236):
 - ✅ HLS Timed Metadata (hub#141, #235)
 - ✅ DisconnectParticipant / DisconnectUser (hub#142)
 - ✅ Web Broadcast SDK + Player SDK shims (hub#146, #147, #152)
+  — `/api/channels/:arn/ws` discovery adapter landed post-parity
+  (`src/ws/stageWsServer.js`); shim's `subscribe-channel` flow now
+  exercised end-to-end. Prior to this, `StreamEventsHub` was never
+  instantiated in `app.js` so WHIP's `producer.added` emissions
+  silently no-op'd in production.
 - ✅ Recording retention worker (hub#144)
 - ✅ Auth hardening RS256 + JWKS (hub#145)
 - ✅ Sustained-load testing 50×500 (hub#143)
