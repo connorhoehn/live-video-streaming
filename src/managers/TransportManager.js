@@ -13,6 +13,14 @@ const metrics = require('../observability/metrics');
 // 12s matches the chrome WebRTC reconnect attempt window.
 const ICE_DISCONNECT_GRACE_MS = parseInt(process.env.ICE_DISCONNECT_GRACE_MS, 10) || 12000;
 
+// Per-pod admission control. Read once at module load; tests that need to
+// bump the ceiling do so by setting MAX_TRANSPORTS_PER_POD before requiring
+// this module. We warn at 80% capacity and refuse new transports at 100%.
+function _maxTransportsPerPod() {
+  const raw = parseInt(process.env.MAX_TRANSPORTS_PER_POD, 10);
+  return Number.isFinite(raw) && raw > 0 ? raw : 1000;
+}
+
 /**
  * Auto-close a transport when its peer has gone away. Without this, a browser
  * refresh (no DELETE sent on the WHIP resource) leaks the transport, its
@@ -163,11 +171,36 @@ class TransportManager extends EventEmitter {
   getIceServers() {
     return this.iceServers;
   }
+
+  /**
+   * Admission control: reject new transport creation once the pod has hit its
+   * MAX_TRANSPORTS_PER_POD ceiling. Emits the sfu_pod_transport_count gauge
+   * on every call so operators can graph the pod's headroom. WHIP/WHEP entry
+   * handlers translate the thrown POD_AT_CAPACITY error into a 503 + Retry-After.
+   */
+  _admitTransport() {
+    const max = _maxTransportsPerPod();
+    const current = this.transports.size;
+    try { metrics.setPodTransportCount(current); } catch (_) {}
+    if (current >= max) {
+      const err = new Error(`pod at capacity (${current}/${max} transports)`);
+      err.code = 'POD_AT_CAPACITY';
+      log.warn({ current, max }, 'admission control — rejecting transport: pod at capacity');
+      throw err;
+    }
+    if (current >= Math.floor(max * 0.8)) {
+      log.warn({ current, max }, 'admission control — pod >= 80% capacity');
+    }
+  }
   /**
    * Create WebRTC Producer Transport
    */
   async createProducerTransport(options = {}) {
     try {
+      // Admission gate: refuse if pod is at MAX_TRANSPORTS_PER_POD. Throws
+      // POD_AT_CAPACITY which WHIP translates into 503 + Retry-After. Runs
+      // before router.createWebRtcTransport so we don't waste a port.
+      this._admitTransport();
       const transportOptions = {
         enableUdp: this.config.enableUdp,
         enableTcp: this.config.enableTcp,
@@ -199,6 +232,7 @@ class TransportManager extends EventEmitter {
         roomId: options.roomId,
         participantId: options.participantId
       });
+      try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
       _attachWebRtcMetrics(transport);
       _attachAutoCleanup(transport);
 
@@ -229,6 +263,9 @@ class TransportManager extends EventEmitter {
    */
   async createConsumerTransport(options = {}) {
     try {
+      // Admission gate: see createProducerTransport. WHEP translates the
+      // thrown POD_AT_CAPACITY into 503 + Retry-After at the entry handler.
+      this._admitTransport();
       const transportOptions = {
         enableUdp: this.config.enableUdp,
         enableTcp: this.config.enableTcp,
@@ -260,6 +297,7 @@ class TransportManager extends EventEmitter {
         roomId: options.roomId,
         participantId: options.participantId
       });
+      try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
       _attachWebRtcMetrics(transport);
       _attachAutoCleanup(transport);
 

@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const mediasoup = require('mediasoup');
+const log = require('./log').child({ subsystem: 'app' });
 
 // Core components (legacy — used only when USE_DISTRIBUTED_CORE is false)
 const ClusterCoordinator = require('./core/ClusterCoordinator');
@@ -101,7 +102,7 @@ class Application {
 
     try {
       const mode = this.useDistributedCore ? 'distributed-core' : 'legacy coordinator';
-      console.log(`Initializing application ${this.config.nodeId} [${mode}]...`);
+      log.info({ nodeId: this.config.nodeId, mode }, 'initializing application');
 
       // Initialize MediaSoup
       await this.initializeMediaSoup();
@@ -132,10 +133,10 @@ class Application {
       }
 
       this.isInitialized = true;
-      console.log(`Application ${this.config.nodeId} initialized successfully`);
+      log.info({ nodeId: this.config.nodeId }, 'application initialized successfully');
 
     } catch (error) {
-      console.error('Application initialization failed:', error);
+      log.error({ err: error.message, stack: error.stack }, 'application initialization failed');
       throw error;
     }
   }
@@ -207,7 +208,7 @@ class Application {
 
     // Attach crash detection handler
     this.dependencies.worker.on('died', () => {
-      console.error(`MediaSoup worker died [pid:${this.dependencies.worker.pid}]`);
+      log.error({ pid: this.dependencies.worker.pid }, 'MediaSoup worker died');
       this.restartWorker();
     });
 
@@ -230,17 +231,17 @@ class Application {
 
     this.dependencies.mediasoupConfig = mediasoupConfig;
 
-    console.log(`MediaSoup worker and router created for ${this.config.nodeId}`);
+    log.info({ nodeId: this.config.nodeId }, 'MediaSoup worker and router created');
   }
 
   async restartWorker() {
     try {
-      console.log('Restarting MediaSoup worker...');
+      log.info('restarting MediaSoup worker');
 
       const newWorker = await mediasoup.createWorker(this.dependencies.mediasoupConfig.worker);
 
       newWorker.on('died', () => {
-        console.error(`MediaSoup worker died [pid:${newWorker.pid}]`);
+        log.error({ pid: newWorker.pid }, 'MediaSoup worker died');
         this.restartWorker();
       });
 
@@ -258,9 +259,9 @@ class Application {
 
       this.dependencies.transportManager.router = newRouter;
 
-      console.log(`MediaSoup worker restarted successfully [pid:${newWorker.pid}]`);
+      log.info({ pid: newWorker.pid }, 'MediaSoup worker restarted successfully');
     } catch (error) {
-      console.error('Failed to restart MediaSoup worker:', error);
+      log.error({ err: error.message, stack: error.stack }, 'failed to restart MediaSoup worker');
       setTimeout(() => this.restartWorker(), 5000);
     }
   }
@@ -279,7 +280,7 @@ class Application {
       this.dependencies.clusterCoordinator = new ClusterCoordinator();
     }
 
-    console.log('Managers initialized');
+    log.info('managers initialized');
   }
 
   async initializeServices() {
@@ -293,9 +294,9 @@ class Application {
       try {
         await this.dependencies.redisMesh.connect();
         await this.dependencies.redisMesh.clearNodeState();
-        console.log('Redis mesh state connected');
+        log.info('Redis mesh state connected');
       } catch (error) {
-        console.warn('Redis mesh state connection failed:', error.message);
+        log.warn({ err: error.message }, 'Redis mesh state connection failed');
       }
     } else {
       // distributed-core mode still needs Redis for channel metadata (HASH store).
@@ -307,9 +308,9 @@ class Application {
       });
       try {
         await this.dependencies._channelRedis.connect();
-        console.log('Channel metadata Redis connected');
+        log.info('channel metadata Redis connected');
       } catch (error) {
-        console.warn('Channel metadata Redis connection failed:', error.message);
+        log.warn({ err: error.message }, 'channel metadata Redis connection failed');
       }
     }
 
@@ -432,7 +433,7 @@ class Application {
       outputDir: process.env.HLS_DIR || '/tmp/hls',
     });
 
-    console.log('Services initialized');
+    log.info('services initialized');
   }
 
   /**
@@ -477,14 +478,14 @@ class Application {
     // participants are routed here. Existing participants on the dead node must
     // reconnect (MediaSoup transports are not transferable).
     clusterAdapter.onRoomReclaimed = (roomId, metadata) => {
-      console.log(`[Reclaim] Re-creating room shell: ${roomId}`);
+      log.info({ roomId }, 'reclaim — re-creating room shell');
       const roomManager = this.dependencies.roomManager;
       if (!roomManager.getRoom(roomId)) {
         roomManager.createRoom({
           roomId,
           metadata: metadata || {},
         }).catch(err => {
-          console.error(`[Reclaim] Failed to re-create room ${roomId}:`, err.message);
+          log.error({ roomId, err: err.message }, 'reclaim — failed to re-create room');
         });
       }
     };
@@ -509,11 +510,11 @@ class Application {
         const resourceId = handle.resourceId || handle.entityId;
         if (!resourceId || !resourceId.startsWith('channels:')) return;
         const arn = resourceId.slice(9);
-        console.log(`[Phase2] Channel orphaned: ${arn} (was on ${handle.ownerNodeId})`);
+        log.info({ arn, prevOwnerNodeId: handle.ownerNodeId }, 'phase2 — channel orphaned');
         const mpm = this.dependencies.meshPipeManager;
         if (mpm && typeof mpm.teardownPipesForRoom === 'function') {
           mpm.teardownPipesForRoom(arn).catch(err => {
-            console.error(`[Phase2] Failed to tear down pipes for orphaned channel ${arn}:`, err.message);
+            log.error({ arn, err: err.message }, 'phase2 — failed to tear down pipes for orphaned channel');
           });
         }
       });
@@ -523,7 +524,7 @@ class Application {
       // transports aren't transferable), but ownership is preserved so the
       // next WHIP publish on this ARN doesn't 307 to a dead node.
       clusterAdapter.onChannelReclaimed = (arn, metadata) => {
-        console.log(`[Phase2] Channel ${arn} reclaimed on ${this.config.nodeId}`);
+        log.info({ arn, nodeId: this.config.nodeId }, 'phase2 — channel reclaimed');
       };
     }
 
@@ -557,7 +558,7 @@ class Application {
     });
     await this.dependencies.singletonManager.start();
 
-    console.log('distributed-core cluster initialized');
+    log.info('distributed-core cluster initialized');
   }
 
   /**
@@ -570,7 +571,7 @@ class Application {
       this.config.signalingUrl
     );
 
-    console.log('Mesh coordination initialized');
+    log.info('mesh coordination initialized');
   }
 
   async initializeServers() {
@@ -594,7 +595,7 @@ class Application {
     });
 
     this.servers.sfuServer = sfuApp.listen(this.config.sfuPort, () => {
-      console.log(`SFU server running on port ${this.config.sfuPort}`);
+      log.info({ port: this.config.sfuPort }, 'SFU server running');
     });
 
     // Stage discovery WS — IVS-compat /ws endpoint consumed by web-broadcast-shim
@@ -695,7 +696,7 @@ class Application {
     coordinatorApp.use('/api', coordinatorApiHandler(this.dependencies.clusterCoordinator));
 
     this.servers.coordinatorServer = coordinatorApp.listen(this.config.coordinatorPort, () => {
-      console.log(`Cluster Coordinator running on port ${this.config.coordinatorPort}`);
+      log.info({ port: this.config.coordinatorPort }, 'cluster coordinator running');
     });
   }
 
@@ -723,7 +724,7 @@ class Application {
         this.startStatsReporting();
 
       } catch (error) {
-        console.warn('Failed to register with cluster:', error.message);
+        log.warn({ err: error.message }, 'failed to register with cluster');
       }
     }
   }
@@ -757,7 +758,7 @@ class Application {
           }
         }
       } catch (error) {
-        console.error('Failed to report stats:', error.message);
+        log.error({ err: error.message }, 'failed to report stats');
       }
     }, 5000);
   }
@@ -776,13 +777,13 @@ class Application {
         // Publish load to cluster so other nodes can make placement decisions
         this.dependencies.clusterAdapter.publishLoad(load);
       } catch (error) {
-        console.error('Failed to publish metrics:', error.message);
+        log.error({ err: error.message }, 'failed to publish metrics');
       }
     }, 5000);
   }
 
   async shutdown() {
-    console.log('Shutting down application...');
+    log.info('shutting down application');
 
     // Stop transport health logger and reaper
     stopTransportHealthLog();
@@ -838,7 +839,7 @@ class Application {
       await this.servers.webServer.stop();
     }
 
-    console.log('Application shutdown complete');
+    log.info('application shutdown complete');
   }
 
   getDependencies() {

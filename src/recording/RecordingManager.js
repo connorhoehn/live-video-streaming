@@ -15,6 +15,30 @@ const log = require('../log').child({ subsystem: 'recording' });
 
 const SEGMENT_TIME_SEC = parseInt(process.env.RECORDING_SEGMENT_SECONDS, 10) || 30;
 
+// Disk-space pre-check before starting a recording. ffmpeg will crash hours
+// in if the filesystem fills up — refusing to start when we're already under
+// the floor is much cheaper than discovering it mid-stream. Default 1 GiB.
+const RECORDING_MIN_FREE_BYTES = (() => {
+  const gb = parseFloat(process.env.RECORDING_MIN_FREE_GB);
+  return (Number.isFinite(gb) && gb >= 0 ? gb : 1) * 1024 * 1024 * 1024;
+})();
+
+// Returns bytes free under `dir`, or null if the check can't run (older node,
+// missing path, fs error). We prefer fs.statfs (node 18.15+) and fall back to
+// fs.statvfsSync-less platforms via a `null` return (treat as unknown — caller
+// decides whether to gate).
+function _bytesFreeAt(dir) {
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const st = fs.statfsSync(dir);
+      // statfs returns bsize (block size) and bavail (available blocks).
+      // Multiply for bytes free to a non-root caller.
+      return Number(st.bsize) * Number(st.bavail);
+    }
+  } catch (_) { /* swallow: handled by null return */ }
+  return null;
+}
+
 function pickFreeUdpPort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -223,6 +247,20 @@ class RecordingManager {
       if (!producers.video && !producers.audio) {
         const err = new Error('no producers in channel');
         err.code = 'NO_PRODUCERS';
+        throw err;
+      }
+
+      // Disk-space pre-check. Probe the recording parent dir (which exists,
+      // unlike the per-channel dir we're about to create). Skip the check
+      // silently if the platform doesn't support statfs — better to attempt
+      // recording than to fail open in dev on macOS/Windows-WSL etc.
+      const freeBytes = _bytesFreeAt(this.outputDir);
+      if (freeBytes != null && freeBytes < RECORDING_MIN_FREE_BYTES) {
+        const err = new Error(
+          `insufficient disk space: ${freeBytes}B free, need ${RECORDING_MIN_FREE_BYTES}B`
+        );
+        err.code = 'INSUFFICIENT_DISK';
+        log.error({ arn, freeBytes, minRequired: RECORDING_MIN_FREE_BYTES, outputDir: this.outputDir }, 'recording refused — insufficient disk');
         throw err;
       }
 

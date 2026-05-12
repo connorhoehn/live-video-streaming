@@ -227,6 +227,16 @@ const activeTransports = new promClient.Gauge({
   registers: [register]
 });
 
+// Pod-level admission-control gauge. Exposed so operators can see how close a
+// pod is to the MAX_TRANSPORTS_PER_POD ceiling at any moment — drives autoscaler
+// HPA decisions and 503 spikes on the WHIP/WHEP entry path.
+const podTransportCount = new promClient.Gauge({
+  name: 'sfu_pod_transport_count',
+  help: 'Current number of WebRTC transports on this pod (used for admission control)',
+  labelNames: ['node_id'],
+  registers: [register]
+});
+
 // -------- Helper API --------
 
 function nodeLabel() {
@@ -276,6 +286,10 @@ function setActiveTransports({ producer, consumer, pipe, plainRecording }) {
   activeTransports.labels(n, 'plain-recording').set(plainRecording || 0);
 }
 
+function setPodTransportCount(count) {
+  podTransportCount.labels(nodeLabel()).set(typeof count === 'number' ? count : 0);
+}
+
 module.exports = {
   register,
   contentType: register.contentType,
@@ -285,7 +299,7 @@ module.exports = {
     localProducers, localConsumers, pipeCount, pipedProducers,
     nodeTotalBitrate, streamBitrate, streamPacketsLost, streamPackets,
     streamBytes, streamJitter, streamRtt, streamFps, streamKeyframeInterval,
-    pipeStreamBitrate, pipeStreamPacketsLost, activeTransports
+    pipeStreamBitrate, pipeStreamPacketsLost, activeTransports, podTransportCount
   },
   counters: { icePairSelected, meshPipeBytes, recordingBytes },
   histograms: { dtlsHandshakeDuration, whipDuration, recordingDuration },
@@ -296,5 +310,6 @@ module.exports = {
   incMeshBytes,
   observeRecording,
   setActiveTransports,
+  setPodTransportCount,
   nodeLabel
 };

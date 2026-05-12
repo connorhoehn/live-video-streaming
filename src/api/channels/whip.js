@@ -123,7 +123,21 @@ module.exports = (deps) => {
       }
       if (deps.recordingManager) {
         deps.recordingManager.startRecording(arn)
-          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') log.error({ err: err.message }, 'WHIP recording start failed'); });
+          .catch(err => {
+            if (!err) return;
+            // NO_PRODUCERS is normal at WHIP boundary (race with producer setup);
+            // swallow silently so we don't spam logs every reconnect.
+            if (err.code === 'NO_PRODUCERS') return;
+            // INSUFFICIENT_DISK is non-fatal for WHIP (publish still succeeds)
+            // but operators must see it — RecordingManager already log.errors
+            // the detail; we log here too so the WHIP-correlated breadcrumb
+            // is present in the request trace.
+            if (err.code === 'INSUFFICIENT_DISK') {
+              log.error({ arn, err: err.message }, 'WHIP recording start refused — INSUFFICIENT_DISK');
+              return;
+            }
+            log.error({ arn, err: err.message }, 'WHIP recording start failed');
+          });
       }
       if (deps.thumbnailManager && plan.kind === 'video') {
         deps.thumbnailManager.ensureChannel(arn)
@@ -189,6 +203,15 @@ module.exports = (deps) => {
       .send(answerSdp);
     }); // end withChannelLock
   } catch (err) {
+    // Admission control: pod is at MAX_TRANSPORTS_PER_POD. Bounce the client
+    // with 503 + Retry-After so the LB sends them to a less-saturated pod.
+    if (err && err.code === 'POD_AT_CAPACITY') {
+      log.warn({ err: err.message }, 'WHIP rejected — pod at capacity');
+      return res.status(503)
+        .set('Retry-After', '5')
+        .type('application/json')
+        .send(JSON.stringify({ error: 'pod at capacity', retryAfter: 5 }));
+    }
     log.error({ err: err.message, stack: err.stack }, 'WHIP failed — 500');
     res.status(500).type('text/plain').send(err.message);
   }

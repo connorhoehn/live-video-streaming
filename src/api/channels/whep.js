@@ -228,6 +228,15 @@ module.exports = (deps) => {
       .set('X-SFU-Node', process.env.NODE_ID || 'unknown')
       .send(answerSdp);
   } catch (err) {
+    // Admission control: pod is at MAX_TRANSPORTS_PER_POD. Bounce the viewer
+    // with 503 + Retry-After so the LB binds them to a less-saturated pod.
+    if (err && err.code === 'POD_AT_CAPACITY') {
+      log.warn({ err: err.message }, 'WHEP rejected — pod at capacity');
+      return res.status(503)
+        .set('Retry-After', '5')
+        .type('application/json')
+        .send(JSON.stringify({ error: 'pod at capacity', retryAfter: 5 }));
+    }
     log.error({ err: err.message, stack: err.stack }, 'WHEP failed — 500');
     res.status(500).type('text/plain').send(err.message);
   }
