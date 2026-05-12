@@ -273,6 +273,9 @@ async function testPruneOrphanRecordingsNoRedis() {
 async function testAuthRequired() {
   console.log('  401 when admin token missing');
 
+  // ADMIN_TOKEN must be set or the endpoint returns 500 (configurator error).
+  process.env.ADMIN_TOKEN = 'admin';
+
   const createRouter = require('../src/api/admin/cleanup');
   const router = createRouter({ redisMesh: null });
 
@@ -294,6 +297,8 @@ async function testAuthRequired() {
 async function testAuthPassesWithValidToken() {
   console.log('  Auth passes with valid Bearer token');
 
+  process.env.ADMIN_TOKEN = 'admin';
+
   const createRouter = require('../src/api/admin/cleanup');
   const router = createRouter({ redisMesh: null });
 
@@ -310,6 +315,29 @@ async function testAuthPassesWithValidToken() {
 
   assert.strictEqual(nextCalled, true, 'next should be called');
   assert.notStrictEqual(res.statusCode, 401, 'should not be 401');
+}
+
+async function testAuthFailsWhenAdminTokenUnset() {
+  console.log('  500 when ADMIN_TOKEN env var is unset');
+
+  delete process.env.ADMIN_TOKEN;
+
+  const createRouter = require('../src/api/admin/cleanup');
+  const router = createRouter({ redisMesh: null });
+
+  const req = makeReq({
+    method: 'GET',
+    headers: { authorization: 'Bearer anything' },
+  });
+  const res = makeRes();
+
+  const authMiddleware = router.stack[0].handle;
+  let nextCalled = false;
+  authMiddleware(req, res, () => { nextCalled = true; });
+
+  assert.strictEqual(res.statusCode, 500, 'expected 500');
+  assert.strictEqual(nextCalled, false, 'next should not be called');
+  assert.ok(res.body.error.includes('ADMIN_TOKEN'), 'expected misconfig error');
 }
 
 // ── Runner ───────────────────────────────────────────────────────────────────
@@ -332,6 +360,7 @@ async function run() {
   // HTTP endpoint tests
   await testAuthRequired();
   await testAuthPassesWithValidToken();
+  await testAuthFailsWhenAdminTokenUnset();
 
   console.log('✅ All /api/admin/cleanup tests passed\n');
 }

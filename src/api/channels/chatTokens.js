@@ -22,16 +22,13 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 'use strict';
 
 const { signChat, CHAT_CAPABILITIES } = require('../../auth/participantTokens');
-
-function isAuthorized(req) {
-  const expected = process.env.ADMIN_TOKEN || 'admin';
-  const auth = req.headers.authorization || '';
-  const m = auth.match(/^Bearer\s+(.+)$/i);
-  return Boolean(m && m[1] === expected);
-}
+const { isAuthorized } = require('../../auth/adminAuth');
 
 const post = (deps) => async (req, res) => {
   try {
+    if (!process.env.ADMIN_TOKEN) {
+      return res.status(500).json({ error: 'server misconfigured: ADMIN_TOKEN unset' });
+    }
     if (!isAuthorized(req)) {
       return res.status(401).type('text/plain').send('unauthorized');
     }

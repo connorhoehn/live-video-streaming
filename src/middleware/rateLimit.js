@@ -3,7 +3,12 @@
  * Tracks requests per IP using sliding window algorithm.
  *
  * Task hub#1032: Prevent resource exhaustion by malicious clients creating
- * unlimited transports. Per-IP limits: 5 WHIP/min, 30 WHEP/min.
+ * unlimited transports. Per-IP limits default to 5 WHIP/min, 30 WHEP/min.
+ *
+ * Environment overrides (parsed as integers; invalid values fall back to the
+ * defaults below):
+ *   WHIP_RATE_LIMIT_MAX  — max WHIP requests per IP per 60s window (default 5)
+ *   WHEP_RATE_LIMIT_MAX  — max WHEP requests per IP per 60s window (default 30)
  */
 
 const log = require('../log').child({ subsystem: 'rate-limit' });
@@ -95,21 +100,30 @@ function rateLimitMiddleware({ windowMs, maxRequests, message = 'Too many reques
   };
 }
 
+function envInt(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 /**
- * WHIP endpoint rate limiter: 5 requests per minute per IP
+ * WHIP endpoint rate limiter: WHIP_RATE_LIMIT_MAX requests per minute per IP
+ * (defaults to 5 when the env var is unset or invalid).
  */
 const whipRateLimit = rateLimitMiddleware({
   windowMs: 60000, // 1 minute
-  maxRequests: 5,
+  maxRequests: envInt('WHIP_RATE_LIMIT_MAX', 5),
   message: 'Too many WHIP publish attempts. Please wait before trying again.'
 });
 
 /**
- * WHEP endpoint rate limiter: 30 requests per minute per IP
+ * WHEP endpoint rate limiter: WHEP_RATE_LIMIT_MAX requests per minute per IP
+ * (defaults to 30 when the env var is unset or invalid).
  */
 const whepRateLimit = rateLimitMiddleware({
   windowMs: 60000, // 1 minute
-  maxRequests: 30,
+  maxRequests: envInt('WHEP_RATE_LIMIT_MAX', 30),
   message: 'Too many WHEP subscribe attempts. Please wait before trying again.'
 });
 

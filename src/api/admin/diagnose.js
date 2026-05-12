@@ -2,7 +2,7 @@
 //
 //   GET /api/admin/diagnose/:arn
 //
-// Auth: Bearer ADMIN_TOKEN (default 'admin').
+// Auth: Bearer ADMIN_TOKEN (env var REQUIRED — endpoint 500s if unset).
 //
 // Why this exists: when "publisher on sfu-0, viewer on sfu-1" fails, the
 // state that matters is split across pods — the publisher's WebRtcTransport
@@ -33,15 +33,7 @@
 
 const { makeHttpRequest } = require('../../utils/http');
 const log = require('../../log').child({ subsystem: 'admin-diagnose' });
-
-function adminAuth(req, res, next) {
-  const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
-  const tok = m && m[1].trim();
-  if (tok !== (process.env.ADMIN_TOKEN || 'admin')) {
-    return res.status(401).json({ error: 'admin token required' });
-  }
-  next();
-}
+const adminAuth = require('../../auth/adminAuth');
 
 async function fetchPodDiag(host, port, timeoutMs = 4000) {
   try {

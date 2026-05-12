@@ -14,6 +14,7 @@ const { createClip, listClips, getClip, downloadClip, deleteClip } = require('./
 const DvrPlaylist = require('../../dvr/DvrPlaylist');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
+const adminAuth = require('../../auth/adminAuth');
 const metrics = require('../../observability/metrics');
 const { checkStreamQuota, checkViewerQuota } = require('../../middleware/quotaMiddleware');
 const { whipRateLimit, whepRateLimit } = require('../../middleware/rateLimit');
@@ -23,12 +24,18 @@ const { whipRateLimit, whepRateLimit } = require('../../middleware/rateLimit');
 function makeWhipHandler(deps) {
   const streamKeyAuth = bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'publisher' });
   const whipAuth = async (req, res, next) => {
-    const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
-    if (m && m[1].trim() === (process.env.ADMIN_TOKEN || 'admin')) {
-      const arn = decodeURIComponent(req.params.arn);
-      req.channel = await deps.channelStore.get(arn);
-      req.authMode = 'admin';
-      return next();
+    // Admin-token bypass: only honored when ADMIN_TOKEN is configured. When
+    // unset we fall straight through to streamKey auth — never accept a
+    // hardcoded default like 'admin' in this path either.
+    const adminToken = process.env.ADMIN_TOKEN;
+    if (adminToken) {
+      const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
+      if (m && m[1].trim() === adminToken) {
+        const arn = decodeURIComponent(req.params.arn);
+        req.channel = await deps.channelStore.get(arn);
+        req.authMode = 'admin';
+        return next();
+      }
     }
     return streamKeyAuth(req, res, next);
   };
@@ -150,13 +157,15 @@ function makeWhipHandler(deps) {
 }
 
 // Returns the channel if the Bearer token is either a valid stream key for the
-// given ARN or matches the admin token. Returns null if auth fails.
+// given ARN or matches the admin token. Returns null if auth fails. The
+// admin-token branch is silently skipped when ADMIN_TOKEN is unset — we never
+// accept a hardcoded default like 'admin'.
 async function resolveChannelAuth(channelStore, arn, authHeader) {
   const m = (authHeader || '').match(/^Bearer\s+(.+)$/);
   if (!m) return null;
   const tok = m[1].trim();
-  const adminToken = process.env.ADMIN_TOKEN || 'admin';
-  if (tok === adminToken) {
+  const adminToken = process.env.ADMIN_TOKEN;
+  if (adminToken && tok === adminToken) {
     return channelStore.get(arn);
   }
   const ch = await channelStore.resolveByKey(tok);
@@ -407,7 +416,9 @@ module.exports = (deps) => {
     }
   });
 
-  r.post('/', express.json({ limit: '16kb' }), async (req, res) => {
+  // Channel create — admin-gated. GET endpoints (list / get-by-arn) remain
+  // open for discovery; only the bare POST changes.
+  r.post('/', adminAuth, express.json({ limit: '16kb' }), async (req, res) => {
     try {
       const channel = await channelStore.create({
         name: req.body && req.body.name,

@@ -15,19 +15,11 @@
 //   dryRun        bool     POST only; if true, equivalent to GET
 //   limit         number   cap deletions per call (default 500)
 //
-// Auth: Bearer ADMIN_TOKEN (env or default 'admin') — same posture as
-// every other handler under src/api/admin/.
+// Auth: Bearer ADMIN_TOKEN (env var REQUIRED — endpoints 500 if unset) —
+// same posture as every other handler under src/api/admin/.
 
 const log = require('../../log').child({ subsystem: 'admin-channels' });
-
-function adminAuth(req, res, next) {
-  const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
-  const tok = m && m[1].trim();
-  if (tok !== (process.env.ADMIN_TOKEN || 'admin')) {
-    return res.status(401).json({ error: 'admin token required' });
-  }
-  next();
-}
+const adminAuth = require('../../auth/adminAuth');
 
 function parseOlderThanSec(value, fallback = 14400) {
   if (value === undefined || value === null || value === '') return fallback;

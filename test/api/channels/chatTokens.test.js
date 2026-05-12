@@ -6,6 +6,10 @@
 
 const assert = require('assert');
 
+// ADMIN_TOKEN is now required (no 'admin' fallback) — set it before importing
+// the route module so its env reads see a configured value during tests.
+process.env.ADMIN_TOKEN = 'admin';
+
 // ── Stub participantTokens before loading chatTokens ──────────────────────────
 
 const VALID_CAPS = new Set(['SEND_MESSAGE', 'DELETE_MESSAGE', 'DISCONNECT_USER', 'VIEW_MESSAGES']);

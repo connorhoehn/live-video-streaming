@@ -14,17 +14,27 @@
 'use strict';
 
 const log = require('../../log').child({ subsystem: 'api-admin' });
+const { isAuthorized } = require('../../auth/adminAuth');
 
-function isAuthorized(req) {
-  const expected = process.env.ADMIN_TOKEN || 'admin';
-  const auth = req.headers.authorization || '';
-  const m = auth.match(/^Bearer\s+(.+)$/i);
-  return Boolean(m && m[1] === expected);
+function adminAuthOrReject(req, res) {
+  // Mirror the shared middleware's split between "misconfigured" (500) and
+  // "unauthorized" (401), but inside a handler — so we can keep these routes
+  // mounted directly via app.delete(...) rather than reshaping them as a
+  // router.use(adminAuth) sub-router.
+  if (!process.env.ADMIN_TOKEN) {
+    res.status(500).json({ error: 'server misconfigured: ADMIN_TOKEN unset' });
+    return false;
+  }
+  if (!isAuthorized(req)) {
+    res.status(401).type('text/plain').send('unauthorized');
+    return false;
+  }
+  return true;
 }
 
 const disconnectParticipant = (deps) => async (req, res) => {
   try {
-    if (!isAuthorized(req)) return res.status(401).type('text/plain').send('unauthorized');
+    if (!adminAuthOrReject(req, res)) return;
     const arn = decodeURIComponent(req.params.arn);
     const participantId = decodeURIComponent(req.params.participantId);
     const reason = (req.body && req.body.reason) || 'admin disconnect';
@@ -63,7 +73,7 @@ const disconnectParticipant = (deps) => async (req, res) => {
 
 const disconnectChatUser = (deps) => async (req, res) => {
   try {
-    if (!isAuthorized(req)) return res.status(401).type('text/plain').send('unauthorized');
+    if (!adminAuthOrReject(req, res)) return;
     const arn = decodeURIComponent(req.params.arn);
     const userId = decodeURIComponent(req.params.userId);
     const reason = (req.body && req.body.reason) || 'admin disconnect';

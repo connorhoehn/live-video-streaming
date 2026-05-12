@@ -467,7 +467,8 @@ describe('src/api/admin/disconnect.js', () => {
       assert.strictEqual(res.getStatus(), 401);
     });
 
-    it('uses "admin" as default token when ADMIN_TOKEN not set', async () => {
+    it('returns 500 (misconfigured) when ADMIN_TOKEN env var is unset', async () => {
+      // No default token — endpoints must refuse ALL traffic when unconfigured.
       delete process.env.ADMIN_TOKEN;
 
       const deps = { transportManager: makeMockTransportManager({}) };
@@ -481,7 +482,7 @@ describe('src/api/admin/disconnect.js', () => {
 
       await handler(req, res);
 
-      assert.strictEqual(res.getStatus(), 200);
+      assert.strictEqual(res.getStatus(), 500);
     });
   });
 });

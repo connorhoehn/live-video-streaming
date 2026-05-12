@@ -12,15 +12,7 @@
 
 const fs = require('fs');
 const path = require('path');
-
-function adminAuth(req, res, next) {
-  const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
-  const tok = m && m[1].trim();
-  if (tok !== (process.env.ADMIN_TOKEN || 'admin')) {
-    return res.status(401).json({ error: 'admin token required' });
-  }
-  next();
-}
+const adminAuth = require('../../auth/adminAuth');
 
 async function pruneStaleNodes(deps, { staleAfterSec = 30 } = {}) {
   const { redisMesh } = deps;
