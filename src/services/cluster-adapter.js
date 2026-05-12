@@ -59,6 +59,24 @@ class ClusterAdapter {
       ? { type: 'redis', url: redisUrl }
       : { type: 'memory' };
 
+    // distributed-core's createTransport defaults `address` to '127.0.0.1'
+    // (DEFAULT_NODE_OPTIONS.address — the docstring on ClusterTransportConfig
+    // claims '0.0.0.0' but the code disagrees). On bare-metal / single-host
+    // setups that default is fine, but in k8s pods cannot reach each other
+    // on 127.0.0.1, so gossip stays singleton and no cross-pod pubsub flows.
+    //
+    // Explicit:
+    //   - address: bind on all interfaces so peers can connect.
+    //   - announceAddress: the routable address peers should dial back on.
+    //     Defaults to POD_IP/HOST env (set by the k8s manifest via the
+    //     downward API) — set in app.js loadConfig as `this.host`.
+    const listenAddress = process.env.CLUSTER_LISTEN_ADDRESS || '0.0.0.0';
+    const announceAddress =
+      process.env.CLUSTER_ANNOUNCE_ADDRESS ||
+      process.env.POD_IP ||
+      process.env.HOST ||
+      undefined; // let dcore default to listenAddress when nothing routable available
+
     this._cluster = await Cluster.create({
       nodeId: this.nodeId,
       topic: 'sfu-cluster',
@@ -66,6 +84,8 @@ class ClusterAdapter {
       transport: {
         type: 'tcp',
         port: clusterPort,
+        address: listenAddress,
+        announceAddress,
         seedNodes,
       },
       registry: { type: registryType },
