@@ -52,6 +52,12 @@ WORKDIR /app
 # so its peer deps (redis) resolve from the app's install.
 COPY distributed-core/ /distributed-core/
 
+# Strip dcore's build scripts. npm v0.17.1+ runs `prepare` on file: deps
+# even with --ignore-scripts; that script tries to run `tsc` which isn't
+# in this slim runtime image. The pre-built dist/ ships in the rsync'd
+# sibling, so we don't need (or want) `prepare` to fire here.
+RUN node -e "const p=require('/distributed-core/package.json'); delete p.scripts; require('fs').writeFileSync('/distributed-core/package.json', JSON.stringify(p,null,2));"
+
 COPY package*.json ./
 RUN npm install --omit=dev --no-audit --no-fund
 

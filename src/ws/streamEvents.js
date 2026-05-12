@@ -1,14 +1,47 @@
 // Per-channel realtime push hub.
-// Mirrors webhookDispatcher emission points but pushes over an existing
-// socket.io connection instead of POSTing — used by clients that want
-// participant.joined/left + producer.added/removed without polling.
+// Mirrors webhookDispatcher emission points but pushes over a connected
+// socket — used by clients that want participant.joined/left +
+// producer.added/removed without polling.
 //
 // eventType ∈ 'producer.added' | 'producer.removed' | 'participant.joined' | 'participant.left'
+//
+// Single-pod mode: emit() fans out to local subscribers only.
+// Cluster mode: after setClusterAdapter(), emit() ALSO publishes to
+// clusterAdapter.pubsub on topic 'stream-events'. Every pod subscribes
+// to that topic and re-emits to its OWN local subscribers (sourceNodeId
+// echo-suppression prevents loops). This fixes the IVS-shim correctness
+// gap where a /ws subscriber on sfu-1 never sees a producer.added that
+// originated on sfu-0 until something else triggers a mesh pipe.
+
+const CLUSTER_TOPIC = 'stream-events';
 
 class StreamEventsHub {
   constructor() {
     // arn -> Set<socket>
     this.subs = new Map();
+    this._clusterAdapter = null;
+    this._nodeId = null;
+    this._clusterSubId = null;
+  }
+
+  /**
+   * Enable cluster-wide fan-out. Idempotent. Safe to call with a null
+   * adapter (no-op).
+   *
+   * @param {object} adapter  ClusterAdapter (must expose .pubsub.subscribe/publish)
+   * @param {string} nodeId   This pod's id, used to suppress echo of own publishes
+   */
+  setClusterAdapter(adapter, nodeId) {
+    if (this._clusterAdapter) return;
+    if (!adapter || !adapter.pubsub) return;
+    this._clusterAdapter = adapter;
+    this._nodeId = nodeId || null;
+    this._clusterSubId = adapter.pubsub.subscribe(CLUSTER_TOPIC, (_topic, payload) => {
+      if (!payload || typeof payload !== 'object') return;
+      if (payload.sourceNodeId && payload.sourceNodeId === this._nodeId) return;
+      if (!payload.channelArn) return;
+      this._fanOutLocal(payload.channelArn, payload);
+    });
   }
 
   subscribe(arn, socket) {
@@ -34,14 +67,28 @@ class StreamEventsHub {
   }
 
   emit(arn, eventType, payload) {
-    const set = this.subs.get(arn);
-    if (!set || set.size === 0) return;
     const msg = {
       type: eventType,
       channelArn: arn,
       occurredAt: new Date().toISOString(),
+      sourceNodeId: this._nodeId,
       data: payload || {}
     };
+    // 1. Local fanout always.
+    this._fanOutLocal(arn, msg);
+    // 2. Cluster fanout if wired. Fire-and-forget — pubsub.publish returns
+    //    a promise; we don't await to keep the producer hot-path sync.
+    if (this._clusterAdapter && this._clusterAdapter.pubsub) {
+      try {
+        const p = this._clusterAdapter.pubsub.publish(CLUSTER_TOPIC, msg);
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (_) { /* swallow */ }
+    }
+  }
+
+  _fanOutLocal(arn, msg) {
+    const set = this.subs.get(arn);
+    if (!set || set.size === 0) return;
     for (const sock of set) {
       try { sock.emit('stream-event', msg); } catch (_) {}
     }

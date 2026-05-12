@@ -46,6 +46,9 @@ const StreamEventsHub = require('./ws/streamEvents');
 const stageWsServer = require('./ws/stageWsServer');
 const ChatHub = require('./chat/ChatHub');
 const chatWsServer = require('./chat/chatWsServer');
+const SingletonManager = require('./cluster/singletons');
+const RecordingGc = require('./workers/recording-gc');
+const ChannelReaper = require('./workers/channel-reaper');
 const apiRoutes = require('./handlers/api/index');
 
 // Load cluster config from config.json
@@ -461,6 +464,15 @@ class Application {
     // Wire RouterManager to use cluster adapter for PubSub and node discovery
     this.dependencies.routerManager.setClusterAdapter(clusterAdapter);
 
+    // Enable cross-pod fan-out for stream events. Without this, a /ws shim
+    // subscriber connected to a pod where the publisher DIDN'T land doesn't
+    // see producer.added until something else drives a mesh pipe — which
+    // breaks the shim's auto-subscribe flow for the first viewer. Publishes
+    // on this pod fan out to all pods via clusterAdapter.pubsub; each pod
+    // re-emits to its own local /ws subscribers (sourceNodeId echo-suppression
+    // prevents loops).
+    this.dependencies.streamEventsHub.setClusterAdapter(clusterAdapter, this.config.nodeId);
+
     // Handle room reclaim after node failure: re-create the room shell so new
     // participants are routed here. Existing participants on the dead node must
     // reconnect (MediaSoup transports are not transferable).
@@ -523,6 +535,27 @@ class Application {
     if (this.dependencies.meshPipeManager) {
       this.dependencies.meshPipeManager.coordination = this.dependencies.coordination;
     }
+
+    // Leader-elected singleton workers — only one pod in the cluster runs each.
+    // RecordingGc: prunes expired recording entries past their TTL.
+    // ChannelReaper: prunes ghost channels (no live owner key + age > 4h).
+    // Both are no-ops on followers; election state flips drive start/stop.
+    const recordingGc = new RecordingGc({
+      redisMesh: this.dependencies.redisMesh,
+      outputDir: '/tmp/recordings',
+      nodeId: this.config.nodeId,
+    });
+    const channelReaper = new ChannelReaper({
+      channelStore: this.dependencies.channelStore,
+    });
+    this.dependencies.recordingGc = recordingGc;
+    this.dependencies.channelReaper = channelReaper;
+    this.dependencies.singletonManager = new SingletonManager({
+      clusterAdapter,
+      recordingGc,
+      channelReaper,
+    });
+    await this.dependencies.singletonManager.start();
 
     console.log('distributed-core cluster initialized');
   }
@@ -762,6 +795,12 @@ class Application {
     if (this.dependencies.webhookDispatcher) this.dependencies.webhookDispatcher.stop();
     if (this.dependencies.meshPipeManager) this.dependencies.meshPipeManager.stop();
     if (this.dependencies.recordingManager) await this.dependencies.recordingManager.stopAll();
+
+    // Stop leader-elected singletons BEFORE clusterAdapter shutdown — the
+    // election needs the cluster lock service to release leases cleanly.
+    if (this.dependencies.singletonManager) {
+      await this.dependencies.singletonManager.stop();
+    }
 
     // Stop distributed-core cluster (graceful leave)
     if (this.dependencies.clusterAdapter) {

@@ -28,6 +28,7 @@ class SingletonManager {
    * @param {object} deps.clusterAdapter - ClusterAdapter instance (provides cluster, lock, router)
    * @param {object} [deps.recordingGc] - RecordingGc worker instance
    * @param {object} [deps.cloudWatchExporter] - CloudWatchExporter instance
+   * @param {object} [deps.channelReaper] - Channel reaper (ghost-channel sweep)
    * @param {object} [deps.chatCleanup] - Future: chat message cleanup worker
    */
   constructor(deps = {}) {
@@ -113,6 +114,42 @@ class SingletonManager {
 
       await election.start();
       this.elections.set('metrics-aggregator', election);
+    }
+
+    // Singleton: channel-reaper (ghost-channel TTL sweep). Replaces the
+    // curlimages/curl CronJob at k8s/cron-channel-reaper.yaml — in-process
+    // leader-elected reaper has no external-auth concerns and auto-rebalances
+    // when the leader pod dies.
+    if (this.deps.channelReaper) {
+      const election = new ClusterLeaderElection(
+        'channel-reaper',
+        nodeId,
+        cluster.lock,
+        cluster.router,
+        {
+          leaseDurationMs: 15000,
+          renewIntervalMs: 5000,
+          ownsRouter: false,
+          metrics: cluster.metrics
+        }
+      );
+
+      election.on('elected', () => {
+        log.info({ group: 'channel-reaper' }, 'elected leader, starting reaper');
+        this.deps.channelReaper.start();
+        this._updateGauge('channel-reaper', 1);
+      });
+
+      election.on('deposed', () => {
+        log.info({ group: 'channel-reaper' }, 'deposed, stopping reaper');
+        this.deps.channelReaper.stop().catch((err) => {
+          log.warn({ group: 'channel-reaper', err: err.message }, 'stop failed');
+        });
+        this._updateGauge('channel-reaper', 0);
+      });
+
+      await election.start();
+      this.elections.set('channel-reaper', election);
     }
 
     // Singleton: chat-cleanup (future)

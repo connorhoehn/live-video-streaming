@@ -49,6 +49,13 @@ update_settings(max_parallel_updates=4)
 # so the Docker build can resolve the file: dependency.
 local('rsync -a --delete --exclude node_modules --exclude .git ../ui-components/ .ui-components/')
 
+# Same pattern for the sibling distributed-core repo. Dockerfile (line ~46)
+# expects ./distributed-core/ to exist in the build context; the runtime
+# image consumes its pre-built dist/. Without this rsync the in-repo copy
+# drifts behind the sibling's main branch (the entire purpose of the file:
+# dep is to track that branch).
+local('rsync -a --delete --exclude node_modules --exclude .git ../distributed-core/ distributed-core/')
+
 docker_build_with_restart(
     'live-streaming/sfu',
     '.',
