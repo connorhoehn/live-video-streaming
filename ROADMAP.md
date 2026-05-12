@@ -98,26 +98,35 @@ Cluster behavior:
 
 ## IVS Feature Parity Matrix
 
+Activation footnotes:
+- **[L+D]** active in both legacy coordinator mode and distributed-core mode
+- **[D]** active only when `USE_DISTRIBUTED_CORE=true` (see `hack/RUNBOOK-DCORE-FLIP.md`); dormant in default legacy mode
+- **[L+CronJob]** legacy mode relies on the `channel-reaper` k8s CronJob; dcore mode uses the in-process leader-elected singleton
+
 | IVS feature | Status | Notes |
 |---|---|---|
-| Multi-node SFU + mesh fan-out | ✅ | self-healing, validated 3–5 SFUs |
-| Channel resource | ✅ | ARN/streamKey shape matches IVS |
-| WHIP ingest (Stages) | ✅ | validated with Pion |
-| WHEP playback (Stages) | ✅ | validated with Pion |
-| RTMP ingest (Channels) | ✅ | code; validation pending |
-| HLS playback (Channels) | ✅ | code; validation pending |
-| LL-HLS | ✅ | env-toggled |
-| ABR transcoding | ✅ | env-toggled (CPU heavy) |
-| Recording to disk / S3 | ✅ | optional S3 via @aws-sdk/client-s3 |
-| Webhooks (stream.started/ended/recording.completed) | ✅ | retry queue in Redis |
-| JWT participant tokens | ✅ | HS256, role-scoped |
-| Stream-key Bearer auth | ✅ | accepted alongside JWT |
-| Horizontal scaling (manual + HPA) | ✅ | HPA wired |
-| Pod chaos recovery | ✅ | reset broadcast + eviction |
-| Per-stream QoE metrics | ✅ | Prometheus /api/metrics |
-| TURN/STUN | ✅ | coturn |
-| TLS termination | ✅ | cert-manager + traefik (manual one-off) |
-| Prometheus + Grafana | ✅ | pre-built sfu-overview dashboard |
+| Multi-node SFU + mesh fan-out | ✅ [L+D] | self-healing, validated 3–5 SFUs |
+| Channel resource | ✅ [L+D] | ARN/streamKey shape matches IVS |
+| WHIP ingest (Stages) | ✅ [L+D] | validated with Pion |
+| WHEP playback (Stages) | ✅ [L+D] | validated with Pion |
+| RTMP ingest (Channels) | ✅ [L+D] | code; validation pending |
+| HLS playback (Channels) | ✅ [L+D] | code; validation pending |
+| LL-HLS | ✅ [L+D] | env-toggled |
+| ABR transcoding | ✅ [L+D] | env-toggled (CPU heavy) |
+| Recording to disk / S3 | ✅ [L+D] | optional S3 via @aws-sdk/client-s3 |
+| Recording TTL GC (hub#144) | ✅ [D] | `RecordingGc` worker; activates via `SingletonManager` only in dcore mode |
+| Ghost-channel reaper | ✅ [L+CronJob, D] | dcore: in-process leader-elected; legacy: external CronJob (`k8s/channel-reaper-cron.yaml`) |
+| Cross-pod stream-events fan-out | ✅ [D] | dcore: `clusterAdapter.pubsub`; legacy: per-pod only |
+| Webhooks (stream.started/ended/recording.completed) | ✅ [L+D] | retry queue in Redis |
+| JWT participant tokens | ✅ [L+D] | HS256, role-scoped |
+| RS256 + JWKS (hub#145) | ✅ [L+D] | `/.well-known/jwks.json` mounted in both modes |
+| Stream-key Bearer auth | ✅ [L+D] | accepted alongside JWT |
+| Horizontal scaling (manual + HPA) | ✅ [L+D] | HPA wired |
+| Pod chaos recovery | ✅ [L+D] | reset broadcast + eviction (legacy); Raft reclaim (dcore) |
+| Per-stream QoE metrics | ✅ [L+D] | Prometheus /api/metrics |
+| TURN/STUN | ✅ [L+D] | coturn |
+| TLS termination | ✅ [L+D] | cert-manager + traefik (manual one-off) |
+| Prometheus + Grafana | ✅ [L+D] | pre-built sfu-overview dashboard |
 | Multi-region / failover | ❌ | Out of scope (local) |
 | Bit-for-bit AWS SDK wire compat | ❌ | Out of scope |
 | DRM | ❌ | Out of scope |
@@ -199,7 +208,7 @@ Browser-side npm package `@local-ivs/web-broadcast` mimicking [`@amazon-ivs/web-
 
 Under the hood: WHIP for publish, WHEP for subscribe (one per remote participant, discovered via WebSocket push from F5). Drop-in for IVS hangout apps without changing client code.
 
-**Discovery channel:** `/api/channels/:arn/ws` (raw WebSocket, JWT in `subscribe-channel` body). Server-side adapter in `src/ws/stageWsServer.js` bridges `StreamEventsHub` fan-out (`producer.added` / `producer.removed` / `participant.left`) into flat JSON frames the shim's `_handleWsMessage()` consumes. Integration test: `test/stage-ws-server.test.js`.
+**Discovery channel:** `/api/channels/:arn/ws` (raw WebSocket, JWT in `subscribe-channel` body) IS mounted and verified end-to-end (5/5 cross-pod test green per commit b3d5db3). Server-side adapter in `src/ws/stageWsServer.js` bridges `StreamEventsHub` fan-out (`producer.added` / `producer.removed` / `participant.left`) into flat JSON frames the shim's `_handleWsMessage()` consumes. Integration test: `test/stage-ws-server.test.js`. Note: in legacy coordinator mode, fan-out is per-pod only; cross-pod propagation (a viewer on sfu-1 seeing `producer.added` from a WHIP publisher on sfu-2) activates with `USE_DISTRIBUTED_CORE=true`.
 
 ### G2. Player SDK shim (~2 hr)
 Browser-side `@local-ivs/player` mimicking [`@amazon-ivs/player`](https://docs.aws.amazon.com/ivs/latest/LowLatencyUserGuide/player-web.html). Internally wraps `hls.js` pointed at our `/api/channels/:arn/hls/playlist.m3u8`. Methods: `attachHTMLVideoElement`, `load(url)`, `play`, `pause`, `setVolume`, `addEventListener('Player.PLAYING' | 'Error' | 'StateChange')`.

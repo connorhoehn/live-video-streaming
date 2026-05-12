@@ -49,27 +49,48 @@ gaps for `videonowandlater` to drop AWS and consume this repo.
 
 ## Current phase
 
-**IVS-parity COMPLETE (2026-05-01). Now: post-parity hardening +
-distributed-core Phase 1 integration.**
+**IVS-parity code COMPLETE (2026-05-01). Now: post-parity hardening +
+distributed-core activation flip.**
 
-All 8 critical IVS-parity gaps shipped (hub#140-146, #235-236):
-- ✅ IVS Chat wire-protocol (hub#140, #236)
-- ✅ HLS Timed Metadata (hub#141, #235)
-- ✅ DisconnectParticipant / DisconnectUser (hub#142)
+All 8 critical IVS-parity gaps shipped in code (hub#140-146, #235-236);
+runtime activation is split across two modes — see Activation matrix
+below. Production pods today boot in **legacy coordinator mode**
+(`USE_DISTRIBUTED_CORE` unset; see `src/app.js:67`), which means a
+subset of shipped code (RecordingGc, in-process ChannelReaper,
+PipePullHandler, ChannelOwnershipRouter) is dormant.
+
+- ✅ IVS Chat wire-protocol (hub#140, #236) — active in both modes
+- ✅ HLS Timed Metadata (hub#141, #235) — active in both modes
+- ✅ DisconnectParticipant / DisconnectUser (hub#142) — active in both modes
 - ✅ Web Broadcast SDK + Player SDK shims (hub#146, #147, #152)
-  — `/api/channels/:arn/ws` discovery adapter landed post-parity
-  (`src/ws/stageWsServer.js`); shim's `subscribe-channel` flow now
-  exercised end-to-end. Prior to this, `StreamEventsHub` was never
-  instantiated in `app.js` so WHIP's `producer.added` emissions
-  silently no-op'd in production.
-- ✅ Recording retention worker (hub#144)
-- ✅ Auth hardening RS256 + JWKS (hub#145)
+  — `/api/channels/:arn/ws` discovery adapter (`src/ws/stageWsServer.js`)
+  active in both modes; cross-pod fan-out only in distributed-core mode.
+- ✅ Recording retention worker (hub#144) — `src/workers/recording-gc.js`
+  + `SingletonManager` (`src/cluster/singletons.js`) shipped, but
+  `SingletonManager.start()` runs only when `USE_DISTRIBUTED_CORE=true`
+  (see `src/app.js:558`). Legacy mode relies on the
+  `channel-reaper` k8s CronJob (`k8s/channel-reaper-cron.yaml`) as a
+  workaround; the CronJob has been seen in Error state, so flipping
+  the dcore activation is the strategic fix.
+- ✅ Auth hardening RS256 + JWKS (hub#145) — active in both modes
 - ✅ Sustained-load testing 50×500 (hub#143)
 
-VNL can now drop AWS IVS. Current work: production hardening
-(observability via structured logging migration hub#237 complete),
-distributed-core Phase 1 integration (hub#121 smoke regression
-resolved 2026-05-01; Phase 0 complete pending metrics wiring).
+VNL can adopt today on the legacy code paths. Next hardening lever:
+flip `USE_DISTRIBUTED_CORE=true` (see `hack/RUNBOOK-DCORE-FLIP.md`) to
+activate the dormant singleton workers and cross-pod fan-out.
+
+## Activation matrix
+
+| Feature | Code in main | Active in legacy mode | Active in distributed-core mode |
+|---|---|---|---|
+| IVS Chat WS (hub#140) | ✅ | ✅ | ✅ |
+| Stage WS (hub#146) | ✅ | ✅ | ✅ |
+| JWKS endpoint | ✅ | ✅ | ✅ |
+| Cross-pod stream events fanout | ✅ | ❌ (per-pod only) | ✅ |
+| RecordingGc (hub#144) | ✅ | ❌ | ✅ |
+| ChannelReaper singleton | ✅ | ❌ (CronJob fallback) | ✅ |
+| PipePullHandler | ✅ | ❌ | ✅ |
+| ChannelOwnershipRouter (Raft) | ✅ | ❌ | ✅ |
 
 ## Self-driven backlog (ranked by strategic priority)
 
