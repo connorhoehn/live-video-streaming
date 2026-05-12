@@ -67,6 +67,15 @@ spec:
               value: "40001"
             - name: PORT
               value: "3001"
+            # Admin auth — gates POST /api/channels, /api/admin/*, chat-token
+            # mint. Sourced from the `admin-token` Secret (hack/genadmin.sh
+            # provisions). When unset the app refuses admin requests with 500.
+            - name: ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: admin-token
+                  key: token
+                  optional: false
             - name: COORDINATOR_URL
               value: http://coordinator:4000
             - name: REDIS_URL
