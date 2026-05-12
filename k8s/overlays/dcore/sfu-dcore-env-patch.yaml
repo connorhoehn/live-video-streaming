@@ -1,29 +1,25 @@
-# Strategic-merge patch: flip the SFU into distributed-core mode.
+# JSON Patch (RFC 6902): append the two dcore env vars to the sfu container.
 #
-# src/app.js:68 reads USE_DISTRIBUTED_CORE === 'true' and routes the boot
-# through initializeCluster() (src/app.js:443) instead of the legacy
-# initializeMeshCoordination() path. That activates:
-#   - distributed-core ClusterAdapter (Raft + gossip)
-#   - EntityRegistryMeshAdapter (drop-in replacement for redisMesh)
-#   - StreamEventsHub cross-pod fan-out via clusterAdapter.pubsub
-#   - ChannelOwnershipRouter (gated by COORDINATION_OWNERSHIP=on)
-#   - SingletonManager → RecordingGc + ChannelReaper (leader-elected)
-#   - PipePullHandler for on-demand mesh-pipe creation
+# We use JSON Patch instead of strategic-merge because the deployed StatefulSet
+# diverges from k8s/base/sfu.yaml (the cluster was originally created from
+# k8s/sfu.yaml, which set fields like podManagementPolicy and updateStrategy
+# that the base manifest doesn't). A strategic-merge patch would generate
+# "delete these fields" instructions that k8s rejects on existing StatefulSets
+# (`spec: Forbidden: updates to statefulset spec for fields other than ...`).
 #
-# COORDINATION_OWNERSHIP defaults to 'on' in code (src/app.js:499) but we set
-# it explicitly here so the overlay self-documents the intent.
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: sfu
-  namespace: live-streaming
-spec:
-  template:
-    spec:
-      containers:
-        - name: sfu
-          env:
-            - name: USE_DISTRIBUTED_CORE
-              value: "true"
-            - name: COORDINATION_OWNERSHIP
-              value: "on"
+# JSON Patch is surgical — only adds the two env entries, leaves everything
+# else alone.
+#
+# When the manifest drift documented in .agent/MANIFEST-DRIFT.md is resolved
+# and the deployed StatefulSet matches the base, this can revert to the
+# simpler strategic-merge form.
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: USE_DISTRIBUTED_CORE
+    value: "true"
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: COORDINATION_OWNERSHIP
+    value: "on"
