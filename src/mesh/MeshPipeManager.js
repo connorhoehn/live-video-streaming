@@ -307,15 +307,26 @@ class MeshPipeManager {
         // half-broken — evict + re-handshake immediately, retry once inline.
         const peerEvicted = /No pipe from /.test(err.message);
         if (peerEvicted || pipe.failures >= MAX_PIPE_FAILURES) {
-          this.evictPipe(remote.id, peerEvicted ? 'peer reports no pipe' : `${pipe.failures} consecutive failures`);
-          if (peerEvicted && this.nodeId < remote.id) {
+          // Critical: when we know we're about to re-handshake, suppress the
+          // reset broadcast. Reset + fresh-handshake POSTs would race at the
+          // peer; if reset arrives AFTER the peer's handshake handler ran,
+          // the peer evicts the freshly-built pipe and we end up with sfu-0
+          // thinking the pipe exists but sfu-1 having no record.
+          // See: scripts/validate-cross-pod-watch.sh failure mode prior to this fix.
+          const willRehandshake = peerEvicted && this.nodeId < remote.id;
+          this.evictPipe(
+            remote.id,
+            peerEvicted ? 'peer reports no pipe' : `${pipe.failures} consecutive failures`,
+            { sendReset: !willRehandshake }
+          );
+          if (willRehandshake) {
             try {
               await this.ensurePipe(remote);
               const fresh = this.pipes.get(remote.id);
               if (fresh) {
                 const info2 = this.transportManager.getPipeTransport(fresh.localTransportId);
                 const pipeConsumer = await info2.transport.consume({ producerId: producer.id });
-                await makeHttpRequest({
+                const retryBody = await makeHttpRequest({
                   hostname: remote.host, port: remote.port,
                   path: '/api/mesh/pipe/produce', method: 'POST', timeout: 4000,
                   headers: { 'Content-Type': 'application/json' }
@@ -325,10 +336,19 @@ class MeshPipeManager {
                   rtpParameters: pipeConsumer.rtpParameters,
                   paused: pipeConsumer.producerPaused, roomId, participantId
                 });
-                log.info({ remoteId: remote.id }, 'recovered fan-out after re-handshake');
+                // Parse the response — the first attempt does this and throws
+                // on { error: "..." }, but the original retry code didn't,
+                // which is why the misleading "recovered fan-out" log fired
+                // even when the retry actually failed.
+                const retryResult = JSON.parse(retryBody);
+                if (retryResult.error) {
+                  throw new Error(`retry produce failed: ${retryResult.error}`);
+                }
+                fresh.failures = 0;
+                log.info({ arn: roomId, remoteId: remote.id, producerId: producer.id, remoteProducerId: retryResult.id }, 'recovered fan-out after re-handshake');
               }
             } catch (e) {
-              log.error({ remoteId: remote.id, err: e.message }, 'inline recovery failed');
+              log.error({ arn: roomId, remoteId: remote.id, producerId: producer.id, err: e.message }, 'inline recovery failed — peer will not see this producer');
             }
           }
         }
@@ -377,25 +397,46 @@ class MeshPipeManager {
     });
   }
 
-  evictPipe(remoteNodeId, reason) {
+  /**
+   * Tear down our side of a pipe.
+   *
+   * @param {string} remoteNodeId
+   * @param {string} reason  - logged for diagnosis
+   * @param {object} [opts]
+   * @param {boolean} [opts.sendReset=true]  - whether to POST a reset to the
+   *   peer. Default true (legacy callers). Pass false when the caller is
+   *   about to immediately re-handshake — the reset POST would race the
+   *   handshake POST at the peer, and if reset arrives after handshake
+   *   completes, the peer evicts the freshly-built pipe and the rebuild
+   *   silently fails.
+   */
+  evictPipe(remoteNodeId, reason, { sendReset = true } = {}) {
     const pipe = this.pipes.get(remoteNodeId);
     if (!pipe) return;
     this.pipes.delete(remoteNodeId);
-    log.info({ remoteNodeId, reason, transportId: pipe.localTransportId }, 'evicting pipe');
+    log.info({ remoteNodeId, reason, transportId: pipe.localTransportId, sendReset }, 'evicting pipe');
     const info = this.transportManager.getPipeTransport(pipe.localTransportId);
     if (info && info.transport && !info.transport.closed) {
       try { info.transport.close(); } catch (_) {}
     }
     this.transportManager.pipeTransports.delete(pipe.localTransportId);
-    // Tell the peer to drop its side too. Otherwise the lower-id node keeps a
-    // phantom pipe and the higher-id node (us) waits forever for re-handshake.
-    this._sendResetTo(remoteNodeId).catch(() => {});
+    // Tell the peer to drop its side too — unless the caller is about to
+    // re-handshake (in which case the fresh handshake itself signals the
+    // peer to rebuild, and a racing reset would tear down the new pipe).
+    if (sendReset) {
+      this._sendResetTo(remoteNodeId).catch(() => {});
+    }
   }
 
   async _sendResetTo(remoteNodeId) {
     if (!this.coordination.isConnected()) return;
     const remote = await this.coordination.getMember(remoteNodeId);
     if (!remote) return;
+    // Log the POST attempt so reset cascades are visible during debugging.
+    // The previous silent .catch hid every successful reset, making it
+    // impossible to attribute peer-side "broadcast reset" log lines back
+    // to their source without a 3-agent investigation.
+    log.debug({ remoteNodeId }, 'sending reset to peer');
     makeHttpRequest({
       hostname: remote.host,
       port: remote.port,
@@ -403,7 +444,8 @@ class MeshPipeManager {
       method: 'POST',
       timeout: 2000,
       headers: { 'Content-Type': 'application/json' }
-    }, { sourceNodeId: this.nodeId }).catch(() => {});
+    }, { sourceNodeId: this.nodeId })
+      .catch((err) => log.warn({ remoteNodeId, err: err.message }, 'reset POST failed'));
   }
 }
 
