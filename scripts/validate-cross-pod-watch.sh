@@ -181,8 +181,11 @@ for n in $(seq 1 "$N_VIEWERS"); do
   LOG=$(kubectl -n "$NS" exec "$WCLI" -- cat /tmp/xpod-sub-$n.log 2>/dev/null || echo "")
   # wcli subscribe logs one line per m-line: "subscribe: kind=video packets=N bytes=N".
   # A video-only publisher means the audio line will show bytes=0 — take the
-  # MAX across all logged kinds, not just the last line.
-  BYTES=$(echo "$LOG" | grep -oE '(bytes[=:]|received[ ]+|rx[=:]|bytes[Rr]eceived[ :=]+)[ ]*[0-9]+' | grep -oE '[0-9]+' | sort -n | tail -1)
+  # MAX across all logged kinds, not just the last line. Trailing `|| true`
+  # is load-bearing: with `set -e + pipefail` an empty LOG would make grep
+  # exit non-zero and silently abort the for-loop before any viewer is
+  # checked. Was a real bug — surfaced 2026-05-13 (defect 2c verification).
+  BYTES=$(echo "$LOG" | grep -oE '(bytes[=:]|received[ ]+|rx[=:]|bytes[Rr]eceived[ :=]+)[ ]*[0-9]+' | grep -oE '[0-9]+' | sort -n | tail -1 || true)
   [ -z "$BYTES" ] && BYTES=0
   if [ "${BYTES:-0}" -ge "$MIN_BYTES" ]; then
     ok "viewer #$n: $BYTES bytes received"

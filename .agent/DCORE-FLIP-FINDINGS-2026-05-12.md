@@ -234,7 +234,11 @@ prevented the overlay from applying cleanly, **plus defect 2c**
 cannot reach cross-pod fan-out in this environment even after the
 manifest issues are fixed.
 
-### Defect 2c — distributed-core gossip does not converge in k8s
+### Defect 2c — distributed-core gossip does not converge in k8s — **FIXED**
+
+**Status**: FIXED 2026-05-13. distributed-core commit `52dc30a` + live
+verification via `scripts/validate-dcore-gossip.sh` (12/12 pass on
+3-pod k8s cluster). Regression-guarded.
 
 **Symptom**: after a clean scale-to-0 + scale-to-3 cycle in dcore mode,
 each pod's `/api/nodes` returns only itself. No member-joined events.
@@ -269,17 +273,44 @@ nothing.
 cross-pod test passes immediately — `isPiped:true` producer visible on
 sfu-1 after a 12s publish on sfu-0.
 
-**Required follow-up** (multi-session, dcore-side):
-- Enable verbose logging in distributed-core's transport/gossip layer
-  (need to identify the right env / config to set).
-- Audit whether `Cluster.start()` actually triggers join requests to
-  seeds — possibly distributed-core requires a manual `cluster.join()`
-  step that ClusterAdapter doesn't perform.
-- Audit whether the dial-out from sfu-0 to sfu-1's gossip port is
-  hitting any application-level reject (TLS expected? auth?).
+**Root cause (found via 3 parallel research agents)**:
+`ClusterManager.start()` calls `communication.joinCluster()` exactly
+once at boot. Under k8s rolling startup, peers commonly take 15-60s to
+bind their TCP listeners. The initial JOIN sends hit ECONNREFUSED, the
+TCPAdapter retryManager exhausts ~7s of retries, and the error is
+swallowed by `joinCluster()`'s catch that emits a `communication-error`
+event — **which has no listeners in `Cluster.ts` or `ClusterManager.ts`**.
+Silent at the application layer.
 
-Until this is resolved, **dcore mode is non-functional for cross-pod
-media in this cluster**. Legacy mode remains production-default.
+After that single failed join, the gossip timer fires every 1s but
+`sendPeriodicGossip` short-circuits when `aliveMembers.length <= 1`.
+The local node is never seeded into `recentUpdates` (only inbound
+JOIN/GOSSIP populates it). The singleton state is terminal.
+
+**Fix shipped** (distributed-core commit `52dc30a`):
+On each gossip tick where the node is still alone, re-issue
+`joinCluster()`. Once a single peer JOIN-RESPONSE lands, the node
+exits singleton state and the normal gossip path takes over. See
+distributed-core/src/messaging/cluster/ClusterCommunication.ts
+startGossipTimer() and the new
+test/unit/messaging/cluster/ClusterCommunication.coverage.unit.test.ts
+"re-attempts joinCluster when alone (defect 2c)" test.
+
+**Regression guard** (this repo):
+`scripts/validate-dcore-gossip.sh` asserts every SFU pod sees every
+peer in `/api/nodes` AND cross-pod producer fan-out works
+(WHIP on sfu-0 → piped producer visible on sfu-1). 12/12 checks pass
+in dcore mode against the live 3-pod k8s cluster.
+
+**Secondary follow-up (not blocking)**: research agent 3 flagged a
+signature-verify fragility — `KeyManager.verifyClusterPayload`
+reconstructs the payload via `JSON.stringify({...originalPayload})`
+after destructuring out `signature`/`signedBy`/`signedAt`. JSON
+property ordering after a TCP wire round-trip may not match the order
+the sender used at sign-time. With ephemeral per-pod keypairs and
+self-contained verification (peer's pubkey in `signedBy`), this is
+likely not load-bearing today but is a footgun. File for upstream
+distributed-core attention.
 
 ### Defect 2d — k8s/base/sfu.yaml was missing podManagementPolicy
 

@@ -220,6 +220,9 @@ local_resource('validate-mode-parity',    cmd='./scripts/validate-mode-parity.sh
 # channel-pinning, pod-kill) + metrics parity. Run AFTER applying the dcore
 # overlay; asserts the cluster is ready to be production-default.
 local_resource('validate-dcore-flip',     cmd='./scripts/validate-dcore-flip.sh',     resource_deps=['sfu', 'wcli'], auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
+# Defect 2c regression guard — gossip convergence + cross-pod fan-out
+# in dcore mode. Cheap (~60s); run after every distributed-core bump.
+local_resource('validate-dcore-gossip',   cmd='./scripts/validate-dcore-gossip.sh',   resource_deps=['sfu', 'wcli'], auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
 # Mode-flip safety (I7) — manual: take pre-flip snapshot, prompt operator to
 # flip overlay, take post-flip snapshot, diff for safety invariants.
 local_resource('validate-mode-flip-safety', cmd='./scripts/validate-mode-flip-safety.sh', resource_deps=['sfu', 'wcli'], auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
