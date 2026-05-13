@@ -508,6 +508,43 @@ class MeshPipeManager {
    *   completes, the peer evicts the freshly-built pipe and the rebuild
    *   silently fails.
    */
+  /**
+   * Close all piped Producers we hold for the given room (ARN). Called from
+   * app.js's `resource:orphaned` listener when distributed-core notices a
+   * peer's owned channel went orphan — we evict the remote-fed producers so
+   * the local mediasoup router doesn't carry zombie state.
+   *
+   * Before 2026-05-13 this method didn't exist on MeshPipeManager but app.js
+   * was guarded with `typeof === 'function'` and silently no-op'd, leaving
+   * stale `pipedProducers` entries until the per-pipe lifecycle close handler
+   * fired (which only happens when the entire pipe transport closes, not
+   * per-room). Surfaced by K6 research agent 3.
+   *
+   * Returns the count of producers closed for diagnostic logs.
+   */
+  async teardownPipesForRoom(roomId) {
+    if (!roomId) return 0;
+    let closed = 0;
+    for (const [producerId, info] of this.pipedProducers) {
+      if (info && info.roomId === roomId) {
+        // Close the piped Producer via TransportManager so its observer
+        // fires and we get the same cleanup as a natural transport close.
+        const live = this.transportManager
+          && this.transportManager.getProducer
+          && this.transportManager.getProducer(producerId);
+        if (live && !live.closed) {
+          try { live.close(); } catch (_) {}
+        }
+        this.pipedProducers.delete(producerId);
+        closed += 1;
+      }
+    }
+    if (closed > 0) {
+      log.info({ roomId, closed }, 'tore down piped producers for orphaned channel');
+    }
+    return closed;
+  }
+
   evictPipe(remoteNodeId, reason, { sendReset = true } = {}) {
     const pipe = this.pipes.get(remoteNodeId);
     if (!pipe) return;

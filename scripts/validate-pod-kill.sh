@@ -186,13 +186,26 @@ while :; do
   fi
   ATTEMPT=$((ATTEMPT+1))
   # Short publish — 6s — just enough to register a producer.
+  #
+  # Critical: NO inline `pkill -f 'wcli publish'` here. The publisher
+  # was already terminated outside the loop (line 170-171). Re-killing
+  # inside the loop matches our just-launched nohup'd wcli BEFORE it
+  # finishes booting → SIGTERM during early init → zombie [wcli] in
+  # `ps aux` and the log file is never created. Cross-pod-watch &
+  # late-joiner validators don't do the inline pkill and their nohup
+  # log files appear reliably. Surfaced 2026-05-13 (K6 agent research).
+  #
+  # `</dev/null` closes stdin so kubectl exec's session tear-down at
+  # the end of `sh -c "..."` doesn't propagate to the child. `sleep
+  # 0.3` lets wcli get past its argv-parse + fork before the parent
+  # exits.
   kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c "
-    pkill -f 'wcli publish' 2>/dev/null
     nohup wcli publish \
       --url 'http://$SFU1_IP:3001/api/channels/$ARN_ENC/whip' \
       --stream-key '$KEY' \
       --file /tmp/podkill-pub.ivf \
-      >>/tmp/podkill-recover.log 2>&1 &
+      </dev/null >>/tmp/podkill-recover.log 2>&1 &
+    sleep 0.3
   " >/dev/null 2>&1 || true
   # Probe for up to 3s
   for j in 1 2 3; do
@@ -200,7 +213,10 @@ while :; do
     PRODS=$(kubectl -n "$NS" exec "$WCLI" -- \
       curl -sS --max-time 3 -H "Authorization: Bearer $ADMIN_TOKEN" \
       "http://$SFU1_IP:3001/api/channels/$ARN_ENC/producers" 2>/dev/null || echo '[]')
-    COUNT=$(echo "$PRODS" | jq '[.[] | select(.isPiped == false)] | length' 2>/dev/null || echo 0)
+    # /api/channels/<arn>/producers returns {"producers":[{isPiped,...}]}
+    # — the legacy [..] top-level shape was retired. Pre-existing K6
+    # pre-existing-bug, fixed 2026-05-13.
+    COUNT=$(echo "$PRODS" | jq '[.producers[]? | select(.isPiped == false)] | length' 2>/dev/null || echo 0)
     if [ "${COUNT:-0}" -ge 1 ]; then
       RECOVER_T=$(date +%s)
       TTR=$((RECOVER_T - KILL_T0))
