@@ -1,8 +1,47 @@
 # Phase F: Migrate mesh-pipe RPC to PeerMessageDispatcher
 
-Status: **DESIGN — IMPLEMENTATION BLOCKED ON DEFECT 2B** (see `.agent/DCORE-FLIP-FINDINGS-2026-05-12.md`)
+Status: **SHIPPED 2026-05-12** behind `USE_DCORE_PEER_MESSAGING=true` flag.
+Default off — HTTP path remains the production default for one bake cycle.
 Author: 2026-05-12 session
 Target distributed-core version: v0.17.1+
+
+## Shipped artifacts
+
+- `src/services/cluster-adapter.js` — `peerMessaging` + `peerDispatcher` lazy accessors
+  (constructed from `clusterManager.getTransport()`, NOT distributed-core's
+  internal `cluster.peer` which is null in our 'crdt' registry path).
+- `src/mesh/MeshPipeManager.js` — dual-transport. `_sendProduceRpc` helper +
+  branches in `_broadcastReset`, `_sendResetTo`, `ensurePipe`. Handler
+  registration in `_registerDispatcherHandlers` (called from `start()` when
+  `useDcorePeer` is true).
+- `src/app.js` — wires `clusterAdapter.peerMessaging`/`peerDispatcher` onto
+  MeshPipeManager during dcore initialization. Computes `useDcorePeer` from
+  env flag at the same time.
+
+## Test coverage
+
+- `test/cluster-adapter-peer-messaging.test.js` (4/4) — F.0 plumbing
+- `test/mesh-pipe-dcore-transport.test.js` (4/4) — F.1 dual-transport routing
+- `test/mesh-pipe-idempotency.test.js` (5/5) — Phase C regression still green
+- `test/cluster-adapter-bind.test.js` (6/6) — bind-address fix unaffected
+- `test/cluster-adapter-getalivenodes.test.js` (6/6) — defect 2b fix unaffected
+
+## How to enable
+
+```
+USE_DCORE_PEER_MESSAGING=true
+```
+
+— in dcore mode only (plain `USE_DISTRIBUTED_CORE=true` is required for
+PeerMessaging to even exist). The flag is a no-op in legacy mode because
+`clusterAdapter.peerMessaging` returns null when there's no Cluster.
+
+## Live verification (not done in this session)
+
+After flipping to dcore mode AND setting the flag, run
+`scripts/validate-cross-pod-watch.sh` and confirm 5/5 cross-pod-watch
+passes. Compare metrics on `peer.request.duration` vs the legacy
+`mesh.pipe.http.duration` to validate latency profile.
 
 ## Goal
 
@@ -11,46 +50,33 @@ Replace the mesh-pipe HTTP-POST control-plane (3 endpoints under
 (typed request/response over `PeerMessaging` which rides the cluster's
 gossip TCP transport).
 
-## NEW BLOCKER — 2026-05-12 (later same day, post-defect-2b)
+## BLOCKER LIFTED — 2026-05-12 (same day, post-design)
 
-**`cluster.peer` is `null` in our current registry config.** PeerMessaging
-is constructed by `Cluster.create()` only when:
+The "cluster.peer is null in CRDT mode" blocker was overstated. Initial
+investigation noted that `Cluster.create()` only constructs PeerMessaging
+internally for Raft or when `hintedHandoff` is configured (see
+`distributed-core/src/cluster/Cluster.ts:549-628`). But:
 
-1. `registry.type === 'raft'`, OR
-2. `config.hintedHandoff` is configured (a HintedHandoffQueue instance)
+- `Cluster.clusterManager` is **public**
+- `ClusterManager.getTransport()` is **public** (returns the `Transport`)
+- `PeerMessaging` constructor is **exported** and accepts
+  `(nodeId, transport, clusterManager, config?)`
 
-See `distributed-core/src/cluster/Cluster.ts:549-628`. Our ClusterAdapter
-passes `registry: { type: 'crdt' }` and no `hintedHandoff`, so
-`cluster.peer` returns `null`. PeerMessageDispatcher cannot be constructed
-without a PeerMessaging instance.
+So Phase F can construct PeerMessaging itself in ClusterAdapter without
+needing distributed-core to expose anything more:
 
-To unblock Phase F, one of:
-- **Switch to Raft registry** (`registryType: 'raft'`). Significant
-  behavioral change — Raft is a leader-based consensus protocol; CRDT is
-  eventually-consistent. Should be a deliberate decision driven by
-  consistency requirements, not a side-effect of wanting PeerMessaging.
-- **Enable HintedHandoffQueue** (a separate distributed-core component,
-  Redis-backed). Less invasive but adds an unrelated subsystem just to
-  flip a constructor-flag.
-- **Use Cluster.pubsub instead of PeerMessaging** for mesh-pipe RPC.
-  Pubsub is broadcast-shaped (every subscriber gets every message);
-  for point-to-point mesh-pipe RPCs we'd need to add a correlation-id
-  + filter-by-target-nodeId envelope on top. Cluster.pubsub IS available
-  in our current config.
-- **Construct PeerMessaging directly in ClusterAdapter** by getting the
-  transport from `Cluster._transport` (currently private — would need
-  distributed-core to expose it, or a getter added upstream).
+```js
+const { PeerMessaging, PeerMessageDispatcher } = require('distributed-core');
+const peer = new PeerMessaging(
+  this.nodeId,
+  this._cluster.clusterManager.getTransport(),
+  this._cluster.clusterManager
+);
+peer.start();
+const dispatcher = new PeerMessageDispatcher({ peerMessaging: peer });
+```
 
-Given the cost vs. the migration's marginal benefit (the idempotency
-guard at commit cf6d8bf already neutralizes the primary defect 2a
-motivation), the recommended path is to **defer Phase F indefinitely**
-until either (a) we need Raft consistency for another reason, or
-(b) distributed-core grows a public `cluster.peer` accessor that works
-in the CRDT path. Neither is on the current backlog.
-
-The HTTP mesh-pipe RPC remains the production path in both modes.
-Defect 2b is independently fixed (commit 1e42932). Validate-cross-pod-watch
-should pass 5/5 in both modes; needs live verification.
+This is the implemented path. See commit fef449d's follow-up.
 
 ## Why now / why not now
 

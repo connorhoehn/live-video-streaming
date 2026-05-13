@@ -9,6 +9,8 @@ const {
   Cluster,
   MetricsRegistry,
   FailureDetectorBridge,
+  PeerMessaging,
+  PeerMessageDispatcher,
 } = require('distributed-core');
 
 const MediaSoupLoadPlacement = require('../placement/MediaSoupLoadPlacement');
@@ -36,6 +38,11 @@ class ClusterAdapter {
     this._cluster = null;
     this._bridge = null;
     this._loadPublishSub = null;
+    // PeerMessaging + PeerMessageDispatcher are constructed lazily by the
+    // `peerDispatcher` accessor (after this._cluster is started). They're
+    // null in legacy mode or pre-initialize.
+    this._peerMessaging = null;
+    this._peerDispatcher = null;
     this._started = false;
   }
 
@@ -144,6 +151,17 @@ class ClusterAdapter {
   async shutdown() {
     if (!this._started) return;
 
+    // Stop the dispatcher first so handlers stop receiving, then PeerMessaging
+    // so pending requests are rejected, then the bridge + cluster.
+    if (this._peerDispatcher) {
+      try { this._peerDispatcher.stop(); } catch (_) {}
+      this._peerDispatcher = null;
+    }
+    if (this._peerMessaging) {
+      try { this._peerMessaging.stop(); } catch (_) {}
+      this._peerMessaging = null;
+    }
+
     if (this._bridge) {
       await this._bridge.stop();
     }
@@ -154,6 +172,52 @@ class ClusterAdapter {
 
     this._started = false;
     console.log(`[ClusterAdapter] ${this.nodeId} shut down`);
+  }
+
+  /**
+   * Lazy-constructed PeerMessaging that rides this cluster's transport.
+   * Returns null before initialize() has been called.
+   *
+   * Distributed-core's `Cluster.create()` constructs an internal PeerMessaging
+   * only for Raft or when HintedHandoffQueue is configured (see
+   * distributed-core/src/cluster/Cluster.ts:549-628). Our 'crdt' registry
+   * path does neither, so `cluster.peer` is null. We construct our own using
+   * the publicly-exposed `clusterManager.getTransport()` (clusterManager.ts:503).
+   *
+   * Outbound RPCs use this directly via `peerMessaging.sendToPeer(...)` /
+   * `peerMessaging.requestPeer(...)`. Inbound dispatch goes through the
+   * `peerDispatcher` accessor below.
+   */
+  get peerMessaging() {
+    if (!this._cluster) return null;
+    if (this._peerMessaging) return this._peerMessaging;
+
+    this._peerMessaging = new PeerMessaging(
+      this.nodeId,
+      this._cluster.clusterManager.getTransport(),
+      this._cluster.clusterManager,
+    );
+    this._peerMessaging.start();
+    return this._peerMessaging;
+  }
+
+  /**
+   * Lazy-constructed PeerMessageDispatcher over the same PeerMessaging
+   * instance exposed by `peerMessaging`. Returns null before initialize().
+   *
+   * Consumers register handlers via `handle(topic, fn)` / `handleRequest(topic, fn)`
+   * BEFORE calling `dispatcher.start()`. Once started, new `handle()` calls
+   * are queued for the next `start()` and won't take effect. start() is
+   * idempotent.
+   */
+  get peerDispatcher() {
+    if (!this._cluster) return null;
+    if (this._peerDispatcher) return this._peerDispatcher;
+    const peer = this.peerMessaging;
+    if (!peer) return null;
+
+    this._peerDispatcher = new PeerMessageDispatcher({ peerMessaging: peer });
+    return this._peerDispatcher;
   }
 
   /**

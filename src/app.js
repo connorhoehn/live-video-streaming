@@ -535,6 +535,15 @@ class Application {
     // Re-wire meshPipeManager with coordination now that it's available
     if (this.dependencies.meshPipeManager) {
       this.dependencies.meshPipeManager.coordination = this.dependencies.coordination;
+      // Phase F: wire PeerMessaging + Dispatcher so MeshPipeManager.start()
+      // can register handlers + route outbound RPC via distributed-core when
+      // USE_DCORE_PEER_MESSAGING=true. Default-off behavior is unchanged.
+      this.dependencies.meshPipeManager.peerMessaging = clusterAdapter.peerMessaging;
+      this.dependencies.meshPipeManager.peerDispatcher = clusterAdapter.peerDispatcher;
+      this.dependencies.meshPipeManager.useDcorePeer =
+        clusterAdapter.peerMessaging !== null &&
+        clusterAdapter.peerDispatcher !== null &&
+        process.env.USE_DCORE_PEER_MESSAGING === 'true';
     }
 
     // Leader-elected singleton workers — only one pod in the cluster runs each.

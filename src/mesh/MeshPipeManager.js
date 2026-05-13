@@ -41,7 +41,17 @@ function makeRedisMeshShim(redisMesh) {
 }
 
 class MeshPipeManager {
-  constructor({ nodeId, router, transportManager, redisMesh, coordination, listenIp, announcedIp }) {
+  constructor({
+    nodeId, router, transportManager, redisMesh, coordination,
+    listenIp, announcedIp,
+    // Phase F dual-transport (default off): when BOTH peerMessaging and
+    // peerDispatcher are provided AND process.env.USE_DCORE_PEER_MESSAGING
+    // === 'true', cross-pod RPC rides distributed-core's PeerMessaging
+    // instead of HTTP POSTs to /api/mesh/pipe/*. Default: HTTP path
+    // (legacy + safer baseline; flip to dcore after live verification).
+    peerMessaging,
+    peerDispatcher,
+  }) {
     this.nodeId = nodeId;
     this.router = router;
     this.transportManager = transportManager;
@@ -59,12 +69,26 @@ class MeshPipeManager {
     this.inflight = new Map();
     // pipedProducerId -> { sourceNodeId, originalProducerId, kind, roomId, participantId }
     this.pipedProducers = new Map();
+    // pipedProducerId -> Promise (Phase C idempotency, see handleRemoteProduce)
+    this._inflightProduces = new Map();
+
+    this.peerMessaging = peerMessaging || null;
+    this.peerDispatcher = peerDispatcher || null;
+    this.useDcorePeer =
+      this.peerMessaging !== null &&
+      this.peerDispatcher !== null &&
+      process.env.USE_DCORE_PEER_MESSAGING === 'true';
 
     this._scanTimer = null;
   }
 
   start() {
     if (this._scanTimer) return;
+    if (this.useDcorePeer) {
+      this._registerDispatcherHandlers();
+      this.peerDispatcher.start();
+      log.info({ nodeId: this.nodeId }, 'mesh-pipe RPC riding distributed-core PeerMessaging');
+    }
     this._scanTimer = setInterval(() => this._scan().catch(err => {
       log.error({ err: err.message }, 'scan error');
     }), SCAN_INTERVAL_MS);
@@ -75,11 +99,40 @@ class MeshPipeManager {
     });
   }
 
+  /**
+   * Register PeerMessageDispatcher handlers for the 3 mesh-pipe topics. Must
+   * be called BEFORE peerDispatcher.start(); handlers added after start are
+   * queued for the next start() and won't fire on currently-running channels.
+   */
+  _registerDispatcherHandlers() {
+    if (!this.peerDispatcher) return;
+    this.peerDispatcher.handleRequest('mesh.pipe.handshake', async (payload) => {
+      return this.handleHandshake(payload);
+    });
+    this.peerDispatcher.handleRequest('mesh.pipe.produce', async (payload) => {
+      return this.handleRemoteProduce(payload);
+    });
+    this.peerDispatcher.handle('mesh.pipe.reset', async (payload) => {
+      // Reset is fire-and-forget; the handler exists in src/api/mesh/reset.js
+      // for the HTTP path. Replicate its behavior here so the dispatcher path
+      // is functionally equivalent.
+      if (payload && payload.sourceNodeId) {
+        this.evictPipe(payload.sourceNodeId, 'reset from peer (dcore)', { sendReset: false });
+      }
+    });
+  }
+
   async _broadcastReset() {
     if (!this.coordination.isConnected()) return;
     const nodes = await this.coordination.getMembers();
     for (const remote of nodes) {
       if (remote.id === this.nodeId) continue;
+      if (this.useDcorePeer) {
+        this.peerMessaging
+          .sendToPeer(remote.id, 'mesh.pipe.reset', { sourceNodeId: this.nodeId })
+          .catch(err => log.warn({ remoteId: remote.id, err: err.message }, 'reset broadcast (dcore) failed'));
+        continue;
+      }
       makeHttpRequest({
         hostname: remote.host,
         port: remote.port,
@@ -169,21 +222,30 @@ class MeshPipeManager {
         destinationNode: remote.id
       });
 
-      const responseBody = await makeHttpRequest({
-        hostname: remote.host,
-        port: remote.port,
-        path: '/api/mesh/pipe/handshake',
-        method: 'POST',
-        timeout: 4000,
-        headers: { 'Content-Type': 'application/json' }
-      }, {
+      const handshakePayload = {
         sourceNodeId: this.nodeId,
         ip: local.ip,
         port: local.port,
-        srtpParameters: local.srtpParameters
-      });
-      const remoteSide = JSON.parse(responseBody);
-      if (remoteSide.error) throw new Error(remoteSide.error);
+        srtpParameters: local.srtpParameters,
+      };
+      let remoteSide;
+      if (this.useDcorePeer) {
+        remoteSide = await this.peerMessaging.requestPeer(
+          remote.id, 'mesh.pipe.handshake', handshakePayload, { timeoutMs: 4000 }
+        );
+        if (remoteSide && remoteSide.error) throw new Error(remoteSide.error);
+      } else {
+        const responseBody = await makeHttpRequest({
+          hostname: remote.host,
+          port: remote.port,
+          path: '/api/mesh/pipe/handshake',
+          method: 'POST',
+          timeout: 4000,
+          headers: { 'Content-Type': 'application/json' }
+        }, handshakePayload);
+        remoteSide = JSON.parse(responseBody);
+        if (remoteSide.error) throw new Error(remoteSide.error);
+      }
 
       await this.transportManager.connectPipeTransport(local.id, {
         ip: remoteSide.ip,
@@ -278,14 +340,7 @@ class MeshPipeManager {
         }
         const pipeConsumer = await info.transport.consume({ producerId: producer.id });
 
-        const responseBody = await makeHttpRequest({
-          hostname: remote.host,
-          port: remote.port,
-          path: '/api/mesh/pipe/produce',
-          method: 'POST',
-          timeout: 4000,
-          headers: { 'Content-Type': 'application/json' }
-        }, {
+        const result = await this._sendProduceRpc(remote, {
           sourceNodeId: this.nodeId,
           originalProducerId: producer.id,
           id: pipeConsumer.id,
@@ -293,10 +348,8 @@ class MeshPipeManager {
           rtpParameters: pipeConsumer.rtpParameters,
           paused: pipeConsumer.producerPaused,
           roomId,
-          participantId
+          participantId,
         });
-        const result = JSON.parse(responseBody);
-        if (result.error) throw new Error(result.error);
 
         pipe.failures = 0;
         log.info({ arn: roomId, producerId: producer.id, remoteId: remote.id, remoteProducerId: result.id }, 'fanned out producer');
@@ -326,24 +379,12 @@ class MeshPipeManager {
               if (fresh) {
                 const info2 = this.transportManager.getPipeTransport(fresh.localTransportId);
                 const pipeConsumer = await info2.transport.consume({ producerId: producer.id });
-                const retryBody = await makeHttpRequest({
-                  hostname: remote.host, port: remote.port,
-                  path: '/api/mesh/pipe/produce', method: 'POST', timeout: 4000,
-                  headers: { 'Content-Type': 'application/json' }
-                }, {
+                const retryResult = await this._sendProduceRpc(remote, {
                   sourceNodeId: this.nodeId, originalProducerId: producer.id,
                   id: pipeConsumer.id, kind: pipeConsumer.kind,
                   rtpParameters: pipeConsumer.rtpParameters,
-                  paused: pipeConsumer.producerPaused, roomId, participantId
+                  paused: pipeConsumer.producerPaused, roomId, participantId,
                 });
-                // Parse the response — the first attempt does this and throws
-                // on { error: "..." }, but the original retry code didn't,
-                // which is why the misleading "recovered fan-out" log fired
-                // even when the retry actually failed.
-                const retryResult = JSON.parse(retryBody);
-                if (retryResult.error) {
-                  throw new Error(`retry produce failed: ${retryResult.error}`);
-                }
                 fresh.failures = 0;
                 log.info({ arn: roomId, remoteId: remote.id, producerId: producer.id, remoteProducerId: retryResult.id }, 'recovered fan-out after re-handshake');
               }
@@ -494,6 +535,12 @@ class MeshPipeManager {
     // impossible to attribute peer-side "broadcast reset" log lines back
     // to their source without a 3-agent investigation.
     log.debug({ remoteNodeId }, 'sending reset to peer');
+    if (this.useDcorePeer) {
+      this.peerMessaging
+        .sendToPeer(remoteNodeId, 'mesh.pipe.reset', { sourceNodeId: this.nodeId })
+        .catch((err) => log.warn({ remoteNodeId, err: err.message }, 'reset (dcore) failed'));
+      return;
+    }
     makeHttpRequest({
       hostname: remote.host,
       port: remote.port,
@@ -503,6 +550,35 @@ class MeshPipeManager {
       headers: { 'Content-Type': 'application/json' }
     }, { sourceNodeId: this.nodeId })
       .catch((err) => log.warn({ remoteNodeId, err: err.message }, 'reset POST failed'));
+  }
+
+  /**
+   * Dispatch a mesh.pipe.produce RPC to a peer. Returns the parsed
+   * `{ id }` response. Throws on transport error or `{ error: "..." }`
+   * response body.
+   *
+   * Routes to PeerMessaging.requestPeer when useDcorePeer is true; otherwise
+   * falls back to HTTP POST /api/mesh/pipe/produce.
+   */
+  async _sendProduceRpc(remote, payload) {
+    if (this.useDcorePeer) {
+      const result = await this.peerMessaging.requestPeer(
+        remote.id, 'mesh.pipe.produce', payload, { timeoutMs: 4000 }
+      );
+      if (result && result.error) throw new Error(result.error);
+      return result;
+    }
+    const responseBody = await makeHttpRequest({
+      hostname: remote.host,
+      port: remote.port,
+      path: '/api/mesh/pipe/produce',
+      method: 'POST',
+      timeout: 4000,
+      headers: { 'Content-Type': 'application/json' }
+    }, payload);
+    const result = JSON.parse(responseBody);
+    if (result.error) throw new Error(result.error);
+    return result;
   }
 }
 
