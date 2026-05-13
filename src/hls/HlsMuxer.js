@@ -515,18 +515,31 @@ class HlsMuxer {
         // a post-segment ffmpeg remux when entries are pending in the queue.
         // Read from the central flags registry (hub#156) so /api/admin/flags
         // surfaces this for operators.
+        //
+        // K12 (2026-05-13): Id3SegmentInjector only understands MPEG-TS
+        // segments (its file glob is `seg_*.ts`). When HLS_LOW_LATENCY=true
+        // the muxer emits fMP4 (.m4s) instead, and ID3 injection silently
+        // no-ops. Log a startup warning so operators know to disable one or
+        // the other.
         let id3Injector = null;
         if (this.timedMetadataQueue && require('../config/flags').HLS_INBAND_METADATA_ENABLED) {
-          try {
-            const Id3SegmentInjector = require('./Id3SegmentInjector');
-            id3Injector = new Id3SegmentInjector({
-              segmentDir: dir,
-              arn,
-              queue: this.timedMetadataQueue,
-            });
-            id3Injector.start();
-          } catch (err) {
-            log.warn({ arn, err: err && err.message }, 'id3 injector start failed');
+          if (lowLatency) {
+            log.warn(
+              { arn, hint: 'set HLS_LOW_LATENCY=false to enable ID3 injection' },
+              'HLS_INBAND_METADATA_ENABLED is on but HLS_LOW_LATENCY=true — ID3 remix will be a no-op (K12)'
+            );
+          } else {
+            try {
+              const Id3SegmentInjector = require('./Id3SegmentInjector');
+              id3Injector = new Id3SegmentInjector({
+                segmentDir: dir,
+                arn,
+                queue: this.timedMetadataQueue,
+              });
+              id3Injector.start();
+            } catch (err) {
+              log.warn({ arn, err: err && err.message }, 'id3 injector start failed');
+            }
           }
         }
 
