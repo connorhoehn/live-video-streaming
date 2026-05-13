@@ -432,6 +432,12 @@ class Application {
       meshPipeManager: this.dependencies.meshPipeManager,
       outputDir: process.env.HLS_DIR || '/tmp/hls',
     });
+    // K11: tick loop retries ensureChannel() for channels whose WHIP
+    // publisher hasn't finished DTLS handshake yet, and tears down dead
+    // sessions. Same cadence as ThumbnailManager. Without this, the
+    // first GET /hls/playlist.m3u8 created an empty session that never
+    // recovered when DTLS finally connected.
+    this.dependencies.hlsMuxer.startTickLoop(3000);
 
     log.info('services initialized');
   }

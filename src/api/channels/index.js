@@ -124,6 +124,14 @@ function makeWhipHandler(deps) {
           deps.thumbnailManager.ensureChannel(arn)
             .catch(err => { if (err && err.code !== 'NO_PRODUCERS') log.error({ err: err.message }, 'WHIP thumbnail start failed'); });
         }
+        // K11: register intent with hlsMuxer so the tick loop starts the
+        // session as soon as DTLS connects. Calling ensureChannel() inline
+        // here would race with the publisher's DTLS handshake (producer
+        // exists but tInfo.transport.dtlsState !== 'connected' → NO_PRODUCERS
+        // → never recovers). requestChannel() is non-blocking and idempotent.
+        if (deps.hlsMuxer && plan.kind === 'video') {
+          deps.hlsMuxer.requestChannel(arn);
+        }
         if (deps.webhookDispatcher) {
           deps.webhookDispatcher.emit(arn, 'stream.started', { participantId, kind: plan.kind, producerId: p.id }).catch(() => {});
           if (live && live.observer) {

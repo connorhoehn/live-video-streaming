@@ -89,6 +89,16 @@ if [ "$INBAND" != "true" ]; then
 fi
 ok "HLS_INBAND_METADATA_ENABLED=true"
 
+# In-band ID3 remix (Id3SegmentInjector) only works on MPEG-TS segments.
+# When HLS_LOW_LATENCY=true the muxer emits fMP4 (.m4s) and ID3 injection
+# silently no-ops. Require mpegts mode here. K7+K11+K12 verification.
+LL=$(kubectl -n "$NS" exec "$SFU_POD" -- /bin/sh -c 'echo "$HLS_LOW_LATENCY"' 2>/dev/null | tr -d '\r\n')
+if [ "$LL" = "true" ]; then
+  bad "$SFU_POD has HLS_LOW_LATENCY=true — incompatible with in-band ID3 (requires mpegts segments). Set HLS_LOW_LATENCY=false on the StatefulSet and roll."
+  exit 1
+fi
+ok "HLS_LOW_LATENCY=false (mpegts segments)"
+
 hdr "3. create channel"
 CHAN=$(kubectl -n "$NS" exec "$WCLI" -- curl -sS -X POST \
   "http://$SFU_IP:3001/api/channels" \

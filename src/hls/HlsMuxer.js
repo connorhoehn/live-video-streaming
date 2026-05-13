@@ -253,6 +253,11 @@ class HlsMuxer {
     // arn -> { dir, transports:[], consumers:[], ffmpegProc, startedAt }
     this.sessions = new Map();
     this.pending = new Map(); // arn -> Promise (dedupe concurrent ensureChannel)
+    // arn -> true: WHIP handler asked us to start HLS but the publisher's
+    // DTLS wasn't connected yet. tickLoop retries until success or until
+    // the producer goes away. K11 fix 2026-05-13.
+    this._wantedChannels = new Set();
+    this._tickTimer = null;
     try { fs.mkdirSync(this.outputDir, { recursive: true }); } catch (_) {}
   }
 
@@ -563,6 +568,77 @@ class HlsMuxer {
       try { this.transportManager.transports.delete(t.id); } catch (_) {}
       try { t.close(); } catch (_) {}
     }
+  }
+
+  /**
+   * Mark a channel as "we want HLS for this" without waiting for DTLS.
+   * Called by the WHIP handler at producer-add time. The actual session is
+   * started by the next tickLoop pass once a producer's transport reaches
+   * dtlsState='connected'. Idempotent; safe to call repeatedly.
+   *
+   * Pre-K11 behavior: WHIP handler called ensureChannel() directly which
+   * would fail with NO_PRODUCERS during the DTLS handshake window, then
+   * never retry — the channel never got an HLS session. Surfaced by
+   * scripts/validate-inband-metadata.sh failing with "no segment after Ns".
+   */
+  requestChannel(arn) {
+    if (!arn) return;
+    this._wantedChannels.add(arn);
+  }
+
+  /**
+   * Periodic tick (started by app.js via startTickLoop). Two passes:
+   *   1. For every "wanted" channel without a running session, try
+   *      ensureChannel(); swallow NO_PRODUCERS (will retry next tick).
+   *   2. For every running session, stop it if all consumers are dead OR
+   *      no producers remain — keeps state from going stale.
+   */
+  async _tick() {
+    // Pass 1: start wanted sessions that aren't running yet.
+    for (const arn of [...this._wantedChannels]) {
+      if (this.isRunning(arn)) {
+        // Already running; the request is satisfied.
+        continue;
+      }
+      if (this.pending.has(arn)) {
+        // ensureChannel is already in flight from a previous tick.
+        continue;
+      }
+      try {
+        await this.ensureChannel(arn);
+      } catch (err) {
+        // NO_PRODUCERS means DTLS hasn't connected yet — retry next tick.
+        // Anything else is genuinely bad; clear wanted so we don't loop
+        // forever on a permanently-broken channel.
+        if (err && err.code !== 'NO_PRODUCERS') {
+          log.warn({ arn, err: err.message }, 'HLS tick — clearing wanted (non-retryable)');
+          this._wantedChannels.delete(arn);
+        }
+      }
+    }
+
+    // Pass 2: stop running sessions whose producers are all gone.
+    for (const arn of [...this.sessions.keys()]) {
+      const s = this.sessions.get(arn);
+      if (!s || !s.ffmpegProc || s.ffmpegProc.killed) continue;
+      const allDead = s.consumers.every(c => c.closed || c.producerPaused);
+      if (allDead) {
+        await this.stop(arn).catch(() => undefined);
+        // Once stopped, drop the wanted bit too — re-WHIP creates a fresh
+        // producer which will re-request via the WHIP handler.
+        this._wantedChannels.delete(arn);
+      }
+    }
+  }
+
+  startTickLoop(intervalMs = 3000) {
+    if (this._tickTimer) return;
+    this._tickTimer = setInterval(() => this._tick().catch(() => undefined), intervalMs);
+    if (typeof this._tickTimer.unref === 'function') this._tickTimer.unref();
+  }
+
+  stopTickLoop() {
+    if (this._tickTimer) { clearInterval(this._tickTimer); this._tickTimer = null; }
   }
 
   async stop(arn) {
