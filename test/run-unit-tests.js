@@ -20,6 +20,7 @@ const UNIT_TESTS = [
   'viewer-tracker.test.js',
   'circuit-breaker.test.js',
   'middleware/quotaMiddleware.test.js',
+  'middleware/redisRateLimiter.test.js',
   'clip-manager.test.js',
   'playback-auth.test.js',
   'auth/bearerAuth.test.js',

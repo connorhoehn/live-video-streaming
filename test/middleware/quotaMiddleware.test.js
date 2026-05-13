@@ -6,7 +6,7 @@
  */
 
 const assert = require('assert');
-const { checkStreamQuota, checkViewerQuota } = require('../../src/middleware/quotaMiddleware');
+const { checkStreamQuota, checkViewerQuota, resolveQuotaAccount } = require('../../src/middleware/quotaMiddleware');
 
 // Mock Express request object
 function mockRequest(arn) {
@@ -302,6 +302,43 @@ async function testViewerQuotaUrlDecoding() {
   console.log('✅ checkViewerQuota URL decoding works');
 }
 
+// Account resolution priority: channel.accountId > req.token.accountId > 'default'
+async function testResolveAccountFromChannel() {
+  console.log('🔍 Testing: resolveQuotaAccount prefers channel.accountId');
+  const channelStore = { get: async (arn) => ({ arn, accountId: 'tenant-1' }) };
+  const req = { token: { accountId: 'jwt-tenant' } };
+  const account = await resolveQuotaAccount(req, channelStore, 'arn:x');
+  assert.strictEqual(account, 'tenant-1');
+  console.log('✅ resolveQuotaAccount prefers channel');
+}
+
+async function testResolveAccountFromJwt() {
+  console.log('🔍 Testing: resolveQuotaAccount falls back to req.token.accountId');
+  const channelStore = { get: async () => ({ arn: 'arn:x' }) }; // no accountId
+  const req = { token: { accountId: 'jwt-tenant' } };
+  const account = await resolveQuotaAccount(req, channelStore, 'arn:x');
+  assert.strictEqual(account, 'jwt-tenant');
+  console.log('✅ resolveQuotaAccount falls back to JWT');
+}
+
+async function testResolveAccountDefault() {
+  console.log('🔍 Testing: resolveQuotaAccount returns default when nothing set');
+  const channelStore = { get: async () => null };
+  const req = {};
+  const account = await resolveQuotaAccount(req, channelStore, 'arn:x');
+  assert.strictEqual(account, 'default');
+  console.log('✅ resolveQuotaAccount defaults');
+}
+
+async function testResolveAccountChannelLookupError() {
+  console.log('🔍 Testing: resolveQuotaAccount tolerates channelStore errors');
+  const channelStore = { get: async () => { throw new Error('redis down'); } };
+  const req = { token: { accountId: 'jwt-tenant' } };
+  const account = await resolveQuotaAccount(req, channelStore, 'arn:x');
+  assert.strictEqual(account, 'jwt-tenant', 'should fall through to JWT on channel lookup error');
+  console.log('✅ resolveQuotaAccount tolerates channel errors');
+}
+
 // Run all tests
 async function main() {
   console.log('🧪 Quota Middleware Tests\n');
@@ -317,6 +354,10 @@ async function main() {
     await testViewerQuotaMissingEnforcer();
     await testViewerQuotaFailOpen();
     await testViewerQuotaUrlDecoding();
+    await testResolveAccountFromChannel();
+    await testResolveAccountFromJwt();
+    await testResolveAccountDefault();
+    await testResolveAccountChannelLookupError();
 
     console.log('\n📊 All tests passed');
     process.exit(0);

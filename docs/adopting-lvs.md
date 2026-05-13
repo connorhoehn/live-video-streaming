@@ -1,0 +1,385 @@
+# Adopting LVS — operator playbook
+
+This guide is for operators replacing AWS-IVS with `live-video-streaming` (LVS).
+It covers what a production deployment needs, how the API maps to IVS,
+and the knobs that govern capacity, auth, and recording.
+
+LVS is positioned as the drop-in IVS replacement for `videonowandlater`. The
+IVS-shaped HTTP surface (channels, WHIP/WHEP, HLS, recording, RTMP) is
+parity-complete. The two strategic gaps a new adopter should know about:
+
+1. **Default operating mode is "legacy coordinator".** The dcore activation
+   flip (`USE_DISTRIBUTED_CORE=true`) is the production-ready path — it
+   activates singleton workers, cross-pod fan-out, and the Raft-backed
+   ownership router. See [Activation matrix](#activation-matrix) below.
+2. **Multi-tenant quota** is plumbed but defaults to a single
+   `'default'` account until you populate `channel.accountId` or JWT
+   `accountId` claims. See [Multi-tenant adoption](#multi-tenant-adoption).
+
+---
+
+## Prerequisites
+
+| Component | Version | Why |
+|---|---|---|
+| Kubernetes | 1.27+ | StatefulSet, headless service, downward API |
+| Redis | 7+ | Channel store, rate-limit token bucket, pub/sub fanout in legacy mode |
+| ffmpeg | 6+ | HLS muxing, recording, ID3 segment injection |
+| Node.js | 20 LTS | Runtime |
+
+For the dcore mode, you additionally need:
+- ≥3 SFU replicas (Raft quorum minimum)
+- TCP port 4101 reachable pod-to-pod via `*.sfu` DNS (StatefulSet headless service)
+
+---
+
+## Deployment overlays
+
+The repo ships three Kustomize overlays under `k8s/overlays/`:
+
+| Overlay | Purpose | Apply with |
+|---|---|---|
+| `local` | Tilt-equivalent dev cluster, single SFU replica | `kubectl apply -k k8s/overlays/local/` |
+| `dcore` | Production-shaped 3-pod cluster with distributed-core activated | `kubectl apply -k k8s/overlays/dcore/` |
+| `ec2` | AWS EC2 single-host deployment | `kubectl apply -k k8s/overlays/ec2/` |
+
+The `dcore` overlay sets:
+- `USE_DISTRIBUTED_CORE=true` — activates the dcore code paths
+- `COORDINATION_OWNERSHIP=on` — Raft-backed channel ownership routing
+- `USE_DCORE_PEER_MESSAGING=true` — mesh.pipe.* RPCs over PeerMessaging
+- `SEED_NODES=sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101` — gossip seeds
+
+For production, start from the `dcore` overlay and patch in your domain /
+TLS / scaling specifics.
+
+---
+
+## Required environment variables
+
+Variables marked **required** must be set per pod or the SFU won't function
+correctly. Defaults shown are dev-friendly; production deployments should
+override.
+
+### Identity & networking
+
+| Variable | Default | Required | Notes |
+|---|---|---|---|
+| `NODE_ID` | `sfu1` | recommended | Stable per-pod identity; in k8s set from `metadata.name` via downward API |
+| `PORT` | `3001` | — | HTTP API port |
+| `POD_IP` | — | required in k8s | Pod-routable IP for gossip and mesh fan-out; set via downward API |
+| `HOST` | `localhost` | — | Fallback announce address when `POD_IP` unset |
+| `MEDIASOUP_ANNOUNCED_IP` | `127.0.0.1` | **required** | Public-facing IP that ICE candidates point to. Wrong here = no media. |
+| `MEDIASOUP_RTC_PORT` | dynamic | — | UDP/TCP port range for WebRTC media |
+
+### Cluster & storage
+
+| Variable | Default | Required | Notes |
+|---|---|---|---|
+| `REDIS_URL` | `redis://localhost:6377` | **required** | Channel store, rate-limit token bucket |
+| `USE_DISTRIBUTED_CORE` | unset | recommended | Set to `true` to activate dcore mode (singleton workers, cross-pod fan-out) |
+| `SEED_NODES` | from `config.json` | required in dcore mode | `host:port` list for cluster gossip seeding |
+| `CLUSTER_LISTEN_ADDRESS` | `0.0.0.0` | — | Gossip TCP bind address |
+| `CLUSTER_ANNOUNCE_ADDRESS` | `POD_IP` / `HOST` | — | Address peers should dial back on |
+
+### Auth
+
+| Variable | Default | Required | Notes |
+|---|---|---|---|
+| `ADMIN_TOKEN` | — | **required for admin API** | Bearer token for `/api/admin/*` endpoints |
+| `JWT_KEY_DIR` | `./keys` | required for RS256 | Directory containing JWKS private/public keys (`private.pem`, `private-rotation.pem`, JWKS-served public keys) |
+| `JWT_SECRET` | — | required for HS256 fallback | Shared secret if RS256 not configured |
+| `WHEP_REQUIRE_AUTH` | `false` | — | Set to `true` to require a JWT for every WHEP request |
+
+### Recording & HLS
+
+| Variable | Default | Required | Notes |
+|---|---|---|---|
+| `RECORDING_ENABLED` | `false` | — | Master toggle; per-channel config also required |
+| `RECORDING_DIR` | `./recordings` | — | Local filesystem destination when `destination: 'local'` |
+| `RECORDING_TTL_DAYS` | `7` | — | Sweep cutoff for the `recording-gc` worker |
+| `RECORDING_GC_TICK_MS` | `300000` | — | GC sweep interval (5 min) |
+| `RECORDING_SEGMENT_SECONDS` | `4` | — | HLS segment duration |
+| `RECORDING_MIN_FREE_GB` | `5` | — | Reject new recordings when disk below this threshold |
+| `RECORDING_GC_ENABLED` | `false` | required for dcore singletons | Activates the leader-elected GC worker |
+| `S3_ENDPOINT` | — | required for S3 destination | S3-compatible endpoint URL |
+| `AWS_REGION` / `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | — | required for S3 destination | Standard AWS credentials |
+| `HLS_DIR` | `./hls` | — | Where the HLS muxer writes segments |
+| `HLS_ABR_ENABLED` | `false` | — | Enable adaptive bitrate ladder (3 renditions) |
+| `HLS_LADDER` | `360p,720p,1080p` | — | Comma-separated rendition list |
+| `HLS_LOW_LATENCY` | `false` | — | Enable LL-HLS (fragmented MP4 `.m4s` segments) |
+| `HLS_INBAND_METADATA_ENABLED` | `false` | — | Mux ID3 onto MPEG-TS private PID for `TEXT_METADATA_CUE` events |
+| `HLS_CODEC` | `h264` | — | Codec hint for ffmpeg |
+
+### Capacity & limits
+
+| Variable | Default | Required | Notes |
+|---|---|---|---|
+| `MAX_TRANSPORTS_PER_POD` | unbounded | recommended | Pod-level WHIP/WHEP transport ceiling. Triggers 503 + `Retry-After` when reached. |
+| `MAX_CONCURRENT_STREAMS` | unbounded | — | Per-account WHIP publisher cap |
+| `MAX_VIEWERS_PER_CHANNEL` | unbounded | — | Per-channel WHEP/HLS viewer cap |
+| `MAX_INGEST_BITRATE` | unbounded | — | bps; reject ingest above this |
+| `ADMISSION_GATE_CAPACITY` | `100` | — | In-flight WHIP/WHEP signaling negotiations; 503 + `Retry-After: 1` when saturated |
+| `DRAIN_TIMEOUT_MS` | `30000` | — | Grace period after `SIGTERM` before exit; WHEP returns 503 + `Retry-After: 5` immediately |
+| `ICE_DISCONNECT_GRACE_MS` | `5000` | — | How long to keep transports alive after ICE goes `disconnected` |
+
+### RTMP / SRT ingest (optional)
+
+| Variable | Default | Required | Notes |
+|---|---|---|---|
+| `RTMPS_ENABLED` | `false` | — | Enable RTMPS ingest listener |
+| `RTMPS_PORT` | `1936` | — | RTMPS port |
+| `RTMPS_CERT` / `RTMPS_KEY` | — | required if RTMPS_ENABLED | PEM file paths |
+
+---
+
+## Channel ARN scheme
+
+LVS uses an AWS-IVS-shaped ARN: `arn:local:ivs:channel/<uuid>` (the
+`local` partition is a sentinel to make it clear these are not real AWS
+resources). Pass the ARN URL-encoded in every channel-scoped endpoint:
+
+```
+POST /api/channels                                  # create
+GET  /api/channels                                  # list
+GET  /api/channels/:arn                             # get
+DELETE /api/channels/:arn                           # delete
+POST /api/channels/:arn/whip                        # publish (SDP body)
+POST /api/channels/:arn/whep                        # subscribe (SDP body)
+GET  /api/channels/:arn/hls/playlist.m3u8           # HLS pull
+GET  /api/channels/:arn/recordings                  # list recordings
+POST /api/channels/:arn/timed-metadata              # inject metadata
+WS   /api/channels/:arn/chat                        # IVS Chat wire-protocol
+WS   /api/channels/:arn/ws                          # Stage SDK discovery
+```
+
+The full API surface is exercised by `scripts/validate-full-lifecycle.sh`
+(end-to-end WHIP → mesh → recording → WHEP loop) and the shapes are
+asserted in unit tests under `test/api/channels/`.
+
+---
+
+## Auth setup
+
+LVS supports three credential types:
+
+1. **Admin token** (`ADMIN_TOKEN`) — bearer auth on `/api/admin/*`.
+   Single shared secret. Required for channel CRUD and any admin op.
+
+2. **Stream key** — per-channel secret returned by `POST /api/channels`
+   as `streamKey`. Used as the bearer token on `POST /api/channels/:arn/whip`.
+   The shim/SDK consumer holds this; clients don't.
+
+3. **JWT** — RS256 (preferred) or HS256 (fallback). Issued by
+   `/api/channels/:arn/participant-tokens` and verified by both WHIP
+   (publisher role) and WHEP (subscriber role). Public keys are served
+   at `/.well-known/jwks.json`.
+
+### RS256 + JWKS
+
+Place private keys in `JWT_KEY_DIR`:
+
+```
+$JWT_KEY_DIR/
+  private.pem            # active signing key
+  private-rotation.pem   # next key (optional, rotation-in-progress state)
+```
+
+The JWKS endpoint serves the public halves of both. Key rotation is a
+manual filesystem swap today; see `docs/auth-rs256-status.md` for the
+current state and the optional rotation-API enhancement.
+
+---
+
+## Recording config (per channel)
+
+Recording is gated per channel via the `recordingConfiguration` field
+on `POST /api/channels`:
+
+```json
+{
+  "name": "my-stream",
+  "recordingConfiguration": {
+    "enabled": true,
+    "destination": "local",
+    "format": "fragmented-mp4"
+  }
+}
+```
+
+- `destination: 'local'` writes to `$RECORDING_DIR/<arn>/<recordingId>.mp4`.
+- `destination: 's3'` uploads via the S3 client when `S3_ENDPOINT` +
+  credentials are present.
+- `format: 'fragmented-mp4'` (the default since K15) survives abnormal
+  ffmpeg exit — the moov atom is in every fragment rather than only at
+  clean shutdown.
+
+The `recording-gc` worker (leader-elected via `SingletonManager`) sweeps
+expired recordings every `RECORDING_GC_TICK_MS`. In legacy mode the
+worker is dormant; the `k8s/channel-reaper-cron.yaml` CronJob provides a
+workaround but has been seen in `Error` state in production — the
+strategic fix is flipping to dcore mode.
+
+---
+
+## Rate limits & admission control
+
+LVS has three layers of protection against burst traffic:
+
+1. **`whipRateLimit` / `whepRateLimit` middleware** — per-IP throttle
+   on signaling endpoints. Currently in-process (will drift across
+   replicas — known limitation, see `src/middleware/rateLimit.js`).
+2. **AdmissionGate** — cluster-wide cap on in-flight signaling
+   negotiations. Configurable via `ADMISSION_GATE_CAPACITY` (default
+   100). Saturated requests return 503 + `Retry-After: 1`.
+3. **QuotaEnforcer** — per-account concurrent-stream and per-channel
+   viewer-limit checks against `MAX_CONCURRENT_STREAMS` /
+   `MAX_VIEWERS_PER_CHANNEL`.
+
+Metrics for each:
+- `lvs_admission_gate_inflight`, `lvs_admission_gate_capacity`,
+  `lvs_admission_gate_rejected_total`
+- `dcore_router_owned_locally` (channels owned by this pod)
+- `whip_request_duration_seconds` (histogram with outcome label)
+
+---
+
+## Operator surfaces
+
+### Admin endpoints (`Authorization: Bearer $ADMIN_TOKEN`)
+
+- `GET /api/admin/channels` — list all channels across the cluster
+- `POST /api/admin/cleanup/all` — drain orphan transports + room state
+- `POST /api/admin/disconnect-participant` — IVS-shaped admin disconnect
+- `POST /api/admin/disconnect-user` — disconnect a user from chat
+- `GET /api/admin/diagnose` — per-pod diagnostic (transports, producers, rooms)
+
+### Cluster snapshot
+
+`GET /api/cluster/snapshot` returns: members, statuses (`ALIVE` /
+`SUSPECT` / `DEAD`), per-node load, owned-resource counts, election
+leaders. Polled by the admin UI cluster dashboard every 5 s.
+
+### Health probes
+
+- `GET /api/health` — liveness. Calls `mediasoup.worker.getDump()` with
+  1 s timeout; a wedged worker → 503. Suitable for k8s `livenessProbe`.
+- `GET /api/health` is the same for `readinessProbe`; it also short-
+  circuits to 503 when the pod is draining.
+
+### Metrics (Prometheus)
+
+`GET /metrics` returns the full SFU surface plus `dcore_*` cluster
+metrics. See `src/observability/cluster-metrics.js` for the inventory.
+The Grafana dashboard lives at `k8s/grafana.yaml`.
+
+---
+
+## Migration from AWS-IVS
+
+| IVS concept | LVS equivalent | Notes |
+|---|---|---|
+| Channel | Channel | Same ARN-shaped identifier (`arn:local:ivs:channel/<uuid>`) |
+| Stream key | Stream key | Returned by `POST /api/channels`; same Bearer-token shape |
+| Ingest endpoint | `POST /api/channels/:arn/whip` | RFC 9725 WHIP body (SDP) |
+| Playback URL | `GET /api/channels/:arn/hls/playlist.m3u8` | Standard HLS pull |
+| `PutMetadata` | `POST /api/channels/:arn/timed-metadata` | DATERANGE + in-band ID3 |
+| `CreateRecordingConfiguration` | `recordingConfiguration` on `POST /api/channels` | Local + S3 destinations |
+| `DisconnectParticipant` | `POST /api/admin/disconnect-participant` | Same payload shape |
+| IVS Chat | `WS /api/channels/:arn/chat` | IVS Chat wire-protocol; auth via chat-token endpoint |
+| `GetStream` | `GET /api/channels/:arn` + `/producers` | Live state from the SFU |
+| EventBridge events | `webhookUrl` per channel | LVS dispatches `stream.started`, `stream.ended`, `recording.completed`, etc. |
+
+### Web Broadcast SDK shim
+
+The shim lives at `web-broadcast-shim/` and exposes the IVS Stage SDK
+surface against LVS endpoints. It handles RTCPeerConnection health,
+auto-reconnect, and the standard `PUBLISH_ERROR` / `SUBSCRIBE_ERROR`
+states. Drop-in for `@amazon-ivs/stage-sdk` consumers.
+
+### Player SDK shim
+
+The shim at `player-shim/` wraps `hls.js` plus the
+`TEXT_METADATA_CUE` extraction logic so existing `@amazon-ivs/player`
+code paths work against the LVS HLS surface.
+
+---
+
+## Multi-tenant adoption
+
+LVS's quota system is account-keyed but defaults every request to the
+single `'default'` account. To enable per-tenant quotas:
+
+1. Add `accountId` to your channel-create payload — the channel store
+   will store it on the channel record.
+2. Issue JWTs with an `accountId` claim — the quota middleware reads it
+   when the channel has no `accountId` (e.g. legacy channels).
+
+The resolution priority in `src/middleware/quotaMiddleware.js` is:
+`channel.accountId` → `req.token.accountId` → `'default'`.
+
+`MAX_CONCURRENT_STREAMS` and `MAX_VIEWERS_PER_CHANNEL` are global per
+pod today; for per-tenant overrides, extend `QuotaEnforcer` to read
+limits from a per-account config service.
+
+---
+
+## Activation matrix
+
+| Feature | Legacy mode (`USE_DISTRIBUTED_CORE` unset) | dcore mode |
+|---|---|---|
+| WHIP / WHEP / HLS / Recording | ✅ | ✅ |
+| IVS Chat WS | ✅ | ✅ |
+| Stage SDK discovery WS | ✅ | ✅ |
+| JWKS endpoint | ✅ | ✅ |
+| Cross-pod stream-events fan-out | ❌ (per-pod) | ✅ |
+| `recording-gc` retention worker | ❌ (use `k8s/channel-reaper-cron.yaml`) | ✅ (leader-elected) |
+| In-process `channel-reaper` singleton | ❌ | ✅ |
+| Raft-backed channel ownership router | ❌ | ✅ |
+| Mesh pipe RPC over PeerMessaging | ❌ (HTTP path) | ✅ |
+| Singleton metrics aggregation | ❌ | ✅ |
+
+**Recommendation:** Production deployments should use the `dcore` overlay
+(`k8s/overlays/dcore/`). Verify with `scripts/validate-dcore-flip.sh`
+against a 3-pod cluster before promoting.
+
+---
+
+## Capacity sizing
+
+LVS has been built against an IVS-parity surface that includes
+sustained-load testing at **50 publishers × 500 viewers per pod**. A
+canonical baseline result is not yet recorded — run
+`scripts/validate-sustained-load.sh` against your target cluster before
+sizing production. Multi-pod scaling is linear above the per-pod
+ceiling (each WHIP publishes once, fans out to viewers on any pod).
+
+For now, anchor sizing on:
+- **CPU:** ~1 vCPU per 5 publishers + 50 viewers (h264-only, no
+  transcode). Add 1 vCPU per active ABR ladder.
+- **Memory:** ~512 MiB baseline + ~2 MiB per active transport
+- **Network:** publisher-bitrate × (1 + viewer-count). Recording adds
+  another 1× to local disk or S3.
+- **Disk:** for local recording — segment-size × retention-days × stream-count.
+
+The `lvs_admission_gate_inflight` gauge plus
+`whip_request_duration_seconds` histogram are the operational signals
+to watch for headroom.
+
+---
+
+## Where to look when things go wrong
+
+- **No cross-pod media** in dcore mode: check `SEED_NODES` env, gossip
+  TCP 4101 reachability between pods, `dcore_cluster_size` gauge.
+- **WHEP 503s during deploys:** drain behavior — pod is rejecting new
+  viewers while it exits. Reduce `DRAIN_TIMEOUT_MS` if false-positive.
+- **Recording 0-byte files:** legacy `+delay_moov` issue (fixed in K15)
+  or disk pressure (`RECORDING_MIN_FREE_GB`).
+- **WHIP fails immediately with 415:** body wasn't `application/sdp`.
+- **Singleton workers not running** in dcore mode: check
+  `lvs_singleton_leader{group="recording-gc"}` — exactly one pod
+  should report `1`.
+
+For deep dives, the validators under `scripts/validate-*.sh` are
+oracles for which subsystems pass; `validate-full-lifecycle.sh` is the
+canonical end-to-end check.

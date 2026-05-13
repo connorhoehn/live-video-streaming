@@ -33,3 +33,15 @@
   value:
     name: SEED_NODES
     value: "sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101"
+# Phase F dual-transport: route mesh.pipe.* RPCs through distributed-core's
+# PeerMessaging instead of HTTP POST /api/mesh/pipe/*. Code path is shipped
+# (src/services/cluster-adapter.js, src/mesh/MeshPipeManager.js) and unit-
+# tested (test/mesh-pipe-dcore-transport.test.js 4/4). Bundled with the
+# dcore activation so the flip and the migration land in one rollout.
+# Live verification (.agent/PHASE-F-DESIGN.md:39-44) is the remaining gate
+# before promoting beyond local-cluster.
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: USE_DCORE_PEER_MESSAGING
+    value: "true"

@@ -1,8 +1,18 @@
 /**
- * Simple in-memory rate limiter middleware for WHIP/WHEP endpoints.
- * Tracks requests per IP using sliding window algorithm.
+ * Rate limiter middleware for WHIP/WHEP endpoints.
  *
- * Task hub#1032: Prevent resource exhaustion by malicious clients creating
+ * Two backends:
+ *   - In-memory (default): per-process Map<IP, Array<timestamp>>. Simple,
+ *     no dependencies, but cluster-incorrect — N pods → N × limit
+ *     effective ceiling per IP. Kept as fallback for dev / no-Redis setups.
+ *   - Redis (preferred for production): Redis sorted set per IP, cluster-wide
+ *     sliding window. Used when deps.redisMesh.client is available.
+ *
+ * The factory `createRateLimit({ deps, ... })` picks Redis when available
+ * and falls back to the in-memory singleton otherwise. The middleware
+ * shape and 429 response semantics are identical across both backends.
+ *
+ * Task hub#1032: prevent resource exhaustion by malicious clients creating
  * unlimited transports. Per-IP limits default to 5 WHIP/min, 30 WHEP/min.
  *
  * Environment overrides (parsed as integers; invalid values fall back to the
@@ -13,7 +23,7 @@
 
 const log = require('../log').child({ subsystem: 'rate-limit' });
 
-class RateLimiter {
+class InMemoryRateLimiter {
   constructor() {
     // Map<IP, Array<timestamp>>
     this.requests = new Map();
@@ -34,7 +44,10 @@ class RateLimiter {
     }
   }
 
-  check(ip, windowMs, maxRequests) {
+  // Sync (no I/O). The middleware uses `await backend.check(...)` so this
+  // composes cleanly with the async RedisRateLimiter — await on a non-Promise
+  // resolves immediately.
+  check(ip, windowMs, maxRequests, _keyPrefix = '') {
     const now = Date.now();
     const windowStart = now - windowMs;
 
@@ -64,8 +77,80 @@ class RateLimiter {
   }
 }
 
-// Singleton instance
-const globalLimiter = new RateLimiter();
+/**
+ * Cluster-wide sliding-window rate limiter backed by Redis sorted sets.
+ *
+ * Key shape: `<keyPrefix>:<ip>` (e.g. `ratelimit:whip:1.2.3.4`).
+ * Stored entries are `{score: nowMs, value: nowMs-rand}` — score is the
+ * authoritative timestamp; value uniqueness prevents zAdd dedup when two
+ * requests arrive at the same millisecond.
+ *
+ * Race: a small window exists between the zCard check and the zAdd where
+ * concurrent same-IP requests can both pass. The bounded slop is
+ * `concurrent-checks` per IP per second. For 5-req/min limits this is
+ * acceptable; for tighter guarantees, port to a Lua script that does
+ * cleanup + count + (conditional) add atomically.
+ */
+class RedisRateLimiter {
+  constructor(client) {
+    if (!client) throw new Error('RedisRateLimiter: client is required');
+    this.client = client;
+  }
+
+  async check(ip, windowMs, maxRequests, keyPrefix = 'ratelimit') {
+    const key = `${keyPrefix}:${ip}`;
+    const now = Date.now();
+    const windowStart = now - windowMs;
+
+    // Step 1: cleanup expired entries + count remaining (atomic via multi).
+    const cleanup = this.client.multi();
+    cleanup.zRemRangeByScore(key, '-inf', windowStart);
+    cleanup.zCard(key);
+    const cleanupResult = await cleanup.exec();
+    const count = Number(cleanupResult[1]) || 0;
+
+    if (count >= maxRequests) {
+      // Over limit — compute retry-after from the oldest in-window entry.
+      let resetMs = windowMs;
+      try {
+        const oldest = await this.client.zRange(key, 0, 0, { BY: 'SCORE' });
+        if (oldest && oldest.length > 0) {
+          const oldestScore = parseInt(String(oldest[0]).split('-')[0], 10);
+          if (Number.isFinite(oldestScore)) {
+            resetMs = Math.max(0, oldestScore + windowMs - now);
+          }
+        }
+      } catch (_) { /* fall back to windowMs */ }
+      return { allowed: false, resetMs, current: count, limit: maxRequests };
+    }
+
+    // Step 2: record this request + refresh TTL.
+    const member = `${now}-${Math.random().toString(36).slice(2, 8)}`;
+    const add = this.client.multi();
+    add.zAdd(key, [{ score: now, value: member }]);
+    add.expire(key, Math.ceil(windowMs / 1000) + 1);
+    await add.exec();
+
+    return { allowed: true, current: count + 1, limit: maxRequests };
+  }
+}
+
+// Singleton in-memory backend used when Redis isn't wired or after a
+// Redis error to keep the limiter functional rather than fail-open.
+const inMemorySingleton = new InMemoryRateLimiter();
+
+function pickBackend(deps) {
+  const client = deps && deps.redisMesh && deps.redisMesh.client;
+  const connected = deps && deps.redisMesh && deps.redisMesh.connected;
+  if (client && connected) {
+    try {
+      return new RedisRateLimiter(client);
+    } catch (err) {
+      log.warn({ err: err.message }, 'failed to construct Redis rate limiter; falling back to in-memory');
+    }
+  }
+  return inMemorySingleton;
+}
 
 /**
  * Create a rate limiting middleware
@@ -73,16 +158,27 @@ const globalLimiter = new RateLimiter();
  * @param {number} options.windowMs - Time window in milliseconds
  * @param {number} options.maxRequests - Max requests per window
  * @param {string} options.message - Error message
+ * @param {object} [options.limiter] - Backend (defaults to in-memory singleton)
+ * @param {string} [options.keyPrefix] - Redis key namespace ('ratelimit:whip' / 'ratelimit:whep')
  * @returns {Function} Express middleware
  */
-function rateLimitMiddleware({ windowMs, maxRequests, message = 'Too many requests' }) {
-  return (req, res, next) => {
+function rateLimitMiddleware({ windowMs, maxRequests, message = 'Too many requests', limiter, keyPrefix = 'ratelimit' }) {
+  const backend = limiter || inMemorySingleton;
+  return async (req, res, next) => {
     const ip = req.ip || req.connection.remoteAddress || 'unknown';
-    const result = globalLimiter.check(ip, windowMs, maxRequests);
+    let result;
+    try {
+      result = await backend.check(ip, windowMs, maxRequests, keyPrefix);
+    } catch (err) {
+      // Redis hiccup or other backend failure — log + fall back to in-memory
+      // so a transient outage doesn't unbound the limiter. Same shape contract.
+      log.warn({ err: err.message, ip }, 'rate-limit backend error; falling back to in-memory');
+      result = await inMemorySingleton.check(ip, windowMs, maxRequests, keyPrefix);
+    }
 
     if (!result.allowed) {
       const retryAfter = Math.ceil(result.resetMs / 1000);
-      log.warn({ ip, current: result.current, limit: result.limit, retryAfter }, 'rate limit exceeded');
+      log.warn({ ip, current: result.current, limit: result.limit, retryAfter, keyPrefix }, 'rate limit exceeded');
       return res.status(429)
         .set('Retry-After', String(retryAfter))
         .set('X-RateLimit-Limit', String(result.limit))
@@ -108,30 +204,60 @@ function envInt(name, fallback) {
 }
 
 /**
- * WHIP endpoint rate limiter: WHIP_RATE_LIMIT_MAX requests per minute per IP
- * (defaults to 5 when the env var is unset or invalid).
+ * Factory: WHIP rate limiter, picks Redis backend when `deps.redisMesh.client`
+ * is available, in-memory otherwise. Defaults to 5 reqs / IP / 60s.
  */
-const whipRateLimit = rateLimitMiddleware({
-  windowMs: 60000, // 1 minute
-  maxRequests: envInt('WHIP_RATE_LIMIT_MAX', 5),
-  message: 'Too many WHIP publish attempts. Please wait before trying again.'
-});
+function createWhipRateLimit(deps) {
+  return rateLimitMiddleware({
+    windowMs: 60000,
+    maxRequests: envInt('WHIP_RATE_LIMIT_MAX', 5),
+    message: 'Too many WHIP publish attempts. Please wait before trying again.',
+    limiter: pickBackend(deps),
+    keyPrefix: 'ratelimit:whip',
+  });
+}
 
 /**
- * WHEP endpoint rate limiter: WHEP_RATE_LIMIT_MAX requests per minute per IP
- * (defaults to 30 when the env var is unset or invalid).
+ * Factory: WHEP rate limiter, picks Redis backend when `deps.redisMesh.client`
+ * is available, in-memory otherwise. Defaults to 30 reqs / IP / 60s.
  */
+function createWhepRateLimit(deps) {
+  return rateLimitMiddleware({
+    windowMs: 60000,
+    maxRequests: envInt('WHEP_RATE_LIMIT_MAX', 30),
+    message: 'Too many WHEP subscribe attempts. Please wait before trying again.',
+    limiter: pickBackend(deps),
+    keyPrefix: 'ratelimit:whep',
+  });
+}
+
+// Legacy module-level middlewares — in-memory only. Kept for the test suite
+// and any caller still importing the named exports. New routes should call
+// the factories above so production deployments benefit from the Redis
+// cluster-wide backend.
+const whipRateLimit = rateLimitMiddleware({
+  windowMs: 60000,
+  maxRequests: envInt('WHIP_RATE_LIMIT_MAX', 5),
+  message: 'Too many WHIP publish attempts. Please wait before trying again.',
+  keyPrefix: 'ratelimit:whip',
+});
+
 const whepRateLimit = rateLimitMiddleware({
-  windowMs: 60000, // 1 minute
+  windowMs: 60000,
   maxRequests: envInt('WHEP_RATE_LIMIT_MAX', 30),
-  message: 'Too many WHEP subscribe attempts. Please wait before trying again.'
+  message: 'Too many WHEP subscribe attempts. Please wait before trying again.',
+  keyPrefix: 'ratelimit:whep',
 });
 
 module.exports = {
   rateLimitMiddleware,
+  createWhipRateLimit,
+  createWhepRateLimit,
   whipRateLimit,
   whepRateLimit,
   // Export for testing
-  _globalLimiter: globalLimiter,
-  _RateLimiter: RateLimiter,
+  _globalLimiter: inMemorySingleton,
+  _RateLimiter: InMemoryRateLimiter,
+  _InMemoryRateLimiter: InMemoryRateLimiter,
+  _RedisRateLimiter: RedisRateLimiter,
 };

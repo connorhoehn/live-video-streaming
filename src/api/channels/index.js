@@ -18,7 +18,7 @@ const adminAuth = require('../../auth/adminAuth');
 const metrics = require('../../observability/metrics');
 const clusterMetrics = require('../../observability/cluster-metrics');
 const { checkStreamQuota, checkViewerQuota } = require('../../middleware/quotaMiddleware');
-const { whipRateLimit, whepRateLimit } = require('../../middleware/rateLimit');
+const { createWhipRateLimit, createWhepRateLimit } = require('../../middleware/rateLimit');
 
 // WHIP POST handler — inlined so admin-token bypass + producer auto-cleanup survive pod restarts
 // without needing a separate kubectl cp for whip.js.
@@ -243,6 +243,12 @@ function serveFileRange(req, res, filePath, contentType) {
 module.exports = (deps) => {
   const { channelStore, recordingManager, thumbnailManager, tapManager, recordingDir, channelOwnership, nodeId } = deps;
   const r = express.Router();
+
+  // Build rate-limit middlewares once per router. The factories pick the
+  // Redis backend when `deps.redisMesh.client` is available so limits are
+  // cluster-wide; otherwise they fall back to the in-process limiter.
+  const whipRateLimit = createWhipRateLimit(deps);
+  const whepRateLimit = createWhepRateLimit(deps);
 
   // Phase 3: redirect ARN-scoped requests to the owning pod if different.
   // Applies ONLY to routes that reach live producer/recording/thumbnail state;

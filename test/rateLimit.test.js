@@ -191,7 +191,7 @@ describe('rateLimitMiddleware', () => {
     }
   });
 
-  it('allows requests under limit', () => {
+  it('allows requests under limit', async () => {
     const middleware = rateLimitMiddleware({ windowMs: 60000, maxRequests: 5 });
     const req = { ip: '192.168.1.20' };
     const res = {
@@ -210,7 +210,7 @@ describe('rateLimitMiddleware', () => {
       return originalCheck.call(this, ip, windowMs, maxRequests);
     };
 
-    middleware(req, res, next);
+    await middleware(req, res, next);
 
     assert.strictEqual(nextCalled, true, 'next() should be called');
     assert.strictEqual(res.headers['X-RateLimit-Limit'], '5');

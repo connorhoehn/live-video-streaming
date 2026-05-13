@@ -99,20 +99,20 @@ function testSlidingWindowExpiry() {
   });
 }
 
-function testMiddlewareAllowsRequestsWithinLimit() {
+async function testMiddlewareAllowsRequestsWithinLimit() {
   const middleware = rateLimitMiddleware({ windowMs: 60000, maxRequests: 5, message: 'Too many' });
   const req = makeReq('192.168.1.10');
   const res = makeRes();
   let nextCalled = false;
 
-  middleware(req, res, () => { nextCalled = true; });
+  await middleware(req, res, () => { nextCalled = true; });
 
   assert.strictEqual(nextCalled, true);
   assert.strictEqual(res._status, null);
   assert.strictEqual(res.getHeader('X-RateLimit-Limit'), '5');
 }
 
-function testMiddlewareBlocksExcessRequests() {
+async function testMiddlewareBlocksExcessRequests() {
   const middleware = rateLimitMiddleware({ windowMs: 60000, maxRequests: 2, message: 'Too many' });
   const ip = '192.168.1.11';
 
@@ -120,14 +120,14 @@ function testMiddlewareBlocksExcessRequests() {
   for (let i = 0; i < 2; i++) {
     const req = makeReq(ip);
     const res = makeRes();
-    middleware(req, res, () => {});
+    await middleware(req, res, () => {});
   }
 
   // 3rd request blocked
   const req = makeReq(ip);
   const res = makeRes();
   let nextCalled = false;
-  middleware(req, res, () => { nextCalled = true; });
+  await middleware(req, res, () => { nextCalled = true; });
 
   assert.strictEqual(nextCalled, false);
   assert.strictEqual(res._status, 429);
@@ -139,12 +139,12 @@ function testMiddlewareBlocksExcessRequests() {
   assert.ok(res.getHeader('X-RateLimit-Reset'));
 }
 
-function testMiddlewareSetsRateLimitHeaders() {
+async function testMiddlewareSetsRateLimitHeaders() {
   const middleware = rateLimitMiddleware({ windowMs: 60000, maxRequests: 10, message: 'Too many' });
   const req = makeReq('192.168.1.12');
   const res = makeRes();
 
-  middleware(req, res, () => {});
+  await middleware(req, res, () => {});
 
   assert.strictEqual(res.getHeader('X-RateLimit-Limit'), '10');
   const remaining = parseInt(res.getHeader('X-RateLimit-Remaining'), 10);
