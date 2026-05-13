@@ -89,7 +89,7 @@ kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c "
     >/tmp/auth-bad.log 2>&1 &
 " >/dev/null 2>&1
 sleep 4
-kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c "pkill -f 'wcli publish' 2>/dev/null; true" >/dev/null 2>&1
+kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c "pkill -f 'wcli publish' 2>/dev/null; true" >/dev/null 2>&1 || true
 BAD_LOG=$(kubectl -n "$NS" exec "$WCLI" -- cat /tmp/auth-bad.log 2>/dev/null || echo '')
 if echo "$BAD_LOG" | grep -qE '40[13]|unauthorized|forbidden|invalid'; then
   ok "wrong key rejected (saw 401/403 in client log)"

@@ -11,12 +11,16 @@ const PORT = parseInt(process.env.SFU_PORT, 10) || 3001;
 const ARN = process.env.CHAT_ARN || `arn:test:channel:${Date.now()}`;
 const TIMEOUT_MS = 2000;
 
-function httpJson(method, path, body) {
+function httpJson(method, path, body, extraHeaders) {
   return new Promise((resolve, reject) => {
     const data = body ? JSON.stringify(body) : null;
     const req = http.request({
       host: HOST, port: PORT, path, method,
-      headers: { 'content-type': 'application/json', ...(data ? { 'content-length': Buffer.byteLength(data) } : {}) }
+      headers: {
+        'content-type': 'application/json',
+        ...(extraHeaders || {}),
+        ...(data ? { 'content-length': Buffer.byteLength(data) } : {})
+      }
     }, (res) => {
       const chunks = [];
       res.on('data', c => chunks.push(c));
@@ -57,14 +61,19 @@ async function main() {
   console.log(`▶️  validate-chat: host=${HOST}:${PORT} arn=${ARN}`);
 
   // Mint sender + receiver tokens.
-  const senderTok = await httpJson('POST', `/api/channels/${encodeURIComponent(ARN)}/chat/tokens`, {
+  // chat-tokens endpoint requires Bearer ADMIN_TOKEN. Path is `chat-tokens`
+  // (dash) — `chat/tokens` was a slash typo that never matched a route.
+  const adminToken = process.env.ADMIN_TOKEN || 'admin';
+  const authHeaders = { 'authorization': `Bearer ${adminToken}` };
+
+  const senderTok = await httpJson('POST', `/api/channels/${encodeURIComponent(ARN)}/chat-tokens`, {
     userId: 'sender-1', capabilities: ['SEND_MESSAGE', 'VIEW_MESSAGES'], attributes: { name: 'Sender' }
-  });
+  }, authHeaders);
   if (senderTok.status !== 200) throw new Error(`token mint failed (sender): ${senderTok.status} ${JSON.stringify(senderTok.body)}`);
 
-  const recvTok = await httpJson('POST', `/api/channels/${encodeURIComponent(ARN)}/chat/tokens`, {
+  const recvTok = await httpJson('POST', `/api/channels/${encodeURIComponent(ARN)}/chat-tokens`, {
     userId: 'receiver-1', capabilities: ['VIEW_MESSAGES'], attributes: { name: 'Receiver' }
-  });
+  }, authHeaders);
   if (recvTok.status !== 200) throw new Error(`token mint failed (receiver): ${recvTok.status}`);
 
   console.log('🔑 tokens minted');
