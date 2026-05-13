@@ -326,6 +326,11 @@ class RecordingManager {
       let audioConsumer = null, audioPort = null;
 
       try {
+        // K15: create consumers PAUSED first. This lets us spawn ffmpeg
+        // and wait for its UDP socket to bind BEFORE RTP starts flowing
+        // — otherwise the first ~hundreds-of-ms of RTP (including any
+        // initial keyframe) is sent to a dead port and dropped, leaving
+        // ffmpeg with only un-decodable P-frames → 0-byte MP4.
         if (producers.video) {
           const t = await this.router.createPlainTransport({
             listenInfo: { protocol: 'udp', ip: '127.0.0.1', announcedAddress: '127.0.0.1' },
@@ -337,7 +342,7 @@ class RecordingManager {
           const c = await t.consume({
             producerId: producers.video,
             rtpCapabilities: this.router.rtpCapabilities,
-            paused: false
+            paused: true  // K15: don't start RTP until ffmpeg is listening
           });
           this.transportManager.transports.set(t.id, {
             transport: t, type: 'plain-recording', createdAt: new Date(), roomId: arn
@@ -357,7 +362,7 @@ class RecordingManager {
           const c = await t.consume({
             producerId: producers.audio,
             rtpCapabilities: this.router.rtpCapabilities,
-            paused: false
+            paused: true  // K15: see video consumer
           });
           this.transportManager.transports.set(t.id, {
             transport: t, type: 'plain-recording', createdAt: new Date(), roomId: arn
@@ -372,15 +377,20 @@ class RecordingManager {
         fs.writeFileSync(sdpPath, sdp);
 
         // Single-file MP4. Transcode to H.264/AAC for universal compatibility.
-        // -movflags +delay_moov defers the moov atom until ffmpeg exits (SIGTERM flush),
-        // so encoding can start before any codec parameters are known.
+        // K15 (2026-05-13): `+delay_moov` defers writing the moov atom
+        // until ffmpeg exits — requires a clean SIGINT shutdown to flush.
+        // When recording's ffmpeg exited with code 255 (the common case in
+        // soak runs), the moov was lost and the MP4 was 0-byte-data. Switch
+        // to fragmented MP4 (`+frag_keyframe+empty_moov+default_base_moof`):
+        // each keyframe starts a new fragment with its own moof header, so
+        // partial recordings remain playable even on abnormal termination.
         const outFile = path.join(segDir, 'recording_00000.mp4');
         const ffmpegArgs = [
           '-protocol_whitelist', 'file,udp,rtp',
           '-i', sdpPath,
           '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23',
           '-c:a', 'aac',
-          '-movflags', '+delay_moov',
+          '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
           '-f', 'mp4',
           outFile
         ];
@@ -390,11 +400,22 @@ class RecordingManager {
           if (s) log.debug({ arn, output: s.split('\n').pop() }, 'ffmpeg output');
         });
 
-        // Request keyframe after FFmpeg has time to bind UDP ports.
+        // K15: give ffmpeg ~200ms to bind its UDP sockets, then resume
+        // consumers (RTP starts) and request an immediate keyframe so
+        // ffmpeg's decoder has an I-frame within ~10ms of starting RTP.
+        // Without this ordering, RTP can race ahead of ffmpeg's listen
+        // and the first keyframe gets dropped, leaving the decoder
+        // stuck waiting for the next one (~5s+ later for VP8 realtime).
+        setTimeout(async () => {
+          try { if (videoConsumer) await videoConsumer.resume(); } catch (_) {}
+          try { if (audioConsumer) await audioConsumer.resume(); } catch (_) {}
+          try { if (videoConsumer) videoConsumer.requestKeyFrame(); } catch (_) {}
+        }, 200);
+        // Belt-and-suspenders: repeat the keyframe request a few times
+        // in case the first one was sent before RTCP was up.
         if (videoConsumer) {
-          setTimeout(() => {
-            try { videoConsumer.requestKeyFrame(); } catch (_) {}
-          }, 500);
+          setTimeout(() => { try { videoConsumer.requestKeyFrame(); } catch (_) {} }, 700);
+          setTimeout(() => { try { videoConsumer.requestKeyFrame(); } catch (_) {} }, 1500);
         }
 
         const session = {
