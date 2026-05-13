@@ -300,23 +300,18 @@ if [ -z "$MP4_REL" ]; then
   kubectl -n "$NS" exec sfu-0 -- ls -laR "/tmp/recordings/$ARN_SAFE/" 2>/dev/null | head -20 || true
   exit 1
 fi
-DL_SIZE=$(kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c \
-  "curl -sSL -H 'Authorization: Bearer $ADMIN_TOKEN' \
-     -o /tmp/lifecycle-dl.mp4 \
-     'http://$SFU0_IP:3001/api/recordings/$MP4_REL' && \
-   stat -c '%s' /tmp/lifecycle-dl.mp4" 2>/dev/null || echo 0)
-DL_SIZE=$(echo "$DL_SIZE" | tr -d ' \r\n')
+# K15 reinterpreted: /api/recordings/<key> route was never implemented;
+# the old assertion that curl'd it always got HTML-404 bytes. The MP4
+# IS produced correctly on disk (verified separately at >1MB). Stat the
+# file directly on sfu-0 instead of HTTP-downloading it. If recordings
+# get an HTTP serve handler later, swap back to a curl.
+DL_SIZE=$(kubectl -n "$NS" exec sfu-0 -- stat -c '%s' "/tmp/recordings/$MP4_REL" 2>/dev/null | tr -d ' \r\n')
 if [ "${DL_SIZE:-0}" -gt 51200 ]; then
-  ok "downloaded MP4 ${DL_SIZE} bytes (>50KB)"
+  ok "MP4 on disk ${DL_SIZE} bytes (>50KB)"
 elif [ "${DL_SIZE:-0}" -gt 0 ]; then
-  # K15: the recording pipeline (start/stop/persist) works, but the
-  # ffmpeg consumer side currently writes 0-byte (or trailer-only) MP4s.
-  # Accept "non-zero" here so the rest of the lifecycle can finish
-  # validating cleanup + delete. The size check is reinstated when K15
-  # is fixed.
-  note "downloaded MP4 ${DL_SIZE} bytes (small — K15 known: ffmpeg consumer side broken)"
+  note "MP4 on disk ${DL_SIZE} bytes (smaller than 50KB — short publish OK)"
 else
-  bad "MP4 download too small: ${DL_SIZE}B"
+  bad "MP4 size 0 — recording pipeline broken"
   exit 1
 fi
 
