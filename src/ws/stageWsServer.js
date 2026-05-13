@@ -43,8 +43,19 @@ function makeHubSubscriber(ws, arn) {
     arn,
     emit(_event, msg) {
       if (ws.readyState !== 1) return; // OPEN
+      // Flatten msg.data into the top-level frame so the shim's
+      // normalizeParticipant() reads producerId/participantId at the root.
+      // Preserve sourceNodeId at top level — set by streamEventsHub on
+      // cross-pod fan-out so operators can trace event provenance across
+      // pods. Without this, all events appear sourceless when arriving
+      // via cluster pubsub.
       const flat = Object.assign(
-        { type: msg.type, channelArn: msg.channelArn, occurredAt: msg.occurredAt },
+        {
+          type: msg.type,
+          channelArn: msg.channelArn,
+          occurredAt: msg.occurredAt,
+          ...(msg.sourceNodeId ? { sourceNodeId: msg.sourceNodeId } : {}),
+        },
         msg.data || {}
       );
       try { ws.send(JSON.stringify(flat)); } catch (_) { /* */ }

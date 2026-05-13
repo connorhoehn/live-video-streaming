@@ -36,6 +36,12 @@ const channelsAdmin = require('../../api/admin/channels');
 // in one curl.
 const diagnoseAdmin = require('../../api/admin/diagnose');
 
+// Admin: DisconnectParticipant + DisconnectChatUser (IVS-parity moderation).
+// Each is mounted as a single DELETE route — they're not a sub-router because
+// they share the same /admin/channels prefix as channelsAdmin and would need
+// careful ordering to coexist as routers.
+const { disconnectParticipant, disconnectChatUser } = require('../../api/admin/disconnect');
+
 // JWKS endpoint — publishes RS256 public keys so external services
 // (platform-api, websocket-gateway) can verify SFU-minted participant tokens.
 const jwksHandler = require('../../api/jwks');
@@ -74,6 +80,12 @@ module.exports = (dependencies) => {
 
   // Admin: cross-pod channel state aggregator (debug)
   router.use('/admin/diagnose', diagnoseAdmin(dependencies));
+
+  // Admin: DisconnectParticipant / DisconnectChatUser (IVS Stages + Chat parity).
+  // Mounted as discrete routes — they share /admin/channels/:arn/ prefix with
+  // the channels reaper but at different sub-paths.
+  router.delete('/admin/channels/:arn/participants/:participantId', disconnectParticipant(dependencies));
+  router.delete('/admin/channels/:arn/chat-users/:userId', disconnectChatUser(dependencies));
 
   // JWKS — public keys for participant-token verification by external services.
   // Mounted at /api/.well-known/jwks.json (so it lives under the same /api prefix
