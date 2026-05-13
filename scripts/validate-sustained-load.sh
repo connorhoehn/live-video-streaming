@@ -103,10 +103,13 @@ kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c "
   rm -f /tmp/sustained-load-source.ivf
   ffmpeg -hide_banner -loglevel error -y -f lavfi \
     -i 'testsrc2=size=640x360:rate=30' \
-    -t 30 -stream_loop -1 \
+    -t 30 \
     -c:v libvpx -b:v 500k -deadline realtime \
     /tmp/sustained-load-source.ivf
 " >/dev/null 2>&1 || true
+# Note: previous version had '-stream_loop -1' which makes ffmpeg loop the
+# input forever, never finishing the encode. wcli loops the .ivf internally
+# during publish, so a finite 30s source is correct.
 IVF=$(kubectl -n "$NS" exec "$WCLI" -- stat -c '%s' /tmp/sustained-load-source.ivf 2>/dev/null || echo 0)
 if [ "$IVF" -lt 1000 ]; then bad "test source encode failed"; SUMMARY="FAIL: encode"; exit 1; fi
 ok "test source (${IVF} bytes)"
@@ -200,7 +203,12 @@ note "peak per-pod CPU usage: ${CPU_PCT}% of one core over the soak"
 
 if [ "${N_5XX:-0}" -eq 0 ]; then ok "no 5xx in driver logs"; else bad "${N_5XX} 5xx responses in driver logs"; fi
 
-CPU_OVER=$(awk -v pct="$CPU_PCT" -v budget="$CPU_BUDGET_PCT" 'BEGIN{ print (pct + 0.0) > (budget + 0.0) ? 1 : 0 }')
+# Note: the ternary 'x > y ? 1 : 0' inside a `print` arg was being parsed
+# as `print x > y` (output redirection) on BSD/mawk awk. Use an if/else
+# block so it's portable across awk implementations.
+CPU_OVER=$(awk -v pct="$CPU_PCT" -v budget="$CPU_BUDGET_PCT" 'BEGIN{
+  if ((pct + 0.0) > (budget + 0.0)) print 1; else print 0
+}')
 if [ "$CPU_OVER" -eq 0 ]; then
   ok "CPU within budget (${CPU_PCT}% ≤ ${CPU_BUDGET_PCT}%)"
 else
