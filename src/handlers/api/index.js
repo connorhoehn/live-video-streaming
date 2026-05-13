@@ -16,6 +16,7 @@ const producePipe = require('../../api/pipe-transports/produce');
 const consumePipe = require('../../api/pipe-transports/consume');
 const pipeProducePipe = require('../../api/pipe-transports/pipe-produce');
 const cleanupPipe = require('../../api/pipe-transports/cleanup');
+const cleanupAdmin = require('../../api/admin/cleanup');
 
 const createRoom = require('../../api/rooms/createRoom');
 const joinRoom = require('../../api/rooms/joinRoom');
@@ -94,6 +95,11 @@ module.exports = (dependencies) => {
   // Mounted at /api/.well-known/jwks.json (so it lives under the same /api prefix
   // as the rest of the channel/token API).
   router.get('/.well-known/jwks.json', jwksHandler());
+
+  // Admin cleanup sub-router — /api/admin/cleanup/{dry-run,nodes,recordings,all}.
+  // Was defined at src/api/admin/cleanup.js but never mounted (same pattern as
+  // /api/metrics K1 fix). Surfaced by validate-full-lifecycle.sh step 11.
+  router.use('/admin/cleanup', cleanupAdmin(dependencies));
 
   // Prometheus text-format scrape target. The handler defers to
   // qoeCollector.formatPrometheus() which exposes the prom-client Registry
