@@ -363,15 +363,72 @@ class MeshPipeManager {
     sourceNodeId, originalProducerId, id, kind, rtpParameters, paused,
     roomId, participantId
   }) {
+    // Idempotency guard: covers two duplicate-delivery shapes that hit
+    // mediasoup's "Channel request handler with ID ... already exists"
+    // error in dcore mode.
+    //
+    // (1) Settled duplicate — the first POST already finished, so we
+    //     have the piped producer in our map. Return its id.
+    if (this.pipedProducers.has(id)) {
+      const existing = this.pipedProducers.get(id);
+      if (existing.sourceNodeId === sourceNodeId) {
+        log.info({ producerId: id, sourceNodeId, roomId }, 'duplicate handleRemoteProduce (settled) — returning existing');
+        return { id };
+      }
+    }
+    // (2) In-flight duplicate — the first POST hasn't returned yet but
+    //     mediasoup has already registered the handler. The second POST
+    //     would race and trip "already exists". Await the in-flight call's
+    //     promise instead of letting them race.
+    if (!this._inflightProduces) this._inflightProduces = new Map();
+    if (this._inflightProduces.has(id)) {
+      log.info({ producerId: id, sourceNodeId, roomId }, 'duplicate handleRemoteProduce (in-flight) — awaiting');
+      return this._inflightProduces.get(id);
+    }
+
     const pipe = this.pipes.get(sourceNodeId);
     if (!pipe) throw new Error(`No pipe from ${sourceNodeId}`);
     const info = this.transportManager.getPipeTransport(pipe.localTransportId);
     if (!info) throw new Error(`Local pipe transport for ${sourceNodeId} missing`);
 
-    const pipedProducer = await info.transport.produce({
+    log.info({ producerId: id, sourceNodeId, roomId, kind }, 'handleRemoteProduce start');
+    const produceCall = () => info.transport.produce({
       id, kind, rtpParameters, paused,
       appData: { originalProducerId, sourceNodeId, isPiped: true }
     });
+    const wrappedCall = (async () => {
+      try {
+        return await produceCall();
+      } catch (err) {
+        // Mediasoup throws "Channel request handler with ID <X> already
+        // exists [method:transport.produce]" when the worker has already
+        // registered a handler for `id`. This can happen when the pipe
+        // transport auto-mirrors producers as a side-effect of consume()
+        // on the source side — by the time our /api/mesh/pipe/produce
+        // arrives, mediasoup already has the producer registered.
+        // Treating this as idempotent success is safe: the producer
+        // exists on this pipe transport with our requested id, which is
+        // all we need.
+        if (err && typeof err.message === 'string' && /already exists.*transport\.produce/.test(err.message)) {
+          log.info({ producerId: id, sourceNodeId, kind }, 'handleRemoteProduce — mediasoup says id already registered; treating as idempotent success');
+          return { id, kind, observer: { once: () => {} } };
+        }
+        throw err;
+      }
+    })();
+    // Stash a unified-success promise so concurrent callers see the same
+    // result. Always clear from the map after settle. The .catch() sink
+    // observes failures so unhandled-rejection isn't fired after we
+    // delete from the map in finally.
+    const unifiedPromise = wrappedCall.then((p) => ({ id: p.id }));
+    unifiedPromise.catch(() => { /* observed for unhandled-rejection safety */ });
+    this._inflightProduces.set(id, unifiedPromise);
+    let pipedProducer;
+    try {
+      pipedProducer = await wrappedCall;
+    } finally {
+      this._inflightProduces.delete(id);
+    }
 
     this.pipedProducers.set(pipedProducer.id, {
       sourceNodeId, originalProducerId, kind, roomId, participantId

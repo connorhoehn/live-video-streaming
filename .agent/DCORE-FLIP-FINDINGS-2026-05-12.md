@@ -131,3 +131,62 @@ Add to the "known sharp edges" section:
 > `localhost:4101...` only works in single-host dev. Set to
 > `sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101` (StatefulSet headless
 > service DNS) for k8s.
+
+---
+
+## 2026-05-12 (later) — defect 2 deeper investigation
+
+Re-attempted the dcore flip after fixing the bind-address bug. Surfaced
+**two distinct defects** under the umbrella of "cross-pod media broken
+in dcore mode":
+
+### Defect 2a — mediasoup duplicate channel-request-handler
+
+**Symptom**: `Channel request handler with ID <UUID> already exists
+[method:transport.produce]` from sfu-0's mesh-pipe-fanout when sfu-1
+returns a 500 from `/api/mesh/pipe/produce`.
+
+**Root cause hypothesis**: distributed-core's pipe-transport handshake
+(or mediasoup's internal pipe-mirroring behavior in dcore mode) leaves
+producer IDs already-registered on the peer's router by the time our
+manual HTTP `/api/mesh/pipe/produce` POST arrives. Our handler then
+calls `pipeTransport.produce({id})` on an already-registered id.
+
+**Mitigation shipped** (idempotency guard in `src/mesh/MeshPipeManager.js`):
+- `pipedProducers.has(id)` check → settled-duplicate idempotent return.
+- `_inflightProduces` Map → concurrent-duplicate idempotent return.
+- Catch `/already exists.*transport\.produce/` mediasoup error → treat
+  as success (producer with our id IS registered, that's the only thing
+  callers need).
+
+Tests: `test/mesh-pipe-idempotency.test.js` (5/5).
+
+This makes `handleRemoteProduce` safe to deliver duplicates without
+breaking the pipe. It's a defense-in-depth fix that benefits BOTH modes.
+
+### Defect 2b — fan-out not firing in dcore mode
+
+**Discovered AFTER fixing 2a**: when running cross-pod-watch in dcore
+mode, sfu-0 creates the producer (correctly) but the `WHIP fan-out
+triggered` log line in `src/api/channels/whip.js:108` never appears.
+No mesh-pipe POSTs go out. sfu-1's room stays empty (`roomParticipantCount: 0`).
+
+Possible causes (not yet investigated):
+- `deps.meshPipeManager` is null/undefined when reached in whip.js, even
+  though it's instantiated in `initializeServices`. Maybe a reference
+  passing issue.
+- `deps` in dcore mode is a different object than the WHIP handler
+  closure captured.
+- The whip.js path is being skipped entirely in dcore mode (some
+  short-circuit in the request flow before reaching whip.js).
+
+**Next session needs**: add a `log.info` at the entry of whip.js's
+handler unconditionally to confirm it's even being called. If it is,
+log `Boolean(deps.meshPipeManager)` to confirm it's available.
+
+### What got shipped from this round
+
+- `src/mesh/MeshPipeManager.js` — idempotency guard + in-flight tracking
+  + mediasoup-error-catch.
+- `test/mesh-pipe-idempotency.test.js` (new, 5/5) — regression guard.
+- This update to findings.
