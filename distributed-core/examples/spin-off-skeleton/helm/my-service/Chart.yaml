@@ -1,5 +1,0 @@
-apiVersion: v2
-name: my-service
-description: Skeleton spin-off chart — copy and rename for a new workload.
-version: "0.1.0"
-appVersion: "latest"

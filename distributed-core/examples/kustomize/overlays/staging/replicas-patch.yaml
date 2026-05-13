@@ -1,7 +1,0 @@
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: lvs-node
-  namespace: live-video-streaming
-spec:
-  replicas: 2
