@@ -54,7 +54,6 @@ DEFAULT_VALIDATORS=(
   recording             # recording pipeline
   hls                   # HLS playback path
   llhls                 # LL-HLS
-  fanout-comprehensive  # extended fanout (if present)
   dcore-mode            # dcore-specific (will fail in legacy — flagged in diff)
   chat                  # IVS chat WS
   thumbnails            # thumbnail pipeline

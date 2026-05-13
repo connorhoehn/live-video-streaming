@@ -20,6 +20,14 @@ metadata:
 spec:
   serviceName: sfu
   replicas: 3
+  # Immutable field on StatefulSet — must be declared explicitly and match
+  # the deployed value, otherwise kustomize-built re-applies fail with:
+  #   "spec: Forbidden: updates to statefulset spec for fields other than
+  #    'replicas', 'ordinals', 'template', 'updateStrategy', ...".
+  # `Parallel` matches Tilt's deployment defaults; SFU replicas are
+  # stateless so we don't need OrderedReady's sequential boot. Surfaced
+  # when applying the dcore overlay on top of a Tilt cluster — 2026-05-13.
+  podManagementPolicy: Parallel
   selector:
     matchLabels:
       app: sfu

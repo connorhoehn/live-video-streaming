@@ -20,3 +20,16 @@
   value:
     name: COORDINATION_OWNERSHIP
     value: "on"
+# SEED_NODES is REQUIRED for k8s gossip. config.json's default seeds are
+# `localhost:4101,localhost:4102,localhost:4103` which only works on a
+# single-host dev box. In k8s each pod would try to seed from its own
+# loopback → no cross-pod discovery → MeshPipeManager sees no peers →
+# fan-out is silently a no-op. Use the StatefulSet headless-service DNS.
+# Surfaced 2026-05-13 when defect 2b reproduced live despite the
+# getAliveNodes() fix at commit 1e42932 — the underlying gossip was
+# never converging because seeds were wrong.
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: SEED_NODES
+    value: "sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101"

@@ -222,3 +222,107 @@ successfully, after which Phase F can be executed.
   + mediasoup-error-catch.
 - `test/mesh-pipe-idempotency.test.js` (new, 5/5) — regression guard.
 - This update to findings.
+
+---
+
+## 2026-05-13 — live dcore flip attempt, defects 2c + 2d surfaced
+
+Tried to actually flip the cluster to dcore mode using the validators
+shipped this week. Surfaced **two new manifest-layer defects** that
+prevented the overlay from applying cleanly, **plus defect 2c**
+(distributed-core gossip not converging in k8s) which means dcore mode
+cannot reach cross-pod fan-out in this environment even after the
+manifest issues are fixed.
+
+### Defect 2c — distributed-core gossip does not converge in k8s
+
+**Symptom**: after a clean scale-to-0 + scale-to-3 cycle in dcore mode,
+each pod's `/api/nodes` returns only itself. No member-joined events.
+No level:50 errors in logs. Gossip is silently dead.
+
+**What we verified is correct**:
+- `SEED_NODES=sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101` is on every
+  pod's env (`printenv` confirms).
+- ClusterAdapter init log reads these seeds correctly:
+  `[ClusterAdapter] sfu-0 initialized (port 4101, seed: [sfu-0.sfu:4101, sfu-1.sfu:4101, sfu-2.sfu:4101])`
+- Each pod has a TCP listener on `0.0.0.0:4101` (`/proc/net/tcp` confirms,
+  state 0A = LISTEN).
+- Pod-to-pod TCP connect to `:4101` works (verified via `curl -sv
+  telnet://<peer-ip>:4101` — connects, then times out waiting for data,
+  which is fine since gossip is binary).
+- DNS for `sfu-1.sfu` resolves correctly to the peer pod IP.
+
+**Where it fails**: distributed-core's gossip protocol never exchanges
+membership data over those open TCP connections. There are no
+gossip-related log entries beyond the initialization line. No `join`
+requests, no `gossip_received`, nothing.
+
+**Side-effect when streams are published**: MeshPipeManager sees an
+empty member list from `coordination.getMembers()`, so
+`fanOutProducer()` is silently a no-op. Cross-pod WHEP returns 409 "no
+producers available in channel". This is what `defect 2b` was about,
+but the root cause is now upstream of `getAliveNodes()` — gossip itself
+never converges, so even a perfectly-correct `getAliveNodes()` returns
+nothing.
+
+**Comparison**: in legacy mode (rolled back the dcore env), the same
+cross-pod test passes immediately — `isPiped:true` producer visible on
+sfu-1 after a 12s publish on sfu-0.
+
+**Required follow-up** (multi-session, dcore-side):
+- Enable verbose logging in distributed-core's transport/gossip layer
+  (need to identify the right env / config to set).
+- Audit whether `Cluster.start()` actually triggers join requests to
+  seeds — possibly distributed-core requires a manual `cluster.join()`
+  step that ClusterAdapter doesn't perform.
+- Audit whether the dial-out from sfu-0 to sfu-1's gossip port is
+  hitting any application-level reject (TLS expected? auth?).
+
+Until this is resolved, **dcore mode is non-functional for cross-pod
+media in this cluster**. Legacy mode remains production-default.
+
+### Defect 2d — k8s/base/sfu.yaml was missing podManagementPolicy
+
+**Symptom**: `kubectl apply -k k8s/overlays/dcore/` was rejected with
+`StatefulSet.apps "sfu" is invalid: spec: Forbidden: updates to
+statefulset spec for fields other than 'replicas', 'ordinals',
+'template', ...`. The deployed StatefulSet (created by Tilt) had
+`podManagementPolicy: Parallel`; the kustomize-built manifest had no
+`podManagementPolicy` field, so the apply was trying to NULL it →
+immutable field violation.
+
+**Fix shipped**: declare `podManagementPolicy: Parallel` explicitly in
+`k8s/base/sfu.yaml`. Matches Tilt's deployment defaults; appropriate
+for SFU since replicas are stateless and don't need OrderedReady's
+sequential boot.
+
+### Defect 2e — SEED_NODES env was missing from the dcore overlay
+
+**Symptom**: even after defect 2d was fixed and the overlay applied,
+the ClusterAdapter init log showed
+`seed: [localhost:4101, localhost:4102, localhost:4103]` — i.e., each
+pod tries to seed from its own loopback. This is the documented
+"required for k8s" footgun from the RUNBOOK that never got wired up.
+
+**Fix shipped**: add `SEED_NODES: sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101`
+to the dcore overlay's JSON Patch
+(`k8s/overlays/dcore/sfu-dcore-env-patch.yaml`).
+
+This is necessary but not sufficient — defect 2c above is the
+load-bearing issue that persists even with seeds correct.
+
+### Operational stepping-stones discovered during the flip
+
+- The Tilt-built image tag (e.g. `live-streaming/sfu:tilt-4fdc162c37f42b5f`)
+  is reset to `live-streaming/sfu` (untagged → `:latest`, missing
+  locally) on every `kubectl apply -k`. Workaround: `kubectl set image
+  statefulset/sfu sfu=<tilt-tag>` after each apply. Long-term fix: the
+  dcore overlay should pin a specific image or kustomize should use an
+  `images:` transformer.
+- Mediasoup workers can land in `wrong webRtcServerId` state after
+  multiple rolling restarts of the SFU StatefulSet. Workaround: full
+  `kubectl rollout restart` to recreate workers cleanly.
+- After a pod restarts with a new IP, distributed-core's gossip state
+  retains the OLD pod's stale IP for ≥ deadTimeoutMs (default 6s). Even
+  scale-to-0 + scale-up does not always cleanly re-converge — this is
+  the symptom of defect 2c.
