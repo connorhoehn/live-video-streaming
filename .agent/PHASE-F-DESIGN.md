@@ -11,6 +11,47 @@ Replace the mesh-pipe HTTP-POST control-plane (3 endpoints under
 (typed request/response over `PeerMessaging` which rides the cluster's
 gossip TCP transport).
 
+## NEW BLOCKER — 2026-05-12 (later same day, post-defect-2b)
+
+**`cluster.peer` is `null` in our current registry config.** PeerMessaging
+is constructed by `Cluster.create()` only when:
+
+1. `registry.type === 'raft'`, OR
+2. `config.hintedHandoff` is configured (a HintedHandoffQueue instance)
+
+See `distributed-core/src/cluster/Cluster.ts:549-628`. Our ClusterAdapter
+passes `registry: { type: 'crdt' }` and no `hintedHandoff`, so
+`cluster.peer` returns `null`. PeerMessageDispatcher cannot be constructed
+without a PeerMessaging instance.
+
+To unblock Phase F, one of:
+- **Switch to Raft registry** (`registryType: 'raft'`). Significant
+  behavioral change — Raft is a leader-based consensus protocol; CRDT is
+  eventually-consistent. Should be a deliberate decision driven by
+  consistency requirements, not a side-effect of wanting PeerMessaging.
+- **Enable HintedHandoffQueue** (a separate distributed-core component,
+  Redis-backed). Less invasive but adds an unrelated subsystem just to
+  flip a constructor-flag.
+- **Use Cluster.pubsub instead of PeerMessaging** for mesh-pipe RPC.
+  Pubsub is broadcast-shaped (every subscriber gets every message);
+  for point-to-point mesh-pipe RPCs we'd need to add a correlation-id
+  + filter-by-target-nodeId envelope on top. Cluster.pubsub IS available
+  in our current config.
+- **Construct PeerMessaging directly in ClusterAdapter** by getting the
+  transport from `Cluster._transport` (currently private — would need
+  distributed-core to expose it, or a getter added upstream).
+
+Given the cost vs. the migration's marginal benefit (the idempotency
+guard at commit cf6d8bf already neutralizes the primary defect 2a
+motivation), the recommended path is to **defer Phase F indefinitely**
+until either (a) we need Raft consistency for another reason, or
+(b) distributed-core grows a public `cluster.peer` accessor that works
+in the CRDT path. Neither is on the current backlog.
+
+The HTTP mesh-pipe RPC remains the production path in both modes.
+Defect 2b is independently fixed (commit 1e42932). Validate-cross-pod-watch
+should pass 5/5 in both modes; needs live verification.
+
 ## Why now / why not now
 
 **Why eventually**:

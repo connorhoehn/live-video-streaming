@@ -13,6 +13,29 @@ const net = require('net');
 const { createBackend } = require('../storage');
 const log = require('../log').child({ subsystem: 'recording' });
 
+// Build a credential-free snapshot of the storage backend config so
+// RecordingGc can reconstruct an equivalent backend at sweep time.
+// Returned shape is the inverse of `createBackend(config)` — pass it back to
+// createBackend with the same destination key and it returns an equivalent
+// backend (credentials filled in from env at construction).
+function buildStorageSnapshot(destination, cfg, localOutputDir) {
+  if (destination === 's3') {
+    const s3 = (cfg && cfg.s3) || {};
+    return {
+      destination: 's3',
+      s3: {
+        bucket: s3.bucket || null,
+        region: s3.region || null,
+        endpoint: s3.endpoint || null,
+        prefix: s3.prefix || null,
+      },
+    };
+  }
+  // 'local' (and any future destination that isn't wired into the GC yet)
+  // — the GC's existing local-file path uses outputDir directly.
+  return { destination: 'local', outputDir: localOutputDir };
+}
+
 const SEGMENT_TIME_SEC = parseInt(process.env.RECORDING_SEGMENT_SECONDS, 10) || 30;
 
 // Disk-space pre-check before starting a recording. ffmpeg will crash hours
@@ -522,12 +545,13 @@ class RecordingManager {
       catch (_) {}
     }
 
+    const destination = (s.config && s.config.destination) || 'local';
     const record = {
       recordingId: s.recordingId,
       startedAt: s.startedAt.toISOString(),
       endedAt: endedAt.toISOString(),
       durationMs,
-      destination: (s.config && s.config.destination) || 'local',
+      destination,
       segments: s.segments.map(seg => ({ key: seg.key, url: seg.url, size: seg.size })),
       totalSize,
       nodeId: process.env.NODE_ID || null,
@@ -535,7 +559,12 @@ class RecordingManager {
       // back-compat fields (single-file callers used to read these)
       path: s.segDir,
       sizeBytes: totalSize,
-      s3Url: s.segments[0] ? s.segments[0].url : null
+      s3Url: s.segments[0] ? s.segments[0].url : null,
+      // Storage snapshot so RecordingGc can reconstruct the backend for delete
+      // without needing channel-config lookup at sweep time (which would race
+      // with channel-deletion / config-mutation). Credentials are NEVER stored
+      // — backends read them from AWS_*/GCS_*/AZURE_* env at construction time.
+      _storage: buildStorageSnapshot(destination, s.config, this.outputDir)
     };
 
     await this._persistRecord(arn, record);

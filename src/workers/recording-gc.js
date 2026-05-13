@@ -27,6 +27,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { createBackend } = require('../storage');
 const log = require('../log').child({ subsystem: 'recording-gc' });
 
 const DEFAULT_TTL_DAYS = parseInt(process.env.RECORDING_TTL_DAYS || '30', 10);
@@ -55,6 +56,7 @@ class RecordingGc {
     nodeId = process.env.NODE_ID || 'unknown',
     fsImpl = fs,
     now = () => Date.now(),
+    backendFactory = createBackend,
   } = {}) {
     this.redisMesh = redisMesh || null;
     this.outputDir = outputDir;
@@ -65,6 +67,7 @@ class RecordingGc {
     this.nodeId = nodeId;
     this.fs = fsImpl;
     this.now = now;
+    this.backendFactory = backendFactory;
     this.timer = null;
     this.stats = { deleted: 0, skipped: 0, errors: 0 };
   }
@@ -204,7 +207,7 @@ class RecordingGc {
 
       // Eligible for deletion.
       try {
-        this._deleteFiles(record);
+        await this._deleteRecording(record);
         mutated = true;
         delta.deleted += 1;
       } catch (err) {
@@ -230,6 +233,58 @@ class RecordingGc {
         log.error({ key, err: err && err.message }, 'rewrite failed');
         delta.errors += 1;
       }
+    }
+  }
+
+  /**
+   * Top-level delete for an eligible record. Dispatches on `record._storage`
+   * (snapshotted by RecordingManager at write-time) so cloud-backed segments
+   * are removed, not just the local staging dir.
+   *
+   * Records WITHOUT `_storage` are legacy (pre-2026-05). Fall through to
+   * the local-only path for back-compat — they only ever had local files.
+   */
+  async _deleteRecording(record) {
+    const storage = record && record._storage;
+    if (storage && storage.destination === 's3') {
+      await this._deleteCloudSegments(record, storage);
+    }
+    // Always also clean the local staging dir. For S3 destination this is
+    // typically empty (ffmpeg-staging files were uploaded then unlinked)
+    // but may still hold the SDP file; for local destination this IS the
+    // recording itself.
+    this._deleteFiles(record);
+  }
+
+  async _deleteCloudSegments(record, storage) {
+    if (!storage.s3 || !storage.s3.bucket) {
+      throw new Error('S3 storage snapshot missing bucket; refusing to skip GC');
+    }
+    let backend;
+    try {
+      backend = this.backendFactory({ destination: 's3', s3: storage.s3 });
+    } catch (err) {
+      // Backend construction failures (e.g. @aws-sdk/client-s3 not installed
+      // on this pod, missing region) are fatal for this record — we cannot
+      // safely drop the Redis entry while the cloud objects are still live.
+      throw new Error(`backend construct failed: ${err.message}`);
+    }
+
+    const segments = Array.isArray(record.segments) ? record.segments : [];
+    const errors = [];
+    for (const seg of segments) {
+      if (!seg || !seg.key) continue;
+      try {
+        await backend.delete(seg.key);
+      } catch (err) {
+        errors.push({ key: seg.key, err: err && err.message });
+      }
+    }
+    if (errors.length > 0) {
+      // Partial-delete: prefer "throw, leave Redis entry, retry next tick"
+      // over "silently lose track of orphans". Errors are logged at the
+      // caller via the delta.errors counter.
+      throw new Error(`cloud delete failed for ${errors.length}/${segments.length} segments: ${errors[0].err}`);
     }
   }
 
