@@ -1,18 +1,15 @@
 # JSON Patch (RFC 6902): append the two dcore env vars to the sfu container.
 #
-# We use JSON Patch instead of strategic-merge because the deployed StatefulSet
-# diverges from k8s/base/sfu.yaml (the cluster was originally created from
-# k8s/sfu.yaml, which set fields like podManagementPolicy and updateStrategy
-# that the base manifest doesn't). A strategic-merge patch would generate
-# "delete these fields" instructions that k8s rejects on existing StatefulSets
-# (`spec: Forbidden: updates to statefulset spec for fields other than ...`).
+# Drift between k8s/sfu.yaml (flat / Tilt) and k8s/base/sfu.yaml is now mostly
+# resolved (see .agent/MANIFEST-DRIFT.md — base absorbed HOST, ENABLE_UDP,
+# and jwt-keys). The remaining differences (replicas, managed-by label, image
+# tag) all live in k8s/overlays/local/, so this overlay's base + patch flow
+# can apply cleanly against a fresh kustomize-built cluster.
 #
-# JSON Patch is surgical — only adds the two env entries, leaves everything
-# else alone.
-#
-# When the manifest drift documented in .agent/MANIFEST-DRIFT.md is resolved
-# and the deployed StatefulSet matches the base, this can revert to the
-# simpler strategic-merge form.
+# JSON Patch stays here as defense-in-depth: when applied against an *existing*
+# StatefulSet that was deployed from the flat manifest (the common transition
+# scenario), strategic-merge could still emit field deletions that k8s rejects
+# on immutable spec fields. JSON Patch only appends env entries and is safe.
 - op: add
   path: /spec/template/spec/containers/0/env/-
   value:

@@ -1,0 +1,29 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: live-streaming
+
+# Local / Tilt overlay.
+#
+# Reproduces the dev-only differences that previously lived in the flat
+# k8s/sfu.yaml manifest:
+#   - replicas=1 (Tilt runs a single SFU to keep dev-cost low; ≥3 only
+#     needed for dcore Raft quorum and prod HA).
+#   - managed-by=tilt label (Tiltfile guard at line 13-16 uses this to
+#     detect "is this our deployment?" before overriding image tags).
+#
+# Apply manually:
+#   kubectl apply -k k8s/overlays/local/
+#
+# When the Tiltfile is switched to `k8s_yaml(kustomize('k8s/overlays/local'))`,
+# k8s/sfu.yaml can be deleted. Until then the two paths are equivalent —
+# Tilt uses the flat manifest, dcore/ec2/manual deploys use the kustomize tree.
+resources:
+  - ../../base
+
+patches:
+  - path: sfu-local-patch.yaml
+    target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: sfu

@@ -1,0 +1,14 @@
+# JSON Patch (RFC 6902): apply Tilt-specific dev overrides on top of the base.
+#
+# Why JSON Patch instead of strategic-merge: a strategic-merge patch on a
+# running StatefulSet generates "set field" instructions even for fields the
+# patch didn't touch (kustomize emits the full resource), which can hit
+# `spec: Forbidden: updates to statefulset spec for fields other than ...`
+# when the deployed StatefulSet diverges. JSON Patch is surgical.
+- op: add
+  path: /metadata/labels
+  value:
+    managed-by: tilt
+- op: replace
+  path: /spec/replicas
+  value: 1

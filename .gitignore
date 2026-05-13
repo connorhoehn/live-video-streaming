@@ -247,6 +247,10 @@ mediasoup-worker-dump.*
 # Local development files
 dev/
 local/
+# Exception: k8s/overlays/local/ is a checked-in kustomize overlay (mirrors
+# overlays/ec2 and overlays/dcore for env-specific deployment).
+!k8s/overlays/local/
+!k8s/overlays/local/**
 
 # Dependency lock files (choose one)
 # yarn.lock

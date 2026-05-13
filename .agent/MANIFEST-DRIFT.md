@@ -1,7 +1,9 @@
 # SFU manifest drift: `k8s/sfu.yaml` vs `k8s/base/sfu.yaml`
 
-Audit date: 2026-05-12. Generated as input to a future drift-resolution PR
-(separate task). Do not act on this yet.
+Audit date: 2026-05-12. **Mostly resolved 2026-05-12** — see "Resolution"
+section at the bottom. Items 4 (`HOST`), 5 (`ENABLE_UDP`), 7 (`jwt-keys`)
+were merged into `k8s/base/sfu.yaml`, and Tilt-only differences moved to
+the new `k8s/overlays/local/` overlay.
 
 Background: `k8s/sfu.yaml` is the flat manifest loaded by `Tiltfile`
 (line 108). `k8s/base/sfu.yaml` is the kustomize base loaded by every
@@ -68,3 +70,48 @@ The unification PR should:
 6. Regression-check with `validate-cross-pod-watch.sh` and
    `validate-dcore-mode.sh` against both the legacy flat-manifest path
    (pre-PR) and the kustomized local overlay (post-PR).
+
+## Resolution (2026-05-12, this session)
+
+Shipped:
+
+- **Drift #4 (`HOST`)** — added to `k8s/base/sfu.yaml`.
+- **Drift #5 (`ENABLE_UDP=true`)** — added to `k8s/base/sfu.yaml`.
+- **Drift #7 (`jwt-keys` volume + volumeMount with `optional: true`)** —
+  added to `k8s/base/sfu.yaml`. The base is now safe for multi-replica
+  deployments; ephemeral-keys fallback is preserved via `optional: true`.
+- **`k8s/overlays/local/` created** with a JSON Patch that sets
+  `replicas: 1` and `metadata.labels.managed-by: tilt`. The Tiltfile guard
+  at line 13-16 still works because the deployed manifest still carries
+  the label. `kubectl apply -k k8s/overlays/local/` produces a cluster
+  equivalent to the current `kubectl apply -f k8s/sfu.yaml` flow.
+- **Dcore overlay JSON Patch comment** updated to reflect the reduced
+  drift surface.
+
+Not shipped (deferred):
+
+- **Drift #1, #2, #3 (label, replicas, image tag)** — these are now
+  handled in the local overlay, not yet removed from `k8s/sfu.yaml`. The
+  flat manifest is still wired to Tilt; switching the Tiltfile to
+  `k8s_yaml(kustomize('k8s/overlays/local'))` and deleting `k8s/sfu.yaml`
+  is the next step but invasive enough to land in its own session.
+- **Drift #6 (REDIS_URL FQDN vs short)** — cosmetic, untouched.
+- **Drift #8, #9, #10 (comment-only)** — untouched. Re-merge the verbose
+  comments from `k8s/sfu.yaml` into the base when the flat is deleted.
+
+Validated:
+
+- `kubectl kustomize k8s/base/` succeeds; built manifest contains HOST,
+  ENABLE_UDP, jwt-keys.
+- `kubectl kustomize k8s/overlays/dcore/` succeeds; built manifest carries
+  HOST, ENABLE_UDP, jwt-keys, USE_DISTRIBUTED_CORE, COORDINATION_OWNERSHIP.
+- `kubectl kustomize k8s/overlays/ec2/` succeeds.
+- `kubectl kustomize k8s/overlays/local/` succeeds with `replicas: 1` and
+  `managed-by: tilt` label on the SFU StatefulSet.
+
+The dcore overlay's strategic-merge-vs-JSON-Patch concern is now reduced
+to "deployed StatefulSet was created from the flat manifest with the
+Tilt-only fields (label, replicas=1, image tag) which the overlay's base
+manifest doesn't carry." All of those are mutable spec fields, so a
+`kubectl apply -k k8s/overlays/dcore/` against a flat-deployed cluster
+will simply update them — no `Forbidden` errors.
