@@ -209,4 +209,10 @@ local_resource('validate-recording', cmd='./scripts/validate-recording.sh', reso
 # Soak harness — wraps validate-full-lifecycle.sh in an infinite loop. Defaults
 # to break-on-fail; override env vars (MAX_CYCLES, STOP_ON_FAIL) when triggering
 # from the Tilt UI. See scripts/soak-fullstack.sh header for full flag list.
-local_resource('soak-fullstack',     cmd='./scripts/soak-fullstack.sh',     resource_deps=['sfu', 'wcli'],   auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
+local_resource('soak-fullstack',         cmd='./scripts/soak-fullstack.sh',         resource_deps=['sfu', 'wcli'], auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
+# Metrics parity — assert /api/metrics surface matches the expected manifest;
+# detects mode (legacy/dcore) automatically. Cheap (~3s).
+local_resource('validate-metrics-parity', cmd='./scripts/validate-metrics-parity.sh', resource_deps=['sfu'],        auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
+# Mode-parity capture — manual two-step: capture under legacy, flip overlay,
+# capture under dcore, then diff. Help via `./scripts/validate-mode-parity.sh help`.
+local_resource('validate-mode-parity',    cmd='./scripts/validate-mode-parity.sh help', resource_deps=['sfu'],     auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
