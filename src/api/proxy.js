@@ -56,7 +56,25 @@ module.exports = ({ coordination }) => async (req, res) => {
       if (!res.headersSent) res.status(504).json({ error: 'upstream timeout' });
     });
     upstream.on('error', (e) => {
-      if (!res.headersSent) res.status(502).json({ error: e.message });
+      if (res.headersSent) return;
+      // K10: if the upstream is unreachable (the common case during the
+      // 6.5s window between pod-kill and AutoReclaim re-routing channel
+      // ownership), tell the client "try again in 2 seconds" instead of
+      // the bare 502 that wcli/Go-http misread as a fatal error. 503 +
+      // Retry-After is the canonical "service is temporarily out, back
+      // off" signal — clients that respect Retry-After (wcli does not
+      // today, but SDK shims should) get clean recovery.
+      if (e && (e.code === 'ECONNREFUSED' || e.code === 'EHOSTUNREACH'
+                || e.code === 'ETIMEDOUT' || e.code === 'ENOTFOUND')) {
+        res.setHeader('Retry-After', '2');
+        res.status(503).json({
+          error: 'upstream temporarily unreachable',
+          upstreamNodeId: req.params.nodeId,
+          code: e.code,
+        });
+        return;
+      }
+      res.status(502).json({ error: e.message });
     });
 
     // For POST/PUT/PATCH, forward the body. The body may be raw (SDP) or JSON.

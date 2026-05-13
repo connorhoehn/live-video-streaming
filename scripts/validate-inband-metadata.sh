@@ -120,9 +120,19 @@ kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c "
 ok "wcli publishing"
 
 hdr "5. wait for first HLS segment"
+# HLS muxer is lazy-started — the first GET /hls/playlist.m3u8 triggers
+# `hlsMuxer.ensureChannel(arn)` (see src/api/channels/hls.js). Without
+# this kick the segment directory never gets created. ensureChannel
+# itself is a no-op if the publisher's WebRTC transport isn't yet
+# `connected` (HLS skips dead/connecting producers); so we retry on
+# each loop iteration until a segment actually lands. K7 fix 2026-05-13.
 SEG_DIR_REMOTE="/tmp/hls/$(printf '%s' "$ARN" | sed 's|[:/]|_|g')"
 FIRST_SEG=""
 for i in $(seq 1 "$SEG_WAIT_SECS"); do
+  # Each iteration: re-kick HLS (cheap — ensureChannel is idempotent).
+  kubectl -n "$NS" exec "$WCLI" -- curl -sS -o /dev/null \
+    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    "http://$SFU_IP:3001/api/channels/$ARN_ENC/hls/playlist.m3u8" >/dev/null 2>&1 || true
   FIRST_SEG=$(kubectl -n "$NS" exec "$SFU_POD" -- /bin/sh -c \
     "ls $SEG_DIR_REMOTE/seg_*.ts 2>/dev/null | head -1" | tr -d '\r\n' || true)
   [ -n "$FIRST_SEG" ] && break

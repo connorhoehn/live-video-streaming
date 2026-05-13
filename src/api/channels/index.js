@@ -258,6 +258,28 @@ module.exports = (deps) => {
         ? await deps.coordination.routeChannel(arn).catch(() => null)
         : await channelOwnership.resolve(arn);
       if (!owner || !owner.nodeId || owner.nodeId === nodeId) return next();
+
+      // K10: don't 307 to a corpse. distributed-core's ResourceRouter.route()
+      // returns the owner from the entity registry whether or not that owner
+      // is still ALIVE. During the ~6.5s window between a pod kill and
+      // AutoReclaim re-routing ownership, we'd otherwise 307 → /api/proxy/
+      // <dead-pod>/... → proxy returns 503/502 → wcli loops on the redirect
+      // until the validator's TTR budget expires. Instead: if the owner is
+      // NOT in the alive-set, fall through and let this pod handle the WHIP.
+      // ResourceRouter's claim() is consensus-backed (it rejects duplicate
+      // claims), so the worst case is two pods both accepting a WHIP for
+      // ~1ms while the conflict resolves — strictly better than 6.5s of
+      // guaranteed failures. See K10 research design doc 2026-05-13.
+      if (deps._clusterAdapter && typeof deps._clusterAdapter.getAliveNodes === 'function') {
+        const aliveIds = deps._clusterAdapter.getAliveNodes().map((n) => n.id || n.nodeId);
+        if (!aliveIds.includes(owner.nodeId)) {
+          log.info(
+            { arn, deadOwner: owner.nodeId },
+            'redirect-skipped — owner not in alive-set, falling through to local handler'
+          );
+          return next();
+        }
+      }
       // Build proxy URL: /api/proxy/<nodeId>/api/channels/<encodedArn>/<rest>
       const originalUrl = req.originalUrl || req.url;
       const location = `/api/proxy/${encodeURIComponent(owner.nodeId)}${originalUrl}`;
