@@ -153,8 +153,6 @@ const playlist = (deps) => async (req, res) => {
     // not on the master — skip injection there. When HLS_INBAND_METADATA_ENABLED
     // is on (hub#148), the segment-injector consumes the queue at segment-write
     // time, so DATERANGE injection here would double-serve. Skip in that mode.
-    // Read from the central flags registry (hub#156) so /api/admin/flags
-    // can surface this toggle for operators alongside COORDINATION_*.
     const inbandOn = require('../../config/flags').HLS_INBAND_METADATA_ENABLED;
     const injectAllowed = playlistName === 'playlist.m3u8' && deps.timedMetadataQueue && !inbandOn;
     let outBody = body;

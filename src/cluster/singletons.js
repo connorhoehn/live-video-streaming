@@ -44,26 +44,26 @@ class SingletonManager {
       return;
     }
 
-    if (!this.deps.clusterAdapter.lock) {
+    const adapter = this.deps.clusterAdapter;
+    if (!adapter.lock) {
       log.warn('cluster.lock unavailable, singletons disabled');
       return;
     }
 
-    const cluster = this.deps.clusterAdapter.cluster;
-    const nodeId = this.deps.clusterAdapter.nodeId;
+    const nodeId = adapter.nodeId;
 
     // Singleton: recording-gc (recording retention worker)
     if (this.deps.recordingGc) {
       const election = new ClusterLeaderElection(
         'recording-gc',
         nodeId,
-        cluster.lock,
-        cluster.router,
+        adapter.lock,
+        adapter.router,
         {
           leaseDurationMs: 15000,
           renewIntervalMs: 5000,
           ownsRouter: false, // shared router
-          metrics: cluster.metrics
+          metrics: adapter.metrics
         }
       );
 
@@ -90,13 +90,13 @@ class SingletonManager {
       const election = new ClusterLeaderElection(
         'metrics-aggregator',
         nodeId,
-        cluster.lock,
-        cluster.router,
+        adapter.lock,
+        adapter.router,
         {
           leaseDurationMs: 15000,
           renewIntervalMs: 5000,
           ownsRouter: false,
-          metrics: cluster.metrics
+          metrics: adapter.metrics
         }
       );
 
@@ -124,13 +124,13 @@ class SingletonManager {
       const election = new ClusterLeaderElection(
         'channel-reaper',
         nodeId,
-        cluster.lock,
-        cluster.router,
+        adapter.lock,
+        adapter.router,
         {
           leaseDurationMs: 15000,
           renewIntervalMs: 5000,
           ownsRouter: false,
-          metrics: cluster.metrics
+          metrics: adapter.metrics
         }
       );
 
@@ -190,8 +190,7 @@ class SingletonManager {
   }
 
   _updateGauge(group, value) {
-    if (!this.deps.clusterAdapter || !this.deps.clusterAdapter.cluster) return;
-    const metrics = this.deps.clusterAdapter.cluster.metrics;
+    const metrics = this.deps.clusterAdapter && this.deps.clusterAdapter.metrics;
     if (metrics && metrics.gauge) {
       metrics.gauge('lvs_singleton_leader', { group }).set(value);
     }

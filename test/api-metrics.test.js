@@ -52,7 +52,7 @@ function makeMockRequest() {
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 describe('src/api/metrics.js', () => {
-  it('returns 200 + prometheus text when collector initialized', () => {
+  it('returns 200 + prometheus text when collector initialized', async () => {
     const mockCollector = {
       formatPrometheus: () => '# HELP test_metric\ntest_metric 42\n'
     };
@@ -60,38 +60,38 @@ describe('src/api/metrics.js', () => {
     const req = makeMockRequest();
     const res = makeMockResponse();
 
-    handler(req, res);
+    await handler(req, res);
 
     assert.strictEqual(res.getStatus(), 200);
     assert.strictEqual(res.getHeaders()['Content-Type'], QoeCollector.PROM_CONTENT_TYPE);
     assert.strictEqual(res.getBody(), '# HELP test_metric\ntest_metric 42\n');
   });
 
-  it('returns 503 when qoeCollector not initialized', () => {
+  it('returns 503 when qoeCollector not initialized', async () => {
     const handler = makeMetricsHandler({});
     const req = makeMockRequest();
     const res = makeMockResponse();
 
-    handler(req, res);
+    await handler(req, res);
 
     assert.strictEqual(res.getStatus(), 503);
     assert.strictEqual(res.getContentType(), 'text/plain');
     assert.strictEqual(res.getBody(), '# qoeCollector not initialized\n');
   });
 
-  it('returns 503 when qoeCollector is null', () => {
+  it('returns 503 when qoeCollector is null', async () => {
     const handler = makeMetricsHandler({ qoeCollector: null });
     const req = makeMockRequest();
     const res = makeMockResponse();
 
-    handler(req, res);
+    await handler(req, res);
 
     assert.strictEqual(res.getStatus(), 503);
     assert.strictEqual(res.getContentType(), 'text/plain');
     assert.strictEqual(res.getBody(), '# qoeCollector not initialized\n');
   });
 
-  it('returns 500 when formatPrometheus() throws', () => {
+  it('returns 500 when formatPrometheus() throws', async () => {
     const mockCollector = {
       formatPrometheus: () => {
         throw new Error('mock registry error');
@@ -101,14 +101,14 @@ describe('src/api/metrics.js', () => {
     const req = makeMockRequest();
     const res = makeMockResponse();
 
-    handler(req, res);
+    await handler(req, res);
 
     assert.strictEqual(res.getStatus(), 500);
     assert.strictEqual(res.getContentType(), 'text/plain');
     assert.strictEqual(res.getBody(), '# error: mock registry error\n');
   });
 
-  it('sets correct Content-Type header from QoeCollector.PROM_CONTENT_TYPE', () => {
+  it('sets correct Content-Type header from QoeCollector.PROM_CONTENT_TYPE', async () => {
     const mockCollector = {
       formatPrometheus: () => 'test_metric 1\n'
     };
@@ -116,14 +116,14 @@ describe('src/api/metrics.js', () => {
     const req = makeMockRequest();
     const res = makeMockResponse();
 
-    handler(req, res);
+    await handler(req, res);
 
     assert.strictEqual(res.getHeaders()['Content-Type'], QoeCollector.PROM_CONTENT_TYPE);
     // Verify it's the expected prometheus content type
     assert.match(QoeCollector.PROM_CONTENT_TYPE, /^text\/plain/);
   });
 
-  it('handles empty metrics response', () => {
+  it('handles empty metrics response', async () => {
     const mockCollector = {
       formatPrometheus: () => ''
     };
@@ -131,7 +131,7 @@ describe('src/api/metrics.js', () => {
     const req = makeMockRequest();
     const res = makeMockResponse();
 
-    handler(req, res);
+    await handler(req, res);
 
     assert.strictEqual(res.getStatus(), 200);
     assert.strictEqual(res.getBody(), '');

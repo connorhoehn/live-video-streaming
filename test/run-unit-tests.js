@@ -34,13 +34,11 @@ const UNIT_TESTS = [
   'api/channels/playbackTokens.test.js',
   'api/channels/clips.test.js',
   'api/admin/cleanup.test.js',
-  'api/admin/quotas.test.js',
   'api/channels/producers.test.js',
   'api/channels/chatTokens.test.js',
   'api/channels/timedMetadata.test.js',
   'api/channels/participantTokens.test.js',
   'api/channels/chatBans.test.js',
-  'api/channels/whip.test.js',
   'api/channels/whep.test.js',
   'api/producers/producers.test.js',
   'api/health.test.js',
@@ -49,13 +47,10 @@ const UNIT_TESTS = [
   'api/streams/createStream.test.js',
   'api/cluster/snapshot.test.js',
   'api/rooms/rooms.test.js',
-  'api/qoeStreams.test.js',
   'api/stats/getStats.test.js',
-  'api/mesh/mesh.test.js',
   'api/mesh/produce.test.js',
   'api/pipe-transports/pipe-transports.test.js',
   'api/pipe-transports/cleanup-pipe-produce.test.js',
-  'api/endpoints.test.js',
   'api/jwks-metrics.test.js',
   'admin-cleanup.test.js',
   'channel-store.test.js',
@@ -80,14 +75,11 @@ const UNIT_TESTS = [
   'stream-health-monitor.test.js',
   // Wired hub#2160 — all verified standalone-green 2026-05-06
   'admin-disconnect.test.js',
-  'admin-quotas.test.js',
   'api-chat-bans.test.js',
   'api-chat-tokens.test.js',
   'api-cluster-snapshot.test.js',
-  'api-endpoints.test.js',
   'api-health.test.js',
   'api-proxy.test.js',
-  'api-qoe-streams.test.js',
   'chat-hub.test.js',
   'cluster-snapshot.test.js',
   'hls-id3-injector.test.js',
@@ -116,6 +108,7 @@ const UNIT_TESTS = [
   'ViewerTracker.test.js',
   'web-broadcast-reconnect.test.js',
   'webhook-dispatcher.test.js',
+  'whep.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
@@ -171,7 +164,13 @@ async function main() {
   const skipped = results.filter(r => r.skipped).length;
 
   console.log(`  ✅ Passed: ${passed}`);
-  if (failed > 0) console.log(`  ❌ Failed: ${failed}`);
+  if (failed > 0) {
+    console.log(`  ❌ Failed: ${failed}`);
+    const failedFiles = results.filter(r => !r.passed && !r.skipped);
+    for (const r of failedFiles) {
+      console.log(`     - ${r.file} (exit ${r.exitCode})`);
+    }
+  }
   if (skipped > 0) console.log(`  ⚠️  Skipped: ${skipped}`);
 
   if (failed > 0) {

@@ -118,7 +118,7 @@ async function main() {
     const collector = { formatPrometheus: () => '# HELP test_metric\ntest_metric 1\n' };
     const h = metricsHandler({ qoeCollector: collector });
     const res = makeRes();
-    h({}, res);
+    await h({}, res);
     assert.strictEqual(res.statusCode, 200);
     assert.strictEqual(res._contentType, PROM_CONTENT_TYPE);
     assert.ok(res.body.includes('test_metric'));
@@ -128,7 +128,7 @@ async function main() {
     const collector = { formatPrometheus: () => { throw new Error('format crash'); } };
     const h = metricsHandler({ qoeCollector: collector });
     const res = makeRes();
-    h({}, res);
+    await h({}, res);
     assert.strictEqual(res.statusCode, 500);
   });
 

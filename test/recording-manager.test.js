@@ -64,7 +64,9 @@ function mockRouter() {
 
 function mockTransportManager() {
   return {
-    transports: new Map()
+    transports: new Map(),
+    getProducer(producerId) { return { id: producerId, closed: false }; },
+    getTransportForProducer(_producerId) { return null; }
   };
 }
 

@@ -35,7 +35,7 @@ module.exports = {
   COORDINATION_WAL:           flag('COORDINATION_WAL', false),
   COORDINATION_RECORDINGS_S3: flag('COORDINATION_RECORDINGS_S3', false),
   // Feature toggles outside the distributed-core migration plan; centralized
-  // here so /api/admin/flags surfaces them alongside the COORDINATION_* set.
+  // here so they surface alongside the COORDINATION_* set in the flags export.
   HLS_INBAND_METADATA_ENABLED: flag('HLS_INBAND_METADATA_ENABLED', false),
   RECORDING_GC_ENABLED:        flag('RECORDING_GC_ENABLED', false),
   WHEP_REQUIRE_AUTH:           flag('WHEP_REQUIRE_AUTH', false),

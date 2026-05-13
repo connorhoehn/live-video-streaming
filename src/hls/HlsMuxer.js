@@ -513,8 +513,7 @@ class HlsMuxer {
         // Optional in-band ID3 injection (hub#148) — operator opts in via
         // HLS_INBAND_METADATA_ENABLED. Watcher attaches per-channel and runs
         // a post-segment ffmpeg remux when entries are pending in the queue.
-        // Read from the central flags registry (hub#156) so /api/admin/flags
-        // surfaces this for operators.
+        // Read from the central flags registry (hub#156).
         //
         // K12 (2026-05-13): Id3SegmentInjector only understands MPEG-TS
         // segments (its file glob is `seg_*.ts`). When HLS_LOW_LATENCY=true
