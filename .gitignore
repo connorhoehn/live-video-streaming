@@ -252,6 +252,16 @@ local/
 !k8s/overlays/local/
 !k8s/overlays/local/**
 
+# Tiltfile rsyncs ../distributed-core into ./distributed-core/ as the build
+# context for the Dockerfile. That subtree is a snapshot of a sibling repo
+# and must NEVER be committed here. Caught after accidentally `git add -A`-ing
+# 1,778 files in commit 9a05710 (reverted).
+distributed-core/
+.ui-components/
+
+# Background-task lock from Claude's task system — runtime state.
+.claude/scheduled_tasks.lock
+
 # Dependency lock files (choose one)
 # yarn.lock
 # package-lock.json
