@@ -190,6 +190,17 @@ class SingletonManager {
   }
 
   _updateGauge(group, value) {
+    // Drive the prom-client `dcore_election_leader{group=...}` gauge so the
+    // metric is visible via /api/metrics + Grafana. Writing only to
+    // clusterAdapter.metrics (dcore's MetricsRegistry) used to leave the
+    // Prometheus scrape blind, surfaced live during Block 9 verification.
+    try {
+      const cm = require('../observability/cluster-metrics');
+      cm.setElectionLeader(group, value > 0);
+    } catch (_) { /* metrics module may be stubbed in tests */ }
+
+    // Keep the dcore-side gauge wired too, so any cross-node aggregation
+    // off `clusterAdapter.metrics` continues to work.
     const metrics = this.deps.clusterAdapter && this.deps.clusterAdapter.metrics;
     if (metrics && metrics.gauge) {
       metrics.gauge('lvs_singleton_leader', { group }).set(value);
