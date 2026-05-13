@@ -45,6 +45,8 @@ const { disconnectParticipant, disconnectChatUser } = require('../../api/admin/d
 // JWKS endpoint — publishes RS256 public keys so external services
 // (platform-api, websocket-gateway) can verify SFU-minted participant tokens.
 const jwksHandler = require('../../api/jwks');
+// Prometheus scrape target — text-format /api/metrics.
+const metricsHandler = require('../../api/metrics');
 const getProducers = require('../../api/producers/index');
 
 // Mesh pipe API (inter-node fan-out)
@@ -91,6 +93,14 @@ module.exports = (dependencies) => {
   // Mounted at /api/.well-known/jwks.json (so it lives under the same /api prefix
   // as the rest of the channel/token API).
   router.get('/.well-known/jwks.json', jwksHandler());
+
+  // Prometheus text-format scrape target. The handler defers to
+  // qoeCollector.formatPrometheus() which exposes the prom-client Registry
+  // populated by src/observability/metrics.js (legacy sfu_* metrics) and
+  // src/observability/cluster-metrics.js (dcore_* metrics). Without this
+  // mount, /api/metrics returned 404 and Grafana dashboards showed "no
+  // data" — surfaced by validate-metrics-parity.sh 2026-05-13.
+  router.get('/metrics', metricsHandler(dependencies));
 
   // Global event subscriptions (IVS EventBridge equivalent)
   router.use('/event-subscriptions', eventSubscriptionsRouter(dependencies));

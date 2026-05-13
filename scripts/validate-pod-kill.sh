@@ -133,10 +133,14 @@ ok "wcli publish launched on sfu-0"
 hdr "4. wait for mesh fan-out (sfu-1 sees piped producer; up to ${MESH_WAIT_SECS}s)"
 MESH_OK=0
 for i in $(seq 1 "$MESH_WAIT_SECS"); do
+  # Use the channel-scoped producers API. The legacy
+  # /api/mesh/pipe/producers endpoint was removed; the canonical
+  # "do I have a piped producer for this channel?" check is
+  # /api/channels/<arn>/producers filtering by isPiped=true.
   PIPED=$(kubectl -n "$NS" exec "$WCLI" -- \
     curl -sS --max-time 3 -H "Authorization: Bearer $ADMIN_TOKEN" \
-    "http://$SFU1_IP:3001/api/mesh/pipe/producers" 2>/dev/null || echo '[]')
-  PIPED_COUNT=$(echo "$PIPED" | jq "[.[] | select(.roomId == \"$ARN\" or .arn == \"$ARN\")] | length" 2>/dev/null || echo 0)
+    "http://$SFU1_IP:3001/api/channels/$ARN_ENC/producers" 2>/dev/null || echo '{}')
+  PIPED_COUNT=$(echo "$PIPED" | jq '[.producers[]? | select(.isPiped == true)] | length' 2>/dev/null || echo 0)
   if [ "${PIPED_COUNT:-0}" -ge 1 ]; then
     MESH_OK=1
     break

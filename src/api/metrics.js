@@ -2,7 +2,7 @@
 const QoeCollector = require('../services/qoeCollector');
 const log = require('../log').child({ subsystem: 'api-metrics' });
 
-module.exports = (dependencies) => (req, res) => {
+module.exports = (dependencies) => async (req, res) => {
   try {
     const collector = dependencies.qoeCollector;
     if (!collector) {
@@ -10,7 +10,13 @@ module.exports = (dependencies) => (req, res) => {
       return;
     }
     res.set('Content-Type', QoeCollector.PROM_CONTENT_TYPE);
-    res.send(collector.formatPrometheus());
+    // formatPrometheus() returns a Promise<string> (it awaits the
+    // prom-client Registry.metrics() under the hood). Without await,
+    // res.send received a Promise object and Express stringified it
+    // to `{}` — Prometheus then saw zero metric samples and Grafana
+    // dashboards went blank. Surfaced 2026-05-13 by
+    // scripts/validate-metrics-parity.sh.
+    res.send(await collector.formatPrometheus());
   } catch (error) {
     log.error({ err: error.message }, '/metrics error');
     res.status(500).type('text/plain').send(`# error: ${error.message}\n`);
