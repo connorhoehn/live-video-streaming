@@ -6,7 +6,7 @@ NS=live-streaming
 cleanup_channel() {
   if [ -n "${ARN:-}" ] && [ -n "${SFU0_IP:-}" ]; then
     ARN_ENC_C=$(printf '%s' "$ARN" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(),safe=''))")
-    TESTER_C=$(kubectl -n "$NS" get pod -l app=tester -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    TESTER_C=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
     [ -n "$TESTER_C" ] && kubectl -n "$NS" exec "$TESTER_C" -- \
       curl -sS -X DELETE "http://$SFU0_IP:3001/api/channels/$ARN_ENC_C" -o /dev/null 2>/dev/null || true
   fi
@@ -19,8 +19,8 @@ DUMP_FILE=/tmp/egress.dump
 RECV_PORT=5004
 DURATION=10
 
-TESTER_POD=$(kubectl -n "$NS" get pod -l app=tester -o jsonpath='{.items[0].metadata.name}')
-TESTER_IP=$(kubectl -n "$NS" get pod -l app=tester -o jsonpath='{.items[0].status.podIP}')
+TESTER_POD=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}')
+TESTER_IP=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].status.podIP}')
 SFU0_IP=$(kubectl -n "$NS" get pod sfu-0 -o jsonpath='{.status.podIP}')
 SFU1_IP=$(kubectl -n "$NS" get pod sfu-1 -o jsonpath='{.status.podIP}')
 

@@ -4,11 +4,12 @@
 set -euo pipefail
 
 NS=live-streaming
+ADMIN_TOKEN=${ADMIN_TOKEN:-admin}
 # Delete test channel on exit so it does not pollute the admin UI.
 cleanup_channel() {
   if [ -n "${ARN:-}" ] && [ -n "${SFU0_IP:-}" ]; then
     ARN_ENC_C=$(printf '%s' "$ARN" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(),safe=''))")
-    TESTER_C=$(kubectl -n "$NS" get pod -l app=tester -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    TESTER_C=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
     [ -n "$TESTER_C" ] && kubectl -n "$NS" exec "$TESTER_C" -- \
       curl -sS -X DELETE "http://$SFU0_IP:3001/api/channels/$ARN_ENC_C" -o /dev/null 2>/dev/null || true
   fi
@@ -21,8 +22,8 @@ DUMP_FILE=/tmp/tap.dump
 RECV_PORT=5006
 DURATION=8
 
-TESTER_POD=$(kubectl -n "$NS" get pod -l app=tester -o jsonpath='{.items[0].metadata.name}')
-TESTER_IP=$(kubectl -n "$NS" get pod -l app=tester -o jsonpath='{.items[0].status.podIP}')
+TESTER_POD=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}')
+TESTER_IP=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].status.podIP}')
 SFU0_IP=$(kubectl -n "$NS" get pod sfu-0 -o jsonpath='{.status.podIP}')
 
 echo "tester=$TESTER_POD ($TESTER_IP)  sfu-0=$SFU0_IP  port=$RECV_PORT"
@@ -30,7 +31,8 @@ echo "tester=$TESTER_POD ($TESTER_IP)  sfu-0=$SFU0_IP  port=$RECV_PORT"
 echo
 echo "=== 1. create channel on sfu-0 ==="
 CHAN=$(kubectl -n "$NS" exec "$TESTER_POD" -- curl -sS -X POST "http://$SFU0_IP:3001/api/channels" \
-  -H 'Content-Type: application/json' -d '{"name":"tap-test"}')
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+-H 'Content-Type: application/json' -d '{"name":"tap-test"}')
 echo "  $CHAN"
 ARN=$(echo "$CHAN" | jq -r '.arn')
 KEY=$(echo "$CHAN" | jq -r '.streamKey')

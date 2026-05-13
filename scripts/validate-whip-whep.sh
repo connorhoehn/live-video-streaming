@@ -3,6 +3,7 @@
 set -euo pipefail
 
 NS=live-streaming
+ADMIN_TOKEN=${ADMIN_TOKEN:-admin}
 # Delete test channel on exit so it does not pollute the admin UI.
 cleanup_channel() {
   if [ -n "${ARN:-}" ] && [ -n "${SFU0_IP:-}" ]; then
@@ -20,7 +21,8 @@ SFU1_IP=$(kubectl -n "$NS" get pod sfu-1 -o jsonpath='{.status.podIP}')
 
 echo "=== 1. create channel on sfu-0 ==="
 CHAN=$(kubectl -n "$NS" exec "$TESTER" -- curl -sS -X POST "http://$SFU0_IP:3001/api/channels" \
-  -H 'Content-Type: application/json' -d '{"name":"hangout-test"}')
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+-H 'Content-Type: application/json' -d '{"name":"hangout-test"}')
 echo "  $CHAN"
 ARN=$(echo "$CHAN" | jq -r '.arn')
 KEY=$(echo "$CHAN" | jq -r '.streamKey')

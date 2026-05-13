@@ -9,18 +9,19 @@
 set -euo pipefail
 
 NS=live-streaming
+ADMIN_TOKEN=${ADMIN_TOKEN:-admin}
 # Delete test channel on exit so it does not pollute the admin UI.
 cleanup_channel() {
   if [ -n "${ARN:-}" ] && [ -n "${SFU0_IP:-}" ]; then
     ARN_ENC_C=$(printf '%s' "$ARN" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(),safe=''))")
-    TESTER_C=$(kubectl -n "$NS" get pod -l app=tester -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    TESTER_C=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
     [ -n "$TESTER_C" ] && kubectl -n "$NS" exec "$TESTER_C" -- \
       curl -sS -X DELETE "http://$SFU0_IP:3001/api/channels/$ARN_ENC_C" -o /dev/null 2>/dev/null || true
   fi
 }
 trap cleanup_channel EXIT
 
-TESTER=$(kubectl -n "$NS" get pod -l app=tester -o jsonpath='{.items[0].metadata.name}')
+TESTER=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}')
 WCLI=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}')
 WCLI_IP=$(kubectl -n "$NS" get pod "$WCLI" -o jsonpath='{.status.podIP}')
 PARTICIPANT_ID="eb-test-$RANDOM"
@@ -60,7 +61,8 @@ sleep 2
 echo
 echo "=== 3. create channel with webhookUrl=http://$WCLI_IP:8080/sink ==="
 CHAN=$(kubectl -n "$NS" exec "$TESTER" -- curl -sS -X POST "http://$SFU0_IP:3001/api/channels" \
-  -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+-H 'Content-Type: application/json' \
   -d "{\"name\":\"eb-test\",\"webhookUrl\":\"http://$WCLI_IP:8080/sink\"}")
 echo "  $CHAN"
 ARN=$(echo "$CHAN" | jq -r '.arn')

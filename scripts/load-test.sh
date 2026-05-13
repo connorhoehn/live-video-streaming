@@ -6,7 +6,7 @@ NS=live-streaming
 N="${1:-8}"
 DURATION="${2:-180}"
 
-TESTER_POD=$(kubectl -n "$NS" get pod -l app=tester -o jsonpath='{.items[0].metadata.name}')
+TESTER_POD=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}')
 SFU0_IP=$(kubectl -n "$NS" get pod sfu-0 -o jsonpath='{.status.podIP}')
 
 echo "launching $N concurrent producers on sfu-0 ($SFU0_IP) for ${DURATION}s"

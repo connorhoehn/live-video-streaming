@@ -3,6 +3,7 @@
 set -euo pipefail
 
 NS=live-streaming
+ADMIN_TOKEN=${ADMIN_TOKEN:-admin}
 # Delete test channel on exit so it does not pollute the admin UI.
 cleanup_channel() {
   if [ -n "${ARN:-}" ] && [ -n "${SFU0_IP:-}" ]; then
@@ -29,7 +30,8 @@ echo "  keys.length=$KEYS_LEN  valid_RSA_RS256_with_kid=$ALL_RSA"
 echo
 echo "=== 2. create channel ==="
 CHAN=$(kubectl -n "$NS" exec "$TESTER" -- curl -sS -X POST "http://$SFU0_IP:3001/api/channels" \
-  -H 'Content-Type: application/json' -d '{"name":"jwt-test"}')
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+-H 'Content-Type: application/json' -d '{"name":"jwt-test"}')
 echo "  $CHAN"
 ARN=$(echo "$CHAN" | jq -r '.arn')
 KEY=$(echo "$CHAN" | jq -r '.streamKey')
