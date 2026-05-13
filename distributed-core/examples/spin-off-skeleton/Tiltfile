@@ -1,0 +1,42 @@
+# Tiltfile for spin-off-skeleton
+# Copy this file to your repo root and adjust the chart path and image name.
+#
+# Prerequisites:
+#   - Colima / Docker Desktop running
+#   - tilt up from your repo root
+#   - distributed-core operator running (tilt up in distributed-core/)
+
+load('ext://helm_resource', 'helm_resource', 'helm_repo')
+
+CHART = './helm/my-service'
+IMAGE  = 'registry.example.com/my-service'
+NS     = 'distributed-core'
+
+# Build the container image and sync on source changes.
+docker_build(
+  IMAGE,
+  '.',
+  dockerfile='./Dockerfile',
+  only=['./src', './package.json', './tsconfig.json'],
+  live_update=[
+    sync('./src', '/app/src'),
+    run('cd /app && npm run build', trigger=['./src']),
+  ],
+)
+
+# Install (or upgrade) the Helm chart.
+helm_resource(
+  'my-service',
+  CHART,
+  namespace=NS,
+  image_deps=[IMAGE],
+  image_keys=[('image.repository', 'image.tag')],
+  flags=['--create-namespace'],
+  resource_deps=['distributed-core-operator'],
+)
+
+# Forward app and metrics ports for local access.
+k8s_resource(
+  'my-service',
+  port_forwards=['8080:8080', '9090:9090'],
+)

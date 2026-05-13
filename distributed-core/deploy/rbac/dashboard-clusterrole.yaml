@@ -1,0 +1,79 @@
+# deploy/rbac/dashboard-clusterrole.yaml
+# Minimal read-only ClusterRole + ServiceAccount + ClusterRoleBinding for the
+# distributed-core dashboard. See docs/dashboard/rbac.md for rationale.
+#
+# Apply with:
+#   kubectl apply -f deploy/rbac/dashboard-clusterrole.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: dcore-dashboard
+  labels:
+    app.kubernetes.io/component: dashboard
+    app.kubernetes.io/part-of: distributed-core
+rules:
+  # distributed-core custom resources
+  - apiGroups: ["distributed-core.dev"]
+    resources:
+      - applications
+      - workloads
+      - scalingpolicies
+      - resourceclaims
+      - alertrules
+      - anomalyrules
+      - alerts
+      - policies
+      - policyexecutions
+      - runbooks
+      - runbookexecutions
+    verbs: ["get", "list", "watch"]
+
+  # Core Kubernetes resources
+  - apiGroups: [""]
+    resources: ["pods", "nodes", "events", "services", "namespaces"]
+    verbs: ["get", "list", "watch"]
+
+  # Deployment / StatefulSet
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "replicasets"]
+    verbs: ["get", "list", "watch"]
+
+  # Jobs and CronJobs
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch"]
+
+  # PodDisruptionBudgets
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "watch"]
+
+  # HorizontalPodAutoscalers
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: dcore-dashboard
+  namespace: dcore-system
+  labels:
+    app.kubernetes.io/component: dashboard
+    app.kubernetes.io/part-of: distributed-core
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: dcore-dashboard
+  labels:
+    app.kubernetes.io/component: dashboard
+    app.kubernetes.io/part-of: distributed-core
+subjects:
+  - kind: ServiceAccount
+    name: dcore-dashboard
+    namespace: dcore-system
+roleRef:
+  kind: ClusterRole
+  name: dcore-dashboard
+  apiGroup: rbac.authorization.k8s.io

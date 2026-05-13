@@ -1,0 +1,45 @@
+# PodMonitor for the headless distributed-core node StatefulSet.
+#
+# Use PodMonitor (not ServiceMonitor) so Prometheus gets stable pod-name labels
+# (pod_name=dcore-node-0, dcore-node-1, …) even though the nodes use a headless
+# Service for peer discovery.
+#
+# Prerequisites:
+#   - kube-prometheus-stack (or Prometheus Operator) installed in the cluster.
+#   - distributed-core nodes started with --metrics-port 9464 (containerPort).
+#   - The StatefulSet pods have label app=dcore-node (set in k8s/statefulset.yaml).
+#
+# Deploy:
+#   kubectl apply -f k8s/observability/podmonitor-dcore-node.yaml
+#
+# Adjust namespace, labelSelector, and port name to match your deployment.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: dcore-node
+  namespace: distributed-core      # change to match your deployment namespace
+  labels:
+    app.kubernetes.io/name: dcore-node
+    app.kubernetes.io/component: node
+    dc_component: node
+spec:
+  selector:
+    matchLabels:
+      app: dcore-node               # matches k8s/statefulset.yaml pod labels
+  podMetricsEndpoints:
+    - port: metrics                 # matches containerPort name in statefulset.yaml
+      path: /metrics
+      interval: 15s
+      relabelings:
+        # Preserve pod name for per-node breakdowns: dc_node_id="dcore-node-0"
+        - sourceLabels: [__meta_kubernetes_pod_name]
+          targetLabel: dc_node_id
+        # Static component label for multi-component dashboards.
+        - targetLabel: dc_component
+          replacement: node
+        # Kubernetes namespace for cross-namespace federation.
+        - sourceLabels: [__meta_kubernetes_namespace]
+          targetLabel: kubernetes_namespace
+  namespaceSelector:
+    matchNames:
+      - distributed-core            # change to match your deployment namespace

@@ -1,0 +1,62 @@
+# Dashboard impersonation ClusterRole
+#
+# Grants the dcore-dashboard ServiceAccount the right to impersonate
+# authenticated users when forwarding K8s API calls. This ensures the
+# dashboard never has more access than the logged-in human — the API server
+# enforces the user's own RBAC on every impersonated request.
+#
+# Authentication flow:
+#   1. User presents an OIDC or SA token to the dashboard login endpoint.
+#   2. Dashboard validates it via TokenReview (authentication.k8s.io/v1).
+#   3. For each subsequent API call, dashboard adds:
+#        Impersonate-User: <username>
+#        Impersonate-Group: system:authenticated
+#   4. kube-apiserver evaluates the user's RBAC, not the dashboard SA's.
+#
+# Deploy:
+#   kubectl apply -f deploy/rbac/dashboard-impersonation.yaml
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: dcore-dashboard-impersonation
+  labels:
+    app.kubernetes.io/name: dcore-dashboard
+    app.kubernetes.io/component: dashboard
+rules:
+  # Allow impersonation of any user or group.
+  # To restrict to specific users/groups, add resourceNames: ["alice", "bob"].
+  - apiGroups: [""]
+    resources: ["users", "groups"]
+    verbs: ["impersonate"]
+
+  # Allow impersonation of ServiceAccounts (for bot/automation users).
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["impersonate"]
+
+  # TokenReview — validate incoming bearer tokens
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+
+  # SubjectAccessReview — check if impersonated user is authorized
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["subjectaccessreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: dcore-dashboard-impersonation-binding
+  labels:
+    app.kubernetes.io/name: dcore-dashboard
+    app.kubernetes.io/component: dashboard
+subjects:
+  - kind: ServiceAccount
+    name: dcore-dashboard
+    namespace: dcore-system
+roleRef:
+  kind: ClusterRole
+  name: dcore-dashboard-impersonation
+  apiGroup: rbac.authorization.k8s.io

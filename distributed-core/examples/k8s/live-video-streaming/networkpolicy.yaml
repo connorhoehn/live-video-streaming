@@ -1,0 +1,104 @@
+# NetworkPolicy for live-video-streaming namespace.
+#
+# Principle: default-deny all ingress/egress, then allow only required traffic:
+#   - Intra-namespace: all pods can reach each other (peer gossip + Raft).
+#   - Ingress from websocket-gateway namespace for API calls.
+#   - DNS egress (kube-dns) for peer resolution.
+#   - K8s API server egress for metrics/health reporting.
+---
+# Default deny all ingress and egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: live-video-streaming
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# Allow intra-namespace traffic (peer gossip, Raft, entity sync).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-intra-namespace
+  namespace: live-video-streaming
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: live-video-streaming
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: live-video-streaming
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: live-video-streaming
+---
+# Allow ingress from websocket-gateway namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-from-websocket-gateway
+  namespace: live-video-streaming
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: live-video-streaming
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: websocket-gateway
+      ports:
+        - port: 8080
+          protocol: TCP
+---
+# Allow DNS egress (kube-dns on UDP/TCP 53).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: live-video-streaming
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: live-video-streaming
+  policyTypes:
+    - Egress
+  egress:
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+---
+# Allow egress to the K8s API server (for operator/dashboard to reach apiserver).
+# The CIDR 0.0.0.0/0 on port 443/6443 is intentionally broad — tighten to
+# your cluster's API server CIDR in production.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-kube-apiserver-egress
+  namespace: live-video-streaming
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: live-video-streaming
+  policyTypes:
+    - Egress
+  egress:
+    - ports:
+        - port: 443
+          protocol: TCP
+        - port: 6443
+          protocol: TCP

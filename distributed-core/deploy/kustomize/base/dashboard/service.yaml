@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: distributed-core-dashboard
+  namespace: distributed-core
+spec:
+  selector:
+    app.kubernetes.io/name: distributed-core-dashboard
+  ports:
+    - name: http
+      port: 9000
+      targetPort: http
+      protocol: TCP
+  type: ClusterIP

@@ -1,0 +1,32 @@
+{{- if .Values.redis.enabled }}
+# ResourceClass that registers bitnami/redis as a provisionable backend.
+# The distributed-core operator resolves ResourceClaims with
+# resourceClassName=redis-bitnami to the Redis Service installed by this chart.
+#
+# DNS of the bitnami Redis master when standalone:
+#   {{ .Release.Name }}-redis-master.{{ .Release.Namespace }}.svc.cluster.local:6379
+apiVersion: distributed-core.dev/v1alpha1
+kind: ResourceClass
+metadata:
+  name: redis-bitnami
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+  annotations:
+    # The operator reads this annotation to locate the backing Service.
+    distributed-core.dev/provisioner: "distributed-core.dev/redis-bitnami"
+    distributed-core.dev/service-dns: "{{ .Release.Name }}-redis-master.{{ .Release.Namespace }}.svc.cluster.local"
+    distributed-core.dev/service-port: "6379"
+spec:
+  provisioner: distributed-core.dev/redis-bitnami
+  allowedSizes:
+    - dev          # standalone, no persistence (values default)
+    - small        # standalone + persistence
+    - ha           # sentinel HA (requires architecture=replication)
+  description: >
+    In-cluster Redis provisioned by bitnami/redis sub-chart.
+    Use for development and testing; prefer a managed Redis service (ElastiCache,
+    Cloud Memorystore) for production by setting redis.enabled=false and creating
+    a ResourceClass pointing at the external endpoint.
+{{- end }}

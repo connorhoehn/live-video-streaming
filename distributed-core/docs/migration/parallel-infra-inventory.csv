@@ -1,0 +1,63 @@
+file,loc,exported_symbols,r_domain,k8s_replacement,internal_consumers
+src/controlplane/ControlPlaneServer.ts,454,"ControlPlaneServer, ControlPlaneContext",R2,K8s operator main-loop (controller-runtime),src/cli/commands/dashboard.ts
+src/controlplane/ControlPlaneConfig.ts,204,"ControlPlaneConfig, ResolvedControlPlaneConfig, resolveControlPlaneConfig",R2+R3,Helm values.yaml + kubeconfig mount,none
+src/controlplane/index.ts,55,re-exports all of the below,R10,deleted in terminal cleanup,none
+src/controlplane/auth/TokenManager.ts,54,"TokenManager",R5,K8s RBAC + ServiceAccount tokens (TokenReview API),none
+src/controlplane/api/ApiRouter.ts,103,"ApiRouter, sendJson, readBody, RouteHandler, RouteParams",R2,K8s Aggregated API Server or kube-apiserver extension,none
+src/controlplane/api/middleware/auth.ts,25,(auth middleware),R5,K8s RBAC webhook / OPA admission,none
+src/controlplane/api/middleware/cors.ts,25,(CORS middleware),R2,Nginx ingress CORS headers,none
+src/controlplane/api/validation.ts,70,(request validation helpers),R2,CEL validation + Admission Webhooks,none
+src/controlplane/api/routes/alerting.ts,54,(alerting routes),R6,Prometheus Alertmanager API,none
+src/controlplane/api/routes/alerts.ts,56,(alert routes),R6,Prometheus Alertmanager API,none
+src/controlplane/api/routes/chaos.ts,58,(chaos routes),R10,chaos-mesh / LitmusChaos CRD API,none
+src/controlplane/api/routes/cluster.ts,28,(cluster routes),R2,K8s cluster-info API,none
+src/controlplane/api/routes/config.ts,67,(config routes),R3,Helm values / K8s ConfigMap API,none
+src/controlplane/api/routes/consumers.ts,115,(consumers routes),R7,K8s Deployment + Pod API routes,none
+src/controlplane/api/routes/health.ts,15,(health route),R2,K8s liveness/readiness probes (HTTP GET),none
+src/controlplane/api/routes/introspection.ts,64,(introspection routes),R2,K8s apiserver /metrics + /readyz,none
+src/controlplane/api/routes/metrics.ts,55,(metrics routes),R6,Prometheus /metrics scrape endpoint,none
+src/controlplane/api/routes/nodes.ts,53,(node routes),R2,K8s Node API (v1.Node),none
+src/controlplane/api/routes/operations.ts,86,(operations routes),R7,K8s operator reconcile API,none
+src/controlplane/api/routes/policies.ts,74,(policy routes),R1,Policy CRD (core.distributed.dev/v1alpha1),none
+src/controlplane/api/routes/resources.ts,156,(resource routes),R1,ResourceClaim + ResourceClass CRD API,none
+src/controlplane/api/routes/runbooks.ts,73,(runbook routes),R1,Runbook + RunbookExecution CRD API,none
+src/controlplane/api/routes/services.ts,56,(services routes),R7,K8s managed service operators,none
+src/controlplane/api/routes/topology.ts,45,(topology routes),R2,K8s Node + Zone topology labels API,none
+src/controlplane/topology/TopologySnapshot.ts,169,"TopologySnapshot, ClusterTopologyGraph, TopologyNode, TopologyEdge, TopologyZone, TopologyRegion",R2,K8s Node labels + TopologySpreadConstraints; informer-based snapshot,none
+src/controlplane/topology/TopologyDiff.ts,93,"TopologyDiff, TopologyChange, TopologyChangeType",R2,K8s watch stream delta (informer Add/Update/Delete callbacks),none
+src/controlplane/consumers/AgentProtocol.ts,116,"AgentRegistration, AgentStatus, AgentHealthReport, JsonRpcRequest, JsonRpcResponse, JsonRpcNotification, AGENT_METHODS, CONTROL_METHODS",R7,K8s watch API + controller-runtime reconciler protocol,none
+src/controlplane/consumers/ConsumerAgent.ts,230,ConsumerAgent,R7,K8s controller (controller-runtime Manager + Reconciler),none
+src/controlplane/consumers/ConsumerRegistry.ts,142,"ConsumerRegistry, ConsumerEntry",R7,K8s Informer + Lister (informers/cache),none
+src/controlplane/consumers/commands/HealthCheckCommand.ts,8,(HealthCheckCommand),R7,K8s Pod readiness probe,none
+src/controlplane/consumers/commands/RestartCommand.ts,18,(RestartCommand),R7,K8s Pod deletion (rolling restart),none
+src/controlplane/consumers/commands/ScaleCommand.ts,20,(ScaleCommand),R7,K8s HPA / kubectl scale,none
+src/controlplane/consumers/commands/UpdateDependencyCommand.ts,26,(UpdateDependencyCommand),R7,K8s image tag mutation (Deployment patch),none
+src/controlplane/agent/SidecarAgent.ts,297,"SidecarAgent, SidecarConfig",R7,K8s sidecar container + init container pattern,src/cli/commands/agent-sidecar.ts
+src/controlplane/agent/ProcessManager.ts,113,ProcessManager,R7,K8s Pod lifecycle (postStart/preStop hooks + init containers),none
+src/controlplane/agent/DependencyManager.ts,75,DependencyManager,R7,K8s init containers + readiness gates,none
+src/controlplane/intelligence/PolicyEngine.ts,160,"PolicyEngine, PolicyRule, PolicyCondition, PolicyAction, PolicyEvaluation",R1,Policy CRD (core.distributed.dev/v1alpha1) + OPA/Gatekeeper admission,none
+src/controlplane/intelligence/AnomalyDetector.ts,128,"AnomalyDetector, Anomaly, AnomalyDetectorConfig",R1,AnomalyRule CRD + Prometheus anomaly-detection recording rules,none
+src/controlplane/intelligence/AutoScaler.ts,166,"AutoScaler, AutoScaleEvent, AutoScalerConfig",R1+R7,ScalingPolicy CRD + K8s HPA/VPA,none
+src/controlplane/metrics/MetricsTimeSeriesStore.ts,163,"MetricsTimeSeriesStore, TimeSeriesPoint, MetricSeries, MetricsQuery",R6,Prometheus / VictoriaMetrics TSDB,none
+src/controlplane/metrics/MetricsAggregator.ts,162,"MetricsAggregator, MetricRollup, ClusterMetricsSummary",R6,Prometheus recording rules + Grafana aggregations,none
+src/controlplane/metrics/AlertHistory.ts,112,"AlertHistory, Alert, AlertSeverity, AlertCategory",R6,Prometheus Alertmanager + Alert CRD (optional persistence),none
+src/controlplane/operations/ChaosController.ts,132,"ChaosController, ChaosInjectRequest, ChaosStatus",R10,chaos-mesh / LitmusChaos CRDs,none
+src/controlplane/operations/ConfigController.ts,77,"ConfigController, ConfigEntry, ConfigSnapshot",R3,K8s ConfigMap + Helm release values,none
+src/controlplane/operations/RebalanceController.ts,96,"RebalanceController, RebalanceEvent, RebalanceStatus",R2,K8s controller reconcile loop (Deployment replica adjustment),none
+src/controlplane/operations/ScalingController.ts,93,"ScalingController, ScalingRecommendation, ScalingIntent",R1+R7,ScalingPolicy CRD + K8s HPA,none
+src/controlplane/realtime/WebSocketBroadcaster.ts,67,WebSocketBroadcaster,R8,K8s watch streams (kubectl --watch) + SSE proxy,none
+src/controlplane/resources/ResourceCatalog.ts,211,ResourceCatalog,R1,K8s informer cache (ResourceClaim/ResourceClass CRDs),none
+src/controlplane/resources/MockResourceProvider.ts,229,MockResourceProvider,R10,test-only scaffold (deleted with subtree),none
+src/controlplane/resources/types.ts,58,"Application, ResourceInstance (+ child types)",R1,Application + ResourceClaim + ResourceClass CRDs,none
+src/controlplane/runbooks/RunbookEngine.ts,191,"RunbookEngine, RunbookDefinition, RunbookStep, RunbookExecution, StepResult",R1,Runbook + RunbookExecution CRDs + K8s Job/CronJob,none
+src/controlplane/runbooks/steps/ConditionalStep.ts,36,(ConditionalStep),R1,RunbookExecution step type (CEL condition),none
+src/controlplane/runbooks/steps/RebalanceStep.ts,27,(RebalanceStep),R1,RunbookExecution step type (Deployment patch),none
+src/controlplane/runbooks/steps/ScaleStep.ts,54,(ScaleStep),R1,RunbookExecution step type (HPA patch),none
+src/controlplane/runbooks/steps/WaitStep.ts,15,(WaitStep),R1,RunbookExecution step type (sleep / K8s condition poll),none
+src/controlplane/services/ManagedServiceOrchestrator.ts,114,"ManagedServiceOrchestrator, ManagedServicesConfig, ServiceInfo",R3+R7,Helm charts for managed services + K8s operators,none
+src/controlplane/services/redis/RedisServer.ts,428,"RedisServer, RedisServerConfig",R7,Redis Operator (redis-operator.dev) or Bitnami Redis Helm chart,none
+src/controlplane/services/redis/RespParser.ts,119,(RespParser — internal),R7,ioredis / node-redis client library (drop-in),none
+src/controlplane/services/redis/RespSerializer.ts,44,(RespSerializer — internal),R7,ioredis / node-redis client library (drop-in),none
+src/controlplane/services/sqs/SqsHttpServer.ts,353,"SqsHttpServer, SqsServerConfig",R7,AWS SQS or sqs-equivalent operator (hub#76 / hub#93),none
+src/controlplane/services/locks/LockHttpServer.ts,306,"LockHttpServer, LockServerConfig",R7,K8s Lease API (coordination.k8s.io/v1) for distributed locks,none
+src/controlplane/ui/serveStatic.ts,51,(serveStatic),R8,K8s Nginx ingress static serve + dashboard container image,none

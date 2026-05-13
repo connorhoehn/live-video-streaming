@@ -1,0 +1,39 @@
+# values.yaml for distributed-core-crds
+#
+# crds.keep: when true, Helm annotations `helm.sh/resource-policy: keep`
+# are already present on every CRD manifest so that `helm uninstall`
+# does NOT delete the CRDs (and therefore does NOT destroy all CR instances).
+# Set to false only if you are certain you want to cascade-delete all CRs
+# on chart removal (non-reversible — all Application, Workload, etc. objects
+# in the cluster will be gone).
+crds:
+  keep: true
+
+# Feature-gated CRDs: only install when the corresponding feature is confirmed
+# needed by a consumer. These CRDs are spec-complete but gated to avoid
+# installing unused API types in clusters.
+features:
+  # consumerGroup: install ConsumerGroup CRD for SQS-style consumer groups.
+  # Enable only when R7 (sqs-equivalent) confirms it needs partition assignment.
+  consumerGroup: false
+
+# conversionWebhook: scaffolding for a CRD version conversion webhook.
+# Disabled by default — enabling it requires a running webhook handler in the
+# operator binary and a valid TLS certificate. See templates/conversion-webhook.yaml
+# for the activation checklist.
+conversionWebhook:
+  enabled: false
+  # Port the operator binary listens on for POST /convert requests.
+  port: 9443
+  # Set to true when cert-manager is installed and you want it to inject the
+  # caBundle into each CRD's spec.conversion.webhook.clientConfig automatically.
+  certManagerEnabled: false
+
+# Pre-upgrade validation hook that checks for breaking schema changes.
+hooks:
+  preUpgradeValidation:
+    enabled: true
+    # kubectl image for the validation Job.
+    image: "bitnami/kubectl:latest"
+    # Seconds before the Job is killed.
+    timeoutSeconds: 60

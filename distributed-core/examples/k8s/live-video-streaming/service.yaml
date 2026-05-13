@@ -1,0 +1,29 @@
+# Headless Service — enables stable per-Pod DNS for distributed-core peer discovery.
+#
+# WHY headless (clusterIP: None): a regular ClusterIP load-balances requests
+# across all Pods. For distributed-core, each node needs a stable, unique address
+# so peers can target specific members (for Raft, forwarding, entity sync, etc.).
+# With a headless Service, DNS returns individual A records for every ready Pod:
+#   lvs-node-0.live-video-streaming-svc.live-video-streaming.svc.cluster.local
+#   lvs-node-1.live-video-streaming-svc.live-video-streaming.svc.cluster.local
+#   lvs-node-2.live-video-streaming-svc.live-video-streaming.svc.cluster.local
+apiVersion: v1
+kind: Service
+metadata:
+  name: live-video-streaming-svc
+  namespace: live-video-streaming
+  labels:
+    app.kubernetes.io/name: live-video-streaming
+spec:
+  clusterIP: None  # headless — DNS returns per-Pod A records
+  selector:
+    app.kubernetes.io/name: live-video-streaming
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP
+    - name: gossip
+      port: 7946
+      targetPort: gossip
+      protocol: TCP

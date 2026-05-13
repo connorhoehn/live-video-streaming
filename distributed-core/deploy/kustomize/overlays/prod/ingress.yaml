@@ -1,0 +1,29 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: distributed-core-dashboard
+  namespace: distributed-core
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /$2
+    nginx.ingress.kubernetes.io/backend-protocol: "HTTP"
+    nginx.ingress.kubernetes.io/proxy-ssl-verify: "off"
+    # Route /api/, /apis/, /openapi/ to kube-apiserver via kubectl proxy sidecar;
+    # all other paths go to the dashboard pod. Matches auth-patterns.md Pattern A.
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: dashboard.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: distributed-core-dashboard
+                port:
+                  name: http
+  # TLS: uncomment and set secretName once cert-manager is configured.
+  # tls:
+  #   - hosts:
+  #       - dashboard.example.com
+  #     secretName: distributed-core-dashboard-tls

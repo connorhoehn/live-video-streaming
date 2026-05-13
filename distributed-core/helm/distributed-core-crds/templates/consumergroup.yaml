@@ -1,0 +1,169 @@
+{{- if .Values.features.consumerGroup | default false }}
+# ConsumerGroup CRD — only ship when R7 (sqs-equivalent) confirms it needs it.
+# Gate: features.consumerGroup=true (default: false).
+# Schema: spec.queueRef + spec.members[] + spec.partitionStrategy.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: consumergroups.distributed-core.dev
+  annotations:
+    "helm.sh/resource-policy": keep
+spec:
+  group: distributed-core.dev
+  names:
+    kind: ConsumerGroup
+    listKind: ConsumerGroupList
+    plural: consumergroups
+    singular: consumergroup
+    shortNames:
+      - cg
+      - dccg
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Queue
+          type: string
+          jsonPath: .spec.queueRef.name
+        - name: Members
+          type: integer
+          jsonPath: .status.memberCount
+        - name: Strategy
+          type: string
+          jsonPath: .spec.partitionStrategy
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required:
+                - queueRef
+              properties:
+                queueRef:
+                  type: object
+                  description: >
+                    Reference to the ResourceClaim (or ResourceClass) that
+                    provides the queue backend. The ConsumerGroup operator
+                    resolves the queue endpoint from the claim's
+                    connectionSecretRef.
+                  required:
+                    - name
+                  properties:
+                    name:
+                      type: string
+                      description: Name of the ResourceClaim in the same namespace.
+                    namespace:
+                      type: string
+                      description: Namespace of the ResourceClaim (defaults to same namespace).
+                members:
+                  type: array
+                  description: >
+                    List of consumer member declarations. Each entry specifies
+                    a Workload CR (or Pod label selector) that participates in
+                    this consumer group. The operator assigns partitions to
+                    members according to the partitionStrategy.
+                  items:
+                    type: object
+                    required:
+                      - workloadRef
+                    properties:
+                      workloadRef:
+                        type: object
+                        required:
+                          - name
+                        properties:
+                          name:
+                            type: string
+                            description: Name of the Workload CR in this namespace.
+                      maxConcurrency:
+                        type: integer
+                        minimum: 1
+                        default: 1
+                        description: >
+                          Maximum number of messages this member processes
+                          concurrently. Overrides the Workload-level setting.
+                partitionStrategy:
+                  type: string
+                  description: >
+                    How queue partitions (or SQS FIFO message groups) are
+                    distributed across members.
+
+                    - round-robin: rotate assignments evenly (default)
+                    - sticky:      keep a partition on the same member until
+                                   it is unavailable
+                    - least-loaded: assign to the member with the fewest
+                                    in-flight messages
+                  enum:
+                    - round-robin
+                    - sticky
+                    - least-loaded
+                  default: round-robin
+                visibilityTimeoutSeconds:
+                  type: integer
+                  minimum: 1
+                  maximum: 43200
+                  default: 30
+                  description: >
+                    SQS visibility timeout in seconds. Messages not acknowledged
+                    within this window are re-queued and re-assigned. Must be
+                    longer than the slowest message handler.
+                maxReceiveCount:
+                  type: integer
+                  minimum: 1
+                  default: 3
+                  description: >
+                    Number of times a message can be received before it is
+                    moved to the dead-letter queue (if configured on the
+                    ResourceClaim's queue backend).
+              x-kubernetes-preserve-unknown-fields: true
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                  description: "Current phase: Pending, Active, Degraded, Terminating."
+                  enum:
+                    - Pending
+                    - Active
+                    - Degraded
+                    - Terminating
+                    - Unknown
+                memberCount:
+                  type: integer
+                  description: Number of active consumer members.
+                partitionAssignments:
+                  type: array
+                  description: >
+                    Current partition-to-member assignment table. Written by
+                    the ConsumerGroup operator after each rebalance.
+                  items:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+                observedGeneration:
+                  type: integer
+                message:
+                  type: string
+              x-kubernetes-preserve-unknown-fields: true
+      subresources:
+        status: {}
+{{- end }}

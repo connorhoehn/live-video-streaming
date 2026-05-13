@@ -1,0 +1,30 @@
+{
+  "$schema": "https://typedoc.org/schema.json",
+  "entryPoints": [
+    "src/index.ts",
+    "src/frontdoor/index.ts",
+    "src/gateway/index.ts",
+    "src/routing/index.ts",
+    "src/applications/pipeline/index.ts",
+    "src/testing/index.ts"
+  ],
+  "entryPointStrategy": "expand",
+  "out": "docs/api",
+  "tsconfig": "tsconfig.json",
+  "name": "distributed-core",
+  "readme": "README.md",
+  "includeVersion": true,
+  "excludePrivate": true,
+  "excludeProtected": false,
+  "excludeInternal": true,
+  "excludeExternals": true,
+  "skipErrorChecking": true,
+  "navigationLinks": {
+    "Integration Guide": "../INTEGRATION.md",
+    "API Overview": "../API.md",
+    "GitHub": "https://github.com/connorhoehn/distributed-core"
+  },
+  "categorizeByGroup": true,
+  "sort": ["source-order"],
+  "githubPages": false
+}

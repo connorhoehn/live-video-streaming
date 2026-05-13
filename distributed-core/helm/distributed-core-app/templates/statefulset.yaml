@@ -1,0 +1,118 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "distributed-core-app.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "distributed-core-app.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  serviceName: {{ include "distributed-core-app.fullname" . }}-headless
+  selector:
+    matchLabels:
+      {{- include "distributed-core-app.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "distributed-core-app.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "distributed-core-app.serviceAccountName" . }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.seeds.headlessService }}
+      initContainers:
+        - name: bootstrap
+          image: distributed-core-bootstrap:latest
+          env:
+            - name: BOOTSTRAP_HEADLESS_SVC
+              value: {{ .Values.seeds.headlessService | quote }}
+            - name: BOOTSTRAP_GOSSIP_PORT
+              value: {{ .Values.gossip.port | quote }}
+            - name: BOOTSTRAP_OUTPUT
+              value: /bootstrap/seeds
+            - name: BOOTSTRAP_SELF_POD
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            - name: bootstrap-vol
+              mountPath: /bootstrap
+          resources:
+            requests:
+              cpu: "10m"
+              memory: "32Mi"
+            limits:
+              cpu: "50m"
+              memory: "64Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      {{- end }}
+      containers:
+        - name: {{ .Chart.Name }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            {{- toYaml .Values.ports | nindent 12 }}
+          env:
+            {{- if .Values.seeds.staticList }}
+            - name: DCORE_SEED_NODES
+              value: {{ .Values.seeds.staticList | quote }}
+            {{- else if .Values.seeds.headlessService }}
+            - name: DCORE_SEEDS_FILE
+              value: /bootstrap/seeds
+            {{- end }}
+            {{- with .Values.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.probes.liveness }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.probes.readiness }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if .Values.seeds.headlessService }}
+            - name: bootstrap-vol
+              mountPath: /bootstrap
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if .Values.seeds.headlessService }}
+        - name: bootstrap-vol
+          emptyDir: {}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

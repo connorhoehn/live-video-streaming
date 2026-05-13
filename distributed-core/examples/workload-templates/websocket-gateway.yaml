@@ -1,0 +1,52 @@
+# websocket-gateway Workload template
+# Replace <image-tag> with your release version before applying.
+apiVersion: core.distributed.dev/v1alpha1
+kind: Workload
+metadata:
+  name: websocket-gateway
+  namespace: dcore-system
+  labels:
+    app.kubernetes.io/component: websocket-gateway
+    app.kubernetes.io/part-of: distributed-core
+spec:
+  image: ghcr.io/connorhoehn/websocket-gateway:<image-tag>
+  replicas: 3
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "256Mi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+  probes:
+    liveness:
+      httpGet:
+        path: /healthz
+        port: 3000
+      initialDelaySeconds: 10
+      periodSeconds: 15
+    readiness:
+      httpGet:
+        path: /readyz
+        port: 3000
+      initialDelaySeconds: 3
+      periodSeconds: 5
+    startup:
+      httpGet:
+        path: /healthz
+        port: 3000
+      initialDelaySeconds: 5
+      failureThreshold: 10
+  availability:
+    maxUnavailable: 1
+  placement:
+    antiAffinity: hard
+    zoneSpread: true
+  terminationGracePeriodSeconds: 30
+  env:
+    - name: NODE_ENV
+      value: production
+    - name: PORT
+      value: "3000"
+    - name: WS_MAX_CONNECTIONS
+      value: "10000"

@@ -1,0 +1,11 @@
+node_modules/
+coverage/
+docs/api/
+.claude/
+*.log
+.DS_Store
+helm/*/charts/*.tgz
+
+# agent-hub shard transients
+.agent-hub/*.db-wal
+.agent-hub/*.db-shm

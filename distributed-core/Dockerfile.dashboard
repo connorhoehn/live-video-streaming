@@ -1,0 +1,28 @@
+FROM node:20-alpine AS runtime
+
+# OCI image annotations — pass --build-arg VERSION=x.y.z --build-arg REVISION=$(git rev-parse HEAD)
+# at build time; static labels are inlined here.
+ARG VERSION=dev
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="distributed-core-dashboard" \
+      org.opencontainers.image.source="https://github.com/connorhoehn/distributed-core" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
+
+WORKDIR /app
+RUN apk add --no-cache python3 make g++
+COPY package.json package-lock.json ./
+RUN npm pkg delete scripts.prepare && npm ci --omit=dev && npm cache clean --force
+RUN apk del python3 make g++
+COPY dist/ ./dist/
+
+USER node
+
+ENV DCORE_DASHBOARD_PORT=9741
+EXPOSE 9741
+
+HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=3 \
+  CMD wget -qO- http://localhost:9741/api/health || exit 1
+
+CMD ["node", "dist/cli/index.js", "dashboard"]

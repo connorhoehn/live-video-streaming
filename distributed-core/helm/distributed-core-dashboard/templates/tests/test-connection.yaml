@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "distributed-core-dashboard.fullname" . }}-test-connection
+  labels:
+    {{- include "distributed-core-dashboard.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": test
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  containers:
+    - name: test-health
+      image: busybox:1.36
+      command:
+        - sh
+        - -c
+        - |
+          set -e
+          echo "Testing dashboard health endpoint..."
+          wget -qO- --timeout=10 \
+            http://{{ include "distributed-core-dashboard.fullname" . }}:{{ .Values.service.port }}/api/health \
+            && echo "health OK"
+          echo "Testing dashboard root (static assets served)..."
+          STATUS=$(wget -S --spider --timeout=10 \
+            http://{{ include "distributed-core-dashboard.fullname" . }}:{{ .Values.service.port }}/ 2>&1 \
+            | grep "HTTP/" | awk '{print $2}')
+          [ "$STATUS" = "200" ] && echo "root OK" || \
+            { echo "unexpected status: $STATUS"; exit 1; }

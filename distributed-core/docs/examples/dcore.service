@@ -1,0 +1,48 @@
+# systemd unit file for dcore
+# Install: cp dcore.service /etc/systemd/system/ && systemctl daemon-reload
+# Usage:   systemctl start dcore / systemctl enable dcore
+
+[Unit]
+Description=distributed-core node
+Documentation=https://github.com/connorhoehn/distributed-core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/dcore start \
+  --config /etc/dcore/dcore.yaml \
+  --pid-file /run/dcore/dcore.pid \
+  --identity-file /var/lib/dcore/node-id \
+  --health-port 8081 \
+  --metrics-port 9464 \
+  --log-format json \
+  --log-file /var/log/dcore/dcore.log
+ExecReload=/bin/kill -HUP $MAINPID
+PIDFile=/run/dcore/dcore.pid
+
+# Sandboxing
+RuntimeDirectory=dcore
+StateDirectory=dcore
+LogsDirectory=dcore
+User=dcore
+Group=dcore
+
+# Restart policy
+Restart=on-failure
+RestartSec=5
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+# Shutdown
+TimeoutStopSec=45
+KillMode=mixed
+KillSignal=SIGTERM
+
+# Logging (journald receives stderr by default)
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dcore
+
+[Install]
+WantedBy=multi-user.target

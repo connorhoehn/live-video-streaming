@@ -1,0 +1,209 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: resourceclaims.distributed-core.dev
+  annotations:
+    "helm.sh/resource-policy": keep
+    # cert-manager injects caBundle here when conversion.strategy=Webhook is enabled.
+    cert-manager.io/inject-ca-from: dcore-system/dcore-operator-serving-cert
+spec:
+  group: distributed-core.dev
+  names:
+    kind: ResourceClaim
+    listKind: ResourceClaimList
+    plural: resourceclaims
+    singular: resourceclaim
+    shortNames:
+      - rc
+      - dcrc
+    categories: [distributed-core]
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Class
+          type: string
+          jsonPath: .spec.resourceClassName
+        - name: Size
+          type: string
+          jsonPath: .spec.size
+        - name: Bound
+          type: string
+          jsonPath: .status.connectionSecretRef.name
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          required:
+            - spec
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required:
+                - kind
+                - resourceClassName
+              # ── CEL validation rules ──────────────────────────────────────────
+              x-kubernetes-validations:
+                # spec.kind is immutable after creation.
+                - rule: "!has(oldSelf.kind) || self.kind == oldSelf.kind"
+                  message: "spec.kind is immutable"
+                  reason: FieldValueForbidden
+                # Each consumer entry must supply either serviceAccountName or name.
+                - rule: >
+                    !has(self.consumers) || self.consumers.all(c,
+                      (has(c.serviceAccountName) && c.serviceAccountName != '') ||
+                      (has(c.name) && c.name != ''))
+                  message: "each consumer must specify a non-empty serviceAccountName or name"
+                  reason: FieldValueRequired
+              properties:
+                kind:
+                  type: string
+                  description: >
+                    The kind of distributed-core resource being claimed (e.g.
+                    "KVStore", "Pipeline", "MessageQueue"). Must match a
+                    ResourceClass.spec.provisioner suffix.
+                size:
+                  type: string
+                  description: >
+                    Requested size tier from ResourceClass.spec.allowedSizes (e.g.
+                    "small", "medium", "large"). Optional when the ResourceClass
+                    has no allowedSizes restriction.
+                config:
+                  type: object
+                  description: >
+                    Provisioner-specific configuration passed verbatim to the
+                    ResourceClass provisioner. Keys and semantics defined by the
+                    provisioner.
+                  x-kubernetes-preserve-unknown-fields: true
+                resourceClassName:
+                  type: string
+                  description: >
+                    Name of the cluster-scoped ResourceClass that defines the
+                    provisioner and allowed configurations for this claim.
+                consumers:
+                  type: array
+                  description: >
+                    Workloads that consume this resource. The operator injects
+                    the connection details (from connectionSecretRef) into each
+                    consumer's pod environment.
+                  items:
+                    type: object
+                    properties:
+                      name:
+                        type: string
+                        description: Name of the consuming Workload CR (same namespace).
+                      serviceAccountName:
+                        type: string
+                        description: Name of the ServiceAccount in the same namespace (legacy field).
+                      mountAs:
+                        type: string
+                        description: >
+                          Optional local alias used when injecting environment
+                          variables. Defaults to the resource kind in lowercase.
+                      namespace:
+                        type: string
+                        description: >
+                          Must equal the ResourceClaim's own namespace (same-namespace rule).
+                          Defaults to the ResourceClaim namespace when omitted.
+                    # Consumer namespace must match the CR namespace (CEL).
+                    x-kubernetes-validations:
+                      - rule: "!has(self.namespace) || self.namespace == ''"
+                        message: "consumer.namespace is not allowed; consumers must be in the same namespace as the ResourceClaim"
+                        reason: FieldValueForbidden
+                accessMode:
+                  type: string
+                  description: How the provisioned resource will be accessed.
+                  enum:
+                    - ReadOnly
+                    - ReadWrite
+                    - Exclusive
+                  default: ReadWrite
+                workload:
+                  type: string
+                  description: Name of the owning Workload CR (legacy field; prefer consumers[]).
+              x-kubernetes-preserve-unknown-fields: true
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                  description: "Lifecycle phase: Pending, Provisioning, Ready, Failed, Terminating."
+                  enum:
+                    - Pending
+                    - Provisioning
+                    - Ready
+                    - Failed
+                    - Terminating
+                    - Unknown
+                connectionSecretRef:
+                  type: object
+                  description: >
+                    Reference to the Secret containing connection details for the
+                    provisioned resource (URL, credentials, port, etc.). The Secret
+                    is owned by the operator and deleted when the ResourceClaim is
+                    deleted (unless reclaimPolicy=Retain on the ResourceClass).
+                  properties:
+                    name:
+                      type: string
+                    namespace:
+                      type: string
+                endpoints:
+                  type: array
+                  description: >
+                    Resolved endpoints for the provisioned resource. Provided for
+                    observability; consumers should read connection details from
+                    connectionSecretRef, not endpoints.
+                  items:
+                    type: object
+                    properties:
+                      address:
+                        type: string
+                        description: "host:port or URL."
+                      role:
+                        type: string
+                        description: "primary, replica, etc."
+                    x-kubernetes-preserve-unknown-fields: true
+                metrics:
+                  type: object
+                  description: Last-observed resource utilisation metrics (provider-defined).
+                  x-kubernetes-preserve-unknown-fields: true
+                observedGeneration:
+                  type: integer
+                message:
+                  type: string
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    required: [type, status, reason, message, lastTransitionTime]
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                        enum: [True, False, Unknown]
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+      subresources:
+        status: {}
+  # Pre-wired for future webhook conversion (hub#1318).
+  conversion:
+    strategy: None

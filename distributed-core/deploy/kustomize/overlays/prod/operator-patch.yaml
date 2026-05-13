@@ -1,0 +1,15 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: distributed-core-operator
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+        - name: operator
+          env:
+            - name: LOG_LEVEL
+              value: "info"
+            - name: LEADER_ELECTION_ENABLED
+              value: "true"

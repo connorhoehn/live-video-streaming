@@ -1,0 +1,33 @@
+{{- if .Values.elasticmq.enabled }}
+# ResourceClass that registers the in-cluster elasticmq as an SQS-compatible
+# queue backend for dev/test ResourceClaims.
+#
+# The operator resolves ResourceClaims with resourceClassName=sqs-elasticmq
+# to the elasticmq Service and sets:
+#   status.endpoint = http://<release>-elasticmq.<namespace>.svc.cluster.local:9324
+#
+# Consumers redirect the AWS SQS SDK via:
+#   AWS_ENDPOINT_URL=http://<release>-elasticmq.<namespace>.svc.cluster.local:9324
+apiVersion: distributed-core.dev/v1alpha1
+kind: ResourceClass
+metadata:
+  name: sqs-elasticmq
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+  annotations:
+    distributed-core.dev/provisioner: "distributed-core.dev/sqs-elasticmq"
+    distributed-core.dev/service-dns: "{{ .Release.Name }}-elasticmq.{{ .Release.Namespace }}.svc.cluster.local"
+    distributed-core.dev/service-port: "{{ .Values.elasticmq.service.port | default 9324 }}"
+spec:
+  provisioner: distributed-core.dev/sqs-elasticmq
+  allowedSizes:
+    - dev         # single in-cluster queue, no persistence
+  description: >
+    SQS-compatible queue backed by elasticmq running in-cluster.
+    For development and testing only. Set ELASTICMQ_ENDPOINT in consumer
+    Deployments to the DNS above. Replace with AWS SQS for production by
+    setting elasticmq.enabled=false and creating a ResourceClass pointing at
+    the SQS queue URL.
+{{- end }}

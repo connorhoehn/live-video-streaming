@@ -1,0 +1,15 @@
+apiVersion: v2
+name: distributed-core-app
+description: >
+  Helm chart skeleton for spin-off consumers of the distributed-core library.
+  Copy this chart into your repo and rename it to match your application.
+  Parameterizes replicas, image, ports, probes, anti-affinity, and resource
+  requests — everything a typical distributed-core workload needs.
+version: 0.1.0
+appVersion: "1.0.0"
+type: application
+keywords:
+  - distributed-core
+  - spin-off
+  - template
+home: https://github.com/distributed-core

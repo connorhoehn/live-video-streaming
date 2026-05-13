@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: live-video-streaming-config
+  namespace: live-video-streaming
+  labels:
+    app.kubernetes.io/name: live-video-streaming
+data:
+  # HTTP server port (matched by containerPort and Service targetPort).
+  PORT: "8080"
+  # distributed-core cluster config
+  ENTITY_SYNC_TOPIC: "lvs-entity-sync"
+  STATE_TOPIC_PREFIX: "lvs-state"
+  IDLE_TIMEOUT_MS: "30000"
+  RECLAIM_JITTER_MS: "5000"
+  CONNECTION_TTL_MS: "120000"
+  LOG_LEVEL: "info"
+  # Segment egress settings
+  SEGMENT_MAX_DURATION_MS: "2000"
+  SEGMENT_BUFFER_LIMIT: "10"
+  INGEST_TIMEOUT_MS: "5000"

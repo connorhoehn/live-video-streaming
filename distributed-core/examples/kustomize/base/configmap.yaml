@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: live-video-streaming-config
+  namespace: live-video-streaming
+data:
+  LOG_LEVEL: info
+  CLUSTER_SIZE: "3"
+  GOSSIP_PORT: "7946"
+  HTTP_PORT: "8080"

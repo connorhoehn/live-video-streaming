@@ -1,0 +1,82 @@
+# Docker Compose: 3-node dcore cluster
+#
+# Usage:
+#   docker compose up -d
+#   docker compose logs -f
+#   docker compose down
+
+services:
+  node-1:
+    build: ../..
+    command: >
+      dcore start
+        --port 8080
+        --host 0.0.0.0
+        --transport websocket
+        --identity-file /data/node-id
+        --health-port 8081
+        --metrics-port 9464
+        --log-format json
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+      - "9464:9464"
+    volumes:
+      - node1-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8081/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  node-2:
+    build: ../..
+    command: >
+      dcore join
+        --port 8080
+        --host 0.0.0.0
+        --transport websocket
+        --seed node-1:8080
+        --identity-file /data/node-id
+        --health-port 8081
+        --log-format json
+    volumes:
+      - node2-data:/data
+    depends_on:
+      node-1:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8081/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  node-3:
+    build: ../..
+    command: >
+      dcore join
+        --port 8080
+        --host 0.0.0.0
+        --transport websocket
+        --seed node-1:8080
+        --identity-file /data/node-id
+        --health-port 8081
+        --log-format json
+    volumes:
+      - node3-data:/data
+    depends_on:
+      node-1:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8081/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:

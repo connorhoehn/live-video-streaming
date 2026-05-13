@@ -1,0 +1,125 @@
+# Alertmanager routing tree for distributed-core
+#
+# Structure:
+#   - All alerts enter the root route.
+#   - Security alerts get an expedited 1m group_wait (never batched long).
+#   - Critical alerts route to pagerduty (if configured) and Slack #alerts-critical.
+#   - Warnings route to Slack #alerts-warning.
+#   - Everything else goes to the null receiver (silent; visible in Alertmanager UI).
+#
+# Usage:
+#   (A) kube-prometheus-stack Helm values — paste alertmanager.config below into
+#       your values-override.yaml.
+#   (B) AlertmanagerConfig CR — use k8s/observability/alertmanager-cr.yaml.
+#
+# Replace placeholder values (PD_SERVICE_KEY, SLACK_WEBHOOK_URL, etc.) via
+# Helm --set or a Kubernetes Secret reference.
+---
+# ── Helm values fragment ─────────────────────────────────────────────────────
+# Embed in your kube-prometheus-stack override values:
+#
+#   alertmanager:
+#     config: <contents of alertmanager_config below>
+#
+alertmanager_config:
+  global:
+    resolve_timeout: 5m
+    # Slack defaults (override per-receiver if needed)
+    slack_api_url: "__SLACK_WEBHOOK_URL__"
+
+  templates:
+    - '/etc/alertmanager/config/*.tmpl'
+
+  route:
+    receiver: "null"
+    group_by: ["alertname", "namespace", "workload"]
+    group_wait: 30s
+    group_interval: 5m
+    repeat_interval: 4h
+
+    routes:
+      # Security alerts — expedited, never batched long
+      - matchers:
+          - category = "security"
+        receiver: slack-critical
+        group_wait: 1m
+        group_interval: 2m
+        repeat_interval: 1h
+        continue: true
+
+      # Critical severity → PagerDuty + Slack critical channel
+      - matchers:
+          - severity = "critical"
+        receiver: pagerduty-critical
+        group_wait: 10s
+        group_interval: 5m
+        repeat_interval: 1h
+        routes:
+          - matchers:
+              - category = "topology"
+            receiver: pagerduty-critical
+            group_wait: 10s
+
+      # Warning severity → Slack warning channel
+      - matchers:
+          - severity = "warning"
+        receiver: slack-warning
+        group_wait: 30s
+        group_interval: 5m
+        repeat_interval: 8h
+
+  inhibit_rules:
+    # Suppress warning if critical is firing for same workload
+    - source_matchers:
+        - severity = "critical"
+      target_matchers:
+        - severity = "warning"
+      equal: ["namespace", "workload", "alertname"]
+
+    # Suppress all non-critical when workload is down
+    - source_matchers:
+        - alertname = "DcoreWorkloadDown"
+      target_matchers:
+        - category =~ "performance|capacity|topology"
+      equal: ["namespace", "workload"]
+
+  receivers:
+    - name: "null"
+
+    - name: pagerduty-critical
+      pagerduty_configs:
+        - service_key: "__PD_SERVICE_KEY__"
+          description: >-
+            [{{ .Status | toUpper }}] {{ .CommonLabels.alertname }}
+            ({{ .CommonLabels.namespace }}/{{ .CommonLabels.workload }})
+          details:
+            severity: '{{ .CommonLabels.severity }}'
+            category: '{{ .CommonLabels.category }}'
+            summary: '{{ .CommonAnnotations.summary }}'
+            runbook: '{{ .CommonAnnotations.runbook }}'
+      slack_configs:
+        - channel: "#alerts-critical"
+          title: ":red_circle: {{ .CommonLabels.alertname }}"
+          text: >-
+            *{{ .CommonAnnotations.summary }}*
+            {{ .CommonAnnotations.description }}
+            <{{ .CommonAnnotations.runbook }}|Runbook>
+          send_resolved: true
+
+    - name: slack-critical
+      slack_configs:
+        - channel: "#alerts-critical"
+          title: ":red_circle: {{ .CommonLabels.alertname }}"
+          text: >-
+            *{{ .CommonAnnotations.summary }}*
+            {{ .CommonAnnotations.description }}
+          send_resolved: true
+
+    - name: slack-warning
+      slack_configs:
+        - channel: "#alerts-warning"
+          title: ":warning: {{ .CommonLabels.alertname }}"
+          text: >-
+            *{{ .CommonAnnotations.summary }}*
+            {{ .CommonAnnotations.description }}
+          send_resolved: true

@@ -1,0 +1,134 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: anomalyrules.distributed-core.dev
+  annotations:
+    "helm.sh/resource-policy": keep
+    # cert-manager injects caBundle here when conversion.strategy=Webhook is enabled.
+    cert-manager.io/inject-ca-from: dcore-system/dcore-operator-serving-cert
+spec:
+  group: distributed-core.dev
+  names:
+    kind: AnomalyRule
+    listKind: AnomalyRuleList
+    plural: anomalyrules
+    singular: anomalyrule
+    shortNames:
+      - anr
+      - dcanr
+    categories: [distributed-core, dcore-ops]
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Algorithm
+          type: string
+          jsonPath: .spec.algorithm
+        - name: Window
+          type: string
+          jsonPath: .spec.window
+        - name: State
+          type: string
+          jsonPath: .status.state
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          required:
+            - spec
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required:
+                - metricSelector
+                - algorithm
+                - window
+              properties:
+                metricSelector:
+                  type: object
+                  description: Selects the metric(s) to monitor for anomalies.
+                  required: [metric]
+                  properties:
+                    metric:
+                      type: string
+                      description: Prometheus metric name or PromQL expression.
+                    labels:
+                      type: object
+                      additionalProperties:
+                        type: string
+                      description: Label matchers to narrow the metric set.
+                algorithm:
+                  type: string
+                  enum: [zscore, ewma, iqr]
+                  description: |
+                    Statistical algorithm used to detect anomalies:
+                    - zscore: number of standard deviations from mean (triggers when abs(z) > minZScore)
+                    - ewma: exponentially weighted moving average; detects level shifts
+                    - iqr: interquartile range; triggers when value is outside [Q1 - k*IQR, Q3 + k*IQR]
+                window:
+                  type: string
+                  description: "Lookback window for computing the baseline statistic, e.g. '10m', '1h'."
+                minZScore:
+                  type: number
+                  minimum: 0
+                  default: 3
+                  description: "Z-score threshold for zscore algorithm. Ignored by ewma/iqr."
+                iqrMultiplier:
+                  type: number
+                  minimum: 0
+                  default: 1.5
+                  description: "IQR fence multiplier (k) for iqr algorithm. Classic Tukey fence = 1.5."
+                severity:
+                  type: string
+                  enum: [info, warning, critical]
+                  default: warning
+                summary:
+                  type: string
+                  description: Human-readable summary propagated to fired Event.
+            status:
+              type: object
+              properties:
+                state:
+                  type: string
+                  enum: [Inactive, Detecting, AnomalyDetected, Unknown]
+                lastEvaluatedAt:
+                  type: string
+                  format: date-time
+                lastAnomalyAt:
+                  type: string
+                  format: date-time
+                observedGeneration:
+                  type: integer
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    required: [type, status, reason, message, lastTransitionTime]
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                        enum: [True, False, Unknown]
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+      subresources:
+        status: {}
+  # Pre-wired for future webhook conversion (hub#1318).
+  conversion:
+    strategy: None

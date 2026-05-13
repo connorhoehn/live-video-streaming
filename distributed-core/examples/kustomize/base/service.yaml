@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: live-video-streaming-svc
+  namespace: live-video-streaming
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: live-video-streaming
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: gossip
+      port: 7946
+      targetPort: gossip
+      protocol: TCP

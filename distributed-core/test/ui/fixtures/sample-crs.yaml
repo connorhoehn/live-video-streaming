@@ -1,0 +1,99 @@
+---
+# ClusterMember — represents a distributed-core cluster node
+apiVersion: distributed-core.dev/v1alpha1
+kind: ClusterMember
+metadata:
+  name: test-node-1
+  labels:
+    distributed-core.dev/role: primary
+spec:
+  nodeId: test-node-1
+  address: 10.0.0.1
+  port: 7946
+  zone: us-east-1a
+  roles: [primary]
+status:
+  phase: Ready
+  lastHeartbeat: "2026-01-01T00:00:00Z"
+---
+apiVersion: distributed-core.dev/v1alpha1
+kind: ClusterMember
+metadata:
+  name: test-node-2
+  labels:
+    distributed-core.dev/role: replica
+spec:
+  nodeId: test-node-2
+  address: 10.0.0.2
+  port: 7946
+  zone: us-east-1b
+  roles: [replica]
+status:
+  phase: Ready
+  lastHeartbeat: "2026-01-01T00:00:00Z"
+---
+# Workload — represents a managed application
+apiVersion: distributed-core.dev/v1alpha1
+kind: Workload
+metadata:
+  name: test-workload
+spec:
+  kind: stateful
+  replicas: 2
+  image: test-app:latest
+  ports:
+    - name: http
+      containerPort: 8080
+status:
+  phase: Running
+  readyReplicas: 2
+---
+# Application — represents a high-level application registration
+apiVersion: distributed-core.dev/v1alpha1
+kind: Application
+metadata:
+  name: test-app
+spec:
+  displayName: Test Application
+  owner: platform-team
+status:
+  phase: Active
+---
+# ResourceClaim — represents a provisioned resource
+apiVersion: distributed-core.dev/v1alpha1
+kind: ResourceClaim
+metadata:
+  name: test-redis
+spec:
+  kind: redis
+  resourceClassName: redis-standard
+  size: small
+  consumers:
+    - test-app
+status:
+  phase: Bound
+  endpoint: redis://test-redis.default.svc.cluster.local:6379
+---
+# ResourceClass — defines a class of provisionable resource
+apiVersion: distributed-core.dev/v1alpha1
+kind: ResourceClass
+metadata:
+  name: redis-standard
+spec:
+  provisioner: distributed-core.dev/redis
+  allowedSizes:
+    - small
+    - medium
+    - large
+---
+# AlertRule — defines a monitoring alert condition
+apiVersion: distributed-core.dev/v1alpha1
+kind: AlertRule
+metadata:
+  name: high-cpu
+spec:
+  expr: 'avg(rate(container_cpu_usage_seconds_total[5m])) > 0.8'
+  severity: warning
+  summary: "CPU usage above 80% for 5 minutes"
+status:
+  state: active

@@ -1,0 +1,15 @@
+{{- if and .Values.grafana.enabled .Values.grafana.spinoff.gateway }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "distributed-core-dashboard.fullname" . }}-grafana-spinoff-gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "distributed-core-dashboard.labels" . | nindent 4 }}
+    grafana_dashboard: "1"
+  annotations:
+    grafana_folder: "distributed-core"
+data:
+  spinoff-gateway.json: |-
+    {{ .Files.Get "files/spinoff-gateway.json" | nindent 4 }}
+{{- end }}

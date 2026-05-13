@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "distributed-core-dashboard.fullname" . }}-runtime
+  labels:
+    {{- include "distributed-core-dashboard.labels" . | nindent 4 }}
+data:
+  # Mounted at /app/config/runtime.json inside the dashboard container.
+  # The dashboard reads this file at startup to configure operator endpoint,
+  # auth mode, and feature flags — no image rebuild needed for config changes.
+  runtime.json: |
+    {
+      "operatorEndpoint": {{ .Values.runtime.operatorEndpoint | quote }},
+      "authMode": {{ .Values.runtime.authMode | quote }},
+      "features": {
+        "chaos": {{ .Values.runtime.features.chaos }},
+        "scaling": {{ .Values.runtime.features.scaling }},
+        "runbooks": {{ .Values.runtime.features.runbooks }},
+        "metrics": {{ .Values.runtime.features.metrics }},
+        "alerts": {{ .Values.runtime.features.alerts }}
+      },
+      "ui": {
+        "refreshIntervalMs": {{ .Values.runtime.ui.refreshIntervalMs }},
+        "maxLogLines": {{ .Values.runtime.ui.maxLogLines }}
+      }
+    }

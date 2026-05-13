@@ -1,0 +1,243 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: workloads.distributed-core.dev
+  annotations:
+    "helm.sh/resource-policy": keep
+spec:
+  group: distributed-core.dev
+  names:
+    kind: Workload
+    listKind: WorkloadList
+    plural: workloads
+    singular: workload
+    shortNames:
+      - wl
+      - dcwl
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Replicas
+          type: integer
+          jsonPath: .status.readyReplicas
+        - name: Image
+          type: string
+          jsonPath: .spec.image
+        - name: Application
+          type: string
+          jsonPath: .spec.applicationRef.name
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required:
+                - image
+              properties:
+                image:
+                  type: string
+                  description: Container image reference (e.g. "my-app:1.0.0").
+                replicas:
+                  type: integer
+                  minimum: 0
+                  default: 1
+                  description: Desired number of replica pods.
+                resources:
+                  type: array
+                  description: >
+                    List of ResourceClaim references this workload depends on.
+                    The operator mounts connection details from each claim's
+                    connectionSecretRef into the pod environment.
+                  items:
+                    type: object
+                    required:
+                      - name
+                      - claimRef
+                    properties:
+                      name:
+                        type: string
+                        description: Local name used to reference the resource in env var injection (e.g. "cache").
+                      claimRef:
+                        type: object
+                        required:
+                          - name
+                        properties:
+                          name:
+                            type: string
+                          namespace:
+                            type: string
+                env:
+                  type: array
+                  description: Additional environment variables injected into every pod container.
+                  items:
+                    type: object
+                    required:
+                      - name
+                    properties:
+                      name:
+                        type: string
+                      value:
+                        type: string
+                      valueFrom:
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                ports:
+                  type: array
+                  description: Container ports to expose via the managed Service.
+                  items:
+                    type: object
+                    required:
+                      - containerPort
+                    properties:
+                      name:
+                        type: string
+                      containerPort:
+                        type: integer
+                        minimum: 1
+                        maximum: 65535
+                      protocol:
+                        type: string
+                        enum:
+                          - TCP
+                          - UDP
+                        default: TCP
+                applicationRef:
+                  type: object
+                  description: Reference to the Application CR this Workload belongs to.
+                  required:
+                    - name
+                  properties:
+                    name:
+                      type: string
+                      description: Application CR name (cluster-scoped, so no namespace needed).
+                kind:
+                  type: string
+                  description: Whether to manage a Deployment (stateless) or StatefulSet (stateful).
+                  enum:
+                    - Deployment
+                    - StatefulSet
+                  default: Deployment
+                resourceRequirements:
+                  type: object
+                  description: CPU/memory resource requests and limits for the container.
+                  properties:
+                    requests:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                    limits:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                initContainers:
+                  type: array
+                  description: >
+                    Optional init containers that run and complete before the main
+                    application container starts. Use for bootstrap tasks such as
+                    cluster-join handshakes, seed node resolution, schema migrations,
+                    or config file generation. Each init container must exit 0 for
+                    the Pod to proceed.
+                  items:
+                    type: object
+                    required:
+                      - name
+                      - image
+                    properties:
+                      name:
+                        type: string
+                        description: Init container name; must be unique within the pod.
+                      image:
+                        type: string
+                        description: Container image (e.g. "distributed-core-bootstrap:latest").
+                      command:
+                        type: array
+                        items:
+                          type: string
+                        description: Overrides the image ENTRYPOINT.
+                      args:
+                        type: array
+                        items:
+                          type: string
+                        description: Arguments to the command / entrypoint.
+                      env:
+                        type: array
+                        items:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        description: Environment variables for the init container.
+                      volumeMounts:
+                        type: array
+                        items:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        description: Volumes to mount in the init container.
+                      resources:
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+              x-kubernetes-preserve-unknown-fields: true
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                  description: "Current phase: Pending, Provisioning, Ready, Failed, Terminating."
+                  enum:
+                    - Pending
+                    - Provisioning
+                    - Ready
+                    - Failed
+                    - Terminating
+                    - Unknown
+                readyReplicas:
+                  type: integer
+                  description: Number of pods that have passed their readiness probe.
+                deploymentRef:
+                  type: object
+                  description: Reference to the Deployment or StatefulSet managed by this Workload.
+                  properties:
+                    apiVersion:
+                      type: string
+                    kind:
+                      type: string
+                    name:
+                      type: string
+                    namespace:
+                      type: string
+                  x-kubernetes-preserve-unknown-fields: true
+                serviceRef:
+                  type: object
+                  description: Reference to the Service managed by this Workload (if ports are defined).
+                  properties:
+                    name:
+                      type: string
+                    namespace:
+                      type: string
+                observedGeneration:
+                  type: integer
+                message:
+                  type: string
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    x-kubernetes-preserve-unknown-fields: true
+              x-kubernetes-preserve-unknown-fields: true
+      subresources:
+        status: {}
+        scale:
+          specReplicasPath: .spec.replicas
+          statusReplicasPath: .status.readyReplicas

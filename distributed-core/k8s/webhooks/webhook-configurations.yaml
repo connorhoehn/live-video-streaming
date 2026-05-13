@@ -1,0 +1,74 @@
+# Admission webhook configurations for the distributed-core operator.
+#
+# cert-manager injects the CA bundle automatically via the
+# `cert-manager.io/inject-ca-from` annotation. The value must match the
+# namespace/name of the Certificate that backs the operator webhook TLS
+# (see k8s/tls/operator-webhook-certificate.yaml).
+#
+# Deploy order:
+#   1. kubectl apply -f k8s/tls/selfsigned-issuer.yaml
+#   2. kubectl apply -f k8s/tls/operator-webhook-certificate.yaml
+#   3. kubectl apply -f k8s/webhooks/webhook-configurations.yaml
+#
+# cert-manager watches for the annotation and patches caBundle automatically
+# whenever the Certificate renews.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: dcore-operator-mutating
+  annotations:
+    # cert-manager injects caBundle from the Certificate in distributed-core/dcore-operator-webhook-tls
+    cert-manager.io/inject-ca-from: distributed-core/dcore-operator-webhook-tls
+  labels:
+    app.kubernetes.io/name: dcore-operator
+    app.kubernetes.io/component: operator
+webhooks:
+  - name: mutate.workloads.core.distributed.dev
+    admissionReviewVersions: ["v1"]
+    clientConfig:
+      service:
+        name: dcore-operator
+        namespace: distributed-core
+        path: /mutate-workloads
+      # caBundle is intentionally empty — cert-manager fills it via the annotation above.
+      caBundle: ""
+    rules:
+      - apiGroups: ["core.distributed.dev"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["workloads"]
+    sideEffects: None
+    failurePolicy: Fail
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: distributed-core
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: dcore-operator-validating
+  annotations:
+    cert-manager.io/inject-ca-from: distributed-core/dcore-operator-webhook-tls
+  labels:
+    app.kubernetes.io/name: dcore-operator
+    app.kubernetes.io/component: operator
+webhooks:
+  - name: validate.workloads.core.distributed.dev
+    admissionReviewVersions: ["v1"]
+    clientConfig:
+      service:
+        name: dcore-operator
+        namespace: distributed-core
+        path: /validate-workloads
+      caBundle: ""
+    rules:
+      - apiGroups: ["core.distributed.dev"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["workloads", "resourceclaims", "alertrules", "runbooks"]
+    sideEffects: None
+    failurePolicy: Fail
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: distributed-core

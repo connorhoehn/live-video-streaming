@@ -1,0 +1,63 @@
+{{- if .Values.rbac.create -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "distributed-core-operator.fullname" . }}-role
+  labels:
+    {{- include "distributed-core-operator.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["core.distributed.dev"]
+    resources:
+      - workloads
+      - workloads/status
+      - workloads/finalizers
+      - scalingpolicies
+      - scalingpolicies/status
+      - resourceclaims
+      - resourceclaims/status
+      - alertrules
+      - alertrules/status
+      - anomalyrules
+      - anomalyrules/status
+      - alerts
+      - alerts/status
+      - policies
+      - policies/status
+      - policyexecutions
+      - policyexecutions/status
+      - applications
+      - applications/status
+      - applications/finalizers
+      - runbooks
+      - runbooks/status
+      - runbookexecutions
+      - runbookexecutions/status
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "deployments/status", "statefulsets/status"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services", "namespaces", "serviceaccounts", "pods"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs/status", "cronjobs/status"]
+    verbs: ["get"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["monitoring.coreos.com"]
+    resources: ["prometheusrules", "servicemonitors", "podmonitors"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+{{- end }}

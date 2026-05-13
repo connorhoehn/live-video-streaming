@@ -1,0 +1,126 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: alerts.distributed-core.dev
+  annotations:
+    "helm.sh/resource-policy": keep
+    # cert-manager injects caBundle here when conversion.strategy=Webhook is enabled.
+    cert-manager.io/inject-ca-from: dcore-system/dcore-operator-serving-cert
+spec:
+  group: distributed-core.dev
+  names:
+    kind: Alert
+    listKind: AlertList
+    plural: alerts
+    singular: alert
+    shortNames:
+      - alt
+      - dcalt
+    categories: [distributed-core, dcore-ops]
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Rule
+          type: string
+          jsonPath: .spec.alertRuleRef.name
+        - name: Severity
+          type: string
+          jsonPath: .spec.severity
+        - name: State
+          type: string
+          jsonPath: .status.state
+        - name: Silenced
+          type: boolean
+          jsonPath: .spec.silenced
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          required:
+            - spec
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required:
+                - alertRuleRef
+                - severity
+              properties:
+                alertRuleRef:
+                  type: object
+                  required: [name]
+                  description: AlertRule that generated this Alert.
+                  properties:
+                    name:
+                      type: string
+                    namespace:
+                      type: string
+                severity:
+                  type: string
+                  enum: [info, warning, critical]
+                  description: Severity copied from the AlertRule at fire time.
+                summary:
+                  type: string
+                  description: Human-readable summary copied from the AlertRule.
+                metricValue:
+                  type: number
+                  description: Metric value at the time the alert fired.
+                silenced:
+                  type: boolean
+                  default: false
+                  description: When true, notifications are suppressed but the alert is retained.
+                silencedUntil:
+                  type: string
+                  format: date-time
+                  description: ISO-8601 timestamp; silenced flag is auto-cleared after this time.
+                acknowledgedBy:
+                  type: string
+                  description: Identity of the user or service account that acknowledged this alert.
+                acknowledgedAt:
+                  type: string
+                  format: date-time
+            status:
+              type: object
+              properties:
+                state:
+                  type: string
+                  enum: [Firing, Resolved, Silenced, Acknowledged]
+                firedAt:
+                  type: string
+                  format: date-time
+                resolvedAt:
+                  type: string
+                  format: date-time
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    required: [type, status, reason, message, lastTransitionTime]
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                        enum: [True, False, Unknown]
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+      subresources:
+        status: {}
+  # Pre-wired for future webhook conversion (hub#1318).
+  conversion:
+    strategy: None

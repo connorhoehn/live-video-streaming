@@ -1,0 +1,47 @@
+# live-video-streaming Workload template
+# Replace <image-tag> with your release version before applying.
+# Apply with: kubectl apply -f live-video-streaming.yaml -n dcore-system
+apiVersion: core.distributed.dev/v1alpha1
+kind: Workload
+metadata:
+  name: live-video-streaming
+  namespace: dcore-system
+  labels:
+    app.kubernetes.io/component: live-video-streaming
+    app.kubernetes.io/part-of: distributed-core
+spec:
+  image: ghcr.io/connorhoehn/live-video-streaming:<image-tag>
+  replicas: 2
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "512Mi"
+    limits:
+      cpu: "2"
+      memory: "2Gi"
+  probes:
+    liveness:
+      httpGet:
+        path: /healthz
+        port: 8080
+      initialDelaySeconds: 15
+      periodSeconds: 20
+    readiness:
+      httpGet:
+        path: /readyz
+        port: 8080
+      initialDelaySeconds: 5
+      periodSeconds: 10
+  availability:
+    minAvailable: 1
+  placement:
+    antiAffinity: soft
+    zoneSpread: true
+  terminationGracePeriodSeconds: 60
+  env:
+    - name: NODE_ENV
+      value: production
+    - name: PORT
+      value: "8080"
+    - name: LOG_LEVEL
+      value: info

@@ -1,0 +1,43 @@
+apiVersion: v2
+name: distributed-core
+description: >
+  Umbrella chart for the distributed-core platform. Installs CRDs, the operator,
+  and the dashboard in dependency order. Individual subcharts can be enabled or
+  disabled via condition flags in values.yaml.
+type: application
+version: 0.1.0
+appVersion: "0.14.2"
+keywords:
+  - distributed-core
+home: https://github.com/distributed-core/distributed-core
+sources:
+  - https://github.com/distributed-core/distributed-core
+maintainers:
+  - name: distributed-core
+
+dependencies:
+  # CRDs must be installed before the operator starts, so the controller can
+  # register its reconcilers against the correct API group on startup.
+  - name: distributed-core-crds
+    version: "0.1.0"
+    repository: "file://../distributed-core-crds"
+    condition: crds.enabled
+
+  # Operator reconciles CRDs into K8s primitives (StatefulSet, Service, etc.).
+  # Deploy after CRDs are registered.
+  - name: distributed-core-operator
+    version: "0.1.0"
+    repository: "file://../distributed-core-operator"
+    condition: operator.enabled
+
+  # Dashboard connects to the K8s API server via SA token impersonation.
+  # Does not depend on the operator at runtime, but logically comes last.
+  - name: distributed-core-dashboard
+    version: "0.2.0"
+    repository: "file://../distributed-core-dashboard"
+    condition: dashboard.enabled
+
+  # Optional dev backends (not pulled by default — install separately):
+  #   helm repo add elasticmq https://sqs.helm.charts.smartrecruiters.com
+  #   helm repo add bitnami https://charts.bitnami.com/bitnami
+  #   helm install dcore ./helm/distributed-core --set elasticmq.enabled=true --set redis.enabled=true

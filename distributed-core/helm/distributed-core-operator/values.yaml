@@ -1,0 +1,119 @@
+nameOverride: ""
+fullnameOverride: ""
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/distributed-core/operator
+  pullPolicy: IfNotPresent
+  tag: ""  # Defaults to .Chart.AppVersion
+
+leaderElection:
+  enabled: true
+  namespace: dcore-system
+  # leaseDuration is how long a non-leader candidate waits before forcing
+  # acquisition of an expired Lease. Must be > renewDeadline.
+  leaseDuration: 15s
+  # renewDeadline is how long the current leader tries to renew before giving up.
+  renewDeadline: 10s
+  # retryPeriod is the interval between leader election retry attempts.
+  retryPeriod: 2s
+
+logLevel: info
+
+serviceAccount:
+  create: true
+  name: dcore-operator
+  annotations: {}  # IRSA / Workload Identity annotations go here
+
+rbac:
+  create: true
+  # scope controls whether a ClusterRole (default) or namespaced Role is created.
+  # Use "namespace" on clusters that prohibit ClusterRole creation (e.g. shared
+  # multi-tenant clusters). Note: namespace scope limits the operator to
+  # reconciling resources in the release namespace only.
+  scope: cluster   # "cluster" | "namespace"
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+metrics:
+  port: 8080
+
+health:
+  port: 8081
+
+crds:
+  install: true
+  # waitForCrds: when true, adds an initContainer to the operator Deployment
+  # that polls until all distributed-core CRDs are registered. Ensures the
+  # operator never starts before the CRD API group is available, even when
+  # the CRD sub-chart and operator sub-chart are installed simultaneously.
+  waitForCrds: true
+
+# affinity: override the entire affinity block. When empty (default),
+# a soft pod anti-affinity across nodes is generated automatically.
+affinity: {}
+
+topologySpreadConstraints: []
+# Example — spread operator replicas across zones:
+# - maxSkew: 1
+#   topologyKey: topology.kubernetes.io/zone
+#   whenUnsatisfiable: ScheduleAnyway
+#   labelSelector:
+#     matchLabels: {}  # filled at render time
+
+nodeSelector: {}
+tolerations: []
+
+# PodDisruptionBudget: ensures at least one operator pod survives a voluntary
+# disruption (node drain, rolling update). Set enabled=false to skip in dev.
+pdb:
+  enabled: true
+  minAvailable: 1
+
+# NetworkPolicy: restricts ingress to known sources (dashboard, Prometheus,
+# kubelet probes) and egress to DNS + kube-apiserver.
+# Set enabled=false in dev clusters that don't enforce NetworkPolicy.
+networkPolicy:
+  enabled: true
+  # Namespace where Prometheus is installed; leave empty to skip that rule.
+  prometheusNamespace: "monitoring"
+
+# PodSecurity-compliant defaults (K8s restricted profile).
+# Override podSecurityContext or securityContext to relax if needed.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+monitoring:
+  serviceMonitor:
+    # enabled: set to true to create a Prometheus Operator ServiceMonitor.
+    # Requires monitoring.coreos.com/v1 CRDs to be installed.
+    enabled: false
+    # namespace: override the namespace where the ServiceMonitor is created.
+    # Defaults to .Release.Namespace.
+    namespace: ""
+    # interval: Prometheus scrape interval.
+    interval: "30s"
+    # scrapeTimeout: per-scrape timeout. Must be <= interval.
+    scrapeTimeout: "10s"
+    # additionalLabels: extra labels added to the ServiceMonitor metadata.
+    # Use to match Prometheus Operator's serviceMonitorSelector.
+    additionalLabels: {}
+    #  release: kube-prometheus-stack

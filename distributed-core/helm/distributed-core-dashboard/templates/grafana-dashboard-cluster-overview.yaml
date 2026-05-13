@@ -1,0 +1,15 @@
+{{- if .Values.grafana.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "distributed-core-dashboard.fullname" . }}-grafana-cluster-overview
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "distributed-core-dashboard.labels" . | nindent 4 }}
+    grafana_dashboard: "1"
+  annotations:
+    grafana_folder: "distributed-core"
+data:
+  cluster-overview.json: |-
+    {{ .Files.Get "files/cluster-overview.json" | nindent 4 }}
+{{- end }}

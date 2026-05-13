@@ -1,0 +1,26 @@
+apiVersion: core.distributed.dev/v1alpha1
+kind: Workload
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    core.distributed.dev/workload: {{ .Release.Name }}
+    core.distributed.dev/api-version: {{ .Chart.Version | quote }}
+    core.distributed.dev/owner: {{ .Values.owner | default "unknown" | quote }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+  replicas: {{ .Values.replicas }}
+  resources:
+    requests:
+      cpu: {{ .Values.resources.requests.cpu | quote }}
+      memory: {{ .Values.resources.requests.memory | quote }}
+    limits:
+      cpu: {{ .Values.resources.limits.cpu | quote }}
+      memory: {{ .Values.resources.limits.memory | quote }}
+  # stateful: true   # uncomment to generate a StatefulSet instead of Deployment
+  # storage:
+  #   volumeClaimTemplates:
+  #     - name: data
+  #       size: 10Gi
+  #       storageClassName: standard

@@ -1,0 +1,44 @@
+# ServiceMonitor for the distributed-core operator.
+#
+# Prerequisites:
+#   - kube-prometheus-stack (or Prometheus Operator) installed.
+#   - Operator binary started with OperatorMetricsServer on port 8081.
+#   - Operator Service exposes port 8081 named 'metrics'.
+#
+# Deploy:
+#   kubectl apply -f k8s/observability/servicemonitor-dcore-operator.yaml
+#
+# Verify scrape target:
+#   kubectl port-forward svc/dcore-operator 8081:8081 -n distributed-core
+#   curl http://localhost:8081/metrics
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: dcore-operator
+  namespace: distributed-core
+  labels:
+    app.kubernetes.io/name: dcore-operator
+    app.kubernetes.io/component: operator
+    dc_component: operator
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dcore-operator
+  namespaceSelector:
+    matchNames:
+      - distributed-core
+  endpoints:
+    - port: metrics                # must match containerPort name in operator Service
+      path: /metrics
+      interval: 30s
+      honorLabels: true
+      relabelings:
+        # Static component label for multi-component dashboards.
+        - targetLabel: dc_component
+          replacement: operator
+        # Namespace passthrough.
+        - sourceLabels: [__meta_kubernetes_namespace]
+          targetLabel: kubernetes_namespace
+        # Expose release name for multi-install disambiguation.
+        - sourceLabels: [__meta_kubernetes_service_label_app_kubernetes_io_name]
+          targetLabel: dc_release

@@ -1,0 +1,57 @@
+---
+# Grafana sidecar dashboard convention
+#
+# The kube-prometheus-stack Grafana sidecar watches for ConfigMaps labelled
+# `grafana_dashboard: "1"` in the release namespace and auto-loads them as
+# Grafana dashboards.
+#
+# Convention:
+#   - Label:       grafana_dashboard: "1"
+#   - Folder key:  grafana_folder: <folder-name>   (annotation on the ConfigMap)
+#   - Filename:    Any key ending in .json is mounted as a dashboard panel.
+#
+# To add a new dashboard:
+#   1. Generate/export the JSON from Grafana UI or author by hand.
+#   2. Place the JSON file in deploy/grafana/dashboards/<name>.json.
+#   3. Copy this template, set the dashboard name, and paste the JSON under
+#      the appropriate key.
+#   4. Apply: kubectl apply -f k8s/observability/<name>-dashboard-cm.yaml -n distributed-core
+#
+# Helm-managed dashboards (preferred for CI):
+#   See helm/distributed-core-dashboard/templates/grafana-dashboard-*.yaml
+#   — dashboards are tpl-rendered into ConfigMaps gated behind grafana.enabled.
+#
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dcore-grafana-dashboard-convention
+  namespace: distributed-core
+  labels:
+    # Required: Grafana sidecar label selector
+    grafana_dashboard: "1"
+    app.kubernetes.io/part-of: distributed-core
+  annotations:
+    # Optional: routes the dashboard into a named folder in the Grafana sidebar.
+    # If omitted the dashboard lands in the "General" folder.
+    grafana_folder: "distributed-core"
+data:
+  # Each key must end in .json; Grafana sidecar strips the .json suffix for
+  # the panel title. Use a descriptive, slug-friendly name.
+  #
+  # Replace this placeholder with your actual dashboard JSON.
+  # Example:
+  #   cluster-overview.json: |
+  #     { "title": "Cluster Overview", ... }
+  #
+  # Real dashboard JSONs live in deploy/grafana/dashboards/ and are
+  # injected by the Helm chart or via:
+  #   kubectl create configmap dcore-<name>-dashboard \
+  #     --from-file=<name>.json=deploy/grafana/dashboards/<name>.json \
+  #     --dry-run=client -o yaml \
+  #   | kubectl label --local -f - grafana_dashboard=1 -o yaml \
+  #   | kubectl apply -f -
+  placeholder.json: |
+    {
+      "__comment": "Replace this with a real Grafana dashboard JSON exported from the UI.",
+      "title": "Placeholder — delete this ConfigMap"
+    }

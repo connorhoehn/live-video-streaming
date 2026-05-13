@@ -1,0 +1,70 @@
+{{- if .Values.networkPolicy.enabled }}
+# Ingress policy: allow traffic into the dashboard from the Ingress controller.
+# Egress policy: allow dashboard to reach the operator and kube-apiserver.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "distributed-core-dashboard.fullname" . }}
+  labels:
+    {{- include "distributed-core-dashboard.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "distributed-core-dashboard.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Ingress controller → dashboard: browser-facing HTTP traffic.
+    {{- if .Values.networkPolicy.ingressControllerNamespace }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.ingressControllerNamespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: {{ .Values.dashboard.port }}
+    {{- else }}
+    # No ingressControllerNamespace set — allow any source on dashboard port.
+    # Set networkPolicy.ingressControllerNamespace to restrict further.
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.dashboard.port }}
+    {{- end }}
+
+    # Kubernetes liveness/readiness probes (kubelet → pod).
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.dashboard.port }}
+
+  egress:
+    # DNS — required for service discovery.
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+    # kube-apiserver — dashboard proxies K8s API calls on behalf of the browser
+    # (SA token impersonation) and calls the operator API.
+    - ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 6443
+
+    # Operator — dashboard calls the operator's REST API and metrics endpoint.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: distributed-core-operator
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.operatorPort }}
+{{- end }}

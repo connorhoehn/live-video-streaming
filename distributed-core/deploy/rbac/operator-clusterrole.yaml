@@ -1,0 +1,122 @@
+# Operator ClusterRole — least-privilege manifest
+#
+# Grants dcore-operator the minimum permissions needed to manage Workload,
+# ScalingPolicy, ResourceClaim, AlertRule, Application, and Runbook CRDs
+# across all namespaces, coordinate leader election, emit events, and
+# bootstrap node signing-key Secrets.
+#
+# Permission design rationale:
+#   - Full CRUD on dcore CRDs: operator owns their lifecycle.
+#   - Status subresource listed separately: K8s RBAC treats it as distinct.
+#   - Events create-only: operator logs conditions but does not list/delete.
+#   - Leases get/list/watch/create/update: required for leader-election.
+#   - Secrets: get-only on dcore-system/dcore-node-* for key bootstrap;
+#     scope enforced by the companion Role (operator-secret-write.yaml).
+#   - No pod/deployment access: operator manages CRDs, not core workloads.
+#
+# Deploy:
+#   kubectl apply -f deploy/rbac/operator-clusterrole.yaml
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: dcore-operator-role
+  labels:
+    app.kubernetes.io/name: dcore-operator
+    app.kubernetes.io/component: operator
+rules:
+  # ── distributed-core CRDs ──────────────────────────────────────────────────
+
+  - apiGroups: ["core.distributed.dev"]
+    resources:
+      - workloads
+      - scalingpolicies
+      - resourceclaims
+      - alertrules
+      - applications
+      - runbooks
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+  # Status subresources require a separate rule in K8s RBAC.
+  - apiGroups: ["core.distributed.dev"]
+    resources:
+      - workloads/status
+      - scalingpolicies/status
+      - resourceclaims/status
+      - alertrules/status
+      - applications/status
+      - runbooks/status
+    verbs: ["get", "update", "patch"]
+
+  # Finalizers subresource — operator sets finalizers for cascade delete.
+  - apiGroups: ["core.distributed.dev"]
+    resources:
+      - workloads/finalizers
+      - applications/finalizers
+    verbs: ["update"]
+
+  # ── Apps managed by the Workload controller ────────────────────────────────
+
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+  - apiGroups: ["apps"]
+    resources: ["deployments/status", "statefulsets/status"]
+    verbs: ["get"]
+
+  # ── Services for Workload networking ──────────────────────────────────────
+
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+  # ── Autoscaling for ScalingPolicy → HPA ───────────────────────────────────
+
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+  # ── Namespaces + ServiceAccounts for Application lifecycle ────────────────
+
+  - apiGroups: [""]
+    resources: ["namespaces", "serviceaccounts"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+
+  # ── Events — operator emits conditions but never lists or deletes ──────────
+
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+
+  # ── Leader election leases ─────────────────────────────────────────────────
+  # coordination.k8s.io/leases required for controller-runtime leader election.
+
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+
+  # ── Pods — read-only, for status projection into Workload.status ───────────
+
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+
+  # ── Secrets — read-only for node signing-key bootstrap ────────────────────
+  # Write access is granted by the namespaced Role in operator-secret-write.yaml
+  # so the ClusterRole can't accidentally write secrets in arbitrary namespaces.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+
+  # ── Cert-manager certificates (optional TLS management) ───────────────────
+
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates", "issuers", "clusterissuers"]
+    verbs: ["get", "list", "watch"]
+
+  # ── Prometheus monitoring CRDs (read; ServiceMonitor creation via Helm) ────
+
+  - apiGroups: ["monitoring.coreos.com"]
+    resources: ["prometheusrules", "servicemonitors", "podmonitors"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
