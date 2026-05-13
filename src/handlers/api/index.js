@@ -57,6 +57,7 @@ const meshReset = require('../../api/mesh/reset');
 // Debug state snapshot
 const debugState = require('../../api/debug/state');
 const debugAggregate = require('../../api/debug/aggregate');
+const debugClusterMembership = require('../../api/debug/cluster-membership');
 
 // Proxy + cluster snapshot (dashboard observability)
 const proxyHandler = require('../../api/proxy');
@@ -408,6 +409,9 @@ module.exports = (dependencies) => {
 
   // Full pipeline state snapshot (one curl to see everything)
   router.get('/debug/state', debugState(dependencies));
+  // Raw distributed-core membership snapshot (statuses + lastSeen + metadata).
+  // Polled to diagnose gossip instability post-K2.
+  router.get('/debug/cluster-membership', debugClusterMembership(dependencies));
   // Aggregated state from all cluster nodes
   router.get('/debug/aggregate', debugAggregate(dependencies));
 
