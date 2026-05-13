@@ -516,8 +516,14 @@ module.exports = (dependencies) => {
   // Cluster snapshot (dashboard Cluster tab)
   router.get('/cluster/snapshot', clusterSnapshot(dependencies));
 
-  // Proxy — lets browser reach peer SFU pods through this node
-  router.all('/proxy/:nodeId/*', proxyHandler(dependencies));
+  // Proxy — lets browser reach peer SFU pods through this node.
+  // Use express.raw for the body so the proxy gets the unparsed bytes
+  // and can forward them to upstream as-is. WHIP/WHEP send application/sdp
+  // which no other middleware parses; without this, req.body is undefined
+  // and the upstream sees an empty body → 415. Surfaced 2026-05-13 (K13).
+  router.all('/proxy/:nodeId/*',
+    require('express').raw({ type: '*/*', limit: '256kb' }),
+    proxyHandler(dependencies));
 
   return router;
 };

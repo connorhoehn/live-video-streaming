@@ -17,13 +17,25 @@ module.exports = ({ coordination }) => async (req, res) => {
       return res.status(503).json({ error: 'cluster coordination unavailable' });
     }
     const { nodeId } = req.params;
-    const subPath = req.params[0] || '';
     const node = await coordination.getMember(nodeId);
     if (!node) return res.status(404).json({ error: `unknown node ${nodeId}` });
 
-    // Forward original query string too.
-    const qIndex = req.originalUrl.indexOf('?');
-    const qs = qIndex >= 0 ? req.originalUrl.slice(qIndex) : '';
+    // K13: derive the upstream path from req.originalUrl (raw, still URL-
+    // encoded) rather than `req.params[0]` which Express decodes — that
+    // decoding turned `%2F` (slash inside the ARN) into a literal `/`,
+    // breaking the upstream's `:arn` path-param match and returning a
+    // 404 "Cannot POST /api/channels/arn:local:ivs:channel/UUID/whep".
+    // Surfaced 2026-05-13 by validate-cross-pod-watch.sh in dcore mode.
+    //
+    // req.originalUrl is `/api/proxy/<nodeId>/<rest>?<qs>`. Strip the
+    // `/api/proxy/<nodeId>` prefix to get the upstream-relative path.
+    const prefix = `/api/proxy/${encodeURIComponent(nodeId)}`;
+    const tail = req.originalUrl.startsWith(prefix)
+      ? req.originalUrl.slice(prefix.length)  // includes leading '/' and any qs
+      : req.originalUrl;
+    // Forward query string by virtue of being inside `tail` already.
+    const qs = '';
+    const subPath = tail.startsWith('/') ? tail.slice(1) : tail;
 
     const headers = {
       'X-Sfu-Proxied': '1',
