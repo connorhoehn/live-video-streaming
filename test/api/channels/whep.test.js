@@ -91,7 +91,15 @@ function makeConsumer(kind = 'audio') {
   };
 }
 
-function makeDeps({ hasProducers = true, channelExists = true } = {}) {
+function makeDeps({
+  hasProducers = true,
+  channelExists = true,
+  // Override what transportManager.getProducer returns for the producers
+  // registered in the mock room. 'live' (default) returns an open producer,
+  // 'null' returns null (producer gone), 'closed' returns { closed: true }.
+  // Exercises the `if (!live || live.closed) continue;` guard in whep.js:44.
+  producerState = 'live',
+} = {}) {
   const room = {
     participants: new Map([
       ['p1', {
@@ -103,6 +111,11 @@ function makeDeps({ hasProducers = true, channelExists = true } = {}) {
     ]),
   };
   const tInfo = makeTransportInfo();
+  const getProducer = (producerId) => {
+    if (producerState === 'null') return null;
+    if (producerState === 'closed') return { id: producerId, closed: true };
+    return { id: producerId, closed: false };
+  };
   return {
     channelStore: {
       get: async () => channelExists ? { arn: 'arn:test:channel' } : null,
@@ -117,7 +130,7 @@ function makeDeps({ hasProducers = true, channelExists = true } = {}) {
       canConsume: () => true,
       createConsumer: async (transportId, { producerId }) =>
         makeConsumer(producerId.includes('video') ? 'video' : 'audio'),
-      getProducer: (producerId) => ({ id: producerId, closed: false }),
+      getProducer,
       getTransportForProducer: () => null,
       transports: new Map(),
     },
@@ -172,6 +185,24 @@ async function main() {
 
   await test('409 when no producers available in channel', async () => {
     const h = whepFactory(makeDeps({ hasProducers: false }))[1];
+    const res = makeRes();
+    await h(makeReq(), res);
+    assert.strictEqual(res.statusCode, 409);
+  });
+
+  // findProducerOfKind skips producers when transportManager.getProducer()
+  // returns null (producer was closed mid-flight, still in room map but
+  // mediasoup released it). Test the !live branch of whep.js:44.
+  await test('409 when getProducer returns null for every producer', async () => {
+    const h = whepFactory(makeDeps({ producerState: 'null' }))[1];
+    const res = makeRes();
+    await h(makeReq(), res);
+    assert.strictEqual(res.statusCode, 409);
+  });
+
+  // Test the live.closed branch — producer exists but is in 'closed' state.
+  await test('409 when getProducer returns a closed producer', async () => {
+    const h = whepFactory(makeDeps({ producerState: 'closed' }))[1];
     const res = makeRes();
     await h(makeReq(), res);
     assert.strictEqual(res.statusCode, 409);

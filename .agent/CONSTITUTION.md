@@ -152,9 +152,12 @@ hardening + distributed-core integration.
     every 5s, shows member statuses + 5 metric tiles (owned/orphaned/
     duplicate-claim/locks).
 
-11. **validate-partition.sh** (multi-pod partition canary) (hub#132).
-    ~150–200 LOC. Phase 2 split-brain testing.
-    Pick-this-if: Phase 2 is on deck.
+11. ~~**validate-partition.sh** (multi-pod partition canary) (hub#132).~~
+    SHIPPED (commits cf8d8e4 + b8d8fd1 + c707124, last validated TTR=1s
+    with split-brain prevention green). scripts/validate-partition.sh
+    isolates sfu-0 via iptables, asserts majority partition stays
+    writable, measures TTR vs the 15s budget, and verifies at most one
+    pod owns any channel post-heal. Wired into validate-all.sh.
 
 ## User-facing framing
 

@@ -204,6 +204,9 @@ local_resource(
 
 local_resource('validate-fanout',    cmd='./scripts/validate-fanout.sh',    resource_deps=['sfu'],           auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
 local_resource('validate-abr',       cmd='./scripts/validate-abr.sh',       resource_deps=['sfu', 'wcli'],   auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
+# Split-brain canary — requires ≥3-pod cluster + iptables CAP_NET_ADMIN in
+# the sfu container. Heavy (~30-60s); not part of auto-run.
+local_resource('validate-partition', cmd='./scripts/validate-partition.sh', resource_deps=['sfu', 'wcli'],   auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
 local_resource('validate-recording', cmd='./scripts/validate-recording.sh', resource_deps=['sfu', 'tester'], auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
 # Soak harness — wraps validate-full-lifecycle.sh in an infinite loop. Defaults
 # to break-on-fail; override env vars (MAX_CYCLES, STOP_ON_FAIL) when triggering

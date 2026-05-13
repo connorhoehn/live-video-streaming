@@ -62,10 +62,16 @@ function mockRouter() {
   };
 }
 
-function mockTransportManager() {
+// producerState: 'live' (default) | 'null' | 'closed'.
+// Drives the `live && !live.closed` guard in RecordingManager.js:85,92.
+function mockTransportManager({ producerState = 'live' } = {}) {
   return {
     transports: new Map(),
-    getProducer(producerId) { return { id: producerId, closed: false }; },
+    getProducer(producerId) {
+      if (producerState === 'null') return null;
+      if (producerState === 'closed') return { id: producerId, closed: true };
+      return { id: producerId, closed: false };
+    },
     getTransportForProducer(_producerId) { return null; }
   };
 }
@@ -397,6 +403,74 @@ async function testStartRecordingNoProducers() {
     assert.fail('should throw NO_PRODUCERS error');
   } catch (err) {
     assert.strictEqual(err.code, 'NO_PRODUCERS', 'should throw NO_PRODUCERS error');
+  }
+}
+
+// Room has registered producers but transportManager reports them as
+// closed (mediasoup released them mid-flight). RecordingManager's
+// `live && !live.closed` guard should treat the channel as having no
+// producers and throw NO_PRODUCERS, same as the empty-room case.
+async function testStartRecordingClosedProducers() {
+  const RecordingManager = require('../src/recording/RecordingManager');
+  const outputDir = path.join(__dirname, '../.tmp/test-recordings-4b');
+
+  const router = mockRouter();
+  const transportManager = mockTransportManager({ producerState: 'closed' });
+  const channelStore = mockChannelStore();
+  const roomManager = mockRoomManager();
+  const meshPipeManager = mockMeshPipeManager();
+  const webhookDispatcher = mockWebhookDispatcher();
+
+  const mgr = new RecordingManager({
+    router, transportManager, channelStore, roomManager, meshPipeManager,
+    webhookDispatcher, outputDir
+  });
+
+  const arn = 'arn:test:channel:closed-producers';
+  channelStore.set(arn, { recordingConfiguration: { enabled: true, destination: 'local' } });
+  roomManager.addRoom(arn, [
+    { id: 'video-producer-1', kind: 'video' },
+    { id: 'audio-producer-1', kind: 'audio' },
+  ]);
+
+  try {
+    await mgr.startRecording(arn);
+    assert.fail('should throw NO_PRODUCERS error');
+  } catch (err) {
+    assert.strictEqual(err.code, 'NO_PRODUCERS', 'closed producers should be skipped');
+  }
+}
+
+// Same as above but getProducer returns null (mediasoup released, room
+// map not yet cleaned up). Exercises the `!live` branch.
+async function testStartRecordingNullProducers() {
+  const RecordingManager = require('../src/recording/RecordingManager');
+  const outputDir = path.join(__dirname, '../.tmp/test-recordings-4c');
+
+  const router = mockRouter();
+  const transportManager = mockTransportManager({ producerState: 'null' });
+  const channelStore = mockChannelStore();
+  const roomManager = mockRoomManager();
+  const meshPipeManager = mockMeshPipeManager();
+  const webhookDispatcher = mockWebhookDispatcher();
+
+  const mgr = new RecordingManager({
+    router, transportManager, channelStore, roomManager, meshPipeManager,
+    webhookDispatcher, outputDir
+  });
+
+  const arn = 'arn:test:channel:null-producers';
+  channelStore.set(arn, { recordingConfiguration: { enabled: true, destination: 'local' } });
+  roomManager.addRoom(arn, [
+    { id: 'video-producer-1', kind: 'video' },
+    { id: 'audio-producer-1', kind: 'audio' },
+  ]);
+
+  try {
+    await mgr.startRecording(arn);
+    assert.fail('should throw NO_PRODUCERS error');
+  } catch (err) {
+    assert.strictEqual(err.code, 'NO_PRODUCERS', 'null producers should be skipped');
   }
 }
 
@@ -760,6 +834,8 @@ async function run() {
     ['startRecording with video only', testStartRecordingVideoOnly],
     ['startRecording with audio only', testStartRecordingAudioOnly],
     ['startRecording with no producers (error)', testStartRecordingNoProducers],
+    ['startRecording with closed producers (error)', testStartRecordingClosedProducers],
+    ['startRecording with null producers (error)', testStartRecordingNullProducers],
     ['startRecording when not enabled (null)', testStartRecordingNotEnabled],
     ['startRecording is idempotent', testStartRecordingIdempotent],
     ['stopRecording when not running (null)', testStopRecordingNotRunning],
