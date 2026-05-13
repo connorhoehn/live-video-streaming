@@ -10,6 +10,7 @@ const bearerAuthFactory = require('../../auth/bearerAuth');
 const lifecycle = require('../../cluster/lifecycle');
 const { proxySignalingRequest } = require('../../services/signaling-proxy');
 const flags = require('../../config/flags');
+const clusterMetrics = require('../../observability/cluster-metrics');
 
 /**
  * Find a producer of `kind` for the channel, optionally restricted to a
@@ -78,6 +79,18 @@ module.exports = (deps) => {
       .set('Retry-After', '5')
       .type('application/json')
       .send(JSON.stringify({ error: 'pod draining', retryAfter: 5 }));
+  }
+  let gateAcquired = false;
+  if (deps.admissionGate) {
+    if (!deps.admissionGate.acquire()) {
+      clusterMetrics.incAdmissionGateRejected();
+      log.warn('WHEP rejected — admission gate saturated');
+      return res.status(503)
+        .set('Retry-After', '1')
+        .type('application/json')
+        .send(JSON.stringify({ error: 'admission gate saturated', retryAfter: 1 }));
+    }
+    gateAcquired = true;
   }
   try {
     const arn = decodeURIComponent(req.params.arn);
@@ -278,6 +291,8 @@ module.exports = (deps) => {
     }
     log.error({ err: err.message, stack: err.stack }, 'WHEP failed — 500');
     res.status(500).type('text/plain').send(err.message);
+  } finally {
+    if (gateAcquired) deps.admissionGate.release();
   }
   }];
 };

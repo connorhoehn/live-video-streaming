@@ -125,16 +125,38 @@ const jwtVerifiedTotal = new Counter({
   registers: [register]
 });
 
+// Admission gate (in-flight WHIP/WHEP signaling cap)
+const admissionGateInflight = new Gauge({
+  name: 'lvs_admission_gate_inflight',
+  help: 'Concurrent WHIP/WHEP signaling negotiations currently in flight',
+  registers: [register]
+});
+
+const admissionGateCapacity = new Gauge({
+  name: 'lvs_admission_gate_capacity',
+  help: 'Configured maximum concurrent admission slots',
+  registers: [register]
+});
+
+const admissionGateRejectedTotal = new Counter({
+  name: 'lvs_admission_gate_rejected_total',
+  help: 'Cumulative WHIP/WHEP requests rejected by the admission gate',
+  registers: [register]
+});
+
 // Initialize unlabeled gauges/counters so /metrics shows them as 0 immediately
 // rather than waiting for the first set/inc call. Labeled metrics only appear
 // after their first labels() call, which is the prom-client convention.
 clusterSize.set(0);
 ownedLocally.set(0);
 lockHeldLocally.set(0);
+admissionGateInflight.set(0);
+admissionGateCapacity.set(0);
 // Counters start at 0 by definition once registered; touch them so they
 // appear in /metrics output without needing a first inc().
 orphanedTotal.inc(0);
 duplicateClaimTotal.inc(0);
+admissionGateRejectedTotal.inc(0);
 
 module.exports = {
   // Metric objects (exposed for tests and advanced wiring; prefer setters below).
@@ -147,6 +169,9 @@ module.exports = {
   electionLeader,
   jwtSignedTotal,
   jwtVerifiedTotal,
+  admissionGateInflight,
+  admissionGateCapacity,
+  admissionGateRejectedTotal,
   // Setter helpers — preferred call surface for migration-phase wiring.
   setClusterSize: (n) => clusterSize.set(n),
   setMemberStatus: (node, status) => clusterMemberStatus.labels(node).set(status),
@@ -157,6 +182,9 @@ module.exports = {
   setElectionLeader: (group, isLeader) => electionLeader.labels(group).set(isLeader ? 1 : 0),
   incJwtSigned: (alg) => jwtSignedTotal.labels(alg).inc(),
   incJwtVerified: (alg, result) => jwtVerifiedTotal.labels(alg, result).inc(),
+  setAdmissionGateInflight: (n) => admissionGateInflight.set(n),
+  setAdmissionGateCapacity: (n) => admissionGateCapacity.set(n),
+  incAdmissionGateRejected: () => admissionGateRejectedTotal.inc(),
   // Re-export the shared register so callers can reach it without a second import.
   register
 };

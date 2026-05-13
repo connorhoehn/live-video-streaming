@@ -27,6 +27,7 @@ const QoeCollector = require('./services/qoeCollector');
 const WebhookDispatcher = require('./services/webhookDispatcher');
 const StreamHealthMonitor = require('./services/streamHealthMonitor');
 const ClusterEventStream = require('./services/clusterEventStream');
+const { AdmissionGate } = require('distributed-core');
 
 // Recording & media pipeline
 const RecordingManager = require('./recording/RecordingManager');
@@ -353,6 +354,13 @@ class Application {
 
     // QoE collector — polls mediasoup stats per-stream
     this.dependencies.qoeCollector = new QoeCollector({ nodeId: this.config.nodeId });
+
+    // Admission gate — caps in-flight WHIP/WHEP signaling negotiations so a
+    // burst of session setups can't saturate the event loop. Sessions
+    // themselves are bounded separately by QuotaEnforcer; this only gates
+    // the HTTP handshake phase.
+    const admissionCapacity = parseInt(process.env.ADMISSION_GATE_CAPACITY, 10) || 100;
+    this.dependencies.admissionGate = new AdmissionGate({ maxConcurrent: admissionCapacity });
 
     // Webhook dispatcher — delivers stream lifecycle events
     const redisMeshForWebhooks = this.useDistributedCore
@@ -783,6 +791,11 @@ class Application {
    * Replaces startStatsReporting + registerWithCluster.
    */
   startMetricsPublishing() {
+    const clusterMetrics = require('./observability/cluster-metrics');
+    if (this.dependencies.admissionGate) {
+      const stats = this.dependencies.admissionGate.getStats();
+      clusterMetrics.setAdmissionGateCapacity(stats.maxConcurrent);
+    }
     setInterval(() => {
       try {
         // Compute current metrics (also updates MetricsRegistry gauges via bridge)
@@ -791,6 +804,11 @@ class Application {
 
         // Publish load to cluster so other nodes can make placement decisions
         this.dependencies.clusterAdapter.publishLoad(load);
+
+        if (this.dependencies.admissionGate) {
+          const stats = this.dependencies.admissionGate.getStats();
+          clusterMetrics.setAdmissionGateInflight(stats.inFlight);
+        }
       } catch (error) {
         log.error({ err: error.message }, 'failed to publish metrics');
       }

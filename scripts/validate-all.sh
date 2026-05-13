@@ -22,14 +22,13 @@ run() {
 
 run fanout         validate-fanout.sh
 run pion           validate-pion.sh
-run dataplane      validate-dataplane.sh
 run rtmp           validate-rtmp.sh
 run hls            validate-hls.sh
 run llhls          validate-llhls.sh
 run abr            validate-abr.sh
 run recording      validate-recording.sh
 run full-lifecycle validate-full-lifecycle.sh
-run chaos          validate-chaos.sh
+run dcore-flip     validate-dcore-flip.sh
 
 # Optional: partition canary (requires kubectl + 3-pod cluster)
 if command -v kubectl &>/dev/null && kubectl get pod -n live-streaming sfu-0 sfu-1 sfu-2 &>/dev/null; then

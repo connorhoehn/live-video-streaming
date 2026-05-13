@@ -16,6 +16,7 @@ const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const adminAuth = require('../../auth/adminAuth');
 const metrics = require('../../observability/metrics');
+const clusterMetrics = require('../../observability/cluster-metrics');
 const { checkStreamQuota, checkViewerQuota } = require('../../middleware/quotaMiddleware');
 const { whipRateLimit, whepRateLimit } = require('../../middleware/rateLimit');
 
@@ -42,6 +43,18 @@ function makeWhipHandler(deps) {
   const whipPost = async (req, res) => {
     const whipStart = Date.now();
     let whipOutcome = 'fail';
+    let gateAcquired = false;
+    if (deps.admissionGate) {
+      if (!deps.admissionGate.acquire()) {
+        clusterMetrics.incAdmissionGateRejected();
+        metrics.observeWhip('rejected', 0);
+        return res.status(503)
+          .set('Retry-After', '1')
+          .type('application/json')
+          .send(JSON.stringify({ error: 'admission gate saturated', retryAfter: 1 }));
+      }
+      gateAcquired = true;
+    }
     try {
       const arn = decodeURIComponent(req.params.arn);
       const sdp = req.body;
@@ -162,6 +175,7 @@ function makeWhipHandler(deps) {
       log.error({ err: err.message }, 'WHIP failed');
       res.status(500).type('text/plain').send(err.message);
     } finally {
+      if (gateAcquired) deps.admissionGate.release();
       metrics.observeWhip(whipOutcome, (Date.now() - whipStart) / 1000);
     }
   };
