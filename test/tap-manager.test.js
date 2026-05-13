@@ -31,11 +31,14 @@ async function runTest(name, fn) {
 
 // Mock mediasoup router/transport/consumer
 class MockTransport extends EventEmitter {
-  constructor(id, listenInfo) {
+  constructor(id, listenInfo, localPort) {
     super();
     this.id = id;
     this.closed = false;
     this._listenInfo = listenInfo;
+    // Mirror mediasoup PlainTransport.tuple — the actual UDP listen port
+    // that producers fill in once `createPlainTransport` allocates one.
+    this.tuple = { localPort: localPort || 0, protocol: 'udp' };
     this._connectedIp = null;
     this._connectedPort = null;
   }
@@ -44,34 +47,45 @@ class MockTransport extends EventEmitter {
     this._connectedPort = port;
   }
   async consume({ producerId, rtpCapabilities, paused }) {
-    return new MockConsumer(`consumer_${producerId}`, 'audio', producerId);
+    const kind = producerId.includes('video') ? 'video' : 'audio';
+    return new MockConsumer(`consumer_${producerId}`, kind, producerId, !!paused);
   }
   close() { this.closed = true; }
 }
 
 class MockConsumer extends EventEmitter {
-  constructor(id, kind, producerId) {
+  constructor(id, kind, producerId, paused = false) {
     super();
     this.id = id;
     this.kind = kind;
     this.producerId = producerId;
+    this.paused = paused;
+    this.resumed = false;
     this.rtpParameters = {
-      codecs: [{ payloadType: 111, mimeType: 'audio/opus', clockRate: 48000 }]
+      codecs: [{ payloadType: kind === 'video' ? 96 : 111, mimeType: `${kind}/opus`, clockRate: kind === 'video' ? 90000 : 48000 }]
     };
+    // Match real producer codec mimeTypes
+    if (kind === 'video') this.rtpParameters.codecs[0].mimeType = 'video/VP8';
+    if (kind === 'audio') this.rtpParameters.codecs[0].mimeType = 'audio/opus';
     this.closed = false;
   }
+  async resume() { this.paused = false; this.resumed = true; }
   close() { this.closed = true; }
 }
 
 class MockRouter {
   constructor() {
     this._transportIdSeq = 0;
+    // Random-but-deterministic-ish local ports for the test mock so the
+    // WHIP path can find tuple.localPort the same way mediasoup exposes it.
+    this._portSeq = 40000;
     this.rtpCapabilities = { codecs: [], headerExtensions: [] };
   }
   async createPlainTransport({ listenInfo, rtcpMux, comedia }) {
     this._transportIdSeq += 1;
     const id = `plain_${this._transportIdSeq}`;
-    return new MockTransport(id, listenInfo);
+    this._portSeq += 1;
+    return new MockTransport(id, listenInfo, this._portSeq);
   }
 }
 
@@ -272,7 +286,8 @@ async function testCreateWhipTap() {
       participants: new Map([
         ['part1', {
           producers: new Map([
-            ['prod_audio', { id: 'prod_audio', kind: 'audio' }]
+            ['prod_audio', { id: 'prod_audio', kind: 'audio' }],
+            ['prod_video', { id: 'prod_video', kind: 'video' }],
           ])
         }]
       ])
@@ -281,25 +296,162 @@ async function testCreateWhipTap() {
   const meshPipeManager = mockMeshPipeManager([]);
   const redisMesh = mockRedisMesh();
 
+  // Capture the offer SDP the manager sends + assert offer shape.
+  let capturedOffer = null;
+  let capturedBearer = null;
+  const whipPost = async (url, sdp, bearer) => {
+    capturedOffer = sdp;
+    capturedBearer = bearer;
+    // Synthesize an SDP answer with two m-lines (audio then video) at known
+    // remote ip:ports. The manager should connect each transport accordingly.
+    const answer = [
+      'v=0',
+      'o=- 1 0 IN IP4 198.51.100.1',
+      's=remote-whip',
+      'c=IN IP4 198.51.100.1',
+      't=0 0',
+      'm=audio 50001 RTP/AVP 111',
+      'a=rtpmap:111 OPUS/48000/2',
+      'a=recvonly',
+      'm=video 50002 RTP/AVP 96',
+      'a=rtpmap:96 VP8/90000',
+      'a=recvonly',
+      '',
+    ].join('\r\n');
+    return { answerSdp: answer, locationUrl: `${url}/sess-abc123` };
+  };
+
+  let deletedLocation = null;
+  let deletedBearer = null;
+  const whipDelete = async (locationUrl, bearer) => {
+    deletedLocation = locationUrl;
+    deletedBearer = bearer;
+    return true;
+  };
+
   const mgr = new TapManager({
-    router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh
+    router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh,
+    whipPost, whipDelete,
   });
 
-  // WHIP tap currently delegates to RTP tap with URL parsed for host:port
   const tap = await mgr.createTap({
     arn: 'arn:whip',
-    kinds: ['audio'],
+    kinds: ['audio', 'video'],
     destination: { type: 'whip', url: 'https://whip.example:7890/ingest', bearer: 'secret' }
   });
 
   assert.strictEqual(tap.destination.type, 'whip');
   const session = mgr.taps.get(tap.tapId);
-  assert.ok(session.transports.length > 0, 'should have transport');
+  assert.strictEqual(session.transports.length, 2, 'should have audio + video transports');
+  assert.strictEqual(session.whipLocation, 'https://whip.example:7890/ingest/sess-abc123');
 
-  // WHIP v1 implementation extracts host from URL and defaults port to 5004 or parses from URL
-  const t = session.transports[0];
-  assert.strictEqual(t._connectedIp, 'whip.example');
-  assert.strictEqual(t._connectedPort, 7890);
+  // Offer shape: sendonly, codec-correct, advertises our local ports.
+  assert.ok(capturedOffer.includes('a=sendonly'), 'offer should be sendonly');
+  assert.ok(capturedOffer.includes('m=audio'), 'offer should have audio m-line');
+  assert.ok(capturedOffer.includes('m=video'), 'offer should have video m-line');
+  assert.ok(capturedOffer.match(/m=audio (\d+)/)[1] !== '0', 'audio m-line port must be non-zero');
+  assert.strictEqual(capturedBearer, 'secret', 'bearer should be forwarded');
+
+  // Transports connected to the remote ip:port from the SDP answer.
+  const [audioT, videoT] = session.transports;
+  assert.strictEqual(audioT._connectedIp, '198.51.100.1');
+  assert.strictEqual(audioT._connectedPort, 50001);
+  assert.strictEqual(videoT._connectedIp, '198.51.100.1');
+  assert.strictEqual(videoT._connectedPort, 50002);
+
+  // Consumers were resumed (started paused, resumed after connect).
+  for (const c of session.consumers) {
+    assert.strictEqual(c.paused, false, 'consumer should be resumed');
+    assert.strictEqual(c.resumed, true, 'consumer.resume() should have been called');
+  }
+
+  // Teardown — manager should DELETE the resource at the Location URL.
+  await mgr.deleteTap(tap.tapId);
+  assert.strictEqual(deletedLocation, 'https://whip.example:7890/ingest/sess-abc123');
+  assert.strictEqual(deletedBearer, 'secret');
+}
+
+async function testCreateWhipTapAnswerWithoutLocation() {
+  delete require.cache[require.resolve('../src/taps/TapManager')];
+  const TapManager = require('../src/taps/TapManager');
+
+  const router = new MockRouter();
+  const transportManager = mockTransportManager();
+  const channelStore = mockChannelStore();
+  const roomManager = mockRoomManager({
+    'arn:whip2': {
+      participants: new Map([
+        ['part1', { producers: new Map([['prod_audio', { id: 'prod_audio', kind: 'audio' }]]) }]
+      ])
+    }
+  });
+  const meshPipeManager = mockMeshPipeManager([]);
+  const redisMesh = mockRedisMesh();
+
+  let deleteCalled = false;
+  const whipPost = async () => ({
+    answerSdp: [
+      'v=0', 'o=- 1 0 IN IP4 10.0.0.1', 's=x', 'c=IN IP4 10.0.0.1', 't=0 0',
+      'm=audio 40404 RTP/AVP 111', 'a=rtpmap:111 OPUS/48000/2', 'a=recvonly', ''
+    ].join('\r\n'),
+    locationUrl: null,
+  });
+  const whipDelete = async () => { deleteCalled = true; return true; };
+
+  const mgr = new TapManager({
+    router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh,
+    whipPost, whipDelete,
+  });
+
+  const tap = await mgr.createTap({
+    arn: 'arn:whip2',
+    kinds: ['audio'],
+    destination: { type: 'whip', url: 'http://whip.test/ingest' }
+  });
+  const session = mgr.taps.get(tap.tapId);
+  assert.strictEqual(session.whipLocation, null, 'no Location → no resource URL');
+  assert.strictEqual(session.transports[0]._connectedIp, '10.0.0.1');
+
+  await mgr.deleteTap(tap.tapId);
+  assert.strictEqual(deleteCalled, false, 'WHIP DELETE should not fire when location is null');
+}
+
+async function testCreateWhipTapErrorResponse() {
+  delete require.cache[require.resolve('../src/taps/TapManager')];
+  const TapManager = require('../src/taps/TapManager');
+
+  const router = new MockRouter();
+  const transportManager = mockTransportManager();
+  const channelStore = mockChannelStore();
+  const roomManager = mockRoomManager({
+    'arn:whip3': {
+      participants: new Map([
+        ['part1', { producers: new Map([['prod_audio', { id: 'prod_audio', kind: 'audio' }]]) }]
+      ])
+    }
+  });
+  const meshPipeManager = mockMeshPipeManager([]);
+  const redisMesh = mockRedisMesh();
+
+  const whipPost = async () => { throw new Error('WHIP endpoint returned 401: unauthorized'); };
+
+  const mgr = new TapManager({
+    router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh,
+    whipPost,
+  });
+
+  let err;
+  try {
+    await mgr.createTap({
+      arn: 'arn:whip3', kinds: ['audio'],
+      destination: { type: 'whip', url: 'http://whip.test/ingest' }
+    });
+  } catch (e) { err = e; }
+  assert.ok(err, 'should reject when WHIP POST fails');
+  assert.ok(err.message.includes('401'), 'should surface upstream status');
+  assert.strictEqual(mgr.taps.size, 0, 'no tap should remain on failure');
+  // Verify the transport we allocated was cleaned up
+  assert.strictEqual(transportManager.transports.size, 0, 'transport should be released');
 }
 
 async function testDeleteTapCleanup() {
@@ -549,6 +701,8 @@ async function main() {
   results.push(await runTest('createTap RTP destination', testCreateRtpTap));
   results.push(await runTest('createTap webhook-PCM destination', testCreateWebhookPcmTap));
   results.push(await runTest('createTap WHIP destination', testCreateWhipTap));
+  results.push(await runTest('createTap WHIP answer without Location', testCreateWhipTapAnswerWithoutLocation));
+  results.push(await runTest('createTap WHIP endpoint rejects offer', testCreateWhipTapErrorResponse));
   results.push(await runTest('deleteTap cleanup (transports, consumers, ffmpeg)', testDeleteTapCleanup));
   results.push(await runTest('listTaps filtering by arn', testListTaps));
   results.push(await runTest('NO_PRODUCERS error when channel empty', testNoProducersError));

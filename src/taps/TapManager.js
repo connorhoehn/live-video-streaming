@@ -20,6 +20,7 @@ const { spawn } = require('child_process');
 const http = require('http');
 const https = require('https');
 const { URL } = require('url');
+const sdpTransform = require('sdp-transform');
 
 const FFMPEG = process.env.FFMPEG_BIN || '/usr/local/bin/ffmpeg';
 const ANNOUNCED_IP = process.env.MESH_ANNOUNCED_IP || '127.0.0.1';
@@ -108,8 +109,117 @@ function postBinary(url, body, headers) {
   });
 }
 
+/**
+ * Build an SDP offer for outbound WHIP — `a=sendonly` m-lines, one per
+ * consumer, advertising our local UDP listen port + the producer's codec.
+ *
+ * The receiving WHIP endpoint will answer with its own ip:port + `a=recvonly`;
+ * we then connect each PlainTransport to those.
+ */
+function buildWhipOfferSdp({ consumers, ports, announceIp }) {
+  const lines = [
+    'v=0',
+    `o=- ${Date.now()} 0 IN IP4 ${announceIp}`,
+    's=lvs-tap-whip',
+    `c=IN IP4 ${announceIp}`,
+    't=0 0',
+  ];
+  for (let i = 0; i < consumers.length; i++) {
+    const c = consumers[i];
+    const codec = c.rtpParameters.codecs[0];
+    const pt = codec.payloadType;
+    lines.push(`m=${c.kind} ${ports[i]} RTP/AVP ${pt}`);
+    lines.push(`a=rtpmap:${pt} ${codecToSdpRtpmap(codec)}`);
+    if (codec.parameters) {
+      const fmtp = Object.entries(codec.parameters)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(';');
+      if (fmtp) lines.push(`a=fmtp:${pt} ${fmtp}`);
+    }
+    lines.push('a=sendonly');
+  }
+  return lines.join('\r\n') + '\r\n';
+}
+
+/**
+ * Default WHIP offer/answer client. POSTs an SDP offer to the WHIP URL,
+ * returns the SDP answer body + resolved Location URL (per RFC 9725 the
+ * 201 Created carries the resource URL used for DELETE on teardown).
+ *
+ * Tests inject an alternate implementation via TapManager({ whipPost: ... }).
+ */
+function defaultWhipPost(url, offerSdp, bearer) {
+  return new Promise((resolve, reject) => {
+    let u;
+    try { u = new URL(url); } catch (err) { return reject(err); }
+    const lib = u.protocol === 'https:' ? https : http;
+    const headers = {
+      'Content-Type': 'application/sdp',
+      'Accept': 'application/sdp',
+      'Content-Length': Buffer.byteLength(offerSdp),
+    };
+    if (bearer) headers['Authorization'] = `Bearer ${bearer}`;
+    const req = lib.request({
+      method: 'POST',
+      hostname: u.hostname,
+      port: u.port || (u.protocol === 'https:' ? 443 : 80),
+      path: u.pathname + (u.search || ''),
+      headers,
+      timeout: 8000,
+    }, (res) => {
+      let body = '';
+      res.on('data', chunk => { body += chunk; });
+      res.on('end', () => {
+        if (res.statusCode !== 201) {
+          return reject(new Error(`WHIP endpoint returned ${res.statusCode}: ${body.slice(0, 200)}`));
+        }
+        let locationUrl = res.headers && res.headers.location;
+        if (locationUrl && !/^https?:/i.test(locationUrl)) {
+          try { locationUrl = new URL(locationUrl, url).toString(); } catch (_) { /* keep raw */ }
+        }
+        resolve({ answerSdp: body, locationUrl: locationUrl || null });
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('WHIP request timed out')));
+    req.on('error', reject);
+    req.write(offerSdp);
+    req.end();
+  });
+}
+
+function defaultWhipDelete(locationUrl, bearer) {
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(locationUrl); } catch (_) { return resolve(false); }
+    const lib = u.protocol === 'https:' ? https : http;
+    const headers = {};
+    if (bearer) headers['Authorization'] = `Bearer ${bearer}`;
+    const req = lib.request({
+      method: 'DELETE',
+      hostname: u.hostname,
+      port: u.port || (u.protocol === 'https:' ? 443 : 80),
+      path: u.pathname + (u.search || ''),
+      headers,
+      timeout: 4000,
+    }, (res) => {
+      res.on('data', () => {});
+      res.on('end', () => resolve(res.statusCode >= 200 && res.statusCode < 300));
+    });
+    req.on('timeout', () => { try { req.destroy(); } catch (_) {} resolve(false); });
+    req.on('error', () => resolve(false));
+    req.end();
+  });
+}
+
 class TapManager {
-  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh, defaultPcmSampleRate = 16000 }) {
+  constructor({
+    router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh,
+    defaultPcmSampleRate = 16000,
+    // Injectable WHIP transport for tests. `whipPost(url, sdp, bearer)` returns
+    // `{ answerSdp, locationUrl }`; `whipDelete(url, bearer)` returns boolean.
+    whipPost = defaultWhipPost,
+    whipDelete = defaultWhipDelete,
+  }) {
     this.router = router;
     this.transportManager = transportManager;
     this.channelStore = channelStore;
@@ -117,8 +227,10 @@ class TapManager {
     this.meshPipeManager = meshPipeManager;
     this.redisMesh = redisMesh;
     this.defaultPcmSampleRate = defaultPcmSampleRate;
+    this._whipPost = whipPost;
+    this._whipDelete = whipDelete;
     // tapId -> { tapId, arn, kinds, destination, transcode, createdAt,
-    //            transports, consumers, ffmpegProc?, sdpPath? }
+    //            transports, consumers, ffmpegProc?, sdpPath?, whipLocation? }
     this.taps = new Map();
   }
 
@@ -298,23 +410,100 @@ class TapManager {
   }
 
   async _createWhipTap({ tapId, arn, kinds, destination }) {
-    // v1: passthrough WHIP push. We build an SDP offer matching our consumers'
-    // codecs and POST it to destination.url. The endpoint answers with SDP; we
-    // just connect a PlainTransport to the answered host:port.
-    // For v1 simplicity, we do RTP-only forwarding: same as `rtp` but driven by
-    // an outbound WHIP handshake that yields the host:port. If the remote can't
-    // be parsed, we fall back to behaving like a regular RTP tap with the URL
-    // host as target.
+    // RFC 9725 outbound WHIP push.
+    //
+    // Flow:
+    //   1. Pick a free local UDP port per kind, create a PlainTransport (no
+    //      connect yet — we don't know the remote ip:port).
+    //   2. Consume the producer paused so we learn the negotiated rtpParameters
+    //      (PT, clockRate, fmtp) without RTP yet flowing.
+    //   3. Build an SDP offer with `a=sendonly` m-lines advertising our local
+    //      port + codec; POST to the WHIP URL.
+    //   4. Parse the 201 SDP answer; for each m-line, connect the matching
+    //      PlainTransport to the answer's `c=`/`m=` ip:port.
+    //   5. Resume each consumer — RTP starts flowing.
+    //   6. Stash the Location URL so deleteTap() can DELETE the WHIP resource.
     if (!destination.url) throw new Error('destination.url required');
-    const u = new URL(destination.url);
-    const host = u.hostname;
-    // No standard WHIP port discovery in v1 — caller supplies port via URL or
-    // we default to 5004 (common RTP port). Real WHIP negotiation is a TODO.
-    const port = Number(u.port) || 5004;
-    return this._createRtpTap({
-      tapId, arn, kinds,
-      destination: { type: 'rtp', target: `${host}:${port}` }
-    });
+
+    const producers = findProducersForChannel(this, arn, kinds);
+    const transports = [];
+    const consumers = [];
+    const localPorts = [];
+    const orderedKinds = [];
+
+    try {
+      for (const kind of kinds) {
+        const producerId = producers[kind];
+        if (!producerId) continue;
+        const t = await this.router.createPlainTransport({
+          listenInfo: { protocol: 'udp', ip: '0.0.0.0', announcedAddress: ANNOUNCED_IP },
+          rtcpMux: true,
+          comedia: false,
+        });
+        const c = await t.consume({
+          producerId,
+          rtpCapabilities: this.router.rtpCapabilities,
+          paused: true,
+        });
+        this.transportManager.transports.set(t.id, {
+          transport: t, type: 'plain-tap', createdAt: new Date(), roomId: arn, tapId,
+        });
+        transports.push(t);
+        consumers.push(c);
+        // mediasoup exposes the actual listening port on transport.tuple.localPort
+        // (RTCP shares it under rtcpMux:true). Fall back to listenInfo if the
+        // mock under test didn't populate tuple.
+        const localPort =
+          (t.tuple && t.tuple.localPort) ||
+          (t._listenInfo && t._listenInfo.port) ||
+          0;
+        if (!localPort) {
+          throw new Error('PlainTransport did not expose a local UDP port');
+        }
+        localPorts.push(localPort);
+        orderedKinds.push(kind);
+      }
+
+      if (consumers.length === 0) {
+        const e = new Error('no producers in channel for requested kinds');
+        e.code = 'NO_PRODUCERS';
+        throw e;
+      }
+
+      const offerSdp = buildWhipOfferSdp({ consumers, ports: localPorts, announceIp: ANNOUNCED_IP });
+      const { answerSdp, locationUrl } = await this._whipPost(destination.url, offerSdp, destination.bearer);
+
+      const parsed = sdpTransform.parse(answerSdp);
+      const globalConn = parsed && parsed.connection && parsed.connection.ip;
+      const media = (parsed && parsed.media) || [];
+      if (media.length < consumers.length) {
+        throw new Error(`WHIP answer has ${media.length} m-line(s), expected ${consumers.length}`);
+      }
+      for (let i = 0; i < consumers.length; i++) {
+        const m = media[i];
+        const remoteIp = (m.connection && m.connection.ip) || globalConn;
+        const remotePort = m.port;
+        if (!remoteIp || !remotePort) {
+          throw new Error(`WHIP answer m-line ${i} (${orderedKinds[i]}) missing ip/port`);
+        }
+        await transports[i].connect({ ip: remoteIp, port: remotePort });
+      }
+      for (const c of consumers) {
+        try { await c.resume(); } catch (err) {
+          log.warn({ tapId, err: err.message }, 'consumer resume failed');
+        }
+      }
+
+      log.info({ tapId, arn, kinds: orderedKinds, location: locationUrl }, 'WHIP tap negotiated');
+      return { transports, consumers, whipLocation: locationUrl };
+    } catch (err) {
+      for (const c of consumers) { try { c.close(); } catch (_) {} }
+      for (const t of transports) {
+        try { this.transportManager.transports.delete(t.id); } catch (_) {}
+        try { t.close(); } catch (_) {}
+      }
+      throw err;
+    }
   }
 
   async deleteTap(tapId) {
@@ -330,6 +519,16 @@ class TapManager {
       try { t.close(); } catch (_) {}
     }
     if (s.sdpPath) { try { fs.unlinkSync(s.sdpPath); } catch (_) {} }
+    // RFC 9725: notify the WHIP endpoint of teardown via DELETE on the
+    // resource Location. Best-effort — failures don't block local cleanup.
+    if (s.whipLocation && this._whipDelete) {
+      try {
+        const ok = await this._whipDelete(s.whipLocation, s.destination && s.destination.bearer);
+        log.info({ tapId, location: s.whipLocation, ok }, 'WHIP resource DELETE');
+      } catch (err) {
+        log.warn({ tapId, err: err.message }, 'WHIP resource DELETE failed');
+      }
+    }
     await this._unpersist(tapId);
     log.info({ tapId }, 'tap deleted');
     return true;
