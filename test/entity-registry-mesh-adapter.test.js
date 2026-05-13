@@ -26,7 +26,7 @@ async function runTests() {
     // We duck-type just the properties the adapter accesses.
     const fakeAdapter = {
       nodeId: 'sfu-test',
-      _started: true,
+      started: true,
       pipeScope: cluster.scope('pipes'),
       producerScope: cluster.scope('pipeproducers'),
       streamScope: cluster.scope('streams'),
@@ -44,9 +44,9 @@ async function runTests() {
     // ─── Test 1: connected property ────────────────────────────────
     console.log('\n--- connected property ---');
     assert.strictEqual(adapter.connected, true);
-    fakeAdapter._started = false;
+    fakeAdapter.started = false;
     assert.strictEqual(adapter.connected, false);
-    fakeAdapter._started = true;
+    fakeAdapter.started = true;
     console.log('[PASS] connected reflects cluster started state');
 
     // ─── Test 2: storePipeTransport + getPipeTransport ─────────────

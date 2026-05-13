@@ -39,17 +39,17 @@ class SingletonManager {
 
   async start() {
     if (this._started) return;
-    if (!this.deps.clusterAdapter || !this.deps.clusterAdapter._started) {
+    if (!this.deps.clusterAdapter || !this.deps.clusterAdapter.started) {
       log.warn('clusterAdapter not started, singletons disabled');
       return;
     }
 
-    const cluster = this.deps.clusterAdapter._cluster;
-    if (!cluster || !cluster.lock) {
+    if (!this.deps.clusterAdapter.lock) {
       log.warn('cluster.lock unavailable, singletons disabled');
       return;
     }
 
+    const cluster = this.deps.clusterAdapter.cluster;
     const nodeId = this.deps.clusterAdapter.nodeId;
 
     // Singleton: recording-gc (recording retention worker)
@@ -190,8 +190,8 @@ class SingletonManager {
   }
 
   _updateGauge(group, value) {
-    if (!this.deps.clusterAdapter || !this.deps.clusterAdapter._cluster) return;
-    const metrics = this.deps.clusterAdapter._cluster.metrics;
+    if (!this.deps.clusterAdapter || !this.deps.clusterAdapter.cluster) return;
+    const metrics = this.deps.clusterAdapter.cluster.metrics;
     if (metrics && metrics.gauge) {
       metrics.gauge('lvs_singleton_leader', { group }).set(value);
     }

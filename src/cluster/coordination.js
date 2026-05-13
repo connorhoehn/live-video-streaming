@@ -51,7 +51,7 @@ function buildCoordination(deps) {
 
   async function getMembers() {
     // Prefer ClusterAdapter (distributed-core) when available
-    if (deps._clusterAdapter && deps._clusterAdapter._started) {
+    if (deps._clusterAdapter && deps._clusterAdapter.started) {
       return deps._clusterAdapter.getAliveNodes();
     }
     if (!deps.redisMesh || !deps.redisMesh.connected) return [];
@@ -171,57 +171,39 @@ function buildCoordination(deps) {
   //   if (!handle) throw { code: 'CONFLICT', message: '...' };
   //   try { ... } finally { await coordination.lock.release(handle); }
 
+  function resolveLock(op) {
+    if (!deps._clusterAdapter || !deps._clusterAdapter.started) {
+      throw new NotWiredError(op, '_clusterAdapter');
+    }
+    const adapterLock = deps._clusterAdapter.lock;
+    if (!adapterLock) {
+      throw new NotWiredError(op, 'cluster.lock');
+    }
+    return adapterLock;
+  }
+
   const lock = {
     async acquire(lockId, options) {
-      if (!deps._clusterAdapter || !deps._clusterAdapter._started) {
-        throw new NotWiredError('lock.acquire', '_clusterAdapter');
-      }
-      const cluster = deps._clusterAdapter._cluster;
-      if (!cluster || !cluster.lock) {
-        throw new NotWiredError('lock.acquire', 'cluster.lock');
-      }
-      return cluster.lock.acquire(lockId, options);
+      return resolveLock('lock.acquire').acquire(lockId, options);
     },
 
     async tryAcquire(lockId, options) {
-      if (!deps._clusterAdapter || !deps._clusterAdapter._started) {
-        throw new NotWiredError('lock.tryAcquire', '_clusterAdapter');
-      }
-      const cluster = deps._clusterAdapter._cluster;
-      if (!cluster || !cluster.lock) {
-        throw new NotWiredError('lock.tryAcquire', 'cluster.lock');
-      }
-      return cluster.lock.tryAcquire(lockId, options);
+      return resolveLock('lock.tryAcquire').tryAcquire(lockId, options);
     },
 
     async release(handle) {
-      if (!deps._clusterAdapter || !deps._clusterAdapter._started) {
-        throw new NotWiredError('lock.release', '_clusterAdapter');
-      }
-      const cluster = deps._clusterAdapter._cluster;
-      if (!cluster || !cluster.lock) {
-        throw new NotWiredError('lock.release', 'cluster.lock');
-      }
-      return cluster.lock.release(handle);
+      return resolveLock('lock.release').release(handle);
     },
 
     async extend(handle, additionalMs) {
-      if (!deps._clusterAdapter || !deps._clusterAdapter._started) {
-        throw new NotWiredError('lock.extend', '_clusterAdapter');
-      }
-      const cluster = deps._clusterAdapter._cluster;
-      if (!cluster || !cluster.lock) {
-        throw new NotWiredError('lock.extend', 'cluster.lock');
-      }
-      return cluster.lock.extend(handle, additionalMs);
+      return resolveLock('lock.extend').extend(handle, additionalMs);
     },
 
     isAvailable() {
       return Boolean(
         deps._clusterAdapter &&
-        deps._clusterAdapter._started &&
-        deps._clusterAdapter._cluster &&
-        deps._clusterAdapter._cluster.lock
+        deps._clusterAdapter.started &&
+        deps._clusterAdapter.lock
       );
     }
   };

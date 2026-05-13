@@ -114,7 +114,7 @@ async function run() {
   const c6 = buildCoordination({
     redisMesh: mockRedisMesh(redisNodes),
     _clusterAdapter: {
-      _started: true,
+      started: true,
       getAliveNodes: async () => adapterNodes
     }
   });
@@ -126,7 +126,7 @@ async function run() {
   const c7 = buildCoordination({
     redisMesh: mockRedisMesh(redisNodes),
     _clusterAdapter: {
-      _started: false,
+      started: false,
       getAliveNodes: async () => { throw new Error('should not be called'); }
     }
   });
@@ -168,7 +168,7 @@ async function run() {
 
   console.log('  Lock – isAvailable returns false when adapter not started');
   const c9 = buildCoordination({
-    _clusterAdapter: { _started: false }
+    _clusterAdapter: { started: false }
   });
   assert.strictEqual(c9.lock.isAvailable(), false);
 
@@ -181,8 +181,8 @@ async function run() {
   };
   const c10 = buildCoordination({
     _clusterAdapter: {
-      _started: true,
-      _cluster: { lock: mockLock }
+      started: true,
+      lock: mockLock
     }
   });
   assert.strictEqual(c10.lock.isAvailable(), true);
@@ -217,8 +217,8 @@ async function run() {
   };
   const c11 = buildCoordination({
     _clusterAdapter: {
-      _started: true,
-      _cluster: { lock: trackedLock }
+      started: true,
+      lock: trackedLock
     }
   });
   const h1 = await c11.lock.acquire('res:a', { ttlMs: 1000 });

@@ -17,6 +17,7 @@
  *     remotes.
  */
 const { makeHttpRequest } = require('../utils/http');
+const { withOperationTimeout, OperationTimeoutError } = require('distributed-core');
 const log = require('../log').child({ subsystem: 'mesh-pipe' });
 
 const SCAN_INTERVAL_MS = 3000;
@@ -171,9 +172,11 @@ class MeshPipeManager {
         })
     );
 
-    const overall = Promise.allSettled(requests);
-    const timeout = new Promise(resolve => setTimeout(resolve, 2000));
-    await Promise.race([overall, timeout]);
+    try {
+      await withOperationTimeout(() => Promise.allSettled(requests), 2000);
+    } catch (err) {
+      if (!(err instanceof OperationTimeoutError)) throw err;
+    }
     log.info({ count: targets.length }, 'broadcastShutdown notified peers');
   }
 

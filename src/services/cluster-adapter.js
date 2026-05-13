@@ -239,10 +239,12 @@ class ClusterAdapter {
 
   // --- Accessors ---
 
+  get started() { return this._started; }
   get cluster() { return this._cluster; }
   get router() { return this._cluster?.router; }
   get pubsub() { return this._cluster?.pubsub; }
   get registry() { return this._cluster?.registry; }
+  get lock() { return this._cluster?.lock || null; }
   get metrics() { return this.metricsRegistry; }
 
   /** Scoped proxy for room resources (entity IDs prefixed `rooms:`) */

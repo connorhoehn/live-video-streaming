@@ -22,7 +22,7 @@ class EntityRegistryMeshAdapter {
 
   /** Always true when the cluster is started. */
   get connected() {
-    return this.clusterAdapter._started;
+    return this.clusterAdapter.started;
   }
 
   // ─── Pipe Transport Management ───────────────────────────────────────
