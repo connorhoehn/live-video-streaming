@@ -206,3 +206,7 @@ local_resource('validate-fanout',    cmd='./scripts/validate-fanout.sh',    reso
 local_resource('validate-dataplane', cmd='./scripts/validate-dataplane.sh', resource_deps=['sfu', 'tester'], auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
 local_resource('validate-abr',       cmd='./scripts/validate-abr.sh',       resource_deps=['sfu', 'tester'], auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
 local_resource('validate-recording', cmd='./scripts/validate-recording.sh', resource_deps=['sfu', 'tester'], auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
+# Soak harness — wraps validate-full-lifecycle.sh in an infinite loop. Defaults
+# to break-on-fail; override env vars (MAX_CYCLES, STOP_ON_FAIL) when triggering
+# from the Tilt UI. See scripts/soak-fullstack.sh header for full flag list.
+local_resource('soak-fullstack',     cmd='./scripts/soak-fullstack.sh',     resource_deps=['sfu', 'wcli'],   auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
