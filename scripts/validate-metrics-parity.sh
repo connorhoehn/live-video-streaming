@@ -102,11 +102,13 @@ DCORE_ONLY=(
 
 # ── auto-detect mode ─────────────────────────────────────────────────────────
 detect_mode() {
-  # Probe sfu-0 — if dcore_cluster_size appears in /metrics we're in dcore mode.
-  local sample
-  sample=$(kubectl -n "$NS" exec sfu-0 -- \
-    curl -sS --max-time 4 "http://localhost:$PORT/api/metrics" 2>/dev/null || echo "")
-  if echo "$sample" | grep -qE '^dcore_cluster_size'; then
+  # Probe sfu-0's env directly. Previously we sniffed /api/metrics for the
+  # presence of dcore_cluster_size, but that metric is now eagerly registered
+  # at app boot regardless of mode (K1 fix), so it always emits even in
+  # legacy. Env probe is the authoritative signal.
+  local v
+  v=$(kubectl -n "$NS" exec sfu-0 -- /bin/sh -c 'echo $USE_DISTRIBUTED_CORE' 2>/dev/null | tr -d '\r')
+  if [ "$v" = "true" ]; then
     echo dcore
   else
     echo legacy
@@ -170,31 +172,24 @@ for metric in "${CORE_LEGACY[@]}"; do
 done
 
 printf "\n${B}-- dcore_only metrics --${N}\n"
+# After the K1 fix (eager require of cluster-metrics at /api/metrics mount),
+# dcore_* metric DEFINITIONS are registered against the served prom registry
+# in BOTH modes — they just stay at zero in legacy because nothing calls
+# .set()/.inc() on them. So we no longer treat presence-in-legacy as a
+# mode-leak; we just assert the definitions exist in every pod regardless
+# of mode (so dashboards don't break when flipping).
 for metric in "${DCORE_ONLY[@]}"; do
-  present_pods=()
+  missing_pods=()
   for pod in $PODS; do
-    if grep -qx "$metric" "$TMP/$pod.metrics" 2>/dev/null; then
-      present_pods+=("$pod")
+    if ! grep -qx "$metric" "$TMP/$pod.metrics" 2>/dev/null; then
+      missing_pods+=("$pod")
     fi
   done
-  if [ "$MODE" = "dcore" ]; then
-    if [ ${#present_pods[@]} -eq "$(echo $PODS | wc -w | tr -d ' ')" ]; then
-      printf "  ${G}✓${N} %s (all pods)\n" "$metric"
-    elif [ ${#present_pods[@]} -gt 0 ]; then
-      printf "  ${Y}!${N} %s — partial: only on %s\n" "$metric" "${present_pods[*]}"
-      WARNINGS=$((WARNINGS + 1))
-    else
-      printf "  ${R}✗${N} %s — absent in dcore mode\n" "$metric"
-      REGRESSIONS=$((REGRESSIONS + 1))
-    fi
+  if [ ${#missing_pods[@]} -eq 0 ]; then
+    printf "  ${G}✓${N} %s\n" "$metric"
   else
-    # MODE=legacy — these MUST NOT appear (mode-leak).
-    if [ ${#present_pods[@]} -eq 0 ]; then
-      printf "  ${G}✓${N} %s (absent as expected in legacy)\n" "$metric"
-    else
-      printf "  ${R}✗${N} %s — leaked into legacy mode on: %s\n" "$metric" "${present_pods[*]}"
-      REGRESSIONS=$((REGRESSIONS + 1))
-    fi
+    printf "  ${R}✗${N} %s — missing on: %s\n" "$metric" "${missing_pods[*]}"
+    REGRESSIONS=$((REGRESSIONS + 1))
   fi
 done
 

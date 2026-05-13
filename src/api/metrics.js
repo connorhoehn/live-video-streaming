@@ -2,6 +2,15 @@
 const QoeCollector = require('../services/qoeCollector');
 const log = require('../log').child({ subsystem: 'api-metrics' });
 
+// Eager-require all metric modules so their Gauge/Counter constructors run and
+// register against the served prom registry. Otherwise the dcore_* metrics
+// stay invisible until SOMETHING triggers the lazy `require('cluster-metrics')`
+// chain inside bearerAuth.js or channelOwnership.js — which under admin-token
+// auth NEVER fires, so Grafana sees empty panels (task K1, 2026-05-13).
+//
+// Side-effect import; no use of the returned value.
+require('../observability/cluster-metrics');
+
 module.exports = (dependencies) => async (req, res) => {
   try {
     const collector = dependencies.qoeCollector;
