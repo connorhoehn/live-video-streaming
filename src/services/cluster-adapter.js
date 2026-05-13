@@ -205,23 +205,50 @@ class ClusterAdapter {
 
   /**
    * Returns alive members in a shape compatible with the old coordinator's
-   * GET /api/nodes response.
+   * GET /api/nodes response — `{id, nodeId, host, port, status, load}`.
+   *
+   * **The reported `port` is the HTTP API port (process.env.PORT, default 3001),
+   * NOT the cluster gossip port.** Distributed-core's `MembershipEntry.metadata.port`
+   * is the gossip TCP port (e.g. 4101), which is not addressable over HTTP.
+   * MeshPipeManager and other consumers of this API expect HTTP-reachable
+   * `host:port` to POST to /api/mesh/pipe/*; using the gossip port would cause
+   * silent connection failures.
+   *
+   * The peer address (`host`) is gossip-stamped from each peer's
+   * `announceAddress` (set by ClusterAdapter.initialize() to POD_IP) into
+   * `info.metadata.address`. Previously this read `info.address` directly
+   * (which doesn't exist on NodeInfo — see distributed-core/src/cluster/types.ts:13)
+   * and fell back to `process.env.POD_IP` (the LOCAL pod's IP), causing every
+   * peer in the returned list to be reported with the local pod's own IP. That
+   * silently broke cross-pod fan-out in dcore mode (.agent/DCORE-FLIP-FINDINGS-2026-05-12.md
+   * defect 2b): MeshPipeManager's HTTP POSTs to "peers" actually hit localhost.
    */
   getAliveNodes() {
     if (!this._cluster) return [];
 
+    const httpApiPort = parseInt(process.env.PORT, 10) || 3001;
+
     const members = [];
     for (const [id, info] of this._cluster.clusterManager.getMembership()) {
-      if (info.status === 'ALIVE' || info.status === 'SUSPECT') {
-        members.push({
-          id,
-          nodeId: id,
-          host: info.address || process.env.POD_IP || 'localhost',
-          port: info.port || parseInt(process.env.PORT) || 3001,
-          status: info.status === 'ALIVE' ? 'active' : 'suspect',
-          load: this.placement.getNodeLoad(id),
-        });
-      }
+      if (info.status !== 'ALIVE' && info.status !== 'SUSPECT') continue;
+
+      // Local node falls back to env vars (its own metadata may not yet be
+      // gossiped to itself in single-pod boots). Peers MUST come from
+      // metadata.address — anything else is wrong.
+      const isLocal = id === this.nodeId;
+      const peerHost = info.metadata && info.metadata.address
+        ? info.metadata.address
+        : (isLocal ? (process.env.POD_IP || process.env.HOST || 'localhost') : null);
+      if (!peerHost) continue;
+
+      members.push({
+        id,
+        nodeId: id,
+        host: peerHost,
+        port: httpApiPort,
+        status: info.status === 'ALIVE' ? 'active' : 'suspect',
+        load: this.placement.getNodeLoad(id),
+      });
     }
     return members;
   }

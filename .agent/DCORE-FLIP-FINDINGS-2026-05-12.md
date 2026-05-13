@@ -168,21 +168,53 @@ breaking the pipe. It's a defense-in-depth fix that benefits BOTH modes.
 
 **Discovered AFTER fixing 2a**: when running cross-pod-watch in dcore
 mode, sfu-0 creates the producer (correctly) but the `WHIP fan-out
-triggered` log line in `src/api/channels/whip.js:108` never appears.
-No mesh-pipe POSTs go out. sfu-1's room stays empty (`roomParticipantCount: 0`).
+triggered` log line was missing. No mesh-pipe POSTs going out. sfu-1's
+room stayed empty (`roomParticipantCount: 0`).
 
-Possible causes (not yet investigated):
-- `deps.meshPipeManager` is null/undefined when reached in whip.js, even
-  though it's instantiated in `initializeServices`. Maybe a reference
-  passing issue.
-- `deps` in dcore mode is a different object than the WHIP handler
-  closure captured.
-- The whip.js path is being skipped entirely in dcore mode (some
-  short-circuit in the request flow before reaching whip.js).
+**ROOT CAUSE FOUND AND FIXED 2026-05-12 (later same day):**
 
-**Next session needs**: add a `log.info` at the entry of whip.js's
-handler unconditionally to confirm it's even being called. If it is,
-log `Boolean(deps.meshPipeManager)` to confirm it's available.
+The `WHIP fan-out triggered` log line lives in `src/api/channels/whip.js:108`
+— but that file is ORPHANED. The runtime WHIP handler is INLINED in
+`src/api/channels/index.js:42-156` (`makeWhipHandler`), which does not
+emit that log line. So the missing log was a red herring; fan-out was
+actually being called.
+
+The real bug was in `ClusterAdapter.getAliveNodes()`. It read
+`info.address` and `info.port` from `MembershipEntry`, but those fields
+don't exist on NodeInfo — the real fields are at `info.metadata.address`
+and `info.metadata.port` (see `distributed-core/src/cluster/types.ts:13`).
+
+Both reads resolved to `undefined`. The fallbacks:
+- `host: info.address || process.env.POD_IP || 'localhost'`
+- `port: info.port || parseInt(process.env.PORT) || 3001`
+
+made every peer in the returned list resolve to:
+- `host = process.env.POD_IP` — the **LOCAL** pod's IP (POD_IP is per-pod,
+  not per-peer)
+- `port = 3001` (accidentally correct because info.port was undefined)
+
+So `MeshPipeManager.fanOutProducer` saw peers as living at the local
+pod's own IP. The HTTP POST to `/api/mesh/pipe/handshake` went to
+localhost, hit its own HTTP server, and was handled as if the peer
+itself had initiated the handshake — completely scrambled.
+
+In legacy mode this never happened because `redisMesh.getActiveNodes()`
+returns peers with correct `{host, port}` populated from Redis.
+
+**Mitigation shipped** (`src/services/cluster-adapter.js`):
+- Read `info.metadata?.address` for peer host (not `info.address`).
+- Use `process.env.PORT || 3001` for HTTP API port unconditionally — do
+  NOT use `info.metadata.port`, which is the cluster gossip TCP port
+  (4101), not addressable over HTTP.
+- Peers without `metadata.address` are excluded from the result rather
+  than silently leaking the local POD_IP. Local node still falls back
+  to POD_IP when its own metadata is missing on early boot.
+
+Tests: `test/cluster-adapter-getalivenodes.test.js` (6/6).
+
+This fix unblocks Phase F (mesh-pipe → PeerMessageDispatcher migration);
+fan-out in dcore mode should now traverse the legacy HTTP path
+successfully, after which Phase F can be executed.
 
 ### What got shipped from this round
 
