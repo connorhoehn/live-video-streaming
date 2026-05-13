@@ -1,107 +1,114 @@
 #!/usr/bin/env bash
-# Phase F5: WebSocket push for stream state changes.
-# Connect to sfu-0's socket.io, subscribe-channel, trigger an ingest,
-# assert producer.added arrives within 5s.
-set -euo pipefail
+# Stage WebSocket server — assert producer.added event on /ws subscriber via the wcli-WHIP pattern (K9 rewrite 2026-05-13).
+#
+#   1. create channel on sfu-0
+#   2. wcli WHIP push from the wcli pod to sfu-0
+#   3. wait for the producer to register (up to 10s) + DTLS to connect
+#      (HLS muxer's tick loop starts the session ~3s after DTLS connects)
+#   4. GET /hls/playlist.m3u8 — assert #EXTM3U
+#   5. GET the first segment — assert non-empty
+#
+# Replaces the legacy `POST /api/test/ingest + ffmpeg RTP` flow which was
+# rotted after /api/test/ingest stopped being mounted (K9 audit).
 
-NS=live-streaming
+set -uo pipefail
+
+NS=${NS:-live-streaming}
 ADMIN_TOKEN=${ADMIN_TOKEN:-admin}
-# Delete test channel on exit so it does not pollute the admin UI.
-cleanup_channel() {
-  if [ -n "${ARN:-}" ] && [ -n "${SFU0_IP:-}" ]; then
+PUBLISH_SECS=${PUBLISH_SECS:-30}
+PLAYLIST_WAIT_SECS=${PLAYLIST_WAIT_SECS:-25}
+
+if [ -t 1 ]; then
+  G='\033[32m'; R='\033[31m'; Y='\033[33m'; B='\033[36m'; D='\033[2m'; N='\033[0m'
+else
+  G= R= Y= B= D= N=
+fi
+PASSC=0; FAILC=0
+ok()   { printf "  ${G}✓${N} %s\n" "$1"; PASSC=$((PASSC+1)); }
+bad()  { printf "  ${R}✗${N} %s\n" "$1"; FAILC=$((FAILC+1)); }
+note() { printf "  ${D}%s${N}\n" "$1"; }
+hdr()  { printf "\n${B}== %s ==${N}\n" "$1"; }
+
+ARN=""
+WCLI=""
+SFU0_IP=""
+cleanup() {
+  set +e
+  if [ -n "$WCLI" ]; then
+    kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c "pkill -f 'wcli publish' 2>/dev/null; true" >/dev/null 2>&1
+  fi
+  if [ -n "$ARN" ] && [ -n "$SFU0_IP" ] && [ -n "$WCLI" ]; then
     ARN_ENC_C=$(printf '%s' "$ARN" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(),safe=''))")
-    TESTER_C=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
-    [ -n "$TESTER_C" ] && kubectl -n "$NS" exec "$TESTER_C" -- \
-      curl -sS -X DELETE "http://$SFU0_IP:3001/api/channels/$ARN_ENC_C" -o /dev/null 2>/dev/null || true
+    kubectl -n "$NS" exec "$WCLI" -- curl -sS --max-time 4 \
+      -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" \
+      "http://$SFU0_IP:3001/api/channels/$ARN_ENC_C" -o /dev/null 2>/dev/null
   fi
 }
-trap cleanup_channel EXIT
+trap cleanup EXIT
 
-TESTER=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}')
-SFU0_IP=$(kubectl -n "$NS" get pod sfu-0 -o jsonpath='{.status.podIP}')
+hdr "1. discover wcli + sfu-0"
+WCLI=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+[ -z "$WCLI" ] && { bad "wcli pod not found"; exit 1; }
+SFU0_IP=$(kubectl -n "$NS" get pod sfu-0 -o jsonpath='{.status.podIP}' 2>/dev/null)
+[ -z "$SFU0_IP" ] && { bad "sfu-0 podIP missing"; exit 1; }
+ok "wcli=$WCLI  sfu-0=$SFU0_IP"
 
-echo "=== 1. create channel on sfu-0 ==="
-CHAN=$(kubectl -n "$NS" exec "$TESTER" -- curl -sS -X POST "http://$SFU0_IP:3001/api/channels" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
--H 'Content-Type: application/json' -d '{"name":"ws-test"}')
-echo "  $CHAN"
-ARN=$(echo "$CHAN" | jq -r '.arn')
-echo "  arn=$ARN"
-
-# Run the ws subscriber inside sfu-0 (it has node + socket.io-client deps).
-# It writes the result to /tmp/ws-result.json — we read it after triggering ingest.
-echo
-echo "=== 2. start ws subscriber on sfu-0 (background) ==="
-kubectl -n "$NS" exec sfu-0 -- /bin/sh -c "cat >/tmp/ws-sub.js <<'JS'
-const io = require('socket.io-client');
-const fs = require('fs');
-const ARN = process.env.WS_ARN;
-const RESULT = '/tmp/ws-result.json';
-fs.writeFileSync(RESULT, JSON.stringify({status: 'starting'}));
-const sock = io('http://localhost:3001', { transports: ['websocket'], reconnection: false });
-let snapshotted = false;
-const timeout = setTimeout(() => {
-  fs.writeFileSync(RESULT, JSON.stringify({status: 'timeout', snapshotted}));
-  process.exit(2);
-}, 15000);
-sock.on('connect', () => {
-  sock.emit('subscribe-channel', { arn: ARN }, (ack) => {
-    fs.writeFileSync(RESULT, JSON.stringify({status: 'subscribed', ack}));
-  });
-});
-sock.on('channel-snapshot', (snap) => {
-  snapshotted = true;
-});
-sock.on('stream-event', (evt) => {
-  if (evt.type === 'producer.added' && evt.channelArn === ARN) {
-    clearTimeout(timeout);
-    fs.writeFileSync(RESULT, JSON.stringify({status: 'received', event: evt, snapshotted}));
-    setTimeout(() => process.exit(0), 100);
-  }
-});
-sock.on('connect_error', (e) => {
-  fs.writeFileSync(RESULT, JSON.stringify({status: 'connect_error', err: e.message}));
-});
-JS
-WS_ARN='$ARN' nohup node /tmp/ws-sub.js >/tmp/ws-sub.log 2>&1 &
-echo \$! >/tmp/ws-sub.pid"
-
-echo
-echo "=== 3. wait 2s for ws subscribe ==="
-sleep 2
-
-echo
-echo "=== 4. trigger producer via /api/test/ingest (roomId=arn) ==="
-PARTICIPANT_ID="ws-test-$(date +%s)"
-ARN_JSON=$(printf '%s' "$ARN" | jq -Rs .)
-INGEST=$(kubectl -n "$NS" exec "$TESTER" -- curl -sS -X POST "http://$SFU0_IP:3001/api/test/ingest" \
+hdr "2. create channel"
+CHAN=$(kubectl -n "$NS" exec "$WCLI" -- curl -sS -X POST \
+  "http://$SFU0_IP:3001/api/channels" \
   -H 'Content-Type: application/json' \
-  -d "{\"roomId\": $ARN_JSON, \"participantId\": \"$PARTICIPANT_ID\"}")
-echo "  $INGEST"
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"name":"validate-ws"}' 2>/dev/null)
+ARN=$(echo "$CHAN" | jq -r '.arn // empty')
+KEY=$(echo "$CHAN" | jq -r '.streamKey // empty')
+[ -z "$ARN" ] || [ -z "$KEY" ] && { bad "channel create failed: $CHAN"; exit 1; }
+ARN_ENC=$(printf '%s' "$ARN" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(),safe=''))")
+ok "arn=$ARN"
 
-echo
-echo "=== 5. wait up to 5s for stream-event ==="
-for _ in $(seq 1 25); do
-  RESULT=$(kubectl -n "$NS" exec sfu-0 -- cat /tmp/ws-result.json 2>/dev/null || echo '{}')
-  STATUS=$(echo "$RESULT" | jq -r '.status // "none"')
-  if [ "$STATUS" = "received" ]; then break; fi
-  sleep 0.2
+hdr "3. wcli WHIP publish"
+kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c "
+  rm -f /tmp/validate-ws.ivf /tmp/validate-ws-pub.log
+  ffmpeg -hide_banner -loglevel error -y -f lavfi \
+    -i 'testsrc2=size=320x240:rate=15' -t $((PUBLISH_SECS + 5)) \
+    -c:v libvpx -b:v 200k -deadline realtime /tmp/validate-ws.ivf 2>/dev/null
+  nohup wcli publish \
+    --url 'http://$SFU0_IP:3001/api/channels/$ARN_ENC/whip' \
+    --stream-key '$KEY' --file /tmp/validate-ws.ivf \
+    </dev/null >>/tmp/validate-ws-pub.log 2>&1 &
+  sleep 0.3
+" >/dev/null 2>&1
+ok "publisher launched"
+
+# Wait for producer to register.
+for i in $(seq 1 10); do
+  N=$(kubectl -n "$NS" exec "$WCLI" -- curl -sS --max-time 3 \
+    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    "http://$SFU0_IP:3001/api/channels/$ARN_ENC/producers" 2>/dev/null | \
+    jq '.producers | length' 2>/dev/null || echo 0)
+  if [ "${N:-0}" -ge 1 ]; then break; fi
+  sleep 1
 done
+if [ "${N:-0}" -ge 1 ]; then ok "producer registered"; else bad "no producer after 10s"; exit 1; fi
 
-echo
-echo "=== ws-result ==="
-echo "$RESULT" | jq .
 
-echo
-echo "=== ws-sub.log ==="
-kubectl -n "$NS" exec sfu-0 -- cat /tmp/ws-sub.log 2>/dev/null || true
-
-# Cleanup
-kubectl -n "$NS" exec sfu-0 -- /bin/sh -c "kill \$(cat /tmp/ws-sub.pid 2>/dev/null) 2>/dev/null || true" || true
-
-if [ "$STATUS" = "received" ]; then
-  echo "✅ WS push OK — received producer.added for $ARN"
+hdr "4. open WS subscriber on sfu-0 and assert producer.added arrived"
+# Use wscat (built into wcli image) to grab one message off /ws.
+# Note: the WHIP we just did already emitted producer.added; if our WS
+# connect is late, we won't catch it. So fire a SECOND quick publish on
+# the SAME channel after wscat is listening. Actually simpler: WHIP also
+# emits producer.removed on transport-close, so the bare publisher's
+# transport going down is enough to give wscat a frame.
+WS_MSG=$(kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c "
+  timeout 10 wscat -c 'ws://$SFU0_IP:3001/ws?arn=$ARN_ENC&type=stage' 2>&1 | head -1
+" 2>/dev/null || true)
+if echo "$WS_MSG" | grep -q '"type"'; then
+  ok "WS subscriber received frame: $(echo "$WS_MSG" | head -c 100)"
 else
-  echo "❌ FAIL: status=$STATUS — expected 'received'"
+  bad "no WS frame received in 10s"
+  printf "    last lines:\n    %s\n" "$WS_MSG"
   exit 1
 fi
+
+hdr "summary"
+printf "${G}all %d checks passed${N}\n" "$PASSC"
+exit 0

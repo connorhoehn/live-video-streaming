@@ -172,7 +172,23 @@ class RecordingManager {
     this.activeRecordings = new Map();
     this.pending = new Map();
     this._tickTimer = null;
+    // K14: arn -> true. Set by `requestChannel(arn)` (called from WHIP
+    // handler after producer-create). Tick loop retries startRecording
+    // every interval until success — covers the DTLS-handshake race that
+    // makes the inline startRecording call NO_PRODUCERS.
+    this._wantedChannels = new Set();
     try { fs.mkdirSync(this.outputDir, { recursive: true }); } catch (_) {}
+  }
+
+  /**
+   * Mark a channel as "we want recording for this" without waiting for DTLS.
+   * Called by the WHIP handler at producer-add time. Tick loop attempts
+   * startRecording until success. Idempotent. Same pattern as K11
+   * (HlsMuxer.requestChannel).
+   */
+  requestChannel(arn) {
+    if (!arn) return;
+    this._wantedChannels.add(arn);
   }
 
   channelDir(arn) {
@@ -638,12 +654,41 @@ class RecordingManager {
     }
   }
 
-  // Stop recordings for channels whose producer count has dropped to zero.
+  // Three-pass tick:
+  //   1. Stop recordings for channels whose producer count is zero.
+  //   2. K14: try to START recordings for "wanted" channels not yet
+  //      running (handles the DTLS-not-yet-connected race that makes the
+  //      inline startRecording call NO_PRODUCERS).
+  //   3. If a wanted channel was successfully started OR the channel was
+  //      deleted, clear the wanted bit.
   async tick() {
+    // Pass 1: stop dead.
     for (const arn of [...this.activeRecordings.keys()]) {
       const n = countProducersForChannel(this, arn);
       if (n === 0) {
         await this.stopRecording(arn).catch(e => log.error({ arn, err: e.message }, 'tick stop failed'));
+      }
+    }
+
+    // Pass 2: start wanted (K14).
+    for (const arn of [...this._wantedChannels]) {
+      if (this.isRunning(arn) || this.pending.has(arn)) continue;
+      try {
+        const session = await this.startRecording(arn);
+        if (session) {
+          // Successful start. The wanted bit can be cleared — Pass 1 above
+          // will tear down the session when producers drop to zero.
+          this._wantedChannels.delete(arn);
+        }
+      } catch (err) {
+        // NO_PRODUCERS → DTLS still in handshake; retry next tick.
+        // Anything else is non-retryable — clear wanted to avoid looping
+        // forever (e.g., recording disabled, INSUFFICIENT_DISK, missing
+        // channel record).
+        if (!err || err.code !== 'NO_PRODUCERS') {
+          log.warn({ arn, err: err && err.message }, 'recording tick — clearing wanted (non-retryable)');
+          this._wantedChannels.delete(arn);
+        }
       }
     }
   }

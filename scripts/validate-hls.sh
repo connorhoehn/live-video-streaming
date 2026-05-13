@@ -1,108 +1,131 @@
 #!/usr/bin/env bash
-# End-to-end HLS validation:
+# End-to-end HLS validation via the wcli-WHIP pattern (K9 rewrite 2026-05-13).
+#
 #   1. create channel on sfu-0
-#   2. start RTP ingest into sfu-0 (via /api/test/ingest + ffmpeg from tester)
-#   3. wait 5s
-#   4. curl /api/channels/:arn/hls/playlist.m3u8 → assert #EXTM3U
-#   5. curl one .ts segment → assert Content-Length > 0
-set -euo pipefail
+#   2. wcli WHIP push from the wcli pod to sfu-0
+#   3. wait for the producer to register (up to 10s) + DTLS to connect
+#      (HLS muxer's tick loop starts the session ~3s after DTLS connects)
+#   4. GET /hls/playlist.m3u8 — assert #EXTM3U
+#   5. GET the first segment — assert non-empty
+#
+# Replaces the legacy `POST /api/test/ingest + ffmpeg RTP` flow which was
+# rotted after /api/test/ingest stopped being mounted (K9 audit).
 
-NS=live-streaming
+set -uo pipefail
+
+NS=${NS:-live-streaming}
 ADMIN_TOKEN=${ADMIN_TOKEN:-admin}
-# Delete test channel on exit so it does not pollute the admin UI.
-cleanup_channel() {
-  if [ -n "${ARN:-}" ] && [ -n "${SFU0_IP:-}" ]; then
+PUBLISH_SECS=${PUBLISH_SECS:-30}
+PLAYLIST_WAIT_SECS=${PLAYLIST_WAIT_SECS:-25}
+
+if [ -t 1 ]; then
+  G='\033[32m'; R='\033[31m'; Y='\033[33m'; B='\033[36m'; D='\033[2m'; N='\033[0m'
+else
+  G= R= Y= B= D= N=
+fi
+PASSC=0; FAILC=0
+ok()   { printf "  ${G}✓${N} %s\n" "$1"; PASSC=$((PASSC+1)); }
+bad()  { printf "  ${R}✗${N} %s\n" "$1"; FAILC=$((FAILC+1)); }
+note() { printf "  ${D}%s${N}\n" "$1"; }
+hdr()  { printf "\n${B}== %s ==${N}\n" "$1"; }
+
+ARN=""
+WCLI=""
+SFU0_IP=""
+cleanup() {
+  set +e
+  if [ -n "$WCLI" ]; then
+    kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c "pkill -f 'wcli publish' 2>/dev/null; true" >/dev/null 2>&1
+  fi
+  if [ -n "$ARN" ] && [ -n "$SFU0_IP" ] && [ -n "$WCLI" ]; then
     ARN_ENC_C=$(printf '%s' "$ARN" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(),safe=''))")
-    TESTER_C=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
-    [ -n "$TESTER_C" ] && kubectl -n "$NS" exec "$TESTER_C" -- \
-      curl -sS -X DELETE "http://$SFU0_IP:3001/api/channels/$ARN_ENC_C" -o /dev/null 2>/dev/null || true
+    kubectl -n "$NS" exec "$WCLI" -- curl -sS --max-time 4 \
+      -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" \
+      "http://$SFU0_IP:3001/api/channels/$ARN_ENC_C" -o /dev/null 2>/dev/null
   fi
 }
-trap cleanup_channel EXIT
+trap cleanup EXIT
 
-TESTER=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}')
-SFU0_IP=$(kubectl -n "$NS" get pod sfu-0 -o jsonpath='{.status.podIP}')
-ROOM_ID=""  # filled after channel create
-PARTICIPANT_ID="hls-test-$RANDOM"
+hdr "1. discover wcli + sfu-0"
+WCLI=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+[ -z "$WCLI" ] && { bad "wcli pod not found"; exit 1; }
+SFU0_IP=$(kubectl -n "$NS" get pod sfu-0 -o jsonpath='{.status.podIP}' 2>/dev/null)
+[ -z "$SFU0_IP" ] && { bad "sfu-0 podIP missing"; exit 1; }
+ok "wcli=$WCLI  sfu-0=$SFU0_IP"
 
-echo "=== 1. create channel on sfu-0 ==="
-CHAN=$(kubectl -n "$NS" exec "$TESTER" -- curl -sS -X POST "http://$SFU0_IP:3001/api/channels" \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
--H 'Content-Type: application/json' -d '{"name":"hls-test"}')
-echo "  $CHAN"
-ARN=$(echo "$CHAN" | jq -r '.arn')
-ARN_ENC=$(printf '%s' "$ARN" | jq -sRr @uri)
-ROOM_ID="$ARN"
-echo "  arn=$ARN"
-
-echo
-echo "=== 2. POST /api/test/ingest on sfu-0 (roomId=arn so HLS finds the producer) ==="
-INGEST=$(kubectl -n "$NS" exec "$TESTER" -- curl -sS -X POST "http://$SFU0_IP:3001/api/test/ingest" \
+hdr "2. create channel"
+CHAN=$(kubectl -n "$NS" exec "$WCLI" -- curl -sS -X POST \
+  "http://$SFU0_IP:3001/api/channels" \
   -H 'Content-Type: application/json' \
-  -d "{\"roomId\":\"$ROOM_ID\",\"participantId\":\"$PARTICIPANT_ID\"}")
-echo "  $INGEST"
-INGEST_PORT=$(echo "$INGEST" | jq -r '.rtpPort')
-echo "  ingest port=$INGEST_PORT"
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"name":"validate-hls"}' 2>/dev/null)
+ARN=$(echo "$CHAN" | jq -r '.arn // empty')
+KEY=$(echo "$CHAN" | jq -r '.streamKey // empty')
+[ -z "$ARN" ] || [ -z "$KEY" ] && { bad "channel create failed: $CHAN"; exit 1; }
+ARN_ENC=$(printf '%s' "$ARN" | python3 -c "import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(),safe=''))")
+ok "arn=$ARN"
 
-echo
-echo "=== 3. start ffmpeg sender on tester → sfu-0:$INGEST_PORT ==="
-kubectl -n "$NS" exec "$TESTER" -- /bin/sh -c "
-  nohup ffmpeg -hide_banner -loglevel warning -re -f lavfi -i 'testsrc=size=320x240:rate=15' \
-    -c:v libvpx -b:v 500k -deadline realtime -ssrc 11111111 -payload_type 100 \
-    -an -t 30 -f rtp 'rtp://$SFU0_IP:$INGEST_PORT' >/tmp/hls-ingest.log 2>&1 &
-"
+hdr "3. wcli WHIP publish"
+kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c "
+  rm -f /tmp/validate-hls.ivf /tmp/validate-hls-pub.log
+  ffmpeg -hide_banner -loglevel error -y -f lavfi \
+    -i 'testsrc2=size=320x240:rate=15' -t $((PUBLISH_SECS + 5)) \
+    -c:v libvpx -b:v 200k -deadline realtime /tmp/validate-hls.ivf 2>/dev/null
+  nohup wcli publish \
+    --url 'http://$SFU0_IP:3001/api/channels/$ARN_ENC/whip' \
+    --stream-key '$KEY' --file /tmp/validate-hls.ivf \
+    </dev/null >>/tmp/validate-hls-pub.log 2>&1 &
+  sleep 0.3
+" >/dev/null 2>&1
+ok "publisher launched"
 
-echo
-echo "=== 4. wait 5s for ingest + first HLS segment ==="
-sleep 5
-
-echo
-echo "=== 5. GET playlist.m3u8 (triggers HLS muxer ensureChannel) ==="
-# Allow up to ~12s for ffmpeg to produce playlist.m3u8.
-PLAYLIST=""
-for i in $(seq 1 12); do
-  HTTP=$(kubectl -n "$NS" exec "$TESTER" -- curl -sS -o /tmp/playlist.m3u8 -w '%{http_code}' \
-    "http://$SFU0_IP:3001/api/channels/$ARN_ENC/hls/playlist.m3u8" || echo "000")
-  PLAYLIST=$(kubectl -n "$NS" exec "$TESTER" -- cat /tmp/playlist.m3u8 2>/dev/null || true)
-  if [ "$HTTP" = "200" ] && echo "$PLAYLIST" | grep -q '#EXTM3U'; then
-    break
-  fi
-  echo "  attempt $i: http=$HTTP, retrying..."
+# Wait for producer to register.
+for i in $(seq 1 10); do
+  N=$(kubectl -n "$NS" exec "$WCLI" -- curl -sS --max-time 3 \
+    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    "http://$SFU0_IP:3001/api/channels/$ARN_ENC/producers" 2>/dev/null | \
+    jq '.producers | length' 2>/dev/null || echo 0)
+  if [ "${N:-0}" -ge 1 ]; then break; fi
   sleep 1
 done
-echo "--- playlist.m3u8 ---"
-echo "$PLAYLIST"
-echo "---------------------"
+if [ "${N:-0}" -ge 1 ]; then ok "producer registered"; else bad "no producer after 10s"; exit 1; fi
 
-if ! echo "$PLAYLIST" | grep -q '#EXTM3U'; then
-  echo "FAIL: playlist did not contain #EXTM3U"
-  echo "--- sfu-0 HLS logs ---"
-  kubectl -n "$NS" logs sfu-0 --tail=80 2>&1 | grep -E '\[HLS\]|\[CHAN\]|error|Error' || true
+hdr "4. wait for HLS playlist (DTLS + tick loop ~3-5s after producer)"
+PLAYLIST=""
+for i in $(seq 1 "$PLAYLIST_WAIT_SECS"); do
+  HTTP=$(kubectl -n "$NS" exec "$WCLI" -- \
+    curl -sS -o /tmp/playlist.m3u8 -w '%{http_code}' \
+    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    "http://$SFU0_IP:3001/api/channels/$ARN_ENC/hls/playlist.m3u8" 2>/dev/null || echo "000")
+  PLAYLIST=$(kubectl -n "$NS" exec "$WCLI" -- cat /tmp/playlist.m3u8 2>/dev/null || true)
+  # HLS muxer can return 200 with an empty playlist while warming up.
+  # We require at least one segment line, not just #EXTM3U.
+  if [ "$HTTP" = "200" ] && echo "$PLAYLIST" | grep -qE '\.(ts|m4s)$'; then
+    break
+  fi
+  sleep 1
+done
+if ! echo "$PLAYLIST" | grep -qE '\.(ts|m4s)$'; then
+  bad "playlist did not contain any segment after ${PLAYLIST_WAIT_SECS}s"
+  printf '%s\n' "$PLAYLIST" | head -10 | sed 's/^/    /'
   exit 1
 fi
-echo "PASS: playlist returned #EXTM3U"
+ok "playlist contains segment line"
 
-echo
-echo "=== 6. GET first segment ==="
-# Accept both standard HLS (.ts) and LL-HLS / fmp4 (.m4s + init.mp4).
+hdr "5. fetch first segment"
 SEG=$(echo "$PLAYLIST" | grep -E '\.(ts|m4s)$' | head -1)
-if [ -z "$SEG" ]; then
-  echo "FAIL: playlist has no .ts or .m4s segment yet"
-  exit 1
-fi
-echo "  segment: $SEG"
-SEG_HEADERS=$(kubectl -n "$NS" exec "$TESTER" -- curl -sS -o /tmp/seg.ts -D - -w '\nHTTP=%{http_code} SIZE=%{size_download}\n' \
-  "http://$SFU0_IP:3001/api/channels/$ARN_ENC/hls/$SEG")
-echo "$SEG_HEADERS"
-SIZE=$(kubectl -n "$NS" exec "$TESTER" -- stat -c '%s' /tmp/seg.ts 2>/dev/null || echo 0)
-echo "  segment bytes: $SIZE"
-
-if [ "$SIZE" -gt 0 ]; then
-  echo "PASS: segment Content-Length=$SIZE > 0"
+SIZE=$(kubectl -n "$NS" exec "$WCLI" -- /bin/sh -c "
+  curl -sS -o /tmp/seg.bin -w '%{size_download}' \
+    -H 'Authorization: Bearer $ADMIN_TOKEN' \
+    'http://$SFU0_IP:3001/api/channels/$ARN_ENC/hls/$SEG' 2>/dev/null
+" 2>/dev/null | tr -d ' \r\n')
+if [ "${SIZE:-0}" -gt 0 ]; then
+  ok "segment downloaded: $SIZE bytes ($SEG)"
 else
-  echo "FAIL: segment empty"
+  bad "segment download was empty"
   exit 1
 fi
 
-echo
-echo "ALL HLS CHECKS PASSED"
+hdr "summary"
+printf "${G}all %d checks passed${N}\n" "$PASSC"
+exit 0

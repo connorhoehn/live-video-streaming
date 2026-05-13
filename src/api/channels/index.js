@@ -143,7 +143,11 @@ function makeWhipHandler(deps) {
       }
       // Start recording AFTER all producers are registered so both video and audio
       // are visible to findProducersForChannel in a single call.
+      // K14: also requestChannel so the recording tick loop retries if
+      // the inline startRecording races against DTLS handshake and
+      // gets NO_PRODUCERS.
       if (deps.recordingManager) {
+        deps.recordingManager.requestChannel(arn);
         deps.recordingManager.startRecording(arn)
           .catch(err => { if (err && err.code !== 'NO_PRODUCERS') log.error({ err: err.message }, 'WHIP recording start failed'); });
       }
