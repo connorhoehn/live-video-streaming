@@ -251,23 +251,6 @@ module.exports = (dependencies) => {
     next();
   };
 
-  // Legacy endpoints for backward compatibility (DEPRECATED - hub#1044)
-  // TODO: Remove once all clients migrate to channel-based WHIP/WHEP flow
-  router.post('/create-transport', deprecationWarning('/create-transport', '/api/channels/:arn/whip or /whep'), (req, res) => {
-    const { type } = req.body;
-    if (type === 'producer') {
-      return createProducerTransport(dependencies)(req, res);
-    } else if (type === 'consumer') {
-      return createConsumerTransport(dependencies)(req, res);
-    } else {
-      return res.status(400).json({ error: 'Invalid transport type' });
-    }
-  });
-
-  router.post('/connect-transport', deprecationWarning('/connect-transport', '/api/channels/:arn/whip or /whep'), connectTransport(dependencies));
-  router.post('/produce', deprecationWarning('/produce', '/api/channels/:arn/whip'), produce(dependencies));
-  router.post('/consume', deprecationWarning('/consume', '/api/channels/:arn/whep'), consume(dependencies));
-
   // Modern transport endpoints
   router.post('/transports/producer', createProducerTransport(dependencies));
   router.post('/transports/consumer', createConsumerTransport(dependencies));

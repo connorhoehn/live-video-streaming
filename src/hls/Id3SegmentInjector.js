@@ -23,8 +23,8 @@
 // Verification gap: the exact ffmpeg recipe to mux ID3 onto an mpegts
 // private PID such that hls.js / @amazon-ivs/player's TEXT_METADATA_CUE
 // listener fires is fragile across ffmpeg versions. The lifecycle below
-// is unit-tested; the wire-format correctness wants a real-cluster smoke
-// test (see follow-up filed as hub#XXX in the mark_task_done summary).
+// is unit-tested; the wire-format correctness needs a real-cluster smoke
+// test before relying on this in production.
 
 'use strict';
 

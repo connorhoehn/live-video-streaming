@@ -17,6 +17,11 @@ namespace: live-streaming
 # When the Tiltfile is switched to `k8s_yaml(kustomize('k8s/overlays/local'))`,
 # k8s/sfu.yaml can be deleted. Until then the two paths are equivalent —
 # Tilt uses the flat manifest, dcore/ec2/manual deploys use the kustomize tree.
+#
+# The switch requires moving k8s/{tester,wcli,ingress}.yaml under this
+# overlay (kustomize security forbids `../../*.yaml` references) and a
+# `kubectl delete && kubectl apply -k` cycle to avoid `spec: Forbidden`
+# on the live StatefulSet — invasive enough for its own session.
 resources:
   - ../../base
 
