@@ -226,3 +226,9 @@ local_resource('validate-dcore-gossip',   cmd='./scripts/validate-dcore-gossip.s
 # Mode-flip safety (I7) — manual: take pre-flip snapshot, prompt operator to
 # flip overlay, take post-flip snapshot, diff for safety invariants.
 local_resource('validate-mode-flip-safety', cmd='./scripts/validate-mode-flip-safety.sh', resource_deps=['sfu', 'wcli'], auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
+# Smart overlay apply — preserves current Tilt-built image tag so
+# kustomize-applied overlays don't ImagePullBackOff on `:latest`.
+# Use: trigger this resource, then edit Args in the Tilt UI to point at
+# the overlay you want — k8s/overlays/{dcore,local,ec2}/.
+local_resource('apply-overlay-dcore',     cmd='./scripts/apply-overlay.sh k8s/overlays/dcore/',     resource_deps=['sfu'], auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['apply'])
+local_resource('apply-overlay-local',     cmd='./scripts/apply-overlay.sh k8s/overlays/local/',     resource_deps=['sfu'], auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['apply'])
