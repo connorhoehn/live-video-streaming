@@ -603,9 +603,14 @@ class Application {
     sfuApp.use(cors());
     sfuApp.use(express.json());
 
-    // Mount API routes
+    // Mount API routes. Expose the distributed-core Cluster facade as
+    // `kernel` so cluster/snapshot + metrics-bridge can read membership
+    // from gossip instead of falling back to the redis-mesh view. Without
+    // this, `dcore_cluster_size` stays at 0 even when gossip is healthy
+    // and `source` reports `"redis"` despite the dcore flip being live.
     sfuApp.use('/api', apiRoutes({
       ...this.dependencies,
+      kernel: this.dependencies.clusterAdapter && this.dependencies.clusterAdapter.cluster,
       nodeId: this.config.nodeId
     }));
 
@@ -792,6 +797,7 @@ class Application {
    */
   startMetricsPublishing() {
     const clusterMetrics = require('./observability/cluster-metrics');
+    const { updateClusterMetrics } = require('./cluster/metrics-bridge');
     if (this.dependencies.admissionGate) {
       const stats = this.dependencies.admissionGate.getStats();
       clusterMetrics.setAdmissionGateCapacity(stats.maxConcurrent);
@@ -809,6 +815,19 @@ class Application {
           const stats = this.dependencies.admissionGate.getStats();
           clusterMetrics.setAdmissionGateInflight(stats.inFlight);
         }
+
+        // Drive dcore_cluster_size + dcore_failure_node_status + owned-locally
+        // from the dcore kernel (or redis fallback). Without this call, those
+        // gauges stay at zero even when gossip is healthy — surfaced live
+        // during the 2026-05-13 Block 9 verification on the colima cluster.
+        updateClusterMetrics({
+          kernel: this.dependencies.clusterAdapter && this.dependencies.clusterAdapter.cluster,
+          redisMesh: this.dependencies.redisMesh,
+          channelOwnership: this.dependencies._channelOwnershipRouter || this.dependencies.channelOwnership,
+          clusterMetrics,
+        }).catch((err) => {
+          log.warn({ err: err.message }, 'updateClusterMetrics failed');
+        });
       } catch (error) {
         log.error({ err: error.message }, 'failed to publish metrics');
       }
