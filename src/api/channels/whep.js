@@ -11,18 +11,43 @@ const lifecycle = require('../../cluster/lifecycle');
 const { proxySignalingRequest } = require('../../services/signaling-proxy');
 const flags = require('../../config/flags');
 
-function findProducerOfKind(deps, arn, kind) {
+/**
+ * Find a producer of `kind` for the channel, optionally restricted to a
+ * specific publisher's `participantId`.
+ *
+ * Without participantId: returns the first matching producer (legacy
+ *   behavior — fine for single-publisher channels, ambiguous for IVS Stages
+ *   multi-publisher scenarios).
+ *
+ * With participantId: returns only that participant's producer. This is what
+ *   IVS Stages auto-subscribe flows need — Stage SDK shim consumers WHEP
+ *   one specific publisher at a time, not "anyone in the channel". Without
+ *   this filter, WHEP could return the requester's OWN producer (causing
+ *   mediasoup's canConsume() to refuse and the m-line to drop, eventually
+ *   resulting in a 409 if every m-line drops).
+ *
+ * DTLS state: accepts both 'connected' AND 'connecting'. Mediasoup's
+ *   consume() internally waits for DTLS to complete before forwarding RTP,
+ *   so admitting a producer mid-handshake is safe. Skipping 'connecting'
+ *   producers caused a race window where a freshly-WHIP'd producer was
+ *   invisible to immediate WHEPs (Stage SDK shim auto-subscribe race).
+ */
+function findProducerOfKind(deps, arn, kind, participantId) {
   const room = deps.roomManager.getRoom(arn);
   if (room) {
-    for (const part of room.participants.values()) {
+    for (const [pid, part] of room.participants) {
+      if (participantId && pid !== participantId) continue;
       for (const p of part.producers.values()) {
         if (p.kind !== kind) continue;
         const live = deps.transportManager && deps.transportManager.getProducer(p.id);
         if (!live || live.closed) continue;
-        // Verify the producer's transport actually completed DTLS — a producer
-        // on a transport stuck in "new" will never deliver media.
+        // Skip producers whose transport hasn't started DTLS yet ('new').
+        // Accept 'connecting' — mediasoup's consume() waits for DTLS to
+        // complete before forwarding RTP, so we don't need to gate here.
         const tInfo = deps.transportManager.getTransportForProducer(p.id);
-        if (tInfo && tInfo.transport && tInfo.transport.dtlsState !== 'connected') continue;
+        if (tInfo && tInfo.transport
+            && tInfo.transport.dtlsState !== 'connected'
+            && tInfo.transport.dtlsState !== 'connecting') continue;
         return p.id;
       }
     }
@@ -30,7 +55,9 @@ function findProducerOfKind(deps, arn, kind) {
   // Fallback: piped producers from other nodes (registered in meshPipeManager).
   if (deps.meshPipeManager) {
     for (const [id, info] of deps.meshPipeManager.pipedProducers) {
-      if (info.roomId === arn && info.kind === kind) return id;
+      if (info.roomId !== arn || info.kind !== kind) continue;
+      if (participantId && info.participantId !== participantId) continue;
+      return id;
     }
   }
   return null;
@@ -83,11 +110,23 @@ module.exports = (deps) => {
 
     const { parsed, dtlsParameters } = parseOffer(sdp);
 
+    // The WHEP requester's OWN participant identity (used to track the
+    // consumer transport in the room). This is distinct from the OPTIONAL
+    // ?participantId= query param that tells us which PUBLISHER they want
+    // to consume from (next).
     const participantId = `whep-${Date.now()}`;
+    // ?participantId=X (or JWT participantId claim) selects a specific
+    // publisher to consume. Without it, findProducerOfKind returns the
+    // first matching producer in the room — fine for single-publisher
+    // channels, ambiguous for IVS Stages multi-publisher.
+    const targetParticipantId =
+      (req.query && typeof req.query.participantId === 'string' && req.query.participantId.trim())
+      || (req.token && req.token.participantId)
+      || null;
     const tInfo = await deps.transportManager.createConsumerTransport({
       roomId: arn, participantId
     });
-    log.info({ arn, transportId: tInfo.id, participantId }, 'WHEP transport created');
+    log.info({ arn, transportId: tInfo.id, participantId, targetParticipantId }, 'WHEP transport created');
     await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
     log.info({ arn, transportId: tInfo.id }, 'WHEP DTLS connect success');
 
@@ -98,9 +137,9 @@ module.exports = (deps) => {
     const roomParticipantCount = room ? room.participants.size : 0;
     for (const m of parsed.media) {
       if (m.type !== 'audio' && m.type !== 'video') continue;
-      const producerId = findProducerOfKind(deps, arn, m.type);
+      const producerId = findProducerOfKind(deps, arn, m.type, targetParticipantId);
       if (!producerId) {
-        log.info({ arn, transportId: tInfo.id, kind: m.type, roomParticipantCount }, 'WHEP producer lookup — none available');
+        log.info({ arn, transportId: tInfo.id, kind: m.type, targetParticipantId, roomParticipantCount }, 'WHEP producer lookup — none available');
         producerSurrogates.push(null);
         continue;
       }

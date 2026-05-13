@@ -132,6 +132,13 @@ function mockTransportManager({ canConsumeResult = true } = {}) {
     },
     _transports: transports,
     _consumers: consumers,
+    // findProducerOfKind in whep.js calls these for the liveness +
+    // DTLS-state checks. The mock doesn't track producer→transport, so
+    // return a fake transport with dtlsState='connected' to let the
+    // happy-path tests through. Tests that want a specific liveness/DTLS
+    // shape can override these on the returned mock.
+    getProducer: (producerId) => ({ id: producerId, closed: false }),
+    getTransportForProducer: () => ({ transport: { dtlsState: 'connected' } }),
   };
 }
 
@@ -526,6 +533,161 @@ async function testLocationHeaderFormat() {
   }
 }
 
+// ── New tests: participantId filter + DTLS-connecting acceptance ──────────
+
+async function testParticipantIdFilterPicksRightPublisher() {
+  // Two publishers in the same channel. ?participantId=B should select B's
+  // producer, not A's.
+  const arn = 'arn:local:channel:test/multi-pub';
+  const channelStore = mockChannelStore({ channels: [{ arn, streamKey: 'k' }] });
+
+  const partA = { participantId: 'pub-a', producers: new Map([['prod-a-video', { id: 'prod-a-video', kind: 'video' }]]) };
+  const partB = { participantId: 'pub-b', producers: new Map([['prod-b-video', { id: 'prod-b-video', kind: 'video' }]]) };
+  const room = { roomId: arn, participants: new Map([['pub-a', partA], ['pub-b', partB]]) };
+  const roomManager = mockRoomManager({ rooms: [room] });
+  const transportManager = mockTransportManager();
+  const router = mockRouter();
+
+  const flags = require('../src/config/flags');
+  const orig = flags.WHEP_REQUIRE_AUTH;
+  flags.WHEP_REQUIRE_AUTH = false;
+  try {
+    const [authMw, handler] = require('../src/api/channels/whep')({ channelStore, roomManager, transportManager, router });
+
+    const req = makeReq({
+      params: { arn: encodeURIComponent(arn) },
+      query: { participantId: 'pub-b' },
+      body: VALID_RECVONLY_SDP,
+    });
+    const res = makeRes();
+    await authMw(req, res, () => {});
+    await handler(req, res);
+
+    assert.strictEqual(res.statusCode, 201);
+    const consumers = Array.from(transportManager._consumers.values());
+    const videoConsumer = consumers.find((c) => c.consumer.kind === 'video');
+    assert.ok(videoConsumer, 'a video consumer should be created');
+    assert.strictEqual(videoConsumer.consumer.producerId, 'prod-b-video',
+      'consumer must bind to pub-b\'s producer, not pub-a\'s');
+  } finally {
+    flags.WHEP_REQUIRE_AUTH = orig;
+  }
+}
+
+async function testNoParticipantIdReturnsFirstAvailable() {
+  // Without ?participantId=, the request returns whichever publisher's
+  // producer iterates first — legacy single-publisher channel behavior.
+  const arn = 'arn:local:channel:test/single-pub';
+  const channelStore = mockChannelStore({ channels: [{ arn, streamKey: 'k' }] });
+  const part = { participantId: 'only', producers: new Map([['only-video', { id: 'only-video', kind: 'video' }]]) };
+  const room = { roomId: arn, participants: new Map([['only', part]]) };
+  const roomManager = mockRoomManager({ rooms: [room] });
+  const transportManager = mockTransportManager();
+  const router = mockRouter();
+
+  const flags = require('../src/config/flags');
+  const orig = flags.WHEP_REQUIRE_AUTH;
+  flags.WHEP_REQUIRE_AUTH = false;
+  try {
+    const [authMw, handler] = require('../src/api/channels/whep')({ channelStore, roomManager, transportManager, router });
+    const req = makeReq({ params: { arn: encodeURIComponent(arn) }, body: VALID_RECVONLY_SDP });
+    const res = makeRes();
+    await authMw(req, res, () => {});
+    await handler(req, res);
+    assert.strictEqual(res.statusCode, 201);
+  } finally {
+    flags.WHEP_REQUIRE_AUTH = orig;
+  }
+}
+
+async function testParticipantIdMismatchReturns409() {
+  // ?participantId=X but no publisher matches X → 409 (not "first available"
+  // — that would silently consume the wrong stream).
+  const arn = 'arn:local:channel:test/mismatch';
+  const channelStore = mockChannelStore({ channels: [{ arn, streamKey: 'k' }] });
+  const part = { participantId: 'pub-a', producers: new Map([['pa-video', { id: 'pa-video', kind: 'video' }]]) };
+  const room = { roomId: arn, participants: new Map([['pub-a', part]]) };
+  const roomManager = mockRoomManager({ rooms: [room] });
+  const transportManager = mockTransportManager();
+  const router = mockRouter();
+
+  const flags = require('../src/config/flags');
+  const orig = flags.WHEP_REQUIRE_AUTH;
+  flags.WHEP_REQUIRE_AUTH = false;
+  try {
+    const [authMw, handler] = require('../src/api/channels/whep')({ channelStore, roomManager, transportManager, router });
+    const req = makeReq({
+      params: { arn: encodeURIComponent(arn) },
+      query: { participantId: 'nobody-by-that-name' },
+      body: VALID_RECVONLY_SDP,
+    });
+    const res = makeRes();
+    await authMw(req, res, () => {});
+    await handler(req, res);
+    assert.strictEqual(res.statusCode, 409, 'mismatched participantId must return 409, not silent fallback');
+  } finally {
+    flags.WHEP_REQUIRE_AUTH = orig;
+  }
+}
+
+async function testDtlsConnectingProducerIsAcceptable() {
+  // A producer whose underlying transport is mid-DTLS (state='connecting')
+  // must still be selectable. Previously the function only accepted
+  // 'connected' which created a race where freshly-WHIP'd producers were
+  // invisible to immediate WHEPs.
+  const arn = 'arn:local:channel:test/dtls-race';
+  const channelStore = mockChannelStore({ channels: [{ arn, streamKey: 'k' }] });
+  const part = { participantId: 'p', producers: new Map([['p-video', { id: 'p-video', kind: 'video' }]]) };
+  const room = { roomId: arn, participants: new Map([['p', part]]) };
+  const roomManager = mockRoomManager({ rooms: [room] });
+  const transportManager = mockTransportManager();
+  // Override the mock to return a transport whose DTLS is still negotiating.
+  transportManager.getTransportForProducer = () => ({ transport: { dtlsState: 'connecting' } });
+  const router = mockRouter();
+
+  const flags = require('../src/config/flags');
+  const orig = flags.WHEP_REQUIRE_AUTH;
+  flags.WHEP_REQUIRE_AUTH = false;
+  try {
+    const [authMw, handler] = require('../src/api/channels/whep')({ channelStore, roomManager, transportManager, router });
+    const req = makeReq({ params: { arn: encodeURIComponent(arn) }, body: VALID_RECVONLY_SDP });
+    const res = makeRes();
+    await authMw(req, res, () => {});
+    await handler(req, res);
+    assert.strictEqual(res.statusCode, 201,
+      'producer with dtlsState=connecting must be selectable (mediasoup consume() waits for DTLS internally)');
+  } finally {
+    flags.WHEP_REQUIRE_AUTH = orig;
+  }
+}
+
+async function testDtlsNewProducerIsRejected() {
+  // dtlsState='new' = no DTLS attempt yet. Producer will never deliver
+  // media. Must skip.
+  const arn = 'arn:local:channel:test/dtls-new';
+  const channelStore = mockChannelStore({ channels: [{ arn, streamKey: 'k' }] });
+  const part = { participantId: 'p', producers: new Map([['p-video', { id: 'p-video', kind: 'video' }]]) };
+  const room = { roomId: arn, participants: new Map([['p', part]]) };
+  const roomManager = mockRoomManager({ rooms: [room] });
+  const transportManager = mockTransportManager();
+  transportManager.getTransportForProducer = () => ({ transport: { dtlsState: 'new' } });
+  const router = mockRouter();
+
+  const flags = require('../src/config/flags');
+  const orig = flags.WHEP_REQUIRE_AUTH;
+  flags.WHEP_REQUIRE_AUTH = false;
+  try {
+    const [authMw, handler] = require('../src/api/channels/whep')({ channelStore, roomManager, transportManager, router });
+    const req = makeReq({ params: { arn: encodeURIComponent(arn) }, body: VALID_RECVONLY_SDP });
+    const res = makeRes();
+    await authMw(req, res, () => {});
+    await handler(req, res);
+    assert.strictEqual(res.statusCode, 409, 'producer stuck in dtls=new must be skipped → 409');
+  } finally {
+    flags.WHEP_REQUIRE_AUTH = orig;
+  }
+}
+
 async function main() {
   console.log('\n=== WHEP endpoint integration tests (hub#348) ===');
   const results = [];
@@ -537,6 +699,11 @@ async function main() {
   results.push(await runTest('empty body returns 415', testEmptySdpReturns415));
   results.push(await runTest('piped producer lookup via meshPipeManager', testPipedProducerLookup));
   results.push(await runTest('Location header format', testLocationHeaderFormat));
+  results.push(await runTest('?participantId=X picks right publisher (multi-pub Stage)', testParticipantIdFilterPicksRightPublisher));
+  results.push(await runTest('no ?participantId= returns first available (legacy single-pub)', testNoParticipantIdReturnsFirstAvailable));
+  results.push(await runTest('?participantId=X with no match returns 409 (no silent fallback)', testParticipantIdMismatchReturns409));
+  results.push(await runTest('producer with dtls=connecting is selectable (race-window fix)', testDtlsConnectingProducerIsAcceptable));
+  results.push(await runTest('producer stuck in dtls=new is skipped', testDtlsNewProducerIsRejected));
 
   const passed = results.filter(Boolean).length;
   const total = results.length;
