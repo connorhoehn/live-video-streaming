@@ -101,6 +101,32 @@ module.exports = (dependencies) => {
   // /api/metrics K1 fix). Surfaced by validate-full-lifecycle.sh step 11.
   router.use('/admin/cleanup', cleanupAdmin(dependencies));
 
+  // Lifecycle drain — k8s preStop hook hits this to flip the draining
+  // flag BEFORE SIGTERM. Effects: WHIP/WHEP handlers immediately 503 new
+  // traffic (LB drops the pod from rotation within seconds), but
+  // existing transports keep running. The actual graceful shutdown
+  // (RecordingManager.activeCount() poll + ownership.releaseAll() +
+  // cluster.signalLeaving()) happens later when SIGTERM arrives.
+  //
+  // Idempotent — calling twice is safe; second call is a no-op. Auth-
+  // gated via admin token: the preStop curl injects ADMIN_TOKEN from the
+  // pod's env, so an external caller can't drain a pod accidentally.
+  router.post('/admin/lifecycle/drain', (req, res) => {
+    try {
+      const lifecycle = require('../../cluster/lifecycle');
+      if (!lifecycle.isDraining()) {
+        // Use the lifecycle module's state directly — we don't want to run
+        // gracefulShutdown() here (it polls + waits + tries to close
+        // workers). The preStop is "just flip the flag fast"; SIGTERM
+        // drives the real shutdown.
+        lifecycle.markDraining();
+      }
+      res.json({ ok: true, draining: true });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   // Prometheus text-format scrape target. The handler defers to
   // qoeCollector.formatPrometheus() which exposes the prom-client Registry
   // populated by src/observability/metrics.js (legacy sfu_* metrics) and

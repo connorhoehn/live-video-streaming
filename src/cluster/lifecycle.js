@@ -25,6 +25,18 @@ function isDraining() {
 }
 
 /**
+ * Flip the draining flag without running the full graceful shutdown.
+ * Intended for the k8s preStop hook — it pre-marks the pod as draining
+ * BEFORE SIGTERM, so WHIP/WHEP handlers start 503'ing immediately and
+ * the load balancer can rotate the pod out cleanly. SIGTERM arriving
+ * later then drives the actual recording-flush + ownership-release
+ * via `gracefulShutdown()`.
+ */
+function markDraining() {
+  state.draining = true;
+}
+
+/**
  * Reset the drain flag. Test-only; production code never un-drains a pod.
  */
 function _resetForTests() {
@@ -169,5 +181,6 @@ async function gracefulShutdown(deps = {}, opts = {}) {
 module.exports = {
   gracefulShutdown,
   isDraining,
+  markDraining,
   _resetForTests,
 };

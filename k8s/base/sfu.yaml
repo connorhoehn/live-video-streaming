@@ -36,13 +36,46 @@ spec:
       labels:
         app: sfu
     spec:
-      # See note in k8s/sfu.yaml: graceful drain (src/cluster/lifecycle.js)
-      # needs DRAIN_TIMEOUT_MS (default 20s) plus teardown budget.
-      terminationGracePeriodSeconds: 30
+      # Graceful drain budget:
+      #   1. k8s sends `preStop` → pod hits /api/admin/lifecycle/drain which
+      #      flips the draining flag. WHIP/WHEP handlers start 503'ing new
+      #      traffic immediately; LB rotates the pod out within ~5s. The
+      #      preStop SLEEP gives the LB time before SIGTERM arrives.
+      #   2. SIGTERM fires → server.js gracefulShutdown() runs the real
+      #      drain: RecordingManager.activeCount() poll for up to
+      #      DRAIN_TIMEOUT_MS (default 20s), ownership.release(arn) for
+      #      every claimed channel, cluster.signalLeaving() so peers learn
+      #      we're gone in <1s instead of waiting 6s for FailureDetector.
+      #   3. Force-exit safety net at server.js:21-25 caps total shutdown
+      #      at drainBudget + 8s.
+      #
+      # Total budget: 5s preStop + 20s drain + 8s teardown + 7s margin = 40s.
+      # terminationGracePeriodSeconds MUST exceed all of this or k8s sends
+      # SIGKILL mid-shutdown and recordings get truncated.
+      terminationGracePeriodSeconds: 45
       containers:
         - name: sfu
           image: live-streaming/sfu
           imagePullPolicy: IfNotPresent
+          lifecycle:
+            preStop:
+              exec:
+                # Mark draining BEFORE SIGTERM so the LB stops sending new
+                # traffic during the SIGTERM-handled drain step. The sleep
+                # gives the readiness probe and kube-proxy time to drop the
+                # pod from Endpoints before the actual shutdown.
+                #
+                # Auth uses ADMIN_TOKEN from the pod env (set via secret in
+                # production overlays) so an external caller can't drain
+                # the pod by accident.
+                command:
+                  - /bin/sh
+                  - -c
+                  - >-
+                    curl -sfX POST
+                    -H "Authorization: Bearer ${ADMIN_TOKEN:-admin}"
+                    http://localhost:3001/api/admin/lifecycle/drain > /dev/null || true;
+                    sleep 5
           env:
             - name: NODE_ID
               valueFrom:
