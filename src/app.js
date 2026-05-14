@@ -219,9 +219,19 @@ class Application {
     });
 
     // WebRtcServer: pin all transports to a single port so kubectl port-forward works.
+    //
+    // Split UDP / TCP announced addresses so local dev can route the
+    // browser-publish path over ICE-TCP via `kubectl port-forward
+    // 40001:40001`. UDP candidates announce the pod IP (cross-pod media
+    // path inside the cluster), TCP candidates announce
+    // MEDIASOUP_ANNOUNCED_IP_TCP — defaults to the same UDP IP for cloud
+    // deployments where there's no port-forward, but local overlays set
+    // MEDIASOUP_ANNOUNCED_IP_TCP=127.0.0.1 so the browser reaches the
+    // SFU via the host loopback.
     const rtcPort = parseInt(process.env.MEDIASOUP_RTC_TCP_PORT) || 40001;
+    const tcpAnnouncedIp = process.env.MEDIASOUP_ANNOUNCED_IP_TCP || this.config.mediasoupAnnouncedIp;
     const listenInfos = [
-      { protocol: 'tcp', ip: '0.0.0.0', announcedAddress: this.config.mediasoupAnnouncedIp, port: rtcPort },
+      { protocol: 'tcp', ip: '0.0.0.0', announcedAddress: tcpAnnouncedIp, port: rtcPort },
     ];
     if (process.env.ENABLE_UDP !== 'false') {
       const udpPort = parseInt(process.env.MEDIASOUP_RTC_PORT) || 40000;
