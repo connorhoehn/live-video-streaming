@@ -16,10 +16,12 @@ interface NodeCard {
 }
 
 // Number of SFU pods Tilt port-forwards in local dev (see Tiltfile
-// sfu-port-forwards local_resource — `for ord in 0 1 2`). Bump if you
-// scale the StatefulSet locally; ordinals beyond this are treated as
-// ghost membership entries (stale dcore failure-detector state from
-// previous StatefulSet sizes) and don't get clickable "Open" links.
+// sfu-port-forwards local_resource — `for ord in 0 1 2`). HPA can scale
+// the StatefulSet beyond this; those higher-ordinal pods are REAL
+// (live in the cluster) but unreachable from the browser because Tilt
+// only forwards the first three. The "no-forward" badge in the UI
+// flags them so the operator knows clicking "Open" wouldn't work,
+// without misclassifying them as dead.
 const LOCAL_FORWARDED_POD_COUNT = 3;
 
 /**
@@ -46,14 +48,20 @@ function directUrlForPod(nodeId: string): string | null {
 }
 
 /**
- * Heuristic: is this node a "ghost"? In local dev, the dcore failure
- * detector sometimes carries stale membership entries from previous
- * larger StatefulSet sizes and reports them ALIVE despite the pods
- * being gone. We can't truly verify k8s state from the UI, but we
- * can flag sfu-N where N is beyond the locally-forwarded range so
- * the card visually signals "this is probably stale".
+ * Heuristic: does this node lack a host-side port-forward in this dev setup?
+ *
+ * Higher-ordinal SFU pods (sfu-3+) typically come from HPA scale-up. They
+ * are real, working pods inside the cluster — just not reachable from the
+ * laptop's browser because Tilt's sfu-port-forwards local_resource only
+ * forwards the first LOCAL_FORWARDED_POD_COUNT pods. The "no-forward"
+ * badge informs the operator that "Open this pod" wouldn't work, without
+ * implying the pod itself is unhealthy.
+ *
+ * (Earlier versions called this "ghost" assuming stale dcore membership;
+ * the 2026-05-14 load-baseline soak showed HPA actually scales beyond 3
+ * pods, so the prior name was misleading.)
  */
-function isGhostPod(nodeId: string): boolean {
+function lacksPortForward(nodeId: string): boolean {
   if (typeof window === 'undefined') return false;
   if (window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') return false;
   const m = String(nodeId).match(/^sfu-(\d+)$/);
@@ -182,25 +190,25 @@ export function Nodes() {
               ? 'inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#1d4029] rounded-[3px] text-[11px] text-[var(--green)]'
               : 'inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#5a4310] rounded-[3px] text-[11px] text-[var(--yellow)]';
             const direct = directUrlForPod(id);
-            const ghost = isGhostPod(id);
+            const noForward = lacksPortForward(id);
             // Highlight the card representing the pod currently serving this UI session.
             const isCurrent = direct && typeof window !== 'undefined'
               && window.location.port === String(3901 + parseInt(id.match(/^sfu-(\d+)$/)?.[1] || '-1', 10) * 10);
             return (
               <div
-                className={`bg-[var(--panel)] border ${isCurrent ? 'border-[var(--accent)]' : 'border-[var(--border)]'} rounded-md p-3 ${ghost ? 'opacity-60' : ''}`}
+                className={`bg-[var(--panel)] border ${isCurrent ? 'border-[var(--accent)]' : 'border-[var(--border)]'} rounded-md p-3 ${noForward ? 'opacity-75' : ''}`}
                 key={id}
               >
                 <h4 className="m-0 mb-2 text-sm flex items-center gap-2 flex-wrap">
                   <Link to={`/nodes/${id}`} className="text-inherit no-underline hover:text-[var(--accent)]">{id}</Link>
                   <span className={tagClass}>{health ? 'up' : 'unreachable'}</span>
                   {isCurrent ? <span className="inline-block px-1.5 py-px bg-[var(--accent)] text-black rounded-[3px] text-[10px] font-semibold">this pod</span> : null}
-                  {ghost ? (
+                  {noForward ? (
                     <span
                       className="inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#5a4310] rounded-[3px] text-[10px] text-[var(--yellow)]"
-                      title="Stale membership entry: dcore reports this pod ALIVE but no port-forward exists for it. Likely a phantom from a previous StatefulSet size — distributed-core's failure detector hasn't aged it out."
+                      title="Real cluster pod (typically HPA-scaled) but no kubectl port-forward in this dev setup — only the first 3 pods get host-side ports. Production deployments with a real LB route to this pod normally."
                     >
-                      ghost
+                      no-forward
                     </span>
                   ) : null}
                 </h4>

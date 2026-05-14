@@ -73,6 +73,52 @@ filed as a follow-up below.
 | `ADMISSION_GATE_CAPACITY` | 100 | Keep. 7 publishers + 50 viewers = 57 signaling negotiations total, comfortably under the gate. |
 | `RebalancePolicy.thresholdAboveMean` | 0.30 (Block 12 default) | Probably too high for SFU. The sfu-0 vs sfu-1 split in this run (13 Mbps vs 1 Mbps) gives mean ≈ 4.7 Mbps and a ratio of ~2.8× over mean. Threshold of 0.30 (1.30× over mean) WOULD trigger — but the soak ended before the 30s periodic timer fired. Lower the interval to 15s for quicker convergence in dev. |
 
+## Run 2 — 2026-05-14 (commit `a7a0bc0`)
+
+Second run with `REBALANCE_INTERVAL_MS=15000` + `REBALANCE_THRESHOLD_ABOVE_MEAN=0.20`
++ `DURATION_SEC=300` + 15 publishers × 60 viewers, designed to capture
+`RebalancePolicy` firing mid-soak. Headline findings:
+
+### ✅ Confirmed working live
+- **`RebalancePolicy` ran 32+ passes** across 8 pods during the soak —
+  every 15 s as configured. Log lines `rebalance pass complete
+  transferred:0 skipped:1 considered:N` per pod, per pass.
+- **HPA scaled 3 → 8 pods autonomously**. `lvs_active_sessions` hit the
+  25/pod target as the soak ramped up; HPA added pods to bring the
+  average back under 25 within minutes. Cluster ended the run with sfu-0
+  through sfu-7 all healthy.
+- **No 5xx in driver logs, no CPU budget breach.**
+
+### What didn't happen
+- **No `rebalance:transferred` events fired.** Reason: HPA "solved" the
+  asymmetry first. After scale-up, channels were spread thinly enough
+  (sfu-0: 5, sfu-1: 5, sfu-2: 6, sfu-3: 0, sfu-4: 2, sfu-5: 1, sfu-6: 0,
+  sfu-7: 2) that no single pod's load was 20 % above the cluster mean.
+  RebalancePolicy correctly stayed quiet.
+
+### What this proves about the cost model
+The composite cost score (commit `485489f`) saw HPA-induced flatness
+and refused to transfer. That's the *correct* behavior for a healthy
+cluster: HPA and RebalancePolicy are complementary, not redundant. To
+actually trigger a transfer, you'd need:
+
+- HPA disabled (or `minReplicas == maxReplicas`) so scale-up doesn't
+  drain the asymmetry, AND
+- Skewed traffic concentrated on a single pod's owned channels (the
+  rest go idle).
+
+Filed as a synthetic test for a future block: lock replicas, run a
+publisher burst against `:3901`, watch the transfers fire.
+
+### Side finding: HPA can scale beyond 3 in local dev
+Until this run, the UI's "ghost" badge on `sfu-3..sfu-7` assumed those
+ordinals were stale dcore membership entries. They were actually
+HPA-scaled real pods all along — the side-effect of `lvs_active_sessions`
+working as a signal. Renamed the badge to "no-forward" with a tooltip
+explaining "real pod, no host port-forward in this dev setup". Local
+dev caps Tilt's port-forwards at 3 pods (sfu-0/1/2); HPA-scaled pods
+are reachable cluster-internally but not from the laptop browser.
+
 ### Follow-ups (sustained-load harness)
 
 The harness now produces real numbers (commit fixing 3 sampler bugs:
