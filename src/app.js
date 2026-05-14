@@ -907,6 +907,20 @@ class Application {
         if (this.dependencies.admissionGate) {
           const stats = this.dependencies.admissionGate.getStats();
           clusterMetrics.setAdmissionGateInflight(stats.inFlight);
+          if (stats.maxConcurrent > 0) {
+            clusterMetrics.setAdmissionGateUtilization(stats.inFlight / stats.maxConcurrent);
+          }
+        }
+
+        // Session count = active producers + consumers across all transports.
+        // Used by the custom-metrics HPA as the primary autoscaling signal,
+        // because CPU is a bad proxy for SFU load (opus-only passthrough is
+        // CPU-cheap; VP9 transcode is CPU-expensive at 5x fewer sessions).
+        if (this.dependencies.transportManager) {
+          const tm = this.dependencies.transportManager;
+          const producers = (typeof tm.getProducerCount === 'function') ? tm.getProducerCount() : 0;
+          const consumers = (typeof tm.getConsumerCount === 'function') ? tm.getConsumerCount() : 0;
+          clusterMetrics.setActiveSessions((Number(producers) || 0) + (Number(consumers) || 0));
         }
 
         // Drive dcore_cluster_size + dcore_failure_node_status + owned-locally

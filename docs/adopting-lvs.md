@@ -344,6 +344,58 @@ against a 3-pod cluster before promoting.
 
 ---
 
+## Autoscaling
+
+The shipped HPA at `k8s/base/sfu-hpa.yaml` uses three signals in priority
+order:
+
+1. **`lvs_admission_gate_utilization`** (target `0.70`) — primary SFU signal,
+   the fraction of admission-gate slots in use. Climbing toward 1.0 means
+   the pod is at its signaling-handshake capacity wall and new WHIP/WHEP
+   requests will start 503'ing.
+2. **`lvs_active_sessions`** (target `50` per pod) — producer+consumer
+   count. Tracks sustained media load.
+3. **CPU** (target `70%`) — fallback for transcode-heavy outliers.
+
+HPA picks the MAX desired replicas across signals, so adding the SFU
+metrics never de-triggers a CPU-based scale-up.
+
+The custom metrics (1 + 2) are Prometheus gauges; for HPA to consume them
+you need:
+
+```sh
+# 1. Prometheus is already in k8s/base/prometheus.yaml. Confirm it scrapes
+#    /api/metrics on each SFU pod (see prometheus-config ConfigMap).
+# 2. Install prometheus-adapter to surface Prometheus gauges as
+#    custom-metrics-api resources.
+helm install prometheus-adapter prometheus-community/prometheus-adapter \
+  --namespace prometheus \
+  --set prometheus.url=http://prometheus.live-streaming \
+  --set prometheus.port=9090 \
+  --set rules.custom[0].seriesQuery='lvs_admission_gate_utilization{namespace!="",pod!=""}' \
+  --set rules.custom[0].resources.overrides.namespace.resource=namespace \
+  --set rules.custom[0].resources.overrides.pod.resource=pod \
+  --set rules.custom[0].name.matches='lvs_admission_gate_utilization' \
+  --set rules.custom[0].metricsQuery='avg_over_time(<<.Series>>{<<.LabelMatchers>>}[1m])'
+# Repeat the rules.custom[N] block for lvs_active_sessions.
+```
+
+When the adapter isn't installed, HPA logs `unable to fetch metric` for
+the custom signals and falls back to CPU. The cluster keeps working.
+
+### Distributed-core RebalancePolicy
+
+Beyond HPA-driven replica changes, the SFU runs a periodic
+`RebalancePolicy` (`src/app.js` near the clusterAdapter init) that walks
+locally-owned channels every 30s and transfers ownership to less-loaded
+peers when this pod is >30% above the cluster-mean egress. Configurable
+via env (not exposed yet — defaults are reasonable for most workloads).
+
+Combined: HPA adds/removes pods on the time-scale of minutes;
+RebalancePolicy redistributes existing channels on the time-scale of
+seconds. The two are complementary — HPA changes the denominator,
+RebalancePolicy moves the numerator.
+
 ## Capacity sizing
 
 LVS has been built against an IVS-parity surface that includes

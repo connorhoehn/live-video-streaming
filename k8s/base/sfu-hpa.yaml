@@ -1,3 +1,41 @@
+# Horizontal Pod Autoscaler for the SFU StatefulSet.
+#
+# Strategy: multi-metric, "scale on the worst signal". HPA evaluates each
+# metric independently, computes a desired-replica count for each, and picks
+# the MAX. So adding signals only increases responsiveness — it can never
+# de-trigger a scale-up that one signal would have triggered on its own.
+#
+# Signals (in priority order):
+#
+# 1. `lvs_admission_gate_utilization` (Pods custom metric, target 0.70).
+#    The canonical SFU autoscale signal — directly measures whether the pod
+#    is approaching its in-flight-signaling capacity wall. Climbing toward
+#    1.0 means rejections are imminent. 0.70 target gives ~30% headroom for
+#    burst arrivals (a popular publisher starting + the fan-out of viewers
+#    that follows).
+#
+# 2. `lvs_active_sessions` (Pods custom metric, target 50).
+#    Producer+consumer count per pod. Tracks sustained media load
+#    independent of the signaling-handshake rate. 50 is the reference
+#    capacity from the IVS-parity 50×500 surface (50 publishers OR
+#    aggregate-of-consumers per pod under modest viewer fanout). Override
+#    via your cluster sizing exercise — see docs/load-baseline.md.
+#
+# 3. `cpu` (Resource utilization, target 70%).
+#    Fallback for the worst-case transcode-heavy workload where the custom
+#    metrics underestimate true load. 70% leaves headroom for the kernel
+#    drain path (signalLeaving + ownership.releaseAll() take a few seconds
+#    of CPU during a scale-down).
+#
+# The custom metrics (1 + 2) require Prometheus + prometheus-adapter so
+# the k8s custom-metrics API can serve them. If the adapter isn't
+# installed, HPA logs "unable to fetch metric" but the CPU signal still
+# drives scaling. See docs/adopting-lvs.md §Autoscaling for setup.
+#
+# Scale-up is aggressive (2 pods per 15s, 10s stabilization) because SFU
+# session arrival is bursty. Scale-down is conservative (60s stabilization)
+# to avoid flapping when a popular stream ends — viewers don't all leave
+# at once and the recently-orphaned channels need a moment to settle.
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
@@ -11,12 +49,35 @@ spec:
   minReplicas: 3
   maxReplicas: 8
   metrics:
+    # SFU-shaped signals — preferred over CPU (see header).
+    - type: Pods
+      pods:
+        metric:
+          name: lvs_admission_gate_utilization
+        target:
+          type: AverageValue
+          # 0.70 → start scaling up when the average pod is at 70% of its
+          # admission-gate capacity. Adjust together with ADMISSION_GATE_CAPACITY
+          # (default 100 per pod) when sizing for a known peak.
+          averageValue: "700m"
+    - type: Pods
+      pods:
+        metric:
+          name: lvs_active_sessions
+        target:
+          type: AverageValue
+          # 50 sessions per pod. Reference number from the IVS-parity
+          # capacity target — replace with your measured baseline.
+          averageValue: "50"
+    # CPU is the fallback. Threshold lifted from 60% → 70% because the
+    # custom metrics now carry the primary autoscale signal; CPU only
+    # needs to catch transcode-heavy outliers the custom metrics miss.
     - type: Resource
       resource:
         name: cpu
         target:
           type: Utilization
-          averageUtilization: 60
+          averageUtilization: 70
   behavior:
     scaleUp:
       stabilizationWindowSeconds: 10

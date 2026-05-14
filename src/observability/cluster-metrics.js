@@ -141,6 +141,27 @@ const admissionGateRejectedTotal = new Counter({
   registers: [register]
 });
 
+// Derived: in-flight / capacity ratio. 0 = idle, 1 = saturated, can exceed 1
+// transiently between an acquire+reject and the gauge's next sample. This is
+// the canonical autoscaling signal — sustained values approaching 1.0 mean
+// the pod is at its signaling-capacity wall and HPA / OnDemandScaler should
+// add replicas before the rejection rate climbs.
+const admissionGateUtilization = new Gauge({
+  name: 'lvs_admission_gate_utilization',
+  help: 'Admission gate utilization (inflight / capacity, 0.0–1.0)',
+  registers: [register]
+});
+
+// SFU-shaped autoscaling signal: total active producers + consumers on this
+// pod. CPU is a bad signal for an SFU (opus-only passthrough sips CPU; VP9
+// transcode pegs it at 90% with 5 streams), so HPA / OnDemandScaler should
+// prefer the session-count gauge for replica decisions.
+const activeSessions = new Gauge({
+  name: 'lvs_active_sessions',
+  help: 'Active SFU sessions on this pod (producers + consumers)',
+  registers: [register]
+});
+
 // Initialize unlabeled gauges/counters so /metrics shows them as 0 immediately
 // rather than waiting for the first set/inc call. Labeled metrics only appear
 // after their first labels() call, which is the prom-client convention.
@@ -149,6 +170,8 @@ ownedLocally.set(0);
 lockHeldLocally.set(0);
 admissionGateInflight.set(0);
 admissionGateCapacity.set(0);
+admissionGateUtilization.set(0);
+activeSessions.set(0);
 // Counters start at 0 by definition once registered; touch them so they
 // appear in /metrics output without needing a first inc().
 orphanedTotal.inc(0);
@@ -169,6 +192,8 @@ module.exports = {
   admissionGateInflight,
   admissionGateCapacity,
   admissionGateRejectedTotal,
+  admissionGateUtilization,
+  activeSessions,
   // Setter helpers — preferred call surface for migration-phase wiring.
   setClusterSize: (n) => clusterSize.set(n),
   setMemberStatus: (node, status) => clusterMemberStatus.labels(node).set(status),
@@ -181,7 +206,9 @@ module.exports = {
   incJwtVerified: (alg, result) => jwtVerifiedTotal.labels(alg, result).inc(),
   setAdmissionGateInflight: (n) => admissionGateInflight.set(n),
   setAdmissionGateCapacity: (n) => admissionGateCapacity.set(n),
+  setAdmissionGateUtilization: (ratio) => admissionGateUtilization.set(ratio),
   incAdmissionGateRejected: () => admissionGateRejectedTotal.inc(),
+  setActiveSessions: (n) => activeSessions.set(n),
   // Re-export the shared register so callers can reach it without a second import.
   register
 };
