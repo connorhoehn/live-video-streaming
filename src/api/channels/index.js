@@ -278,6 +278,13 @@ module.exports = (deps) => {
     try {
       if (!channelOwnership || !deps.redisMesh || !deps.redisMesh.connected) return next();
       if (req.headers['x-sfu-proxied'] === '1') return next();
+      // Local-dev direct-mode escape hatch (mirrors the WHEP-side bypass in
+      // src/api/channels/whep.js). When the operator opens
+      // http://localhost:39N1/.../whep with `X-SFU-Direct: 1`, they want
+      // pod sfu-N to handle the request locally from its piped producer
+      // — not 307 them to the channel owner. This is how the per-pod
+      // port-forwards expose real cross-pod consumer placement in the UI.
+      if (req.headers['x-sfu-direct'] === '1' || (req.query && req.query.direct === '1')) return next();
       if (!OWNED_PATTERNS.some((re) => re.test(req.path))) return next();
       // First segment of the path is the ARN (URL-encoded).
       const firstSeg = req.path.split('/').filter(Boolean)[0];
