@@ -33,6 +33,7 @@ const { defaultLoadSampler } = require('./cluster/peerLoad');
 
 // Recording & media pipeline
 const RecordingManager = require('./recording/RecordingManager');
+const RecordingUploadRetry = require('./recording/recording-upload-retry');
 const MeshPipeManager = require('./mesh/MeshPipeManager');
 const ViewerTracker = require('./services/ViewerTracker');
 const ThumbnailManager = require('./thumbnails/ThumbnailManager');
@@ -433,6 +434,18 @@ class Application {
     // RecordingManager — auto-record streams to disk/S3
     const recordingEnabled = (process.env.RECORDING_ENABLED || 'true') !== 'false';
     if (recordingEnabled) {
+      // Block 22: durable upload-retry queue. Lives in Redis so a transient
+      // S3 failure followed by pod termination doesn't lose the segment.
+      // Wire BEFORE RecordingManager so the manager can hand failed uploads
+      // off at construction time. The drain interval-poller uses the same
+      // backend.putFile() that the inline upload uses.
+      const retryRedis = this.dependencies._channelRedis || this.dependencies.redisMesh || null;
+      const uploadRetry = new RecordingUploadRetry({
+        redisMesh: retryRedis,
+        nodeId: this.config.nodeId,
+      });
+      this.dependencies.recordingUploadRetry = uploadRetry;
+
       this.dependencies.recordingManager = new RecordingManager({
         router: this.dependencies.router,
         transportManager: this.dependencies.transportManager,
@@ -441,9 +454,43 @@ class Application {
         meshPipeManager: this.dependencies.meshPipeManager,
         webhookDispatcher: this.dependencies.webhookDispatcher,
         coordination: this.dependencies.coordination || null,
+        uploadRetry,
         outputDir: process.env.RECORDING_DIR || '/tmp/recordings',
       });
       this.dependencies.recordingManager.startTickLoop(3000);
+
+      // Drain function: rebuild the storage backend from the per-recording
+      // channel config and re-issue the putFile. Recording config may have
+      // mutated since the original attempt; we accept that — the s3Key is
+      // stable from the original enqueue. If the channel record is gone
+      // entirely we fall back to a bare s3 backend using AWS_* env credentials
+      // (same as the original S3Backend default-path).
+      const { createBackend } = require('./storage');
+      const fs = require('fs');
+      uploadRetry.start(async (entry) => {
+        if (!entry || !entry.localPath || !entry.s3Key) {
+          throw new Error('malformed retry entry');
+        }
+        // Skip silently if the local file has been GC'd — we can't recover.
+        if (!fs.existsSync(entry.localPath)) {
+          throw new Error('local file missing');
+        }
+        let backend;
+        try {
+          const ch = await this.dependencies.channelStore.get(entry.arn);
+          const cfg = (ch && ch.recordingConfiguration) || {};
+          backend = createBackend({
+            destination: cfg.destination || 's3',
+            outputDir: process.env.RECORDING_DIR || '/tmp/recordings',
+            s3: cfg.s3 || (entry.s3Bucket ? { bucket: entry.s3Bucket } : {}),
+            gcs: cfg.gcs,
+            azure: cfg.azure,
+          });
+        } catch (err) {
+          throw new Error(`backend init failed: ${err.message}`);
+        }
+        await backend.putFile(entry.s3Key, entry.localPath, 'video/mp4');
+      });
     }
 
     // ThumbnailManager — periodic JPEG snapshots per channel for dashboard previews
@@ -1002,6 +1049,13 @@ class Application {
     if (this.dependencies.qoeCollector) this.dependencies.qoeCollector.stop();
     if (this.dependencies.webhookDispatcher) this.dependencies.webhookDispatcher.stop();
     if (this.dependencies.meshPipeManager) this.dependencies.meshPipeManager.stop();
+    // Stop the retry-queue drain BEFORE recordingManager.stopAll() so a
+    // last-second segment failure from the final flush doesn't race with
+    // a partially-torn-down queue. The queue contents live in Redis and
+    // survive — the next pod to boot picks up the drain.
+    if (this.dependencies.recordingUploadRetry) {
+      try { this.dependencies.recordingUploadRetry.stop(); } catch (_) {}
+    }
     if (this.dependencies.recordingManager) await this.dependencies.recordingManager.stopAll();
 
     // Stop the rebalancer + peer-load gossip BEFORE the cluster shuts down,

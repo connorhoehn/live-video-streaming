@@ -141,6 +141,17 @@ const admissionGateRejectedTotal = new Counter({
   registers: [register]
 });
 
+// Recording-upload durable retry queue (Block 22). Labels:
+//   success — upload retried and eventually succeeded
+//   fail    — upload attempt failed, will retry (transient)
+//   dropped — exhausted maxAttempts, segment discarded
+const recordingUploadRetryTotal = new Counter({
+  name: 'lvs_recording_upload_retry_total',
+  help: 'Recording-segment upload retry outcomes (success|fail|dropped)',
+  labelNames: ['result'],
+  registers: [register]
+});
+
 // Derived: in-flight / capacity ratio. 0 = idle, 1 = saturated, can exceed 1
 // transiently between an acquire+reject and the gauge's next sample. This is
 // the canonical autoscaling signal — sustained values approaching 1.0 mean
@@ -202,6 +213,11 @@ mediasoupWorkerCpuSecondsTotal.inc(0);
 orphanedTotal.inc(0);
 duplicateClaimTotal.inc(0);
 admissionGateRejectedTotal.inc(0);
+// Labeled counter — initialize each result label so /metrics shows them as
+// zero immediately. Without these, the labels only appear after first inc().
+recordingUploadRetryTotal.labels('success').inc(0);
+recordingUploadRetryTotal.labels('fail').inc(0);
+recordingUploadRetryTotal.labels('dropped').inc(0);
 
 module.exports = {
   // Metric objects (exposed for tests and advanced wiring; prefer setters below).
@@ -217,6 +233,7 @@ module.exports = {
   admissionGateInflight,
   admissionGateCapacity,
   admissionGateRejectedTotal,
+  recordingUploadRetryTotal,
   admissionGateUtilization,
   activeSessions,
   mediasoupWorkerCpuSecondsTotal,
@@ -235,6 +252,8 @@ module.exports = {
   setAdmissionGateCapacity: (n) => admissionGateCapacity.set(n),
   setAdmissionGateUtilization: (ratio) => admissionGateUtilization.set(ratio),
   incAdmissionGateRejected: () => admissionGateRejectedTotal.inc(),
+  // result: 'success' | 'fail' | 'dropped'
+  incRecordingUploadRetry: (result) => recordingUploadRetryTotal.labels(result).inc(),
   setActiveSessions: (n) => activeSessions.set(n),
   // Pass the per-interval delta (seconds of CPU consumed since last sample).
   // Counter is monotonic; gauge is instantaneous fraction-of-one-core.

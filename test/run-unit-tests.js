@@ -98,6 +98,7 @@ const UNIT_TESTS = [
   'rateLimit.test.js',
   'recording-gc.test.js',
   'recording-manager.test.js',
+  'recording-upload-retry.test.js',
   'redis-pubsub-duplicate.test.js',
   'rtmp-ingest.test.js',
   'self-healing.test.js',

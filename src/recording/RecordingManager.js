@@ -157,7 +157,7 @@ function arnSafe(arn) {
 }
 
 class RecordingManager {
-  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, coordination, outputDir = '/tmp/recordings' }) {
+  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, coordination, uploadRetry, outputDir = '/tmp/recordings' }) {
     this.router = router;
     this.transportManager = transportManager;
     this.channelStore = channelStore;
@@ -168,6 +168,10 @@ class RecordingManager {
     // current claim epoch (TD-6 fencing). Without it, records carry no
     // epoch and validateEpoch will treat them as legacy.
     this.coordination = coordination;
+    // Optional — when present, _uploadSegment enqueues failed segments into
+    // a Redis-backed retry queue (Block 22) instead of dropping them. The
+    // periodic drain in the retry service will re-attempt with backoff.
+    this.uploadRetry = uploadRetry || null;
     this.outputDir = outputDir; // local scratch dir; ffmpeg always writes here first
     this.activeRecordings = new Map();
     this.pending = new Map();
@@ -503,6 +507,25 @@ class RecordingManager {
         return entry;
       } catch (err) {
         log.error({ arn, filename, err: err.message }, 'segment upload failed');
+        // Block 22: hand off to the durable retry queue (Redis-backed) so a
+        // transient S3 5xx / throttling / network blip doesn't silently lose
+        // the segment when the pod terminates. `seenFiles` semantics are
+        // intentionally preserved — the periodic scanner won't re-enqueue
+        // and the retry service is the sole owner of recovery from here.
+        if (this.uploadRetry) {
+          const cfgS3 = (cfg && cfg.s3) || {};
+          try {
+            await this.uploadRetry.enqueue({
+              arn,
+              recordingId: session.recordingId,
+              localPath: local,
+              s3Bucket: cfgS3.bucket || null,
+              s3Key: key,
+            });
+          } catch (e) {
+            log.error({ arn, filename, err: e.message }, 'retry enqueue failed');
+          }
+        }
         throw err;
       } finally {
         session.uploadInFlight.delete(filename);
