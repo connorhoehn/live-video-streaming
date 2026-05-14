@@ -26,6 +26,8 @@ const buildCoordination = require('./cluster/coordination');
 const QoeCollector = require('./services/qoeCollector');
 const WebhookDispatcher = require('./services/webhookDispatcher');
 const StreamHealthMonitor = require('./services/streamHealthMonitor');
+const AccountLimitsService = require('./services/accountLimits');
+const QuotaEnforcer = require('./services/quotaEnforcer');
 const ClusterEventStream = require('./services/clusterEventStream');
 const { AdmissionGate, RebalancePolicy } = require('distributed-core');
 const PeerLoadGossip = require('./cluster/peerLoad');
@@ -428,6 +430,26 @@ class Application {
     this.dependencies.viewerTracker = new ViewerTracker({
       redis: viewerRedis,
       transportManager: this.dependencies.transportManager,
+    });
+
+    // AccountLimitsService (Block 23) — per-tenant quota overrides stored in
+    // Redis hashes at `quota:account:<id>`. Read/written via /api/admin/quotas
+    // and consulted by QuotaEnforcer on every WHIP/WHEP check. Prefer the
+    // explicit channel-redis source (same probing pattern rateLimit.js uses).
+    this.dependencies.accountLimits = new AccountLimitsService({
+      channelRedis: this.dependencies._channelRedis || null,
+      redisMesh: this.dependencies.redisMesh || null,
+      cacheMs: parseInt(process.env.ACCOUNT_LIMITS_CACHE_MS, 10) || 30000,
+    });
+
+    // QuotaEnforcer — gates WHIP ingest + WHEP viewer count against per-account
+    // limits. Defaults from env (MAX_CONCURRENT_STREAMS / MAX_VIEWERS_PER_CHANNEL),
+    // overrides from AccountLimitsService take precedence.
+    this.dependencies.quotaEnforcer = new QuotaEnforcer({
+      redisMesh: this.useDistributedCore
+        ? this.dependencies._channelRedis
+        : this.dependencies.redisMesh,
+      accountLimits: this.dependencies.accountLimits,
     });
 
     // RecordingManager — auto-record streams to disk/S3

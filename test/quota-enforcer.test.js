@@ -275,6 +275,50 @@ async function testMultipleAccounts() {
   console.log('✅ multiple independent accounts work');
 }
 
+// Test: AccountLimitsService persistent override beats env default
+async function testPersistentAccountLimitsOverride() {
+  console.log('🔍 Testing: persistent AccountLimitsService override beats env default');
+
+  // Tenant "premium" has a persistent 200-stream allowance stored in Redis,
+  // whereas the env default is 50. With 60 streams active, checkConcurrentStreams
+  // for "premium" must allow (60 < 200), but for "default" must deny (60 >= 50).
+  const redis = mockRedis({
+    initialData: {
+      'quota:streams:premium': '60',
+      'quota:streams:default': '60'
+    }
+  });
+
+  // Inline minimal AccountLimitsService stub — matches the real getLimits()
+  // contract: returns { maxConcurrentStreams?, maxViewersPerChannel? } or null.
+  const accountLimits = {
+    async getLimits(accountId) {
+      if (accountId === 'premium') return { maxConcurrentStreams: 200, maxViewersPerChannel: 20000 };
+      return null;
+    }
+  };
+
+  const enforcer = new QuotaEnforcer({ redisMesh: redis, accountLimits });
+
+  const premium = await enforcer.checkConcurrentStreams('premium');
+  assert.strictEqual(premium.allowed, true, 'premium tenant should pass under persistent override');
+  assert.strictEqual(premium.limit, 200, 'limit should be the persistent override value');
+
+  const def = await enforcer.checkConcurrentStreams('default');
+  assert.strictEqual(def.allowed, false, 'default tenant should be denied at 60 (env default 50)');
+  assert.strictEqual(def.limit, 50);
+
+  // And viewer override: premium gets 20000-cap on this channel too.
+  const arn = 'arn:test:premium-channel';
+  const viewerRedis = mockRedis({ initialData: { [`quota:viewers:${arn}`]: '15000' } });
+  const viewerEnforcer = new QuotaEnforcer({ redisMesh: viewerRedis, accountLimits });
+  const premiumViewers = await viewerEnforcer.checkViewerLimit(arn, 'premium');
+  assert.strictEqual(premiumViewers.allowed, true, 'premium viewers below custom 20000 limit');
+  assert.strictEqual(premiumViewers.limit, 20000);
+
+  console.log('✅ persistent AccountLimitsService override works');
+}
+
 // Test: getEffectiveQuota precedence
 async function testEffectiveQuotaPrecedence() {
   console.log('🔍 Testing: getEffectiveQuota override precedence');
@@ -315,6 +359,7 @@ async function run() {
     await testUnlimitedQuota();
     await testMultipleAccounts();
     await testEffectiveQuotaPrecedence();
+    await testPersistentAccountLimitsOverride();
 
     console.log('\n📊 All tests passed');
     process.exit(0);

@@ -17,6 +17,7 @@ const consumePipe = require('../../api/pipe-transports/consume');
 const pipeProducePipe = require('../../api/pipe-transports/pipe-produce');
 const cleanupPipe = require('../../api/pipe-transports/cleanup');
 const cleanupAdmin = require('../../api/admin/cleanup');
+const quotasAdmin = require('../../api/admin/quotas');
 
 const createRoom = require('../../api/rooms/createRoom');
 const joinRoom = require('../../api/rooms/joinRoom');
@@ -100,6 +101,12 @@ module.exports = (dependencies) => {
   // Was defined at src/api/admin/cleanup.js but never mounted (same pattern as
   // /api/metrics K1 fix). Surfaced by validate-full-lifecycle.sh step 11.
   router.use('/admin/cleanup', cleanupAdmin(dependencies));
+
+  // Admin per-tenant quota overrides (Block 23) — /api/admin/quotas/*.
+  // Reads/writes Redis hashes that the QuotaEnforcer consults at runtime,
+  // letting operators give one customer a 100-stream allowance while another
+  // gets 10 without restarting pods.
+  router.use('/admin/quotas', quotasAdmin(dependencies));
 
   // Lifecycle drain — k8s preStop hook hits this to flip the draining
   // flag BEFORE SIGTERM. Effects: WHIP/WHEP handlers immediately 503 new
