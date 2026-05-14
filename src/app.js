@@ -218,33 +218,35 @@ class Application {
       mediaCodecs: mediasoupConfig.router.mediaCodecs
     });
 
-    // WebRtcServer: pin all transports to a single port so kubectl port-forward works.
+    // WebRtcServer: pin all transports to a single TCP port so
+    // `kubectl port-forward` works.
     //
-    // Split UDP / TCP announced addresses so local dev can route the
-    // browser-publish path over ICE-TCP via `kubectl port-forward
-    // 40001:40001`. UDP candidates announce the pod IP (cross-pod media
-    // path inside the cluster), TCP candidates announce
-    // MEDIASOUP_ANNOUNCED_IP_TCP — defaults to the same UDP IP for cloud
-    // deployments where there's no port-forward, but local overlays set
-    // MEDIASOUP_ANNOUNCED_IP_TCP=127.0.0.1 so the browser reaches the
-    // SFU via the host loopback.
+    // Per-pod port scheme (local dev):
+    //   sfu-0 → bind+announce 40001 (port-forward 40001:40001)
+    //   sfu-1 → bind+announce 40011 (port-forward 40011:40011)
+    //   sfu-2 → bind+announce 40021 (port-forward 40021:40021)
     //
-    // The container still BINDS to MEDIASOUP_RTC_TCP_PORT (40001) on every
-    // pod, but the ANNOUNCED port can be different — necessary for local
-    // multi-pod dev where each pod needs a unique 127.0.0.1:PORT mapping
-    // because all 3 pods can't share host port 40001. The Tiltfile fans out
-    // staggered port-forwards (40001/40011/40021 → 40001) per pod; each
-    // pod auto-derives its announced port from its ordinal (sfu-0 → 40001,
-    // sfu-1 → 40011, sfu-2 → 40021) so the SDP answer carries the right
-    // host-side port. Override with MEDIASOUP_ANNOUNCED_PORT_TCP when not
-    // using the auto-scheme.
-    const rtcPort = parseInt(process.env.MEDIASOUP_RTC_TCP_PORT) || 40001;
-    const tcpAnnouncedIp = process.env.MEDIASOUP_ANNOUNCED_IP_TCP || this.config.mediasoupAnnouncedIp;
+    // mediasoup's `listenInfo` does NOT support a separate
+    // `announcedPort` (the announced port always equals the bound port),
+    // so each pod must literally bind a different TCP port. The bind port
+    // is derived from MEDIASOUP_RTC_TCP_PORT + ordinal*10 (override the
+    // base with the env var, or with MEDIASOUP_RTC_TCP_PORT_PER_POD=false
+    // to force the legacy uniform-port behavior for cloud deployments
+    // where every pod has its own externally-routable IP).
+    //
+    // Split UDP/TCP announced addresses so the browser-publish path can
+    // route through `127.0.0.1:<port-forward>` while cross-pod media stays
+    // on the UDP pod-IP path. MEDIASOUP_ANNOUNCED_IP_TCP defaults to the
+    // UDP announce IP for cloud deployments where there's no port-forward,
+    // but local overlays set it to 127.0.0.1.
+    const baseTcpPort = parseInt(process.env.MEDIASOUP_RTC_TCP_PORT) || 40001;
     const podOrdinalMatch = String(this.config.nodeId || '').match(/-(\d+)$/);
     const podOrdinal = podOrdinalMatch ? parseInt(podOrdinalMatch[1], 10) : 0;
-    const tcpAnnouncedPort = parseInt(process.env.MEDIASOUP_ANNOUNCED_PORT_TCP) || (rtcPort + podOrdinal * 10);
+    const perPodTcpPort = process.env.MEDIASOUP_RTC_TCP_PORT_PER_POD !== 'false';
+    const rtcPort = perPodTcpPort ? baseTcpPort + podOrdinal * 10 : baseTcpPort;
+    const tcpAnnouncedIp = process.env.MEDIASOUP_ANNOUNCED_IP_TCP || this.config.mediasoupAnnouncedIp;
     const listenInfos = [
-      { protocol: 'tcp', ip: '0.0.0.0', announcedAddress: tcpAnnouncedIp, announcedPort: tcpAnnouncedPort, port: rtcPort },
+      { protocol: 'tcp', ip: '0.0.0.0', announcedAddress: tcpAnnouncedIp, port: rtcPort },
     ];
     if (process.env.ENABLE_UDP !== 'false') {
       const udpPort = parseInt(process.env.MEDIASOUP_RTC_PORT) || 40000;

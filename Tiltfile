@@ -152,16 +152,19 @@ local_resource(
     # Per-pod resilient port-forwards. Each SFU gets its own host port pair
     # so the browser can directly target any pod:
     #
-    #   sfu-0  →  http://localhost:3901/   (ICE-TCP on  :40001)
-    #   sfu-1  →  http://localhost:3911/   (ICE-TCP on  :40011)
-    #   sfu-2  →  http://localhost:3921/   (ICE-TCP on  :40021)
+    #   sfu-0  →  http://localhost:3901/   (ICE-TCP on  :40001 — pod binds 40001)
+    #   sfu-1  →  http://localhost:3911/   (ICE-TCP on  :40011 — pod binds 40011)
+    #   sfu-2  →  http://localhost:3921/   (ICE-TCP on  :40021 — pod binds 40021)
     #
-    # The staggered host ports match the ANNOUNCED_PORT_TCP that each pod
-    # auto-derives from its ordinal (see src/app.js — `rtcPort + ordinal*10`).
-    # When sfu-1 returns an SDP answer, it advertises 127.0.0.1:40011, which
-    # routes through this port-forward back to sfu-1's bound 40001 inside
-    # the container. That makes browser-driven cross-pod fan-out testing
-    # possible without leaving the laptop.
+    # Critical: the ICE-TCP port-forwards are 1:1 (host:pod), not
+    # stagger-to-40001. mediasoup's listenInfo doesn't support a separate
+    # `announcedPort` — the announced port ALWAYS equals the bound port.
+    # So each pod must literally bind a different internal TCP port (see
+    # src/app.js — `baseTcpPort + ordinal*10`), and each port-forward
+    # maps that same port 1:1 from host to pod. Without this, browser
+    # ICE-checks for sfu-1/sfu-2 routed through 127.0.0.1:40001 → sfu-0
+    # (the only pod actually listening there) → unrecognized ICE ufrag
+    # → connection-state=failed after 15s.
     #
     # Resilient: hack/port-forward-resilient.sh restarts the tunnel on
     # disconnect with 2s backoff. `until` waits each pod ready before
@@ -173,9 +176,9 @@ local_resource(
         done
         http_port=$((3901 + ord * 10))
         tcp_port=$((40001 + ord * 10))
-        echo "sfu-$ord Ready  →  http://localhost:$http_port/  (ICE-TCP $tcp_port)"
-        hack/port-forward-resilient.sh live-streaming pod/sfu-$ord $http_port:3001  http &
-        hack/port-forward-resilient.sh live-streaming pod/sfu-$ord $tcp_port:40001  tcp  &
+        echo "sfu-$ord Ready  →  http://localhost:$http_port/  (ICE-TCP $tcp_port:$tcp_port)"
+        hack/port-forward-resilient.sh live-streaming pod/sfu-$ord $http_port:3001     http &
+        hack/port-forward-resilient.sh live-streaming pod/sfu-$ord $tcp_port:$tcp_port tcp  &
       done
       wait
     ''',
