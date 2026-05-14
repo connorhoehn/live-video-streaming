@@ -1,6 +1,7 @@
 {
   "name": "mediasoup-streaming-cluster",
   "version": "1.0.0",
+  "engines": { "node": ">=20" },
   "description": "Multi-node MediaSoup SFU cluster with signaling, monitoring, and streaming",
   "main": "src/cluster-coordinator.js",
   "scripts": {
