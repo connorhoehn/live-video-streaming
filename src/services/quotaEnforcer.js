@@ -11,12 +11,20 @@ const DEFAULT_QUOTAS = {
 };
 
 class QuotaEnforcer {
-  constructor({ redisMesh, rateLimiter = null }) {
+  constructor({ redisMesh, rateLimiter = null, accountLimits = null }) {
     this.redis = redisMesh;
     this.rateLimiter = rateLimiter;
     this.quotas = { ...DEFAULT_QUOTAS };
     // Per-account overrides: account -> { MAX_CONCURRENT_STREAMS?, MAX_VIEWERS_PER_CHANNEL? }
+    // In-memory overrides set via setAccountQuota() — kept for back-compat
+    // with callers that program quotas at startup.
     this.accountOverrides = new Map();
+    // Persistent per-account override service (Block 23). Reads from a Redis
+    // hash so a multi-tenant operator can give different customers different
+    // limits at runtime via the /api/admin/quotas API. May be null in
+    // single-tenant / no-Redis deployments — in that case only the in-memory
+    // map and env defaults apply.
+    this.accountLimits = accountLimits;
   }
 
   /**
@@ -30,7 +38,8 @@ class QuotaEnforcer {
   }
 
   /**
-   * Get effective quota for an account
+   * Get effective quota for an account (synchronous form — env default +
+   * in-memory override map only). Used by tests and the legacy callers.
    * @param {string} account - Account identifier
    * @param {string} quota - Quota name
    * @returns {number} Effective limit
@@ -44,13 +53,41 @@ class QuotaEnforcer {
   }
 
   /**
+   * Async resolution that ALSO consults the persistent AccountLimitsService
+   * (Redis-backed). Precedence (highest to lowest):
+   *   1. AccountLimitsService override (Redis hash; set via admin API)
+   *   2. In-memory override map (setAccountQuota)
+   *   3. Env default
+   * Returns 0 when neither a persistent nor in-memory override is set AND
+   * the env default is 0 (which the existing API treats as "unlimited").
+   */
+  async resolveQuota(account, quotaName) {
+    // Map the persistent service's field names onto the legacy quota names.
+    const fieldMap = {
+      MAX_CONCURRENT_STREAMS: 'maxConcurrentStreams',
+      MAX_VIEWERS_PER_CHANNEL: 'maxViewersPerChannel'
+    };
+    if (this.accountLimits && fieldMap[quotaName]) {
+      try {
+        const persistent = await this.accountLimits.getLimits(account);
+        if (persistent && persistent[fieldMap[quotaName]] !== undefined) {
+          return persistent[fieldMap[quotaName]];
+        }
+      } catch (err) {
+        log.warn({ err: err.message, account, quotaName }, 'accountLimits.getLimits failed; falling back');
+      }
+    }
+    return this.getEffectiveQuota(account, quotaName);
+  }
+
+  /**
    * Check if concurrent stream limit would be exceeded
    * @param {string} account - Account identifier (default 'default')
    * @returns {Promise<{allowed: boolean, current: number, limit: number}>}
    */
   async checkConcurrentStreams(account = 'default') {
     try {
-      const limit = this.getEffectiveQuota(account, 'MAX_CONCURRENT_STREAMS');
+      const limit = await this.resolveQuota(account, 'MAX_CONCURRENT_STREAMS');
       if (limit === 0) return { allowed: true, current: 0, limit: 0 }; // unlimited
 
       if (!this.redis || !this.redis.connected) {
@@ -123,7 +160,7 @@ class QuotaEnforcer {
    */
   async checkViewerLimit(arn, account = 'default') {
     try {
-      const limit = this.getEffectiveQuota(account, 'MAX_VIEWERS_PER_CHANNEL');
+      const limit = await this.resolveQuota(account, 'MAX_VIEWERS_PER_CHANNEL');
       if (limit === 0) return { allowed: true, current: 0, limit: 0 }; // unlimited
 
       if (!this.redis || !this.redis.connected) {

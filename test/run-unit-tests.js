@@ -35,6 +35,8 @@ const UNIT_TESTS = [
   'api/channels/playbackTokens.test.js',
   'api/channels/clips.test.js',
   'api/admin/cleanup.test.js',
+  'api/admin/quotas.test.js',
+  'account-limits.test.js',
   'api/channels/producers.test.js',
   'api/channels/chatTokens.test.js',
   'api/channels/timedMetadata.test.js',
