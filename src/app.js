@@ -585,6 +585,7 @@ class Application {
     this.dependencies.peerLoadGossip.start(() => defaultLoadSampler({
       transportManager: this.dependencies.transportManager,
       channelOwnership: this.dependencies.channelOwnership,
+      qoeCollector: this.dependencies.qoeCollector,
     }));
 
     // ── RebalancePolicy (TD-20 phase 3) ─────────────────────────────────────

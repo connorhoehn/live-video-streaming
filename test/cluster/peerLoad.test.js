@@ -241,15 +241,19 @@ describe('PeerLoadGossip', () => {
       const map = await gossip.getPeerLoadMap();
 
       assert.strictEqual(map.size, 2);
+      // sessionCount is the new Block 14 field; legacy entries that pre-date
+      // it (i.e. don't carry the key) decode as 0 via Number(undefined) → 0.
       assert.deepStrictEqual(map.get('node-a'), {
         egressBps: 1000,
         channelCount: 5,
+        sessionCount: 0,
         cpuPct: 25,
         ts: now - 1000,
       });
       assert.deepStrictEqual(map.get('node-b'), {
         egressBps: 2000,
         channelCount: 10,
+        sessionCount: 0,
         cpuPct: 50,
         ts: now - 2000,
       });
@@ -340,8 +344,13 @@ describe('PeerLoadGossip', () => {
       });
     });
 
-    it('returns Map<nodeId, egressBps>', async () => {
+    it('returns Map<nodeId, compositeCostScore>', async () => {
       const now = Date.now();
+      // peerLoadProvider now returns a weighted composite:
+      //   (egressBps + sessionCount*1000 + channelCount*5000) * (1 + cpuPct/100*5)
+      // Both peers below have sessionCount=0 (legacy entries pre-Block-14
+      // didn't carry that field, which Number()→0); they still produce
+      // valid composite scores ordered by total cost.
       redisMock._store.set(`${KEY_PREFIX}node-a`, {
         egressBps: '5000',
         channelCount: '10',
@@ -359,8 +368,12 @@ describe('PeerLoadGossip', () => {
 
       assert.ok(loadMap instanceof Map);
       assert.strictEqual(loadMap.size, 2);
-      assert.strictEqual(loadMap.get('node-a'), 5000);
-      assert.strictEqual(loadMap.get('node-b'), 3000);
+      // node-a: (5000 + 0*1000 + 10*5000) * (1 + 30/100*5) = 55000 * 2.5 = 137500
+      // node-b: (3000 + 0*1000 + 5*5000)  * (1 + 20/100*5) = 28000 * 2.0 = 56000
+      assert.strictEqual(loadMap.get('node-a'), 137500);
+      assert.strictEqual(loadMap.get('node-b'), 56000);
+      assert.ok(loadMap.get('node-a') > loadMap.get('node-b'),
+        'higher-load node should rank higher');
     });
 
     it('returns empty map when Redis not connected', async () => {

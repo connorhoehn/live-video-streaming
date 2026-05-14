@@ -101,6 +101,7 @@ class PeerLoadGossip {
     const payload = {
       egressBps: String(Number(safe.egressBps) || 0),
       channelCount: String(Number(safe.channelCount) || 0),
+      sessionCount: String(Number(safe.sessionCount) || 0),
       cpuPct: String(Number(safe.cpuPct) || 0),
       ts: String(Date.now())
     };
@@ -153,7 +154,27 @@ class PeerLoadGossip {
     const out = new Map();
     const rich = await this.getPeerLoadMap();
     for (const [id, info] of rich) {
-      out.set(id, Number(info.egressBps) || 0);
+      // Weighted composite score: egress bandwidth is the dominant cost
+      // (1 byte/s = 1 unit), then session count carries a 1000-byte/s
+      // equivalent weight (1 session ≈ 1KB/s of fixed signaling overhead),
+      // then channel count gets 5000-byte/s equivalent (each owned
+      // channel costs a recording task + HLS muxer + thumbnail worker,
+      // significant fixed overhead even at 0 viewers). CPU percentage
+      // is the multiplicative dampener — at 90% CPU, the same load
+      // costs nearly 10× more "weight" because we're approaching the
+      // CPU wall.
+      //
+      // The formula is intentionally simple — the goal isn't a perfect
+      // cost model, it's "any of {bandwidth, sessions, channels, CPU}
+      // hitting the wall triggers rebalancing." A perfectly-tuned
+      // multi-dim score is task-118-of-the-future.
+      const egress = Number(info.egressBps) || 0;
+      const sessions = Number(info.sessionCount) || 0;
+      const channels = Number(info.channelCount) || 0;
+      const cpuPct = Math.min(95, Number(info.cpuPct) || 0);
+      const cpuMultiplier = 1 + (cpuPct / 100) * 5;
+      const composite = (egress + sessions * 1000 + channels * 5000) * cpuMultiplier;
+      out.set(id, composite);
     }
     return out;
   }
@@ -191,6 +212,7 @@ class PeerLoadGossip {
       out.set(id, {
         egressBps: Number(h.egressBps) || 0,
         channelCount: Number(h.channelCount) || 0,
+        sessionCount: Number(h.sessionCount) || 0,
         cpuPct: Number(h.cpuPct) || 0,
         ts
       });
@@ -218,26 +240,38 @@ class PeerLoadGossip {
 function defaultLoadSampler(deps) {
   const safeDeps = deps && typeof deps === 'object' ? deps : {};
 
-  // egressBps — best-effort sum across producers. The shape of
-  // getProducerStats() isn't pinned yet, so accept either an array of
-  // `{bitrate|bytesPerSec|egressBps}` objects or a flat number.
+  // egressBps — primary signal for SFU placement (bandwidth is the
+  // scarce resource). Three sources in priority order:
+  //   1. qoeCollector.nodeStats.totalBitrateBps — aggregate from
+  //      mediasoup producer.getStats() across all transports. The
+  //      authoritative number, refreshed every 5s by QoeCollector's
+  //      own loop. Free to read.
+  //   2. transportManager.getProducerStats() — legacy hook; supports
+  //      either a flat number, array of {bitrate,bytesPerSec,egressBps},
+  //      or object keyed by producerId. Kept for backward compat.
+  //   3. 0 (idle pod, or stats not yet available post-boot).
   let egressBps = 0;
   try {
-    const tm = safeDeps.transportManager;
-    if (tm && typeof tm.getProducerStats === 'function') {
-      const stats = tm.getProducerStats();
-      if (typeof stats === 'number' && Number.isFinite(stats)) {
-        egressBps = stats;
-      } else if (Array.isArray(stats)) {
-        for (const s of stats) {
-          if (!s) continue;
-          const v = Number(s.egressBps ?? s.bitrate ?? s.bytesPerSec ?? 0);
-          if (Number.isFinite(v)) egressBps += v;
-        }
-      } else if (stats && typeof stats === 'object') {
-        for (const v of Object.values(stats)) {
-          const n = Number(v && (v.egressBps ?? v.bitrate ?? v.bytesPerSec ?? v));
-          if (Number.isFinite(n)) egressBps += n;
+    const qoe = safeDeps.qoeCollector;
+    if (qoe && qoe.nodeStats && Number.isFinite(qoe.nodeStats.totalBitrateBps)) {
+      egressBps = qoe.nodeStats.totalBitrateBps;
+    } else {
+      const tm = safeDeps.transportManager;
+      if (tm && typeof tm.getProducerStats === 'function') {
+        const stats = tm.getProducerStats();
+        if (typeof stats === 'number' && Number.isFinite(stats)) {
+          egressBps = stats;
+        } else if (Array.isArray(stats)) {
+          for (const s of stats) {
+            if (!s) continue;
+            const v = Number(s.egressBps ?? s.bitrate ?? s.bytesPerSec ?? 0);
+            if (Number.isFinite(v)) egressBps += v;
+          }
+        } else if (stats && typeof stats === 'object') {
+          for (const v of Object.values(stats)) {
+            const n = Number(v && (v.egressBps ?? v.bitrate ?? v.bytesPerSec ?? v));
+            if (Number.isFinite(n)) egressBps += n;
+          }
         }
       }
     }
@@ -253,7 +287,34 @@ function defaultLoadSampler(deps) {
     }
   } catch (_) { channelCount = 0; }
 
-  // cpuPct — 1-min loadavg normalized by core count, capped at 100.
+  // sessionCount — active producers + consumers. Captures viewer fanout
+  // separately from channel count; one channel with 100 viewers shows
+  // up as 1 channel + 101 sessions. Used by autoscaling decisions
+  // independent of bandwidth (passthrough audio is cheap-Mbps,
+  // expensive-session-management).
+  let sessionCount = 0;
+  try {
+    const tm = safeDeps.transportManager;
+    if (tm) {
+      const p = (typeof tm.getProducerCount === 'function') ? tm.getProducerCount() : 0;
+      const c = (typeof tm.getConsumerCount === 'function') ? tm.getConsumerCount() : 0;
+      sessionCount = (Number(p) || 0) + (Number(c) || 0);
+    }
+  } catch (_) { sessionCount = 0; }
+
+  // cpuPct — per-worker CPU when mediasoup worker handles are wired,
+  // else fall back to 1-min loadavg normalized by core count.
+  //
+  // mediasoup worker.getResourceUsage() returns rusage stats from the
+  // c++ worker process. ru_utime + ru_stime are cumulative — we'd need
+  // delta-over-time for instantaneous %. The simpler proxy:
+  // `os.loadavg()[0]/cores` already reflects total host load including
+  // all workers, fine for a single-worker pod (the default). When
+  // mediasoup is configured with NUM_WORKERS > 1 the loadavg also
+  // includes them. So loadavg is the right signal for k8s-pod sizing.
+  //
+  // The `worker` dep is reserved for future per-worker breakdown
+  // (multi-worker fan-out diagnostics, not autoscaling).
   let cpuPct = 0;
   try {
     const cores = (typeof os.cpus === 'function' && os.cpus().length) || 1;
@@ -263,7 +324,7 @@ function defaultLoadSampler(deps) {
     }
   } catch (_) { cpuPct = 0; }
 
-  return { egressBps, channelCount, cpuPct };
+  return { egressBps, channelCount, sessionCount, cpuPct };
 }
 
 module.exports = PeerLoadGossip;

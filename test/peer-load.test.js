@@ -194,8 +194,8 @@ async function testPeerLoadProviderShape() {
   const a = new PeerLoadGossip({ redisMesh: mesh, nodeId: 'sfu-a', intervalMs: 50 });
   const b = new PeerLoadGossip({ redisMesh: mesh, nodeId: 'sfu-b', intervalMs: 50 });
 
-  a.start(() => ({ egressBps: 1500, channelCount: 1, cpuPct: 10 }));
-  b.start(() => ({ egressBps: 3000, channelCount: 4, cpuPct: 20 }));
+  a.start(() => ({ egressBps: 1500, channelCount: 1, sessionCount: 0, cpuPct: 10 }));
+  b.start(() => ({ egressBps: 3000, channelCount: 4, sessionCount: 0, cpuPct: 20 }));
 
   await sleep(20);
   const provider = await a.peerLoadProvider();
@@ -203,10 +203,17 @@ async function testPeerLoadProviderShape() {
   await b.stop();
 
   // RebalancePolicy expects exactly Map<nodeId, number> — every value must
-  // be a primitive number, not the rich {egressBps, ...} shape.
+  // be a primitive number, not the rich {egressBps, ...} shape. The value
+  // is now a composite weighted-cost score: bandwidth + sessions*1000 +
+  // channels*5000, multiplied by a (1 + cpuPct/100 * 5) CPU dampener.
+  // Formula lives in src/cluster/peerLoad.js peerLoadProvider().
+  //
+  // sfu-a: (1500 + 0*1000 + 1*5000) * (1 + 10/100*5) = 6500 * 1.5 = 9750
+  // sfu-b: (3000 + 0*1000 + 4*5000) * (1 + 20/100*5) = 23000 * 2.0 = 46000
   assert.strictEqual(provider.size, 2, 'provider should report both peers');
-  assert.strictEqual(provider.get('sfu-a'), 1500, 'sfu-a totalLoad = egressBps');
-  assert.strictEqual(provider.get('sfu-b'), 3000, 'sfu-b totalLoad = egressBps');
+  assert.strictEqual(provider.get('sfu-a'), 9750, 'sfu-a composite cost score');
+  assert.strictEqual(provider.get('sfu-b'), 46000, 'sfu-b composite cost score');
+  assert.ok(provider.get('sfu-b') > provider.get('sfu-a'), 'higher-load pod should rank higher');
   for (const v of provider.values()) {
     assert.strictEqual(typeof v, 'number', `provider value must be a number, got ${typeof v}`);
   }
