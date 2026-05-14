@@ -162,6 +162,29 @@ const activeSessions = new Gauge({
   registers: [register]
 });
 
+// Mediasoup C++ workers' CPU time, sourced from worker.getResourceUsage().
+// The default `process_cpu_user_seconds_total` exporter measures only the
+// Node.js process — useful for event-loop saturation but misleading as an
+// SFU load signal, because transcode + SRTP + jitter-buffer + DTLS work
+// happens in the C++ workers. This counter aggregates user+system CPU
+// across every mediasoup worker for accurate cost-per-pod tracking.
+const mediasoupWorkerCpuSecondsTotal = new Counter({
+  name: 'lvs_mediasoup_worker_cpu_seconds_total',
+  help: 'Total user+system CPU seconds consumed by mediasoup C++ workers (sum across workers)',
+  registers: [register]
+});
+
+// Derived: instantaneous fraction-of-one-core utilization, computed from
+// the counter delta over the sampling interval. 1.0 = one whole core
+// pegged; > 1.0 means multiple cores at saturation. The right HPA signal
+// for transcode-heavy workloads where Node CPU stays cheap but workers
+// are saturated.
+const mediasoupWorkerCpuPct = new Gauge({
+  name: 'lvs_mediasoup_worker_cpu_pct',
+  help: 'Instantaneous mediasoup worker CPU usage (sum across workers, as fraction of one core)',
+  registers: [register]
+});
+
 // Initialize unlabeled gauges/counters so /metrics shows them as 0 immediately
 // rather than waiting for the first set/inc call. Labeled metrics only appear
 // after their first labels() call, which is the prom-client convention.
@@ -172,6 +195,8 @@ admissionGateInflight.set(0);
 admissionGateCapacity.set(0);
 admissionGateUtilization.set(0);
 activeSessions.set(0);
+mediasoupWorkerCpuPct.set(0);
+mediasoupWorkerCpuSecondsTotal.inc(0);
 // Counters start at 0 by definition once registered; touch them so they
 // appear in /metrics output without needing a first inc().
 orphanedTotal.inc(0);
@@ -194,6 +219,8 @@ module.exports = {
   admissionGateRejectedTotal,
   admissionGateUtilization,
   activeSessions,
+  mediasoupWorkerCpuSecondsTotal,
+  mediasoupWorkerCpuPct,
   // Setter helpers — preferred call surface for migration-phase wiring.
   setClusterSize: (n) => clusterSize.set(n),
   setMemberStatus: (node, status) => clusterMemberStatus.labels(node).set(status),
@@ -209,6 +236,10 @@ module.exports = {
   setAdmissionGateUtilization: (ratio) => admissionGateUtilization.set(ratio),
   incAdmissionGateRejected: () => admissionGateRejectedTotal.inc(),
   setActiveSessions: (n) => activeSessions.set(n),
+  // Pass the per-interval delta (seconds of CPU consumed since last sample).
+  // Counter is monotonic; gauge is instantaneous fraction-of-one-core.
+  incMediasoupWorkerCpuSeconds: (deltaSeconds) => mediasoupWorkerCpuSecondsTotal.inc(deltaSeconds),
+  setMediasoupWorkerCpuPct: (pct) => mediasoupWorkerCpuPct.set(pct),
   // Re-export the shared register so callers can reach it without a second import.
   register
 };

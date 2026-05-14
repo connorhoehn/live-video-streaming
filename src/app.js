@@ -896,6 +896,14 @@ class Application {
       const stats = this.dependencies.admissionGate.getStats();
       clusterMetrics.setAdmissionGateCapacity(stats.maxConcurrent);
     }
+    // Track previous mediasoup worker rusage + wall-clock so we can derive
+    // a per-interval CPU delta (mediasoup.Worker.getResourceUsage() returns
+    // cumulative-since-start values, not instantaneous). The default
+    // process_cpu_user_seconds_total only measures the Node.js process —
+    // useless as a load signal because the heavy work happens in the C++
+    // workers.
+    let _prevWorkerCpuSec = null;
+    let _prevWorkerCpuTs = null;
     setInterval(() => {
       try {
         // Compute current metrics (also updates MetricsRegistry gauges via bridge)
@@ -922,6 +930,32 @@ class Application {
           const producers = (typeof tm.getProducerCount === 'function') ? tm.getProducerCount() : 0;
           const consumers = (typeof tm.getConsumerCount === 'function') ? tm.getConsumerCount() : 0;
           clusterMetrics.setActiveSessions((Number(producers) || 0) + (Number(consumers) || 0));
+        }
+
+        // Mediasoup worker CPU. getResourceUsage() returns cumulative
+        // user + system seconds since worker boot; we compute deltas to
+        // derive both a monotonic counter and an instantaneous gauge.
+        // Wrapped in async-then so the metrics loop never awaits — if a
+        // worker handle has died mid-sample we just skip this tick.
+        if (this.dependencies.worker && typeof this.dependencies.worker.getResourceUsage === 'function') {
+          this.dependencies.worker.getResourceUsage().then((usage) => {
+            const userSec = (Number(usage.ru_utime) || 0) / 1000; // mediasoup returns ms
+            const sysSec = (Number(usage.ru_stime) || 0) / 1000;
+            const totalCpuSec = userSec + sysSec;
+            const nowMs = Date.now();
+            if (_prevWorkerCpuSec !== null && _prevWorkerCpuTs !== null) {
+              const deltaCpuSec = Math.max(0, totalCpuSec - _prevWorkerCpuSec);
+              const deltaWallSec = (nowMs - _prevWorkerCpuTs) / 1000;
+              clusterMetrics.incMediasoupWorkerCpuSeconds(deltaCpuSec);
+              if (deltaWallSec > 0) {
+                // Fraction-of-one-core: 1.0 = one full core; >1.0 means
+                // multiple cores saturated (multi-worker configs).
+                clusterMetrics.setMediasoupWorkerCpuPct(deltaCpuSec / deltaWallSec);
+              }
+            }
+            _prevWorkerCpuSec = totalCpuSec;
+            _prevWorkerCpuTs = nowMs;
+          }).catch(() => { /* worker may be restarting; skip this sample */ });
         }
 
         // Drive dcore_cluster_size + dcore_failure_node_status + owned-locally
