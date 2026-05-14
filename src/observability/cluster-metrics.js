@@ -185,6 +185,17 @@ const mediasoupWorkerCpuPct = new Gauge({
   registers: [register]
 });
 
+// Mediasoup worker-died recovery. Increments every time restartWorker() in
+// src/app.js completes a successful swap onto a fresh worker + router.
+// Operators alert on a non-zero rate — a healthy pod restarts its worker
+// zero times over its lifetime; a sustained rate means the worker is
+// crashing repeatedly (OOM, segfault, native-module mismatch).
+const workerRestartTotal = new Counter({
+  name: 'lvs_worker_restart_total',
+  help: 'Mediasoup worker restarts on this pod (cumulative)',
+  registers: [register]
+});
+
 // Initialize unlabeled gauges/counters so /metrics shows them as 0 immediately
 // rather than waiting for the first set/inc call. Labeled metrics only appear
 // after their first labels() call, which is the prom-client convention.
@@ -202,6 +213,7 @@ mediasoupWorkerCpuSecondsTotal.inc(0);
 orphanedTotal.inc(0);
 duplicateClaimTotal.inc(0);
 admissionGateRejectedTotal.inc(0);
+workerRestartTotal.inc(0);
 
 module.exports = {
   // Metric objects (exposed for tests and advanced wiring; prefer setters below).
@@ -221,6 +233,7 @@ module.exports = {
   activeSessions,
   mediasoupWorkerCpuSecondsTotal,
   mediasoupWorkerCpuPct,
+  workerRestartTotal,
   // Setter helpers — preferred call surface for migration-phase wiring.
   setClusterSize: (n) => clusterSize.set(n),
   setMemberStatus: (node, status) => clusterMemberStatus.labels(node).set(status),
@@ -240,6 +253,7 @@ module.exports = {
   // Counter is monotonic; gauge is instantaneous fraction-of-one-core.
   incMediasoupWorkerCpuSeconds: (deltaSeconds) => mediasoupWorkerCpuSecondsTotal.inc(deltaSeconds),
   setMediasoupWorkerCpuPct: (pct) => mediasoupWorkerCpuPct.set(pct),
+  incWorkerRestart: () => workerRestartTotal.inc(),
   // Re-export the shared register so callers can reach it without a second import.
   register
 };

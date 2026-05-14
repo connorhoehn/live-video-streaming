@@ -266,6 +266,23 @@ class Application {
     try {
       log.info('restarting MediaSoup worker');
 
+      // Force-close every transport tied to the dead worker BEFORE spinning
+      // up a new one. The old worker's router has already closed every
+      // transport/producer/consumer handle on the C++ side; the JS-side
+      // handles are orphaned (mediasoup raises 'transport.routerClosed'
+      // but app code doesn't react). Without an explicit close() here,
+      // WHIP/WHEP clients see successful HTTP responses and then hang
+      // forever — no media, no error event, no chance to reconnect via
+      // the LB. closeAll() propagates a clean `transport-closed` event
+      // to every producer/consumer so the cleanup chain fires and clients
+      // observe the disconnect.
+      let closedTransports = 0;
+      if (this.dependencies.transportManager &&
+          typeof this.dependencies.transportManager.closeAll === 'function') {
+        closedTransports = this.dependencies.transportManager.closeAll();
+        log.info({ closedTransports }, 'force-closed orphaned transports before worker restart');
+      }
+
       const newWorker = await mediasoup.createWorker(this.dependencies.mediasoupConfig.worker);
 
       newWorker.on('died', () => {
@@ -287,7 +304,18 @@ class Application {
 
       this.dependencies.transportManager.router = newRouter;
 
-      log.info({ pid: newWorker.pid }, 'MediaSoup worker restarted successfully');
+      try {
+        const clusterMetrics = require('./observability/cluster-metrics');
+        clusterMetrics.incWorkerRestart();
+      } catch (err) {
+        log.warn({ err: err.message }, 'failed to increment worker-restart counter');
+      }
+
+      log.info({
+        pid: newWorker.pid,
+        newRouterId: newRouter.id,
+        closedTransports
+      }, 'worker restart complete');
     } catch (error) {
       log.error({ err: error.message, stack: error.stack }, 'failed to restart MediaSoup worker');
       setTimeout(() => this.restartWorker(), 5000);

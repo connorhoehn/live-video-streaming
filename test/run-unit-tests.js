@@ -101,6 +101,7 @@ const UNIT_TESTS = [
   'redis-pubsub-duplicate.test.js',
   'rtmp-ingest.test.js',
   'self-healing.test.js',
+  'worker-restart.test.js',
   'storage-local.test.js',
   'StreamEventsHub.test.js',
   'tap-manager.test.js',

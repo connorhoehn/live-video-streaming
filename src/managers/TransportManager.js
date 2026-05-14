@@ -771,6 +771,49 @@ class TransportManager extends EventEmitter {
   }
 
   /**
+   * Force-close every transport (WebRTC + pipe) and clear the maps.
+   *
+   * Used by the worker-restart hardening path (src/app.js:restartWorker).
+   * When the mediasoup worker dies, every transport on the old router is
+   * silently orphaned — mediasoup raises 'transport.routerClosed' but app
+   * code doesn't react, so WHIP/WHEP clients see a successful response and
+   * then hang forever (no media, no error event). Force-closing the
+   * transports here propagates a clean `transport-closed` event to all
+   * producers/consumers, which lets clients reconnect via the LB instead
+   * of waiting on a dead channel.
+   *
+   * Returns the total number of transports that were closed so the caller
+   * can log it. Idempotent: safe to call on an empty manager.
+   */
+  closeAll() {
+    const webrtcCount = this.transports.size;
+    const pipeCount = this.pipeTransports.size;
+    const total = webrtcCount + pipeCount;
+
+    log.info({ webrtcCount, pipeCount }, 'force-closing all transports');
+
+    for (const [transportId, transportInfo] of this.transports) {
+      try {
+        transportInfo.transport.close();
+      } catch (err) {
+        log.warn({ err: err.message, transportId }, 'error force-closing WebRTC transport');
+      }
+    }
+    this.transports.clear();
+
+    for (const [transportId, transportInfo] of this.pipeTransports) {
+      try {
+        transportInfo.transport.close();
+      } catch (err) {
+        log.warn({ err: err.message, transportId }, 'error force-closing pipe transport');
+      }
+    }
+    this.pipeTransports.clear();
+
+    return total;
+  }
+
+  /**
    * Clean up all transports
    */
   async cleanup() {
