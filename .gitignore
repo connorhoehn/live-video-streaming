@@ -280,3 +280,4 @@ distributed-core/
 
 # Synced copy of ui-components for Docker builds (created by Tiltfile)
 .ui-components/
+.claude/worktrees/
