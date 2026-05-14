@@ -102,8 +102,15 @@ module.exports = (deps) => {
       return res.status(404).type('text/plain').send('channel not found');
     }
 
-    // Phase 2: If distributed-core is active, proxy to owner if channel is on another node
-    if (deps.clusterAdapter && !req.headers['x-sfu-proxied']) {
+    // Phase 2: If distributed-core is active, proxy to owner if channel is on another node.
+    // Bypass via `X-SFU-Direct: 1` header or `?direct=1` query — used by the
+    // local-dev multi-pod test flow so opening http://localhost:39N1/.../whep
+    // actually keeps the consumer on pod sfu-N (served from the piped
+    // producer) instead of bouncing the request to the owner. Outside
+    // local dev this should stay off — direct-mode skips ownership routing
+    // and can produce duplicate consumers across pods.
+    const directMode = req.headers['x-sfu-direct'] === '1' || (req.query && req.query.direct === '1');
+    if (deps.clusterAdapter && !req.headers['x-sfu-proxied'] && !directMode) {
       const entity = deps.clusterAdapter.roomScope.getEntity(arn);
       if (entity && !deps.clusterAdapter.roomScope.isLocal(arn)) {
         log.info({ arn, ownerNodeId: entity.ownerNodeId }, 'WHEP proxying to owner');

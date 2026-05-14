@@ -1,6 +1,6 @@
 {
   "name": "distributed-core",
-  "version": "0.18.3",
+  "version": "0.18.4",
   "description": "TypeScript library of distributed-systems primitives — clusters, messaging, consensus, observability.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

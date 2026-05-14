@@ -3,6 +3,23 @@ import { cn } from '../lib/cn';
 import { ThemeToggle } from '../components/ThemeToggle';
 import { Breadcrumbs } from '../components/Breadcrumbs';
 
+/**
+ * Local-dev only: derive which SFU pod this tab is bound to from the
+ * host port. The Tiltfile fans out staggered port-forwards
+ * (sfu-0 → :3901, sfu-1 → :3911, sfu-2 → :3921), so the port we
+ * connected on uniquely identifies the pod handling our requests.
+ * Returns null in production / cloud where ports aren't staggered.
+ */
+function currentSfuLabel(): string | null {
+  if (typeof window === 'undefined') return null;
+  const h = window.location.hostname;
+  if (h !== 'localhost' && h !== '127.0.0.1') return null;
+  const port = parseInt(window.location.port || '0', 10);
+  if (!port || port < 3901 || port > 3990) return null;
+  const ordinal = Math.floor((port - 3901) / 10);
+  return `sfu-${ordinal}`;
+}
+
 const sidebarLink = ({ isActive }: { isActive: boolean }) =>
   cn(
     'block px-3 py-2 rounded-md text-sm no-underline transition-colors',
@@ -12,10 +29,16 @@ const sidebarLink = ({ isActive }: { isActive: boolean }) =>
   );
 
 export function DashboardLayout() {
+  const sfu = currentSfuLabel();
   return (
     <div className="min-h-screen flex bg-[var(--bg)] text-[var(--text)]">
       <aside className="hidden md:flex flex-col w-[200px] shrink-0 border-r border-[var(--border)] bg-[var(--panel)] p-3 gap-1 sticky top-0 h-screen overflow-y-auto">
         <h1 className="text-sm font-semibold px-3 py-2 mb-2">SFU Ops</h1>
+        {sfu ? (
+          <div className="px-3 py-1.5 mb-1 text-[11px] text-[var(--muted)] border border-[var(--border)] rounded-md bg-[var(--panel2)]">
+            Bound to <span className="font-mono text-[var(--accent)]">{sfu}</span>
+          </div>
+        ) : null}
         <NavLink to="/channels" className={sidebarLink}>Channels</NavLink>
         <NavLink to="/nodes" className={sidebarLink}>Nodes</NavLink>
         <NavLink to="/cluster" className={sidebarLink}>Cluster</NavLink>

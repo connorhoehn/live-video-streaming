@@ -276,13 +276,31 @@ export async function whipTeardown(resourceUrl: string, streamKey?: string) {
 // (with two recvonly transceivers) and gets the answer SDP back as text.
 // We allow the caller to pass an explicit URL because /api/endpoints may
 // pin viewers to a specific pod (different origin) — see lib/endpoints.ts.
+//
+// In local-dev multi-pod mode (host port 3911/3921/... = sfu-1/sfu-2/...
+// via Tilt's staggered port-forwards), we send `X-SFU-Direct: 1`. That
+// tells the SFU to handle the WHEP locally using its piped producer
+// instead of proxying the request to the channel owner. Without this,
+// opening http://localhost:3911/.../watch would still land the consumer
+// on sfu-0 because the signaling-proxy bounces to the owner — defeating
+// the point of the multi-pod test setup.
+function isMultiPodLocalPort(): boolean {
+  if (typeof window === 'undefined') return false;
+  const h = window.location.hostname;
+  if (h !== 'localhost' && h !== '127.0.0.1') return false;
+  const port = parseInt(window.location.port || '0', 10);
+  return port >= 3911 && port <= 3990;
+}
+
 export async function whepPublish(url: string, offerSdp: string): Promise<{ answerSdp: string; location: string | null; sfuNode: string | null }> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/sdp',
+    Authorization: `Bearer ${getToken()}`,
+  };
+  if (isMultiPodLocalPort()) headers['X-SFU-Direct'] = '1';
   const r = await fetch(url, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/sdp',
-      Authorization: `Bearer ${getToken()}`,
-    },
+    headers,
     body: offerSdp,
     redirect: 'follow',
   });

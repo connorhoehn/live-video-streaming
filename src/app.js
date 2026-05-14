@@ -228,10 +228,23 @@ class Application {
     // deployments where there's no port-forward, but local overlays set
     // MEDIASOUP_ANNOUNCED_IP_TCP=127.0.0.1 so the browser reaches the
     // SFU via the host loopback.
+    //
+    // The container still BINDS to MEDIASOUP_RTC_TCP_PORT (40001) on every
+    // pod, but the ANNOUNCED port can be different — necessary for local
+    // multi-pod dev where each pod needs a unique 127.0.0.1:PORT mapping
+    // because all 3 pods can't share host port 40001. The Tiltfile fans out
+    // staggered port-forwards (40001/40011/40021 → 40001) per pod; each
+    // pod auto-derives its announced port from its ordinal (sfu-0 → 40001,
+    // sfu-1 → 40011, sfu-2 → 40021) so the SDP answer carries the right
+    // host-side port. Override with MEDIASOUP_ANNOUNCED_PORT_TCP when not
+    // using the auto-scheme.
     const rtcPort = parseInt(process.env.MEDIASOUP_RTC_TCP_PORT) || 40001;
     const tcpAnnouncedIp = process.env.MEDIASOUP_ANNOUNCED_IP_TCP || this.config.mediasoupAnnouncedIp;
+    const podOrdinalMatch = String(this.config.nodeId || '').match(/-(\d+)$/);
+    const podOrdinal = podOrdinalMatch ? parseInt(podOrdinalMatch[1], 10) : 0;
+    const tcpAnnouncedPort = parseInt(process.env.MEDIASOUP_ANNOUNCED_PORT_TCP) || (rtcPort + podOrdinal * 10);
     const listenInfos = [
-      { protocol: 'tcp', ip: '0.0.0.0', announcedAddress: tcpAnnouncedIp, port: rtcPort },
+      { protocol: 'tcp', ip: '0.0.0.0', announcedAddress: tcpAnnouncedIp, announcedPort: tcpAnnouncedPort, port: rtcPort },
     ];
     if (process.env.ENABLE_UDP !== 'false') {
       const udpPort = parseInt(process.env.MEDIASOUP_RTC_PORT) || 40000;

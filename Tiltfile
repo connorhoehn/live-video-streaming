@@ -149,22 +149,42 @@ local_resource(
 
 local_resource(
     'sfu-port-forwards',
-    # Resilient port-forwards with auto-reconnect via hack/port-forward-resilient.sh.
-    # `until` waits for sfu-0 to be Ready, then starts both forwards. Both target
-    # the SAME pod so HTTP and ICE-TCP can't diverge. If kubectl port-forward dies
-    # (idle timeout, pod restart, connection hiccup), the wrapper automatically
-    # retries with 2s backoff instead of leaving the UI unreachable.
+    # Per-pod resilient port-forwards. Each SFU gets its own host port pair
+    # so the browser can directly target any pod:
+    #
+    #   sfu-0  →  http://localhost:3901/   (ICE-TCP on  :40001)
+    #   sfu-1  →  http://localhost:3911/   (ICE-TCP on  :40011)
+    #   sfu-2  →  http://localhost:3921/   (ICE-TCP on  :40021)
+    #
+    # The staggered host ports match the ANNOUNCED_PORT_TCP that each pod
+    # auto-derives from its ordinal (see src/app.js — `rtcPort + ordinal*10`).
+    # When sfu-1 returns an SDP answer, it advertises 127.0.0.1:40011, which
+    # routes through this port-forward back to sfu-1's bound 40001 inside
+    # the container. That makes browser-driven cross-pod fan-out testing
+    # possible without leaving the laptop.
+    #
+    # Resilient: hack/port-forward-resilient.sh restarts the tunnel on
+    # disconnect with 2s backoff. `until` waits each pod ready before
+    # binding its host ports.
     serve_cmd='''
-      until kubectl -n live-streaming get pod sfu-0 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null | grep -q True; do
-        sleep 1
+      for ord in 0 1 2; do
+        until kubectl -n live-streaming get pod sfu-$ord -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null | grep -q True; do
+          sleep 1
+        done
+        http_port=$((3901 + ord * 10))
+        tcp_port=$((40001 + ord * 10))
+        echo "sfu-$ord Ready  →  http://localhost:$http_port/  (ICE-TCP $tcp_port)"
+        hack/port-forward-resilient.sh live-streaming pod/sfu-$ord $http_port:3001  http &
+        hack/port-forward-resilient.sh live-streaming pod/sfu-$ord $tcp_port:40001  tcp  &
       done
-      echo "sfu-0 Ready, starting resilient forwards"
-      hack/port-forward-resilient.sh live-streaming pod/sfu-0 3901:3001  http &
-      hack/port-forward-resilient.sh live-streaming pod/sfu-0 40001:40001 tcp &
       wait
     ''',
     resource_deps=['sfu'],
-    links=['http://localhost:3901/admin/'],
+    links=[
+      'http://localhost:3901/ui/',   # sfu-0
+      'http://localhost:3911/ui/',   # sfu-1
+      'http://localhost:3921/ui/',   # sfu-2
+    ],
     labels=['app'],
 )
 

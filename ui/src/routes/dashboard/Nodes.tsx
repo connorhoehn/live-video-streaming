@@ -15,6 +15,25 @@ interface NodeCard {
   pipeCount: number;
 }
 
+/**
+ * Build a host-side URL to reach a specific SFU pod directly.
+ *
+ * Local dev: each pod has its own kubectl port-forward at a staggered
+ * port (sfu-0 → 3901, sfu-1 → 3911, sfu-2 → 3921), so the user can
+ * open `http://localhost:39N1/ui/` to drive any specific pod from
+ * the browser. Returns null for non-staggered deployments (cloud,
+ * single-pod) where the convention doesn't apply.
+ */
+function directUrlForPod(nodeId: string): string | null {
+  if (typeof window === 'undefined') return null;
+  if (window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') return null;
+  const m = String(nodeId).match(/^sfu-(\d+)$/);
+  if (!m) return null;
+  const ordinal = parseInt(m[1], 10);
+  const port = 3901 + ordinal * 10;
+  return `http://localhost:${port}/ui/`;
+}
+
 function formatCleanupReport(data: CleanupReport): string {
   const lines: string[] = [];
   if (data.stale_nodes) {
@@ -135,13 +154,30 @@ export function Nodes() {
             const tagClass = health
               ? 'inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#1d4029] rounded-[3px] text-[11px] text-[var(--green)]'
               : 'inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#5a4310] rounded-[3px] text-[11px] text-[var(--yellow)]';
+            const direct = directUrlForPod(id);
+            // Highlight the card representing the pod currently serving this UI session.
+            const isCurrent = direct && typeof window !== 'undefined'
+              && window.location.port === String(3901 + parseInt(id.match(/^sfu-(\d+)$/)?.[1] || '-1', 10) * 10);
             return (
-              <div className="bg-[var(--panel)] border border-[var(--border)] rounded-md p-3" key={id}>
-                <h4 className="m-0 mb-2 text-sm"><Link to={`/nodes/${id}`} className="text-inherit no-underline hover:text-[var(--accent)]">{id}</Link> <span className={tagClass}>{health ? 'up' : 'unreachable'}</span></h4>
+              <div className={`bg-[var(--panel)] border ${isCurrent ? 'border-[var(--accent)]' : 'border-[var(--border)]'} rounded-md p-3`} key={id}>
+                <h4 className="m-0 mb-2 text-sm flex items-center gap-2 flex-wrap">
+                  <Link to={`/nodes/${id}`} className="text-inherit no-underline hover:text-[var(--accent)]">{id}</Link>
+                  <span className={tagClass}>{health ? 'up' : 'unreachable'}</span>
+                  {isCurrent ? <span className="inline-block px-1.5 py-px bg-[var(--accent)] text-black rounded-[3px] text-[10px] font-semibold">this pod</span> : null}
+                </h4>
                 <div className="text-[var(--muted)] font-mono text-xs mb-1.5">{host}:{port}</div>
                 {[['producers', t.producers], ['consumers', t.consumers], ['transports', t.transports], ['pipe producers', pipeCount], ['cpu', health ? String(health.cpu) : '–'], ['memory', health ? String(health.memory) : '–']].map(([label, val]) => (
                   <div className="flex justify-between py-0.5 text-[13px]" key={label as string}><span className="text-[var(--muted)]">{label}</span><span>{val ?? '–'}</span></div>
                 ))}
+                {direct && !isCurrent ? (
+                  <a
+                    href={direct}
+                    className="mt-2 inline-block text-xs px-2 py-1 bg-[var(--panel2)] border border-[var(--border)] rounded text-[var(--text)] no-underline hover:bg-[var(--row-hover)]"
+                    title={`Open the UI bound to ${id} via its dedicated port-forward (${direct}). WHEP / WHIP requests from that tab land on this pod directly — useful for testing cross-pod fan-out.`}
+                  >
+                    Open this pod →
+                  </a>
+                ) : null}
               </div>
             );
           })}
