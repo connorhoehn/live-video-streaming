@@ -15,6 +15,13 @@ interface NodeCard {
   pipeCount: number;
 }
 
+// Number of SFU pods Tilt port-forwards in local dev (see Tiltfile
+// sfu-port-forwards local_resource — `for ord in 0 1 2`). Bump if you
+// scale the StatefulSet locally; ordinals beyond this are treated as
+// ghost membership entries (stale dcore failure-detector state from
+// previous StatefulSet sizes) and don't get clickable "Open" links.
+const LOCAL_FORWARDED_POD_COUNT = 3;
+
 /**
  * Build a host-side URL to reach a specific SFU pod directly.
  *
@@ -23,6 +30,9 @@ interface NodeCard {
  * open `http://localhost:39N1/ui/` to drive any specific pod from
  * the browser. Returns null for non-staggered deployments (cloud,
  * single-pod) where the convention doesn't apply.
+ *
+ * Also returns null for ghost membership entries (sfu-N where N is
+ * beyond the forwarded range) so the UI doesn't offer broken links.
  */
 function directUrlForPod(nodeId: string): string | null {
   if (typeof window === 'undefined') return null;
@@ -30,8 +40,25 @@ function directUrlForPod(nodeId: string): string | null {
   const m = String(nodeId).match(/^sfu-(\d+)$/);
   if (!m) return null;
   const ordinal = parseInt(m[1], 10);
+  if (ordinal >= LOCAL_FORWARDED_POD_COUNT) return null;
   const port = 3901 + ordinal * 10;
   return `http://localhost:${port}/ui/`;
+}
+
+/**
+ * Heuristic: is this node a "ghost"? In local dev, the dcore failure
+ * detector sometimes carries stale membership entries from previous
+ * larger StatefulSet sizes and reports them ALIVE despite the pods
+ * being gone. We can't truly verify k8s state from the UI, but we
+ * can flag sfu-N where N is beyond the locally-forwarded range so
+ * the card visually signals "this is probably stale".
+ */
+function isGhostPod(nodeId: string): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') return false;
+  const m = String(nodeId).match(/^sfu-(\d+)$/);
+  if (!m) return false;
+  return parseInt(m[1], 10) >= LOCAL_FORWARDED_POD_COUNT;
 }
 
 function formatCleanupReport(data: CleanupReport): string {
@@ -155,15 +182,27 @@ export function Nodes() {
               ? 'inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#1d4029] rounded-[3px] text-[11px] text-[var(--green)]'
               : 'inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#5a4310] rounded-[3px] text-[11px] text-[var(--yellow)]';
             const direct = directUrlForPod(id);
+            const ghost = isGhostPod(id);
             // Highlight the card representing the pod currently serving this UI session.
             const isCurrent = direct && typeof window !== 'undefined'
               && window.location.port === String(3901 + parseInt(id.match(/^sfu-(\d+)$/)?.[1] || '-1', 10) * 10);
             return (
-              <div className={`bg-[var(--panel)] border ${isCurrent ? 'border-[var(--accent)]' : 'border-[var(--border)]'} rounded-md p-3`} key={id}>
+              <div
+                className={`bg-[var(--panel)] border ${isCurrent ? 'border-[var(--accent)]' : 'border-[var(--border)]'} rounded-md p-3 ${ghost ? 'opacity-60' : ''}`}
+                key={id}
+              >
                 <h4 className="m-0 mb-2 text-sm flex items-center gap-2 flex-wrap">
                   <Link to={`/nodes/${id}`} className="text-inherit no-underline hover:text-[var(--accent)]">{id}</Link>
                   <span className={tagClass}>{health ? 'up' : 'unreachable'}</span>
                   {isCurrent ? <span className="inline-block px-1.5 py-px bg-[var(--accent)] text-black rounded-[3px] text-[10px] font-semibold">this pod</span> : null}
+                  {ghost ? (
+                    <span
+                      className="inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#5a4310] rounded-[3px] text-[10px] text-[var(--yellow)]"
+                      title="Stale membership entry: dcore reports this pod ALIVE but no port-forward exists for it. Likely a phantom from a previous StatefulSet size — distributed-core's failure detector hasn't aged it out."
+                    >
+                      ghost
+                    </span>
+                  ) : null}
                 </h4>
                 <div className="text-[var(--muted)] font-mono text-xs mb-1.5">{host}:{port}</div>
                 {[['producers', t.producers], ['consumers', t.consumers], ['transports', t.transports], ['pipe producers', pipeCount], ['cpu', health ? String(health.cpu) : '–'], ['memory', health ? String(health.memory) : '–']].map(([label, val]) => (
