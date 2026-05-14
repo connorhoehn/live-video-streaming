@@ -166,18 +166,30 @@ SAMPLES_FILE=/tmp/sustained-samples-$$.jsonl
 T_END=$(( $(date +%s) + DURATION_SEC ))
 
 # Sampling loop. Each sample writes one JSONL line per pod.
+# Iterate `${SFU_ARRAY[@]}` (bash array expansion) so we sample EVERY pod, not
+# just sfu-0. The previous `$SFU_ARRAY` form silently degenerated to the first
+# element because bash treats a bare array reference as `${arr[0]}`.
 while [ "$(date +%s)" -lt "$T_END" ]; do
   ts=$(date +%s)
-  for sfu in $SFU_ARRAY; do
+  for sfu in "${SFU_ARRAY[@]}"; do
     raw=$(kubectl -n "$NS" exec "$WCLI" -- \
       curl -sS --max-time 3 "http://$sfu.sfu:3001/api/metrics" 2>/dev/null || echo '')
     if [ -z "$raw" ]; then continue; fi
-    cpu=$(echo "$raw" | awk '/^process_cpu_user_seconds_total/ {print $2; exit}')
-    mem=$(echo "$raw" | awk '/^process_resident_memory_bytes/ {print $2; exit}')
-    producers=$(echo "$raw" | awk '/^sfu_producers_total/ {print $2; exit}')
-    consumers=$(echo "$raw" | awk '/^sfu_consumers_total/ {print $2; exit}')
-    printf '{"ts":%d,"pod":"%s","cpu":%s,"mem":%s,"producers":%s,"consumers":%s}\n' \
-      "$ts" "$sfu" "${cpu:-0}" "${mem:-0}" "${producers:-0}" "${consumers:-0}" \
+    # Metric names carry the `sfu_node_` prefix that observability/metrics.js
+    # adds to every default prom-client export, and the active producer /
+    # consumer counts live under `sfu_active_transports{type=...}` rather than
+    # the legacy `sfu_producers_total` style. `lvs_active_sessions` is the
+    # canonical SFU autoscale signal — emit that too for visibility.
+    cpu=$(echo "$raw" | awk '/^sfu_node_process_cpu_user_seconds_total[ {]/ {print $2; exit}')
+    mem=$(echo "$raw" | awk '/^sfu_node_process_resident_memory_bytes[ {]/ {print $2; exit}')
+    # Default whitespace split puts the metric value in $NF — works for both
+    # the labeled (`metric{labels} value`) and bare-name (`metric value`) shapes.
+    producers=$(echo "$raw" | awk '/^sfu_active_transports.*type="producer"/ {print $NF; exit}')
+    consumers=$(echo "$raw" | awk '/^sfu_active_transports.*type="consumer"/ {print $NF; exit}')
+    sessions=$(echo "$raw" | awk '/^lvs_active_sessions[ {]/ {print $2; exit}')
+    egress=$(echo "$raw" | awk '/^sfu_node_total_bitrate_bps[ {]/ {print $2; exit}')
+    printf '{"ts":%d,"pod":"%s","cpu":%s,"mem":%s,"producers":%s,"consumers":%s,"sessions":%s,"egress_bps":%s}\n' \
+      "$ts" "$sfu" "${cpu:-0}" "${mem:-0}" "${producers:-0}" "${consumers:-0}" "${sessions:-0}" "${egress:-0}" \
       >> "$SAMPLES_FILE"
   done
   sleep "$SAMPLE_INTERVAL_SEC"

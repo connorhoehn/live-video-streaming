@@ -398,12 +398,14 @@ RebalancePolicy moves the numerator.
 
 ## Capacity sizing
 
-LVS has been built against an IVS-parity surface that includes
-sustained-load testing at **50 publishers × 500 viewers per pod**. A
-canonical baseline result is not yet recorded — run
-`scripts/validate-sustained-load.sh` against your target cluster before
-sizing production. Multi-pod scaling is linear above the per-pod
-ceiling (each WHIP publishes once, fans out to viewers on any pod).
+A first measured baseline lives at [`docs/load-baseline.md`](./load-baseline.md):
+3-pod colima dev cluster, 7 publishers × ~23 visible consumers, 13 Mbps
+peak egress per pod, no 5xx, no CPU budget breach. **This is a dev-laptop
+number, not production sizing.** For real-hardware tuning, re-run
+`scripts/validate-sustained-load.sh` on your target node pool before
+committing HPA targets. The IVS-parity surface targets **50 publishers ×
+500 viewers per pod**; that needs c5.xlarge-class hardware (colima can't
+host it).
 
 For now, anchor sizing on:
 - **CPU:** ~1 vCPU per 5 publishers + 50 viewers (h264-only, no

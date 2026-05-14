@@ -1,0 +1,6 @@
+{
+  "ts": 1778759699,
+  "config": {"n_publishers": 10, "m_viewers": 50, "duration_sec": 180, "cpu_budget_pct": 90},
+  "result": {"5xx": 0, "peak_cpu_pct": 0.6, "fails": 0, "passes": 8},
+  "samples_file": "/tmp/sustained-samples-78259.jsonl"
+}
