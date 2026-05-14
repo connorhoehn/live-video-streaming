@@ -14,18 +14,21 @@
 #    burst arrivals (a popular publisher starting + the fan-out of viewers
 #    that follows).
 #
-# 2. `lvs_active_sessions` (Pods custom metric, target 50).
+# 2. `lvs_active_sessions` (Pods custom metric, target 25).
 #    Producer+consumer count per pod. Tracks sustained media load
-#    independent of the signaling-handshake rate. 50 is the reference
-#    capacity from the IVS-parity 50×500 surface (50 publishers OR
-#    aggregate-of-consumers per pod under modest viewer fanout). Override
-#    via your cluster sizing exercise — see docs/load-baseline.md.
+#    independent of the signaling-handshake rate. Calibrated from the
+#    2026-05-14 baseline — see docs/load-baseline.md.
 #
-# 3. `cpu` (Resource utilization, target 70%).
-#    Fallback for the worst-case transcode-heavy workload where the custom
-#    metrics underestimate true load. 70% leaves headroom for the kernel
-#    drain path (signalLeaving + ownership.releaseAll() take a few seconds
-#    of CPU during a scale-down).
+# 3. `lvs_mediasoup_worker_cpu_pct` (Pods custom metric, target 0.70).
+#    True SFU CPU — the C++ worker process where transcode + SRTP + jitter
+#    buffer happens. Pod-level `cpu` below covers the Node event loop;
+#    this covers what actually matters. Target 0.7 of one core.
+#
+# 4. `cpu` (Resource utilization, target 70%).
+#    Catch-all for anything the workload puts on the Node side
+#    (signaling thrash, JSON serialization, large room maps). 70% leaves
+#    headroom for the kernel drain path (signalLeaving +
+#    ownership.releaseAll() take a few seconds of CPU during a scale-down).
 #
 # The custom metrics (1 + 2) require Prometheus + prometheus-adapter so
 # the k8s custom-metrics API can serve them. If the adapter isn't
@@ -73,6 +76,20 @@ spec:
           # production-class hardware (c5.xlarge+) raise to 100-200; the
           # ratio scales roughly linearly with vCPU + network capacity.
           averageValue: "25"
+    # Mediasoup worker CPU (NOT Node.js process CPU). The C++ workers
+    # handle transcode + SRTP + jitter buffer + DTLS; Node's loop just
+    # routes signaling. Process-level CPU undercounts real load by 10x
+    # under transcode pressure — this metric is the corrective signal.
+    # Target 0.7 of one core (30% headroom for burst). Multi-worker
+    # configs aggregate, so > 1.0 means multiple cores saturated.
+    - type: Pods
+      pods:
+        metric:
+          name: lvs_mediasoup_worker_cpu_pct
+        target:
+          type: AverageValue
+          # 700m = 0.70 — same shape as admission-gate utilization.
+          averageValue: "700m"
     # CPU is the fallback. Threshold lifted from 60% → 70% because the
     # custom metrics now carry the primary autoscale signal; CPU only
     # needs to catch transcode-heavy outliers the custom metrics miss.

@@ -602,13 +602,19 @@ class Application {
     // on the source pod and re-pipe it from the new owner — expensive
     // compared to a pure-coordinator transfer.
     if (clusterAdapter.router && clusterAdapter.placement) {
+      const rebalanceIntervalMs = parseInt(process.env.REBALANCE_INTERVAL_MS, 10) || 30000;
+      const rebalanceThreshold = (() => {
+        const raw = parseFloat(process.env.REBALANCE_THRESHOLD_ABOVE_MEAN);
+        return Number.isFinite(raw) && raw > 0 ? raw : 0.30;
+      })();
+      const rebalanceMaxTps = parseInt(process.env.REBALANCE_MAX_TRANSFERS_PER_SECOND, 10) || 2;
       this.dependencies.rebalancePolicy = new RebalancePolicy(clusterAdapter.router, {
         strategy: clusterAdapter.placement,
         trigger: 'periodic',
-        periodicIntervalMs: 30000,
+        periodicIntervalMs: rebalanceIntervalMs,
         jitterMs: 2000,
-        maxTransfersPerSecond: 2,
-        thresholdAboveMean: 0.30,
+        maxTransfersPerSecond: rebalanceMaxTps,
+        thresholdAboveMean: rebalanceThreshold,
         peerLoadProvider: this.dependencies.peerLoadGossip.peerLoadProvider.bind(this.dependencies.peerLoadGossip),
       });
       // Surface rebalance decisions in the logs so operators can see the
@@ -635,7 +641,12 @@ class Application {
         log.warn({ ...e }, 'rebalance transfer failed');
       });
       rp.start();
-      log.info({ trigger: 'periodic', intervalMs: 30000 }, 'RebalancePolicy started');
+      log.info({
+        trigger: 'periodic',
+        intervalMs: rebalanceIntervalMs,
+        thresholdAboveMean: rebalanceThreshold,
+        maxTransfersPerSecond: rebalanceMaxTps,
+      }, 'RebalancePolicy started');
     } else {
       log.info('RebalancePolicy NOT started (router or placement strategy missing)');
     }

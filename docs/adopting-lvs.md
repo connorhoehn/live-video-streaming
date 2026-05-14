@@ -346,16 +346,23 @@ against a 3-pod cluster before promoting.
 
 ## Autoscaling
 
-The shipped HPA at `k8s/base/sfu-hpa.yaml` uses three signals in priority
-order:
+The shipped HPA at `k8s/base/sfu-hpa.yaml` uses four signals in priority
+order — HPA picks the MAX desired replicas across them, so adding signals
+can only increase responsiveness:
 
 1. **`lvs_admission_gate_utilization`** (target `0.70`) — primary SFU signal,
    the fraction of admission-gate slots in use. Climbing toward 1.0 means
    the pod is at its signaling-handshake capacity wall and new WHIP/WHEP
    requests will start 503'ing.
-2. **`lvs_active_sessions`** (target `50` per pod) — producer+consumer
-   count. Tracks sustained media load.
-3. **CPU** (target `70%`) — fallback for transcode-heavy outliers.
+2. **`lvs_active_sessions`** (target `25` per pod) — producer+consumer
+   count. Tracks sustained media load. Calibrated from the
+   [`docs/load-baseline.md`](./load-baseline.md) measurement; raise to
+   100-200 on c5.xlarge-class hardware.
+3. **`lvs_mediasoup_worker_cpu_pct`** (target `0.70`) — true SFU CPU,
+   sourced from the C++ worker's `getResourceUsage()`. The HPA's
+   `cpu` resource metric only measures the Node.js process and undercounts
+   transcode load by ~10×; this is the corrective signal.
+4. **CPU** (target `70%`, Resource type) — catch-all for Node-side work.
 
 HPA picks the MAX desired replicas across signals, so adding the SFU
 metrics never de-triggers a CPU-based scale-up.
@@ -377,7 +384,9 @@ helm install prometheus-adapter prometheus-community/prometheus-adapter \
   --set rules.custom[0].resources.overrides.pod.resource=pod \
   --set rules.custom[0].name.matches='lvs_admission_gate_utilization' \
   --set rules.custom[0].metricsQuery='avg_over_time(<<.Series>>{<<.LabelMatchers>>}[1m])'
-# Repeat the rules.custom[N] block for lvs_active_sessions.
+# Repeat the rules.custom[N] block for:
+#   - lvs_active_sessions
+#   - lvs_mediasoup_worker_cpu_pct
 ```
 
 When the adapter isn't installed, HPA logs `unable to fetch metric` for
@@ -387,14 +396,21 @@ the custom signals and falls back to CPU. The cluster keeps working.
 
 Beyond HPA-driven replica changes, the SFU runs a periodic
 `RebalancePolicy` (`src/app.js` near the clusterAdapter init) that walks
-locally-owned channels every 30s and transfers ownership to less-loaded
-peers when this pod is >30% above the cluster-mean egress. Configurable
-via env (not exposed yet — defaults are reasonable for most workloads).
+locally-owned channels and transfers ownership to less-loaded peers when
+this pod's weighted-cost score is above the cluster mean.
+
+Tunable via env:
+
+| Variable | Default | Notes |
+|---|---|---|
+| `REBALANCE_INTERVAL_MS` | `30000` | How often the policy walks owned resources. Lower → faster convergence + more network chatter. |
+| `REBALANCE_THRESHOLD_ABOVE_MEAN` | `0.30` | Pod must be >30% above cluster mean (AND P95-over-60s must agree) before transferring. Higher → less thrashing, slower convergence. |
+| `REBALANCE_MAX_TRANSFERS_PER_SECOND` | `2` | Throttle for transfer storms. Each transfer re-pipes a producer; 2/s is gentle. |
 
 Combined: HPA adds/removes pods on the time-scale of minutes;
 RebalancePolicy redistributes existing channels on the time-scale of
-seconds. The two are complementary — HPA changes the denominator,
-RebalancePolicy moves the numerator.
+the configured interval. The two are complementary — HPA changes the
+denominator, RebalancePolicy moves the numerator.
 
 ## Capacity sizing
 
