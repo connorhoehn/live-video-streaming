@@ -54,9 +54,17 @@ export interface UseStudioPublisherArgs {
   selectedArn: string;
   recEnabled: boolean;
   videoRef: React.RefObject<HTMLVideoElement | null>;
+  /**
+   * Optional stable client-side participantId to forward to the WHIP
+   * endpoint as `?participantId=X`. Letting the studio choose its id (vs.
+   * the SFU's `whip-${Date.now()}` default) is what lets the
+   * `useChannelParticipants` hook on the same page filter the local user
+   * out of the multi-tile HangoutLayout.
+   */
+  localParticipantId?: string;
 }
 
-export function useStudioPublisher({ selectedArn, videoRef }: UseStudioPublisherArgs) {
+export function useStudioPublisher({ selectedArn, videoRef, localParticipantId }: UseStudioPublisherArgs) {
   const { notify, showError, clearError, confirmAction } = useUI();
 
   // Mutable refs — these don't drive renders. We mirror the important pieces
@@ -335,7 +343,10 @@ export function useStudioPublisher({ selectedArn, videoRef }: UseStudioPublisher
       const sdp = pc.localDescription?.sdp;
       if (!sdp) throw new Error('failed to generate local SDP');
 
-      const endpoint = await whipUrl(selectedArn);
+      const baseEndpoint = await whipUrl(selectedArn);
+      const endpoint = localParticipantId
+        ? `${baseEndpoint}${baseEndpoint.includes('?') ? '&' : '?'}participantId=${encodeURIComponent(localParticipantId)}`
+        : baseEndpoint;
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: {
@@ -366,7 +377,7 @@ export function useStudioPublisher({ selectedArn, videoRef }: UseStudioPublisher
       teardown();
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedArn, notify, showError, clearError, startStatsPolling, teardown, stop, videoRef]);
+  }, [selectedArn, localParticipantId, notify, showError, clearError, startStatsPolling, teardown, stop, videoRef]);
 
   const togglePause = useCallback(() => {
     const stream = streamRef.current;

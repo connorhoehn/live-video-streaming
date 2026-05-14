@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@connorhoehn/ui-components/shared';
+import { HangoutLayout, type HangoutLayoutParticipant } from '@connorhoehn/ui-components/video';
 import { api } from '../lib/api';
 import { cn } from '../lib/cn';
 import { clearToken } from '../lib/storage';
 import { useUI } from '../components/UIProvider';
 import { useStudioPublisher } from '../hooks/useStudioPublisher';
+import { useChannelParticipants } from '../hooks/useChannelParticipants';
 import { ChannelCombobox, type ChannelOption } from './studio/ChannelCombobox';
 import { StatusStrip, DetailsPanel } from './studio/StatusStrip';
 import { PreviewOverlays } from './studio/PreviewOverlays';
@@ -17,6 +19,16 @@ export function Studio({ defaultArn }: { defaultArn?: string } = {}) {
   const [placeholder, setPlaceholder] = useState('Loading channels…');
   const videoRef = useRef<HTMLVideoElement>(null);
 
+  // Per-session participantId. Generated once when the Studio mounts and
+  // forwarded to the WHIP endpoint so the multi-tile HangoutLayout (which
+  // subscribes via WHEP) can filter the local broadcaster out of the
+  // remote-participants list. Without a stable id, the SFU stamps
+  // `whip-${Date.now()}` and the Studio can't recognise its own producer.
+  const localParticipantId = useMemo(
+    () => (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `studio-${Date.now()}`),
+    [],
+  );
+
   const {
     state, captureAndStart, stop, togglePause, setSource, setAudio,
   } = useStudioPublisher({
@@ -26,7 +38,25 @@ export function Studio({ defaultArn }: { defaultArn?: string } = {}) {
       [channels, selectedArn],
     ),
     videoRef,
+    localParticipantId,
   });
+
+  // Only subscribe to remote participants while we're actually live —
+  // wandering the UI in /studio shouldn't open WHEP fan-outs to every
+  // producer on the cluster.
+  const remoteParticipants = useChannelParticipants(
+    state.publishing ? selectedArn : '',
+    localParticipantId,
+  );
+
+  const hangoutParticipants = useMemo<HangoutLayoutParticipant[]>(
+    () => remoteParticipants.map(rp => ({
+      id: rp.id,
+      displayName: rp.id,
+      videoElement: <RemoteVideo stream={rp.stream} />,
+    })),
+    [remoteParticipants],
+  );
 
   // Load channel list (with one retry on 401, mirroring vanilla behaviour).
   useEffect(() => {
@@ -149,6 +179,19 @@ export function Studio({ defaultArn }: { defaultArn?: string } = {}) {
 
       {detailsOpen && <DetailsPanel state={state} />}
 
+      {state.publishing && hangoutParticipants.length > 0 && (
+        <div className="flex flex-col gap-2">
+          <h4 className="m-0 text-[11px] font-semibold text-[var(--muted)] uppercase tracking-wide">
+            Channel · {hangoutParticipants.length} other participant{hangoutParticipants.length === 1 ? '' : 's'}
+          </h4>
+          <HangoutLayout
+            participants={hangoutParticipants}
+            mode="auto"
+            className="max-h-[40vh]"
+          />
+        </div>
+      )}
+
       {state.publishing && (
         <div className="flex gap-2 items-center flex-wrap bg-[var(--panel)] border border-[var(--border)] rounded-lg px-3 py-2">
           <Button
@@ -160,4 +203,16 @@ export function Studio({ defaultArn }: { defaultArn?: string } = {}) {
       )}
     </div>
   );
+}
+
+/**
+ * Thin wrapper that imperatively binds a MediaStream to a <video> via
+ * srcObject. Used to render remote participants inside HangoutLayout.
+ */
+function RemoteVideo({ stream }: { stream: MediaStream }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.srcObject = stream;
+  }, [stream]);
+  return <video ref={ref} autoPlay playsInline muted={false} className="w-full h-full object-cover" />;
 }

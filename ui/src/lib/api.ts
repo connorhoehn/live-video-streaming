@@ -99,6 +99,15 @@ export interface Producer {
   nodeId: string;
 }
 
+/** Shape returned by `GET /api/channels/:arn/producers`. */
+export interface ChannelProducer {
+  id: string;
+  kind: 'audio' | 'video' | string;
+  participantId: string;
+  label: string | null;
+  isPiped: boolean;
+}
+
 export interface Tap {
   id?: string;
   tapId?: string;
@@ -210,6 +219,8 @@ export const api = {
   health:         ()             => call<{ nodeId: string; status: string }>('/api/health'),
   getChannelViewers: (arn: string) =>
     call<{ concurrent_viewers: number }>(`/api/channels/${encodeURIComponent(arn)}/viewers`),
+  listChannelProducers: (arn: string) =>
+    call<{ producers: ChannelProducer[] }>(`/api/channels/${encodeURIComponent(arn)}/producers`),
 
   // dashboard-only
   listProducers:  ()             => call<Producer[]>('/api/producers'),
