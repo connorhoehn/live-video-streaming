@@ -3,11 +3,16 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { Button } from '@connorhoehn/ui-components/shared';
+import {
+  VideoPlayer,
+  StatusStrip,
+  StatsCard as UiStatsCard,
+  type PlayerPhase,
+  type StreamMetrics,
+} from '@connorhoehn/ui-components/video';
 import { api, type Channel } from '../lib/api';
 import { useWhep } from '../hooks/useWhep';
 import { DebugLog } from './watch/DebugLog';
-import { StatsCard } from './watch/StatsCard';
-import { VideoPlayer } from './watch/VideoPlayer';
 
 const T_KEY = 'admin-theme';
 
@@ -66,6 +71,38 @@ export function Watch({ defaultArn }: { defaultArn?: string } = {}) {
 
   const isLive = whep.phase === 'live' || whep.phase === 'connecting' || whep.phase === 'reconnecting';
 
+  // Map WHEP phase onto the ui-components PlayerPhase taxonomy. The two
+  // disagree on the "live" terminology — ui-components calls it 'playing'.
+  const playerPhase: PlayerPhase | 'live' | 'reconnecting' =
+    whep.phase === 'live' ? 'playing' :
+    whep.phase === 'failed' ? 'error' :
+    whep.phase === 'reconnecting' ? 'connecting' :
+    whep.phase; // 'idle' | 'connecting'
+
+  // Track when playback first goes live so StatusStrip can show a duration
+  // counter. Reset when the user stops.
+  const [liveSince, setLiveSince] = useState<number | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (whep.phase === 'live' && liveSince === null) setLiveSince(Date.now());
+    if (whep.phase === 'idle' || whep.phase === 'failed') setLiveSince(null);
+  }, [whep.phase, liveSince]);
+  useEffect(() => {
+    if (liveSince === null) return;
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [liveSince]);
+  const durationSec = liveSince ? Math.floor((now - liveSince) / 1000) : undefined;
+
+  const metrics: StreamMetrics | null = whep.stats.bitrateBps > 0
+    ? {
+        bitrateBps: whep.stats.bitrateBps,
+        fps: whep.stats.fps ?? 0,
+        resolution: { width: whep.stats.width, height: whep.stats.height },
+        packetsLost: whep.stats.packetsLost,
+      }
+    : null;
+
   return (
     <div className="flex flex-col gap-3">
       {/* TODO: replace with shared <ThemeToggle> + admin header when components/ exists. */}
@@ -109,9 +146,43 @@ export function Watch({ defaultArn }: { defaultArn?: string } = {}) {
         <div className="px-3 py-2.5 bg-[#2c1414] border border-[#5c2222] rounded-md text-[#f5b8b8] text-xs whitespace-pre-wrap break-words">failed to load channels: {loadErr}</div>
       )}
 
-      <VideoPlayer ref={whep.videoRef} phase={whep.phase} error={whep.error} />
+      <div className="relative">
+        <VideoPlayer
+          stream={whep.stream}
+          phase={playerPhase as PlayerPhase}
+          autoPlay
+          muted={false}
+          controls
+          className="max-h-[75vh]"
+        />
+        <div className="absolute top-3 left-3 pointer-events-none">
+          <StatusStrip
+            phase={playerPhase}
+            bitrateBps={whep.stats.bitrateBps > 0 ? whep.stats.bitrateBps : undefined}
+            duration={durationSec}
+          />
+        </div>
+        {whep.phase === 'failed' && whep.error && (
+          <div className="absolute bottom-3 left-3 right-3 bg-[rgba(115,0,0,0.85)] text-[#ffb4b4] px-3 py-2 rounded text-xs font-mono">
+            {whep.error.slice(0, 200)}
+          </div>
+        )}
+      </div>
 
-      <StatsCard conn={whep.connState} stats={whep.stats} pod={whep.pod} />
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-3">
+        <div className="bg-[var(--panel)] border border-[var(--border)] rounded-md p-3">
+          <h4 className="m-0 mb-2 text-[13px] font-semibold text-[var(--muted)] uppercase tracking-wide">Connection</h4>
+          <div className="flex justify-between py-0.5 text-[13px]"><span>ICE</span><code className="text-[var(--accent)] font-mono">{whep.connState.ice}</code></div>
+          <div className="flex justify-between py-0.5 text-[13px]"><span>DTLS</span><code className="text-[var(--accent)] font-mono">{whep.stats.dtlsState}</code></div>
+          <div className="flex justify-between py-0.5 text-[13px]"><span>Peer</span><code className="text-[var(--accent)] font-mono">{whep.connState.conn}</code></div>
+        </div>
+        <UiStatsCard metrics={metrics} />
+        <div className="bg-[var(--panel)] border border-[var(--border)] rounded-md p-3">
+          <h4 className="m-0 mb-2 text-[13px] font-semibold text-[var(--muted)] uppercase tracking-wide">Pod</h4>
+          <div className="flex justify-between py-0.5 text-[13px]"><span>Serving</span><code className="text-[var(--accent)] font-mono">{whep.pod.nodeId ?? '—'}</code></div>
+          <div className="flex justify-between py-0.5 text-[13px]"><span>WHEP endpoint</span><code className="text-[var(--accent)] font-mono text-[10px] break-all">{whep.pod.url ?? '—'}</code></div>
+        </div>
+      </div>
 
       {debugEnabled && <DebugLog entries={whep.log} />}
     </div>

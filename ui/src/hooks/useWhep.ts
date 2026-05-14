@@ -18,10 +18,13 @@ export interface LogEntry {
 
 export interface WhepStats {
   bitrate: string;
+  bitrateBps: number;
   fps: number | null;
   bytes: number;
   packetsLost: number;
   dtlsState: string;
+  width: number;
+  height: number;
 }
 
 export interface WhepConnectionState {
@@ -49,11 +52,17 @@ export interface UseWhepResult {
   sfuNode: string | null;
   start: (arn: string) => Promise<void>;
   stop: () => Promise<void>;
-  videoRef: React.RefObject<HTMLVideoElement | null>;
+  /**
+   * Live MediaStream assembled from inbound RTCPeerConnection tracks. Pass
+   * directly to `<VideoPlayer stream={whep.stream} />` from
+   * `@connorhoehn/ui-components/video`. `null` while idle / not yet
+   * receiving tracks.
+   */
+  stream: MediaStream | null;
 }
 
 const INITIAL_STATS: WhepStats = {
-  bitrate: '—', fps: null, bytes: 0, packetsLost: 0, dtlsState: 'new',
+  bitrate: '—', bitrateBps: 0, fps: null, bytes: 0, packetsLost: 0, dtlsState: 'new', width: 0, height: 0,
 };
 
 const INITIAL_CONN: WhepConnectionState = { ice: 'new', conn: 'new' };
@@ -69,8 +78,9 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
   const [connState, setConnState] = useState<WhepConnectionState>(INITIAL_CONN);
   const [pod, setPod] = useState<WhepPodInfo>({ nodeId: null, url: null });
   const [sfuNode, setSfuNode] = useState<string | null>(null);
+  const [stream, setStream] = useState<MediaStream | null>(null);
 
-  const videoRef = useRef<HTMLVideoElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const resourceRef = useRef<string | null>(null);
   const statsTimerRef = useRef<number | null>(null);
@@ -117,7 +127,11 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
     const pc = pcRef.current;
     pcRef.current = null;
     if (pc) { try { pc.close(); } catch { /* ignore */ } }
-    if (videoRef.current) videoRef.current.srcObject = null;
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) track.stop();
+      streamRef.current = null;
+    }
+    setStream(null);
     setStats(INITIAL_STATS);
     setConnState(INITIAL_CONN);
     setSfuNode(null);
@@ -136,13 +150,20 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
       let lost = 0;
       let fps = 0;
       let dtls: string = 'new';
+      let width = 0;
+      let height = 0;
       report.forEach((r) => {
         if (r.type === 'inbound-rtp') {
-          const inbound = r as RTCInboundRtpStreamStats;
+          const inbound = r as RTCInboundRtpStreamStats & {
+            framesPerSecond?: number;
+            frameWidth?: number;
+            frameHeight?: number;
+          };
           bytes += inbound.bytesReceived ?? 0;
           lost += inbound.packetsLost ?? 0;
-          const fpsVal = (inbound as RTCInboundRtpStreamStats & { framesPerSecond?: number }).framesPerSecond;
-          if (typeof fpsVal === 'number') fps = Math.max(fps, fpsVal);
+          if (typeof inbound.framesPerSecond === 'number') fps = Math.max(fps, inbound.framesPerSecond);
+          if (typeof inbound.frameWidth === 'number') width = Math.max(width, inbound.frameWidth);
+          if (typeof inbound.frameHeight === 'number') height = Math.max(height, inbound.frameHeight);
         }
         if (r.type === 'transport') {
           const t = r as RTCTransportStats & { dtlsState?: string };
@@ -151,21 +172,25 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
       });
       const now = performance.now();
       let bitrate = '—';
+      let bitrateBps = 0;
       if (lastTs > 0) {
         const dt = (now - lastTs) / 1000;
-        const bps = ((bytes - lastBytes) * 8) / dt;
-        bitrate = bps >= 1e6
-          ? `${(bps / 1e6).toFixed(2)} Mbps`
-          : `${(bps / 1e3).toFixed(0)} kbps`;
+        bitrateBps = ((bytes - lastBytes) * 8) / dt;
+        bitrate = bitrateBps >= 1e6
+          ? `${(bitrateBps / 1e6).toFixed(2)} Mbps`
+          : `${(bitrateBps / 1e3).toFixed(0)} kbps`;
       }
       lastBytes = bytes;
       lastTs = now;
       setStats({
         bitrate,
+        bitrateBps,
         fps: fps > 0 ? Math.round(fps) : null,
         bytes,
         packetsLost: lost,
         dtlsState: dtls,
+        width,
+        height,
       });
     }, 1000);
   }, []);
@@ -229,15 +254,19 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
       pc.addTransceiver('audio', { direction: 'recvonly' });
 
       pc.addEventListener('track', ev => {
-        const v = videoRef.current;
-        if (v) {
-          let stream = v.srcObject as MediaStream | null;
-          if (!stream) {
-            stream = new MediaStream();
-            v.srcObject = stream;
-          }
-          stream.addTrack(ev.track);
+        // Accumulate inbound tracks into a single MediaStream; expose as
+        // React state so the <VideoPlayer stream={...}> component re-renders
+        // and attaches it via srcObject. Re-set state when the FIRST track
+        // arrives (new identity → triggers attach); subsequent addTrack
+        // mutations are picked up by the same stream reference, no re-render
+        // needed.
+        let s = streamRef.current;
+        if (!s) {
+          s = new MediaStream();
+          streamRef.current = s;
+          setStream(s);
         }
+        s.addTrack(ev.track);
         append(`${ev.track.kind} track received (${ev.track.label || 'unlabeled'})`, 'ok');
         opts.onTrack?.(ev.track);
       });
@@ -348,7 +377,7 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
     };
   }, [clearTimers]);
 
-  return { phase, error, log, stats, connState, pod, sfuNode, start, stop, videoRef };
+  return { phase, error, log, stats, connState, pod, sfuNode, start, stop, stream };
 }
 
 function waitForIce(pc: RTCPeerConnection, timeoutMs: number): Promise<void> {
