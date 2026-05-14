@@ -20,7 +20,6 @@
 'use strict';
 
 const { ClusterLeaderElection } = require('distributed-core');
-const RedisSingletonLock = require('./redisSingletonLock');
 const log = require('../log').child({ subsystem: 'singletons' });
 
 class SingletonManager {
@@ -53,27 +52,15 @@ class SingletonManager {
 
     const nodeId = adapter.nodeId;
 
-    // Choose the lock implementation for leader election.
-    //
-    // Dcore's built-in lock (`adapter.lock`) is local-only when the cluster
-    // is in CRDT registry mode — `tryAcquire` succeeds independently on
-    // every pod, which means N pods all win the same election (see
-    // `.agent/SINGLETON-SPLIT-BRAIN-2026-05-13.md`). When a Redis client is
-    // available we wrap with a `RedisSingletonLock` backstop that uses
-    // SETNX/EX as the authoritative gate; cluster-wide exactly-one
-    // semantics restored. Falls back to the dcore lock only when Redis is
-    // genuinely unavailable (single-pod dev, no-cluster smoke tests).
-    const redisMesh = this.deps.redisMesh || this.deps._channelRedis;
-    let electionLock = adapter.lock;
-    let lockImpl = 'crdt-local';
-    if (redisMesh && redisMesh.connected) {
-      electionLock = new RedisSingletonLock({ redisMesh, nodeId });
-      lockImpl = 'redis-setnx';
-    } else {
-      log.warn('redisMesh unavailable — falling back to dcore local lock; '
-        + 'singletons may split-brain under multi-pod CRDT-mode dcore.');
-    }
-    log.info({ lockImpl }, 'SingletonManager lock backend selected');
+    // Lock backend for leader election is selected by ClusterAdapter at
+    // initialize() — `Cluster.create({ locks: { backend: 'redis' } })`
+    // is wired when pubsub is Redis (multi-pod deployments). The CRDT-LWW
+    // split-brain referenced in
+    // `.agent/SINGLETON-SPLIT-BRAIN-2026-05-13.md` is now fixed at the
+    // distributed-core layer (v0.19.0) — `adapter.lock` is either
+    // RedisLockProvider (SETNX/EX, cluster-wide exactly-one) or
+    // DistributedLock (single-pod / memory-pubsub dev).
+    const electionLock = adapter.lock;
 
     // Singleton: recording-gc (recording retention worker)
     if (this.deps.recordingGc) {

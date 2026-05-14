@@ -9,7 +9,6 @@ const {
   Cluster,
   MetricsRegistry,
   FailureDetectorBridge,
-  PeerMessaging,
   PeerMessageDispatcher,
 } = require('distributed-core');
 
@@ -38,10 +37,9 @@ class ClusterAdapter {
     this._cluster = null;
     this._bridge = null;
     this._loadPublishSub = null;
-    // PeerMessaging + PeerMessageDispatcher are constructed lazily by the
-    // `peerDispatcher` accessor (after this._cluster is started). They're
-    // null in legacy mode or pre-initialize.
-    this._peerMessaging = null;
+    // PeerMessageDispatcher is constructed lazily by the `peerDispatcher`
+    // accessor over the cluster's built-in PeerMessaging (always non-null
+    // since distributed-core v0.19.0).
     this._peerDispatcher = null;
     this._started = false;
   }
@@ -84,6 +82,19 @@ class ClusterAdapter {
       process.env.HOST ||
       undefined; // let dcore default to listenAddress when nothing routable available
 
+    // Lock backend for singleton election + scoped locks. CRDT registry
+    // mode resolves lock conflicts via LWW, which means N pods can all
+    // "win" the same election simultaneously (split-brain — see
+    // `.agent/SINGLETON-SPLIT-BRAIN-2026-05-13.md`). distributed-core
+    // v0.19.0 ships a Redis-backed LockProvider that uses SETNX/EX for
+    // cluster-wide exactly-one semantics; switch to it whenever Redis is
+    // the pubsub fabric (the de-facto signal for "multi-pod deployment").
+    // For single-pod / memory-pubsub setups we leave dcore on its default
+    // `distributed` backend — no Redis dependency, no split-brain risk.
+    const locksConfig = pubsubType === 'redis'
+      ? { backend: 'redis', redis: { url: redisUrl } }
+      : undefined;
+
     this._cluster = await Cluster.create({
       nodeId: this.nodeId,
       topic: 'sfu-cluster',
@@ -96,6 +107,7 @@ class ClusterAdapter {
         seedNodes,
       },
       registry: { type: registryType },
+      locks: locksConfig,
       placement: this.placement,
       failureDetection: {
         heartbeatMs: failureDetection.heartbeatMs || 1000,
@@ -151,15 +163,13 @@ class ClusterAdapter {
   async shutdown() {
     if (!this._started) return;
 
-    // Stop the dispatcher first so handlers stop receiving, then PeerMessaging
-    // so pending requests are rejected, then the bridge + cluster.
+    // Stop the dispatcher first so handlers stop receiving, then the bridge
+    // + cluster. The cluster's internal PeerMessaging is started/stopped by
+    // cluster.start()/stop() since distributed-core v0.19.0 — no separate
+    // teardown needed here.
     if (this._peerDispatcher) {
       try { this._peerDispatcher.stop(); } catch (_) {}
       this._peerDispatcher = null;
-    }
-    if (this._peerMessaging) {
-      try { this._peerMessaging.stop(); } catch (_) {}
-      this._peerMessaging = null;
     }
 
     if (this._bridge) {
@@ -175,30 +185,20 @@ class ClusterAdapter {
   }
 
   /**
-   * Lazy-constructed PeerMessaging that rides this cluster's transport.
-   * Returns null before initialize() has been called.
+   * The cluster's PeerMessaging instance, always non-null after
+   * `initialize()` returns. Returns null only before `initialize()` has
+   * been called.
    *
-   * Distributed-core's `Cluster.create()` constructs an internal PeerMessaging
-   * only for Raft or when HintedHandoffQueue is configured (see
-   * distributed-core/src/cluster/Cluster.ts:549-628). Our 'crdt' registry
-   * path does neither, so `cluster.peer` is null. We construct our own using
-   * the publicly-exposed `clusterManager.getTransport()` (clusterManager.ts:503).
+   * Since distributed-core v0.19.0 `Cluster.create()` constructs and starts
+   * PeerMessaging unconditionally, retiring the lazy-build workaround we
+   * needed in v0.18.x when the facade only wired it for Raft mode.
    *
    * Outbound RPCs use this directly via `peerMessaging.sendToPeer(...)` /
    * `peerMessaging.requestPeer(...)`. Inbound dispatch goes through the
    * `peerDispatcher` accessor below.
    */
   get peerMessaging() {
-    if (!this._cluster) return null;
-    if (this._peerMessaging) return this._peerMessaging;
-
-    this._peerMessaging = new PeerMessaging(
-      this.nodeId,
-      this._cluster.clusterManager.getTransport(),
-      this._cluster.clusterManager,
-    );
-    this._peerMessaging.start();
-    return this._peerMessaging;
+    return this._cluster ? this._cluster.peer : null;
   }
 
   /**
