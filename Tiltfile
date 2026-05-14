@@ -89,33 +89,24 @@ docker_build(
 )
 
 # ---------------------------------------------------------------------------
-# K8s manifests (order matters only for cross-refs like dtls-cert → sfu)
+# K8s manifests — single source of truth via kustomize.
 #
-# NOTE: kustomize overlays live at k8s/base/ + k8s/overlays/{local,ec2}/.
-# The local overlay reproduces exactly what the flat files below do. To
-# switch, replace this k8s_yaml([...]) call with:
+# The `local` overlay extends `base` with:
+#   - Dev-only pods: tester, wcli + local Traefik ingress (local-ivs.test).
+#   - SFU patch: 3 replicas (full distributed exercise), dcore activation env
+#     (USE_DISTRIBUTED_CORE + COORDINATION_OWNERSHIP + USE_DCORE_PEER_MESSAGING),
+#     SEED_NODES for cross-pod gossip, MEDIASOUP_ANNOUNCED_IP_TCP=127.0.0.1
+#     so browser publish works via `kubectl port-forward 40001:40001`.
+#   - managed-by=tilt label so the Tiltfile guard at line 13 recognizes
+#     ownership.
 #
-#     k8s_yaml(kustomize('k8s/overlays/local'))
+# Apply standalone (no Tilt):
+#   kubectl apply -k k8s/overlays/local/
 #
-# See k8s/README.md for the environment matrix and EC2 deployment notes.
+# Environment matrix lives at k8s/README.md (base + local + dcore + ec2
+# overlays).
 # ---------------------------------------------------------------------------
-k8s_yaml([
-    'k8s/namespace.yaml',
-    'k8s/redis.yaml',
-    'k8s/coturn.yaml',
-    'k8s/coordinator.yaml',
-    'k8s/dtls-cert.yaml',   # Secret — referenced by sfu.yaml
-    'k8s/sfu.yaml',
-    'k8s/sfu-hpa.yaml',
-    'k8s/tester.yaml',
-    'k8s/wcli.yaml',
-    'k8s/prometheus.yaml',
-    'k8s/grafana.yaml',
-    # cert-manager.yaml is NOT here — it's a one-off install via the
-    # install-cert-manager local_resource below.
-    'k8s/cert-issuer.yaml',
-    'k8s/ingress.yaml',
-])
+k8s_yaml(kustomize('k8s/overlays/local'))
 
 # ---------------------------------------------------------------------------
 # Infra port-forwards

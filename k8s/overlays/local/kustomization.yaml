@@ -2,28 +2,28 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: live-streaming
 
-# Local / Tilt overlay.
+# Local / Tilt overlay — a fully distributed dev cluster.
 #
-# Reproduces the dev-only differences that previously lived in the flat
-# k8s/sfu.yaml manifest:
-#   - replicas=1 (Tilt runs a single SFU to keep dev-cost low; ≥3 only
-#     needed for dcore Raft quorum and prod HA).
-#   - managed-by=tilt label (Tiltfile guard at line 13-16 uses this to
-#     detect "is this our deployment?" before overriding image tags).
+# Differences from base:
+#   - Adds dev-only tooling pods (tester, wcli) + local ingress (Traefik
+#     on local-ivs.test).
+#   - Patches the SFU StatefulSet with dcore activation env, the host-
+#     loopback ICE-TCP announce, and the managed-by=tilt label.
 #
 # Apply manually:
 #   kubectl apply -k k8s/overlays/local/
 #
-# When the Tiltfile is switched to `k8s_yaml(kustomize('k8s/overlays/local'))`,
-# k8s/sfu.yaml can be deleted. Until then the two paths are equivalent —
-# Tilt uses the flat manifest, dcore/ec2/manual deploys use the kustomize tree.
+# Or run via Tilt:
+#   ./hack/dev-up.sh
 #
-# The switch requires moving k8s/{tester,wcli,ingress}.yaml under this
-# overlay (kustomize security forbids `../../*.yaml` references) and a
-# `kubectl delete && kubectl apply -k` cycle to avoid `spec: Forbidden`
-# on the live StatefulSet — invasive enough for its own session.
+# The Tiltfile loads this overlay via k8s_yaml(kustomize('k8s/overlays/local'))
+# and layers its own `docker_build_with_restart` image build on top, so
+# src/ edits hot-sync without a Docker rebuild.
 resources:
   - ../../base
+  - tester.yaml
+  - wcli.yaml
+  - ingress.yaml
 
 patches:
   - path: sfu-local-patch.yaml
