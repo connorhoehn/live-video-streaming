@@ -22,6 +22,7 @@ export interface WhepStats {
   fps: number | null;
   bytes: number;
   packetsLost: number;
+  packetsLostPerSec: number;
   dtlsState: string;
   width: number;
   height: number;
@@ -62,7 +63,8 @@ export interface UseWhepResult {
 }
 
 const INITIAL_STATS: WhepStats = {
-  bitrate: '—', bitrateBps: 0, fps: null, bytes: 0, packetsLost: 0, dtlsState: 'new', width: 0, height: 0,
+  bitrate: '—', bitrateBps: 0, fps: null, bytes: 0, packetsLost: 0, packetsLostPerSec: 0,
+  dtlsState: 'new', width: 0, height: 0,
 };
 
 const INITIAL_CONN: WhepConnectionState = { ice: 'new', conn: 'new' };
@@ -143,6 +145,7 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
   const startStatsPolling = useCallback((pc: RTCPeerConnection) => {
     let lastBytes = 0;
     let lastTs = 0;
+    let lastLost = 0;
     statsTimerRef.current = window.setInterval(async () => {
       if (!pc || pc.connectionState === 'closed') return;
       const report = await pc.getStats();
@@ -173,14 +176,17 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
       const now = performance.now();
       let bitrate = '—';
       let bitrateBps = 0;
+      let packetsLostPerSec = 0;
       if (lastTs > 0) {
         const dt = (now - lastTs) / 1000;
         bitrateBps = ((bytes - lastBytes) * 8) / dt;
+        packetsLostPerSec = Math.max(0, (lost - lastLost) / dt);
         bitrate = bitrateBps >= 1e6
           ? `${(bitrateBps / 1e6).toFixed(2)} Mbps`
           : `${(bitrateBps / 1e3).toFixed(0)} kbps`;
       }
       lastBytes = bytes;
+      lastLost = lost;
       lastTs = now;
       setStats({
         bitrate,
@@ -188,6 +194,7 @@ export function useWhep(opts: UseWhepOptions = {}): UseWhepResult {
         fps: fps > 0 ? Math.round(fps) : null,
         bytes,
         packetsLost: lost,
+        packetsLostPerSec,
         dtlsState: dtls,
         width,
         height,

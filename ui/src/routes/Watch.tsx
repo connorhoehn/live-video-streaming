@@ -7,8 +7,10 @@ import {
   VideoPlayer,
   StatusStrip,
   StatsCard as UiStatsCard,
+  NetworkQualityBadge,
   type PlayerPhase,
   type StreamMetrics,
+  type NetworkQuality,
 } from '@connorhoehn/ui-components/video';
 import { api, type Channel } from '../lib/api';
 import { useWhep } from '../hooks/useWhep';
@@ -103,6 +105,33 @@ export function Watch({ defaultArn }: { defaultArn?: string } = {}) {
       }
     : null;
 
+  // Map peer-connection + packet-loss rate onto NetworkQuality buckets.
+  // Thresholds picked to be visibly responsive in dev (any sustained loss
+  // ≥1 pkt/sec drops to medium) while still distinguishing healthy
+  // streams. `dead` reserved for an actually-broken peer connection.
+  const networkQuality: NetworkQuality | null =
+    whep.phase === 'idle' ? null :
+    whep.connState.conn === 'failed' || whep.connState.conn === 'disconnected' || whep.connState.conn === 'closed' ? 'dead' :
+    whep.stats.packetsLostPerSec >= 10 ? 'poor' :
+    whep.stats.packetsLostPerSec >= 1 ? 'medium' :
+    'good';
+
+  // Poll concurrent viewer count for the selected channel while we're
+  // watching. 5s cadence matches the SFU's session-eviction window.
+  const [viewerCount, setViewerCount] = useState<number | undefined>(undefined);
+  useEffect(() => {
+    if (!arn || !isLive) { setViewerCount(undefined); return; }
+    let cancelled = false;
+    const fetchOnce = () => {
+      api.getChannelViewers(arn)
+        .then(({ concurrent_viewers }) => { if (!cancelled) setViewerCount(concurrent_viewers); })
+        .catch(() => { /* swallow — the badge just stays at last known */ });
+    };
+    fetchOnce();
+    const id = window.setInterval(fetchOnce, 5000);
+    return () => { cancelled = true; window.clearInterval(id); };
+  }, [arn, isLive]);
+
   return (
     <div className="flex flex-col gap-3">
       {/* TODO: replace with shared <ThemeToggle> + admin header when components/ exists. */}
@@ -160,8 +189,14 @@ export function Watch({ defaultArn }: { defaultArn?: string } = {}) {
             phase={playerPhase}
             bitrateBps={whep.stats.bitrateBps > 0 ? whep.stats.bitrateBps : undefined}
             duration={durationSec}
+            viewerCount={viewerCount}
           />
         </div>
+        {networkQuality && (
+          <div className="absolute top-3 right-3 pointer-events-none">
+            <NetworkQualityBadge quality={networkQuality} />
+          </div>
+        )}
         {whep.phase === 'failed' && whep.error && (
           <div className="absolute bottom-3 left-3 right-3 bg-[rgba(115,0,0,0.85)] text-[#ffb4b4] px-3 py-2 rounded text-xs font-mono">
             {whep.error.slice(0, 200)}

@@ -208,6 +208,8 @@ export const api = {
   listEndpoints:  ()             => call<Endpoint[]>('/api/endpoints'),
   iceServers:     ()             => call<IceConfig>('/api/ice-servers'),
   health:         ()             => call<{ nodeId: string; status: string }>('/api/health'),
+  getChannelViewers: (arn: string) =>
+    call<{ concurrent_viewers: number }>(`/api/channels/${encodeURIComponent(arn)}/viewers`),
 
   // dashboard-only
   listProducers:  ()             => call<Producer[]>('/api/producers'),
