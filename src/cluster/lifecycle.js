@@ -86,24 +86,52 @@ async function gracefulShutdown(deps = {}, opts = {}) {
     }
   }
 
-  // Step 1b (TD-16, phase 0 hook): when the distributed-core kernel lands
-  // in deps.cluster, release every kernel-managed resource here too. The
-  // kernel-side equivalent of channelOwnership.release(arn) above is
-  // approximately:
+  // Step 1b (TD-16): release every kernel-managed resource so peers learn
+  // we're leaving without waiting for FailureDetector's deadTimeout (~6s).
+  // ClusterAdapter exposes the dcore handles via public getters.
   //
-  //   if (deps.cluster) {
-  //     await Promise.allSettled([
-  //       deps.cluster.router.releaseAll(),    // ResourceRouter
-  //       deps.cluster.election.deposeAll(),   // ClusterLeaderElection
-  //       deps.cluster.lock.releaseAll(),      // DistributedLock
-  //     ]);
-  //     // Also signal node-leaving so peers don't have to wait for
-  //     // FailureDetector's deadTimeout to mark us DEAD:
-  //     await deps.cluster.cluster.signalLeaving();
-  //   }
-  //
-  // Pre-kernel this is a no-op; lifecycle.test.js asserts the missing-deps
-  // path is tolerated.
+  // Each release is best-effort and tolerates missing methods on the
+  // dcore Cluster facade (signature drift between v0.x bumps). The release
+  // calls fire in parallel — none depend on the others — and any error
+  // is logged but not thrown, since this is a shutdown path.
+  let kernelReleased = false;
+  const adapter = deps.clusterAdapter || deps._clusterAdapter;
+  if (adapter && adapter.cluster) {
+    const cluster = adapter.cluster;
+    const ops = [];
+    if (adapter.router && typeof adapter.router.releaseAll === 'function') {
+      ops.push(['router.releaseAll', adapter.router.releaseAll()]);
+    }
+    // ClusterLeaderElection.deposeAll — depose all elections held by
+    // SingletonManager so peers can immediately pick up the work.
+    // SingletonManager.stop() in app.js shutdown handles this via per-group
+    // election.stop(); kernel-side deposeAll() is the symmetric equivalent
+    // when SingletonManager isn't running (legacy mode).
+    if (cluster.election && typeof cluster.election.deposeAll === 'function') {
+      ops.push(['election.deposeAll', cluster.election.deposeAll()]);
+    }
+    if (adapter.lock && typeof adapter.lock.releaseAll === 'function') {
+      ops.push(['lock.releaseAll', adapter.lock.releaseAll()]);
+    }
+    // signalLeaving: explicit "I'm gone" gossip event so peers update
+    // their membership instantly instead of waiting for deadTimeout.
+    if (cluster.clusterManager && typeof cluster.clusterManager.signalLeaving === 'function') {
+      ops.push(['signalLeaving', cluster.clusterManager.signalLeaving()]);
+    } else if (typeof cluster.signalLeaving === 'function') {
+      ops.push(['signalLeaving', cluster.signalLeaving()]);
+    }
+    if (ops.length) {
+      const results = await Promise.allSettled(ops.map(([, p]) => Promise.resolve(p)));
+      for (let i = 0; i < results.length; i++) {
+        const r = results[i];
+        const name = ops[i][0];
+        if (r.status === 'rejected') {
+          log.warn({ op: name, err: r.reason && r.reason.message }, 'kernel drain step failed');
+        }
+      }
+      kernelReleased = true;
+    }
+  }
 
   // Step 2: wait for recordings to finish.
   let recordingsRemaining = 0;
@@ -130,11 +158,12 @@ async function gracefulShutdown(deps = {}, opts = {}) {
     durationMs: Date.now() - startedAt,
     released,
     releaseFailures,
+    kernelReleased,
     recordingsRemaining,
     timedOut,
   }, 'drain complete');
 
-  return { released, recordingsRemaining, timedOut };
+  return { released, recordingsRemaining, timedOut, kernelReleased };
 }
 
 module.exports = {

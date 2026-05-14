@@ -27,7 +27,9 @@ const QoeCollector = require('./services/qoeCollector');
 const WebhookDispatcher = require('./services/webhookDispatcher');
 const StreamHealthMonitor = require('./services/streamHealthMonitor');
 const ClusterEventStream = require('./services/clusterEventStream');
-const { AdmissionGate } = require('distributed-core');
+const { AdmissionGate, RebalancePolicy } = require('distributed-core');
+const PeerLoadGossip = require('./cluster/peerLoad');
+const { defaultLoadSampler } = require('./cluster/peerLoad');
 
 // Recording & media pipeline
 const RecordingManager = require('./recording/RecordingManager');
@@ -571,6 +573,72 @@ class Application {
     this.dependencies._clusterAdapter = clusterAdapter;
     this.dependencies.coordination = buildCoordination(this.dependencies);
 
+    // ── Peer-load gossip (TD-20) ────────────────────────────────────────────
+    // Each pod publishes a small load summary every 5s to Redis (egressBps +
+    // channelCount + cpuPct). Any pod can read the cluster-wide map to
+    // decide if it's over- or under-loaded relative to the mean. Wired here
+    // because it's the data source RebalancePolicy needs below.
+    this.dependencies.peerLoadGossip = new PeerLoadGossip({
+      redisMesh: this.dependencies._channelRedis || null,
+      nodeId: this.config.nodeId,
+    });
+    this.dependencies.peerLoadGossip.start(() => defaultLoadSampler({
+      transportManager: this.dependencies.transportManager,
+      channelOwnership: this.dependencies.channelOwnership,
+    }));
+
+    // ── RebalancePolicy (TD-20 phase 3) ─────────────────────────────────────
+    // Periodic rebalancer: walks locally-owned channels every 30s; if this
+    // pod's egressBps is >30% above the cluster mean (and P95 over a 60s
+    // window agrees), transfers ownership of the worst channels to the
+    // least-loaded peer. Stickiness-of-placement is preserved while still
+    // distributing load when channels grow asymmetrically — e.g. one pod
+    // attracts a viral stream while others sit idle.
+    //
+    // The placement strategy is the same MediaSoupLoadPlacement used at
+    // initial claim, so transfers converge to the same ideal owner.
+    // maxTransfersPerSecond=2 because SFU transfers tear down the producer
+    // on the source pod and re-pipe it from the new owner — expensive
+    // compared to a pure-coordinator transfer.
+    if (clusterAdapter.router && clusterAdapter.placement) {
+      this.dependencies.rebalancePolicy = new RebalancePolicy(clusterAdapter.router, {
+        strategy: clusterAdapter.placement,
+        trigger: 'periodic',
+        periodicIntervalMs: 30000,
+        jitterMs: 2000,
+        maxTransfersPerSecond: 2,
+        thresholdAboveMean: 0.30,
+        peerLoadProvider: this.dependencies.peerLoadGossip.peerLoadProvider.bind(this.dependencies.peerLoadGossip),
+      });
+      // Surface rebalance decisions in the logs so operators can see the
+      // policy doing its job (or not). Emit at info level — these fire
+      // every 30s and the pass-evaluated event is the heartbeat.
+      const rp = this.dependencies.rebalancePolicy;
+      rp.on('rebalance:evaluated', (e) => {
+        log.info({ ...e }, 'rebalance pass complete');
+      });
+      rp.on('rebalance:transferred', (e) => {
+        log.info({ ...e }, 'channel ownership transferred for load-balancing');
+      });
+      rp.on('rebalance:skipped', (e) => {
+        // Below-threshold is the normal idle-cluster case; log at debug.
+        // Other reasons (peer-load-unavailable, ideal-not-alive, etc.) are
+        // operationally interesting.
+        if (e && e.reason === 'below-threshold') {
+          log.debug({ ...e }, 'rebalance skipped');
+        } else {
+          log.info({ ...e }, 'rebalance skipped');
+        }
+      });
+      rp.on('rebalance:failed', (e) => {
+        log.warn({ ...e }, 'rebalance transfer failed');
+      });
+      rp.start();
+      log.info({ trigger: 'periodic', intervalMs: 30000 }, 'RebalancePolicy started');
+    } else {
+      log.info('RebalancePolicy NOT started (router or placement strategy missing)');
+    }
+
     // Re-wire meshPipeManager with coordination now that it's available
     if (this.dependencies.meshPipeManager) {
       this.dependencies.meshPipeManager.coordination = this.dependencies.coordination;
@@ -875,6 +943,20 @@ class Application {
     if (this.dependencies.webhookDispatcher) this.dependencies.webhookDispatcher.stop();
     if (this.dependencies.meshPipeManager) this.dependencies.meshPipeManager.stop();
     if (this.dependencies.recordingManager) await this.dependencies.recordingManager.stopAll();
+
+    // Stop the rebalancer + peer-load gossip BEFORE the cluster shuts down,
+    // so we don't issue transfers against a dying router or write a final
+    // load sample that lingers in Redis after we're gone.
+    if (this.dependencies.rebalancePolicy) {
+      try { this.dependencies.rebalancePolicy.stop(); } catch (err) {
+        log.warn({ err: err.message }, 'rebalancePolicy.stop failed');
+      }
+    }
+    if (this.dependencies.peerLoadGossip) {
+      try { await this.dependencies.peerLoadGossip.stop(); } catch (err) {
+        log.warn({ err: err.message }, 'peerLoadGossip.stop failed');
+      }
+    }
 
     // Stop leader-elected singletons BEFORE clusterAdapter shutdown — the
     // election needs the cluster lock service to release leases cleanly.
