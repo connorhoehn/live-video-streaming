@@ -270,6 +270,63 @@ const declarations = [
       additionalProperties: false,
     },
   },
+
+  // ── SFU control-plane (signal) events ────────────────────────────────
+  //
+  // Emitted via `streamEventsHub.emit(channelArn, type, data)` and
+  // fanned out cluster-wide on the Redis pubsub topic `stream-events`.
+  // The hub wraps payloads in
+  // `{ type, channelArn, occurredAt, sourceNodeId, data }`; the schema
+  // below represents the LOGICAL payload (`channelArn` + per-event data
+  // fields) — the wire envelope is the hub's concern.
+  //
+  // `participant.joined` / `participant.left` are NOT included: those
+  // are Socket.IO room-scoped events delivered to per-client sockets,
+  // not service-to-service. They don't belong on the signal bus.
+
+  {
+    name: 'sfu.producer.added',
+    transport: 'signal',
+    producer: SFU_PRODUCER,
+    description: 'A mediasoup Producer was created on the cluster — either locally (isPiped=false) or by accepting a pipe from another pod (isPiped=true). Emitted from src/api/channels/index.js:129, src/api/channels/transports.js:102, and src/api/mesh/produce.js:41.',
+    tags: ['sfu', 'control-plane', 'producer'],
+    channel: 'stream-events',
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        producerId: { type: 'string' },
+        kind: { type: 'string', enum: ['audio', 'video'] },
+        participantId: { type: 'string' },
+        isPiped: { type: 'boolean' },
+        sourceNode: { type: 'string' },
+        originalProducerId: { type: 'string' },
+      },
+      required: ['channelArn', 'producerId', 'kind', 'participantId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sfu.producer.removed',
+    transport: 'signal',
+    producer: SFU_PRODUCER,
+    description: 'A mediasoup Producer was closed. Emitted when the underlying transport observer fires "close". Source: src/api/channels/index.js:132, src/api/channels/transports.js:107, src/api/mesh/produce.js:48.',
+    tags: ['sfu', 'control-plane', 'producer'],
+    channel: 'stream-events',
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        producerId: { type: 'string' },
+        kind: { type: 'string', enum: ['audio', 'video'] },
+        participantId: { type: 'string' },
+        isPiped: { type: 'boolean' },
+        sourceNode: { type: 'string' },
+      },
+      required: ['channelArn', 'producerId', 'kind', 'participantId'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 /**
