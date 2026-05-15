@@ -1,0 +1,310 @@
+// SFU cross-service event declarations.
+//
+// Registers the SFU's webhook + control-plane + chat-bus events with
+// event-catalog at boot. This is the LVS-side counterpart to
+// event-catalog's Phase E2.3 — declaring what the SFU emits so other
+// services can discover the contract, and so future schema evolution
+// is compat-gated.
+//
+// Today these events do NOT flow through `catalog.publish()`. They
+// continue to ship through `webhookDispatcher` (HTTP POST),
+// `StreamEventsHub` (WS + cluster pubsub), and the `chat-bus:*` Redis
+// channels respectively. Registration here is for discovery, topology,
+// and forward-compatible schema gating. When the SFU later adopts the
+// catalog publish path, the schemas already match.
+//
+// Registration is best-effort: a missing or unreachable EVENT_CATALOG_URL
+// must not block boot. The SFU is operational without the catalog;
+// catalog registration is observability.
+
+const SFU_PRODUCER = 'sfu-cluster';
+
+// ── Webhook (durable) events ───────────────────────────────────────────
+//
+// Emitted via `webhookDispatcher.emit(channelArn, type, data)` and
+// delivered as HTTP POST in the native envelope
+// `{ id, type, channelArn, occurredAt, data }`. Schemas describe the
+// LOGICAL payload that a `catalog.publish()` caller would supply if
+// migration happens — `channelArn` joins the per-event `data` fields.
+
+/** @type {Array<Record<string, unknown>>} */
+const declarations = [
+  {
+    name: 'sfu.session.created',
+    transport: 'durable',
+    producer: SFU_PRODUCER,
+    description: 'A WebRTC transport session has been established for a participant on a channel. Emitted once per participant per session join. Source: src/api/channels/index.js:94.',
+    tags: ['sfu', 'webhook', 'session', 'lifecycle'],
+    queue: 'sfu-session-events',
+    retention: 7 * 86400,
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        sessionId: { type: 'string' },
+        participantId: { type: 'string' },
+      },
+      required: ['channelArn', 'sessionId', 'participantId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sfu.session.ended',
+    transport: 'durable',
+    producer: SFU_PRODUCER,
+    description: 'A WebRTC transport session has closed (transport observer "close" fired). Carries the total session duration in ms. Source: src/api/channels/index.js:99.',
+    tags: ['sfu', 'webhook', 'session', 'lifecycle'],
+    queue: 'sfu-session-events',
+    retention: 7 * 86400,
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        sessionId: { type: 'string' },
+        participantId: { type: 'string' },
+        durationMs: { type: 'integer', minimum: 0 },
+      },
+      required: ['channelArn', 'sessionId', 'participantId', 'durationMs'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sfu.stream.started',
+    transport: 'durable',
+    producer: SFU_PRODUCER,
+    description: 'A producer (audio or video track) was added on a channel — the first track of a live stream going online. Emitted from src/api/channels/transports.js:122 and src/api/channels/index.js:149.',
+    tags: ['sfu', 'webhook', 'stream', 'lifecycle'],
+    queue: 'sfu-stream-events',
+    retention: 30 * 86400,
+    dlqRetention: 90 * 86400,
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        participantId: { type: 'string' },
+        kind: { type: 'string', enum: ['audio', 'video'] },
+        producerId: { type: 'string' },
+      },
+      required: ['channelArn', 'participantId', 'kind', 'producerId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sfu.stream.ended',
+    transport: 'durable',
+    producer: SFU_PRODUCER,
+    description: 'A producer track was removed (transport observer "close" fired on the live transport). Source: src/api/channels/transports.js:127 and src/api/channels/index.js:152.',
+    tags: ['sfu', 'webhook', 'stream', 'lifecycle'],
+    queue: 'sfu-stream-events',
+    retention: 30 * 86400,
+    dlqRetention: 90 * 86400,
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        participantId: { type: 'string' },
+        kind: { type: 'string', enum: ['audio', 'video'] },
+        producerId: { type: 'string' },
+      },
+      required: ['channelArn', 'participantId', 'kind', 'producerId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sfu.stream.health.degraded',
+    transport: 'durable',
+    producer: SFU_PRODUCER,
+    description: 'Stream health metrics fell below thresholds (bitrate / fps / keyframe gap). Reasons enumerates the specific predicates that tripped. Source: src/services/streamHealthMonitor.js:99.',
+    tags: ['sfu', 'webhook', 'stream', 'health'],
+    queue: 'sfu-stream-events',
+    retention: 30 * 86400,
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        reasons: { type: 'array', items: { type: 'string' }, minItems: 1 },
+        bitrateBps: { type: 'integer', minimum: 0 },
+        fps: { type: ['number', 'null'] },
+        keyframeGapSec: { type: ['number', 'null'] },
+      },
+      required: ['channelArn', 'reasons', 'bitrateBps'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sfu.stream.health.recovered',
+    transport: 'durable',
+    producer: SFU_PRODUCER,
+    description: 'Stream health returned to nominal after a previous degraded state. Source: src/services/streamHealthMonitor.js:111.',
+    tags: ['sfu', 'webhook', 'stream', 'health'],
+    queue: 'sfu-stream-events',
+    retention: 30 * 86400,
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        bitrateBps: { type: 'integer', minimum: 0 },
+        fps: { type: ['number', 'null'] },
+      },
+      required: ['channelArn', 'bitrateBps'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sfu.stream.thumbnail.updated',
+    transport: 'durable',
+    producer: SFU_PRODUCER,
+    description: 'A new thumbnail snapshot was written to disk. Path is the storage-relative key; sizeBytes is the encoded JPEG/PNG size. Source: src/thumbnails/ThumbnailManager.js:254.',
+    tags: ['sfu', 'webhook', 'stream', 'thumbnail'],
+    queue: 'sfu-stream-events',
+    retention: 7 * 86400,
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        path: { type: 'string' },
+        sizeBytes: { type: 'integer', minimum: 0 },
+      },
+      required: ['channelArn', 'path', 'sizeBytes'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sfu.recording.started',
+    transport: 'durable',
+    producer: SFU_PRODUCER,
+    description: 'A recording session opened on a live stream. destination is the configured backend (local | s3 | etc.). Source: src/recording/RecordingManager.js:445.',
+    tags: ['sfu', 'webhook', 'recording', 'lifecycle'],
+    queue: 'sfu-recording-events',
+    retention: 90 * 86400,
+    dlqRetention: 365 * 86400,
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        recordingId: { type: 'string' },
+        startedAt: { type: 'string', format: 'date-time' },
+        destination: { type: 'string' },
+      },
+      required: ['channelArn', 'recordingId', 'startedAt', 'destination'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sfu.recording.completed',
+    transport: 'durable',
+    producer: SFU_PRODUCER,
+    description: 'A recording session finalized. Carries the segment manifest, total encoded size, and total duration. Source: src/recording/RecordingManager.js:633.',
+    tags: ['sfu', 'webhook', 'recording', 'lifecycle'],
+    queue: 'sfu-recording-events',
+    retention: 90 * 86400,
+    dlqRetention: 365 * 86400,
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        recordingId: { type: 'string' },
+        segments: {
+          type: 'array',
+          items: { type: 'object', additionalProperties: true },
+        },
+        totalSize: { type: 'integer', minimum: 0 },
+        durationMs: { type: 'integer', minimum: 0 },
+        destination: { type: 'string' },
+      },
+      required: ['channelArn', 'recordingId', 'segments', 'totalSize', 'durationMs', 'destination'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sfu.channel.created',
+    transport: 'durable',
+    producer: SFU_PRODUCER,
+    description: 'A new IVS-style channel was created via POST /api/channels. type is one of STANDARD | BASIC | ADVANCED_HD | ADVANCED_SD. Source: src/api/channels/index.js:493.',
+    tags: ['sfu', 'webhook', 'channel', 'lifecycle'],
+    queue: 'sfu-channel-events',
+    retention: 365 * 86400,
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        name: { type: 'string' },
+        type: { type: 'string' },
+      },
+      required: ['channelArn', 'name', 'type'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sfu.channel.updated',
+    transport: 'durable',
+    producer: SFU_PRODUCER,
+    description: 'A field on an existing channel was mutated. The "field" string names which configuration changed (e.g. recordingConfiguration, webhookUrl). Source: src/api/channels/index.js:589, 616.',
+    tags: ['sfu', 'webhook', 'channel', 'lifecycle'],
+    queue: 'sfu-channel-events',
+    retention: 365 * 86400,
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        field: { type: 'string' },
+      },
+      required: ['channelArn', 'field'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sfu.channel.deleted',
+    transport: 'durable',
+    producer: SFU_PRODUCER,
+    description: 'A channel was hard-deleted via DELETE /api/channels/:arn. Empty data field; channelArn identifies the removed channel. Source: src/api/channels/index.js:660.',
+    tags: ['sfu', 'webhook', 'channel', 'lifecycle'],
+    queue: 'sfu-channel-events',
+    retention: 365 * 86400,
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+      },
+      required: ['channelArn'],
+      additionalProperties: false,
+    },
+  },
+];
+
+/**
+ * Register the SFU declarations with a remote event-catalog server.
+ *
+ * Best-effort: returns silently on any failure so missing or unreachable
+ * catalog never blocks SFU boot. Re-callable safely — POST /api/events/bulk
+ * is idempotent on (eventName, schema).
+ *
+ * @param {string|undefined} catalogUrl  EVENT_CATALOG_URL (e.g. http://event-catalog:3010)
+ * @param {import('pino').Logger} logger  Pino logger child.
+ * @returns {Promise<void>}
+ */
+async function registerWithCatalog(catalogUrl, logger) {
+  if (!catalogUrl) {
+    logger.info('EVENT_CATALOG_URL not set, skipping event-catalog registration');
+    return;
+  }
+  const url = `${catalogUrl.replace(/\/$/, '')}/api/events/bulk`;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serviceName: SFU_PRODUCER, events: declarations }),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      logger.warn({ status: res.status, body: text.slice(0, 200), url }, 'event-catalog registration failed (non-2xx)');
+      return;
+    }
+    const body = await res.json().catch(() => ({}));
+    logger.info({ count: body.count ?? declarations.length, url }, 'event-catalog registration complete');
+  } catch (err) {
+    logger.warn({ err: err.message, url }, 'event-catalog registration error (continuing boot)');
+  }
+}
+
+module.exports = { declarations, registerWithCatalog, SFU_PRODUCER };

@@ -138,6 +138,16 @@ class Application {
         await this.registerWithCluster();
       }
 
+      // Register cross-service event declarations with event-catalog.
+      // Best-effort + non-blocking — catalog unavailability must never
+      // block SFU boot. See src/event-declarations.js.
+      try {
+        const { registerWithCatalog } = require('./event-declarations');
+        await registerWithCatalog(process.env.EVENT_CATALOG_URL, log);
+      } catch (err) {
+        log.warn({ err: err.message }, 'event-catalog declaration step threw (continuing boot)');
+      }
+
       this.isInitialized = true;
       log.info({ nodeId: this.config.nodeId }, 'application initialized successfully');
 
