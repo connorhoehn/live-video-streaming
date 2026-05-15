@@ -30,6 +30,7 @@ const SFU_PRODUCER = 'sfu-cluster';
 /** @type {Array<Record<string, unknown>>} */
 const declarations = [
   {
+    namespace: 'sfu',
     name: 'sfu.session.created',
     transport: 'durable',
     producer: SFU_PRODUCER,
@@ -49,6 +50,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.session.ended',
     transport: 'durable',
     producer: SFU_PRODUCER,
@@ -69,6 +71,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.stream.started',
     transport: 'durable',
     producer: SFU_PRODUCER,
@@ -90,6 +93,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.stream.ended',
     transport: 'durable',
     producer: SFU_PRODUCER,
@@ -111,6 +115,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.stream.health.degraded',
     transport: 'durable',
     producer: SFU_PRODUCER,
@@ -132,6 +137,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.stream.health.recovered',
     transport: 'durable',
     producer: SFU_PRODUCER,
@@ -151,6 +157,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.stream.thumbnail.updated',
     transport: 'durable',
     producer: SFU_PRODUCER,
@@ -170,6 +177,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.recording.started',
     transport: 'durable',
     producer: SFU_PRODUCER,
@@ -191,6 +199,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.recording.completed',
     transport: 'durable',
     producer: SFU_PRODUCER,
@@ -217,6 +226,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.channel.created',
     transport: 'durable',
     producer: SFU_PRODUCER,
@@ -236,6 +246,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.channel.updated',
     transport: 'durable',
     producer: SFU_PRODUCER,
@@ -254,6 +265,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.channel.deleted',
     transport: 'durable',
     producer: SFU_PRODUCER,
@@ -285,6 +297,7 @@ const declarations = [
   // not service-to-service. They don't belong on the signal bus.
 
   {
+    namespace: 'sfu',
     name: 'sfu.producer.added',
     transport: 'signal',
     producer: SFU_PRODUCER,
@@ -307,6 +320,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.producer.removed',
     transport: 'signal',
     producer: SFU_PRODUCER,
@@ -351,6 +365,7 @@ const declarations = [
   // to a separate internal channel rather than sharing chat-bus:*.
 
   {
+    namespace: 'sfu',
     name: 'sfu.chat.message',
     transport: 'signal',
     producer: SFU_PRODUCER,
@@ -379,6 +394,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.chat.message_deleted',
     transport: 'signal',
     producer: SFU_PRODUCER,
@@ -397,6 +413,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.chat.user_disconnected',
     transport: 'signal',
     producer: SFU_PRODUCER,
@@ -415,6 +432,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.chat.user.banned',
     transport: 'signal',
     producer: SFU_PRODUCER,
@@ -433,6 +451,7 @@ const declarations = [
     },
   },
   {
+    namespace: 'sfu',
     name: 'sfu.chat.user.unbanned',
     transport: 'signal',
     producer: SFU_PRODUCER,
