@@ -327,6 +327,127 @@ const declarations = [
       additionalProperties: false,
     },
   },
+
+  // ── Chat-bus (signal) events ─────────────────────────────────────────
+  //
+  // Emitted on Redis channel `chat-bus:{channelArn}` for cross-pod
+  // propagation of chat / moderation state. Two wire conventions coexist
+  // here BY DESIGN, not by drift:
+  //
+  //   * ChatHub.js (message / message_deleted / user_disconnected) uses
+  //     IVS Chat wire-protocol PascalCase (Type, Id, Sender, Content,
+  //     SendTime, etc.) — these payloads are ALSO broadcast directly to
+  //     IVS-style WebSocket clients via /api/channels/:arn/chat, so
+  //     reshaping them breaks IVS parity. See LVS CLAUDE.md "IVS parity
+  //     surface" — this repo is the IVS replacement target.
+  //
+  //   * chatBans.js (user.banned / user.unbanned) uses lowercase `type`,
+  //     internal cross-pod sync only — not part of the IVS Chat
+  //     surface, no client visible.
+  //
+  // Schemas reflect the actual wire shape per emitter. See
+  // docs/handoffs/<date>-chat-bus-architecture.md (in event-catalog) for
+  // the open architectural question on whether ban events should move
+  // to a separate internal channel rather than sharing chat-bus:*.
+
+  {
+    name: 'sfu.chat.message',
+    transport: 'signal',
+    producer: SFU_PRODUCER,
+    description: 'A chat message was sent by a participant. IVS Chat wire-protocol shape (PascalCase keys). Persisted by ChatHub before fanout. Source: src/chat/ChatHub.js:208.',
+    tags: ['sfu', 'chat', 'ivs-parity'],
+    schema: {
+      type: 'object',
+      properties: {
+        Type: { type: 'string', const: 'MESSAGE' },
+        Id: { type: 'string' },
+        RequestId: { type: 'string' },
+        Sender: {
+          type: 'object',
+          properties: {
+            UserId: { type: 'string' },
+            Attributes: { type: 'object', additionalProperties: true },
+          },
+          required: ['UserId'],
+        },
+        Content: { type: 'string' },
+        Attributes: { type: 'object', additionalProperties: true },
+        SendTime: { type: 'string', format: 'date-time' },
+      },
+      required: ['Type', 'Id', 'Sender', 'Content', 'SendTime'],
+      additionalProperties: true,
+    },
+  },
+  {
+    name: 'sfu.chat.message_deleted',
+    transport: 'signal',
+    producer: SFU_PRODUCER,
+    description: 'A previously sent chat message was deleted by a moderator. IVS Chat wire-protocol shape. Source: src/chat/ChatHub.js:228.',
+    tags: ['sfu', 'chat', 'ivs-parity'],
+    schema: {
+      type: 'object',
+      properties: {
+        Type: { type: 'string', const: 'MESSAGE_DELETED' },
+        Id: { type: 'string' },
+        Reason: { type: 'string' },
+        DeleteTime: { type: 'string', format: 'date-time' },
+      },
+      required: ['Type', 'Id', 'DeleteTime'],
+      additionalProperties: true,
+    },
+  },
+  {
+    name: 'sfu.chat.user_disconnected',
+    transport: 'signal',
+    producer: SFU_PRODUCER,
+    description: 'A user was forcibly disconnected from a chat channel by a moderator. IVS Chat wire-protocol shape. Subscribers on other pods close any local sockets for the named user. Source: src/chat/ChatHub.js:240; consumer at src/chat/ChatHub.js:137.',
+    tags: ['sfu', 'chat', 'moderation', 'ivs-parity'],
+    schema: {
+      type: 'object',
+      properties: {
+        Type: { type: 'string', const: 'USER_DISCONNECTED' },
+        UserId: { type: 'string' },
+        Reason: { type: 'string' },
+        DisconnectTime: { type: 'string', format: 'date-time' },
+      },
+      required: ['Type', 'UserId', 'DisconnectTime'],
+      additionalProperties: true,
+    },
+  },
+  {
+    name: 'sfu.chat.user.banned',
+    transport: 'signal',
+    producer: SFU_PRODUCER,
+    description: 'A user was banned from chat on a channel — internal cross-pod propagation, NOT part of the IVS Chat wire-protocol. Lowercase `type` (matches platform default). Source: src/api/channels/chatBans.js:44.',
+    tags: ['sfu', 'chat', 'moderation', 'internal'],
+    schema: {
+      type: 'object',
+      properties: {
+        type: { type: 'string', const: 'user.banned' },
+        userId: { type: 'string' },
+        reason: { type: 'string' },
+        durationSeconds: { type: ['integer', 'null'], minimum: 0 },
+      },
+      required: ['type', 'userId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sfu.chat.user.unbanned',
+    transport: 'signal',
+    producer: SFU_PRODUCER,
+    description: 'A previously banned user was unbanned — internal cross-pod propagation. Lowercase `type`. Source: src/api/channels/chatBans.js:90.',
+    tags: ['sfu', 'chat', 'moderation', 'internal'],
+    schema: {
+      type: 'object',
+      properties: {
+        type: { type: 'string', const: 'user.unbanned' },
+        userId: { type: 'string' },
+      },
+      required: ['type', 'userId'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 /**
