@@ -114,6 +114,7 @@ const UNIT_TESTS = [
   'web-broadcast-reconnect.test.js',
   'webhook-dispatcher.test.js',
   'whep.test.js',
+  'event-declarations.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
