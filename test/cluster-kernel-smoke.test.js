@@ -24,7 +24,7 @@
  *     because InMemoryAdapter does not auto-discover. In production
  *     gossip discovers them; in-memory smoke tests must seed manually.
  *   - cluster.clusterManager.membership.getAllMembers()
- *   - cluster.clusterManager.on('member-joined' | 'member:joined', ...)
+ *   - cluster.clusterManager.on('member:joined', ...)
  *   - cluster.router.claim(id) → { resourceId, ownerNodeId, ... }
  *   - cluster.router.route(id) — owner lookup; getAllResources() also exists
  *   - cluster.stop()
@@ -128,17 +128,14 @@ async function testMemberJoinedEvent() {
     const seen = { A: new Set(), B: new Set(), C: new Set() };
 
     function attach(cluster, key) {
-      // ClusterManager.emitRenamed fires both 'member-joined' and 'member:joined';
-      // listen on either spelling. Listening on both would double-count, so prefer
-      // the legacy hyphen name and only fall back to colon if hyphen isn't fired.
       const handler = (m) => {
         const id = (m && (m.id || m.nodeId)) || String(m);
-        if (id === key) return;            // ignore self if surfaced
+        if (id === key) return;
         if (seen[key].has(id)) return;
         seen[key].add(id);
         counts[key] += 1;
       };
-      cluster.clusterManager.on('member-joined', handler);
+      cluster.clusterManager.on('member:joined', handler);
     }
     attach(a, 'A');
     attach(b, 'B');
