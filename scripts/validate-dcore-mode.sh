@@ -84,7 +84,7 @@ ok "$COUNT sfu pods: $PODS"
 hdr "2. assert each pod logged 'distributed-core cluster initialized'"
 DCORE_BOOTS=0
 for pod in $PODS; do
-  if kubectl -n "$NS" logs "$pod" --tail=2000 2>/dev/null | grep -q 'distributed-core cluster initialized'; then
+  if kubectl -n "$NS" logs "$pod" --tail=2000 2>/dev/null | grep 'distributed-core cluster initialized' >/dev/null; then
     ok "$pod: dcore boot line present"
     DCORE_BOOTS=$((DCORE_BOOTS+1))
   else

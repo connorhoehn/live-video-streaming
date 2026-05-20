@@ -13,6 +13,12 @@ RUN npm install -g npm@latest
 # ui-components is a sibling repo; .ui-components/ is a stripped copy placed
 # by the build system (Tiltfile local_resource) so the file: dep resolves.
 COPY .ui-components/ /ui-components/
+# Strip ui-components' prepare script — it runs `vite build && tsc`, which
+# requires devDeps that aren't installed when ui-components is consumed as a
+# file: dep. The rsync'd .ui-components/dist/ already contains the pre-built
+# bundle, so we don't need (or want) prepare to fire. Same pattern as the
+# distributed-core script-strip in stage-2 below.
+RUN node -e "const p=require('/ui-components/package.json'); delete p.scripts; require('fs').writeFileSync('/ui-components/package.json', JSON.stringify(p,null,2));"
 WORKDIR /ui
 COPY ui/package*.json ./
 # Rewrite the file: dep to point at /ui-components inside the container.
