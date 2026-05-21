@@ -103,11 +103,11 @@ Validated:
 
 - `kubectl kustomize k8s/base/` succeeds; built manifest contains HOST,
   ENABLE_UDP, jwt-keys.
-- `kubectl kustomize k8s/overlays/dcore/` succeeds; built manifest carries
-  HOST, ENABLE_UDP, jwt-keys, USE_DISTRIBUTED_CORE, COORDINATION_OWNERSHIP.
 - `kubectl kustomize k8s/overlays/ec2/` succeeds.
 - `kubectl kustomize k8s/overlays/local/` succeeds with `replicas: 1` and
   `managed-by: tilt` label on the SFU StatefulSet.
+- NOTE: `k8s/overlays/dcore/` was deleted on 2026-05-21 — USE_DISTRIBUTED_CORE
+  is gone; the `k8s/base/` overlay is the production-shaped deployment.
 
 The dcore overlay's strategic-merge-vs-JSON-Patch concern is now reduced
 to "deployed StatefulSet was created from the flat manifest with the

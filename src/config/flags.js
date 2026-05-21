@@ -40,6 +40,6 @@ module.exports = {
 
   // Feature toggles
   HLS_INBAND_METADATA_ENABLED: flag('HLS_INBAND_METADATA_ENABLED', false),
-  RECORDING_GC_ENABLED:        flag('RECORDING_GC_ENABLED', false),
+  RECORDING_GC_ENABLED:        flag('RECORDING_GC_ENABLED', true),
   WHEP_REQUIRE_AUTH:           flag('WHEP_REQUIRE_AUTH', false),
 };

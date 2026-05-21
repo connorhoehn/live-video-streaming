@@ -59,7 +59,7 @@ test('defaults when env is unset', () => {
   assert.strictEqual(flags.COORDINATION_WAL, false);
   assert.strictEqual(flags.COORDINATION_RECORDINGS_S3, false);
   assert.strictEqual(flags.HLS_INBAND_METADATA_ENABLED, false);
-  assert.strictEqual(flags.RECORDING_GC_ENABLED, false);
+  assert.strictEqual(flags.RECORDING_GC_ENABLED, true);
   assert.strictEqual(flags.WHEP_REQUIRE_AUTH, false);
 });
 

@@ -55,6 +55,7 @@ const SingletonManager = require('./cluster/singletons');
 const RecordingGc = require('./workers/recording-gc');
 const ChannelReaper = require('./workers/channel-reaper');
 const apiRoutes = require('./handlers/api/index');
+const flags = require('./config/flags');
 
 // Load cluster config from config.json
 const clusterConfig = (() => {
@@ -730,11 +731,12 @@ class Application {
     // RecordingGc: prunes expired recording entries past their TTL.
     // ChannelReaper: prunes ghost channels (no live owner key + age > 4h).
     // Both are no-ops on followers; election state flips drive start/stop.
-    const recordingGc = new RecordingGc({
+    // RECORDING_GC_ENABLED defaults true; set to false to disable GC (emergency kill-switch).
+    const recordingGc = flags.RECORDING_GC_ENABLED ? new RecordingGc({
       redisMesh: this.dependencies.channelRedis,
       outputDir: '/tmp/recordings',
       nodeId: this.config.nodeId,
-    });
+    }) : null;
     const channelReaper = new ChannelReaper({
       channelStore: this.dependencies.channelStore,
     });

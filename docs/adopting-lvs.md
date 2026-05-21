@@ -6,15 +6,13 @@ and the knobs that govern capacity, auth, and recording.
 
 LVS is positioned as the drop-in IVS replacement for `videonowandlater`. The
 IVS-shaped HTTP surface (channels, WHIP/WHEP, HLS, recording, RTMP) is
-parity-complete. The two strategic gaps a new adopter should know about:
+parity-complete. distributed-core is the only coordination mode — all
+singleton workers, cross-pod fan-out, and Raft-backed ownership are always
+active. The one strategic note for a new adopter:
 
-1. **Default operating mode is "legacy coordinator".** The dcore activation
-   flip (`USE_DISTRIBUTED_CORE=true`) is the production-ready path — it
-   activates singleton workers, cross-pod fan-out, and the Raft-backed
-   ownership router. See [Activation matrix](#activation-matrix) below.
-2. **Multi-tenant quota** is plumbed but defaults to a single
-   `'default'` account until you populate `channel.accountId` or JWT
-   `accountId` claims. See [Multi-tenant adoption](#multi-tenant-adoption).
+- **Multi-tenant quota** is plumbed but defaults to a single
+  `'default'` account until you populate `channel.accountId` or JWT
+  `accountId` claims. See [Multi-tenant adoption](#multi-tenant-adoption).
 
 ---
 
@@ -27,7 +25,7 @@ parity-complete. The two strategic gaps a new adopter should know about:
 | ffmpeg | 6+ | HLS muxing, recording, ID3 segment injection |
 | Node.js | 20 LTS | Runtime |
 
-For the dcore mode, you additionally need:
+Production deployments need:
 - ≥3 SFU replicas (Raft quorum minimum)
 - TCP port 4101 reachable pod-to-pod via `*.sfu` DNS (StatefulSet headless service)
 
@@ -35,22 +33,17 @@ For the dcore mode, you additionally need:
 
 ## Deployment overlays
 
-The repo ships three Kustomize overlays under `k8s/overlays/`:
+The repo ships two Kustomize overlays under `k8s/overlays/`:
 
 | Overlay | Purpose | Apply with |
 |---|---|---|
 | `local` | Tilt-equivalent dev cluster, single SFU replica | `kubectl apply -k k8s/overlays/local/` |
-| `dcore` | Production-shaped 3-pod cluster with distributed-core activated | `kubectl apply -k k8s/overlays/dcore/` |
 | `ec2` | AWS EC2 single-host deployment | `kubectl apply -k k8s/overlays/ec2/` |
 
-The `dcore` overlay sets:
-- `USE_DISTRIBUTED_CORE=true` — activates the dcore code paths
-- `COORDINATION_OWNERSHIP=on` — Raft-backed channel ownership routing
-- `USE_DCORE_PEER_MESSAGING=true` — mesh.pipe.* RPCs over PeerMessaging
+For a production 3-pod cluster, start from `k8s/base/` and patch in:
 - `SEED_NODES=sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101` — gossip seeds
-
-For production, start from the `dcore` overlay and patch in your domain /
-TLS / scaling specifics.
+- `USE_DCORE_PEER_MESSAGING=true` — mesh.pipe.* RPCs over PeerMessaging (optional)
+- Domain / TLS / scaling specifics
 
 ---
 
@@ -76,8 +69,7 @@ override.
 | Variable | Default | Required | Notes |
 |---|---|---|---|
 | `REDIS_URL` | `redis://localhost:6377` | **required** | Channel store, rate-limit token bucket |
-| `USE_DISTRIBUTED_CORE` | unset | recommended | Set to `true` to activate dcore mode (singleton workers, cross-pod fan-out) |
-| `SEED_NODES` | from `config.json` | required in dcore mode | `host:port` list for cluster gossip seeding |
+| `SEED_NODES` | from `config.json` | required in multi-pod | `host:port` list for cluster gossip seeding; set empty for single-node dev |
 | `CLUSTER_LISTEN_ADDRESS` | `0.0.0.0` | — | Gossip TCP bind address |
 | `CLUSTER_ANNOUNCE_ADDRESS` | `POD_IP` / `HOST` | — | Address peers should dial back on |
 
@@ -100,7 +92,7 @@ override.
 | `RECORDING_GC_TICK_MS` | `300000` | — | GC sweep interval (5 min) |
 | `RECORDING_SEGMENT_SECONDS` | `4` | — | HLS segment duration |
 | `RECORDING_MIN_FREE_GB` | `5` | — | Reject new recordings when disk below this threshold |
-| `RECORDING_GC_ENABLED` | `false` | required for dcore singletons | Activates the leader-elected GC worker |
+| `RECORDING_GC_ENABLED` | `true` | — | Kill-switch for the leader-elected GC worker; set to `false` to disable |
 | `S3_ENDPOINT` | — | required for S3 destination | S3-compatible endpoint URL |
 | `AWS_REGION` / `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | — | required for S3 destination | Standard AWS credentials |
 | `HLS_DIR` | `./hls` | — | Where the HLS muxer writes segments |
@@ -214,10 +206,10 @@ on `POST /api/channels`:
   clean shutdown.
 
 The `recording-gc` worker (leader-elected via `SingletonManager`) sweeps
-expired recordings every `RECORDING_GC_TICK_MS`. In legacy mode the
-worker is dormant; the `k8s/channel-reaper-cron.yaml` CronJob provides a
-workaround but has been seen in `Error` state in production — the
-strategic fix is flipping to dcore mode.
+expired recordings every `RECORDING_GC_TICK_MS`. The worker is always
+active; exactly one pod in the cluster runs the sweep (leader-elected via
+distributed-core Raft). `RECORDING_GC_ENABLED` defaults to `true`; set
+to `false` to disable.
 
 ---
 
@@ -323,24 +315,22 @@ limits from a per-account config service.
 
 ---
 
-## Activation matrix
+## Feature status
 
-| Feature | Legacy mode (`USE_DISTRIBUTED_CORE` unset) | dcore mode |
-|---|---|---|
-| WHIP / WHEP / HLS / Recording | ✅ | ✅ |
-| IVS Chat WS | ✅ | ✅ |
-| Stage SDK discovery WS | ✅ | ✅ |
-| JWKS endpoint | ✅ | ✅ |
-| Cross-pod stream-events fan-out | ❌ (per-pod) | ✅ |
-| `recording-gc` retention worker | ❌ (use `k8s/channel-reaper-cron.yaml`) | ✅ (leader-elected) |
-| In-process `channel-reaper` singleton | ❌ | ✅ |
-| Raft-backed channel ownership router | ❌ | ✅ |
-| Mesh pipe RPC over PeerMessaging | ❌ (HTTP path) | ✅ |
-| Singleton metrics aggregation | ❌ | ✅ |
+All features are always active — `USE_DISTRIBUTED_CORE` has been removed;
+distributed-core is the only coordination mode.
 
-**Recommendation:** Production deployments should use the `dcore` overlay
-(`k8s/overlays/dcore/`). Verify with `scripts/validate-dcore-flip.sh`
-against a 3-pod cluster before promoting.
+| Feature | Status |
+|---|---|
+| WHIP / WHEP / HLS / Recording | ✅ always on |
+| IVS Chat WS | ✅ always on |
+| Stage SDK discovery WS | ✅ always on |
+| JWKS endpoint (`/.well-known/jwks.json`) | ✅ always on |
+| Cross-pod stream-events fan-out | ✅ always on (clusterAdapter.pubsub) |
+| `recording-gc` retention worker | ✅ always on (leader-elected) |
+| In-process `channel-reaper` singleton | ✅ always on (leader-elected) |
+| Raft-backed channel ownership router | ✅ always on |
+| Mesh pipe RPC over PeerMessaging | optional — set `USE_DCORE_PEER_MESSAGING=true` |
 
 ---
 

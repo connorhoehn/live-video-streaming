@@ -49,48 +49,41 @@ gaps for `videonowandlater` to drop AWS and consume this repo.
 
 ## Current phase
 
-**IVS-parity code COMPLETE (2026-05-01). Now: post-parity hardening +
-distributed-core activation flip.**
+**IVS-parity COMPLETE. distributed-core flip COMPLETE (2026-05-21).**
 
-All 8 critical IVS-parity gaps shipped in code (hub#140-146, #235-236);
-runtime activation is split across two modes — see Activation matrix
-below. Production pods today boot in **legacy coordinator mode**
-(`USE_DISTRIBUTED_CORE` unset; see `src/app.js:67`), which means a
-subset of shipped code (RecordingGc, in-process ChannelReaper,
-PipePullHandler, ChannelOwnershipRouter) is dormant.
+All 8 critical IVS-parity gaps shipped. `USE_DISTRIBUTED_CORE` has been
+**removed** — distributed-core is the only coordination mode. All
+previously-dormant features (RecordingGc, ChannelReaper singleton,
+PipePullHandler, ChannelOwnershipRouter) are always active.
 
-- ✅ IVS Chat wire-protocol (hub#140, #236) — active in both modes
-- ✅ HLS Timed Metadata (hub#141, #235) — active in both modes
-- ✅ DisconnectParticipant / DisconnectUser (hub#142) — active in both modes
-- ✅ Web Broadcast SDK + Player SDK shims (hub#146, #147, #152)
-  — `/api/channels/:arn/ws` discovery adapter (`src/ws/stageWsServer.js`)
-  active in both modes; cross-pod fan-out only in distributed-core mode.
-- ✅ Recording retention worker (hub#144) — `src/workers/recording-gc.js`
-  + `SingletonManager` (`src/cluster/singletons.js`) shipped, but
-  `SingletonManager.start()` runs only when `USE_DISTRIBUTED_CORE=true`
-  (see `src/app.js:558`). Legacy mode relies on the
-  `channel-reaper` k8s CronJob (`k8s/channel-reaper-cron.yaml`) as a
-  workaround; the CronJob has been seen in Error state, so flipping
-  the dcore activation is the strategic fix.
-- ✅ Auth hardening RS256 + JWKS (hub#145) — active in both modes
+- ✅ IVS Chat wire-protocol (hub#140, #236) — always active
+- ✅ HLS Timed Metadata (hub#141, #235) — DATERANGE always active; in-band
+  ID3 available via `HLS_INBAND_METADATA_ENABLED=true`
+- ✅ DisconnectParticipant / DisconnectUser (hub#142) — always active
+- ✅ Web Broadcast SDK + Player SDK shims (hub#146, #147, #152) — always
+  active; cross-pod fan-out always on
+- ✅ Recording retention worker (hub#144) — leader-elected via
+  `SingletonManager`, always active (`RECORDING_GC_ENABLED` defaults `true`)
+- ✅ Auth hardening RS256 + JWKS (hub#145) — always active
 - ✅ Sustained-load testing 50×500 (hub#143)
 
-VNL can adopt today on the legacy code paths. Next hardening lever:
-flip `USE_DISTRIBUTED_CORE=true` (see `hack/RUNBOOK-DCORE-FLIP.md`) to
-activate the dormant singleton workers and cross-pod fan-out.
+VNL can adopt now. `hack/RUNBOOK-DCORE-FLIP.md` is archived — the flip
+is done and irreversible.
 
 ## Activation matrix
 
-| Feature | Code in main | Active in legacy mode | Active in distributed-core mode |
-|---|---|---|---|
-| IVS Chat WS (hub#140) | ✅ | ✅ | ✅ |
-| Stage WS (hub#146) | ✅ | ✅ | ✅ |
-| JWKS endpoint | ✅ | ✅ | ✅ |
-| Cross-pod stream events fanout | ✅ | ❌ (per-pod only) | ✅ |
-| RecordingGc (hub#144) | ✅ | ❌ | ✅ |
-| ChannelReaper singleton | ✅ | ❌ (CronJob fallback) | ✅ |
-| PipePullHandler | ✅ | ❌ | ✅ |
-| ChannelOwnershipRouter (Raft) | ✅ | ❌ | ✅ |
+All features are always active — `USE_DISTRIBUTED_CORE` has been removed.
+
+| Feature | Status |
+|---|---|
+| IVS Chat WS (hub#140) | ✅ always on |
+| Stage WS (hub#146) | ✅ always on |
+| JWKS endpoint | ✅ always on |
+| Cross-pod stream events fanout | ✅ always on (clusterAdapter.pubsub) |
+| RecordingGc (hub#144) | ✅ always on (leader-elected, default enabled) |
+| ChannelReaper singleton | ✅ always on (leader-elected) |
+| PipePullHandler | ✅ always on |
+| ChannelOwnershipRouter (Raft) | ✅ always on |
 
 ## Self-driven backlog (ranked by strategic priority)
 
