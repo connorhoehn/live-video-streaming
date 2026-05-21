@@ -1,118 +1,104 @@
+/**
+ * start-all.js — Boot a 3-node distributed-core SFU cluster locally.
+ *
+ * Each SFU node discovers peers via SEED_NODES. sfu1 is the seed for sfu2
+ * and sfu3; sfu1 seeds itself so the first node forms a 1-member cluster
+ * immediately and the others join once they start.
+ *
+ * Ports:
+ *   sfu1: HTTP 3001, cluster gossip 4101
+ *   sfu2: HTTP 3002, cluster gossip 4102
+ *   sfu3: HTTP 3003, cluster gossip 4103
+ *
+ * Admin dashboard (IS_DASHBOARD=true): http://localhost:2020
+ * Redis must be running at REDIS_URL (default redis://localhost:6377)
+ */
+
 const { spawn } = require('child_process');
 const path = require('path');
 
-console.log('🚀 Starting MediaSoup Multi-Node System...\n');
+console.log('🚀 Starting live-video-streaming (distributed-core mode)…\n');
 
 const processes = [];
 
-// Colors for different processes
 const colors = {
-  coordinator: '\x1b[31m', // Red
-  signaling: '\x1b[36m',   // Cyan
-  sfu1: '\x1b[32m',        // Green
-  sfu2: '\x1b[33m',        // Yellow
-  sfu3: '\x1b[35m',        // Magenta
-  web: '\x1b[34m',         // Blue
-  reset: '\x1b[0m'
+  sfu1: '\x1b[32m',  // Green
+  sfu2: '\x1b[33m',  // Yellow
+  sfu3: '\x1b[35m',  // Magenta
+  reset: '\x1b[0m',
 };
 
 function createLogger(name, color) {
   return (data) => {
-    const timestamp = new Date().toISOString().substr(11, 8);
-    const lines = data.toString().split('\n').filter(line => line.trim());
-    lines.forEach(line => {
-      console.log(`${color}[${timestamp}] [${name.toUpperCase()}]${colors.reset} ${line}`);
+    const ts = new Date().toISOString().substr(11, 8);
+    data.toString().split('\n').filter(l => l.trim()).forEach(line => {
+      console.log(`${color}[${ts}] [${name.toUpperCase()}]${colors.reset} ${line}`);
     });
   };
 }
 
 function startProcess(name, command, args, env = {}) {
-  console.log(`Starting ${name}...`);
-  
-  const childProcess = spawn(command, args, {
+  console.log(`Starting ${name}…`);
+  const child = spawn(command, args, {
     cwd: path.join(__dirname, '..'),
     env: { ...process.env, ...env },
-    stdio: 'pipe'
+    stdio: 'pipe',
   });
-  
   const logger = createLogger(name, colors[name] || colors.reset);
-  
-  childProcess.stdout.on('data', logger);
-  childProcess.stderr.on('data', logger);
-  
-  childProcess.on('close', (code) => {
-    console.log(`${colors[name]}[${name.toUpperCase()}] Process exited with code ${code}${colors.reset}`);
+  child.stdout.on('data', logger);
+  child.stderr.on('data', logger);
+  child.on('close', (code) => {
+    console.log(`${colors[name] || ''}[${name.toUpperCase()}] exited ${code}${colors.reset}`);
   });
-  
-  processes.push(childProcess);
-  return childProcess;
+  processes.push(child);
+  return child;
 }
 
-// Start coordinator first
-const coordinatorProcess = startProcess('coordinator', 'node', ['src/server.js'], {
-  NODE_ID: 'coordinator',
-  IS_COORDINATOR: 'true',
-  COORDINATOR_PORT: '4000',
-  PORT: '4001' // Use different port for coordinator SFU functionality
+// sfu1 seeds itself; sfu2+sfu3 point at sfu1 as seed.
+const SEED_NODES_SFU1 = 'localhost:4101';
+const SEED_NODES_SFU2 = 'localhost:4101';
+const SEED_NODES_SFU3 = 'localhost:4101';
+
+startProcess('sfu1', 'node', ['src/server.js'], {
+  NODE_ID: 'sfu1',
+  PORT: '3001',
+  SEED_NODES: SEED_NODES_SFU1,
+  IS_DASHBOARD: 'true',
 });
 
-// Wait for coordinator to start, then start SFU nodes
 setTimeout(() => {
-  // Start SFU nodes
-  startProcess('sfu1', 'node', ['src/server.js'], {
-    NODE_ID: 'sfu1',
-    PORT: '3001',
-    COORDINATOR_URL: 'http://localhost:4000'
+  startProcess('sfu2', 'node', ['src/server.js'], {
+    NODE_ID: 'sfu2',
+    PORT: '3002',
+    SEED_NODES: SEED_NODES_SFU2,
   });
-  
-  setTimeout(() => {
-    startProcess('sfu2', 'node', ['src/server.js'], {
-      NODE_ID: 'sfu2',
-      PORT: '3002',
-      COORDINATOR_URL: 'http://localhost:4000'
-    });
-  }, 2000);
-  
-  setTimeout(() => {
-    startProcess('sfu3', 'node', ['src/server.js'], {
-      NODE_ID: 'sfu3',
-      PORT: '3003',
-      COORDINATOR_URL: 'http://localhost:4000'
-    });
-  }, 4000);
-  
-  // Remove web server - serve static files from SFU1
-  console.log('🌐 Web Interface will be served from SFU1: http://localhost:3001');
-  
-  // Show startup complete message
-  setTimeout(() => {
-    console.log('\n🎉 All servers started!');
-    console.log('🎯 Coordinator: http://localhost:4000/api/visualization');
-    console.log('🚀 SFU1: http://localhost:3001/api/health');
-    console.log('🚀 SFU2: http://localhost:3002/api/health');
-    console.log('🚀 SFU3: http://localhost:3003/api/health');
-    console.log('🌐 Web Interface: http://localhost:2020');
-    console.log('\n📱 Client Interfaces:');
-    console.log('🏠 Main Dashboard: http://localhost:2020/index.html');
-    console.log('\nPress Ctrl+C to stop all servers\n');
-  }, 8000);
 }, 2000);
+
+setTimeout(() => {
+  startProcess('sfu3', 'node', ['src/server.js'], {
+    NODE_ID: 'sfu3',
+    PORT: '3003',
+    SEED_NODES: SEED_NODES_SFU3,
+  });
+}, 4000);
+
+setTimeout(() => {
+  console.log('\n🎉 All nodes started!');
+  console.log('🚀 SFU1: http://localhost:3001/api/health');
+  console.log('🚀 SFU2: http://localhost:3002/api/health');
+  console.log('🚀 SFU3: http://localhost:3003/api/health');
+  console.log('📊 Cluster: http://localhost:3001/api/visualization');
+  console.log('🌐 Dashboard: http://localhost:2020');
+  console.log('\nPress Ctrl+C to stop all nodes\n');
+}, 7000);
 
 // Graceful shutdown
 process.on('SIGINT', () => {
-  console.log('\n🛑 Shutting down all servers...');
-  
-  processes.forEach((proc, index) => {
-    proc.kill('SIGTERM');
-  });
-  
-  setTimeout(() => {
-    console.log('✅ All servers stopped');
-    process.exit(0);
-  }, 2000);
+  console.log('\n🛑 Stopping all nodes…');
+  processes.forEach(p => p.kill('SIGTERM'));
+  setTimeout(() => { console.log('✅ Done'); process.exit(0); }, 2000);
 });
-
 process.on('SIGTERM', () => {
-  processes.forEach(proc => proc.kill('SIGTERM'));
+  processes.forEach(p => p.kill('SIGTERM'));
   process.exit(0);
 });

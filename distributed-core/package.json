@@ -1,6 +1,6 @@
 {
   "name": "distributed-core",
-  "version": "0.18.4",
+  "version": "0.31.0",
   "description": "TypeScript library of distributed-systems primitives — clusters, messaging, consensus, observability.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -23,6 +23,48 @@
       "import": "./dist/esm/applications/pipeline/index.js",
       "require": "./dist/applications/pipeline/index.js",
       "default": "./dist/applications/pipeline/index.js"
+    },
+    "./messaging-queue": {
+      "types": "./dist/messaging-queue.d.ts",
+      "import": "./dist/esm/messaging-queue.js",
+      "require": "./dist/messaging-queue.js",
+      "default": "./dist/messaging-queue.js"
+    },
+    "./pipeline": {
+      "types": "./dist/pipeline.d.ts",
+      "import": "./dist/esm/pipeline.js",
+      "require": "./dist/pipeline.js",
+      "default": "./dist/pipeline.js"
+    },
+    "./replication": {
+      "types": "./dist/replication.d.ts",
+      "import": "./dist/esm/replication.js",
+      "require": "./dist/replication.js",
+      "default": "./dist/replication.js"
+    },
+    "./crdt-primitives": {
+      "types": "./dist/crdt-primitives.d.ts",
+      "import": "./dist/esm/crdt-primitives.js",
+      "require": "./dist/crdt-primitives.js",
+      "default": "./dist/crdt-primitives.js"
+    },
+    "./cluster": {
+      "types": "./dist/cluster/index.d.ts",
+      "import": "./dist/esm/cluster/index.js",
+      "require": "./dist/cluster/index.js",
+      "default": "./dist/cluster/index.js"
+    },
+    "./crdt": {
+      "types": "./dist/crdt/index.d.ts",
+      "import": "./dist/esm/crdt/index.js",
+      "require": "./dist/crdt/index.js",
+      "default": "./dist/crdt/index.js"
+    },
+    "./persistence": {
+      "types": "./dist/persistence/index.d.ts",
+      "import": "./dist/esm/persistence/index.js",
+      "require": "./dist/persistence/index.js",
+      "default": "./dist/persistence/index.js"
     },
     "./gateway": {
       "types": "./dist/gateway/index.d.ts",
@@ -48,6 +90,24 @@
       "require": "./dist/testing/index.js",
       "default": "./dist/testing/index.js"
     },
+    "./transport": {
+      "types": "./dist/transport/index.d.ts",
+      "import": "./dist/esm/transport/index.js",
+      "require": "./dist/transport/index.js",
+      "default": "./dist/transport/index.js"
+    },
+    "./common": {
+      "types": "./dist/common/index.d.ts",
+      "import": "./dist/esm/common/index.js",
+      "require": "./dist/common/index.js",
+      "default": "./dist/common/index.js"
+    },
+    "./monitoring": {
+      "types": "./dist/monitoring/index.d.ts",
+      "import": "./dist/esm/monitoring/index.js",
+      "require": "./dist/monitoring/index.js",
+      "default": "./dist/monitoring/index.js"
+    },
     "./package.json": "./package.json",
     "./dist/*": {
       "types": "./dist/*.d.ts",
@@ -55,7 +115,7 @@
     }
   },
   "scripts": {
-    "prepare": "npm run build",
+    "prepare": "test -f dist/index.js || npm run build",
     "build": "tsc && node scripts/postbuild-esm.mjs",
     "build:cjs": "tsc",
     "build:esm": "node scripts/postbuild-esm.mjs",
@@ -67,25 +127,14 @@
     "test:e2e:cluster": "jest --config jest.e2e.config.js test/e2e/cluster/",
     "test:e2e:persistence": "jest --config jest.e2e.config.js test/e2e/persistence/",
     "test:e2e:transport": "jest --config jest.e2e.config.js test/e2e/transport/",
-    "test:ui": "playwright test",
     "lint": "eslint src/**/*.ts",
     "lint:fix": "eslint src/**/*.ts --fix",
-    "crd-gen": "node --experimental-vm-modules scripts/crd-gen.mjs",
-    "check:imports": "bash scripts/check-controlplane-imports.sh",
-    "check:cleanup-coverage": "bash scripts/check-cleanup-coverage.sh",
-    "check:dry-run-server": "bash scripts/dry-run-server.sh",
-    "check:helm-kustomize-parity": "bash scripts/check-helm-kustomize-parity.sh",
     "clean": "rm -rf dist",
-    "gen:types": "npx tsx scripts/gen-crd-types.ts",
     "prepublishOnly": "npm run clean && npm run build && npm test",
     "bench": "npx ts-node benchmarks/run-all.ts",
     "bench:one": "npx ts-node",
     "docs:api": "typedoc",
-    "docs:api:watch": "typedoc --watch",
-    "gen:schemas": "npx tsx scripts/gen-crd-schemas.ts",
-    "helm:release": "bash scripts/helm-release.sh",
-    "helm:gh-pages": "bash scripts/gh-pages-chart-repo.sh",
-    "docker:build": "bash scripts/build-images.sh"
+    "docs:api:watch": "typedoc --watch"
   },
   "keywords": [
     "distributed",
@@ -99,7 +148,7 @@
   "devDependencies": {
     "@eslint/js": "^9.0.0",
     "@playwright/test": "^1.59.1",
-    "@types/jest": "^29.5.14",
+    "@types/jest": "^30.0.0",
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^22.5.0",
     "@types/ws": "^8.18.1",
@@ -109,18 +158,22 @@
     "esbuild": "^0.25.0",
     "eslint": "^9.0.0",
     "globals": "^15.0.0",
-    "jest": "^29.5.0",
-    "ts-jest": "^29.1.0",
+    "jest": "^30.0.0",
+    "ts-jest": "^29.4.9",
     "tsx": "^4.21.0",
     "typedoc": "^0.28.19",
-    "typescript": "^5.0.0"
+    "typescript": "~5.6.3"
   },
   "dependencies": {
-    "@kubernetes/client-node": "^0.21.0",
+    "@opentelemetry/api": "^1.9.1",
+    "@opentelemetry/auto-instrumentations-node": "^0.73.0",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.215.0",
+    "@opentelemetry/resources": "^2.0.0",
+    "@opentelemetry/sdk-node": "^0.215.0",
+    "@opentelemetry/semantic-conventions": "^1.41.0",
     "eventemitter3": "^5.0.0",
     "js-yaml": "^4.1.0",
     "lz4": "^0.6.5",
-    "prom-client": "^15.1.3",
     "ws": "^8.18.3",
     "zstd-codec": "^0.1.5"
   },

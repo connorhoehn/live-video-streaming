@@ -8,19 +8,15 @@
   "main": "src/cluster-coordinator.js",
   "scripts": {
     "start": "node scripts/start-all.js",
-    "signaling": "node src/signaling-server.js",
-    "sfu1": "NODE_ID=sfu1 PORT=3001 node src/sfu-server.js",
-    "sfu2": "NODE_ID=sfu2 PORT=3002 node src/sfu-server.js",
-    "sfu3": "NODE_ID=sfu3 PORT=3003 node src/sfu-server.js",
-    "coordinator": "node src/cluster-coordinator.js",
-    "monitor": "node src/monitoring-server.js",
-    "dashboard": "open public/cluster-dashboard.html",
+    "dev:single": "NODE_ID=sfu1 PORT=3001 SEED_NODES= IS_DASHBOARD=true node src/server.js",
+    "sfu1": "NODE_ID=sfu1 PORT=3001 SEED_NODES=localhost:4101 node src/server.js",
+    "sfu2": "NODE_ID=sfu2 PORT=3002 SEED_NODES=localhost:4101 node src/server.js",
+    "sfu3": "NODE_ID=sfu3 PORT=3003 SEED_NODES=localhost:4101 node src/server.js",
     "lint": "node scripts/lint.js",
     "test": "npm run lint && node test/run-unit-tests.js",
     "test:integration": "node test/cluster-test.js",
     "test:e2e": "playwright test",
-    "stop": "pkill -f 'node.*cluster-coordinator|node.*sfu-server|node.*signaling-server'",
-    "dev": "concurrently \"npm run signaling\" \"npm run sfu1\" \"npm run sfu2\" \"npm run sfu3\""
+    "stop": "pkill -f 'node.*server\\.js'"
   },
   "dependencies": {
     "@aws-sdk/client-cloudwatch": "^3.600.0",

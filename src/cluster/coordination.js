@@ -1,41 +1,26 @@
 /**
  * Cluster Coordination Façade
  *
- * Single seam between application code and the underlying coordination
- * backend. Phase 2 (COORDINATION_OWNERSHIP=on) uses distributed-core's
- * ResourceRouter via ChannelOwnershipRouter; legacy path uses Redis.
+ * Single seam between application code and distributed-core.
+ * ChannelOwnershipRouter (Raft-backed) is always wired; the legacy Redis
+ * ownership path has been removed.
  *
  * Usage (in `src/app.js`):
  *
  *     const buildCoordination = require('./cluster/coordination');
  *     deps.coordination = buildCoordination(deps);
- *
- * Once a caller depends on a specific method here, do **not** silently
- * change its return shape — it is the migration contract.
  */
 
 'use strict';
 
-class NotWiredError extends Error {
-  constructor(method, requiredService) {
-    super(
-      `coordination.${method} not available: required service ` +
-      `'${requiredService}' is not present in deps. This façade method ` +
-      `is reserved for a future migration phase (see ` +
-      `docs/proposals/distributed-core-integration/MIGRATION-READINESS.md §1).`
-    );
-    this.code = 'COORDINATION_NOT_WIRED';
-    this.requiredService = requiredService;
-  }
-}
-
 /**
  * @param {object} deps - the application dependency bag
- * @param {object} [deps.redisMesh] - RedisMeshState instance (current backend)
- * @param {object} [deps.channelOwnership] - channel claim service (future)
+ * @param {object} deps._clusterAdapter - ClusterAdapter (distributed-core)
+ * @param {object} deps._channelOwnershipRouter - ChannelOwnershipRouter (Raft-backed)
+ * @param {object} [deps.redisMesh] - Redis for membership fallback
  * @param {object} [deps.channelStore] - channel metadata store
- * @param {function} [deps.findRecordingOwner] - recording owner lookup helper (future)
- * @param {object} [deps.cleanup] - admin cleanup helpers (future)
+ * @param {function} [deps.findRecordingOwner] - recording owner lookup helper
+ * @param {object} [deps.cleanup] - admin cleanup helpers
  * @returns {object} coordination façade
  */
 function buildCoordination(deps) {
@@ -44,10 +29,8 @@ function buildCoordination(deps) {
   }
 
   // ── Membership ────────────────────────────────────────────────────────────
-  // Delegates to redisMesh today. Returns the same node shape Redis emits:
-  //   { id, host, port, status, lastSeen, rooms, participants }
-  // After migration, returns whatever distributed-core's NodeRegistry yields
-  // — adapter code lives here, not in callers.
+  // Returns alive nodes from the distributed-core gossip cluster.
+  // Shape: { id, host, port, status, ... } (adapter normalises NodeInfo).
 
   async function getMembers() {
     // Prefer ClusterAdapter (distributed-core) when available
@@ -65,49 +48,42 @@ function buildCoordination(deps) {
   }
 
   // ── Channel ownership ─────────────────────────────────────────────────────
-  // Phase 2 (COORDINATION_OWNERSHIP=on): delegates to ChannelOwnershipRouter
-  // backed by distributed-core ResourceRouter. Legacy: Redis channelOwnership.
+  // Delegates to ChannelOwnershipRouter backed by distributed-core
+  // ResourceRouter (Raft). Always wired — no legacy fallback.
   const ownershipBackend = deps._channelOwnershipRouter || deps.channelOwnership;
 
   async function claimChannel(arn) {
-    if (!ownershipBackend || typeof ownershipBackend.claim !== 'function') {
-      throw new NotWiredError('claimChannel', 'channelOwnership.claim');
-    }
+    if (!ownershipBackend) throw new Error('coordination: channelOwnership not wired');
     return ownershipBackend.claim(arn);
   }
 
   async function releaseChannel(arn) {
-    if (!ownershipBackend || typeof ownershipBackend.release !== 'function') {
-      throw new NotWiredError('releaseChannel', 'channelOwnership.release');
-    }
+    if (!ownershipBackend) throw new Error('coordination: channelOwnership not wired');
     return ownershipBackend.release(arn);
   }
 
   async function routeChannel(arn) {
-    if (!ownershipBackend || typeof ownershipBackend.resolve !== 'function') {
-      throw new NotWiredError('routeChannel', 'channelOwnership.resolve');
-    }
+    if (!ownershipBackend) throw new Error('coordination: channelOwnership not wired');
     return ownershipBackend.resolve(arn);
   }
 
+  // refreshChannel delegates to the backend if it implements refresh (legacy
+  // Redis TTL refresh). In Raft mode the backend's refresh() is a no-op.
+  // Returns { ok: true } gracefully when no backend is wired.
   async function refreshChannel(arn) {
-    if (!ownershipBackend || typeof ownershipBackend.refresh !== 'function') {
-      throw new NotWiredError('refreshChannel', 'channelOwnership.refresh');
+    if (ownershipBackend && typeof ownershipBackend.refresh === 'function') {
+      return ownershipBackend.refresh(arn);
     }
-    return ownershipBackend.refresh(arn);
+    return { ok: true };
   }
 
   async function currentEpoch(arn) {
-    if (!ownershipBackend || typeof ownershipBackend.currentEpoch !== 'function') {
-      throw new NotWiredError('currentEpoch', 'channelOwnership.currentEpoch');
-    }
+    if (!ownershipBackend) throw new Error('coordination: channelOwnership not wired');
     return ownershipBackend.currentEpoch(arn);
   }
 
   async function validateEpoch(arn, presentedEpoch) {
-    if (!ownershipBackend || typeof ownershipBackend.validateEpoch !== 'function') {
-      throw new NotWiredError('validateEpoch', 'channelOwnership.validateEpoch');
-    }
+    if (!ownershipBackend) throw new Error('coordination: channelOwnership not wired');
     return ownershipBackend.validateEpoch(arn, presentedEpoch);
   }
 
@@ -120,32 +96,28 @@ function buildCoordination(deps) {
     if (typeof deps.findRecordingOwner === 'function') {
       return deps.findRecordingOwner(arnSafe, urlPath);
     }
-    throw new NotWiredError('findRecordingOwner', 'findRecordingOwner');
+    throw new Error('coordination: findRecordingOwner not wired');
   }
 
   // ── Admin cleanup ─────────────────────────────────────────────────────────
-  // Today: helpers that will live in src/api/admin/cleanup.js. Surface them
-  // through the façade so the dashboard-side admin API can swap backends
-  // without touching its handlers.
-
   const cleanup = {
     async dryRun(opts) {
       if (deps.cleanup && typeof deps.cleanup.dryRun === 'function') {
         return deps.cleanup.dryRun(opts);
       }
-      throw new NotWiredError('cleanup.dryRun', 'cleanup.dryRun');
+      throw new Error('coordination: cleanup.dryRun not wired');
     },
     async pruneNodes(opts) {
       if (deps.cleanup && typeof deps.cleanup.pruneNodes === 'function') {
         return deps.cleanup.pruneNodes(opts);
       }
-      throw new NotWiredError('cleanup.pruneNodes', 'cleanup.pruneNodes');
+      throw new Error('coordination: cleanup.pruneNodes not wired');
     },
     async pruneRecordings(opts) {
       if (deps.cleanup && typeof deps.cleanup.pruneRecordings === 'function') {
         return deps.cleanup.pruneRecordings(opts);
       }
-      throw new NotWiredError('cleanup.pruneRecordings', 'cleanup.pruneRecordings');
+      throw new Error('coordination: cleanup.pruneRecordings not wired');
     }
   };
 
@@ -154,7 +126,7 @@ function buildCoordination(deps) {
   // for /health endpoints to opt-in to without needing to know about Redis.
 
   function isConnected() {
-    return Boolean(deps.redisMesh && deps.redisMesh.connected);
+    return Boolean(deps.channelRedis && deps.channelRedis.connected);
   }
 
   // ── Distributed locks ─────────────────────────────────────────────────────
@@ -173,11 +145,11 @@ function buildCoordination(deps) {
 
   function resolveLock(op) {
     if (!deps._clusterAdapter || !deps._clusterAdapter.started) {
-      throw new NotWiredError(op, '_clusterAdapter');
+      throw new Error(`coordination.${op}: clusterAdapter not started`);
     }
     const adapterLock = deps._clusterAdapter.lock;
     if (!adapterLock) {
-      throw new NotWiredError(op, 'cluster.lock');
+      throw new Error(`coordination.${op}: cluster.lock not available`);
     }
     return adapterLock;
   }
@@ -223,7 +195,5 @@ function buildCoordination(deps) {
     isConnected
   };
 }
-
-buildCoordination.NotWiredError = NotWiredError;
 
 module.exports = buildCoordination;

@@ -1,10 +1,9 @@
-// Centralised feature-flag registry for the distributed-core migration.
+// Feature-flag registry for live-video-streaming.
 //
-// Today, ad-hoc `process.env.SOMETHING === 'true'` checks are scattered
-// throughout the codebase. The migration plan in
-// docs/proposals/distributed-core-integration introduces seven distinct
-// flags across four phases; this module is the single place where they
-// are parsed and validated.
+// Migration flags (COORDINATION_KERNEL, COORDINATION_MEMBERSHIP,
+// COORDINATION_WORKERS, IS_COORDINATOR) have been removed — distributed-core
+// is the only coordination mode. The flags below are permanent runtime
+// toggles, not migration gates.
 //
 // IMPORTANT: this module exposes parsed values at require-time. Tests that
 // flip env vars must `delete require.cache[require.resolve('./flags')]`
@@ -27,17 +26,20 @@ function strFlag(name, defaultValue, allowed) {
 }
 
 module.exports = {
-  COORDINATION_KERNEL:        flag('COORDINATION_KERNEL', false),
-  COORDINATION_MEMBERSHIP:    flag('COORDINATION_MEMBERSHIP', false),
-  COORDINATION_OWNERSHIP:     flag('COORDINATION_OWNERSHIP', false),
-  COORDINATION_PLACEMENT:     strFlag('COORDINATION_PLACEMENT', 'local', ['local','hash','least-loaded']),
-  COORDINATION_WORKERS:       flag('COORDINATION_WORKERS', false),
+  // Placement strategy for channel → node assignment.
+  // 'local'        — always assign to the receiving pod (single-node or testing)
+  // 'hash'         — consistent-hash by ARN (stable across restarts)
+  // 'least-loaded' — route to the pod with the lowest peerLoad score
+  COORDINATION_PLACEMENT: strFlag('COORDINATION_PLACEMENT', 'local', ['local', 'hash', 'least-loaded']),
+
+  // WAL-backed registry (phase-4 upgrade). Default off until explicitly rolled.
   COORDINATION_WAL:           flag('COORDINATION_WAL', false),
+
+  // S3 recording backend (requires AWS_* env credentials).
   COORDINATION_RECORDINGS_S3: flag('COORDINATION_RECORDINGS_S3', false),
-  // Feature toggles outside the distributed-core migration plan; centralized
-  // here so they surface alongside the COORDINATION_* set in the flags export.
+
+  // Feature toggles
   HLS_INBAND_METADATA_ENABLED: flag('HLS_INBAND_METADATA_ENABLED', false),
   RECORDING_GC_ENABLED:        flag('RECORDING_GC_ENABLED', false),
   WHEP_REQUIRE_AUTH:           flag('WHEP_REQUIRE_AUTH', false),
-  IS_COORDINATOR:              flag('IS_COORDINATOR', false),
 };

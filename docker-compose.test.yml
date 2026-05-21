@@ -23,7 +23,7 @@ services:
       REDIS_URL: redis://redis:6379
       MEDIASOUP_ANNOUNCED_IP: sfu1
       NODE_ENV: test
-      USE_DISTRIBUTED_CORE: "true"
+
       CLUSTER_SEEDS: sfu1:4000,sfu2:4000,sfu3:4000
     ports:
       - "3001:3001"
@@ -50,7 +50,7 @@ services:
       REDIS_URL: redis://redis:6379
       MEDIASOUP_ANNOUNCED_IP: sfu2
       NODE_ENV: test
-      USE_DISTRIBUTED_CORE: "true"
+
       CLUSTER_SEEDS: sfu1:4000,sfu2:4000,sfu3:4000
     ports:
       - "3002:3001"
@@ -77,7 +77,7 @@ services:
       REDIS_URL: redis://redis:6379
       MEDIASOUP_ANNOUNCED_IP: sfu3
       NODE_ENV: test
-      USE_DISTRIBUTED_CORE: "true"
+
       CLUSTER_SEEDS: sfu1:4000,sfu2:4000,sfu3:4000
     ports:
       - "3003:3001"

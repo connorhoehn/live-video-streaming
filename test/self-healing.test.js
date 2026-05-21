@@ -69,50 +69,6 @@ async function testHttpTimeout() {
   console.log('  [PASS] HTTP timeout tests');
 }
 
-// ── Node Timeout Enforcement ─────────────────────────────────────────────────
-function testNodeTimeout() {
-  const ClusterCoordinator = require('../src/core/ClusterCoordinator');
-
-  console.log('  Node timeout – cleans up stale nodes');
-  const cc = new ClusterCoordinator();
-  cc.registerNode('sfu1', { host: 'localhost', port: 3001 });
-  cc.registerNode('sfu2', { host: 'localhost', port: 3002 });
-
-  // Manually set lastUpdated to the past
-  cc.nodeStats.get('sfu1').lastUpdated = new Date(Date.now() - 120000); // 2 min ago
-  cc.nodeStats.get('sfu2').lastUpdated = new Date(); // just now
-
-  cc.startTimeoutEnforcement(60000);
-  cc.enforceNodeTimeouts();
-  cc.stopTimeoutEnforcement();
-
-  assert.ok(!cc.clusterNodes.has('sfu1'), 'sfu1 should have been cleaned up');
-  assert.ok(cc.clusterNodes.has('sfu2'), 'sfu2 should still be present');
-
-  console.log('  Node timeout – onNodeTimeout callback fires');
-  const cc2 = new ClusterCoordinator();
-  cc2.registerNode('sfu-x', { host: 'localhost', port: 3005 });
-  cc2.nodeStats.get('sfu-x').lastUpdated = new Date(Date.now() - 120000);
-
-  let callbackFired = false;
-  cc2.onNodeTimeout = (nodeId) => { callbackFired = nodeId === 'sfu-x'; };
-  cc2.startTimeoutEnforcement(60000);
-  cc2.enforceNodeTimeouts();
-  cc2.stopTimeoutEnforcement();
-  assert.ok(callbackFired, 'onNodeTimeout callback should have been called');
-
-  console.log('  Node timeout – does not clean fresh nodes');
-  const cc3 = new ClusterCoordinator();
-  cc3.registerNode('fresh', { host: 'localhost', port: 3010 });
-  cc3.nodeStats.get('fresh').lastUpdated = new Date();
-  cc3.startTimeoutEnforcement(60000);
-  cc3.enforceNodeTimeouts();
-  cc3.stopTimeoutEnforcement();
-  assert.ok(cc3.clusterNodes.has('fresh'));
-
-  console.log('  [PASS] Node timeout tests');
-}
-
 // ── Auto-Scaling Thresholds ──────────────────────────────────────────────────
 function testAutoScaling() {
   const MetricsManager = require('../src/managers/MetricsManager');
@@ -185,7 +141,6 @@ async function main() {
   const tests = [
     ['Circuit Breaker', testCircuitBreaker],
     ['HTTP Timeout', testHttpTimeout],
-    ['Node Timeout Enforcement', testNodeTimeout],
     ['Auto-Scaling Thresholds', testAutoScaling],
     ['Worker Recovery Structure', testWorkerRecoveryStructure],
   ];

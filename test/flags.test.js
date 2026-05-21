@@ -14,17 +14,12 @@ const FLAGS_PATH = require.resolve(path.join(__dirname, '..', 'src', 'config', '
 
 // Snapshot env vars we mutate so we can restore them between cases.
 const TOUCHED_VARS = [
-  'COORDINATION_KERNEL',
-  'COORDINATION_MEMBERSHIP',
-  'COORDINATION_OWNERSHIP',
   'COORDINATION_PLACEMENT',
-  'COORDINATION_WORKERS',
   'COORDINATION_WAL',
   'COORDINATION_RECORDINGS_S3',
   'HLS_INBAND_METADATA_ENABLED',
   'RECORDING_GC_ENABLED',
   'WHEP_REQUIRE_AUTH',
-  'IS_COORDINATOR',
 ];
 const ORIGINAL_ENV = {};
 for (const k of TOUCHED_VARS) ORIGINAL_ENV[k] = process.env[k];
@@ -60,20 +55,15 @@ console.log('flags.js');
 test('defaults when env is unset', () => {
   for (const k of TOUCHED_VARS) delete process.env[k];
   const flags = freshRequire();
-  assert.strictEqual(flags.COORDINATION_KERNEL, false);
-  assert.strictEqual(flags.COORDINATION_MEMBERSHIP, false);
-  assert.strictEqual(flags.COORDINATION_OWNERSHIP, false);
   assert.strictEqual(flags.COORDINATION_PLACEMENT, 'local');
-  assert.strictEqual(flags.COORDINATION_WORKERS, false);
   assert.strictEqual(flags.COORDINATION_WAL, false);
   assert.strictEqual(flags.COORDINATION_RECORDINGS_S3, false);
   assert.strictEqual(flags.HLS_INBAND_METADATA_ENABLED, false);
   assert.strictEqual(flags.RECORDING_GC_ENABLED, false);
   assert.strictEqual(flags.WHEP_REQUIRE_AUTH, false);
-  assert.strictEqual(flags.IS_COORDINATOR, false);
 });
 
-test('non-coordination flags parse via the same flag() helper', () => {
+test('feature flags parse via the flag() helper', () => {
   for (const k of TOUCHED_VARS) delete process.env[k];
   process.env.HLS_INBAND_METADATA_ENABLED = 'true';
   process.env.RECORDING_GC_ENABLED = 'YES';
@@ -82,33 +72,29 @@ test('non-coordination flags parse via the same flag() helper', () => {
   assert.strictEqual(flags.RECORDING_GC_ENABLED, true);
 });
 
-test('COORDINATION_KERNEL=on parses to true', () => {
+test('COORDINATION_WAL=on parses to true', () => {
   for (const k of TOUCHED_VARS) delete process.env[k];
-  process.env.COORDINATION_KERNEL = 'on';
+  process.env.COORDINATION_WAL = 'on';
   const flags = freshRequire();
-  assert.strictEqual(flags.COORDINATION_KERNEL, true);
+  assert.strictEqual(flags.COORDINATION_WAL, true);
 });
 
 test('boolean flag accepts true/1/yes (case-insensitive)', () => {
   for (const k of TOUCHED_VARS) delete process.env[k];
-  process.env.COORDINATION_KERNEL = 'TRUE';
-  process.env.COORDINATION_MEMBERSHIP = '1';
-  process.env.COORDINATION_OWNERSHIP = 'YeS';
+  process.env.COORDINATION_WAL = 'TRUE';
+  process.env.COORDINATION_RECORDINGS_S3 = '1';
   const flags = freshRequire();
-  assert.strictEqual(flags.COORDINATION_KERNEL, true);
-  assert.strictEqual(flags.COORDINATION_MEMBERSHIP, true);
-  assert.strictEqual(flags.COORDINATION_OWNERSHIP, true);
+  assert.strictEqual(flags.COORDINATION_WAL, true);
+  assert.strictEqual(flags.COORDINATION_RECORDINGS_S3, true);
 });
 
 test('boolean flag treats other values as false', () => {
   for (const k of TOUCHED_VARS) delete process.env[k];
-  process.env.COORDINATION_KERNEL = 'off';
-  process.env.COORDINATION_MEMBERSHIP = 'no';
-  process.env.COORDINATION_OWNERSHIP = '';
+  process.env.COORDINATION_WAL = 'off';
+  process.env.COORDINATION_RECORDINGS_S3 = 'no';
   const flags = freshRequire();
-  assert.strictEqual(flags.COORDINATION_KERNEL, false);
-  assert.strictEqual(flags.COORDINATION_MEMBERSHIP, false);
-  assert.strictEqual(flags.COORDINATION_OWNERSHIP, false);
+  assert.strictEqual(flags.COORDINATION_WAL, false);
+  assert.strictEqual(flags.COORDINATION_RECORDINGS_S3, false);
 });
 
 test('COORDINATION_PLACEMENT accepts allowed values', () => {
@@ -125,6 +111,17 @@ test('COORDINATION_PLACEMENT=invalid throws on require', () => {
     () => freshRequire(),
     /COORDINATION_PLACEMENT=invalid not in \[local,hash,least-loaded\]/
   );
+});
+
+// Removed flags must NOT be exported
+test('removed migration flags are not exported', () => {
+  for (const k of TOUCHED_VARS) delete process.env[k];
+  const flags = freshRequire();
+  assert.strictEqual(flags.COORDINATION_KERNEL, undefined, 'COORDINATION_KERNEL should not exist');
+  assert.strictEqual(flags.COORDINATION_MEMBERSHIP, undefined, 'COORDINATION_MEMBERSHIP should not exist');
+  assert.strictEqual(flags.COORDINATION_WORKERS, undefined, 'COORDINATION_WORKERS should not exist');
+  assert.strictEqual(flags.COORDINATION_OWNERSHIP, undefined, 'COORDINATION_OWNERSHIP should not exist');
+  assert.strictEqual(flags.IS_COORDINATOR, undefined, 'IS_COORDINATOR should not exist');
 });
 
 console.log(process.exitCode ? 'flags.js: FAILED' : 'flags.js: passed');

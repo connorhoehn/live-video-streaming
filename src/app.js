@@ -4,8 +4,7 @@ const path = require('path');
 const mediasoup = require('mediasoup');
 const log = require('./log').child({ subsystem: 'app' });
 
-// Core components (legacy — used only when USE_DISTRIBUTED_CORE is false)
-const ClusterCoordinator = require('./core/ClusterCoordinator');
+// Core components
 const WebServer = require('./core/WebServer');
 
 // Managers
@@ -47,7 +46,6 @@ const { startTransportReaper, stopTransportReaper } = require('./diagnostics/tra
 
 // Utils and handlers
 const { makeHttpRequest } = require('./utils/http');
-const MeshCoordinator = require('./mesh/index');
 const WebSocketHandler = require('./websocket/index');
 const StreamEventsHub = require('./ws/streamEvents');
 const stageWsServer = require('./ws/stageWsServer');
@@ -71,7 +69,6 @@ class Application {
     this.dependencies = {};
     this.servers = {};
     this.isInitialized = false;
-    this.useDistributedCore = process.env.USE_DISTRIBUTED_CORE === 'true';
   }
 
   loadConfig() {
@@ -86,17 +83,14 @@ class Application {
       nodeId,
       sfuPort,
       webPort: parseInt(process.env.WEB_PORT) || 2020,
-      coordinatorPort: parseInt(process.env.COORDINATOR_PORT) || 4000,
       host: process.env.HOST || 'localhost',
-      coordinatorUrl: process.env.COORDINATOR_URL || 'http://localhost:4000',
-      signalingUrl: process.env.SIGNALING_SERVER || 'http://localhost:3000',
       mediasoupLogLevel: process.env.DEBUG ? 'debug' : 'warn',
       mediasoupAnnouncedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1',
       // distributed-core cluster settings
       clusterPort,
       redisUrl: process.env.REDIS_URL || clusterConfig.redisUrl || 'redis://localhost:6377',
       seedNodes: process.env.SEED_NODES
-        ? process.env.SEED_NODES.split(',')
+        ? process.env.SEED_NODES.split(',').filter(Boolean)
         : (clusterConfig.seedNodes || []),
       failureDetection: clusterConfig.failureDetection || {},
       registryType: clusterConfig.registry || 'crdt',
@@ -107,8 +101,7 @@ class Application {
     if (this.isInitialized) return;
 
     try {
-      const mode = this.useDistributedCore ? 'distributed-core' : 'legacy coordinator';
-      log.info({ nodeId: this.config.nodeId, mode }, 'initializing application');
+      log.info({ nodeId: this.config.nodeId }, 'initializing application [distributed-core]');
 
       // Initialize MediaSoup
       await this.initializeMediaSoup();
@@ -119,24 +112,12 @@ class Application {
       // Initialize services
       await this.initializeServices();
 
-      if (this.useDistributedCore) {
-        // New path: peer-to-peer coordination via distributed-core
-        await this.initializeCluster();
-      } else {
-        // Legacy path: central coordinator
-        await this.initializeMeshCoordination();
-      }
+      await this.initializeCluster();
 
       // Initialize servers
       await this.initializeServers();
 
-      if (this.useDistributedCore) {
-        // Start metrics publishing loop (replaces registerWithCluster + startStatsReporting)
-        this.startMetricsPublishing();
-      } else {
-        // Legacy: register with central coordinator
-        await this.registerWithCluster();
-      }
+      this.startMetricsPublishing();
 
       // Register cross-service event declarations with event-catalog.
       // Best-effort + non-blocking — catalog unavailability must never
@@ -339,52 +320,30 @@ class Application {
     this.dependencies.peerManager = new PeerManager();
     this.dependencies.streams = new Map();
 
-    if (this.useDistributedCore) {
-      // ClusterAdapter creates its own MetricsRegistry — pass it to MetricsManager
-      // (ClusterAdapter is created later in initializeCluster; MetricsManager gets
-      // the MetricsRegistry bridged in initializeCluster after construction.)
-      this.dependencies.metricsManager = new MetricsManager(this.config.nodeId);
-    } else {
-      this.dependencies.metricsManager = new MetricsManager(this.config.nodeId);
-      this.dependencies.clusterCoordinator = new ClusterCoordinator();
-    }
+    // ClusterAdapter creates its own MetricsRegistry — bridged into MetricsManager
+    // in initializeCluster after the adapter is constructed.
+    this.dependencies.metricsManager = new MetricsManager(this.config.nodeId);
 
     log.info('managers initialized');
   }
 
   async initializeServices() {
-    if (!this.useDistributedCore) {
-      // Legacy path: Redis-backed mesh state
-      this.dependencies.redisMesh = new RedisMeshState({
-        nodeId: this.config.nodeId,
-        redisUrl: this.config.redisUrl,
-      });
-
-      try {
-        await this.dependencies.redisMesh.connect();
-        await this.dependencies.redisMesh.clearNodeState();
-        log.info('Redis mesh state connected');
-      } catch (error) {
-        log.warn({ err: error.message }, 'Redis mesh state connection failed');
-      }
-    } else {
-      // distributed-core mode still needs Redis for channel metadata (HASH store).
-      // Connect a lightweight RedisMeshState for ChannelStore; pipe/room state
-      // goes through EntityRegistryMeshAdapter (wired in initializeCluster).
-      this.dependencies._channelRedis = new RedisMeshState({
-        nodeId: this.config.nodeId,
-        redisUrl: this.config.redisUrl,
-      });
-      try {
-        await this.dependencies._channelRedis.connect();
-        log.info('channel metadata Redis connected');
-      } catch (error) {
-        log.warn({ err: error.message }, 'channel metadata Redis connection failed');
-      }
+    // Raw Redis for channel metadata (ChannelStore, ownership keys, chat pub/sub,
+    // rate limiting, recording GC). Stored as `channelRedis` so it persists after
+    // initializeCluster() replaces `deps.redisMesh` with EntityRegistryMeshAdapter.
+    this.dependencies.channelRedis = new RedisMeshState({
+      nodeId: this.config.nodeId,
+      redisUrl: this.config.redisUrl,
+    });
+    try {
+      await this.dependencies.channelRedis.connect();
+      log.info('channel metadata Redis connected');
+    } catch (error) {
+      log.warn({ err: error.message }, 'channel metadata Redis connection failed');
     }
 
     this.dependencies.channelStore = new ChannelStore({
-      redisMesh: this.useDistributedCore ? this.dependencies._channelRedis : this.dependencies.redisMesh,
+      redisMesh: this.dependencies.channelRedis,
       ingestEndpoint: `http://localhost:${this.config.sfuPort}`,
       playbackBase: `http://localhost:${this.config.sfuPort}`
     });
@@ -396,10 +355,10 @@ class Application {
     //  - stageWsServer (/api/channels/:arn/ws) — fan-out to Stage SDK clients
     this.dependencies.streamEventsHub = new StreamEventsHub();
 
-    // IVS Chat-compatible hub. Cross-pod fan-out via redisMesh pub/sub when
-    // present; in-process only when redisMesh is null (single-pod / tests).
+    // IVS Chat-compatible hub. Cross-pod fan-out via channelRedis pub/sub when
+    // present; in-process only when channelRedis is null (single-pod / tests).
     this.dependencies.chatHub = new ChatHub({
-      redisMesh: this.dependencies.redisMesh,
+      redisMesh: this.dependencies.channelRedis,
     });
 
     this.dependencies.transportManager = new TransportManager(
@@ -431,12 +390,9 @@ class Application {
     this.dependencies.admissionGate = new AdmissionGate({ maxConcurrent: admissionCapacity });
 
     // Webhook dispatcher — delivers stream lifecycle events
-    const redisMeshForWebhooks = this.useDistributedCore
-      ? this.dependencies._channelRedis
-      : this.dependencies.redisMesh;
     this.dependencies.webhookDispatcher = new WebhookDispatcher({
       channelStore: this.dependencies.channelStore,
-      redisMesh: redisMeshForWebhooks,
+      redisMesh: this.dependencies.channelRedis,
     });
 
     // Stream health monitor — emits health events based on QoE thresholds
@@ -457,27 +413,22 @@ class Application {
       nodeId: this.config.nodeId,
       router: this.dependencies.router,
       transportManager: this.dependencies.transportManager,
-      redisMesh: this.useDistributedCore ? this.dependencies._channelRedis : this.dependencies.redisMesh,
+      redisMesh: this.dependencies.channelRedis,
       coordination: this.dependencies.coordination || null,
       announcedIp: process.env.MESH_ANNOUNCED_IP || this.config.mediasoupAnnouncedIp,
     });
 
     // ViewerTracker — concurrent viewer counts per channel
-    const viewerRedis = this.useDistributedCore
-      ? this.dependencies._channelRedis
-      : this.dependencies.redisMesh;
     this.dependencies.viewerTracker = new ViewerTracker({
-      redis: viewerRedis,
+      redis: this.dependencies.channelRedis,
       transportManager: this.dependencies.transportManager,
     });
 
-    // AccountLimitsService (Block 23) — per-tenant quota overrides stored in
+    // AccountLimitsService — per-tenant quota overrides stored in
     // Redis hashes at `quota:account:<id>`. Read/written via /api/admin/quotas
-    // and consulted by QuotaEnforcer on every WHIP/WHEP check. Prefer the
-    // explicit channel-redis source (same probing pattern rateLimit.js uses).
+    // and consulted by QuotaEnforcer on every WHIP/WHEP check.
     this.dependencies.accountLimits = new AccountLimitsService({
-      channelRedis: this.dependencies._channelRedis || null,
-      redisMesh: this.dependencies.redisMesh || null,
+      redisMesh: this.dependencies.channelRedis,
       cacheMs: parseInt(process.env.ACCOUNT_LIMITS_CACHE_MS, 10) || 30000,
     });
 
@@ -485,9 +436,7 @@ class Application {
     // limits. Defaults from env (MAX_CONCURRENT_STREAMS / MAX_VIEWERS_PER_CHANNEL),
     // overrides from AccountLimitsService take precedence.
     this.dependencies.quotaEnforcer = new QuotaEnforcer({
-      redisMesh: this.useDistributedCore
-        ? this.dependencies._channelRedis
-        : this.dependencies.redisMesh,
+      redisMesh: this.dependencies.channelRedis,
       accountLimits: this.dependencies.accountLimits,
     });
 
@@ -499,7 +448,7 @@ class Application {
       // Wire BEFORE RecordingManager so the manager can hand failed uploads
       // off at construction time. The drain interval-poller uses the same
       // backend.putFile() that the inline upload uses.
-      const retryRedis = this.dependencies._channelRedis || this.dependencies.redisMesh || null;
+      const retryRedis = this.dependencies.channelRedis;
       const uploadRetry = new RecordingUploadRetry({
         redisMesh: retryRedis,
         nodeId: this.config.nodeId,
@@ -641,11 +590,9 @@ class Application {
     // Also expose on dependencies for API handlers
     this.dependencies.nodeId = this.config.nodeId;
 
-    // Phase 2: Wire ChannelOwnershipRouter backed by ResourceRouter.
-    // COORDINATION_OWNERSHIP=on activates; otherwise falls back to no-op
-    // (channelOwnership is not set in distributed-core mode without this).
-    const ownershipFlag = (process.env.COORDINATION_OWNERSHIP || 'on').toLowerCase();
-    if (ownershipFlag === 'on' && clusterAdapter.router) {
+    // Wire ChannelOwnershipRouter backed by ResourceRouter (Raft).
+    // Ownership is always-on: Raft-backed channel claims replace Redis TTL.
+    if (clusterAdapter.router) {
       const ownershipRouter = new ChannelOwnershipRouter({
         router: clusterAdapter.router,
         nodeId: this.config.nodeId,
@@ -658,11 +605,11 @@ class Application {
         const resourceId = handle.resourceId || handle.entityId;
         if (!resourceId || !resourceId.startsWith('channels:')) return;
         const arn = resourceId.slice(9);
-        log.info({ arn, prevOwnerNodeId: handle.ownerNodeId }, 'phase2 — channel orphaned');
+        log.info({ arn, prevOwnerNodeId: handle.ownerNodeId }, 'channel orphaned — tearing down pipes');
         const mpm = this.dependencies.meshPipeManager;
         if (mpm && typeof mpm.teardownPipesForRoom === 'function') {
           mpm.teardownPipesForRoom(arn).catch(err => {
-            log.error({ arn, err: err.message }, 'phase2 — failed to tear down pipes for orphaned channel');
+            log.error({ arn, err: err.message }, 'failed to tear down pipes for orphaned channel');
           });
         }
       });
@@ -671,8 +618,8 @@ class Application {
       // on this node, log it. The channel won't have active media (mediasoup
       // transports aren't transferable), but ownership is preserved so the
       // next WHIP publish on this ARN doesn't 307 to a dead node.
-      clusterAdapter.onChannelReclaimed = (arn, metadata) => {
-        log.info({ arn, nodeId: this.config.nodeId }, 'phase2 — channel reclaimed');
+      clusterAdapter.onChannelReclaimed = (arn) => {
+        log.info({ arn, nodeId: this.config.nodeId }, 'channel reclaimed after node failure');
       };
     }
 
@@ -686,7 +633,7 @@ class Application {
     // decide if it's over- or under-loaded relative to the mean. Wired here
     // because it's the data source RebalancePolicy needs below.
     this.dependencies.peerLoadGossip = new PeerLoadGossip({
-      redisMesh: this.dependencies._channelRedis || null,
+      redisMesh: this.dependencies.channelRedis,
       nodeId: this.config.nodeId,
     });
     this.dependencies.peerLoadGossip.start(() => defaultLoadSampler({
@@ -777,7 +724,7 @@ class Application {
     // ChannelReaper: prunes ghost channels (no live owner key + age > 4h).
     // Both are no-ops on followers; election state flips drive start/stop.
     const recordingGc = new RecordingGc({
-      redisMesh: this.dependencies.redisMesh,
+      redisMesh: this.dependencies.channelRedis,
       outputDir: '/tmp/recordings',
       nodeId: this.config.nodeId,
     });
@@ -794,19 +741,6 @@ class Application {
     await this.dependencies.singletonManager.start();
 
     log.info('distributed-core cluster initialized');
-  }
-
-  /**
-   * Legacy path: mesh coordination via central coordinator.
-   */
-  async initializeMeshCoordination() {
-    this.dependencies.meshCoordinator = new MeshCoordinator(
-      this.config.nodeId,
-      this.config.coordinatorUrl,
-      this.config.signalingUrl
-    );
-
-    log.info('mesh coordination initialized');
   }
 
   async initializeServers() {
@@ -870,34 +804,19 @@ class Application {
       hlsMuxer: this.dependencies.hlsMuxer,
     });
 
-    if (this.useDistributedCore) {
-      // Every node can serve visualization data — no dedicated coordinator needed
-      sfuApp.get('/api/visualization', (req, res) => {
-        res.json(this.dependencies.clusterAdapter.getVisualizationData());
+    // Every node can serve visualization data — no dedicated coordinator needed
+    sfuApp.get('/api/visualization', (req, res) => {
+      res.json(this.dependencies.clusterAdapter.getVisualizationData());
+    });
+
+    // Optionally start the web dashboard server on this node
+    if (process.env.IS_DASHBOARD === 'true') {
+      this.servers.webServer = new WebServer({
+        port: this.config.webPort,
+        // Point dashboard proxy at this node's own SFU API
+        coordinatorUrl: `http://localhost:${this.config.sfuPort}`,
       });
-
-      // Optionally start the web dashboard server on this node
-      if (process.env.IS_DASHBOARD === 'true') {
-        this.servers.webServer = new WebServer({
-          port: this.config.webPort,
-          // Point dashboard proxy at this node's own SFU API
-          coordinatorUrl: `http://localhost:${this.config.sfuPort}`,
-        });
-        await this.servers.webServer.start();
-      }
-    } else {
-      // Legacy: coordinator-only web server and coordinator HTTP API
-      if (this.config.nodeId === 'coordinator' || process.env.IS_COORDINATOR === 'true') {
-        this.dependencies.clusterCoordinator.startTimeoutEnforcement(60000);
-
-        this.servers.webServer = new WebServer({
-          port: this.config.webPort,
-          coordinatorUrl: this.config.coordinatorUrl
-        });
-        await this.servers.webServer.start();
-
-        await this.startClusterCoordinator();
-      }
+      await this.servers.webServer.start();
     }
 
     // Start mesh pipe manager for cross-node fan-out
@@ -927,84 +846,8 @@ class Application {
     });
   }
 
-  async startClusterCoordinator() {
-    const coordinatorApp = express();
-    coordinatorApp.use(cors());
-    coordinatorApp.use(express.json());
-
-    const coordinatorApiHandler = require('./handlers/api/coordinator');
-    coordinatorApp.use('/api', coordinatorApiHandler(this.dependencies.clusterCoordinator));
-
-    this.servers.coordinatorServer = coordinatorApp.listen(this.config.coordinatorPort, () => {
-      log.info({ port: this.config.coordinatorPort }, 'cluster coordinator running');
-    });
-  }
-
   /**
-   * Legacy: register with central coordinator.
-   */
-  async registerWithCluster() {
-    if (this.config.nodeId !== 'coordinator') {
-      try {
-        await this.dependencies.meshCoordinator.registerWithCoordinator({
-          host: this.config.host,
-          port: this.config.sfuPort,
-          capacity: 100
-        });
-
-        await this.dependencies.meshCoordinator.registerWithSignaling({
-          port: this.config.sfuPort,
-          capabilities: {
-            audio: true,
-            video: true,
-            recording: false
-          }
-        });
-
-        this.startStatsReporting();
-
-      } catch (error) {
-        log.warn({ err: error.message }, 'failed to register with cluster');
-      }
-    }
-  }
-
-  /**
-   * Legacy: periodic stats reporting to central coordinator.
-   */
-  startStatsReporting() {
-    setInterval(async () => {
-      try {
-        const stats = {
-          load: this.dependencies.metricsManager.getMetrics().nodeStats.load,
-          rooms: this.dependencies.roomManager.getAllRooms().length,
-          participants: this.dependencies.peerManager.getAllPeers().length
-        };
-
-        await this.dependencies.meshCoordinator.updateStats(stats);
-
-        if (this.dependencies.redisMesh && this.dependencies.redisMesh.connected) {
-          await this.dependencies.redisMesh.updateNodeStatus({
-            id: this.config.nodeId,
-            host: this.config.host,
-            port: this.config.sfuPort,
-            rooms: stats.rooms,
-            participants: stats.participants
-          });
-
-          if (this.dependencies.transportManager) {
-            const validIds = Array.from(this.dependencies.transportManager.pipeTransports.keys());
-            await this.dependencies.redisMesh.validatePipeTransports(this.config.nodeId, validIds);
-          }
-        }
-      } catch (error) {
-        log.error({ err: error.message }, 'failed to report stats');
-      }
-    }, 5000);
-  }
-
-  /**
-   * New path: periodic metrics publishing via distributed-core PubSub.
+   * Periodic metrics publishing via distributed-core PubSub.
    * Replaces startStatsReporting + registerWithCluster.
    */
   startMetricsPublishing() {
@@ -1082,7 +925,7 @@ class Application {
         // during the 2026-05-13 Block 9 verification on the colima cluster.
         updateClusterMetrics({
           kernel: this.dependencies.clusterAdapter && this.dependencies.clusterAdapter.cluster,
-          redisMesh: this.dependencies.redisMesh,
+          redisMesh: this.dependencies.channelRedis,
           channelOwnership: this.dependencies._channelOwnershipRouter || this.dependencies.channelOwnership,
           clusterMetrics,
         }).catch((err) => {
@@ -1143,17 +986,9 @@ class Application {
       await this.dependencies.clusterAdapter.shutdown();
     }
 
-    // Stop legacy coordinator timeout enforcement
-    if (this.dependencies.clusterCoordinator) {
-      this.dependencies.clusterCoordinator.stopTimeoutEnforcement();
-    }
-
-    // Disconnect from Redis
-    if (this.dependencies.redisMesh && this.dependencies.redisMesh.disconnect) {
-      await this.dependencies.redisMesh.disconnect();
-    }
-    if (this.dependencies._channelRedis && this.dependencies._channelRedis.disconnect) {
-      await this.dependencies._channelRedis.disconnect();
+    // Disconnect channel metadata Redis
+    if (this.dependencies.channelRedis && this.dependencies.channelRedis.disconnect) {
+      await this.dependencies.channelRedis.disconnect();
     }
 
     // Close MediaSoup worker

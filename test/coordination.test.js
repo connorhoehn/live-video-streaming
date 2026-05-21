@@ -1,15 +1,15 @@
 /**
  * Unit tests for the cluster coordination façade.
  *
- * The façade is the single seam between the app and whatever cluster-state
- * backend (Redis today, distributed-core later) is in use. These tests pin
- * the contract:
- *   - membership reads delegate to redisMesh
- *   - channel-ownership / recording-owner / cleanup methods throw a
- *     well-typed error when their backend isn't wired yet
- *   - when the backend IS wired, calls pass through unchanged
+ * The façade is the single seam between the app and distributed-core.
+ * ChannelOwnershipRouter (Raft-backed) is always wired in production;
+ * these tests pin the contract using mocks without a live cluster.
  *
- * These run without a live cluster or Redis (mocks only).
+ *   - membership reads delegate to _clusterAdapter (gossip) or redisMesh fallback
+ *   - channel-ownership / recording-owner / cleanup methods throw when
+ *     their backend isn't wired
+ *   - isConnected() checks deps.channelRedis (raw Redis handle)
+ *   - refreshChannel no-ops gracefully when no backend is wired
  */
 
 const assert = require('assert');
@@ -35,7 +35,11 @@ async function run() {
     { id: 'n1', host: 'h1', port: 1, status: 'active', lastSeen: '', rooms: 0, participants: 0 },
     { id: 'n2', host: 'h2', port: 2, status: 'active', lastSeen: '', rooms: 0, participants: 0 }
   ];
-  const c1 = buildCoordination({ redisMesh: mockRedisMesh(nodes) });
+  // channelRedis = raw Redis (for isConnected); redisMesh = fallback membership source
+  const c1 = buildCoordination({
+    redisMesh: mockRedisMesh(nodes),
+    channelRedis: mockRedisMesh(nodes),
+  });
   assert.strictEqual(c1.isConnected(), true);
   assert.strictEqual((await c1.getMembers()).length, 2);
   assert.strictEqual((await c1.getMember('n2')).host, 'h2');
@@ -46,19 +50,23 @@ async function run() {
   const c2 = buildCoordination({ redisMesh: { connected: false, getActiveNodes: async () => { throw new Error('should not be called'); } } });
   assert.deepStrictEqual(await c2.getMembers(), []);
 
-  // ── Channel ownership – not wired yet ────────────────────────────────────
-  console.log('  Channel ownership – throws NotWiredError when service missing');
-  for (const m of ['claimChannel', 'releaseChannel', 'routeChannel', 'refreshChannel']) {
+  // ── Channel ownership – not wired ─────────────────────────────────────────
+  console.log('  Channel ownership – throws when service missing');
+  for (const m of ['claimChannel', 'releaseChannel', 'routeChannel']) {
     let err;
     try { await c1[m]('arn:x'); } catch (e) { err = e; }
     assert.ok(err, `${m} should have thrown`);
-    assert.strictEqual(err.code, 'COORDINATION_NOT_WIRED');
+    assert.ok(err instanceof Error);
   }
+
+  console.log('  refreshChannel – no-ops gracefully when no backend wired');
+  const noOpResult = await c1.refreshChannel('arn:x');
+  assert.deepStrictEqual(noOpResult, { ok: true });
 
   console.log('  Channel ownership – delegates when channelOwnership service present');
   const calls = [];
   const ownership = {
-    claim: (a) => { calls.push(['claim', a]); return Promise.resolve({ ok: true }); },
+    claim:   (a) => { calls.push(['claim', a]);   return Promise.resolve({ ok: true }); },
     release: (a) => { calls.push(['release', a]); return Promise.resolve({ ok: true }); },
     resolve: (a) => { calls.push(['resolve', a]); return Promise.resolve({ nodeId: 'n1' }); },
     refresh: (a) => { calls.push(['refresh', a]); return Promise.resolve({ ok: true }); }
@@ -69,17 +77,17 @@ async function run() {
   await c3.routeChannel('arn:c');
   await c3.refreshChannel('arn:d');
   assert.deepStrictEqual(calls, [
-    ['claim', 'arn:a'],
+    ['claim',   'arn:a'],
     ['release', 'arn:b'],
     ['resolve', 'arn:c'],
-    ['refresh', 'arn:d']
+    ['refresh', 'arn:d'],
   ]);
 
   // ── Recording owner ──────────────────────────────────────────────────────
   console.log('  Recording owner – throws when not wired, delegates when wired');
   let err;
   try { await c1.findRecordingOwner('arnSafe', '/p'); } catch (e) { err = e; }
-  assert.strictEqual(err.code, 'COORDINATION_NOT_WIRED');
+  assert.ok(err instanceof Error);
 
   const c4 = buildCoordination({
     findRecordingOwner: (a, p) => Promise.resolve({ a, p })
@@ -91,8 +99,7 @@ async function run() {
   for (const m of ['dryRun', 'pruneNodes', 'pruneRecordings']) {
     let e;
     try { await c1.cleanup[m](); } catch (caught) { e = caught; }
-    assert.ok(e, `cleanup.${m} should throw`);
-    assert.strictEqual(e.code, 'COORDINATION_NOT_WIRED');
+    assert.ok(e instanceof Error, `cleanup.${m} should throw`);
   }
 
   console.log('  Cleanup – delegates when present');
@@ -138,19 +145,19 @@ async function run() {
   console.log('  Epoch – currentEpoch throws when not wired');
   let epochErr;
   try { await c1.currentEpoch('arn:x'); } catch (e) { epochErr = e; }
-  assert.strictEqual(epochErr.code, 'COORDINATION_NOT_WIRED');
+  assert.ok(epochErr instanceof Error);
 
   console.log('  Epoch – validateEpoch throws when not wired');
   let validateErr;
   try { await c1.validateEpoch('arn:x', 1); } catch (e) { validateErr = e; }
-  assert.strictEqual(validateErr.code, 'COORDINATION_NOT_WIRED');
+  assert.ok(validateErr instanceof Error);
 
   console.log('  Epoch – delegates when channelOwnership has epoch methods');
   const epochCalls = [];
   const ownershipWithEpoch = {
     ...ownership,
-    currentEpoch: (a) => { epochCalls.push(['current', a]); return Promise.resolve(42); },
-    validateEpoch: (a, e) => { epochCalls.push(['validate', a, e]); return Promise.resolve(true); }
+    currentEpoch:  (a)    => { epochCalls.push(['current', a]);      return Promise.resolve(42); },
+    validateEpoch: (a, e) => { epochCalls.push(['validate', a, e]);  return Promise.resolve(true); }
   };
   const c8 = buildCoordination({ channelOwnership: ownershipWithEpoch });
   const epoch = await c8.currentEpoch('arn:e');
@@ -158,7 +165,7 @@ async function run() {
   const valid = await c8.validateEpoch('arn:e', 42);
   assert.strictEqual(valid, true);
   assert.deepStrictEqual(epochCalls, [
-    ['current', 'arn:e'],
+    ['current',  'arn:e'],
     ['validate', 'arn:e', 42]
   ]);
 
@@ -174,52 +181,46 @@ async function run() {
 
   console.log('  Lock – isAvailable returns true when adapter started and has lock');
   const mockLock = {
-    acquire: () => Promise.resolve({ id: 'lock1' }),
+    acquire:    () => Promise.resolve({ id: 'lock1' }),
     tryAcquire: () => Promise.resolve({ id: 'lock2' }),
-    release: () => Promise.resolve(),
-    extend: () => Promise.resolve()
+    release:    () => Promise.resolve(),
+    extend:     () => Promise.resolve()
   };
   const c10 = buildCoordination({
-    _clusterAdapter: {
-      started: true,
-      lock: mockLock
-    }
+    _clusterAdapter: { started: true, lock: mockLock }
   });
   assert.strictEqual(c10.lock.isAvailable(), true);
 
-  console.log('  Lock – acquire throws NotWiredError when adapter not started');
+  console.log('  Lock – acquire throws when adapter not started');
   let lockErr;
   try { await c9.lock.acquire('res:1'); } catch (e) { lockErr = e; }
-  assert.strictEqual(lockErr.code, 'COORDINATION_NOT_WIRED');
+  assert.ok(lockErr instanceof Error);
 
-  console.log('  Lock – tryAcquire throws NotWiredError when adapter not started');
+  console.log('  Lock – tryAcquire throws when adapter not started');
   let tryErr;
   try { await c9.lock.tryAcquire('res:2'); } catch (e) { tryErr = e; }
-  assert.strictEqual(tryErr.code, 'COORDINATION_NOT_WIRED');
+  assert.ok(tryErr instanceof Error);
 
-  console.log('  Lock – release throws NotWiredError when adapter not started');
+  console.log('  Lock – release throws when adapter not started');
   let releaseErr;
   try { await c9.lock.release({ id: 'x' }); } catch (e) { releaseErr = e; }
-  assert.strictEqual(releaseErr.code, 'COORDINATION_NOT_WIRED');
+  assert.ok(releaseErr instanceof Error);
 
-  console.log('  Lock – extend throws NotWiredError when adapter not started');
+  console.log('  Lock – extend throws when adapter not started');
   let extendErr;
   try { await c9.lock.extend({ id: 'x' }, 5000); } catch (e) { extendErr = e; }
-  assert.strictEqual(extendErr.code, 'COORDINATION_NOT_WIRED');
+  assert.ok(extendErr instanceof Error);
 
   console.log('  Lock – delegates to cluster.lock when available');
   const lockCalls = [];
   const trackedLock = {
-    acquire: (id, opts) => { lockCalls.push(['acquire', id, opts]); return Promise.resolve({ id: 'h1' }); },
+    acquire:    (id, opts) => { lockCalls.push(['acquire', id, opts]);    return Promise.resolve({ id: 'h1' }); },
     tryAcquire: (id, opts) => { lockCalls.push(['tryAcquire', id, opts]); return Promise.resolve({ id: 'h2' }); },
-    release: (h) => { lockCalls.push(['release', h]); return Promise.resolve(); },
-    extend: (h, ms) => { lockCalls.push(['extend', h, ms]); return Promise.resolve(); }
+    release:    (h) =>        { lockCalls.push(['release', h]);            return Promise.resolve(); },
+    extend:     (h, ms) =>    { lockCalls.push(['extend', h, ms]);         return Promise.resolve(); }
   };
   const c11 = buildCoordination({
-    _clusterAdapter: {
-      started: true,
-      lock: trackedLock
-    }
+    _clusterAdapter: { started: true, lock: trackedLock }
   });
   const h1 = await c11.lock.acquire('res:a', { ttlMs: 1000 });
   assert.deepStrictEqual(h1, { id: 'h1' });
@@ -228,22 +229,22 @@ async function run() {
   await c11.lock.release({ id: 'h1' });
   await c11.lock.extend({ id: 'h2' }, 3000);
   assert.deepStrictEqual(lockCalls, [
-    ['acquire', 'res:a', { ttlMs: 1000 }],
+    ['acquire',    'res:a', { ttlMs: 1000 }],
     ['tryAcquire', 'res:b', { ttlMs: 2000 }],
-    ['release', { id: 'h1' }],
-    ['extend', { id: 'h2' }, 3000]
+    ['release',    { id: 'h1' }],
+    ['extend',     { id: 'h2' }, 3000]
   ]);
 
-  // ── Phase 2: _channelOwnershipRouter delegation ──────────────────────────
-  console.log('  Phase 2 – _channelOwnershipRouter delegates claim/release/resolve/refresh');
+  // ── _channelOwnershipRouter delegation ───────────────────────────────────
+  console.log('  _channelOwnershipRouter – delegates claim/release/resolve/refresh');
   const routerCalls = [];
   const channelOwnershipRouter = {
-    claim:   (a)    => { routerCalls.push(['claim', a]);         return Promise.resolve({ ok: true }); },
-    release: (a)    => { routerCalls.push(['release', a]);       return Promise.resolve({ ok: true }); },
-    resolve: (a)    => { routerCalls.push(['resolve', a]);       return Promise.resolve({ nodeId: 'r1' }); },
-    refresh: (a)    => { routerCalls.push(['refresh', a]);       return Promise.resolve({ ok: true }); },
-    currentEpoch:  (a)    => { routerCalls.push(['current', a]);         return Promise.resolve(7); },
-    validateEpoch: (a, e) => { routerCalls.push(['validate', a, e]);     return Promise.resolve(true); },
+    claim:         (a)    => { routerCalls.push(['claim', a]);        return Promise.resolve({ ok: true }); },
+    release:       (a)    => { routerCalls.push(['release', a]);      return Promise.resolve({ ok: true }); },
+    resolve:       (a)    => { routerCalls.push(['resolve', a]);      return Promise.resolve({ nodeId: 'r1' }); },
+    refresh:       (a)    => { routerCalls.push(['refresh', a]);      return Promise.resolve({ ok: true }); },
+    currentEpoch:  (a)    => { routerCalls.push(['current', a]);      return Promise.resolve(7); },
+    validateEpoch: (a, e) => { routerCalls.push(['validate', a, e]);  return Promise.resolve(true); },
   };
   const cRouter = buildCoordination({ _channelOwnershipRouter: channelOwnershipRouter });
   await cRouter.claimChannel('arn:r1');
@@ -257,7 +258,7 @@ async function run() {
     ['refresh', 'arn:r4'],
   ]);
 
-  console.log('  Phase 2 – _channelOwnershipRouter delegates currentEpoch/validateEpoch');
+  console.log('  _channelOwnershipRouter – delegates currentEpoch/validateEpoch');
   const epoch2 = await cRouter.currentEpoch('arn:r5');
   assert.strictEqual(epoch2, 7);
   const valid2 = await cRouter.validateEpoch('arn:r5', 7);
@@ -267,7 +268,7 @@ async function run() {
     ['validate', 'arn:r5', 7],
   ]);
 
-  console.log('  Phase 2 – _channelOwnershipRouter takes precedence over channelOwnership');
+  console.log('  _channelOwnershipRouter – takes precedence over channelOwnership');
   const legacyCalls = [];
   const legacyOwnership = {
     claim:   (a) => { legacyCalls.push(a); return Promise.resolve({ ok: true }); },
@@ -283,13 +284,6 @@ async function run() {
   await cBoth.claimChannel('arn:both');
   assert.strictEqual(routerCalls.length, beforeLen + 1, 'router should receive the call');
   assert.strictEqual(legacyCalls.length, 0, 'legacy channelOwnership must not be called');
-
-  // ── Error class export ───────────────────────────────────────────────────
-  console.log('  NotWiredError – exported on factory');
-  assert.strictEqual(typeof buildCoordination.NotWiredError, 'function');
-  const ne = new buildCoordination.NotWiredError('foo', 'bar');
-  assert.strictEqual(ne.code, 'COORDINATION_NOT_WIRED');
-  assert.strictEqual(ne.requiredService, 'bar');
 
   console.log('  [PASS] coordination façade tests');
 }

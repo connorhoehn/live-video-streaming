@@ -140,16 +140,11 @@ class RedisRateLimiter {
 const inMemorySingleton = new InMemoryRateLimiter();
 
 function pickBackend(deps) {
-  // In dcore mode `deps.redisMesh` is the EntityRegistryMeshAdapter which
-  // exposes no `.client` (it's a CRDT-registry abstraction over dcore
-  // scopes, not a Redis client). The actual Redis connection used for
-  // channel-store and rate-limit lives at `deps._channelRedis` in that
-  // mode. In legacy mode the two are the same RedisMeshState instance.
-  // Probe both sources so the rate-limit backend engages regardless of
-  // which mode the SFU is booted in.
+  // deps.channelRedis is the raw RedisMeshState (channel metadata + rate limits).
+  // deps.redisMesh is EntityRegistryMeshAdapter (no .client) after cluster init.
+  // Always use channelRedis here; fall back to in-memory if unavailable.
   const sources = [
-    deps && deps._channelRedis,
-    deps && deps.redisMesh,
+    deps && deps.channelRedis,
   ];
   for (const src of sources) {
     if (!src) continue;
