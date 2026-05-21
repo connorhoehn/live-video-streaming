@@ -351,24 +351,8 @@ class WebServer {
   }
 
   async discoverSFUNodes() {
-    try {
-      log.info('🔍 Discovering SFU nodes...');
-      const response = await makeHttpRequest('http://localhost:4000/api/nodes', {
-        method: 'GET'
-      });
-      
-      const nodes = JSON.parse(response);
-      this.sfuNodes.clear();
-      
-      nodes.forEach(node => {
-        this.sfuNodes.set(node.id, node);
-        log.info(`📡 Discovered SFU node: ${node.id} at ${node.host}:${node.port}`);
-      });
-      
-      log.info(`✅ Discovered ${this.sfuNodes.size} SFU nodes`);
-    } catch (error) {
-      log.error('❌ Failed to discover SFU nodes:', error);
-    }
+    // Node discovery is handled by distributed-core gossip — no coordinator to query.
+    log.debug('SFU node discovery skipped (dcore gossip handles membership)');
   }
 
   selectSFUNode() {

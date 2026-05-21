@@ -87,7 +87,7 @@
   "cluster": {
     "redisUrl": "redis://localhost:6377",
     "baseClusterPort": 4100,
-    "seedNodes": ["localhost:4101", "localhost:4102", "localhost:4103"],
+    "seedNodes": ["localhost:4110", "localhost:4111", "localhost:4112"],
     "failureDetection": {
       "heartbeatMs": 1000,
       "deadTimeoutMs": 6000

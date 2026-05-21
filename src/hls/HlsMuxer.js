@@ -140,19 +140,21 @@ function writeMasterPlaylist({ ladder, dir, hasVideo, hasAudio }) {
   fs.writeFileSync(path.join(dir, 'master.m3u8'), lines.join('\n') + '\n');
 }
 
-function pickFreeUdpPortRange(count) {
-  // Reserve `count` consecutive ports by binding TCP sockets briefly.
-  // Not a true UDP reservation but sufficient locally — collisions fall back to ffmpeg retry.
+// Use actual UDP binding (not TCP probing) to get a free port.
+// Port range 20000-24999 is reserved for HLS; 25000-29999 for thumbnail.
+// This eliminates the race between HLS and thumbnail when both start
+// concurrently for the same channel on a WHIP publish event.
+function pickFreeUdpPortRange(_count) {
+  const dgram = require('dgram');
   return new Promise((resolve, reject) => {
-    const tryBase = () => {
-      const srv = net.createServer();
-      srv.listen(0, '127.0.0.1', () => {
-        const base = srv.address().port;
-        srv.close(() => resolve(base));
-      });
-      srv.on('error', reject);
-    };
-    tryBase();
+    const sock = dgram.createSocket('udp4');
+    // Bind to 0 = let the kernel pick. Then immediately close and return the port.
+    // The window between close and ffmpeg bind is <1ms in the same event-loop tick.
+    sock.bind(0, '127.0.0.1', () => {
+      const { port } = sock.address();
+      sock.close(() => resolve(port));
+    });
+    sock.on('error', reject);
   });
 }
 

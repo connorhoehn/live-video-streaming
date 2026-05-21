@@ -89,7 +89,9 @@ class Application {
       // distributed-core cluster settings
       clusterPort,
       redisUrl: process.env.REDIS_URL || clusterConfig.redisUrl || 'redis://localhost:6377',
-      seedNodes: process.env.SEED_NODES
+      // SEED_NODES=''  → empty list (single-node dev mode)
+      // SEED_NODES unset → fall back to config.json seedNodes (multi-node)
+      seedNodes: process.env.SEED_NODES !== undefined
         ? process.env.SEED_NODES.split(',').filter(Boolean)
         : (clusterConfig.seedNodes || []),
       failureDetection: clusterConfig.failureDetection || {},
@@ -867,6 +869,13 @@ class Application {
     let _prevWorkerCpuTs = null;
     setInterval(() => {
       try {
+        // Keep MetricsManager aware of current cluster size so it can suppress
+        // scale-down signals when this is the only node.
+        try {
+          const aliveNodes = this.dependencies.clusterAdapter.getAliveNodes?.() ?? [];
+          this.dependencies.metricsManager._clusterSize = Math.max(1, aliveNodes.length);
+        } catch (_) {}
+
         // Compute current metrics (also updates MetricsRegistry gauges via bridge)
         const metrics = this.dependencies.metricsManager.getMetrics();
         const load = metrics.nodeStats.load;

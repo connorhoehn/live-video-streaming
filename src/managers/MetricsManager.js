@@ -19,6 +19,7 @@ class MetricsManager {
     this.scalingCooldown = 60000;
     this.lastScalingEvent = 0;
     this.webhooks = [];
+    this._clusterSize = 1; // updated by startMetricsPublishing; suppresses scale-down on solo node
     this.metrics = {
       nodeStats: {
         load: 0,
@@ -127,6 +128,11 @@ class MetricsManager {
         timestamp,
       });
     } else if (currentState === 'scale-down') {
+      // Never suggest scale-down when this is the only node in the cluster.
+      if (this._clusterSize <= 1) {
+        this.lastAlertState = currentState;
+        return;
+      }
       if (now - this.lastScalingEvent < this.scalingCooldown) {
         return;
       }

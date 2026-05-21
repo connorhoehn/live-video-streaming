@@ -8,20 +8,26 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
-const net = require('net');
 const log = require('../log').child({ subsystem: 'thumbnails' });
 
-const FFMPEG_BIN = process.env.FFMPEG_BIN || '/usr/local/bin/ffmpeg';
+// Accept common install locations; override with FFMPEG_BIN env var.
+const FFMPEG_BIN = process.env.FFMPEG_BIN
+  || ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg']
+      .find(p => { try { require('fs').accessSync(p, require('fs').constants.X_OK); return true; } catch { return false; } })
+  || '/usr/local/bin/ffmpeg'; // fallback — will emit error if missing
 const WEBHOOK_MIN_INTERVAL_MS = 10000;
 
+// Use actual UDP binding to probe a free port — avoids the TCP/UDP port-space
+// race where HLS and thumbnail both TCP-probe the same port simultaneously.
 function pickFreeUdpPort() {
+  const dgram = require('dgram');
   return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const port = srv.address().port;
-      srv.close(() => resolve(port));
+    const sock = dgram.createSocket('udp4');
+    sock.bind(0, '127.0.0.1', () => {
+      const { port } = sock.address();
+      sock.close(() => resolve(port));
     });
-    srv.on('error', reject);
+    sock.on('error', reject);
   });
 }
 
@@ -160,6 +166,15 @@ class ThumbnailManager {
           '-y', outPath
         ];
         const ffmpegProc = spawn(FFMPEG_BIN, ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+        ffmpegProc.on('error', (err) => {
+          // ENOENT = ffmpeg not installed; other errors = transient issue.
+          // Either way, log + clean up gracefully — never crash the server.
+          log.warn({ arn, err: err.message, bin: FFMPEG_BIN },
+            err.code === 'ENOENT'
+              ? 'ffmpeg not found — thumbnails unavailable (install ffmpeg or set FFMPEG_BIN)'
+              : 'ffmpeg process error — thumbnail session ending');
+          this._cleanup(arn).catch(() => {});
+        });
         ffmpegProc.stderr.on('data', d => {
           const s = d.toString().trim();
           if (s) log.debug({ arn, output: s.split('\n').pop() }, 'ffmpeg output');
