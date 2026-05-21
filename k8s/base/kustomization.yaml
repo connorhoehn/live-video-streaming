@@ -11,7 +11,6 @@ namespace: live-streaming
 resources:
   - namespace.yaml
   - redis.yaml
-  - coordinator.yaml
   - dtls-cert.yaml
   - coturn.yaml
   - sfu.yaml

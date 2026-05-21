@@ -9,7 +9,7 @@
 #
 # This overlay turns the base into a *fully distributed dev cluster*:
 #   - 3 SFU replicas so Raft / mesh fan-out / cross-pod media all exercise.
-#   - dcore mode on by default (USE_DISTRIBUTED_CORE + COORDINATION_OWNERSHIP
+#   - dcore mode on by default (COORDINATION_OWNERSHIP
 #     + USE_DCORE_PEER_MESSAGING), so local matches what production runs.
 #   - SEED_NODES uses the headless StatefulSet DNS so cross-pod gossip
 #     converges without manual configuration.
@@ -34,12 +34,7 @@
   path: /spec/replicas
   value: 3
 
-# ── Dcore activation env (matches k8s/overlays/dcore/sfu-dcore-env-patch.yaml) ──
-- op: add
-  path: /spec/template/spec/containers/0/env/-
-  value:
-    name: USE_DISTRIBUTED_CORE
-    value: "true"
+# ── Dcore activation env ────────────────────────────────────────────────────
 - op: add
   path: /spec/template/spec/containers/0/env/-
   value:

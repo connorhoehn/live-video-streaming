@@ -88,8 +88,6 @@ spec:
               value: "3001"
             - name: REDIS_URL
               value: redis://redis.partition-test.svc.cluster.local:6377
-            - name: USE_DISTRIBUTED_CORE
-              value: "true"
             - name: COORDINATION_OWNERSHIP
               value: "on"
             - name: SEED_NODES
