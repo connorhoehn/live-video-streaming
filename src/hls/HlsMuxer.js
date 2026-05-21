@@ -260,6 +260,9 @@ class HlsMuxer {
     // the producer goes away. K11 fix 2026-05-13.
     this._wantedChannels = new Set();
     this._tickTimer = null;
+    // arn -> timestamp of last failed ensureChannel attempt. Prevents retry
+    // storms where each 503 on playlist.m3u8 immediately triggers a new start.
+    this._failedAt = new Map();
     try { fs.mkdirSync(this.outputDir, { recursive: true }); } catch (_) {}
   }
 
@@ -277,6 +280,15 @@ class HlsMuxer {
   }
 
   async ensureChannel(arn) {
+    // Cooldown: if the last start attempt failed within 3s, reject immediately
+    // to avoid a retry storm where each playlist.m3u8 poll triggers a new attempt.
+    const lastFailed = this._failedAt.get(arn);
+    if (lastFailed && (Date.now() - lastFailed) < 3000) {
+      const err = new Error('HLS session start on cooldown — too many failed attempts');
+      err.code = 'HLS_COOLDOWN';
+      throw err;
+    }
+
     if (this.isRunning(arn)) {
       const s = this.sessions.get(arn);
       const consumerStates = s.consumers.map(c => ({
@@ -548,6 +560,8 @@ class HlsMuxer {
           dir, transports, consumers, ffmpegProc, startedAt: new Date(),
           sdpPath, videoPort, audioPort, abr, id3Injector,
         });
+        // Session started successfully — clear any previous failure timestamp.
+        this._failedAt.delete(arn);
         log.info({ arn, dir, hasVideo: !!videoConsumer, hasAudio: !!audioConsumer, llhls: lowLatency, abr, id3: id3Injector ? 'on' : 'off' }, 'HLS started');
         return dir;
       } catch (err) {
@@ -559,6 +573,12 @@ class HlsMuxer {
         for (const t of transports) {
           try { this.transportManager.transports.delete(t.id); } catch (_) {}
           try { t.close(); } catch (_) {}
+        }
+        // Record failure timestamp so ensureChannel is gated for 3s.
+        // Skip cooldown for NO_PRODUCERS — that's expected while waiting for
+        // a publisher; the tickLoop already debounces those retries.
+        if (err.code !== 'NO_PRODUCERS') {
+          this._failedAt.set(arn, Date.now());
         }
         throw err;
       }

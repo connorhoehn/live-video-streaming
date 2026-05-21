@@ -678,12 +678,17 @@ class Application {
       // every 30s and the pass-evaluated event is the heartbeat.
       const rp = this.dependencies.rebalancePolicy;
       rp.on('rebalance:evaluated', (e) => {
+        // Suppress pass-complete heartbeat on single-node clusters — it's noise.
+        if ((this.dependencies.metricsManager._clusterSize || 1) <= 1) return;
         log.info({ ...e }, 'rebalance pass complete');
       });
       rp.on('rebalance:transferred', (e) => {
         log.info({ ...e }, 'channel ownership transferred for load-balancing');
       });
       rp.on('rebalance:skipped', (e) => {
+        // Suppress skipped events entirely on single-node clusters — no peers
+        // means peer-load-unavailable fires every pass and is pure noise.
+        if ((this.dependencies.metricsManager._clusterSize || 1) <= 1) return;
         // Below-threshold is the normal idle-cluster case; log at debug.
         // Other reasons (peer-load-unavailable, ideal-not-alive, etc.) are
         // operationally interesting.

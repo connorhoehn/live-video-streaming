@@ -113,6 +113,11 @@ const playlist = (deps) => async (req, res) => {
       if (err.code === 'NO_PRODUCERS') {
         return res.status(503).type('text/plain').send('no active producers in channel');
       }
+      if (err.code === 'HLS_COOLDOWN') {
+        // Previous session start failed too recently — suppress the error log
+        // to avoid noise from the retry storm and let the client back off.
+        return res.status(503).type('text/plain').send('HLS session starting, please retry');
+      }
       throw err;
     }
 

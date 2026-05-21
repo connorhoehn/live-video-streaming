@@ -34,7 +34,7 @@ module.exports = (dependencies) => async (req, res) => {
       }
     }
 
-    log.info({ count: allProducers.length, nodeId }, 'found local producers');
+    log.debug({ count: allProducers.length, nodeId }, 'found local producers');
 
     res.status(200).json(allProducers);
   } catch (error) {
