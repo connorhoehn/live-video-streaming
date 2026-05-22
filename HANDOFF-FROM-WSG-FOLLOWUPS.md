@@ -6,6 +6,29 @@
 
 ---
 
+## SHIPPED 2026-05-21 — Path B alias layer + Cognito JWT auth
+
+**Commit:** `feat(api): add /api/sessions alias layer + Cognito JWT auth for gateway VNL→LVS migration`
+
+### New files
+- `src/api/sessions/index.js` — three routes mapping the VNL session contract onto channelStore:
+  - `POST /api/sessions` → `channelStore.create` → `{ sessionId, channelArn, createdAt, joinUrl, viewerUrl, hostToken }`
+  - `POST /api/sessions/:id/join` → `signParticipantToken` → `{ token, websocketUrl, expiresAt, participantId, role, displayName }`
+  - `POST /api/sessions/:id/end` → `channelStore.delete` → `{ sessionId, endedAt, durationMs }` (idempotent)
+- `src/middleware/cognito-auth.js` — RS256/JWKS Cognito JWT validator via `jose`; `LVS_AUTH_BYPASS=true` bypass (non-prod only)
+- `.env.example` — env template documenting all Cognito vars
+- `test/api/sessions/sessions.test.js` — 16 unit tests (all green)
+
+### Mount
+`src/handlers/api/index.js` — added `router.use('/sessions', cognitoAuth, sessionsRouter(dependencies))`
+
+### Gateway cutover
+Set `VNL_API_URL` to this service's base URL. Gateway's `social-api` hits `/api/sessions`, `/api/sessions/:id/join`, `/api/sessions/:id/end` — no social-api changes needed. Auth: `COGNITO_USER_POOL_ID` + `COGNITO_REGION` + optional `COGNITO_CLIENT_ID`. Dev: set `LVS_AUTH_BYPASS=true` + `NODE_ENV!=production`.
+
+### Items 2 and 4 from this list are now CLOSED by this work.
+
+---
+
 ## 1. Transport decision: Path A vs Path B
 
 The handoff branches on whether we're IVS-compatible. We are **not** — this is a mediasoup SFU. So Path B (non-IVS) is forced, and the FE will have to change. Confirm:

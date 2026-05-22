@@ -73,6 +73,11 @@ const channelsRouter = require('../../api/channels/index');
 const eventSubscriptionsRouter = require('../../api/event-subscriptions');
 const callsRouter = require('../../api/calls/index');
 
+// Sessions alias layer — Path B VNL→LVS gateway cutover.
+// Cognito JWT auth is applied at the router level.
+const sessionsRouter = require('../../api/sessions/index');
+const cognitoAuth = require('../../middleware/cognito-auth');
+
 module.exports = (dependencies) => {
   // Mount signaling API routes
   router.use('/signaling', signalingApi(dependencies));
@@ -147,6 +152,11 @@ module.exports = (dependencies) => {
 
   // Voice calling API
   router.use('/calls', callsRouter(dependencies));
+
+  // Sessions alias layer — Path B VNL→LVS gateway cutover.
+  // Cognito JWT is validated on every request; LVS_AUTH_BYPASS=true bypasses
+  // validation in non-production environments for local development.
+  router.use('/sessions', cognitoAuth, sessionsRouter(dependencies));
 
   // Router RTP capabilities
   router.get('/router-rtp-capabilities', (req, res) => {
