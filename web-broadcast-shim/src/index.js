@@ -16,6 +16,7 @@
 // ----------------------------------------------------------------------------
 
 export const StageEvents = Object.freeze({
+  STAGE_PARTICIPANT_JOINED: 'stageParticipantJoined',
   STAGE_PARTICIPANT_PUBLISHED: 'stageParticipantPublished',
   STAGE_PARTICIPANT_UNPUBLISHED: 'stageParticipantUnpublished',
   STAGE_PARTICIPANT_LEFT: 'stageParticipantLeft',
@@ -94,6 +95,10 @@ export class LocalStageStream {
     this._track = mediaStreamTrack;
     this._config = config || {};
     this._muted = !mediaStreamTrack.enabled ? true : false;
+    // AWS exposes the wrapped track as a public `mediaStreamTrack` property.
+    // Consumers (VNL useHangout, ui-components useHangoutEmbed) read it
+    // directly without calling getMediaStreamTrack(). Mirror that surface.
+    this.mediaStreamTrack = mediaStreamTrack;
   }
 
   getMediaStreamTrack() {
@@ -217,10 +222,19 @@ export class Stage extends Emitter {
 
   /**
    * Join the stage. `endpoint` is the base URL of your local cluster
-   * (e.g. https://your-cluster.local).
+   * (e.g. https://your-cluster.local). If omitted, defaults to
+   * `window.location.origin` so AWS-compatible call sites that invoke
+   * `await stage.join()` with no args work unchanged.
    */
-  async join({ endpoint } = {}) {
-    if (!endpoint) throw new Error('Stage.join requires { endpoint }');
+  async join(opts) {
+    let endpoint = opts && opts.endpoint;
+    if (!endpoint) {
+      if (typeof window !== 'undefined' && window.location && window.location.origin) {
+        endpoint = window.location.origin;
+      } else {
+        throw new Error('Stage.join requires { endpoint } (or a window.location.origin to default to)');
+      }
+    }
     if (
       this._connectionState === StageConnectionState.CONNECTED
       || this._connectionState === StageConnectionState.CONNECTING
@@ -230,7 +244,13 @@ export class Stage extends Emitter {
 
     this._endpoint = endpoint;
     this._httpBase = normalizeHttp(endpoint);
-    this._wsUrl = httpToWs(this._httpBase) + '/ws';
+    // Channel-scoped WS endpoint: /api/channels/:arn/ws
+    // Falls back to /ws (legacy) when no ARN claim is available, but the
+    // real LVS server only mounts /api/channels/:arn/ws.
+    const arnForUrl = this._channelArn();
+    this._wsUrl = arnForUrl
+      ? `${httpToWs(this._httpBase)}/api/channels/${encodeURIComponent(arnForUrl)}/ws`
+      : httpToWs(this._httpBase) + '/ws';
 
     this._setConnectionState(StageConnectionState.CONNECTING);
 
@@ -520,7 +540,13 @@ export class Stage extends Emitter {
       case 'participant.published': {
         const info = normalizeParticipant(msg);
         if (!info || info.id === this._localParticipant.id) return;
+        const isNew = !this._participants.has(info.id);
         this._participants.set(info.id, info);
+        // STAGE_PARTICIPANT_JOINED fires once per participant lifecycle —
+        // VNL/ui-components use it to seed the participant list. PUBLISHED
+        // can fire repeatedly as producers cycle (camera ↔ screen share);
+        // gate JOINED on first sight.
+        if (isNew) this._emit(StageEvents.STAGE_PARTICIPANT_JOINED, info);
         this._emit(StageEvents.STAGE_PARTICIPANT_PUBLISHED, info);
         // Auto-subscribe based on strategy.
         const sub = this._shouldSubscribeTo(info);
@@ -684,7 +710,84 @@ export class Stage extends Emitter {
   }
 
   _buildUrl(path) {
+    // Channel-scoped paths: /api/channels/:arn/whip, .../whep, etc.
+    // Falls back to root-prefixed path when no ARN is present (legacy/test).
+    const arn = this._channelArn();
+    if (arn && (path === '/whip' || path === '/whep')) {
+      return `${this._httpBase}/api/channels/${encodeURIComponent(arn)}${path}`;
+    }
     return this._httpBase + path;
+  }
+
+  /**
+   * The channel/stage ARN, extracted from the JWT claims. WHIP/WHEP/WS
+   * paths are scoped to this. Returns null when not derivable.
+   */
+  _channelArn() {
+    return this._localParticipant.arn
+      || this._tokenClaims.channelArn
+      || this._tokenClaims.stageArn
+      || this._tokenClaims.arn
+      || null;
+  }
+
+  /**
+   * AWS-compat: re-evaluate `stageStreamsToPublish` and update the published
+   * tracks accordingly. Consumers call this after swapping camera ↔ screen
+   * share so the publisher PC starts sending the new track.
+   *
+   * Strategy: replace each existing sender's track in-place when kind
+   * matches; add a new track when a kind appears that wasn't there; close
+   * senders whose kind disappears.
+   */
+  refreshStrategy() {
+    if (!this._publisherPc) {
+      // Not publishing yet — nothing to refresh. The current published
+      // stream will be picked up the next time publish() runs.
+      return;
+    }
+    const streams = this._collectLocalStreams();
+    const desiredTracks = streams
+      .map((s) => (s && typeof s.getMediaStreamTrack === 'function')
+        ? s.getMediaStreamTrack()
+        : (s && s.mediaStreamTrack) || null)
+      .filter(Boolean);
+
+    const pc = this._publisherPc;
+    const senders = pc.getSenders ? pc.getSenders() : [];
+
+    // Replace tracks by kind; collect kinds we've matched so unmatched
+    // desired tracks can be added below.
+    const matched = new Set();
+    for (const sender of senders) {
+      const sTrack = sender.track;
+      const sKind = sTrack && sTrack.kind;
+      if (!sKind) continue;
+      // Find first desired track of same kind we haven't matched yet.
+      const next = desiredTracks.find((t) => t.kind === sKind && !matched.has(t));
+      if (next) {
+        matched.add(next);
+        if (next !== sTrack) {
+          try { sender.replaceTrack(next); } catch (_e) { /* */ }
+        }
+      } else {
+        // No desired track of this kind — drop the sender.
+        try { sender.replaceTrack(null); } catch (_e) { /* */ }
+      }
+    }
+
+    // Add tracks for kinds that didn't have a matching sender.
+    for (const track of desiredTracks) {
+      if (matched.has(track)) continue;
+      // Build/refresh the canonical localStream so addTrack stays consistent.
+      if (!this._localStream) this._localStream = new MediaStream();
+      try {
+        if (!this._localStream.getTracks().includes(track)) {
+          this._localStream.addTrack(track);
+        }
+        pc.addTrack(track, this._localStream);
+      } catch (_e) { /* swallow — best-effort */ }
+    }
   }
 
   _shouldPublishLocal() {
@@ -777,16 +880,96 @@ function normalizeParticipant(msg) {
 }
 
 // ----------------------------------------------------------------------------
-// Default export — convenience for `import shim from ...` usage.
+// BroadcastClient — IVS Studio-style RTMP ingest (NOT IMPLEMENTED).
+//
+// The AWS `IVSBroadcastClient.create({ streamConfig, ingestEndpoint })` API is
+// fundamentally different from Stage/WHIP: it encodes to FLV and pushes
+// over RTMP/RTMPS to an AWS-IVS channel endpoint. There is no browser-side
+// RTMP and the LVS publish path is WHIP, so a faithful translation requires
+// a transcode layer we don't have.
+//
+// We expose the shape so that module-level imports + tree-shaking work
+// (e.g. ui-components includes a video chunk that statically imports the
+// default export), but every operation throws so misuse is loud rather than
+// silently dropping bytes.
 // ----------------------------------------------------------------------------
 
-export default {
-  Stage,
-  LocalStageStream,
-  StageEvents,
-  StageConnectionState,
-  SubscribeType,
-  StageParticipantPublishState,
-  StageParticipantSubscribeState,
-  decodeJwt,
-};
+export const STANDARD_LANDSCAPE = Object.freeze({
+  maxResolution: { width: 1280, height: 720 },
+  maxFramerate: 30,
+  maxBitrate: 3500000,
+  // Marker so callers can detect they got the shim version.
+  __shim: true,
+});
+
+export const STANDARD_PORTRAIT = Object.freeze({
+  maxResolution: { width: 720, height: 1280 },
+  maxFramerate: 30,
+  maxBitrate: 3500000,
+  __shim: true,
+});
+
+export const BASIC_LANDSCAPE = Object.freeze({
+  maxResolution: { width: 852, height: 480 },
+  maxFramerate: 30,
+  maxBitrate: 1500000,
+  __shim: true,
+});
+
+class _NotImplementedBroadcastClient {
+  constructor(_config) {
+    // eslint-disable-next-line no-console
+    console.warn(
+      '[local-ivs] IVSBroadcastClient is NOT implemented in @local-ivs/web-broadcast. '
+      + 'Use the Stage API (publish/subscribe via WHIP/WHEP) instead. '
+      + 'See README.md "API coverage matrix" for details.'
+    );
+  }
+  attachPreview() { throw new Error('IVSBroadcastClient.attachPreview is NOT implemented in shim — use Stage'); }
+  detachPreview() { throw new Error('IVSBroadcastClient.detachPreview is NOT implemented in shim — use Stage'); }
+  addVideoInputDevice() { throw new Error('IVSBroadcastClient.addVideoInputDevice is NOT implemented — use LocalStageStream(track) + Stage.publish'); }
+  removeVideoInputDevice() { throw new Error('IVSBroadcastClient.removeVideoInputDevice is NOT implemented — use Stage.refreshStrategy'); }
+  addAudioInputDevice() { throw new Error('IVSBroadcastClient.addAudioInputDevice is NOT implemented — use LocalStageStream(track) + Stage.publish'); }
+  removeAudioInputDevice() { throw new Error('IVSBroadcastClient.removeAudioInputDevice is NOT implemented'); }
+  startBroadcast() { throw new Error('IVSBroadcastClient.startBroadcast (RTMP ingest) is NOT implemented in shim — LVS uses WHIP via Stage.publish'); }
+  stopBroadcast() { /* best-effort no-op so cleanup paths don't throw */ }
+  getAudioContext() { throw new Error('IVSBroadcastClient.getAudioContext is NOT implemented'); }
+}
+
+export const IVSBroadcastClient = Object.freeze({
+  create(config) {
+    return new _NotImplementedBroadcastClient(config);
+  },
+  STANDARD_LANDSCAPE,
+  STANDARD_PORTRAIT,
+  BASIC_LANDSCAPE,
+});
+
+// ----------------------------------------------------------------------------
+// Default export — convenience for `import shim from ...` usage.
+//
+// AWS's `amazon-ivs-web-broadcast` ships IVSBroadcastClient as the default
+// export. Preserve that shape so VNL-style `import IVSBroadcastClient, { STANDARD_LANDSCAPE }`
+// resolves the default to the BroadcastClient factory and named imports to
+// the surrounding utilities. Add Stage helpers as static properties for
+// `import shim from ...; shim.Stage` consumers.
+// ----------------------------------------------------------------------------
+
+const _defaultExport = Object.assign(
+  function _defaultExportThrows() {
+    throw new Error('Call IVSBroadcastClient.create(...) — the default export is not directly invokable.');
+  },
+  IVSBroadcastClient,
+  {
+    Stage,
+    LocalStageStream,
+    StageEvents,
+    StageConnectionState,
+    SubscribeType,
+    StageParticipantPublishState,
+    StageParticipantSubscribeState,
+    decodeJwt,
+  }
+);
+
+export default _defaultExport;

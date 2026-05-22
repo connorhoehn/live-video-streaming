@@ -1,14 +1,26 @@
 {
   "name": "@local-ivs/web-broadcast",
   "version": "0.1.0",
-  "description": "Browser-side SDK that mimics @amazon-ivs/web-broadcast for the local IVS-compatible cluster.",
+  "private": true,
+  "description": "Browser-side drop-in shim that mimics @amazon-ivs/web-broadcast against a self-hosted LVS cluster (WHIP/WHEP).",
   "type": "module",
-  "exports": "./src/index.js",
   "main": "./src/index.js",
   "module": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.js",
+      "default": "./src/index.js"
+    }
+  },
   "files": [
     "src",
     "README.md"
   ],
+  "scripts": {
+    "build": "node -e \"console.log('no build step — ships as pure ESM source')\"",
+    "test": "node test/stage-lifecycle.test.js"
+  },
   "license": "MIT"
 }

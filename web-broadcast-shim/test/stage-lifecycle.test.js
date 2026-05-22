@@ -83,6 +83,16 @@ global.fetch = async () => {
   };
 };
 
+// Minimal MediaStream stub so subscriber/refreshStrategy code paths don't
+// ReferenceError when triggered by tests that simulate WS frames.
+global.MediaStream = class MockMediaStream {
+  constructor(tracks = []) { this._tracks = [...tracks]; }
+  addTrack(t) { if (!this._tracks.includes(t)) this._tracks.push(t); }
+  getTracks() { return this._tracks.slice(); }
+  getVideoTracks() { return this._tracks.filter((t) => t && t.kind === 'video'); }
+  getAudioTracks() { return this._tracks.filter((t) => t && t.kind === 'audio'); }
+};
+
 async function runTest(name, fn) {
   try {
     await fn();
@@ -103,7 +113,12 @@ async function main() {
     StageConnectionState,
     StageParticipantPublishState,
     StageParticipantSubscribeState,
+    StageEvents,
+    SubscribeType,
+    IVSBroadcastClient,
+    STANDARD_LANDSCAPE,
     decodeJwt,
+    default: defaultExport,
   } = mod;
 
   console.log('\n=== web-broadcast-shim Stage lifecycle (hub#353) ===');
@@ -319,6 +334,175 @@ async function main() {
     await stage.unpublish(); // should not throw
 
     assert.strictEqual(stage._publishState, StageParticipantPublishState.NOT_PUBLISHED);
+  })) pass++; else fail++;
+
+  // ── AWS surface parity (added for ui-components / VNL consumers) ─────────
+
+  if (await runTest('LocalStageStream: mediaStreamTrack property mirrors getMediaStreamTrack()', () => {
+    const t = { enabled: true, kind: 'video' };
+    const lss = new LocalStageStream(t);
+    // VNL/ui-components read .mediaStreamTrack directly; AWS exposes it.
+    assert.strictEqual(lss.mediaStreamTrack, t);
+    assert.strictEqual(lss.getMediaStreamTrack(), t);
+  })) pass++; else fail++;
+
+  if (await runTest('StageEvents: includes STAGE_PARTICIPANT_JOINED', () => {
+    assert.strictEqual(StageEvents.STAGE_PARTICIPANT_JOINED, 'stageParticipantJoined');
+  })) pass++; else fail++;
+
+  if (await runTest('Stage: STAGE_PARTICIPANT_JOINED fires on first producer.added', () => {
+    // Opt out of auto-subscribe so the WS handler path doesn't try to build
+    // an RTCPeerConnection / MediaStream that we don't care about here.
+    const stage = new Stage('fake-token', {
+      shouldSubscribeToParticipant: () => SubscribeType.NONE,
+    });
+    stage._connectionState = StageConnectionState.CONNECTED;
+    const joined = [];
+    const published = [];
+    stage.on(StageEvents.STAGE_PARTICIPANT_JOINED, (p) => joined.push(p.id));
+    stage.on(StageEvents.STAGE_PARTICIPANT_PUBLISHED, (p) => published.push(p.id));
+
+    // Simulate two producer.added frames for the same participant (e.g. camera then screen).
+    stage._handleWsMessage({ type: 'producer.added', participantId: 'remote-1', kind: 'video' });
+    stage._handleWsMessage({ type: 'producer.added', participantId: 'remote-1', kind: 'audio' });
+
+    assert.deepStrictEqual(joined, ['remote-1'], 'JOINED fires once per participant');
+    assert.deepStrictEqual(published, ['remote-1', 'remote-1'], 'PUBLISHED fires per producer');
+  })) pass++; else fail++;
+
+  if (await runTest('Stage: refreshStrategy is a no-op when not publishing', () => {
+    const stage = new Stage('fake-token', {
+      stageStreamsToPublish: () => [],
+      shouldPublishParticipant: () => true,
+      shouldSubscribeToParticipant: () => SubscribeType.AUDIO_VIDEO,
+    });
+    // Should not throw when _publisherPc is null.
+    stage.refreshStrategy();
+  })) pass++; else fail++;
+
+  if (await runTest('Stage: refreshStrategy replaces sender tracks by kind', () => {
+    const replaced = [];
+    // Shared instance — same object identity means refreshStrategy should skip.
+    const existingAudioTrack = { kind: 'audio', _id: 'existing-audio', enabled: true };
+    const fakeVideoSender = {
+      track: { kind: 'video', _id: 'old-video' },
+      replaceTrack(t) { replaced.push({ kind: 'video', next: t && t._id }); return Promise.resolve(); },
+    };
+    const fakeAudioSender = {
+      track: existingAudioTrack,
+      replaceTrack(t) { replaced.push({ kind: 'audio', next: t && t._id }); return Promise.resolve(); },
+    };
+    const fakePc = {
+      getSenders: () => [fakeVideoSender, fakeAudioSender],
+      addTrack() { throw new Error('should not addTrack when replacement covers all kinds'); },
+    };
+
+    const newVideoTrack = { kind: 'video', _id: 'new-video', enabled: true };
+    const stage = new Stage('fake-token', {
+      stageStreamsToPublish: () => [
+        new LocalStageStream(newVideoTrack),
+        new LocalStageStream(existingAudioTrack), // same object → no replace
+      ],
+      shouldPublishParticipant: () => true,
+      shouldSubscribeToParticipant: () => SubscribeType.NONE,
+    });
+    stage._publisherPc = fakePc;
+
+    stage.refreshStrategy();
+
+    // Video sender got replaced (different track object); audio sender shares
+    // the same track instance — refreshStrategy must skip the no-op replace.
+    const videoCall = replaced.find((c) => c.kind === 'video');
+    assert.strictEqual(videoCall && videoCall.next, 'new-video', 'video track replaced');
+    const audioCall = replaced.find((c) => c.kind === 'audio');
+    assert.strictEqual(audioCall, undefined, 'audio sender unchanged — no replaceTrack');
+  })) pass++; else fail++;
+
+  if (await runTest('Stage: join() with no endpoint + no window throws clear error', async () => {
+    const stage = new Stage('fake-token', {});
+    let threw = false;
+    try {
+      await stage.join();
+    } catch (err) {
+      threw = true;
+      assert.ok(/endpoint|window\.location/.test(err.message), 'error mentions endpoint or window.location');
+    }
+    assert.strictEqual(threw, true, 'should throw when no endpoint and no window');
+  })) pass++; else fail++;
+
+  if (await runTest('Stage: join() defaults endpoint to window.location.origin', async () => {
+    // Install a fake window for this test only.
+    const prevWindow = global.window;
+    global.window = { location: { origin: 'https://lvs.example.com' } };
+    try {
+      const stage = new Stage('fake-token', {});
+      await stage.join();
+      assert.strictEqual(stage._endpoint, 'https://lvs.example.com');
+      assert.strictEqual(stage._connectionState, StageConnectionState.CONNECTED);
+      await stage.leave();
+    } finally {
+      if (prevWindow === undefined) delete global.window;
+      else global.window = prevWindow;
+    }
+  })) pass++; else fail++;
+
+  if (await runTest('Stage: WS URL is channel-scoped when JWT has arn claim', async () => {
+    // Build a JWT with an `arn` claim so _channelArn() resolves.
+    const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+    const payload = Buffer.from(JSON.stringify({ arn: 'arn:lvs:channel:abc-123', participantId: 'p-1' })).toString('base64url');
+    const token = `${header}.${payload}.sig`;
+
+    const prevWindow = global.window;
+    global.window = { location: { origin: 'https://lvs.example.com' } };
+    try {
+      const stage = new Stage(token, {});
+      await stage.join();
+      assert.ok(stage._wsUrl.startsWith('wss://lvs.example.com/api/channels/'), `expected /api/channels/ prefix, got ${stage._wsUrl}`);
+      assert.ok(stage._wsUrl.endsWith('/ws'), `expected /ws suffix, got ${stage._wsUrl}`);
+      assert.ok(stage._wsUrl.includes(encodeURIComponent('arn:lvs:channel:abc-123')), 'arn should be URL-encoded in ws path');
+
+      // WHIP URL should also be channel-scoped.
+      const whipUrl = stage._buildUrl('/whip');
+      assert.ok(whipUrl.includes('/api/channels/'), `whip URL should include /api/channels/, got ${whipUrl}`);
+      assert.ok(whipUrl.endsWith('/whip'), `whip URL should end in /whip, got ${whipUrl}`);
+
+      await stage.leave();
+    } finally {
+      if (prevWindow === undefined) delete global.window;
+      else global.window = prevWindow;
+    }
+  })) pass++; else fail++;
+
+  // ── IVSBroadcastClient (RTMP stub) ───────────────────────────────────────
+
+  if (await runTest('IVSBroadcastClient.create returns a stub that throws on startBroadcast', () => {
+    const client = IVSBroadcastClient.create({
+      streamConfig: STANDARD_LANDSCAPE,
+      ingestEndpoint: 'rtmps://ingest.example.com',
+    });
+    let threw = false;
+    try { client.startBroadcast('stream-key'); }
+    catch (err) {
+      threw = true;
+      assert.ok(/NOT implemented|WHIP/.test(err.message), 'error should explain shim limitation');
+    }
+    assert.strictEqual(threw, true, 'startBroadcast should throw');
+    // stopBroadcast is a deliberate no-op so cleanup paths don't crash.
+    client.stopBroadcast();
+  })) pass++; else fail++;
+
+  if (await runTest('STANDARD_LANDSCAPE is a usable preset shape', () => {
+    assert.ok(STANDARD_LANDSCAPE.maxResolution, 'has maxResolution');
+    assert.strictEqual(STANDARD_LANDSCAPE.maxResolution.width, 1280);
+    assert.strictEqual(STANDARD_LANDSCAPE.__shim, true, 'marked as shim-provided');
+  })) pass++; else fail++;
+
+  if (await runTest('default export exposes IVSBroadcastClient + Stage helpers', () => {
+    // Mirrors AWS: `import IVSBroadcastClient, { Stage } from '...'`.
+    assert.strictEqual(typeof defaultExport.create, 'function', 'default has .create');
+    assert.strictEqual(defaultExport.STANDARD_LANDSCAPE, STANDARD_LANDSCAPE);
+    assert.strictEqual(defaultExport.Stage, Stage);
+    assert.strictEqual(defaultExport.LocalStageStream, LocalStageStream);
   })) pass++; else fail++;
 
   console.log(`\n${pass}/${pass + fail} passed`);
