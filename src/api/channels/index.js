@@ -273,6 +273,12 @@ module.exports = (deps) => {
     /^\/[^\/]+\/thumbnail-config$/,      // PUT thumbnail config
     /^\/[^\/]+\/taps$/,                  // POST/GET taps
     /^\/[^\/]+\/taps\/[^\/]+$/,          // DELETE tap
+    // DVR playback: the synthesized playlist + segments must be served
+    // by the pod that actually wrote the local recording files. Without
+    // these patterns, a multi-replica deployment serves 404s from the
+    // wrong pod (segments live on the recording pod's local FS / PVC).
+    /^\/[^\/]+\/dvr\/playlist\.m3u8$/,   // GET DVR HLS playlist
+    /^\/[^\/]+\/dvr\/segments\/[^\/]+$/, // GET DVR segment by index
   ];
   r.use(async (req, res, next) => {
     try {

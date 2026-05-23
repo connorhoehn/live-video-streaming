@@ -12,6 +12,10 @@ const { spawn } = require('child_process');
 const net = require('net');
 const { createBackend } = require('../storage');
 const log = require('../log').child({ subsystem: 'recording' });
+// P2 — recording lifecycle metrics. Required side-effect-loaded for
+// Prometheus to expose the counters; helpers are no-ops if prom-client
+// is missing (defensive stub in observability/metrics).
+const metrics = require('../observability/metrics');
 
 // Build a credential-free snapshot of the storage backend config so
 // RecordingGc can reconstruct an equivalent backend at sweep time.
@@ -433,12 +437,21 @@ class RecordingManager {
 
         ffmpegProc.on('exit', (code, sig) => {
           log.info({ arn, code, signal: sig }, 'ffmpeg exited');
+          // P2 — classify exit: normal (0/255), signal (SIGTERM after stop),
+          // crash (anything else). 'crash' drives the alert rule.
+          try { metrics.recordFfmpegExit(code, sig); } catch (_) {}
           if (!session._stopping) {
             this.stopRecording(arn).catch(e => log.error({ arn, err: e.message }, 'cleanup failed'));
           }
         });
 
         this.activeRecordings.set(arn, session);
+        // P2 — count + gauge. Started fires once per session here; gauge
+        // is updated from activeRecordings.size on every start/stop.
+        try {
+          metrics.recordRecordingStarted(cfg.destination || 'local');
+          metrics.setActiveRecordings(this.activeRecordings.size);
+        } catch (_) {}
         log.info({ arn, recordingId, segDir, destination: cfg.destination || 'local' }, 'recording started');
 
         if (this.webhookDispatcher) {
@@ -560,6 +573,8 @@ class RecordingManager {
       if (s._stopping) return null;
       s._stopping = true;
       this.activeRecordings.delete(arn);
+      // P2 — refresh active-recordings gauge after deletion.
+      try { metrics.setActiveRecordings(this.activeRecordings.size); } catch (_) {}
 
     // SIGTERM → ffmpeg flushes the final segment.
     if (s.ffmpegProc && !s.ffmpegProc.killed) {
@@ -629,6 +644,18 @@ class RecordingManager {
 
     await this._persistRecord(arn, record);
 
+    // P2 — completion counter (ok outcome — error path below logs fail
+    // separately) + duration/bytes histograms via existing helper +
+    // refresh the active-recordings gauge.
+    try {
+      metrics.recordRecordingCompleted(record.destination, 'ok');
+      metrics.observeRecording({
+        destination: record.destination,
+        durationSec: record.durationMs / 1000,
+        bytes: record.totalSize,
+      });
+    } catch (_) {}
+
     if (this.webhookDispatcher) {
       this.webhookDispatcher.emit(arn, 'recording.completed', {
         recordingId: record.recordingId,
@@ -636,7 +663,10 @@ class RecordingManager {
         totalSize: record.totalSize,
         durationMs: record.durationMs,
         destination: record.destination
-      }).catch(() => {});
+      }).then(
+        () => { try { metrics.recordWebhookDelivery('recording.completed', 'ok'); } catch (_) {} },
+        () => { try { metrics.recordWebhookDelivery('recording.completed', 'fail'); } catch (_) {} },
+      );
     }
 
     try { fs.unlinkSync(s.sdpPath); } catch (_) {}

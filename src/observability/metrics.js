@@ -278,6 +278,90 @@ function observeRecording({ destination, durationSec, bytes }) {
   }
 }
 
+// P2 — recording lifecycle counters. Distinct from `observeRecording`
+// (which captures byte/duration histograms on completion); these are
+// outcome counters that drive alert rules like "recording success rate
+// < 95%". Bounded labels: destination + outcome.
+const recordingStarted = new promClient.Counter({
+  name: 'sfu_recording_started_total',
+  help: 'Recordings started, labeled by destination',
+  labelNames: ['node_id', 'destination'],
+  registers: [register],
+});
+
+const recordingCompleted = new promClient.Counter({
+  name: 'sfu_recording_completed_total',
+  help: 'Recordings completed, labeled by destination and outcome (ok|fail)',
+  labelNames: ['node_id', 'destination', 'outcome'],
+  registers: [register],
+});
+
+const recordingFfmpegExit = new promClient.Counter({
+  name: 'sfu_recording_ffmpeg_exit_total',
+  help: 'ffmpeg process exits by classification (normal|signal|crash)',
+  labelNames: ['node_id', 'code_class'],
+  registers: [register],
+});
+
+const recordingActive = new promClient.Gauge({
+  name: 'sfu_recording_active',
+  help: 'Number of recordings currently in progress',
+  labelNames: ['node_id'],
+  registers: [register],
+});
+
+const segmentUploadDuration = new promClient.Histogram({
+  name: 'sfu_segment_upload_duration_seconds',
+  help: 'Per-segment storage upload latency',
+  labelNames: ['node_id', 'destination', 'outcome'],
+  buckets: [0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 30],
+  registers: [register],
+});
+
+const webhookDelivery = new promClient.Counter({
+  name: 'sfu_webhook_delivery_total',
+  help: 'Outbound webhook delivery attempts by event and outcome',
+  labelNames: ['node_id', 'event', 'outcome'],
+  registers: [register],
+});
+
+function recordRecordingStarted(destination) {
+  const dest = ['local', 's3', 'gcs', 'azure'].includes(destination) ? destination : 'local';
+  try { recordingStarted.labels(nodeLabel(), dest).inc(); } catch (_) {}
+}
+
+function recordRecordingCompleted(destination, outcome /* 'ok' | 'fail' */) {
+  const dest = ['local', 's3', 'gcs', 'azure'].includes(destination) ? destination : 'local';
+  const out = outcome === 'fail' ? 'fail' : 'ok';
+  try { recordingCompleted.labels(nodeLabel(), dest, out).inc(); } catch (_) {}
+}
+
+function recordFfmpegExit(code, signal) {
+  let cls = 'normal';
+  if (signal) cls = 'signal';
+  else if (typeof code === 'number' && code !== 0 && code !== 255) cls = 'crash';
+  // 255 = ffmpeg SIGTERM acknowledgement — treat as normal stop.
+  try { recordingFfmpegExit.labels(nodeLabel(), cls).inc(); } catch (_) {}
+}
+
+function setActiveRecordings(count) {
+  try { recordingActive.labels(nodeLabel()).set(typeof count === 'number' ? count : 0); } catch (_) {}
+}
+
+function observeSegmentUpload({ destination, durationSec, outcome }) {
+  const dest = ['local', 's3', 'gcs', 'azure'].includes(destination) ? destination : 'local';
+  const out = outcome === 'fail' ? 'fail' : 'ok';
+  if (typeof durationSec === 'number' && isFinite(durationSec) && durationSec >= 0) {
+    try { segmentUploadDuration.labels(nodeLabel(), dest, out).observe(durationSec); } catch (_) {}
+  }
+}
+
+function recordWebhookDelivery(event, outcome) {
+  const evt = typeof event === 'string' && event.length < 64 ? event : 'unknown';
+  const out = outcome === 'fail' ? 'fail' : 'ok';
+  try { webhookDelivery.labels(nodeLabel(), evt, out).inc(); } catch (_) {}
+}
+
 function setActiveTransports({ producer, consumer, pipe, plainRecording }) {
   const n = nodeLabel();
   activeTransports.labels(n, 'producer').set(producer || 0);
@@ -311,5 +395,13 @@ module.exports = {
   observeRecording,
   setActiveTransports,
   setPodTransportCount,
+  // P2 — recording + webhook lifecycle helpers (instrumented from
+  // RecordingManager + webhookDispatcher).
+  recordRecordingStarted,
+  recordRecordingCompleted,
+  recordFfmpegExit,
+  setActiveRecordings,
+  observeSegmentUpload,
+  recordWebhookDelivery,
   nodeLabel
 };
