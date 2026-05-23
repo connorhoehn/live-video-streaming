@@ -79,6 +79,7 @@ const UNIT_TESTS = [
   'hls/id3-segment-injector.test.js',
   'log.test.js',
   'whip-sdp-utils.test.js',
+  'sdp-utils-msid-colon.test.js',
   'api/event-subscriptions.test.js',
   'stream-health-monitor.test.js',
   // Wired hub#2160 — all verified standalone-green 2026-05-06
