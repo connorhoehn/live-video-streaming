@@ -4,6 +4,7 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 // V1: consumes the first available producer of each kind in the channel.
 // Multi-stream consumption = open multiple WHEP sessions (one per producer).
 
+const crypto = require('crypto');
 const sdpTransform = require('sdp-transform');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
@@ -280,11 +281,19 @@ module.exports = (deps) => {
       setTimeout(requestKeyFrames, 3000);
     }
 
+    // WHEP §4.4.1: strong entity-tag identifying the ICE session. Required for
+    // the ICE-restart PATCH handler to validate If-Match preconditions. Stored
+    // on the transport-manager entry so the PATCH side can read it back.
+    const etag = '"' + crypto.randomBytes(8).toString('hex') + '"';
+    const entry = deps.transportManager.transports.get(tInfo.id);
+    if (entry) entry.etag = etag;
+
     log.info({ arn, transportId: tInfo.id, consumerCount: consumers.length }, 'WHEP response sent — 201');
     res.status(201)
       .set('Content-Type', 'application/sdp')
       .set('Location', `/api/channels/${encodeURIComponent(arn)}/whep/${tInfo.id}`)
       .set('X-SFU-Node', process.env.NODE_ID || 'unknown')
+      .set('ETag', etag)
       .send(answerSdp);
   } catch (err) {
     // Admission control: pod is at MAX_TRANSPORTS_PER_POD. Bounce the viewer
