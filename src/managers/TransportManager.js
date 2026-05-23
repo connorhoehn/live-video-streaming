@@ -11,22 +11,24 @@ const ProducerReaper = require('./ProducerReaper');
 // Grace window after ICE goes 'disconnected' before we force-close the transport.
 // Mediasoup's 'disconnected' is recoverable (consecutive STUN check failures); a
 // real browser refresh / network drop will follow with 'closed' or stay stuck.
-// Tightened from 12s → 4s after the "ghost producer" incident: with three
-// concurrent test users a force-quit tab left its producer alive for tens of
-// seconds, during which any new joiner WHEPing the same channel got subscribed
-// to the dead producer and rendered an empty "ghost" tile. 4s is past the
-// typical momentary-jitter window (~1-2s STUN check failures) but well below
-// the "ghost tile is visible to humans" threshold.
-const ICE_DISCONNECT_GRACE_MS = parseInt(process.env.ICE_DISCONNECT_GRACE_MS, 10) || 4000;
+// Tightened from 12s → 4s after the "ghost producer" incident, then walked
+// back to 8s after the 4s window started killing healthy publishers whose STUN
+// consent blipped during normal browser jitter (ffmpeg SIGTERM'd mid-recording
+// at ~73s into the call). 8s is past the typical momentary-jitter window
+// (~1-2s STUN check failures) but still well below the "ghost tile is visible
+// to humans" threshold.
+const ICE_DISCONNECT_GRACE_MS = parseInt(process.env.ICE_DISCONNECT_GRACE_MS, 10) || 8000;
 
 // Mediasoup's ICE consent freshness check: once a transport is connected we
 // expect periodic STUN binding-request/response exchanges. After this many
 // seconds of no response, mediasoup itself transitions the transport to
 // 'disconnected' which feeds into our _attachAutoCleanup grace timer. The
-// shipped default is 30s — way too slow for a tab that was force-killed.
-// 5s matches the chrome WebRTC ICE-consent default and gets us from
-// "tab vanished" → producer.close in under ~10s end-to-end.
-const ICE_CONSENT_TIMEOUT_S = parseInt(process.env.ICE_CONSENT_TIMEOUT_S, 10) || 5;
+// shipped default is 30s — too slow for a tab that was force-killed. 5s was
+// too aggressive and demoted live publishers whose consent traffic blipped
+// during normal network jitter. 12s is a calmer middle ground: still ~3×
+// faster than default, but well past the WiFi-rebind / wake-from-sleep window
+// that previously masqueraded as a dead publisher.
+const ICE_CONSENT_TIMEOUT_S = parseInt(process.env.ICE_CONSENT_TIMEOUT_S, 10) || 12;
 
 // Per-pod admission control. Read once at module load; tests that need to
 // bump the ceiling do so by setting MAX_TRANSPORTS_PER_POD before requiring
