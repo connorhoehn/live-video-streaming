@@ -130,6 +130,19 @@ class WebhookDispatcher {
     try {
       const u = new URL(url);
       const body = JSON.stringify(event);
+      // HMAC-sign the body when WEBHOOK_HMAC_SECRET is configured.
+      // The receiver (platform-api lvsWebhooks.ts) verifies via the
+      // same SHA-256 HMAC over raw bytes — without this header, the
+      // receiver rejects with 401 and recordings never persist.
+      const headers = {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(body),
+      };
+      const secret = process.env.WEBHOOK_HMAC_SECRET;
+      if (secret) {
+        const sig = crypto.createHmac('sha256', secret).update(body).digest('hex');
+        headers['X-LVS-Signature'] = `sha256=${sig}`;
+      }
       await makeHttpRequest({
         protocol: u.protocol,
         hostname: u.hostname,
@@ -137,7 +150,7 @@ class WebhookDispatcher {
         path: u.pathname + u.search,
         method: 'POST',
         timeout: POST_TIMEOUT_MS,
-        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
+        headers,
       }, body);
       log.info({ eventType: event.type, channelArn, attempt }, 'delivered');
     } catch (err) {

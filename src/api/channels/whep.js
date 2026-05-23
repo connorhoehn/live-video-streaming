@@ -34,6 +34,10 @@ const clusterMetrics = require('../../observability/cluster-metrics');
  *   producers caused a race window where a freshly-WHIP'd producer was
  *   invisible to immediate WHEPs (Stage SDK shim auto-subscribe race).
  */
+// Returns { producerId, participantId } so the WHEP answer can stamp
+// the msid line — without participantId the subscriber's MediaStream
+// id defaults to "default" and per-publisher tile routing breaks.
+// Kept the original signature for back-compat (callers can destructure).
 function findProducerOfKind(deps, arn, kind, participantId) {
   const room = deps.roomManager.getRoom(arn);
   if (room) {
@@ -50,7 +54,7 @@ function findProducerOfKind(deps, arn, kind, participantId) {
         if (tInfo && tInfo.transport
             && tInfo.transport.dtlsState !== 'connected'
             && tInfo.transport.dtlsState !== 'connecting') continue;
-        return p.id;
+        return { producerId: p.id, participantId: pid };
       }
     }
   }
@@ -59,7 +63,7 @@ function findProducerOfKind(deps, arn, kind, participantId) {
     for (const [id, info] of deps.meshPipeManager.pipedProducers) {
       if (info.roomId !== arn || info.kind !== kind) continue;
       if (participantId && info.participantId !== participantId) continue;
-      return id;
+      return { producerId: id, participantId: info.participantId };
     }
   }
   return null;
@@ -158,13 +162,14 @@ module.exports = (deps) => {
     const roomParticipantCount = room ? room.participants.size : 0;
     for (const m of parsed.media) {
       if (m.type !== 'audio' && m.type !== 'video') continue;
-      const producerId = findProducerOfKind(deps, arn, m.type, targetParticipantId);
-      if (!producerId) {
+      const found = findProducerOfKind(deps, arn, m.type, targetParticipantId);
+      if (!found) {
         log.info({ arn, transportId: tInfo.id, kind: m.type, targetParticipantId, roomParticipantCount }, 'WHEP producer lookup — none available');
         producerSurrogates.push(null);
         continue;
       }
-      log.info({ arn, transportId: tInfo.id, producerId, kind: m.type, roomParticipantCount }, 'WHEP producer found');
+      const { producerId, participantId: producerPid } = found;
+      log.info({ arn, transportId: tInfo.id, producerId, producerPid, kind: m.type, roomParticipantCount }, 'WHEP producer found');
       if (!deps.transportManager.canConsume(tInfo.id, {
         producerId, rtpCapabilities: deps.router.rtpCapabilities
       })) {
@@ -184,6 +189,9 @@ module.exports = (deps) => {
       // match the browser's transceiver mid from the offer.
       const offerMid = m.mid != null ? String(m.mid) : String(producerSurrogates.length);
       producerSurrogates.push({
+        // participantId stamps the msid in buildAnswer so subscribers
+        // can route tracks to the correct publisher tile.
+        participantId: producerPid,
         rtpParameters: {
           mid: offerMid,
           codecs: c.consumer.rtpParameters.codecs,

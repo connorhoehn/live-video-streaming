@@ -2,6 +2,7 @@
 // Supports single audio (opus) + single video (VP8/H264) m-lines.
 // Not a generic implementation — assumes one ssrc per m-line (+ optional rtx),
 // rtcp-mux, BUNDLE, and DTLS-SRTP.
+const crypto = require('crypto');
 
 const sdpTransform = require('sdp-transform');
 
@@ -317,6 +318,16 @@ function buildAnswer({ transport, producers, parsedOffer }) {
       direction: 'recvonly',
       rtcpMux: 'rtcp-mux',
       rtcpRsize: 'rtcp-rsize',
+      // msid carries the publisher's stream identity to the subscriber.
+      // Without this, browsers default to "default" as the stream label
+      // and the subscriber UI can't tell which publisher a track
+      // belongs to. We use the producer's participantId (plumbed
+      // through producers[].participantId from WHEP) as the stream id;
+      // trackId is per-track to keep the format spec-compliant
+      // ("a=msid:<stream-id> <track-id>").
+      msid: producer.participantId
+        ? `${producer.participantId} ${producer.rtpParameters.mid || crypto.randomUUID()}`
+        : undefined,
       rtp,
       fmtp,
       rtcpFb,
