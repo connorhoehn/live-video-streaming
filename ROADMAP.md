@@ -39,7 +39,8 @@ Per-pod HTTP API surface (mediasoup-client + IVS-shaped):
 ```
 /api/channels                           CRUD + recording config
 /api/channels/:arn/whip                 WHIP ingest
-/api/channels/:arn/whep                 WHEP playback
+/api/channels/:arn/whep                 WHEP playback (POST = subscribe)
+/api/channels/:arn/whep/:transportId    PATCH = trickle ICE / ICE restart (draft-ietf-wish-whep-03 §4.4); DELETE = teardown (§4.2)
 /api/channels/:arn/transports/*         mediasoup-client transports
 /api/channels/:arn/hls/playlist.m3u8    HLS playback (LL + ABR variants)
 /api/channels/:arn/hls/:segment         segments / partials / init
@@ -77,7 +78,7 @@ Cluster behavior:
 | B1 | Channels resource (CRUD + ARN + streamKey + Redis) | ✅ |
 | B2a | Channel-aware mediasoup-client API | ✅ |
 | B2b | WHIP ingest (real SDP, sdp-transform) | ✅ |
-| B2c | WHEP playback | ✅ |
+| B2c | WHEP playback (POST subscribe + PATCH trickle/ICE-restart + DELETE teardown) | ✅ |
 | C1 | Pion WHIP/WHEP test client pod | ✅ 80 video packets cross-pod |
 | C2 | JWT participant tokens (HS256, role-scoped) | ✅ code; smoke pending |
 | C3 | Webhooks (stream.started/ended, retry queue) | ✅ code; not exercised |

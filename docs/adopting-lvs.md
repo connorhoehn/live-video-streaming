@@ -137,6 +137,8 @@ GET  /api/channels/:arn                             # get
 DELETE /api/channels/:arn                           # delete
 POST /api/channels/:arn/whip                        # publish (SDP body)
 POST /api/channels/:arn/whep                        # subscribe (SDP body)
+PATCH  /api/channels/:arn/whep/:transportId         # trickle ICE / ICE restart (draft-ietf-wish-whep-03 §4.4)
+DELETE /api/channels/:arn/whep/:transportId         # tear down WHEP session (§4.2)
 GET  /api/channels/:arn/hls/playlist.m3u8           # HLS pull
 GET  /api/channels/:arn/recordings                  # list recordings
 POST /api/channels/:arn/timed-metadata              # inject metadata

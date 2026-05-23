@@ -66,6 +66,8 @@ PipePullHandler, ChannelOwnershipRouter) are always active.
   `SingletonManager`, always active (`RECORDING_GC_ENABLED` defaults `true`)
 - ✅ Auth hardening RS256 + JWKS (hub#145) — always active
 - ✅ Sustained-load testing 50×500 (hub#143)
+- ✅ WHEP PATCH (trickle ICE + ICE restart, draft-ietf-wish-whep-03 §4.4)
+  and DELETE (§4.2 teardown) on `/api/channels/:arn/whep/:transportId`
 
 VNL can adopt now. `hack/RUNBOOK-DCORE-FLIP.md` is archived — the flip
 is done and irreversible.
