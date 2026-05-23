@@ -123,6 +123,124 @@ function findProducersForChannel({ roomManager, meshPipeManager, transportManage
   return out;
 }
 
+// R2 — full per-producer enumeration. findProducersForChannel returns ONLY
+// the first usable video + first usable audio because the legacy single-
+// ffmpeg pipeline can mux at most one of each. The compose path needs the
+// FULL set: one per-peer recording leg per video producer, then xstack'd
+// into a grid in the post-call compose step. Returns:
+//   { videos: [{producerId, participantId}], audios: [{producerId, participantId}] }
+// participantId is best-effort — mesh-piped producers don't carry one.
+function findAllProducersForChannel({ roomManager, meshPipeManager, transportManager }, arn) {
+  const videos = [];
+  const audios = [];
+  const room = roomManager.getRoom(arn);
+  if (room) {
+    for (const [participantId, part] of room.participants.entries()) {
+      for (const p of part.producers.values()) {
+        if (!_producerTransportUsable(transportManager, p.id)) continue;
+        if (p.kind === 'video') videos.push({ producerId: p.id, participantId });
+        else if (p.kind === 'audio') audios.push({ producerId: p.id, participantId });
+      }
+    }
+  }
+  if (meshPipeManager) {
+    for (const [id, info] of meshPipeManager.pipedProducers) {
+      if (info.roomId !== arn) continue;
+      if (info.kind === 'video') videos.push({ producerId: id, participantId: null });
+      else if (info.kind === 'audio') audios.push({ producerId: id, participantId: null });
+    }
+  }
+  return { videos, audios };
+}
+
+/**
+ * R2 — build the ffmpeg argv that grids N per-peer mp4s into a single
+ * composed mp4 via the xstack filter. Exposed as a module-level pure
+ * function so tests can assert the command shape without spawning ffmpeg.
+ *
+ * Layout heuristic:
+ *   N=1 → degenerate, just remux (-c copy)
+ *   N=2 → 2×1 (side-by-side)
+ *   N=3,4 → 2×2 (last cell blank when N=3)
+ *   N=5,6 → 3×2
+ *   N=7..9 → 3×3
+ *   N>9 → 4×N/4 (cap at 16-up; anything bigger we still tile but it'll be tiny)
+ *
+ * Output: per-tile 480x270, scaled to fit. The grid resolution = cols*480
+ * by rows*270. Single keyframe interval (30) so the file is seekable.
+ *
+ * Audio: amix of all input audios (`amix=inputs=N`). Honors the first
+ * input's sample rate so we avoid a resample fan-out.
+ */
+function buildXStackComposeArgv(inputFiles, outputFile) {
+  if (!Array.isArray(inputFiles) || inputFiles.length === 0) {
+    throw new Error('buildXStackComposeArgv: inputFiles must be a non-empty array');
+  }
+  const n = inputFiles.length;
+
+  // Single input degenerate path — no xstack needed.
+  if (n === 1) {
+    return [
+      '-y',
+      '-i', inputFiles[0],
+      '-c', 'copy',
+      outputFile,
+    ];
+  }
+
+  // Pick grid dims.
+  let cols, rows;
+  if (n === 2) { cols = 2; rows = 1; }
+  else if (n <= 4) { cols = 2; rows = 2; }
+  else if (n <= 6) { cols = 3; rows = 2; }
+  else if (n <= 9) { cols = 3; rows = 3; }
+  else { cols = 4; rows = Math.ceil(n / 4); }
+
+  const tileW = 480;
+  const tileH = 270;
+
+  // Build the -i list interleaved.
+  const inputArgs = [];
+  for (const f of inputFiles) {
+    inputArgs.push('-i', f);
+  }
+
+  // Per-input scale chain: [0:v]scale=480:270,setsar=1[v0]; ...
+  const scaleParts = [];
+  for (let i = 0; i < n; i++) {
+    scaleParts.push(`[${i}:v]scale=${tileW}:${tileH}:force_original_aspect_ratio=decrease,pad=${tileW}:${tileH}:(ow-iw)/2:(oh-ih)/2,setsar=1[v${i}]`);
+  }
+
+  // xstack layout string: "0_0|w0_0|0_h0|..." — col*tileW, row*tileH.
+  const layoutCells = [];
+  for (let i = 0; i < n; i++) {
+    const r = Math.floor(i / cols);
+    const c = i % cols;
+    layoutCells.push(`${c * tileW}_${r * tileH}`);
+  }
+  const xstackInputs = Array.from({ length: n }, (_, i) => `[v${i}]`).join('');
+  const xstackFilter = `${xstackInputs}xstack=inputs=${n}:layout=${layoutCells.join('|')}[vout]`;
+
+  // Audio mix: every input's [i:a?] → amix. ? makes the audio stream
+  // optional (don't fail when an input is video-only).
+  const audioInputs = Array.from({ length: n }, (_, i) => `[${i}:a?]`).join('');
+  const amixFilter = `${audioInputs}amix=inputs=${n}:dropout_transition=0[aout]`;
+
+  const filterComplex = [...scaleParts, xstackFilter, amixFilter].join(';');
+
+  return [
+    '-y',
+    ...inputArgs,
+    '-filter_complex', filterComplex,
+    '-map', '[vout]',
+    '-map', '[aout]',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
+    '-c:a', 'aac',
+    '-movflags', '+faststart',
+    outputFile,
+  ];
+}
+
 function countProducersForChannel({ roomManager, meshPipeManager }, arn) {
   let n = 0;
   const room = roomManager.getRoom(arn);
@@ -768,6 +886,58 @@ class RecordingManager {
       log.warn({ arn, err: e && e.message }, 'thumbnail generation failed');
     }
 
+    // R2 — post-stop compose. When the session captured >=2 per-peer
+    // mp4s alongside the main file, grid them via xstack into ONE
+    // playable composed.mp4 and upload that as the FE's primary
+    // playback target. The main + per-peer files remain available as
+    // tracks[] for raw download.
+    //
+    // Gated by `cfg.composePerPeer` (off by default). Even when on, a
+    // call with a single producer skips compose entirely (single
+    // recording IS the file). Any compose failure (spawn error, exit
+    // nonzero, upload fail) is logged and swallowed — the recording
+    // still lands without composedUrl set; FE renders segments[0].url
+    // as it did pre-R2.
+    const composeEnabled = !!(s.config && s.config.composePerPeer);
+    if (composeEnabled && Array.isArray(s.perPeerOutputs) && s.perPeerOutputs.length >= 2) {
+      const inputs = s.perPeerOutputs.filter((p) => fs.existsSync(p));
+      if (inputs.length >= 2) {
+        const composedPath = path.join(s.segDir, 'composed.mp4');
+        try {
+          const result = await this.composePerPeerRecording(inputs, composedPath);
+          if (result.exitCode === 0 && fs.existsSync(composedPath)) {
+            // Upload via the session's existing backend.
+            const composedKey = `${arnSafe(arn)}/${s.recordingId}/composed.mp4`;
+            try {
+              const up = await s.backend.putFile(composedKey, composedPath, 'video/mp4');
+              record.composedUrl = up.url;
+              record.composedKey = composedKey;
+              record.composedSize = up.size;
+              log.info({ arn, composedKey, size: up.size, durationMs: result.durationMs }, 'composed recording uploaded');
+            } catch (upErr) {
+              log.warn({ arn, err: upErr.message }, 'composed recording upload failed — proceeding without composedUrl');
+            }
+          }
+        } catch (composeErr) {
+          log.warn({ arn, err: composeErr.message }, 'compose ffmpeg spawn threw — proceeding without composedUrl');
+        }
+      }
+    }
+
+    // R2 — populate tracks[] from per-peer outputs (with their uploaded
+    // segment URLs). When compose is off OR there's only one producer,
+    // tracks[] is empty and the FE treats segments[] as the recording.
+    if (Array.isArray(s.perPeerUploads) && s.perPeerUploads.length > 0) {
+      record.tracks = s.perPeerUploads.map((t) => ({
+        participantId: t.participantId,
+        userId: t.userId,
+        key: t.key,
+        url: t.url,
+        size: t.size,
+        kind: t.kind || 'av',
+      }));
+    }
+
     await this._persistRecord(arn, record);
 
     // P2 — completion counter (ok outcome — error path below logs fail
@@ -792,6 +962,10 @@ class RecordingManager {
         // W8 — thumbnail surfaced to webhook consumers (platform-api
         // persists into video-call-recordings.thumbnailUrl).
         thumbnailUrl: record.thumbnailUrl,
+        // R2 — composed playback URL + per-peer raw tracks. Empty when
+        // single-producer / compose disabled / compose failed.
+        composedUrl: record.composedUrl,
+        tracks: record.tracks,
       }).then(
         () => { try { metrics.recordWebhookDelivery('recording.completed', 'ok'); } catch (_) {} },
         () => { try { metrics.recordWebhookDelivery('recording.completed', 'fail'); } catch (_) {} },
@@ -812,6 +986,58 @@ class RecordingManager {
         }
       }
     }
+  }
+
+  /**
+   * R2 — public for tests. Returns the ffmpeg argv that the compose step
+   * would invoke for these per-peer inputs. Pure function — does not spawn.
+   */
+  buildXStackComposeArgv(inputFiles, outputFile) {
+    return buildXStackComposeArgv(inputFiles, outputFile);
+  }
+
+  /**
+   * R2 — spawn ffmpeg to compose N per-peer mp4s into a single grid mp4.
+   * Resolves with `{ outputFile, exitCode, durationMs }`. Rejects only on
+   * spawn-time errors (missing binary, perms); a nonzero exit resolves
+   * with the exitCode so callers can decide whether to fall back to the
+   * single-producer recording.
+   *
+   * Caller is responsible for uploading the resulting file.
+   */
+  async composePerPeerRecording(inputFiles, outputFile) {
+    const argv = buildXStackComposeArgv(inputFiles, outputFile);
+    const startedAt = Date.now();
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const proc = spawn('ffmpeg', argv, { stdio: ['ignore', 'ignore', 'pipe'] });
+      // Capture last ~5 stderr lines (same convention as main recording).
+      const stderrBuf = [];
+      proc.stderr.on('data', (d) => {
+        for (const line of d.toString().split('\n')) {
+          if (!line) continue;
+          stderrBuf.push(line);
+          while (stderrBuf.length > 5) stderrBuf.shift();
+        }
+      });
+      proc.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        log.error({ outputFile, err: err.message }, 'compose ffmpeg spawn failed');
+        reject(err);
+      });
+      proc.on('exit', (exitCode, signal) => {
+        if (settled) return;
+        settled = true;
+        const durationMs = Date.now() - startedAt;
+        if (exitCode !== 0) {
+          log.warn({ outputFile, exitCode, signal, durationMs, stderrTail: stderrBuf }, 'compose ffmpeg exited nonzero');
+        } else {
+          log.info({ outputFile, durationMs }, 'compose ffmpeg ok');
+        }
+        resolve({ outputFile, exitCode, durationMs });
+      });
+    });
   }
 
   async _persistRecord(arn, record) {
