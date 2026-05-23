@@ -324,9 +324,15 @@ function buildAnswer({ transport, producers, parsedOffer }) {
       // belongs to. We use the producer's participantId (plumbed
       // through producers[].participantId from WHEP) as the stream id;
       // trackId is per-track to keep the format spec-compliant
-      // ("a=msid:<stream-id> <track-id>").
+      // ("a=msid:<stream-id> <track-id>"). sdp-transform's grammar
+      // declares msid as a `push` entry, so this must be an ARRAY of
+      // {id, appdata} objects — passing a string crashes the writer
+      // with "mLine[obj.push].forEach is not a function".
       msid: producer.participantId
-        ? `${producer.participantId} ${producer.rtpParameters.mid || crypto.randomUUID()}`
+        ? [{
+            id: producer.participantId,
+            appdata: producer.rtpParameters.mid || crypto.randomUUID(),
+          }]
         : undefined,
       rtp,
       fmtp,
