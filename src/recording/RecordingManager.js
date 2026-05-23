@@ -740,17 +740,27 @@ class RecordingManager {
           // recording, so thumbnailUrl was always a local-disk path that
           // platform-api couldn't render.
           const backend = this._backendFor(s.config);
+          const arnEnc = encodeURIComponent(arn);
+          const httpThumbPath = `/api/channels/${arnEnc}/recordings/${s.recordingId}/thumbnail.jpg`;
           if (backend && typeof backend.putFile === 'function') {
             try {
               const key = `${(s.arnSafe || arn).replace(/[^a-zA-Z0-9._-]/g, '_')}/${s.recordingId}/thumbnail.jpg`;
               const upRes = await backend.putFile(key, thumbPath, 'image/jpeg');
-              record.thumbnailUrl = (upRes && upRes.url) || `file://${thumbPath}`;
               record.thumbnailKey = key;
+              // S3-style backends return a fetchable HTTP URL — use it as-is.
+              // LocalBackend returns file:// which the browser can't fetch;
+              // substitute the HTTP route we expose at
+              // /api/channels/:arn/recordings/:id/thumbnail.jpg (served by
+              // src/api/channels/index.js).
+              const isLocalFileUrl = upRes && upRes.url && upRes.url.startsWith('file://');
+              record.thumbnailUrl = (upRes && upRes.url && !isLocalFileUrl)
+                ? upRes.url
+                : httpThumbPath;
             } catch (_) {
-              record.thumbnailUrl = `file://${thumbPath}`;
+              record.thumbnailUrl = httpThumbPath;
             }
           } else {
-            record.thumbnailUrl = `file://${thumbPath}`;
+            record.thumbnailUrl = httpThumbPath;
           }
         }
       }

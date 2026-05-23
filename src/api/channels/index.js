@@ -654,6 +654,29 @@ module.exports = (deps) => {
     }
   });
 
+  // GET /:arn/recordings/:recordingId/thumbnail.jpg — recording-specific
+  // thumbnail (the first-frame poster generated post-recording). Different
+  // from the live thumbnail above. Served from disk for LocalBackend; for
+  // S3/etc the recording row's thumbnailUrl points directly at the backend.
+  r.get('/:arn/recordings/:recordingId/thumbnail.jpg', async (req, res) => {
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      const recordingId = req.params.recordingId;
+      const dir = recordingDir || (recordingManager && recordingManager.outputDir);
+      if (!dir) return res.status(503).type('text/plain').send('recording-dir not configured');
+      const arnSafe = arn.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const p = path.join(dir, arnSafe, recordingId, 'thumbnail.jpg');
+      if (!fs.existsSync(p)) return res.status(404).type('text/plain').send('thumbnail not found');
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      fs.createReadStream(p).pipe(res);
+    } catch (e) {
+      log.error({ err: e.message }, 'recording thumbnail serve failed');
+      res.status(500).type('text/plain').send('internal error');
+    }
+  });
+
   // PUT /:arn/thumbnail-config  Bearer streamKey or admin token, body { enabled, intervalSeconds }
   r.put('/:arn/thumbnail-config', async (req, res) => {
     try {
