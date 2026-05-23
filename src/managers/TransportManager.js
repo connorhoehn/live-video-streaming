@@ -6,12 +6,27 @@ const log = require('../log').child({ subsystem: 'transport' });
 
 const EventEmitter = require('events');
 const metrics = require('../observability/metrics');
+const ProducerReaper = require('./ProducerReaper');
 
 // Grace window after ICE goes 'disconnected' before we force-close the transport.
 // Mediasoup's 'disconnected' is recoverable (consecutive STUN check failures); a
 // real browser refresh / network drop will follow with 'closed' or stay stuck.
-// 12s matches the chrome WebRTC reconnect attempt window.
-const ICE_DISCONNECT_GRACE_MS = parseInt(process.env.ICE_DISCONNECT_GRACE_MS, 10) || 12000;
+// Tightened from 12s → 4s after the "ghost producer" incident: with three
+// concurrent test users a force-quit tab left its producer alive for tens of
+// seconds, during which any new joiner WHEPing the same channel got subscribed
+// to the dead producer and rendered an empty "ghost" tile. 4s is past the
+// typical momentary-jitter window (~1-2s STUN check failures) but well below
+// the "ghost tile is visible to humans" threshold.
+const ICE_DISCONNECT_GRACE_MS = parseInt(process.env.ICE_DISCONNECT_GRACE_MS, 10) || 4000;
+
+// Mediasoup's ICE consent freshness check: once a transport is connected we
+// expect periodic STUN binding-request/response exchanges. After this many
+// seconds of no response, mediasoup itself transitions the transport to
+// 'disconnected' which feeds into our _attachAutoCleanup grace timer. The
+// shipped default is 30s — way too slow for a tab that was force-killed.
+// 5s matches the chrome WebRTC ICE-consent default and gets us from
+// "tab vanished" → producer.close in under ~10s end-to-end.
+const ICE_CONSENT_TIMEOUT_S = parseInt(process.env.ICE_CONSENT_TIMEOUT_S, 10) || 5;
 
 // Per-pod admission control. Read once at module load; tests that need to
 // bump the ceiling do so by setting MAX_TRANSPORTS_PER_POD before requiring
@@ -162,6 +177,14 @@ class TransportManager extends EventEmitter {
 
     this.transports = new Map();
     this.pipeTransports = new Map();
+    // Backstop reaper for the "ghost producer" failure mode: if a transport
+    // gets stuck in iceState=disconnected / dtlsState=failed beyond the
+    // _attachAutoCleanup grace timer (e.g. mediasoup never fires the state
+    // change because the consent loop never started), the reaper force-
+    // closes it on a 5s heartbeat. Unref'd timer so it doesn't keep the
+    // process alive on shutdown.
+    this._reaper = new ProducerReaper({ transports: this.transports });
+    this._reaper.start();
     // Reverse indexes: producerId/consumerId → transportId. Previously
     // getProducer / getConsumer / getTransportForProducer scanned every
     // transport's appData Maps (O(N) per lookup). Recording + WHEP +
@@ -215,6 +238,12 @@ class TransportManager extends EventEmitter {
         enableTcp: this.config.enableTcp,
         preferUdp: this.config.preferUdp,
         initialAvailableOutgoingBitrate: this.config.initialAvailableOutgoingBitrate,
+        // Aggressive ICE-consent timeout — see ICE_CONSENT_TIMEOUT_S header
+        // comment. Drops the mediasoup default from 30s → 5s so a
+        // hard-killed publisher transitions to 'disconnected' fast enough
+        // that the grace timer + reaper can close it before a new joiner
+        // WHEPs in and gets subscribed to the dead producer (ghost tile).
+        iceConsentTimeout: ICE_CONSENT_TIMEOUT_S,
         ...options
       };
       // Prefer a shared WebRtcServer (pinned ports) so all transports can be
@@ -299,6 +328,10 @@ class TransportManager extends EventEmitter {
         enableTcp: this.config.enableTcp,
         preferUdp: this.config.preferUdp,
         initialAvailableOutgoingBitrate: this.config.initialAvailableOutgoingBitrate,
+        // Same aggressive ICE-consent timeout as the producer path — a stuck
+        // viewer that never sends consent responses should be reaped on the
+        // same timeline so we don't pile up dead consumer transports either.
+        iceConsentTimeout: ICE_CONSENT_TIMEOUT_S,
         ...options
       };
       // Prefer a shared WebRtcServer (pinned ports) so all transports can be
@@ -850,6 +883,11 @@ class TransportManager extends EventEmitter {
 
     log.info({ webrtcCount, pipeCount }, 'force-closing all transports');
 
+    // Stop the heartbeat reaper first — once we're force-closing everything
+    // there's no point in it firing a tick on an already-empty Map (and on
+    // worker-restart paths we want the timer dropped fast).
+    if (this._reaper) this._reaper.stop();
+
     for (const [transportId, transportInfo] of this.transports) {
       try {
         transportInfo.transport.close();
@@ -882,6 +920,10 @@ class TransportManager extends EventEmitter {
    */
   async cleanup() {
     log.info({ webrtcCount: this.transports.size, pipeCount: this.pipeTransports.size }, 'cleaning up all transports');
+
+    // Stop the heartbeat reaper before tearing down — keeps test harnesses
+    // from holding the event loop open via the interval timer.
+    if (this._reaper) this._reaper.stop();
 
     // Close all WebRTC transports. NOTE: the Map value is `transportInfo`
     // — a wrapper object `{ transport, type, createdAt, roomId, participantId }`
