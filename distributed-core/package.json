@@ -1,6 +1,6 @@
 {
   "name": "distributed-core",
-  "version": "0.31.0",
+  "version": "0.37.2",
   "description": "TypeScript library of distributed-systems primitives — clusters, messaging, consensus, observability.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -102,11 +102,23 @@
       "require": "./dist/common/index.js",
       "default": "./dist/common/index.js"
     },
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "import": "./dist/esm/server/index.js",
+      "require": "./dist/server/index.js",
+      "default": "./dist/server/index.js"
+    },
     "./monitoring": {
       "types": "./dist/monitoring/index.d.ts",
       "import": "./dist/esm/monitoring/index.js",
       "require": "./dist/monitoring/index.js",
       "default": "./dist/monitoring/index.js"
+    },
+    "./control-plane": {
+      "types": "./dist/control-plane/index.d.ts",
+      "import": "./dist/esm/control-plane/index.js",
+      "require": "./dist/control-plane/index.js",
+      "default": "./dist/control-plane/index.js"
     },
     "./package.json": "./package.json",
     "./dist/*": {
@@ -130,9 +142,15 @@
     "lint": "eslint src/**/*.ts",
     "lint:fix": "eslint src/**/*.ts --fix",
     "clean": "rm -rf dist",
-    "prepublishOnly": "npm run clean && npm run build && npm test",
+    "verify:dist": "node scripts/verify-dist-completeness.mjs",
+    "barrel:check": "node scripts/check-root-barrel-adoption.mjs",
+    "barrel:check:strict": "node scripts/check-root-barrel-adoption.mjs --strict",
+    "barrel:report": "node scripts/check-root-barrel-adoption.mjs --report",
+    "prepublishOnly": "npm run clean && npm run build && npm run verify:dist && npm test",
     "bench": "npx ts-node benchmarks/run-all.ts",
     "bench:one": "npx ts-node",
+    "docs": "typedoc",
+    "docs:check": "typedoc --emit none",
     "docs:api": "typedoc",
     "docs:api:watch": "typedoc --watch"
   },
