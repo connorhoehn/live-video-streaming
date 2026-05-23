@@ -38,11 +38,18 @@ const clusterMetrics = require('../../observability/cluster-metrics');
 // the msid line — without participantId the subscriber's MediaStream
 // id defaults to "default" and per-publisher tile routing breaks.
 // Kept the original signature for back-compat (callers can destructure).
-function findProducerOfKind(deps, arn, kind, participantId) {
+//
+// `opts.exclude` skips producers belonging to the given participantId —
+// callers pass their own pid so a multi-publisher channel doesn't
+// hand the requester their own tracks back (which the client would
+// drop and the WHEP would effectively return zero remote producers).
+function findProducerOfKind(deps, arn, kind, participantId, opts) {
+  const exclude = opts && opts.exclude;
   const room = deps.roomManager.getRoom(arn);
   if (room) {
     for (const [pid, part] of room.participants) {
       if (participantId && pid !== participantId) continue;
+      if (exclude && pid === exclude) continue;
       for (const p of part.producers.values()) {
         if (p.kind !== kind) continue;
         const live = deps.transportManager && deps.transportManager.getProducer(p.id);
@@ -63,6 +70,7 @@ function findProducerOfKind(deps, arn, kind, participantId) {
     for (const [id, info] of deps.meshPipeManager.pipedProducers) {
       if (info.roomId !== arn || info.kind !== kind) continue;
       if (participantId && info.participantId !== participantId) continue;
+      if (exclude && info.participantId === exclude) continue;
       return { producerId: id, participantId: info.participantId };
     }
   }
@@ -148,6 +156,14 @@ module.exports = (deps) => {
       (req.query && typeof req.query.participantId === 'string' && req.query.participantId.trim())
       || (req.token && req.token.participantId)
       || null;
+    // ?excludeParticipantId=X tells the SFU to skip the requester's own
+    // producers. The client (useLVSSubscriber) sends this on every WHEP
+    // so a multi-publisher channel doesn't hand a peer their own audio/
+    // video back (which onTrack would self-filter, resulting in zero
+    // remote tracks rendered).
+    const excludeParticipantId =
+      (req.query && typeof req.query.excludeParticipantId === 'string' && req.query.excludeParticipantId.trim())
+      || null;
     const tInfo = await deps.transportManager.createConsumerTransport({
       roomId: arn, participantId
     });
@@ -162,7 +178,7 @@ module.exports = (deps) => {
     const roomParticipantCount = room ? room.participants.size : 0;
     for (const m of parsed.media) {
       if (m.type !== 'audio' && m.type !== 'video') continue;
-      const found = findProducerOfKind(deps, arn, m.type, targetParticipantId);
+      const found = findProducerOfKind(deps, arn, m.type, targetParticipantId, { exclude: excludeParticipantId });
       if (!found) {
         log.info({ arn, transportId: tInfo.id, kind: m.type, targetParticipantId, roomParticipantCount }, 'WHEP producer lookup — none available');
         producerSurrogates.push(null);
