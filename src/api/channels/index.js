@@ -401,7 +401,21 @@ module.exports = (deps) => {
   // WHEP teardown — close consumer transport. Mirrors WHIP DELETE but only
   // permits teardown of consumer-side transports (type === 'consumer'); a WHEP
   // DELETE must not be able to close a WHIP (producer) transport.
-  r.delete('/:arn/whep/:transportId', playbackAuthMiddleware(deps), async (req, res) => {
+  //
+  // Audit fixes:
+  //   - #2 (asymmetric auth): now gated by the SAME whepPatchAuth used
+  //     by PATCH (WHEP_REQUIRE_AUTH-gated bearer). Without this, anyone
+  //     who knows a transportId could DELETE someone else's consumer.
+  //   - #3 (quota leak): the POST handler increments viewer count, but
+  //     the WHEP cleanupSession() is local to the POST closure — it
+  //     does NOT fire from observer.close() in the path we trigger by
+  //     calling entry.transport.close() here. Decrement explicitly.
+  //   - #4 (500 leak): err.message echoed to client could expose
+  //     internal state. Use a static "internal error" string.
+  r.delete('/:arn/whep/:transportId',
+    playbackAuthMiddleware(deps),
+    whepPatchAuth,
+    async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
       const { transportId } = req.params;
@@ -411,11 +425,16 @@ module.exports = (deps) => {
       if (entry.type !== 'consumer') return res.status(404).type('text/plain').send('transport not found');
       try { entry.transport.close(); } catch (_) {}
       transportManager.transports.delete(transportId);
+      // Decrement viewer counter (audit fix #3). The POST handler at
+      // whep.js:219 incremented; this is the matching release.
+      if (deps.quotaEnforcer) {
+        deps.quotaEnforcer.decrementViewers(arn).catch(() => { /* best effort */ });
+      }
       log.info({ arn, transportId }, 'WHEP DELETE');
       res.status(204).end();
     } catch (err) {
-      log.error({ err: err.message }, 'WHEP DELETE failed');
-      res.status(500).type('text/plain').send(err.message);
+      log.error({ err: err.message, transportId: req.params.transportId }, 'WHEP DELETE failed');
+      res.status(500).type('text/plain').send('internal error');
     }
   });
 

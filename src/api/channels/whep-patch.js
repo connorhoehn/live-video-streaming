@@ -117,9 +117,12 @@ module.exports = function whepPatch(deps) {
         });
       await entry._patchLock;
     } catch (err) {
-      log.error({ err: err && err.message, stack: err && err.stack }, 'WHEP PATCH failed');
+      // Audit fix #4: log internal error details server-side but
+      // return a static body to clients. Echoing err.message can
+      // expose mediasoup internals + stack frames.
+      log.error({ err: err && err.message, stack: err && err.stack, transportId: req.params.transportId }, 'WHEP PATCH failed');
       if (!res.headersSent) {
-        res.status(500).type('text/plain').send(err && err.message ? err.message : 'internal error');
+        res.status(500).type('text/plain').send('internal error');
       }
     }
   }];
