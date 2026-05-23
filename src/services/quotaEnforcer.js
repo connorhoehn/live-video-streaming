@@ -10,6 +10,37 @@ const DEFAULT_QUOTAS = {
   MAX_INGEST_BITRATE: parseInt(process.env.MAX_INGEST_BITRATE) || 8500 // kbps
 };
 
+// TTL backstop applied on every increment. 6h is well above any legitimate
+// session length (mediasoup pods restart on much shorter cadence) so this
+// can only delete stale keys, never live ones.
+const QUOTA_KEY_TTL_SEC = 21600;
+
+// Atomic INCR + EXPIRE in a single round-trip. Previously these were two
+// commands and an EXPIRE failure (or a process exit between them) could
+// leave a counter without TTL — meaning a single key leak would persist
+// across pod restarts. Using a Lua script ensures both apply together.
+//
+// KEYS[1] = counter key
+// ARGV[1] = TTL seconds
+// returns: new counter value
+const INCR_WITH_TTL_LUA = "local v = redis.call('INCR', KEYS[1])\n"
+  + "redis.call('EXPIRE', KEYS[1], ARGV[1])\n"
+  + "return v";
+
+// Atomic decrement-with-floor. The naïve DECR + (if<0 then SET 0) pattern
+// races against concurrent INCR — operation interleaving can swallow a
+// legitimate increment (DECR drops to -1, INCR brings to 0, SET clobbers
+// to 0 → lost +1). Single Lua script removes the race.
+//
+// KEYS[1] = counter key
+// returns: new counter value (always >= 0)
+const DECR_WITH_FLOOR_LUA = "local v = redis.call('DECR', KEYS[1])\n"
+  + "if v < 0 then\n"
+  + "  redis.call('SET', KEYS[1], 0)\n"
+  + "  return 0\n"
+  + "end\n"
+  + "return v";
+
 class QuotaEnforcer {
   constructor({ redisMesh, rateLimiter = null, accountLimits = null }) {
     this.redis = redisMesh;
@@ -81,6 +112,29 @@ class QuotaEnforcer {
   }
 
   /**
+   * Run a Lua script and coerce the reply to a Number. Tries the node-redis
+   * v5 signature first (`eval(script, { keys, arguments })`); falls back to
+   * the legacy positional ioredis form. If EVAL itself is unavailable (test
+   * shims that only stub INCR/DECR), throws so the caller's catch logs it.
+   * @private
+   */
+  async _evalNumber(script, keys, args) {
+    const client = this.redis.client;
+    if (typeof client.eval !== 'function') {
+      throw new Error('redis client does not support eval');
+    }
+    let reply;
+    try {
+      reply = await client.eval(script, { keys, arguments: args });
+    } catch (e) {
+      // ioredis: client.eval(script, numkeys, key1, ..., arg1, ...)
+      reply = await client.eval(script, keys.length, ...keys, ...args);
+    }
+    const n = typeof reply === 'number' ? reply : parseInt(reply, 10);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  /**
    * Check if concurrent stream limit would be exceeded
    * @param {string} account - Account identifier (default 'default')
    * @returns {Promise<{allowed: boolean, current: number, limit: number}>}
@@ -112,7 +166,11 @@ class QuotaEnforcer {
   }
 
   /**
-   * Increment concurrent stream counter
+   * Increment concurrent stream counter. Atomic INCR + EXPIRE in a single
+   * Lua round-trip so the TTL backstop is *always* applied on the first
+   * increment — previously, an EXPIRE failure (Redis blip, command queue
+   * drain on disconnect) could leave a freshly created key TTL-less, in
+   * which case any decrement leak would persist forever.
    * @param {string} account - Account identifier
    * @returns {Promise<number>} New count
    */
@@ -120,12 +178,7 @@ class QuotaEnforcer {
     try {
       if (!this.redis || !this.redis.connected) return 0;
       const key = `quota:streams:${account}`;
-      const count = await this.redis.client.incr(key);
-      // W6 — TTL backstop. Any leak that escapes the explicit decrement
-      // path eventually drains. 6h is well above any legitimate session
-      // length (mediasoup pods restart on much shorter cadence) so this
-      // can only delete stale keys.
-      try { await this.redis.client.expire(key, 21600); } catch (_) {}
+      const count = await this._evalNumber(INCR_WITH_TTL_LUA, [key], [String(QUOTA_KEY_TTL_SEC)]);
       log.debug({ account, count }, 'stream counter incremented');
       return count;
     } catch (err) {
@@ -135,7 +188,17 @@ class QuotaEnforcer {
   }
 
   /**
-   * Decrement concurrent stream counter
+   * Decrement concurrent stream counter. Atomic decrement-with-floor via
+   * Lua: the prior `DECR; if<0 SET 0` two-step lost concurrent increments
+   * under contention (race: DECR 0→-1, INCR -1→0, SET clobbers to 0 →
+   * the +1 was eaten). Single script removes the race so the counter can
+   * no longer drift NEGATIVE under normal contention. It can still drift
+   * POSITIVE if call-sites forget to decrement on a failure path; the
+   * TTL backstop applied by incrementStreams is the safety net for that.
+   *
+   * If Redis throws mid-call (disconnect), we explicitly log at WARN so
+   * operators see decrement-failure leaks instead of having them swallowed
+   * silently by the catch block.
    * @param {string} account - Account identifier
    * @returns {Promise<number>} New count
    */
@@ -143,16 +206,14 @@ class QuotaEnforcer {
     try {
       if (!this.redis || !this.redis.connected) return 0;
       const key = `quota:streams:${account}`;
-      const count = await this.redis.client.decr(key);
-      // Ensure count doesn't go negative
-      if (count < 0) {
-        await this.redis.client.set(key, '0');
-        return 0;
-      }
+      const count = await this._evalNumber(DECR_WITH_FLOOR_LUA, [key], []);
       log.debug({ account, count }, 'stream counter decremented');
       return count;
     } catch (err) {
-      log.error({ err: err.message, account }, 'decrementStreams failed');
+      // Elevated to WARN — every failed decrement is a permanent quota
+      // leak on this counter until the TTL backstop fires (6h). Operators
+      // need to see these to correlate with Redis incidents.
+      log.warn({ err: err.message, account }, 'decrementStreams failed — counter may now leak by 1');
       return 0;
     }
   }
@@ -198,11 +259,9 @@ class QuotaEnforcer {
     try {
       if (!this.redis || !this.redis.connected) return 0;
       const key = `quota:viewers:${arn}`;
-      const count = await this.redis.client.incr(key);
-      // W6 — TTL backstop (see incrementStreams). 6 hours; viewer sessions
-      // never legitimately span that long without being recounted on
-      // reconnect.
-      try { await this.redis.client.expire(key, 21600); } catch (_) {}
+      // Atomic INCR + EXPIRE — see incrementStreams for the race the Lua
+      // script defends against.
+      const count = await this._evalNumber(INCR_WITH_TTL_LUA, [key], [String(QUOTA_KEY_TTL_SEC)]);
       log.debug({ arn, count }, 'viewer counter incremented');
       return count;
     } catch (err) {
@@ -220,15 +279,12 @@ class QuotaEnforcer {
     try {
       if (!this.redis || !this.redis.connected) return 0;
       const key = `quota:viewers:${arn}`;
-      const count = await this.redis.client.decr(key);
-      if (count < 0) {
-        await this.redis.client.set(key, '0');
-        return 0;
-      }
+      // Atomic decrement-with-floor — see decrementStreams for the race.
+      const count = await this._evalNumber(DECR_WITH_FLOOR_LUA, [key], []);
       log.debug({ arn, count }, 'viewer counter decremented');
       return count;
     } catch (err) {
-      log.error({ err: err.message, arn }, 'decrementViewers failed');
+      log.warn({ err: err.message, arn }, 'decrementViewers failed — viewer count may now leak by 1');
       return 0;
     }
   }
@@ -256,15 +312,23 @@ class QuotaEnforcer {
         viewers[arn] = parseInt(count, 10) || 0;
       }
 
+      // Use the async resolveQuota path so per-account overrides set via
+      // the persistent AccountLimitsService (Block 23) show up in admin
+      // dashboards — otherwise getUsage reports the env default for any
+      // account that has a Redis-hash override.
+      const [streamLimit, viewerLimit] = await Promise.all([
+        this.resolveQuota(account, 'MAX_CONCURRENT_STREAMS'),
+        this.resolveQuota(account, 'MAX_VIEWERS_PER_CHANNEL'),
+      ]);
       return {
         account,
         streams: {
           current: parseInt(streamCount, 10) || 0,
-          limit: this.getEffectiveQuota(account, 'MAX_CONCURRENT_STREAMS')
+          limit: streamLimit
         },
         viewers: {
           perChannel: viewers,
-          limit: this.getEffectiveQuota(account, 'MAX_VIEWERS_PER_CHANNEL')
+          limit: viewerLimit
         }
       };
     } catch (err) {

@@ -162,6 +162,15 @@ class TransportManager extends EventEmitter {
 
     this.transports = new Map();
     this.pipeTransports = new Map();
+    // Reverse indexes: producerId/consumerId → transportId. Previously
+    // getProducer / getConsumer / getTransportForProducer scanned every
+    // transport's appData Maps (O(N) per lookup). Recording + WHEP +
+    // mesh piping call these repeatedly per frame — at 1000 transports
+    // on a hot pod this was a measurable CPU pull. Maintained in-line
+    // with the existing appData.producers / appData.consumers Maps so
+    // the legacy O(N) path is still correct as a fallback.
+    this._producerIndex = new Map();
+    this._consumerIndex = new Map();
   }
 
   /**
@@ -238,6 +247,17 @@ class TransportManager extends EventEmitter {
       // in /api/diagnostics and bloats the WebRtcServer port table.
       transport.observer.once('close', () => {
         this.transports.delete(transport.id);
+        // Belt-and-braces sweep of the reverse indexes — producer/consumer
+        // observers normally fire on transport close and self-clean, but
+        // if mediasoup races them the next getProducer() would resolve to
+        // a deleted transport id. O(N) but only on transport close so
+        // amortized cost is negligible.
+        for (const [pid, tid] of this._producerIndex) {
+          if (tid === transport.id) this._producerIndex.delete(pid);
+        }
+        for (const [cid, tid] of this._consumerIndex) {
+          if (tid === transport.id) this._consumerIndex.delete(cid);
+        }
         try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
       });
       try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
@@ -305,9 +325,16 @@ class TransportManager extends EventEmitter {
         roomId: options.roomId,
         participantId: options.participantId
       });
-      // W6 — see createProducerTransport: auto-evict the Map entry on close.
+      // W6 — see createProducerTransport: auto-evict the Map entry on close
+      // plus belt-and-braces reverse-index sweep.
       transport.observer.once('close', () => {
         this.transports.delete(transport.id);
+        for (const [pid, tid] of this._producerIndex) {
+          if (tid === transport.id) this._producerIndex.delete(pid);
+        }
+        for (const [cid, tid] of this._consumerIndex) {
+          if (tid === transport.id) this._consumerIndex.delete(cid);
+        }
         try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
       });
       try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
@@ -465,7 +492,11 @@ class TransportManager extends EventEmitter {
         transportInfo.transport.appData.producers = new Map();
       }
       transportInfo.transport.appData.producers.set(producer.id, producer);
-      
+      // Reverse index → O(1) getProducer / getTransportForProducer. Cleared
+      // on producer.observer.close below so a stale producerId never resolves
+      // to a freed transport entry.
+      this._producerIndex.set(producer.id, transportId);
+
       const codecName = (producer.rtpParameters && producer.rtpParameters.codecs && producer.rtpParameters.codecs[0])
         ? producer.rtpParameters.codecs[0].mimeType
         : null;
@@ -476,6 +507,10 @@ class TransportManager extends EventEmitter {
         log.warn({ producerId: producer.id, kind: producer.kind, reason: 'transport-closed' }, 'producer closed');
       });
       producer.observer.on('close', () => {
+        // Drop the reverse-index entry. Map.delete on a missing key is a
+        // no-op so this is idempotent against transport-close racing with
+        // explicit close().
+        this._producerIndex.delete(producer.id);
         log.info({ producerId: producer.id, kind: producer.kind }, 'producer closed');
       });
 
@@ -522,7 +557,12 @@ class TransportManager extends EventEmitter {
         transportInfo.transport.appData.consumers = new Map();
       }
       transportInfo.transport.appData.consumers.set(consumer.id, consumer);
-      
+      // Reverse index → O(1) getConsumer / resumeConsumer lookups. Cleared
+      // when the consumer closes (transport-close, producer-close, or
+      // explicit close) via the observer; same idempotency note as for
+      // producers above.
+      this._consumerIndex.set(consumer.id, transportId);
+
       log.info({ consumerId: consumer.id, producerId: consumerOptions.producerId, kind: consumer.kind, transportId }, 'consumer created');
 
       // Log when consumer closes
@@ -532,6 +572,11 @@ class TransportManager extends EventEmitter {
       consumer.on('producerclose', () => {
         log.info({ consumerId: consumer.id, kind: consumer.kind, reason: 'producer-closed' }, 'consumer closed');
       });
+      if (consumer.observer && typeof consumer.observer.once === 'function') {
+        consumer.observer.once('close', () => {
+          this._consumerIndex.delete(consumer.id);
+        });
+      }
 
       this.emit('consumerCreated', {
         consumerId: consumer.id,
@@ -813,6 +858,12 @@ class TransportManager extends EventEmitter {
       }
     }
     this.transports.clear();
+    // Per-transport observer.close handlers self-clean these as the
+    // mediasoup objects close, but on force-shutdown we may not give
+    // those listeners time to run before the worker process exits. Wipe
+    // explicitly so stale ids never resolve.
+    this._producerIndex.clear();
+    this._consumerIndex.clear();
 
     for (const [transportId, transportInfo] of this.pipeTransports) {
       try {
@@ -832,23 +883,33 @@ class TransportManager extends EventEmitter {
   async cleanup() {
     log.info({ webrtcCount: this.transports.size, pipeCount: this.pipeTransports.size }, 'cleaning up all transports');
 
-    // Close all WebRTC transports
-    for (const [transportId, transport] of this.transports) {
+    // Close all WebRTC transports. NOTE: the Map value is `transportInfo`
+    // — a wrapper object `{ transport, type, createdAt, roomId, participantId }`
+    // — NOT the mediasoup transport itself. Previously this loop called
+    // `transport.close()` on the wrapper, which has no close() method, so
+    // every iteration threw silently into the catch block and the underlying
+    // mediasoup transport leaked through process shutdown. Reach through
+    // .transport like closeAll() correctly does.
+    for (const [transportId, transportInfo] of this.transports) {
       try {
-        transport.close();
+        transportInfo.transport.close();
         this.emit('transportClosed', { transportId });
       } catch (err) {
         log.error({ err, transportId }, 'error closing transport during cleanup');
       }
     }
 
-    // Clear the transports map
+    // Clear the transports map (also clears reverse indexes — Map.clear is
+    // O(1) and any observer.close handlers that fire after this point will
+    // just delete a missing key, which is idempotent).
     this.transports.clear();
+    this._producerIndex.clear();
+    this._consumerIndex.clear();
 
-    // Close all pipe transports
-    for (const [transportId, transport] of this.pipeTransports) {
+    // Close all pipe transports — same wrapper-vs-inner-transport fix.
+    for (const [transportId, transportInfo] of this.pipeTransports) {
       try {
-        transport.close();
+        transportInfo.transport.close();
       } catch (err) {
         log.error({ err, transportId }, 'error closing pipe transport during cleanup');
       }
@@ -926,14 +987,27 @@ class TransportManager extends EventEmitter {
   }
 
   /**
-   * Get producer by ID
+   * Get producer by ID. O(1) via the reverse index; falls back to a full
+   * scan if the index missed (transport created before the indexes were
+   * introduced, or test fixtures that hand-inject producers).
    */
   getProducer(producerId) {
-    // Search through all transports for the producer
-    for (const [transportId, transportInfo] of this.transports.entries()) {
+    const transportId = this._producerIndex.get(producerId);
+    if (transportId) {
+      const transportInfo = this.transports.get(transportId);
+      const producer = transportInfo
+        && transportInfo.transport
+        && transportInfo.transport.appData
+        && transportInfo.transport.appData.producers
+        && transportInfo.transport.appData.producers.get(producerId);
+      if (producer) return producer;
+    }
+    // Fallback scan — kept for safety; if it hits we self-heal the index.
+    for (const [tid, transportInfo] of this.transports.entries()) {
       if (transportInfo.transport && transportInfo.transport.appData && transportInfo.transport.appData.producers) {
         const producer = transportInfo.transport.appData.producers.get(producerId);
         if (producer) {
+          this._producerIndex.set(producerId, tid);
           return producer;
         }
       }
@@ -941,10 +1015,26 @@ class TransportManager extends EventEmitter {
     return null;
   }
 
+  /**
+   * Get the transportInfo wrapper that owns a producer. O(1) via reverse
+   * index; same fallback semantics as getProducer.
+   */
   getTransportForProducer(producerId) {
-    for (const [, transportInfo] of this.transports.entries()) {
+    const transportId = this._producerIndex.get(producerId);
+    if (transportId) {
+      const transportInfo = this.transports.get(transportId);
+      if (transportInfo
+          && transportInfo.transport
+          && transportInfo.transport.appData
+          && transportInfo.transport.appData.producers
+          && transportInfo.transport.appData.producers.has(producerId)) {
+        return transportInfo;
+      }
+    }
+    for (const [tid, transportInfo] of this.transports.entries()) {
       if (transportInfo.transport && transportInfo.transport.appData && transportInfo.transport.appData.producers) {
         if (transportInfo.transport.appData.producers.has(producerId)) {
+          this._producerIndex.set(producerId, tid);
           return transportInfo;
         }
       }
@@ -960,14 +1050,25 @@ class TransportManager extends EventEmitter {
   }
 
   /**
-   * Get consumer by ID
+   * Get consumer by ID. O(1) via reverse index with full-scan fallback +
+   * self-heal — same shape as getProducer.
    */
   getConsumer(consumerId) {
-    // Search through all transports for the consumer
-    for (const [transportId, transportInfo] of this.transports.entries()) {
+    const transportId = this._consumerIndex.get(consumerId);
+    if (transportId) {
+      const transportInfo = this.transports.get(transportId);
+      const consumer = transportInfo
+        && transportInfo.transport
+        && transportInfo.transport.appData
+        && transportInfo.transport.appData.consumers
+        && transportInfo.transport.appData.consumers.get(consumerId);
+      if (consumer) return consumer;
+    }
+    for (const [tid, transportInfo] of this.transports.entries()) {
       if (transportInfo.transport && transportInfo.transport.appData && transportInfo.transport.appData.consumers) {
         const consumer = transportInfo.transport.appData.consumers.get(consumerId);
         if (consumer) {
+          this._consumerIndex.set(consumerId, tid);
           return consumer;
         }
       }
