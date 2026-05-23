@@ -77,6 +77,26 @@ function pickFreeUdpPort() {
   });
 }
 
+// A transport whose DTLS hasn't finished is still a valid recording target —
+// mediasoup queues consume() against a 'connecting' transport and starts
+// pulling RTP the moment DTLS completes. Filtering 'connecting' out caused
+// the NO_PRODUCERS storm: the WHIP handler's `connectTransport` call returns
+// before DTLS finishes, so the immediately-following recording tick saw the
+// producer's transport in 'connecting' and skipped it. Only states that
+// signal an unrecoverable transport (closed, failed, disconnected) should
+// disqualify a producer.
+function _producerTransportUsable(transportManager, producerId) {
+  const live = transportManager && transportManager.getProducer(producerId);
+  if (!live || live.closed) return false;
+  const tInfo = transportManager.getTransportForProducer(producerId);
+  if (!tInfo || !tInfo.transport) return true;
+  const dtls = tInfo.transport.dtlsState;
+  // 'new' / 'connecting' / 'connected' are all OK — mediasoup will buffer
+  // until DTLS is up. 'closed' / 'failed' / 'disconnected' are terminal.
+  if (dtls === 'closed' || dtls === 'failed' || dtls === 'disconnected') return false;
+  return true;
+}
+
 function findProducersForChannel({ roomManager, meshPipeManager, transportManager }, arn) {
   const out = { video: null, audio: null };
   const room = roomManager.getRoom(arn);
@@ -85,18 +105,10 @@ function findProducersForChannel({ roomManager, meshPipeManager, transportManage
       for (const p of part.producers.values()) {
         if (out.video && out.audio) break;
         if (p.kind === 'video' && !out.video) {
-          const live = transportManager && transportManager.getProducer(p.id);
-          if (live && !live.closed) {
-            const tInfo = transportManager.getTransportForProducer(p.id);
-            if (!tInfo || !tInfo.transport || tInfo.transport.dtlsState === 'connected') out.video = p.id;
-          }
+          if (_producerTransportUsable(transportManager, p.id)) out.video = p.id;
         }
         if (p.kind === 'audio' && !out.audio) {
-          const live = transportManager && transportManager.getProducer(p.id);
-          if (live && !live.closed) {
-            const tInfo = transportManager.getTransportForProducer(p.id);
-            if (!tInfo || !tInfo.transport || tInfo.transport.dtlsState === 'connected') out.audio = p.id;
-          }
+          if (_producerTransportUsable(transportManager, p.id)) out.audio = p.id;
         }
       }
     }
@@ -860,6 +872,13 @@ class RecordingManager {
           // Successful start. The wanted bit can be cleared — Pass 1 above
           // will tear down the session when producers drop to zero.
           this._wantedChannels.delete(arn);
+        } else {
+          // Null return = recording disabled in config OR channel record
+          // missing. Previously the wanted bit stayed set and tick would
+          // re-attempt forever, spamming the W5 "config disabled" warn.
+          // Clear it — caller can re-request if config flips on later.
+          log.info({ arn }, 'recording tick — wanted channel not recordable (config/missing), clearing');
+          this._wantedChannels.delete(arn);
         }
       } catch (err) {
         // NO_PRODUCERS → DTLS still in handshake; retry next tick.
@@ -869,12 +888,29 @@ class RecordingManager {
         if (!err || err.code !== 'NO_PRODUCERS') {
           log.warn({ arn, err: err && err.message }, 'recording tick — clearing wanted (non-retryable)');
           this._wantedChannels.delete(arn);
+        } else {
+          // NO_PRODUCERS — but if the channel currently has ZERO producers
+          // (publisher dropped off without ever connecting DTLS), retrying
+          // forever is pointless and leaks the wanted entry. Only retain
+          // wanted when at least one producer exists (i.e., we're racing
+          // DTLS, not waiting on a publisher that vanished).
+          const producerCount = countProducersForChannel(this, arn);
+          if (producerCount === 0) {
+            log.info({ arn }, 'recording tick — wanted channel has 0 producers, clearing');
+            this._wantedChannels.delete(arn);
+          }
         }
       }
     }
   }
 
-  startTickLoop(intervalMs = 3000) {
+  // Tick interval defaults to 1s. Previously 3s, which let brief call
+  // sessions (<3s WHIP setup → publish → bye) miss the start window entirely:
+  // the tick loop would fire AFTER all producers had already closed, so the
+  // first DTLS-completed tick observation came back NO_PRODUCERS and the
+  // recording was never created. 1s is still cheap (the pass is O(n) over a
+  // tiny set) and matches the timer cadence used by HlsMuxer.requestChannel.
+  startTickLoop(intervalMs = 1000) {
     if (this._tickTimer) return;
     this._tickTimer = setInterval(() => this.tick().catch(() => {}), intervalMs);
   }

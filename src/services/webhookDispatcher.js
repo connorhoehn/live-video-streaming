@@ -3,9 +3,37 @@
 // Failed deliveries are queued in Redis (webhook:retry:<arn>) and retried with
 // exponential backoff (5s, 15s, 60s, 300s) up to 5 attempts total.
 const crypto = require('crypto');
+const http = require('http');
+const https = require('https');
 const { URL } = require('url');
-const { makeHttpRequest } = require('../utils/http');
 const log = require('../log').child({ subsystem: 'webhook' });
+
+// Status-code-aware POST. Resolves with { status, body } on ANY HTTP response
+// (so callers can decide success based on statusCode), rejects on transport
+// errors and timeouts. The makeHttpRequest helper in utils/http.js silently
+// resolves on res.end regardless of statusCode — using it here meant a 401
+// HMAC rejection or a 5xx receiver crash was indistinguishable from a 2xx
+// "we persisted it" and got logged as `delivered`. That's why platform-api
+// "never received" recordings while LVS said the webhook fired successfully.
+function postRaw({ protocol, hostname, port, path, headers, timeoutMs }, body) {
+  return new Promise((resolve, reject) => {
+    const mod = protocol === 'https:' ? https : http;
+    const req = mod.request({ hostname, port, path, method: 'POST', headers }, (res) => {
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { data += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode || 0, body: data }));
+    });
+    if (timeoutMs && timeoutMs > 0) {
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error(`webhook POST timed out after ${timeoutMs}ms`));
+      });
+    }
+    req.on('error', (err) => reject(err));
+    req.write(body);
+    req.end();
+  });
+}
 
 const BACKOFF_MS = [5000, 15000, 60000, 300000];
 const MAX_ATTEMPTS = 5;
@@ -129,32 +157,46 @@ class WebhookDispatcher {
   async _deliver(url, event, attempt, channelArn) {
     try {
       const u = new URL(url);
-      const body = JSON.stringify(event);
-      // HMAC-sign the body when WEBHOOK_HMAC_SECRET is configured.
-      // The receiver (platform-api lvsWebhooks.ts) verifies via the
-      // same SHA-256 HMAC over raw bytes — without this header, the
-      // receiver rejects with 401 and recordings never persist.
+      // Build the exact bytes once. HMAC must be computed over the SAME
+      // buffer we ship, and Content-Length must equal Buffer.byteLength of
+      // that buffer (NOT body.length — a multibyte UTF-8 char in the
+      // recording filename would shift the byte count by one and the
+      // receiver's raw-body parser would either truncate or stall).
+      const bodyBuf = Buffer.from(JSON.stringify(event), 'utf8');
       const headers = {
         'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(body),
+        'Content-Length': bodyBuf.length,
       };
       const secret = process.env.WEBHOOK_HMAC_SECRET;
       if (secret) {
-        const sig = crypto.createHmac('sha256', secret).update(body).digest('hex');
+        // Sign the bytes we actually send. Passing the Buffer directly to
+        // HMAC.update (rather than re-stringifying) guarantees byte-for-byte
+        // parity with the request body.
+        const sig = crypto.createHmac('sha256', secret).update(bodyBuf).digest('hex');
         headers['X-LVS-Signature'] = `sha256=${sig}`;
       }
-      await makeHttpRequest({
+      const res = await postRaw({
         protocol: u.protocol,
         hostname: u.hostname,
         port: u.port || (u.protocol === 'https:' ? 443 : 80),
         path: u.pathname + u.search,
-        method: 'POST',
-        timeout: POST_TIMEOUT_MS,
         headers,
-      }, body);
-      log.info({ eventType: event.type, channelArn, attempt }, 'delivered');
+        timeoutMs: POST_TIMEOUT_MS,
+      }, bodyBuf);
+      // Non-2xx is a delivery failure. Previously we logged `delivered` on
+      // any response at all (incl. 401 from a bad HMAC, 404 from a wrong
+      // route mount, 500 from a receiver crash) which made the
+      // "platform-api never persisted my recording" bug impossible to
+      // diagnose from LVS logs alone.
+      if (res.status < 200 || res.status >= 300) {
+        const snippet = (res.body || '').slice(0, 200);
+        const err = new Error(`receiver returned HTTP ${res.status}: ${snippet}`);
+        err.httpStatus = res.status;
+        throw err;
+      }
+      log.info({ eventType: event.type, channelArn, attempt, status: res.status }, 'delivered');
     } catch (err) {
-      log.warn({ attempt, maxAttempts: MAX_ATTEMPTS, channelArn, err: err.message }, 'delivery failed');
+      log.warn({ attempt, maxAttempts: MAX_ATTEMPTS, channelArn, err: err.message, httpStatus: err.httpStatus }, 'delivery failed');
       await this._enqueueRetry(channelArn, url, event, attempt);
     }
   }
