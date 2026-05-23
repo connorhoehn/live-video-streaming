@@ -204,7 +204,16 @@ class RoomManager extends EventEmitter {
       ...transportInfo
     });
 
-    participant.transports.add(transportId);
+    // participant.transports is a Map (see joinRoom), not a Set — must use .set().
+    // Legacy .add() call here threw `participant.transports.add is not a function`
+    // on every invocation, silently caught by callers that ignored the error and
+    // leaving room.transports populated but participant.transports empty (so
+    // leaveRoom could never reverse-walk to clean up).
+    participant.transports.set(transportId, {
+      id: transportId,
+      type: transportInfo.type,
+      addedAt: new Date()
+    });
     log.debug({ roomId, participantId, transportId, type: transportInfo.type }, 'transport added to room');
   }
 
@@ -247,8 +256,13 @@ class RoomManager extends EventEmitter {
     }
 
     const participantProducers = room.producers.get(participantId);
-    participantProducers.add(producerId);
-    participant.producers.add(producerId);
+    // room.producers.get(participantId) is a Map (joinRoom L114) — not a Set.
+    // Same fix as addTransport: legacy .add() always threw. Switch to .set()
+    // with the producerInfo so downstream code (getRoomProducers, getStreams)
+    // can read .kind off the value.
+    const producerEntry = { id: producerId, ...(producerInfo || {}) };
+    participantProducers.set(producerId, producerEntry);
+    participant.producers.set(producerId, producerEntry);
 
     log.info({ roomId, participantId, producerId, kind: producerInfo && producerInfo.kind }, 'producer registered to participant');
     this.emit('producerAdded', { roomId, participantId, producerId, ...producerInfo });
@@ -292,8 +306,10 @@ class RoomManager extends EventEmitter {
     }
 
     const participantConsumers = room.consumers.get(participantId);
-    participantConsumers.add(consumerId);
-    participant.consumers.add(consumerId);
+    // Same fix as addProducer: the inner container is a Map, not a Set.
+    const consumerEntry = { id: consumerId, ...(consumerInfo || {}) };
+    participantConsumers.set(consumerId, consumerEntry);
+    participant.consumers.set(consumerId, consumerEntry);
 
     log.debug({ roomId, participantId, consumerId }, 'consumer registered to participant');
     this.emit('consumerAdded', { roomId, participantId, consumerId, ...consumerInfo });
@@ -552,13 +568,18 @@ class RoomManager extends EventEmitter {
     const streams = new Map();
     
     this.rooms.forEach(room => {
-      room.producers.forEach((producerSet, participantId) => {
+      room.producers.forEach((producerMap, participantId) => {
         const participant = room.participants.get(participantId);
-        if (participant && producerSet.size > 0) {
+        if (participant && producerMap.size > 0) {
           const streamId = `${room.id}-${participantId}`;
-          const audioProducers = Array.from(producerSet).filter(p => p.kind === 'audio');
-          const videoProducers = Array.from(producerSet).filter(p => p.kind === 'video');
-          
+          // producerMap is Map<producerId, { id, kind, ... }>. Previous code
+          // did Array.from(producerMap).filter(p => p.kind === 'audio') which
+          // yields [key, value] tuples — so p.kind was always undefined and
+          // every stream got hasAudio=false / hasVideo=false.
+          const producerValues = Array.from(producerMap.values());
+          const audioProducers = producerValues.filter(p => p && p.kind === 'audio');
+          const videoProducers = producerValues.filter(p => p && p.kind === 'video');
+
           streams.set(streamId, {
             id: streamId,
             name: participant.metadata?.displayName || participantId,
@@ -589,8 +610,13 @@ class RoomManager extends EventEmitter {
     const streams = new Map();
     
     this.rooms.forEach((room, roomId) => {
-      room.producers.forEach((producerSet, participantId) => {
-        producerSet.forEach(producerId => {
+      room.producers.forEach((producerMap, participantId) => {
+        // producerMap is Map<producerId, producerInfo>. Map.prototype.forEach
+        // passes (value, key) — old code captured value as `producerId` and
+        // then called .includes('audio') on the object, which throws. Use
+        // producerInfo.kind when present and fall back to the id string only
+        // as a last resort.
+        producerMap.forEach((producerInfo, producerId) => {
           const streamId = `${roomId}-${participantId}`;
           if (!streams.has(streamId)) {
             streams.set(streamId, {
@@ -603,11 +629,11 @@ class RoomManager extends EventEmitter {
               createdAt: new Date()
             });
           }
-          
+
           const stream = streams.get(streamId);
-          // Determine if this is audio or video producer (simplified)
-          const kind = producerId.includes('audio') ? 'audio' : 'video';
-          stream.producers.set(kind, { id: producerId });
+          const kind = (producerInfo && producerInfo.kind)
+            || (typeof producerId === 'string' && producerId.includes('audio') ? 'audio' : 'video');
+          stream.producers.set(kind, { id: producerId, ...(producerInfo || {}) });
         });
       });
     });
