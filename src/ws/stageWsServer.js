@@ -35,14 +35,38 @@ function parseUrl(reqUrl) {
   return { arn: decodeURIComponent(m[1]), query: u.query };
 }
 
+// True when an event's participantId belongs to `selfId` — either an exact
+// match, or a sub-pid like `${selfId}:screen` that the SAME browser tab
+// published as a second track. Mirrors whep.js _matchesExcluded so the
+// discovery push and WHEP filtering agree on what counts as "self".
+function _eventBelongsToSelf(participantId, selfId) {
+  if (!selfId || typeof participantId !== 'string') return false;
+  if (participantId === selfId) return true;
+  if (participantId.startsWith(selfId + ':')) return true;
+  return false;
+}
+
 // Adapt a raw `ws` connection to the socket.io-shaped interface that
 // StreamEventsHub.emit() expects (sock.emit('stream-event', msg)).
 // Flattens msg.data into the top-level JSON frame.
-function makeHubSubscriber(ws, arn) {
+//
+// `selfId` (optional) — the subscribing participant's own pid. When set, the
+// adapter drops stream-events whose payload describes that participant (or a
+// sub-pid like `${selfId}:screen`). Without this filter, a publisher who also
+// opens the discovery WS receives `producer.added` for their OWN tracks and
+// the shim attempts to auto-subscribe to itself — Chrome accepts the WHEP,
+// mediasoup's canConsume() refuses, and the m-line drops (the same self-
+// subscribe trap the WHEP excludeParticipantId param already mitigates).
+function makeHubSubscriber(ws, arn, selfId) {
   return {
     arn,
     emit(_event, msg) {
       if (ws.readyState !== 1) return; // OPEN
+      // Self-filter producer.* and participant.* events — the hub fans out
+      // to all subscribers on the arn, but a publisher should not learn
+      // about its own producers via the discovery channel.
+      const data = msg.data || {};
+      if (selfId && _eventBelongsToSelf(data.participantId, selfId)) return;
       // Flatten msg.data into the top-level frame so the shim's
       // normalizeParticipant() reads producerId/participantId at the root.
       // Preserve sourceNodeId at top level — set by streamEventsHub on
@@ -56,7 +80,7 @@ function makeHubSubscriber(ws, arn) {
           occurredAt: msg.occurredAt,
           ...(msg.sourceNodeId ? { sourceNodeId: msg.sourceNodeId } : {}),
         },
-        msg.data || {}
+        data
       );
       try { ws.send(JSON.stringify(flat)); } catch (_) { /* */ }
     },
@@ -126,12 +150,15 @@ function attach(httpServer, { streamEventsHub, roomManager }) {
         return closeWith(4403, 'forbidden');
       }
 
+      const selfId = (msg.participantId && typeof msg.participantId === 'string')
+        ? msg.participantId
+        : null;
       authed = true;
       subscribedArn = arn;
-      subscriber = makeHubSubscriber(ws, arn);
+      subscriber = makeHubSubscriber(ws, arn, selfId);
       streamEventsHub.subscribe(arn, subscriber);
 
-      log.info({ arn, participantId: msg.participantId, role: payload.role }, 'subscribed');
+      log.info({ arn, participantId: selfId, role: payload.role }, 'subscribed');
       try {
         ws.send(JSON.stringify({ type: 'subscribed', channelArn: arn }));
       } catch (_) { /* */ }
@@ -143,9 +170,17 @@ function attach(httpServer, { streamEventsHub, roomManager }) {
       // delivered events post-subscribe by default.
       if (roomManager && typeof roomManager.getRoomProducers === 'function') {
         try {
-          const selfId = msg.participantId || null;
+          // RoomManager.getRoomProducers only does strict equality for
+          // excludeParticipantId. Post-filter here so that a publisher who
+          // owns both `${selfId}` (camera) and `${selfId}:screen` (screen-
+          // share) producers does NOT receive a replayed producer.added
+          // for their own screen-share. Matches the live-event filter in
+          // makeHubSubscriber.
           const existing = roomManager.getRoomProducers(arn, selfId);
+          let replayed = 0;
           for (const p of existing) {
+            if (selfId && typeof p.participantId === 'string'
+                && p.participantId.startsWith(selfId + ':')) continue;
             try {
               ws.send(JSON.stringify({
                 type: 'producer.added',
@@ -156,10 +191,11 @@ function attach(httpServer, { streamEventsHub, roomManager }) {
                 kind: p.kind,
                 isPiped: false,
               }));
+              replayed += 1;
             } catch (_) { /* */ }
           }
-          if (existing.length > 0) {
-            log.info({ arn, replayed: existing.length }, 'replayed existing producers to late joiner');
+          if (replayed > 0) {
+            log.info({ arn, replayed }, 'replayed existing producers to late joiner');
           }
         } catch (e) {
           log.warn({ arn, err: e.message }, 'producer replay failed');

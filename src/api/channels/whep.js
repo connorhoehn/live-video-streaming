@@ -43,13 +43,25 @@ const clusterMetrics = require('../../observability/cluster-metrics');
 // callers pass their own pid so a multi-publisher channel doesn't
 // hand the requester their own tracks back (which the client would
 // drop and the WHEP would effectively return zero remote producers).
+// True when `pid` is the same participant as `exclude`, OR a sub-pid (e.g. a
+// screen-share track published as `${base}:screen`). Without the prefix check,
+// a WHEP from `hank` with excludeParticipantId=hank would still be handed
+// back the requester's own `hank:screen` producer — exactly the self-tracks
+// foot-gun the exclude param exists to prevent.
+function _matchesExcluded(pid, exclude) {
+  if (!exclude) return false;
+  if (pid === exclude) return true;
+  if (typeof pid === 'string' && pid.startsWith(exclude + ':')) return true;
+  return false;
+}
+
 function findProducerOfKind(deps, arn, kind, participantId, opts) {
   const exclude = opts && opts.exclude;
   const room = deps.roomManager.getRoom(arn);
   if (room) {
     for (const [pid, part] of room.participants) {
       if (participantId && pid !== participantId) continue;
-      if (exclude && pid === exclude) continue;
+      if (_matchesExcluded(pid, exclude)) continue;
       for (const p of part.producers.values()) {
         if (p.kind !== kind) continue;
         const live = deps.transportManager && deps.transportManager.getProducer(p.id);
@@ -70,7 +82,7 @@ function findProducerOfKind(deps, arn, kind, participantId, opts) {
     for (const [id, info] of deps.meshPipeManager.pipedProducers) {
       if (info.roomId !== arn || info.kind !== kind) continue;
       if (participantId && info.participantId !== participantId) continue;
-      if (exclude && info.participantId === exclude) continue;
+      if (_matchesExcluded(info.participantId, exclude)) continue;
       return { producerId: id, participantId: info.participantId };
     }
   }
@@ -329,10 +341,16 @@ module.exports = (deps) => {
       }
     }, 60000);
 
-    // Clear watchdog if session closes normally
+    // Clear watchdog if session closes normally. Also drive cleanupSession
+    // from observer.close — not every close path transitions dtlsState to
+    // 'closed'/'failed' (e.g. router shutdown closes the transport directly,
+    // a client that walks away without DELETE may trigger ICE consent
+    // timeout that does not flip dtlsState). cleanupSession is idempotent
+    // via the `_cleanedUp` flag, so it's safe to call from both paths.
     if (tInfo.transport && tInfo.transport.observer) {
       tInfo.transport.observer.once('close', () => {
         clearTimeout(watchdogTimer);
+        cleanupSession();
       });
     }
 
