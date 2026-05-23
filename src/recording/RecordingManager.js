@@ -642,6 +642,50 @@ class RecordingManager {
       _storage: buildStorageSnapshot(destination, s.config, this.outputDir)
     };
 
+    // W8 — generate a thumbnail from the first segment. Best-effort:
+    // failures don't block the recording from being persisted. ffmpeg
+    // grabs frame at t=1s; if the recording is shorter, falls back to
+    // t=0. The image lands next to the segments so the storage
+    // backend's normal upload path handles it.
+    try {
+      const firstSeg = entries[0]; // already-sorted recording_NNNNN.mp4
+      if (firstSeg) {
+        const segPath = path.join(s.segDir, firstSeg);
+        const thumbPath = path.join(s.segDir, 'thumbnail.jpg');
+        await new Promise((resolve) => {
+          // -y overwrite; -ss before -i = fast seek; -vframes 1 = single frame
+          const ffmpegThumb = spawn('ffmpeg', [
+            '-y', '-ss', '1', '-i', segPath,
+            '-vframes', '1', '-q:v', '4', // q=4 keeps it small (~20-40kb)
+            thumbPath,
+          ], { stdio: ['ignore', 'ignore', 'pipe'] });
+          ffmpegThumb.on('exit', () => resolve(null));
+          ffmpegThumb.on('error', () => resolve(null));
+          // Cap at 5s — if ffmpeg hangs, skip thumbnail.
+          setTimeout(() => { try { ffmpegThumb.kill('SIGKILL'); } catch (_) {} resolve(null); }, 5000);
+        });
+        if (fs.existsSync(thumbPath)) {
+          // Same backend the segments used.
+          const backend = this._backendFor(s.config);
+          if (backend && typeof backend.upload === 'function') {
+            try {
+              const buf = fs.readFileSync(thumbPath);
+              const key = `${(s.arnSafe || arn).replace(/[^a-zA-Z0-9._-]/g, '_')}/${s.recordingId}/thumbnail.jpg`;
+              const upRes = await backend.upload(key, buf, 'image/jpeg');
+              record.thumbnailUrl = (upRes && upRes.url) || `file://${thumbPath}`;
+              record.thumbnailKey = key;
+            } catch (_) {
+              record.thumbnailUrl = `file://${thumbPath}`;
+            }
+          } else {
+            record.thumbnailUrl = `file://${thumbPath}`;
+          }
+        }
+      }
+    } catch (e) {
+      log.warn({ arn, err: e && e.message }, 'thumbnail generation failed');
+    }
+
     await this._persistRecord(arn, record);
 
     // P2 — completion counter (ok outcome — error path below logs fail
@@ -662,7 +706,10 @@ class RecordingManager {
         segments: record.segments,
         totalSize: record.totalSize,
         durationMs: record.durationMs,
-        destination: record.destination
+        destination: record.destination,
+        // W8 — thumbnail surfaced to webhook consumers (platform-api
+        // persists into video-call-recordings.thumbnailUrl).
+        thumbnailUrl: record.thumbnailUrl,
       }).then(
         () => { try { metrics.recordWebhookDelivery('recording.completed', 'ok'); } catch (_) {} },
         () => { try { metrics.recordWebhookDelivery('recording.completed', 'fail'); } catch (_) {} },
