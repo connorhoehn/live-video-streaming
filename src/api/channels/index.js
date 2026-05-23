@@ -262,19 +262,39 @@ function serveFileRange(req, res, filePath, contentType) {
   try { stat = fs.statSync(filePath); } catch (_) {
     return res.status(404).type('text/plain').send('segment not found');
   }
+  // Without this guard, fs.createReadStream() on a directory throws
+  // EISDIR asynchronously on the stream and the unhandled error takes
+  // the whole process down via uncaughtException.
+  if (!stat.isFile()) {
+    return res.status(404).type('text/plain').send('segment not a file');
+  }
   const total = stat.size;
   const range = req.headers.range;
   res.setHeader('Content-Type', contentType);
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Cache-Control', 'public, max-age=600');
+  const pipeWithErrorGuard = (opts) => {
+    const stream = opts ? fs.createReadStream(filePath, opts) : fs.createReadStream(filePath);
+    stream.on('error', (err) => {
+      try {
+        if (!res.headersSent) {
+          res.status(500).type('text/plain').send(`segment read failed: ${err.code || err.message}`);
+        } else {
+          res.destroy(err);
+        }
+      } catch (_) { /* swallow — response already torn down */ }
+    });
+    stream.pipe(res);
+    return stream;
+  };
   if (!range) {
     res.setHeader('Content-Length', total);
-    return fs.createReadStream(filePath).pipe(res);
+    return pipeWithErrorGuard(null);
   }
   const m = /^bytes=(\d*)-(\d*)$/.exec(range);
   if (!m) {
     res.setHeader('Content-Length', total);
-    return fs.createReadStream(filePath).pipe(res);
+    return pipeWithErrorGuard(null);
   }
   let start = m[1] === '' ? null : parseInt(m[1], 10);
   let end = m[2] === '' ? null : parseInt(m[2], 10);
@@ -288,7 +308,7 @@ function serveFileRange(req, res, filePath, contentType) {
   res.status(206);
   res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
   res.setHeader('Content-Length', end - start + 1);
-  fs.createReadStream(filePath, { start, end }).pipe(res);
+  pipeWithErrorGuard({ start, end });
 }
 
 module.exports = (deps) => {

@@ -95,9 +95,39 @@ async function synthesize({ arn, fromIso, toIso, channelStore, recordingDir }) {
     const end = rec.endedAt ? Date.parse(rec.endedAt) : toMs; // ongoing → now
     if (start == null || !Number.isFinite(start)) continue;
     if (!overlaps(start, end, fromMs, toMs)) continue;
-    let size = 0;
-    try { size = fs.statSync(rec.path).size; } catch (_) { continue; }
-    if (size <= 0) continue;
+    let stat;
+    try { stat = fs.statSync(rec.path); } catch (_) { continue; }
+
+    if (stat.isDirectory()) {
+      // Phase F4 segmented layout — recording.path is a directory of
+      // .m4s/.mp4 fragments. Expand to one segment per file ordered by
+      // mtime so the player can step through them. Without this branch
+      // the route handler would try to stream the directory as a file
+      // (EISDIR) and crash the process.
+      let entries;
+      try { entries = fs.readdirSync(rec.path, { withFileTypes: true }); } catch (_) { continue; }
+      const files = [];
+      for (const e of entries) {
+        if (!e.isFile()) continue;
+        if (!/\.(mp4|m4s)$/.test(e.name)) continue;
+        const full = require('path').join(rec.path, e.name);
+        let fStat;
+        try { fStat = fs.statSync(full); } catch (_) { continue; }
+        if (fStat.size <= 0) continue;
+        files.push({ path: full, mtime: fStat.mtimeMs, size: fStat.size });
+        known.add(full);
+      }
+      files.sort((a, b) => a.mtime - b.mtime);
+      // Split duration evenly across the expanded fragments.
+      const totalSec = Math.max(1, Math.round((end - start) / 1000));
+      const perSeg = files.length > 0 ? Math.max(1, Math.round(totalSec / files.length)) : totalSec;
+      for (const f of files) {
+        segments.push({ path: f.path, durationSec: perSeg, startedAt: f.mtime });
+      }
+      continue;
+    }
+
+    if (stat.size <= 0) continue;
     const durationSec = Math.max(1, Math.round((end - start) / 1000));
     segments.push({ path: rec.path, durationSec, startedAt: start });
   }
