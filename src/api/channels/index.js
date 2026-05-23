@@ -80,10 +80,21 @@ function makeWhipHandler(deps) {
       const { parsed, dtlsParameters, mediaPlans } = parseOffer(sdp);
       const participantId = req.query.participantId || `whip-${Date.now()}`;
       const room = deps.roomManager.getRoom(arn) || await deps.roomManager.createRoom({ roomId: arn });
+      // W7 — register the WHIP publisher through roomManager.joinRoom() rather
+      // than poking room.participants directly. The bare Map.set bypassed
+      // participantToRoom, so RoomManager.leaveRoom() (called from both the
+      // per-producer auto-cleanup and the WHIP DELETE handler) silently
+      // bailed at the participantToRoom.get(participantId) lookup and the
+      // participant entry was NEVER removed from room.participants. Each
+      // WHIP publish left a permanent zombie entry, padding
+      // roomParticipantCount and starving findProducersForChannel — which
+      // walks ALL participants looking for a usable producer and gives up
+      // after the first zombie if none of them carry one. Result:
+      // RecordingManager logged NO_PRODUCERS even though the most recent
+      // publish created one.
       if (!room.participants.has(participantId)) {
-        room.participants.set(participantId, {
-          id: participantId, transports: new Map(), producers: new Map(),
-          consumers: new Map(), metadata: { isPiped: false }
+        await deps.roomManager.joinRoom(arn, participantId, {
+          metadata: { isPiped: false }
         });
       }
       const tInfo = await deps.transportManager.createProducerTransport({ roomId: arn, participantId });
