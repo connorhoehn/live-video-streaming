@@ -197,6 +197,14 @@ function buildAnswer({ transport, producers, parsedOffer }) {
   } = transport;
 
   const mediaSections = [];
+  // mid → "<streamId> <trackId>" payload for the a=msid line we inject
+  // post-write (see msid comment below — sdp-transform can't emit `:` in
+  // the streamId).
+  const msidByMid = new Map();
+  // Track SSRCs we've assigned across this answer so a same-producer-twice
+  // race (rare; would otherwise emit duplicate a=ssrc lines that Chrome
+  // rejects with INVALID_PARAMETER) is detected and remapped.
+  const usedSsrcs = new Set();
 
   for (let i = 0; i < parsedOffer.media.length; i++) {
     const offerM = parsedOffer.media[i];
@@ -276,11 +284,26 @@ function buildAnswer({ transport, producers, parsedOffer }) {
     const cname = (producer.rtpParameters.rtcp || {}).cname || `cname-${Date.now()}`;
     const ssrcs = [];
     const ssrcGroups = [];
+    // Allocate a unique 32-bit SSRC that doesn't collide with any
+    // previously-stamped SSRC in this answer. Chrome rejects answers with
+    // duplicate a=ssrc IDs across m-lines (INVALID_PARAMETER), so if a
+    // producer-list race surfaces the same encoding twice we remap to a
+    // fresh random ID rather than emit a malformed SDP.
+    const allocSsrc = (preferred) => {
+      let s = preferred;
+      while (s == null || usedSsrcs.has(s)) {
+        s = (crypto.randomBytes(4).readUInt32BE(0) >>> 0) || 1;
+      }
+      usedSsrcs.add(s);
+      return s;
+    };
     if (enc0.ssrc) {
-      ssrcs.push({ id: enc0.ssrc, attribute: 'cname', value: cname });
+      const primarySsrc = allocSsrc(enc0.ssrc);
+      ssrcs.push({ id: primarySsrc, attribute: 'cname', value: cname });
       if (enc0.rtx && enc0.rtx.ssrc) {
-        ssrcs.push({ id: enc0.rtx.ssrc, attribute: 'cname', value: cname });
-        ssrcGroups.push({ semantics: 'FID', ssrcs: `${enc0.ssrc} ${enc0.rtx.ssrc}` });
+        const rtxSsrcVal = allocSsrc(enc0.rtx.ssrc);
+        ssrcs.push({ id: rtxSsrcVal, attribute: 'cname', value: cname });
+        ssrcGroups.push({ semantics: 'FID', ssrcs: `${primarySsrc} ${rtxSsrcVal}` });
       }
     }
 
@@ -318,22 +341,19 @@ function buildAnswer({ transport, producers, parsedOffer }) {
       direction: 'recvonly',
       rtcpMux: 'rtcp-mux',
       rtcpRsize: 'rtcp-rsize',
-      // msid carries the publisher's stream identity to the subscriber.
-      // Without this, browsers default to "default" as the stream label
-      // and the subscriber UI can't tell which publisher a track
-      // belongs to. We use the producer's participantId (plumbed
-      // through producers[].participantId from WHEP) as the stream id;
-      // trackId is per-track to keep the format spec-compliant
-      // ("a=msid:<stream-id> <track-id>"). sdp-transform's grammar
-      // declares msid as a `push` entry, so this must be an ARRAY of
-      // {id, appdata} objects — passing a string crashes the writer
-      // with "mLine[obj.push].forEach is not a function".
-      msid: producer.participantId
-        ? [{
-            id: producer.participantId,
-            appdata: producer.rtpParameters.mid || crypto.randomUUID(),
-          }]
-        : undefined,
+      // msid is INTENTIONALLY OMITTED here — we inject it via post-process
+      // below. Reason: participantIds for the screen-share publisher are
+      // formatted as `${basePid}:screen`, but sdp-transform's grammar
+      // declares msid as /^msid:([\w-]+)(?: ([\w-]+))?/ — `\w-` excludes
+      // `:`, so a colon in the id either crashes the writer or causes
+      // downstream parsers to truncate the id at the first `:` (subscriber
+      // sees `msid="hank"` instead of `hank:screen`, screen-share tracks
+      // bucket under the camera tile, and spotlight switching breaks).
+      // The hangout client's onTrack RELIES on `msid.includes(':')` to
+      // route screen producers to the parallel-WHEP path, so we MUST
+      // preserve the `:` literally. Bypassing sdp-transform for this
+      // single attribute is the surgical fix; the rest of the SDP
+      // structure benefits from grammar enforcement.
       rtp,
       fmtp,
       rtcpFb,
@@ -342,7 +362,25 @@ function buildAnswer({ transport, producers, parsedOffer }) {
       ssrcGroups: ssrcGroups.length ? ssrcGroups : undefined
     };
     mediaSections.push(mediaSection);
+    // Stash the msid line for post-write injection. participantId may
+    // contain `:` (screen-share publishers use `${basePid}:screen`),
+    // which sdp-transform's writer grammar cannot represent.
+    if (producer.participantId && mediaSection.mid != null) {
+      const trackId = producer.rtpParameters.mid || crypto.randomUUID();
+      msidByMid.set(String(mediaSection.mid), `${producer.participantId} ${trackId}`);
+    }
   }
+
+  // BUNDLE mids must all be defined non-empty strings. If any section is
+  // missing a mid the group line becomes `a=group:BUNDLE 0 undefined 2`,
+  // which Chrome rejects (`Failed to parse mid attribute`) and tears the
+  // whole answer down. Defend by filtering — losing one m-line is far
+  // better than losing the whole answer.
+  const bundleMids = mediaSections
+    .map(m => m.mid)
+    .filter(mid => mid != null && String(mid).length > 0)
+    .map(String)
+    .join(' ');
 
   const answer = {
     version: 0,
@@ -356,12 +394,39 @@ function buildAnswer({ transport, producers, parsedOffer }) {
     },
     name: '-',
     timing: { start: 0, stop: 0 },
-    groups: [{ type: 'BUNDLE', mids: mediaSections.map(m => m.mid).join(' ') }],
+    groups: [{ type: 'BUNDLE', mids: bundleMids }],
     msidSemantic: { semantic: 'WMS', token: '*' },
     media: mediaSections
   };
 
-  return sdpTransform.write(answer);
+  const written = sdpTransform.write(answer);
+  return injectMsidLines(written, msidByMid);
+}
+
+// Walk the written SDP and inject an `a=msid:<streamId> <trackId>` line
+// after each m-line's `a=mid:<mid>`. Bypasses sdp-transform's writer
+// grammar, which restricts the streamId to `[\w-]+` and cannot encode
+// `:` (used by our `${basePid}:screen` publisher pid convention).
+function injectMsidLines(sdp, msidByMid) {
+  if (!msidByMid || msidByMid.size === 0) return sdp;
+  // sdpTransform.write() always emits CRLF line breaks and a trailing
+  // CRLF. split(/\r?\n/) leaves an empty final element representing
+  // that trailing terminator — we preserve it by re-joining with '\r\n'.
+  const lines = sdp.split(/\r?\n/);
+  const out = [];
+  for (const line of lines) {
+    out.push(line);
+    if (line.startsWith('a=mid:')) {
+      const mid = line.slice('a=mid:'.length).trim();
+      const payload = msidByMid.get(mid);
+      if (payload) {
+        // Emit immediately after the mid line so the msid line sits in
+        // the conventional order (mid → msid → direction → rtp).
+        out.push(`a=msid:${payload}`);
+      }
+    }
+  }
+  return out.join('\r\n');
 }
 
 module.exports = { parseOffer, buildAnswer };
