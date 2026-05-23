@@ -362,6 +362,25 @@ function recordWebhookDelivery(event, outcome) {
   try { webhookDelivery.labels(nodeLabel(), evt, out).inc(); } catch (_) {}
 }
 
+// Explicit participant-reap counter (DELETE /channels/:arn/participants/:pid).
+// Drives "fast-path leave" observability so we can see when platform-api fires
+// the reap vs. when we fall back to ICE/DTLS timeout cleanup. Outcomes:
+//   reaped     — participant found + leaveRoom() succeeded
+//   not_found  — participant unknown on this pod (idempotent re-reap or
+//                request landed on the wrong pod after a redirect race)
+//   error      — leaveRoom() threw / unexpected exception
+const participantReap = new promClient.Counter({
+  name: 'sfu_participant_reap_total',
+  help: 'Explicit participant-reap requests (DELETE /channels/:arn/participants/:pid)',
+  labelNames: ['node_id', 'outcome'],
+  registers: [register],
+});
+
+function observeParticipantReap(outcome) {
+  const out = ['reaped', 'not_found', 'error'].includes(outcome) ? outcome : 'error';
+  try { participantReap.labels(nodeLabel(), out).inc(); } catch (_) {}
+}
+
 function setActiveTransports({ producer, consumer, pipe, plainRecording }) {
   const n = nodeLabel();
   activeTransports.labels(n, 'producer').set(producer || 0);
@@ -403,5 +422,6 @@ module.exports = {
   setActiveRecordings,
   observeSegmentUpload,
   recordWebhookDelivery,
+  observeParticipantReap,
   nodeLabel
 };

@@ -337,6 +337,7 @@ module.exports = (deps) => {
   const OWNED_PATTERNS = [
     /^\/[^\/]+\/whip$/,                  // WHIP POST
     /^\/[^\/]+\/whip\/[^\/]+$/,          // WHIP DELETE (resource URL)
+    /^\/[^\/]+\/participants\/[^\/]+$/,  // explicit participant reap (DELETE)
     /^\/[^\/]+\/whep$/,                  // WHEP POST
     /^\/[^\/]+\/whep\/[^\/]+$/,          // WHEP resource URL (PATCH/DELETE for trickle ICE + teardown)
     /^\/[^\/]+\/recordings$/,            // GET recordings list
@@ -462,6 +463,96 @@ module.exports = (deps) => {
       res.status(500).type('text/plain').send(err.message);
     }
   });
+  // Explicit participant reap — fast-path "leave call" hook for platform-api.
+  //
+  // DELETE /:arn/participants/:participantId
+  //
+  // When the FE clicks "leave call", websocket-gateway forwards the intent to
+  // platform-api, which calls this endpoint instead of waiting ~10-30s for
+  // ICE/DTLS to time out the participant's transports. We look up the room
+  // by ARN, then ask RoomManager.leaveRoom() to evict the participant; that
+  // cascades into producer cleanup via the observer.close listeners installed
+  // in the WHIP POST handler (W6/W7).
+  //
+  // Auth: Bearer streamKey (channel-scoped) OR ADMIN_TOKEN. Never unauthenticated.
+  //
+  // Screen-share sibling: a publisher with id "xxx" may also have spawned a
+  // screen-share pid "xxx:screen" via a second WHIP. Reap that too in the same
+  // call so the FE only needs one round-trip.
+  //
+  // Idempotent: a second call after a successful reap returns 404 (NOT 500).
+  r.delete('/:arn/participants/:participantId', async (req, res) => {
+    let outcome = 'error';
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      const participantId = decodeURIComponent(req.params.participantId);
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) {
+        return res.status(401).json({ error: 'missing bearer token' });
+      }
+      const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
+      if (!ch) return res.status(403).json({ error: 'invalid credentials' });
+
+      const { roomManager, transportManager } = deps;
+      const room = roomManager && roomManager.getRoom(arn);
+      if (!room) {
+        outcome = 'not_found';
+        return res.status(404).json({ error: 'room not found' });
+      }
+
+      // Candidate pids: primary + optional screen-share sibling. Only include
+      // the sibling if it's actually present in the room — keeps the
+      // idempotent "second call → 404" contract intact when only the primary
+      // existed.
+      const candidates = [participantId];
+      const screenPid = `${participantId}:screen`;
+      if (room.participants.has(screenPid)) candidates.push(screenPid);
+
+      // If the primary pid is also absent, treat as 404 (idempotent re-reap).
+      if (!room.participants.has(participantId) && !room.participants.has(screenPid)) {
+        outcome = 'not_found';
+        return res.status(404).json({ error: 'participant not found' });
+      }
+
+      let reaped = 0;
+      for (const pid of candidates) {
+        const part = room.participants.get(pid);
+        if (!part) continue;
+        // Proactively close every producer on this participant so the
+        // observer.close listeners (W6) fire and DTLS state tears down
+        // immediately, rather than waiting on leaveRoom() to cascade.
+        if (transportManager && part.producers) {
+          for (const [prodId] of part.producers) {
+            const prod = transportManager.getProducer && transportManager.getProducer(prodId);
+            if (prod) { try { prod.close(); } catch (_) { /* best-effort */ } }
+          }
+        }
+        // leaveRoom() returns null when the participant is unknown; treat as
+        // benign (idempotent — another reap or DTLS-timeout cleanup beat us
+        // to it). Throws are caught by the outer try/catch → 500.
+        const left = await roomManager.leaveRoom(pid).catch(() => null);
+        if (left) reaped += 1;
+      }
+
+      if (reaped === 0) {
+        outcome = 'not_found';
+        return res.status(404).json({ error: 'participant not found' });
+      }
+
+      outcome = 'reaped';
+      log.info({ arn, participantId, reaped }, 'participant reap');
+      return res.status(204).end();
+    } catch (err) {
+      log.error({ err: err.message, arn: req.params.arn, participantId: req.params.participantId },
+        'participant reap failed');
+      // Don't echo internal err.message; mirrors WHEP DELETE.
+      return res.status(500).json({ error: 'internal error' });
+    } finally {
+      if (typeof metrics.observeParticipantReap === 'function') {
+        metrics.observeParticipantReap(outcome);
+      }
+    }
+  });
+
   // WHEP: raw SDP body (with playback auth + quota check + rate limit, hub#798, hub#1032)
   r.post('/:arn/whep', whepRateLimit, express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), playbackAuthMiddleware(deps), checkViewerQuota(deps), whepHandler(deps));
 
