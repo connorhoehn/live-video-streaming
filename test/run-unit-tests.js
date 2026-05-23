@@ -46,6 +46,7 @@ const UNIT_TESTS = [
   'api/channels/whep.test.js',
   'whep-patch.test.js',
   'whep-patch-integration.test.js',
+  'whep-patch-edges.test.js',
   'api/producers/producers.test.js',
   'api/health.test.js',
   'api/transports/transports.test.js',
