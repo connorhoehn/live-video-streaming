@@ -267,6 +267,7 @@ module.exports = (deps) => {
     /^\/[^\/]+\/whip$/,                  // WHIP POST
     /^\/[^\/]+\/whip\/[^\/]+$/,          // WHIP DELETE (resource URL)
     /^\/[^\/]+\/whep$/,                  // WHEP POST
+    /^\/[^\/]+\/whep\/[^\/]+$/,          // WHEP resource URL (PATCH/DELETE for trickle ICE + teardown)
     /^\/[^\/]+\/recordings$/,            // GET recordings list
     /^\/[^\/]+\/recording-config$/,      // PUT recording config
     /^\/[^\/]+\/thumbnail\.jpg$/,        // GET thumbnail
@@ -385,6 +386,38 @@ module.exports = (deps) => {
   });
   // WHEP: raw SDP body (with playback auth + quota check + rate limit, hub#798, hub#1032)
   r.post('/:arn/whep', whepRateLimit, express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), playbackAuthMiddleware(deps), checkViewerQuota(deps), whepHandler(deps));
+
+  // WHEP PATCH — trickle ICE candidate updates on the consumer transport.
+  // Factory lives in ./whep-patch (sibling); shape mirrors ./whep —
+  // require('./whep-patch')(deps) → [authMiddleware, handler].
+  const [whepPatchAuth, whepPatchHandler] = require('./whep-patch')(deps);
+  r.patch('/:arn/whep/:transportId',
+    whepRateLimit,
+    express.text({ type: ['application/trickle-ice-sdpfrag'], limit: '32kb' }),
+    playbackAuthMiddleware(deps),
+    whepPatchAuth,
+    whepPatchHandler);
+
+  // WHEP teardown — close consumer transport. Mirrors WHIP DELETE but only
+  // permits teardown of consumer-side transports (type === 'consumer'); a WHEP
+  // DELETE must not be able to close a WHIP (producer) transport.
+  r.delete('/:arn/whep/:transportId', playbackAuthMiddleware(deps), async (req, res) => {
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      const { transportId } = req.params;
+      const { transportManager } = deps;
+      const entry = transportManager.transports.get(transportId);
+      if (!entry) return res.status(404).type('text/plain').send('transport not found');
+      if (entry.type !== 'consumer') return res.status(404).type('text/plain').send('transport not found');
+      try { entry.transport.close(); } catch (_) {}
+      transportManager.transports.delete(transportId);
+      log.info({ arn, transportId }, 'WHEP DELETE');
+      res.status(204).end();
+    } catch (err) {
+      log.error({ err: err.message }, 'WHEP DELETE failed');
+      res.status(500).type('text/plain').send(err.message);
+    }
+  });
 
   // HLS playback (per-channel ffmpeg muxer; idempotent ensure on first playlist hit)
   // Apply playback auth + viewer quota (hub#798) to protect authorized channels
