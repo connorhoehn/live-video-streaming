@@ -86,7 +86,9 @@ module.exports = function whepPatch(deps) {
 
       // Restart path — serialize concurrent restarts on this entry.
       const doRestart = async () => {
-        if (entry.etag && ifMatch !== '*' && ifMatch !== entry.etag) {
+        // RFC 7232 §3.1: strong-comparison only. `*` always matches; otherwise
+        // a missing validator (undefined entry.etag) MUST NOT match a strong tag.
+        if (ifMatch !== '*' && ifMatch !== entry.etag) {
           res.status(412).type('text/plain').send('etag mismatch');
           return;
         }

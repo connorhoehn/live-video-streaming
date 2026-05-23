@@ -510,18 +510,9 @@ async function testNullEntryEtagAllowsRestartWithWildcard() {
 }
 
 async function testNullEntryEtagRejectsRestartWithStrongValidator() {
-  // entry.etag undefined + If-Match: "anything".
-  //
-  // PER SPEC (RFC 7232 §3.1): no validator → strong If-Match MUST fail → 412.
-  //
-  // ACTUAL HANDLER BEHAVIOR: the precondition check is gated on
-  // `if (entry.etag && ifMatch !== '*' && ifMatch !== entry.etag)` — when
-  // `entry.etag` is falsy, the guard short-circuits and the restart
-  // proceeds, returning 200. This deviates from the spec.
-  //
-  // We assert the *actual* behavior so the test passes on the current
-  // handler, and we flag the deviation in the assertion message for
-  // future hardening.
+  // RFC 7232 §3.1: strong-comparison `If-Match` against a missing
+  // validator MUST fail. Handler treats undefined entry.etag as
+  // "never matches a strong tag", returning 412.
   const arn = 'arn:test/null-etag-strong';
   const tid = 'transport-nulls-1';
   const channelStore = mockChannelStore({ channels: [{ arn, streamKey: 'k' }] });
@@ -539,16 +530,7 @@ async function testNullEntryEtagRejectsRestartWithStrongValidator() {
   await authMw(req, res, () => {});
   await handler(req, res);
 
-  // FINDING — flag the spec-vs-implementation gap. Assert the actual
-  // 200 so the suite stays green; switch this to 412 when the handler
-  // is hardened to treat falsy entry.etag as "no validator → never
-  // matches a strong tag".
-  assert.strictEqual(
-    res.statusCode,
-    200,
-    'CURRENT BEHAVIOR: undefined entry.etag + strong If-Match → 200 (spec wants 412). ' +
-    'Handler short-circuits precondition when entry.etag is falsy — consider hardening.'
-  );
+  assert.strictEqual(res.statusCode, 412);
 }
 
 // ── Entrypoint ───────────────────────────────────────────────────────────────
@@ -571,7 +553,7 @@ async function main() {
     await runTest('trickle vs restart is keyed off If-Match presence', testTrickleIgnoresIfMatch);
     await runTest('non-ASCII characters in SDP fragment parse cleanly', testNonAsciiInSdpFragment);
     await runTest('undefined entry.etag + If-Match * allows restart', testNullEntryEtagAllowsRestartWithWildcard);
-    await runTest('undefined entry.etag + strong If-Match (current behavior)', testNullEntryEtagRejectsRestartWithStrongValidator);
+    await runTest('undefined entry.etag + strong If-Match returns 412', testNullEntryEtagRejectsRestartWithStrongValidator);
   } finally {
     flags.WHEP_REQUIRE_AUTH = origRequireAuth;
   }
