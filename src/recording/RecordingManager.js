@@ -288,10 +288,38 @@ class RecordingManager {
       const ch = await this.channelStore.get(arn);
       if (!ch) return null;
       const cfg = ch.recordingConfiguration || {};
-      if (!cfg.enabled) return null;
+      if (!cfg.enabled) {
+        // W5 — every prior "empty recording mystery" started here: the bail
+        // returned null with ZERO log line, so operators had no way to tell
+        // whether the channel-store fetch missed the record or whether
+        // recording was simply disabled. Warn level because reaching this
+        // path after a requestChannel() / explicit start is a misconfiguration.
+        log.warn({
+          arn,
+          channelHasConfig: !!ch.recordingConfiguration,
+          destination: cfg.destination !== undefined ? cfg.destination : 'unset',
+          enabled: !!cfg.enabled,
+        }, 'recording start skipped — config disabled or missing');
+        return null;
+      }
 
       const producers = findProducersForChannel(this, arn);
       if (!producers.video && !producers.audio) {
+        // W5 — include room snapshot so the operator can tell whether DTLS
+        // hasn't finished yet (room has participants but no producers) vs
+        // the publisher silently dropped off (no participants at all).
+        let roomParticipantCount = 0;
+        const kinds = new Set();
+        const room = this.roomManager && this.roomManager.getRoom(arn);
+        if (room) {
+          roomParticipantCount = room.participants.size;
+          for (const part of room.participants.values()) {
+            for (const p of part.producers.values()) kinds.add(p.kind);
+          }
+        }
+        log.warn({
+          arn, roomParticipantCount, producerKinds: [...kinds],
+        }, 'recording start — NO_PRODUCERS');
         const err = new Error('no producers in channel');
         err.code = 'NO_PRODUCERS';
         throw err;
@@ -403,9 +431,22 @@ class RecordingManager {
           outFile
         ];
         const ffmpegProc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+        // W5 — accumulate the last ~5 stderr lines so the exit handler can
+        // surface them. ffmpeg's interesting failure messages are always in
+        // the tail (codec mismatch, EOF on UDP, "Conversion failed!"), and
+        // without this buffer the only signal on a 0-byte recording is the
+        // exit code — which is usually 255 regardless of root cause.
+        const stderrBuf = [];
+        const STDERR_BUF_MAX = 5;
         ffmpegProc.stderr.on('data', d => {
           const s = d.toString().trim();
-          if (s) log.debug({ arn, output: s.split('\n').pop() }, 'ffmpeg output');
+          if (!s) return;
+          for (const line of s.split('\n')) {
+            if (!line) continue;
+            stderrBuf.push(line);
+            while (stderrBuf.length > STDERR_BUF_MAX) stderrBuf.shift();
+          }
+          log.debug({ arn, output: s.split('\n').pop() }, 'ffmpeg output');
         });
 
         // K15: give ffmpeg ~200ms to bind its UDP sockets, then resume
@@ -436,7 +477,23 @@ class RecordingManager {
         };
 
         ffmpegProc.on('exit', (code, sig) => {
-          log.info({ arn, code, signal: sig }, 'ffmpeg exited');
+          // W5 — log enough context to diagnose a bad recording from the
+          // exit signal alone. stderrTail is what ffmpeg said right before
+          // bailing; segmentsWritten + durationSoFarMs tell us whether ANY
+          // output landed (helps distinguish "ffmpeg never wrote a byte" from
+          // "ffmpeg crashed near the end after writing 5 segments").
+          const durationSoFarMs = startedAt ? Date.now() - startedAt.getTime() : null;
+          const exitInfo = {
+            arn, exitCode: code, signal: sig,
+            segmentsWritten: session.segments.length,
+            durationSoFarMs,
+            stderrTail: stderrBuf.slice(),
+          };
+          if (code != null && code !== 0) {
+            log.warn(exitInfo, 'ffmpeg exited with nonzero code');
+          } else {
+            log.info(exitInfo, 'ffmpeg exited');
+          }
           // P2 — classify exit: normal (0/255), signal (SIGTERM after stop),
           // crash (anything else). 'crash' drives the alert rule.
           try { metrics.recordFfmpegExit(code, sig); } catch (_) {}

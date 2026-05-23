@@ -91,6 +91,76 @@ module.exports = (deps) => {
     }
   });
 
+  // POST /api/admin/quotas/:accountId/reset
+  //
+  // W5 — emergency drain for leaked counters. Wipes `quota:streams:<account>`
+  // and ALL `quota:viewers:*` keys via SCAN + DEL. Operators reach for this
+  // when the auto-decrement (observer.close) or TTL backstop have both
+  // failed and the account is stuck at MAX_CONCURRENT_STREAMS / 429s. SCAN
+  // is non-blocking — DEL is per-batch so a large key set doesn't stall
+  // Redis. Returns { resetCount } for visibility.
+  r.post('/:accountId/reset', async (req, res) => {
+    const accountId = req.params.accountId;
+    const redisMesh = deps && deps.redisMesh;
+    if (!redisMesh || !redisMesh.connected || !redisMesh.client) {
+      return res.status(503).json({ error: 'redis not connected' });
+    }
+    const client = redisMesh.client;
+    let resetCount = 0;
+    try {
+      // Stream key (exactly one per account).
+      try {
+        const removed = await client.del(`quota:streams:${accountId}`);
+        if (removed) resetCount += removed;
+      } catch (err) {
+        log.warn({ err: err.message, accountId }, 'reset: del stream key failed');
+      }
+
+      // Viewer keys: SCAN cursor-loop, DEL each batch. The node-redis v4 API
+      // exposes `scanIterator` for this; fall back to manual SCAN when not
+      // available (older clients, ioredis-compat shims).
+      const pattern = 'quota:viewers:*';
+      if (typeof client.scanIterator === 'function') {
+        const iter = client.scanIterator({ MATCH: pattern, COUNT: 100 });
+        const batch = [];
+        for await (const key of iter) {
+          batch.push(key);
+          if (batch.length >= 100) {
+            try { resetCount += await client.del(batch); } catch (_) {}
+            batch.length = 0;
+          }
+        }
+        if (batch.length) {
+          try { resetCount += await client.del(batch); } catch (_) {}
+        }
+      } else if (typeof client.scan === 'function') {
+        let cursor = '0';
+        do {
+          const reply = await client.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+          // node-redis v4 returns { cursor, keys }; ioredis returns [cursor, keys[]].
+          let keys;
+          if (Array.isArray(reply)) {
+            cursor = String(reply[0]);
+            keys = reply[1] || [];
+          } else {
+            cursor = String(reply.cursor);
+            keys = reply.keys || [];
+          }
+          if (keys.length) {
+            try { resetCount += await client.del(keys); } catch (_) {}
+          }
+        } while (cursor !== '0');
+      } else {
+        return res.status(503).json({ error: 'redis client missing SCAN support' });
+      }
+      log.warn({ accountId, resetCount }, 'admin quota reset');
+      res.status(200).json({ accountId, resetCount });
+    } catch (err) {
+      log.error({ err: err.message, accountId }, 'POST /quotas/:id/reset failed');
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   // DELETE /api/admin/quotas/:accountId
   r.delete('/:accountId', async (req, res) => {
     const svc = ensureService(deps, res);

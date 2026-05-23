@@ -176,11 +176,38 @@ module.exports = (deps) => {
     const producerSurrogates = []; // shape buildAnswer expects
     const room = deps.roomManager.getRoom(arn);
     const roomParticipantCount = room ? room.participants.size : 0;
+    // W5 — diagnostic snapshot of room state so a single grep can show what
+    // every WHEP saw. Cheap (Set iteration over already-in-memory participants).
+    if (room) {
+      const roomMembers = [];
+      for (const pid of room.participants.keys()) roomMembers.push(pid);
+      log.debug({
+        arn, requesterPid: participantId, targetParticipantId,
+        excludeParticipantId, roomMembers,
+      }, 'WHEP request — room snapshot');
+    }
     for (const m of parsed.media) {
       if (m.type !== 'audio' && m.type !== 'video') continue;
       const found = findProducerOfKind(deps, arn, m.type, targetParticipantId, { exclude: excludeParticipantId });
       if (!found) {
-        log.info({ arn, transportId: tInfo.id, kind: m.type, targetParticipantId, roomParticipantCount }, 'WHEP producer lookup — none available');
+        // W5 — distinguish "no producers exist" from "all producers filtered
+        // by exclude". Without this, the WHEP returns 409 with zero context.
+        let producerKindsSeen = [];
+        let excludedSelfWhenSet = false;
+        if (room) {
+          const kinds = new Set();
+          for (const [pid, part] of room.participants) {
+            for (const p of part.producers.values()) kinds.add(p.kind);
+            if (excludeParticipantId && pid === excludeParticipantId) {
+              excludedSelfWhenSet = true;
+            }
+          }
+          producerKindsSeen = [...kinds];
+        }
+        log.warn({
+          arn, kind: m.type, targetParticipantId, excludeParticipantId,
+          roomParticipantCount, producerKindsSeen, excludedSelfWhenSet,
+        }, 'WHEP producer lookup — none available');
         producerSurrogates.push(null);
         continue;
       }
@@ -238,11 +265,12 @@ module.exports = (deps) => {
     // sdpUtils marks recvonly (it was built for WHIP); flip to sendonly for WHEP.
     answerSdp = answerSdp.replace(/a=recvonly/g, 'a=sendonly');
 
-    // Increment viewer counter on successful WHEP connection (hub#798)
-    if (deps.quotaEnforcer) {
-      await deps.quotaEnforcer.incrementViewers(arn);
-    }
-
+    // W6 — define cleanup + wire it onto tInfo BEFORE incrementViewers so a
+    // DELETE arriving after a throw inside increment (or any code between
+    // wire and increment) can still drain the viewer counter. Without this
+    // ordering, a Redis blip during incrementViewers would leak the viewer
+    // count for the lifetime of the pod.
+    //
     // Session cleanup on transport disconnect/timeout (hub#1033).
     // Idempotent — the DELETE handler at api/channels/index.js also runs
     // cleanup work, and the observer may or may not fire depending on
@@ -256,7 +284,7 @@ module.exports = (deps) => {
       for (const c of consumers) {
         try { c.close(); } catch (_) {}
       }
-      if (deps.quotaEnforcer) {
+      if (deps.quotaEnforcer && tInfo._viewerIncremented) {
         log.info({ arn, transportId: tInfo.id }, 'WHEP decrementing viewer count');
         deps.quotaEnforcer.decrementViewers(arn).catch(() => {});
       }
@@ -268,6 +296,19 @@ module.exports = (deps) => {
     // (rather than duplicating teardown + decrement, which is what
     // caused the double-decrement bug).
     tInfo._cleanupSession = cleanupSession;
+
+    // Increment viewer counter on successful WHEP connection (hub#798).
+    // The `_viewerIncremented` flag lets cleanupSession know whether to
+    // decrement — if increment fails (Redis down) we MUST NOT decrement
+    // below zero on close.
+    if (deps.quotaEnforcer) {
+      try {
+        await deps.quotaEnforcer.incrementViewers(arn);
+        tInfo._viewerIncremented = true;
+      } catch (err) {
+        log.warn({ arn, transportId: tInfo.id, err: err && err.message }, 'WHEP viewer increment failed (continuing)');
+      }
+    }
 
     // Listen for transport state changes (hub#1033)
     if (tInfo.transport && tInfo.transport.observer) {

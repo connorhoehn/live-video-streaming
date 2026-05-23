@@ -63,13 +63,11 @@ function makeWhipHandler(deps) {
         return res.status(415).type('text/plain').send('expected application/sdp body');
       }
 
-      // Quota check: increment stream counter on success (hub#798)
+      // W6 — defer incrementStreams until AFTER connectTransport succeeds
+      // and the observer.close listener is wired. Any throw between increment
+      // and listener-attach previously leaked the counter (DTLS handshake
+      // failed → no listener wired → 429 forever until pod restart).
       const quotaAccount = req.quotaAccount || 'default';
-      let quotaIncremented = false;
-      if (deps.quotaEnforcer) {
-        await deps.quotaEnforcer.incrementStreams(quotaAccount);
-        quotaIncremented = true;
-      }
       // Phase 3: claim ownership BEFORE parsing/creating transport so any
       // concurrent request on another pod resolves the redirect target.
       // Prefer the coordination façade when wired; fall back to direct
@@ -99,6 +97,19 @@ function makeWhipHandler(deps) {
       // DELETE handler can decrement the SAME account the increment
       // applied to (previously hardcoded 'default').
       tInfo._quotaAccount = quotaAccount;
+
+      // W6 — increment + observer.close listener must be ADJACENT with no
+      // awaits between them. The increment carries the quotaIncremented flag
+      // so the observer can know whether to decrement on close.
+      let quotaIncremented = false;
+      if (deps.quotaEnforcer) {
+        try {
+          await deps.quotaEnforcer.incrementStreams(quotaAccount);
+          quotaIncremented = true;
+        } catch (err) {
+          log.warn({ arn, account: quotaAccount, err: err && err.message }, 'WHIP stream increment failed (continuing)');
+        }
+      }
       if (tInfo.transport && tInfo.transport.observer) {
         tInfo.transport.observer.once('close', () => {
           if (deps.webhookDispatcher) {
@@ -118,6 +129,16 @@ function makeWhipHandler(deps) {
             deps.quotaEnforcer.decrementStreams(quotaAccount).catch((e) => {
               log.warn({ err: e && e.message, arn, account: quotaAccount }, 'WHIP auto-decrement failed');
             });
+          }
+          // W6 — release channel ownership when this transport's producers
+          // are gone. A fresh WHIP for the same channel will re-claim. We
+          // skip cheap detection (room.participants.get(participantId)
+          // may already be gone) and always-release — claim() is idempotent
+          // / fast and a leaked claim is a much worse failure mode.
+          if (deps.coordination) {
+            deps.coordination.releaseChannel(arn).catch(() => {});
+          } else if (deps.channelOwnership) {
+            deps.channelOwnership.release(arn).catch(() => {});
           }
         });
       }

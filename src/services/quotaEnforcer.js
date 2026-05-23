@@ -121,6 +121,11 @@ class QuotaEnforcer {
       if (!this.redis || !this.redis.connected) return 0;
       const key = `quota:streams:${account}`;
       const count = await this.redis.client.incr(key);
+      // W6 — TTL backstop. Any leak that escapes the explicit decrement
+      // path eventually drains. 6h is well above any legitimate session
+      // length (mediasoup pods restart on much shorter cadence) so this
+      // can only delete stale keys.
+      try { await this.redis.client.expire(key, 21600); } catch (_) {}
       log.debug({ account, count }, 'stream counter incremented');
       return count;
     } catch (err) {
@@ -194,6 +199,10 @@ class QuotaEnforcer {
       if (!this.redis || !this.redis.connected) return 0;
       const key = `quota:viewers:${arn}`;
       const count = await this.redis.client.incr(key);
+      // W6 — TTL backstop (see incrementStreams). 6 hours; viewer sessions
+      // never legitimately span that long without being recounted on
+      // reconnect.
+      try { await this.redis.client.expire(key, 21600); } catch (_) {}
       log.debug({ arn, count }, 'viewer counter incremented');
       return count;
     } catch (err) {

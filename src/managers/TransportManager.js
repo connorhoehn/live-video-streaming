@@ -232,6 +232,14 @@ class TransportManager extends EventEmitter {
         roomId: options.roomId,
         participantId: options.participantId
       });
+      // W6 — auto-evict the entry on transport close. _attachAutoCleanup
+      // closes the transport on ICE/DTLS failure but does NOT remove the
+      // Map entry — every leaked entry is a dead reference that surfaces
+      // in /api/diagnostics and bloats the WebRtcServer port table.
+      transport.observer.once('close', () => {
+        this.transports.delete(transport.id);
+        try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
+      });
       try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
       _attachWebRtcMetrics(transport);
       _attachAutoCleanup(transport);
@@ -296,6 +304,11 @@ class TransportManager extends EventEmitter {
         createdAt: new Date(),
         roomId: options.roomId,
         participantId: options.participantId
+      });
+      // W6 — see createProducerTransport: auto-evict the Map entry on close.
+      transport.observer.once('close', () => {
+        this.transports.delete(transport.id);
+        try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
       });
       try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
       _attachWebRtcMetrics(transport);
