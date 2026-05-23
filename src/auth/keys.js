@@ -89,4 +89,4 @@ function load() {
 function activeKey() { return load().activeKey; }
 function allPublicKeys() { return load().allPublicKeys; }
 
-module.exports = { activeKey, allPublicKeys, kidFor };
+module.exports = { activeKey, allPublicKeys, kidFor, load };
