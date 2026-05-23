@@ -423,12 +423,18 @@ module.exports = (deps) => {
       const entry = transportManager.transports.get(transportId);
       if (!entry) return res.status(404).type('text/plain').send('transport not found');
       if (entry.type !== 'consumer') return res.status(404).type('text/plain').send('transport not found');
-      try { entry.transport.close(); } catch (_) {}
-      transportManager.transports.delete(transportId);
-      // Decrement viewer counter (audit fix #3). The POST handler at
-      // whep.js:219 incremented; this is the matching release.
-      if (deps.quotaEnforcer) {
-        deps.quotaEnforcer.decrementViewers(arn).catch(() => { /* best effort */ });
+      // Run the WHEP POST-installed cleanup (idempotent — won't double-
+      // decrement viewers if the transport's observer already fired).
+      // Falls back to manual close + decrement when cleanup wasn't
+      // installed (older entries / racing setup).
+      if (typeof entry._cleanupSession === 'function') {
+        entry._cleanupSession();
+      } else {
+        try { entry.transport.close(); } catch (_) {}
+        transportManager.transports.delete(transportId);
+        if (deps.quotaEnforcer) {
+          deps.quotaEnforcer.decrementViewers(arn).catch(() => { /* best effort */ });
+        }
       }
       log.info({ arn, transportId }, 'WHEP DELETE');
       res.status(204).end();

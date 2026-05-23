@@ -665,13 +665,16 @@ class RecordingManager {
           setTimeout(() => { try { ffmpegThumb.kill('SIGKILL'); } catch (_) {} resolve(null); }, 5000);
         });
         if (fs.existsSync(thumbPath)) {
-          // Same backend the segments used.
+          // Same backend the segments used. The storage interface exposes
+          // putFile(key, localPath, contentType) — not `upload`; the old
+          // `upload` check silently fell through to file:// for every
+          // recording, so thumbnailUrl was always a local-disk path that
+          // platform-api couldn't render.
           const backend = this._backendFor(s.config);
-          if (backend && typeof backend.upload === 'function') {
+          if (backend && typeof backend.putFile === 'function') {
             try {
-              const buf = fs.readFileSync(thumbPath);
               const key = `${(s.arnSafe || arn).replace(/[^a-zA-Z0-9._-]/g, '_')}/${s.recordingId}/thumbnail.jpg`;
-              const upRes = await backend.upload(key, buf, 'image/jpeg');
+              const upRes = await backend.putFile(key, thumbPath, 'image/jpeg');
               record.thumbnailUrl = (upRes && upRes.url) || `file://${thumbPath}`;
               record.thumbnailKey = key;
             } catch (_) {

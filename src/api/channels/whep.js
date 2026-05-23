@@ -227,24 +227,31 @@ module.exports = (deps) => {
       await deps.quotaEnforcer.incrementViewers(arn);
     }
 
-    // Session cleanup on transport disconnect/timeout (hub#1033)
+    // Session cleanup on transport disconnect/timeout (hub#1033).
+    // Idempotent — the DELETE handler at api/channels/index.js also runs
+    // cleanup work, and the observer may or may not fire depending on
+    // close ordering; guard via a flag on the transportManager entry so
+    // viewer-count never double-decrements (audit C2).
     const cleanupSession = () => {
+      if (tInfo._cleanedUp) return;
+      tInfo._cleanedUp = true;
       const consumerIds = consumers.map(c => c.id);
       log.info({ arn, transportId: tInfo.id, consumerIds, consumerCount: consumers.length }, 'WHEP session cleanup triggered — closing consumers');
-      // Tear down consumers
       for (const c of consumers) {
         try { c.close(); } catch (_) {}
       }
-      // Decrement viewer counter
       if (deps.quotaEnforcer) {
         log.info({ arn, transportId: tInfo.id }, 'WHEP decrementing viewer count');
         deps.quotaEnforcer.decrementViewers(arn).catch(() => {});
       }
-      // Remove transport from manager
       if (deps.transportManager) {
         deps.transportManager.transports.delete(tInfo.id);
       }
     };
+    // Expose cleanup on the entry so the DELETE handler can call it
+    // (rather than duplicating teardown + decrement, which is what
+    // caused the double-decrement bug).
+    tInfo._cleanupSession = cleanupSession;
 
     // Listen for transport state changes (hub#1033)
     if (tInfo.transport && tInfo.transport.observer) {
