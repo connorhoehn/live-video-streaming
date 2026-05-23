@@ -65,8 +65,10 @@ function makeWhipHandler(deps) {
 
       // Quota check: increment stream counter on success (hub#798)
       const quotaAccount = req.quotaAccount || 'default';
+      let quotaIncremented = false;
       if (deps.quotaEnforcer) {
         await deps.quotaEnforcer.incrementStreams(quotaAccount);
+        quotaIncremented = true;
       }
       // Phase 3: claim ownership BEFORE parsing/creating transport so any
       // concurrent request on another pod resolves the redirect target.
@@ -93,12 +95,29 @@ function makeWhipHandler(deps) {
       if (deps.webhookDispatcher) {
         deps.webhookDispatcher.emit(arn, 'session.created', { sessionId, participantId }).catch(() => {});
       }
+      // Stash the quota account on the transport entry so the explicit
+      // DELETE handler can decrement the SAME account the increment
+      // applied to (previously hardcoded 'default').
+      tInfo._quotaAccount = quotaAccount;
       if (tInfo.transport && tInfo.transport.observer) {
         tInfo.transport.observer.once('close', () => {
           if (deps.webhookDispatcher) {
             deps.webhookDispatcher.emit(arn, 'session.ended', {
               sessionId, participantId, durationMs: Date.now() - sessionStart
             }).catch(() => {});
+          }
+          // Auto-decrement stream quota on any transport close (DTLS
+          // timeout, browser tab close, ICE failure). Without this the
+          // counter only fell on a clean DELETE — every dropped tab
+          // leaked a slot until pod restart (root cause of WHIP 429
+          // "Concurrent stream limit exceeded"). Idempotent via the
+          // _quotaDecremented flag so explicit DELETE doesn't double-
+          // decrement.
+          if (quotaIncremented && deps.quotaEnforcer && !tInfo._quotaDecremented) {
+            tInfo._quotaDecremented = true;
+            deps.quotaEnforcer.decrementStreams(quotaAccount).catch((e) => {
+              log.warn({ err: e && e.message, arn, account: quotaAccount }, 'WHIP auto-decrement failed');
+            });
           }
         });
       }
@@ -372,9 +391,16 @@ module.exports = (deps) => {
         deps.channelOwnership.release(arn).catch(() => {});
       }
 
-      // Decrement stream counter on teardown (hub#798)
-      if (deps.quotaEnforcer) {
-        await deps.quotaEnforcer.decrementStreams('default');
+      // Decrement stream counter on teardown (hub#798). Idempotent —
+      // the transport.observer.close listener installed in the WHIP POST
+      // may have already decremented (e.g. DTLS dropped before the
+      // browser sent DELETE). Use the same quotaAccount that was
+      // incremented; the old code hardcoded 'default' and would leak the
+      // counter for any non-default tier.
+      if (deps.quotaEnforcer && entry && !entry._quotaDecremented) {
+        entry._quotaDecremented = true;
+        const acct = entry._quotaAccount || 'default';
+        await deps.quotaEnforcer.decrementStreams(acct);
       }
 
       log.info({ arn, transportId, participantId }, 'WHIP DELETE');
