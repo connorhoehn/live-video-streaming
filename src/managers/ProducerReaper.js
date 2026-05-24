@@ -39,7 +39,7 @@ const TICK_INTERVAL_MS = parseInt(process.env.REAPER_TICK_INTERVAL_MS, 10) || 50
 // Picked so we never reap a transport mid-handshake or during a momentary
 // network blip — but well short of the ~30s window where mediasoup's own
 // observer.close eventually fires.
-const STUCK_FOR_MS = parseInt(process.env.REAPER_STUCK_FOR_MS, 10) || 10000;
+const STUCK_FOR_MS = parseInt(process.env.REAPER_STUCK_FOR_MS, 10) || 60000;
 
 // Mediasoup ICE/DTLS states we consider "dead". 'disconnected' is the
 // recoverable case — _attachAutoCleanup's grace timer is the primary

@@ -17,7 +17,7 @@ const ProducerReaper = require('./ProducerReaper');
 // at ~73s into the call). 8s is past the typical momentary-jitter window
 // (~1-2s STUN check failures) but still well below the "ghost tile is visible
 // to humans" threshold.
-const ICE_DISCONNECT_GRACE_MS = parseInt(process.env.ICE_DISCONNECT_GRACE_MS, 10) || 8000;
+const ICE_DISCONNECT_GRACE_MS = parseInt(process.env.ICE_DISCONNECT_GRACE_MS, 10) || 20000;
 
 // Mediasoup's ICE consent freshness check: once a transport is connected we
 // expect periodic STUN binding-request/response exchanges. After this many
@@ -28,7 +28,7 @@ const ICE_DISCONNECT_GRACE_MS = parseInt(process.env.ICE_DISCONNECT_GRACE_MS, 10
 // during normal network jitter. 12s is a calmer middle ground: still ~3×
 // faster than default, but well past the WiFi-rebind / wake-from-sleep window
 // that previously masqueraded as a dead publisher.
-const ICE_CONSENT_TIMEOUT_S = parseInt(process.env.ICE_CONSENT_TIMEOUT_S, 10) || 12;
+const ICE_CONSENT_TIMEOUT_S = parseInt(process.env.ICE_CONSENT_TIMEOUT_S, 10) || 25;
 
 // Per-pod admission control. Read once at module load; tests that need to
 // bump the ceiling do so by setting MAX_TRANSPORTS_PER_POD before requiring
