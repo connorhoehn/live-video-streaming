@@ -52,24 +52,23 @@ COPY --from=ffmpeg /ffprobe /usr/local/bin/ffprobe
 
 WORKDIR /app
 
-# distributed-core is a local file dep (file:../distributed-core).
-# Copy it into the build context, then install the main app's deps which
-# resolves the file: link. Finally symlink node_modules into distributed-core
-# so its peer deps (redis) resolve from the app's install.
-COPY distributed-core/ /distributed-core/
-
-# Strip dcore's build scripts. npm v0.17.1+ runs `prepare` on file: deps
-# even with --ignore-scripts; that script tries to run `tsc` which isn't
-# in this slim runtime image. The pre-built dist/ ships in the rsync'd
-# sibling, so we don't need (or want) `prepare` to fire here.
-RUN node -e "const p=require('/distributed-core/package.json'); delete p.scripts; require('fs').writeFileSync('/distributed-core/package.json', JSON.stringify(p,null,2));"
+# distributed-core installs from a github: pin in package.json (private repo).
+# SSH agent forwarding (--mount=type=ssh) is required so npm can clone it.
+# `git` + `openssh-client` are runtime requirements for the git+ssh: protocol;
+# ssh-keyscan seeds the host key so cloning doesn't prompt for confirmation.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git openssh-client \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p -m 0700 /root/.ssh \
+    && ssh-keyscan github.com >> /root/.ssh/known_hosts
 
 COPY package*.json ./
-RUN npm install --omit=dev --no-audit --no-fund
-
-# Symlink /app/node_modules into /distributed-core so its peer deps (redis,
-# eventemitter3, etc.) resolve from the app's install tree.
-RUN rm -rf /distributed-core/node_modules && ln -s /app/node_modules /distributed-core/node_modules
+# Scripts run intentionally:
+#  - mediasoup's postinstall builds the native worker (needs python3+g+make,
+#    installed above).
+#  - distributed-core's `prepare` is guarded by `test -f dist/index.js` and
+#    short-circuits because the tag commits a built dist/, so no tsc needed.
+RUN --mount=type=ssh npm ci --omit=dev --no-audit --no-fund
 
 COPY config.json ./
 COPY src ./src
