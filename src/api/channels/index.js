@@ -341,6 +341,7 @@ module.exports = (deps) => {
     /^\/[^\/]+\/whep$/,                  // WHEP POST
     /^\/[^\/]+\/whep\/[^\/]+$/,          // WHEP resource URL (PATCH/DELETE for trickle ICE + teardown)
     /^\/[^\/]+\/recordings$/,            // GET recordings list
+    /^\/[^\/]+\/recording$/,             // GET live recording state
     /^\/[^\/]+\/recording-config$/,      // PUT recording config
     /^\/[^\/]+\/thumbnail\.jpg$/,        // GET thumbnail
     /^\/[^\/]+\/thumbnail-config$/,      // PUT thumbnail config
@@ -819,6 +820,39 @@ module.exports = (deps) => {
       const items = await recordingManager.listRecordings(arn);
       res.json(items);
     } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // GET /:arn/recording — live recording state for the channel.
+  //
+  // Returns { isRecording, recordingId?, startedAt? } sourced from
+  // RecordingManager.activeRecordings (so the answer is authoritative
+  // for the pod that's actually running ffmpeg). Steered to the owning
+  // pod via OWNED_PATTERNS. Public read — payload is benign metadata
+  // (no streamKey, no segment URLs), and the gateway FE polls this to
+  // drive the in-call REC pill.
+  r.get('/:arn/recording', async (req, res) => {
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      if (!recordingManager) {
+        return res.status(200).json({ isRecording: false });
+      }
+      const running = recordingManager.isRunning(arn);
+      if (!running) {
+        return res.status(200).json({ isRecording: false });
+      }
+      const session = recordingManager.activeRecordings.get(arn);
+      const startedAt = session?.startedAt instanceof Date
+        ? session.startedAt.toISOString()
+        : (session?.startedAt ?? null);
+      return res.status(200).json({
+        isRecording: true,
+        recordingId: session?.recordingId ?? null,
+        startedAt,
+      });
+    } catch (e) {
+      log.error({ err: e.message }, 'GET /:arn/recording failed');
+      return res.status(500).json({ error: e.message });
+    }
   });
 
   // PUT /:arn/recording-config   Bearer streamKey or admin token
