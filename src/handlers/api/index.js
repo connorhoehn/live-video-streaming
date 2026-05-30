@@ -18,6 +18,7 @@ const pipeProducePipe = require('../../api/pipe-transports/pipe-produce');
 const cleanupPipe = require('../../api/pipe-transports/cleanup');
 const cleanupAdmin = require('../../api/admin/cleanup');
 const quotasAdmin = require('../../api/admin/quotas');
+const keysAdmin = require('../../api/admin/keys');
 
 const createRoom = require('../../api/rooms/createRoom');
 const joinRoom = require('../../api/rooms/joinRoom');
@@ -122,6 +123,12 @@ module.exports = (dependencies) => {
   // letting operators give one customer a 100-stream allowance while another
   // gets 10 without restarting pods.
   router.use('/admin/quotas', quotasAdmin(dependencies));
+
+  // Admin JWT signing key rotation (ROADMAP F7 close-out) — POST /api/admin/
+  // keys/rotate generates a new RS256 keypair, promotes it to active, and
+  // keeps the prior kid in JWKS for KEY_GRACE_PERIOD seconds (default 1h)
+  // so already-minted tokens remain verifiable through the transition.
+  router.use('/admin/keys', keysAdmin());
 
   // Lifecycle drain — k8s preStop hook hits this to flip the draining
   // flag BEFORE SIGTERM. Effects: WHIP/WHEP handlers immediately 503 new

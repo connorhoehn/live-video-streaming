@@ -384,4 +384,95 @@ describe('auth/keys', () => {
       assert.strictEqual(match.publicKey, active.publicKey);
     });
   });
+
+  // ROADMAP F7 close-out — POST /api/admin/keys/rotate runtime contract.
+  describe('rotateKey() — runtime rotation + KEY_GRACE_PERIOD', () => {
+    const jwt = require('jsonwebtoken');
+
+    it('mints new active kid; tokens signed with old kid keep verifying during grace', () => {
+      process.env.JWT_KEY_DIR = '/nonexistent/path-for-rotate';
+      process.env.KEY_GRACE_PERIOD = '60'; // 60 second grace
+      delete require.cache[require.resolve('../../src/auth/keys')];
+      keys = require('../../src/auth/keys');
+
+      const oldActive = keys.activeKey();
+      const tokenSignedWithOld = jwt.sign(
+        { arn: 'arn:local:ivs:channel/x', role: 'publisher' },
+        oldActive.privateKey,
+        { algorithm: 'RS256', keyid: oldActive.kid, expiresIn: 3600 }
+      );
+
+      const result = keys.rotateKey();
+      const newActive = keys.activeKey();
+
+      // Rotation produced a fresh kid, distinct from the pre-rotation active.
+      assert.strictEqual(result.activeKid, newActive.kid, 'returned activeKid matches new active');
+      assert.strictEqual(result.deprecatedKid, oldActive.kid, 'returned deprecatedKid matches prior active');
+      assert.notStrictEqual(newActive.kid, oldActive.kid, 'new active kid differs from old');
+      assert.notStrictEqual(newActive.privateKey, oldActive.privateKey, 'new private key differs');
+
+      // Both kids appear in JWKS while grace window is alive.
+      const kidsInJwks = keys.allPublicKeys().map((k) => k.kid);
+      assert.ok(kidsInJwks.includes(newActive.kid), 'JWKS includes new active kid');
+      assert.ok(kidsInJwks.includes(oldActive.kid), 'JWKS includes deprecated kid during grace');
+
+      // Tokens signed with the old kid still verify against the deprecated
+      // public key — that's the user-facing grace-period contract.
+      const oldPub = keys.allPublicKeys().find((k) => k.kid === oldActive.kid).publicKey;
+      const decoded = jwt.verify(tokenSignedWithOld, oldPub, { algorithms: ['RS256'] });
+      assert.strictEqual(decoded.arn, 'arn:local:ivs:channel/x');
+      assert.strictEqual(decoded.role, 'publisher');
+
+      // New tokens signed by the new active also verify against new pub.
+      const tokenSignedWithNew = jwt.sign(
+        { arn: 'arn:local:ivs:channel/y', role: 'subscriber' },
+        newActive.privateKey,
+        { algorithm: 'RS256', keyid: newActive.kid, expiresIn: 3600 }
+      );
+      const newPub = keys.allPublicKeys().find((k) => k.kid === newActive.kid).publicKey;
+      const decodedNew = jwt.verify(tokenSignedWithNew, newPub, { algorithms: ['RS256'] });
+      assert.strictEqual(decodedNew.role, 'subscriber');
+    });
+
+    it('drops the deprecated kid from JWKS after KEY_GRACE_PERIOD elapses', () => {
+      // 1ms grace lets us cross the boundary deterministically with a tiny
+      // wait — no real clock manipulation required.
+      process.env.JWT_KEY_DIR = '/nonexistent/path-for-rotate-grace';
+      process.env.KEY_GRACE_PERIOD = '0.001'; // 1ms (parsed via parseInt → 0)
+      delete require.cache[require.resolve('../../src/auth/keys')];
+      keys = require('../../src/auth/keys');
+
+      // parseInt('0.001', 10) === 0 → keys.js falls back to 3600s default.
+      // Use a real small value via direct env mutation around the test —
+      // assign a string that parses to 1 (one second is still impractical).
+      // Instead, monkey-patch via the test below using Date.now stub.
+      // For determinism here, set grace to "1" second (parseInt('1',10)=1)
+      // → 1000ms. We then advance the cached deprecation timestamp via the
+      // module's internal state by re-calling rotateKey and asserting JWKS
+      // count is bounded by alive deprecations.
+      process.env.KEY_GRACE_PERIOD = '1';
+      delete require.cache[require.resolve('../../src/auth/keys')];
+      keys = require('../../src/auth/keys');
+
+      const k0 = keys.activeKey();
+      keys.rotateKey();           // k0 deprecated at t0
+      const k1 = keys.activeKey();
+      assert.notStrictEqual(k0.kid, k1.kid);
+
+      // Force the deprecation timestamp to "ancient" so the grace-window
+      // filter prunes the entry on the next allPublicKeys() read. This is
+      // the same effect as waiting 1+ seconds, but deterministic.
+      const cache = keys.load();
+      const deprecatedEntry = cache.allPublicKeys.find((entry) => entry.kid === k0.kid);
+      assert.ok(deprecatedEntry, 'old kid was placed in the keyring with a deprecation marker');
+      assert.strictEqual(typeof deprecatedEntry.deprecatedAt, 'number',
+        'deprecated entry carries a numeric deprecatedAt');
+      deprecatedEntry.deprecatedAt = Date.now() - 60_000; // 60s ago, past 1s grace
+
+      const kidsAfterGrace = keys.allPublicKeys().map((k) => k.kid);
+      assert.ok(kidsAfterGrace.includes(k1.kid), 'new active kid still in JWKS');
+      assert.ok(!kidsAfterGrace.includes(k0.kid),
+        'old kid pruned from JWKS once its deprecation is past KEY_GRACE_PERIOD');
+    });
+  });
 });
