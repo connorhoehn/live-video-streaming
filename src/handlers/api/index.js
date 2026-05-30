@@ -74,7 +74,12 @@ const eventSubscriptionsRouter = require('../../api/event-subscriptions');
 const callsRouter = require('../../api/calls/index');
 
 // Sessions alias layer — Path B VNL→LVS gateway cutover.
-// Cognito JWT auth is applied at the router level.
+// Cognito JWT is wired per-route inside sessionsRouter on the 3 lifecycle
+// endpoints (POST /, /:id/join, /:id/end). The /sessions mount is doubled
+// below: sessionsRouter handles the lifecycle 3, the channels router
+// instance is re-mounted at /sessions to alias the rest (WHIP, WHEP,
+// recording state, chat, clips, taps, …) using channels' native per-route
+// auth (stream key + admin token + playback) — NOT Cognito.
 const sessionsRouter = require('../../api/sessions/index');
 const cognitoAuth = require('../../middleware/cognito-auth');
 
@@ -82,8 +87,13 @@ module.exports = (dependencies) => {
   // Mount signaling API routes
   router.use('/signaling', signalingApi(dependencies));
 
-  // Mount channels API
-  router.use('/channels', channelsRouter(dependencies));
+  // Mount channels API. The router instance is also re-mounted under
+  // /sessions further down to alias the channel surface for platform-api
+  // consumers — keep ONE instance so rate-limiter state + middleware
+  // closures are shared (two instances would double rate-limit budgets
+  // and split metrics).
+  const channelsRouterInstance = channelsRouter(dependencies);
+  router.use('/channels', channelsRouterInstance);
 
   // Admin: channel reaper for ghost-channel cleanup
   router.use('/admin/channels', channelsAdmin(dependencies));
@@ -153,10 +163,21 @@ module.exports = (dependencies) => {
   // Voice calling API
   router.use('/calls', callsRouter(dependencies));
 
-  // Sessions alias layer — Path B VNL→LVS gateway cutover.
-  // Cognito JWT is validated on every request; LVS_AUTH_BYPASS=true bypasses
-  // validation in non-production environments for local development.
-  router.use('/sessions', cognitoAuth, sessionsRouter(dependencies));
+  // Sessions lifecycle (Path B VNL→LVS gateway cutover) — POST /, /:id/join,
+  // /:id/end. Cognito JWT validation is wired per-route INSIDE this router
+  // via the `cognitoAuth` dep so only the lifecycle 3 are gated; the
+  // channel-shape alias mounted directly below uses its own per-route auth.
+  // LVS_AUTH_BYPASS=true bypasses Cognito validation in non-production
+  // environments for local development.
+  router.use('/sessions', sessionsRouter({ ...dependencies, cognitoAuth }));
+
+  // Channels alias under /sessions — same handler instance as /api/channels.
+  // Lets platform-api consumers speak "session" vocabulary against IVS-shape
+  // routes (GET /api/sessions/<arn>, POST /api/sessions/<arn>/whip,
+  // GET /api/sessions/<arn>/recording, etc.) without learning the
+  // /api/channels/* URL form. Falls through after the sessions router
+  // above handles its 3 lifecycle endpoints.
+  router.use('/sessions', channelsRouterInstance);
 
   // Router RTP capabilities
   router.get('/router-rtp-capabilities', (req, res) => {

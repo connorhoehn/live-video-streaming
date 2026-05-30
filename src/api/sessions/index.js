@@ -29,10 +29,18 @@ module.exports = (deps) => {
   const router = express.Router();
   const { channelStore } = deps;
 
+  // Cognito JWT validation is wired PER-ROUTE on the 3 lifecycle endpoints
+  // (POST /, /:id/join, /:id/end). Mount-level cognito would also gate the
+  // /api/sessions/<arn>/* channels-router alias (mounted alongside this
+  // router at the same prefix), but those alias routes use participant
+  // tokens / stream keys — not Cognito — so the gates must be disjoint.
+  // Tests that don't pass cognitoAuth get a no-op pass-through.
+  const cognitoAuth = deps.cognitoAuth || ((_req, _res, next) => next());
+
   // ── POST /api/sessions ─────────────────────────────────────────────────────
   // Body: { name?, type?, creatorId, metadata? }
   // Returns: { sessionId, channelArn, createdAt, joinUrl, viewerUrl, hostToken }
-  router.post('/', async (req, res) => {
+  router.post('/', cognitoAuth, async (req, res) => {
     try {
       const { name, type, creatorId, metadata } = req.body || {};
 
@@ -74,7 +82,7 @@ module.exports = (deps) => {
   // ── POST /api/sessions/:id/join ────────────────────────────────────────────
   // Body: { userId, displayName, role? }
   // Returns: { token, websocketUrl, expiresAt }
-  router.post('/:id/join', async (req, res) => {
+  router.post('/:id/join', cognitoAuth, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.id);
       const { userId, displayName, role } = req.body || {};
@@ -133,7 +141,7 @@ module.exports = (deps) => {
   //   on a text/plain hit is fine. No preflight: sendBeacon's POST
   //   with text/plain is a CORS-simple request.
   // Returns: { sessionId, endedAt, durationMs }
-  router.post('/:id/end', async (req, res) => {
+  router.post('/:id/end', cognitoAuth, async (req, res) => {
     // Reflective CORS so a sendBeacon from a third-party origin (gateway
     // running on a different host than the SFU) is accepted regardless of
     // the global cors() defaults. Reflective rather than '*' because if

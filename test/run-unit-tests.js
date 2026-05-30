@@ -42,6 +42,7 @@ const UNIT_TESTS = [
   'api/channels/timedMetadata.test.js',
   'api/channels/participantTokens.test.js',
   'api/sessions/sessions.test.js',
+  'api/sessions/sessions-alias.test.js',
   'api/channels/chatBans.test.js',
   'api/channels/participantReap.test.js',
   'api/channels/whep.test.js',
