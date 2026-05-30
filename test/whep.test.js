@@ -82,7 +82,7 @@ function mockRoomManager({ rooms = [] } = {}) {
   };
 }
 
-function mockTransportManager({ canConsumeResult = true } = {}) {
+function mockTransportManager({ canConsumeResult = true, withObserver = false } = {}) {
   const transports = new Map();
   const consumers = new Map();
   let transportIdCounter = 3000;
@@ -90,6 +90,20 @@ function mockTransportManager({ canConsumeResult = true } = {}) {
   return {
     async createConsumerTransport({ roomId, participantId }) {
       const id = `transport-${transportIdCounter++}`;
+      // EventEmitter-shaped observer so whep.js can subscribe to
+      // dtlsstatechange — used by the dtls=connected → PLI test below.
+      // Off by default to keep legacy tests unchanged.
+      let observer = null;
+      let transportObj = null;
+      if (withObserver) {
+        const handlers = { dtlsstatechange: [], close: [] };
+        observer = {
+          on: (ev, fn) => { (handlers[ev] || (handlers[ev] = [])).push(fn); },
+          once: (ev, fn) => { (handlers[ev] || (handlers[ev] = [])).push(fn); },
+          emit: (ev, ...args) => { for (const h of (handlers[ev] || [])) h(...args); },
+        };
+        transportObj = { observer, dtlsState: 'new', close: () => {} };
+      }
       const t = {
         id,
         roomId,
@@ -98,6 +112,7 @@ function mockTransportManager({ canConsumeResult = true } = {}) {
         iceParameters: { usernameFragment: 'whep', password: 'whep1234567890' },
         iceCandidates: [{ foundation: 'udp', priority: 1, ip: '127.0.0.1', port: 20000, type: 'host' }],
         dtlsParameters: { role: 'auto', fingerprints: [{ algorithm: 'sha-256', value: 'DD:EE:FF' }] },
+        transport: transportObj,
       };
       transports.set(id, t);
       return t;
@@ -126,10 +141,20 @@ function mockTransportManager({ canConsumeResult = true } = {}) {
           rtcp: { cname: 'whep-consumer', reducedSize: true },
         },
         paused,
+        // requestKeyFrame counter — assertions in the dtls=connected test
+        // read this to verify the PLI fires on state transition.
+        _pliCount: 0,
+        requestKeyFrame() { this._pliCount += 1; },
       };
       consumers.set(id, { consumer });
       return { consumer };
     },
+    // Production code reads `transportManager.transports` directly (e.g.
+    // whep.js:378 stashes the WHEP ETag on the entry, cleanupSession deletes
+    // the entry on transport-close). The underscore-prefixed aliases below
+    // are kept so legacy test bodies still resolve.
+    transports,
+    consumers,
     _transports: transports,
     _consumers: consumers,
     // findProducerOfKind in whep.js calls these for the liveness +
@@ -688,6 +713,55 @@ async function testDtlsNewProducerIsRejected() {
   }
 }
 
+async function testDtlsConnectedFiresPliKeyframe() {
+  // hub#1072: PLI on dtls=connected. The legacy 500/1500/3000ms timers
+  // miss when DTLS takes >3s (busy cluster, MTU probe retry); a state-
+  // change-triggered PLI bounds the worst case to "the moment the
+  // consumer transport becomes deliverable."
+  const arn = 'arn:local:channel:test/dtls-connected-pli';
+  const channelStore = mockChannelStore({ channels: [{ arn, streamKey: 'k' }] });
+  const part = { participantId: 'p', producers: new Map([['p-video', { id: 'p-video', kind: 'video' }]]) };
+  const room = { roomId: arn, participants: new Map([['p', part]]) };
+  const roomManager = mockRoomManager({ rooms: [room] });
+  const transportManager = mockTransportManager({ withObserver: true });
+  const router = mockRouter();
+
+  const flags = require('../src/config/flags');
+  const orig = flags.WHEP_REQUIRE_AUTH;
+  flags.WHEP_REQUIRE_AUTH = false;
+  try {
+    const [authMw, handler] = require('../src/api/channels/whep')({ channelStore, roomManager, transportManager, router });
+    const req = makeReq({ params: { arn: encodeURIComponent(arn) }, body: VALID_RECVONLY_SDP });
+    const res = makeRes();
+    await authMw(req, res, () => {});
+    await handler(req, res);
+    assert.strictEqual(res.statusCode, 201, 'WHEP must succeed for the dtls-connected test');
+    const videoConsumers = Array.from(transportManager.consumers.values())
+      .map(c => c.consumer)
+      .filter(c => c.kind === 'video');
+    assert.ok(videoConsumers.length >= 1, 'expected at least 1 video consumer');
+    const pliBefore = videoConsumers.reduce((acc, c) => acc + c._pliCount, 0);
+    // Simulate the transport reaching dtls='connected' AFTER the answer is
+    // returned. The handler installed an observer.on('dtlsstatechange') —
+    // emit and verify the PLI cascade.
+    const transportInfos = Array.from(transportManager.transports.values());
+    const tInfo = transportInfos[transportInfos.length - 1];
+    assert.ok(tInfo && tInfo.transport && tInfo.transport.observer, 'expected mock observer');
+    tInfo.transport.observer.emit('dtlsstatechange', 'connected');
+    const pliAfter = videoConsumers.reduce((acc, c) => acc + c._pliCount, 0);
+    assert.ok(
+      pliAfter > pliBefore,
+      `expected requestKeyFrame() to fire on dtls='connected' (before=${pliBefore}, after=${pliAfter})`
+    );
+    // dtls='closed' must NOT also fire PLI — early return after cleanup.
+    tInfo.transport.observer.emit('dtlsstatechange', 'closed');
+    const pliAfterClosed = videoConsumers.reduce((acc, c) => acc + c._pliCount, 0);
+    assert.strictEqual(pliAfterClosed, pliAfter, 'dtls=closed must not trigger PLI');
+  } finally {
+    flags.WHEP_REQUIRE_AUTH = orig;
+  }
+}
+
 async function main() {
   console.log('\n=== WHEP endpoint integration tests (hub#348) ===');
   const results = [];
@@ -704,6 +778,7 @@ async function main() {
   results.push(await runTest('?participantId=X with no match returns 409 (no silent fallback)', testParticipantIdMismatchReturns409));
   results.push(await runTest('producer with dtls=connecting is selectable (race-window fix)', testDtlsConnectingProducerIsAcceptable));
   results.push(await runTest('producer stuck in dtls=new is skipped', testDtlsNewProducerIsRejected));
+  results.push(await runTest('dtls=connected fires PLI keyframe (hub#1072)', testDtlsConnectedFiresPliKeyframe));
 
   const passed = results.filter(Boolean).length;
   const total = results.length;

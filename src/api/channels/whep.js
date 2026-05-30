@@ -323,11 +323,26 @@ module.exports = (deps) => {
     }
 
     // Listen for transport state changes (hub#1033)
+    // hub#1072: also fire keyframe requests on dtls='connected' so a
+    // slow DTLS handshake (busy local cluster, IPv6 fallback, MTU probe
+    // retry) doesn't miss the fixed 500/1500/3000ms PLI cadence below
+    // and leave the viewer's decoder waiting for the next GOP boundary
+    // (manifests as transient black-frame on remote tiles).
     if (tInfo.transport && tInfo.transport.observer) {
       tInfo.transport.observer.on('dtlsstatechange', (state) => {
         if (state === 'closed' || state === 'failed') {
           log.info({ arn, transportId: tInfo.id, dtlsState: state }, 'WHEP transport closed/failed');
           cleanupSession();
+          return;
+        }
+        if (state === 'connected') {
+          const videoConsumers = consumers.filter(c => c.kind === 'video');
+          if (videoConsumers.length) {
+            log.info({ arn, transportId: tInfo.id, videoConsumerCount: videoConsumers.length }, 'WHEP dtls=connected — firing PLI');
+            for (const c of videoConsumers) {
+              try { c.requestKeyFrame(); } catch (_) {}
+            }
+          }
         }
       });
     }
