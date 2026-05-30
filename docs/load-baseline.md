@@ -136,6 +136,15 @@ extraction). Remaining gaps:
    be channel-store contention, ownership-claim race, or just a
    too-aggressive create-rate in the harness. Add a 100 ms inter-create
    delay or batch through a single transaction.
+   _Addressed in hub#997:_ harness now spaces creates by
+   `CHANNEL_CREATE_DELAY_MS=100` (default) and captures `curl_rc` +
+   `http_code` + raw response on each failure, so the next occurrence
+   reports whether it was a true 5xx, a connection drop, or an empty
+   200. Server-side, `POST /api/channels` wraps `channelStore.create`
+   with `createWithRetry` (50/100/200ms ±20% jitter) to absorb
+   transient Redis socket churn. Operator re-run on a 3-pod cluster
+   pending — expectation is 0 failures or, if any remain, a diagnostic
+   that points at the actual root cause.
 4. **Wire per-pod sample distribution check.** A "fairness" metric in
    the report would have flagged the sfu-2=0 case automatically.
 5. **Stress-tier (`50 × 500`).** Colima can't host that; needs the EC2

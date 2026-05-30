@@ -19,6 +19,7 @@ const metrics = require('../../observability/metrics');
 const clusterMetrics = require('../../observability/cluster-metrics');
 const { checkStreamQuota, checkViewerQuota } = require('../../middleware/quotaMiddleware');
 const { createWhipRateLimit, createWhepRateLimit } = require('../../middleware/rateLimit');
+const { createWithRetry } = require('./createRetry');
 
 // WHIP POST handler — inlined so admin-token bypass + producer auto-cleanup survive pod restarts
 // without needing a separate kubectl cp for whip.js.
@@ -713,15 +714,30 @@ module.exports = (deps) => {
 
   // Channel create — admin-gated. GET endpoints (list / get-by-arn) remain
   // open for discovery; only the bare POST changes.
+  //
+  // hub#997: 3/10 channel-creates failed under concurrent harness load
+  // (`docs/load-baseline.md`, Run 1 follow-up #3). createWithRetry
+  // absorbs transient Redis socket churn without changing the success
+  // path; on the first attempt it runs exactly once and returns. Total
+  // worst-case wall time across all retries is ~350ms (50+100+200 base
+  // + ±20% jitter), well under the harness's --max-time budget (10s).
+  // The harness-side flakiness (no curl --max-time, `2>/dev/null ||
+  // true` swallowing errors) is fixed separately in
+  // `scripts/validate-sustained-load.sh`.
   r.post('/', adminAuth, express.json({ limit: '16kb' }), async (req, res) => {
+    const body = req.body || {};
     try {
-      const channel = await channelStore.create({
-        name: req.body && req.body.name,
-        webhookUrl: req.body && req.body.webhookUrl,
-        recordingConfiguration: req.body && req.body.recordingConfiguration,
-        thumbnailConfig: req.body && req.body.thumbnailConfig,
-        authorized: req.body && req.body.authorized,
-        type: req.body && req.body.type
+      const channel = await createWithRetry(channelStore, {
+        name: body.name,
+        webhookUrl: body.webhookUrl,
+        recordingConfiguration: body.recordingConfiguration,
+        thumbnailConfig: body.thumbnailConfig,
+        authorized: body.authorized,
+        type: body.type
+      }, {
+        onRetry: (attempt, retryAfterMs, err) => log.warn({
+          attempt, retryAfterMs, err: err && err.message
+        }, 'channel-create transient error — retrying')
       });
       if (deps.webhookDispatcher) {
         deps.webhookDispatcher.emit(channel.arn, 'channel.created', {
@@ -729,7 +745,9 @@ module.exports = (deps) => {
         }).catch(() => {});
       }
       res.status(201).json(channel);
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    } catch (e) {
+      res.status(500).json({ error: e && e.message });
+    }
   });
 
   // GET /:arn/thumbnail.jpg — stream the most recent JPEG. Auto-starts pipeline.

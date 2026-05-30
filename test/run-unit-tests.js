@@ -34,6 +34,7 @@ const UNIT_TESTS = [
   'rate-limit.test.js',
   'api/channels/playbackTokens.test.js',
   'api/channels/clips.test.js',
+  'api/channels/createRetry.test.js',
   'api/admin/cleanup.test.js',
   'api/admin/quotas.test.js',
   'account-limits.test.js',

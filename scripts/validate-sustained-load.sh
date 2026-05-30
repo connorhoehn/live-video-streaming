@@ -117,17 +117,32 @@ ok "test source (${IVF} bytes)"
 # ──────────────────────────────────────────────────────────────────────────────
 hdr "3. provision $N_PUBLISHERS channels"
 SFU_ARRAY=($SFU_PODS)
+# hub#997: previous runs dropped 3/10 channel-creates and we couldn't see why
+# because `2>/dev/null || true` swallowed curl's stderr. Three fixes here:
+#   1. --max-time 10 (so a hung connect fails LOUDLY at 10s instead of
+#      blocking the whole driver),
+#   2. -w '\n%{http_code}' to capture the HTTP status separately from the
+#      body so the warn line distinguishes "5xx with body" from "no
+#      response at all" (curl exit code) from "200 but empty body"
+#      (Redis-write succeeded but JSON encode failed),
+#   3. CHANNEL_CREATE_DELAY_MS=100 inter-create pause (per
+#      `docs/load-baseline.md` Run 2 follow-up #3) so a 3-pod colima
+#      cluster doesn't see the whole burst land in one event-loop tick.
+CHANNEL_CREATE_DELAY_MS=${CHANNEL_CREATE_DELAY_MS:-100}
 for i in $(seq 1 "$N_PUBLISHERS"); do
   sfu="${SFU_ARRAY[$(( (i-1) % N_SFU ))]}"
-  resp=$(kubectl -n "$NS" exec "$WCLI" -- \
-    curl -sS -X POST "http://$sfu.sfu:3001/api/channels" \
+  raw=$(kubectl -n "$NS" exec "$WCLI" -- \
+    curl -sS --max-time 10 -w '\n%{http_code}' -X POST "http://$sfu.sfu:3001/api/channels" \
     -H 'Content-Type: application/json' \
     -H "Authorization: Bearer $ADMIN_TOKEN" \
-    -d "{\"name\":\"sustained-$i\"}" 2>/dev/null || true)
-  arn=$(echo "$resp" | jq -r '.arn // empty')
-  key=$(echo "$resp" | jq -r '.streamKey // empty')
+    -d "{\"name\":\"sustained-$i\"}" 2>&1)
+  curl_rc=$?
+  http_code=$(printf '%s' "$raw" | tail -n1)
+  resp=$(printf '%s' "$raw" | sed '$d')
+  arn=$(printf '%s' "$resp" | jq -r '.arn // empty' 2>/dev/null)
+  key=$(printf '%s' "$resp" | jq -r '.streamKey // empty' 2>/dev/null)
   if [ -z "$arn" ] || [ -z "$key" ]; then
-    warn "publisher #$i: channel create failed (resp=$resp)"
+    warn "publisher #$i: channel create failed (sfu=$sfu curl_rc=$curl_rc http=$http_code resp=$resp)"
     continue
   fi
   ARNS+=("$arn")
@@ -140,6 +155,10 @@ for i in $(seq 1 "$N_PUBLISHERS"); do
       --file /tmp/sustained-load-source.ivf \
       >>/tmp/sustained-pub.log 2>&1 &
   " >/dev/null 2>&1 || warn "publisher #$i wcli launch failed"
+  # Inter-create pause; see hub#997 comment block above.
+  if [ "$CHANNEL_CREATE_DELAY_MS" -gt 0 ] && [ "$i" -lt "$N_PUBLISHERS" ]; then
+    sleep "$(awk "BEGIN { printf \"%.3f\", $CHANNEL_CREATE_DELAY_MS / 1000 }")"
+  fi
 done
 ok "spawned ${#ARNS[@]} publishers"
 
