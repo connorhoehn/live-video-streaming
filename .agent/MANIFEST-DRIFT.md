@@ -1,9 +1,11 @@
 # SFU manifest drift: `k8s/sfu.yaml` vs `k8s/base/sfu.yaml`
 
-Audit date: 2026-05-12. **Mostly resolved 2026-05-12** — see "Resolution"
-section at the bottom. Items 4 (`HOST`), 5 (`ENABLE_UDP`), 7 (`jwt-keys`)
-were merged into `k8s/base/sfu.yaml`, and Tilt-only differences moved to
-the new `k8s/overlays/local/` overlay.
+Audit date: 2026-05-12. **Fully resolved 2026-05-30** (hub#1000) — see
+"Final resolution" section at the bottom. Items 4 / 5 / 7 merged into
+`k8s/base/sfu.yaml` on 2026-05-12; the remaining drifts (1 / 2 / 3 / 6 /
+8 / 9 / 10) closed by deleting `k8s/sfu.yaml` and pointing the Tiltfile
+at `k8s/overlays/local/`. Tracked here for historical context only —
+no open follow-ups.
 
 Background: `k8s/sfu.yaml` is the flat manifest loaded by `Tiltfile`
 (line 108). `k8s/base/sfu.yaml` is the kustomize base loaded by every
@@ -90,14 +92,48 @@ Shipped:
 
 Not shipped (deferred):
 
-- **Drift #1, #2, #3 (label, replicas, image tag)** — these are now
-  handled in the local overlay, not yet removed from `k8s/sfu.yaml`. The
-  flat manifest is still wired to Tilt; switching the Tiltfile to
-  `k8s_yaml(kustomize('k8s/overlays/local'))` and deleting `k8s/sfu.yaml`
-  is the next step but invasive enough to land in its own session.
-- **Drift #6 (REDIS_URL FQDN vs short)** — cosmetic, untouched.
-- **Drift #8, #9, #10 (comment-only)** — untouched. Re-merge the verbose
-  comments from `k8s/sfu.yaml` into the base when the flat is deleted.
+- _(empty — all deferred items closed in the 2026-05-21 → 2026-05-30
+  follow-up; see "Final resolution" below.)_
+
+## Final resolution (2026-05-30, hub#1000)
+
+All originally-deferred drift items are closed. `k8s/sfu.yaml` no longer
+exists in tree; `k8s/overlays/local/` is the single Tilt entry-point.
+
+- **Drift #1 / #2 / #3 (label, replicas, image tag)** — flat manifest
+  `k8s/sfu.yaml` deleted (commit 278a75c). `Tiltfile:109` now reads
+  `k8s_yaml(kustomize('k8s/overlays/local'))`. The local overlay's
+  JSON Patch (`k8s/overlays/local/sfu-local-patch.yaml`) carries the
+  `managed-by: tilt` label so the Tiltfile guard at line 13-16 still
+  recognizes the deployment as its own. Tilt's
+  `docker_build_with_restart` supplies the image tag; the base no
+  longer pins one.
+- **Drift #6 (REDIS_URL)** — base settled on the short-form
+  `redis://redis:6377` (`k8s/base/sfu.yaml:135-136`). No overlay
+  overrides it, so the FQDN form is gone from the tree.
+- **Drift #8 / #9 / #10 (comment-only)** — the rich inline rationale
+  (replicas guard at lines 23-29, terminationGracePeriodSeconds budget
+  breakdown at lines 39-55, MEDIASOUP_ANNOUNCED_IP_TCP note at lines
+  110-117, jwt-keys ephemeral-fallback explanation at lines 159-169,
+  livenessProbe rationale at lines 197-200) is now in
+  `k8s/base/sfu.yaml`. The local overlay also documents the
+  intentional `replicas: 3` no-op replace + the host-loopback ICE-TCP
+  routing rationale.
+
+Re-validated 2026-05-30:
+
+- `kubectl kustomize k8s/overlays/local/` → clean build, no errors.
+- `kubectl kustomize k8s/overlays/ec2/` → clean build, no errors.
+- `Tiltfile:109` → `k8s_yaml(kustomize('k8s/overlays/local'))`.
+- `k8s/sfu.yaml` → does not exist.
+
+NOTE: A `hack/dev-up.sh` end-to-end smoke (the original resolution
+plan's step 6 regression-check via `validate-cross-pod-watch.sh` +
+`validate-dcore-mode.sh`) requires a live Colima / k3d cluster + Tilt
+runtime, which is out of scope for the doc-cutover commit. Those
+validators should run on the operator's next `dev-up` cycle; a failure
+there would land as a follow-up hub task, not a regression on this
+audit.
 
 Validated:
 
