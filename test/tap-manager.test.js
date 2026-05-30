@@ -695,6 +695,136 @@ async function testFindProducersForChannelMeshPipe() {
   assert.strictEqual(session.consumers[1].producerId, 'piped_video');
 }
 
+// Webhook-PCM end-to-end: a stub HTTP sink receives the chunked PCM bytes that
+// TapManager re-frames from ffmpeg stdout. Asserts both that the bytes arrive
+// AND that the metadata headers a downstream Whisper/Deepgram consumer would
+// need are set.
+async function testWebhookPcmBytesArriveAtSink() {
+  const http = require('http');
+  const received = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      received.push({ method: req.method, headers: req.headers, body: Buffer.concat(chunks) });
+      res.writeHead(200); res.end();
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const url = `http://127.0.0.1:${port}/audio`;
+
+  try {
+    delete require.cache[require.resolve('../src/taps/TapManager')];
+    const TapManager = withMocks({ spawn: mockSpawn }, () => require('../src/taps/TapManager'));
+
+    const router = new MockRouter();
+    const transportManager = mockTransportManager();
+    const channelStore = mockChannelStore();
+    const roomManager = mockRoomManager({
+      'arn:bytes': { participants: new Map([
+        ['part1', { producers: new Map([['prod_audio', { id: 'prod_audio', kind: 'audio' }]]) }]
+      ]) }
+    });
+    const meshPipeManager = mockMeshPipeManager([]);
+    const redisMesh = mockRedisMesh();
+
+    const mgr = new TapManager({
+      router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh,
+      defaultPcmSampleRate: 16000
+    });
+
+    const chunkMs = 100;
+    const tap = await mgr.createTap({
+      arn: 'arn:bytes',
+      kinds: ['audio'],
+      destination: { type: 'webhook-pcm', url, chunkMs }
+    });
+
+    const session = mgr.taps.get(tap.tapId);
+    // bytesPerChunk = round(sampleRate * chunkMs/1000) * 2 (mono s16le).
+    const bytesPerChunk = Math.round(16000 * (chunkMs / 1000)) * 2;
+    session.ffmpegProc.stdout.emit('data', Buffer.alloc(bytesPerChunk * 2, 0xab));
+
+    const deadline = Date.now() + 2000;
+    while (received.length < 2 && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+
+    assert.strictEqual(received.length, 2, `expected 2 POSTs at sink; got ${received.length}`);
+    for (const r of received) {
+      assert.strictEqual(r.method, 'POST');
+      assert.strictEqual(r.body.length, bytesPerChunk, 'each POST is one bytesPerChunk');
+      assert.strictEqual(r.headers['x-tap-id'], tap.tapId);
+      assert.strictEqual(r.headers['x-channel-arn'], 'arn:bytes');
+      assert.strictEqual(r.headers['x-sample-rate'], '16000');
+      assert.strictEqual(r.headers['x-encoding'], 'pcm_s16le');
+      assert.strictEqual(r.headers['x-channels'], '1');
+    }
+
+    await mgr.deleteTap(tap.tapId);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+// Producer churn: a tap is persisted with a live producer, the producer
+// disappears (pod restart, publisher reconnect), then reappears. The poller
+// driven by restoreFromRedis() must re-arm the tap when the producer is back —
+// not before, since restore-without-producer would waste a transport.
+async function testProducerChurnReArm() {
+  delete require.cache[require.resolve('../src/taps/TapManager')];
+  const TapManager = require('../src/taps/TapManager');
+
+  const router = new MockRouter();
+  const transportManager = mockTransportManager();
+  const channelStore = mockChannelStore();
+  const producers = new Map([['prod_audio', { id: 'prod_audio', kind: 'audio' }]]);
+  const roomManager = mockRoomManager({
+    'arn:churn': { participants: new Map([['part1', { producers }]]) }
+  });
+  const meshPipeManager = mockMeshPipeManager([]);
+  const redisMesh = mockRedisMesh();
+
+  const mgr1 = new TapManager({
+    router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh
+  });
+  const tap = await mgr1.createTap({
+    arn: 'arn:churn',
+    kinds: ['audio'],
+    destination: { type: 'rtp', target: '198.51.100.50:9100' }
+  });
+  const originalTapId = tap.tapId;
+  assert.strictEqual(mgr1.taps.size, 1);
+
+  // Simulate pod restart with the producer absent.
+  producers.delete('prod_audio');
+  const mgr2 = new TapManager({
+    router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh
+  });
+  const restoredEmpty = await mgr2.restoreFromRedis();
+  assert.strictEqual(restoredEmpty, 0, 'no producers → no taps re-armed');
+  assert.strictEqual(mgr2.taps.size, 0);
+
+  const keysAfterEmpty = await redisMesh.client.keys('tap:*');
+  assert.strictEqual(keysAfterEmpty.length, 1, 'persisted record must stay in Redis');
+
+  // Producer reconnects — next restore tick re-arms.
+  producers.set('prod_audio', { id: 'prod_audio_v2', kind: 'audio' });
+  const restoredNow = await mgr2.restoreFromRedis();
+  assert.strictEqual(restoredNow, 1, 'producer back → tap re-armed');
+  assert.strictEqual(mgr2.taps.size, 1);
+
+  const reArmed = mgr2.listTaps('arn:churn')[0];
+  assert.notStrictEqual(reArmed.tapId, originalTapId, 're-armed tap has a fresh id');
+  assert.strictEqual(reArmed.arn, 'arn:churn');
+  assert.deepStrictEqual(reArmed.kinds, ['audio']);
+  // Stale Redis row is dropped (restoreFromRedis unpersists after re-create).
+  const keysAfterRearm = await redisMesh.client.keys('tap:*');
+  assert.strictEqual(keysAfterRearm.length, 1, 'one fresh record, one stale dropped');
+  assert.ok(keysAfterRearm[0].endsWith(reArmed.tapId), 'remaining record matches the fresh tapId');
+}
+
 async function main() {
   console.log('\n=== TapManager tests (hub#490, self-driven) ===');
   const results = [];
@@ -708,6 +838,8 @@ async function main() {
   results.push(await runTest('NO_PRODUCERS error when channel empty', testNoProducersError));
   results.push(await runTest('Redis persist and restore lifecycle', testRedisPersistAndRestore));
   results.push(await runTest('findProducersForChannel discovers mesh piped producers', testFindProducersForChannelMeshPipe));
+  results.push(await runTest('webhook-PCM bytes arrive at stub HTTP sink', testWebhookPcmBytesArriveAtSink));
+  results.push(await runTest('tap re-armed after producer churn', testProducerChurnReArm));
 
   const passed = results.filter(Boolean).length;
   const total = results.length;

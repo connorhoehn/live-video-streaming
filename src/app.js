@@ -38,6 +38,7 @@ const RecordingUploadRetry = require('./recording/recording-upload-retry');
 const MeshPipeManager = require('./mesh/MeshPipeManager');
 const ViewerTracker = require('./services/ViewerTracker');
 const ThumbnailManager = require('./thumbnails/ThumbnailManager');
+const TapManager = require('./taps/TapManager');
 const HlsMuxer = require('./hls/HlsMuxer');
 
 // Diagnostics
@@ -419,6 +420,19 @@ class Application {
       redisMesh: this.dependencies.channelRedis,
       coordination: this.dependencies.coordination || null,
       announcedIp: process.env.MESH_ANNOUNCED_IP || this.config.mediasoupAnnouncedIp,
+    });
+
+    // TapManager — fan-out producers to external sinks (RTP / webhook-PCM / WHIP)
+    // for transcription, moderation, agentic, archival consumers. Tap configs
+    // are persisted to Redis so they survive pod restart; restoreFromRedis()
+    // re-establishes them whenever a producer of the right kind reappears.
+    this.dependencies.tapManager = new TapManager({
+      router: this.dependencies.router,
+      transportManager: this.dependencies.transportManager,
+      channelStore: this.dependencies.channelStore,
+      roomManager: this.dependencies.roomManager,
+      meshPipeManager: this.dependencies.meshPipeManager,
+      redisMesh: this.dependencies.channelRedis,
     });
 
     // ViewerTracker — concurrent viewer counts per channel
@@ -834,6 +848,30 @@ class Application {
       this.dependencies.meshPipeManager.start();
     }
 
+    // Tap restore + producer-churn poller. Persisted tap configs in Redis
+    // are only useful if something wakes them up after pod restart or after
+    // a producer drops and reconnects. The poller re-armed tap manager calls
+    // restoreFromRedis() every TAP_RESTORE_INTERVAL_MS (default 30s); each
+    // call is idempotent — only taps whose channel has a producer of the
+    // requested kind get re-established, the rest stay in Redis.
+    if (this.dependencies.tapManager) {
+      try {
+        const restored = await this.dependencies.tapManager.restoreFromRedis();
+        if (restored > 0) log.info({ restored }, 'taps restored on boot');
+      } catch (err) {
+        log.warn({ err: err.message }, 'tap restore on boot failed');
+      }
+      const tapPollMs = parseInt(process.env.TAP_RESTORE_INTERVAL_MS, 10) || 30000;
+      this._tapRestoreInterval = setInterval(() => {
+        this.dependencies.tapManager.restoreFromRedis().catch((err) => {
+          log.warn({ err: err.message }, 'tap restore poll failed');
+        });
+      }, tapPollMs);
+      if (typeof this._tapRestoreInterval.unref === 'function') {
+        this._tapRestoreInterval.unref();
+      }
+    }
+
     // Start QoE collector and stream health monitor now that transports are ready
     this.dependencies.qoeCollector.start({
       transportManager: this.dependencies.transportManager,
@@ -969,6 +1007,18 @@ class Application {
     if (this.dependencies.qoeCollector) this.dependencies.qoeCollector.stop();
     if (this.dependencies.webhookDispatcher) this.dependencies.webhookDispatcher.stop();
     if (this.dependencies.meshPipeManager) this.dependencies.meshPipeManager.stop();
+
+    // Stop the tap-restore poller and tear down active taps. Redis records
+    // are intentionally preserved so the next pod to boot can re-arm them.
+    if (this._tapRestoreInterval) {
+      clearInterval(this._tapRestoreInterval);
+      this._tapRestoreInterval = null;
+    }
+    if (this.dependencies.tapManager) {
+      try { await this.dependencies.tapManager.stopAll(); } catch (err) {
+        log.warn({ err: err.message }, 'tapManager.stopAll failed');
+      }
+    }
     // Stop the retry-queue drain BEFORE recordingManager.stopAll() so a
     // last-second segment failure from the final flush doesn't race with
     // a partially-torn-down queue. The queue contents live in Redis and
