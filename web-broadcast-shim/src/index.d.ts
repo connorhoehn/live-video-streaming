@@ -16,6 +16,7 @@ export const StageEvents: {
   readonly STAGE_CONNECTION_STATE_CHANGED: 'stageConnectionStateChanged';
   readonly STAGE_PARTICIPANT_STREAMS_ADDED: 'stageParticipantStreamsAdded';
   readonly STAGE_PARTICIPANT_STREAMS_REMOVED: 'stageParticipantStreamsRemoved';
+  readonly STAGE_PARTICIPANT_AUDIO_LEVEL: 'stageParticipantAudioLevel';
 };
 
 export const StageConnectionState: {
@@ -52,6 +53,19 @@ export interface StageParticipantInfo {
   arn: string | null;
   attributes: Record<string, unknown>;
   isLocal: boolean;
+  /**
+   * True when this participant is a screen-share track (id has the
+   * `${sourceParticipantId}:screen` shape per the SFU msid-colon
+   * contract). Consumers render screen-share tiles separately from
+   * the camera tile of the same human.
+   */
+  isScreenShare: boolean;
+  /**
+   * The "human" pid this track belongs to. Equal to `id` for camera
+   * tracks; the base half for screen-share tracks. Lets consumers
+   * group screen + camera under one Participant in their UI.
+   */
+  sourceParticipantId: string;
 }
 
 export interface StageStrategy {

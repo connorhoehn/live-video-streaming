@@ -505,6 +505,131 @@ async function main() {
     assert.strictEqual(defaultExport.LocalStageStream, LocalStageStream);
   })) pass++; else fail++;
 
+  // ── hub#993 — active-speaker (audioLevel) + :screen parity ───────────────
+
+  if (await runTest('StageEvents.STAGE_PARTICIPANT_AUDIO_LEVEL is exported', () => {
+    assert.strictEqual(StageEvents.STAGE_PARTICIPANT_AUDIO_LEVEL, 'stageParticipantAudioLevel');
+  })) pass++; else fail++;
+
+  if (await runTest('_startAudioLevelMonitor emits STAGE_PARTICIPANT_AUDIO_LEVEL at ~1Hz from getStats()', async () => {
+    const stage = new Stage('fake-token', {});
+
+    // Mock subscriber with a getStats-capable pc. forEach-iterable Map
+    // mirrors the real RTCStatsReport shape.
+    const reports = new Map([
+      ['inb-audio', { type: 'inbound-rtp', kind: 'audio', audioLevel: 0.42 }],
+      ['inb-video', { type: 'inbound-rtp', kind: 'video' }],
+    ]);
+    const subscriber = {
+      info: { id: 'remote-1', isScreenShare: false, sourceParticipantId: 'remote-1' },
+      pc: { getStats: async () => reports },
+      audioLevelTimer: null,
+    };
+
+    const levels = [];
+    stage.addEventListener(StageEvents.STAGE_PARTICIPANT_AUDIO_LEVEL, (participant, level) => {
+      levels.push({ id: participant.id, level });
+    });
+
+    stage._startAudioLevelMonitor(subscriber);
+    assert.notStrictEqual(subscriber.audioLevelTimer, null, 'timer should be installed');
+
+    // Wait one sample window (~1100ms) for the interval to fire.
+    await new Promise((r) => setTimeout(r, 1100));
+
+    clearInterval(subscriber.audioLevelTimer);
+    subscriber.audioLevelTimer = null;
+
+    assert.ok(levels.length >= 1, `expected ≥1 emit, got ${levels.length}`);
+    assert.strictEqual(levels[0].id, 'remote-1');
+    assert.strictEqual(levels[0].level, 0.42);
+  })) pass++; else fail++;
+
+  if (await runTest('_startAudioLevelMonitor is no-op for video-only subscribers (no audioLevel in stats)', async () => {
+    const stage = new Stage('fake-token', {});
+    const videoOnlyReports = new Map([
+      ['inb-video', { type: 'inbound-rtp', kind: 'video' }],
+    ]);
+    const subscriber = {
+      info: { id: 'remote-2' },
+      pc: { getStats: async () => videoOnlyReports },
+      audioLevelTimer: null,
+    };
+    const levels = [];
+    stage.addEventListener(StageEvents.STAGE_PARTICIPANT_AUDIO_LEVEL, (_p, level) => {
+      levels.push(level);
+    });
+    stage._startAudioLevelMonitor(subscriber);
+    await new Promise((r) => setTimeout(r, 1100));
+    clearInterval(subscriber.audioLevelTimer);
+    subscriber.audioLevelTimer = null;
+    assert.strictEqual(levels.length, 0, 'should not emit when no audioLevel stat present');
+  })) pass++; else fail++;
+
+  if (await runTest('_teardownSubscriber clears audioLevelTimer', () => {
+    const stage = new Stage('fake-token', {});
+    const subscriber = {
+      info: { id: 'remote-3' },
+      pc: { close() {}, getStats: async () => new Map() },
+      audioLevelTimer: setInterval(() => {}, 60000),
+      reconnectTimer: null,
+      resource: null,
+      stream: null,
+    };
+    assert.notStrictEqual(subscriber.audioLevelTimer, null);
+    stage._teardownSubscriber('remote-3', subscriber);
+    assert.strictEqual(subscriber.audioLevelTimer, null, 'audioLevelTimer should be cleared on teardown');
+  })) pass++; else fail++;
+
+  if (await runTest('normalizeParticipant marks `${id}:screen` as isScreenShare with sourceParticipantId set', async () => {
+    // The shim's WS handler runs producer.added → normalizeParticipant →
+    // STAGE_PARTICIPANT_JOINED + STAGE_PARTICIPANT_PUBLISHED. We exercise
+    // the same path via Stage._handleWsMessage to prove the discriminator
+    // reaches consumer event handlers. Disable auto-subscribe so the
+    // mock RTCPeerConnection doesn't have to implement addTransceiver.
+    const stage = new Stage('fake-token', {
+      shouldSubscribeToParticipant: () => false,
+    });
+    const events = { joined: [], published: [], unpublished: [] };
+    stage.addEventListener(StageEvents.STAGE_PARTICIPANT_JOINED, (info) => events.joined.push(info));
+    stage.addEventListener(StageEvents.STAGE_PARTICIPANT_PUBLISHED, (info) => events.published.push(info));
+    stage.addEventListener(StageEvents.STAGE_PARTICIPANT_UNPUBLISHED, (info) => events.unpublished.push(info));
+
+    // First publish: camera track for user "alice".
+    stage._handleWsMessage({
+      type: 'producer.added',
+      producerId: 'p-camera',
+      participantId: 'alice',
+    });
+    // Second publish: same user adds a screen-share. Arrives as a distinct
+    // participant `alice:screen` per the SFU msid-colon contract.
+    stage._handleWsMessage({
+      type: 'producer.added',
+      producerId: 'p-screen',
+      participantId: 'alice:screen',
+    });
+
+    assert.strictEqual(events.joined.length, 2, 'two distinct participants joined (camera + screen)');
+    assert.strictEqual(events.joined[0].id, 'alice');
+    assert.strictEqual(events.joined[0].isScreenShare, false);
+    assert.strictEqual(events.joined[0].sourceParticipantId, 'alice');
+    assert.strictEqual(events.joined[1].id, 'alice:screen');
+    assert.strictEqual(events.joined[1].isScreenShare, true, ':screen suffix flagged as screen-share');
+    assert.strictEqual(events.joined[1].sourceParticipantId, 'alice',
+      'screen-share carries the base participantId so consumers can group both tiles under one human');
+
+    // Tearing down the screen-share emits unpublished on the :screen
+    // participant only — the camera stays.
+    stage._handleWsMessage({
+      type: 'producer.removed',
+      producerId: 'p-screen',
+      participantId: 'alice:screen',
+    });
+    assert.strictEqual(events.unpublished.length, 1);
+    assert.strictEqual(events.unpublished[0].id, 'alice:screen');
+    assert.strictEqual(events.unpublished[0].isScreenShare, true);
+  })) pass++; else fail++;
+
   console.log(`\n${pass}/${pass + fail} passed`);
   process.exit(fail > 0 ? 1 : 0);
 }

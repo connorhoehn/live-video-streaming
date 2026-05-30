@@ -23,6 +23,12 @@ export const StageEvents = Object.freeze({
   STAGE_CONNECTION_STATE_CHANGED: 'stageConnectionStateChanged',
   STAGE_PARTICIPANT_STREAMS_ADDED: 'stageParticipantStreamsAdded',
   STAGE_PARTICIPANT_STREAMS_REMOVED: 'stageParticipantStreamsRemoved',
+  // ~1Hz per subscribed participant. Payload: (participant, level)
+  // where level is a normalized 0..1 audio-level reading sampled from the
+  // subscriber's RTCPeerConnection.getStats() inbound-rtp/audio entry.
+  // Consumers (gateway useHangoutEmbed) drive the active-speaker UI
+  // from this signal.
+  STAGE_PARTICIPANT_AUDIO_LEVEL: 'stageParticipantAudioLevel',
 });
 
 export const StageConnectionState = Object.freeze({
@@ -638,6 +644,7 @@ export class Stage extends Emitter {
       subscribeState: StageParticipantSubscribeState.ATTEMPTING_SUBSCRIBE,
       resource: null,
       reconnectTimer: null,
+      audioLevelTimer: null,
     };
     this._subscribers.set(participant.id, subscriber);
 
@@ -672,6 +679,51 @@ export class Stage extends Emitter {
     await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
 
     subscriber.subscribeState = StageParticipantSubscribeState.SUBSCRIBED;
+
+    // Active-speaker signal — start ~1Hz audioLevel sampling.
+    this._startAudioLevelMonitor(subscriber);
+  }
+
+  /**
+   * Sample audio level from `subscriber.pc.getStats()` ~1Hz and emit
+   * STAGE_PARTICIPANT_AUDIO_LEVEL. Active-speaker UI on the consumer
+   * (gateway useHangoutEmbed) reads this stream to highlight whoever
+   * is currently speaking.
+   *
+   * Skips silently for video-only subscribers (no inbound-rtp/audio
+   * entry, no level to report) so this is safe to call unconditionally.
+   * Cleaned up by _teardownSubscriber.
+   */
+  _startAudioLevelMonitor(subscriber) {
+    if (!subscriber || !subscriber.pc || subscriber.audioLevelTimer) return;
+    if (typeof subscriber.pc.getStats !== 'function') return;
+
+    subscriber.audioLevelTimer = setInterval(async () => {
+      let stats;
+      try { stats = await subscriber.pc.getStats(); }
+      catch (_e) { return; }
+      if (!stats || typeof stats.forEach !== 'function') return;
+
+      let level = null;
+      stats.forEach((report) => {
+        if (!report || level != null) return;
+        // RTCInboundRtpStreamStats with kind==='audio' carries audioLevel
+        // (range 0..1) on browsers that implement the receiver-side
+        // audio-level extension. Chrome / WebKit both populate this.
+        const isInboundAudio = (report.type === 'inbound-rtp')
+          && (report.kind === 'audio' || report.mediaType === 'audio');
+        if (isInboundAudio && typeof report.audioLevel === 'number') {
+          level = report.audioLevel;
+        }
+      });
+      if (level == null) return;
+
+      this._emit(
+        StageEvents.STAGE_PARTICIPANT_AUDIO_LEVEL,
+        subscriber.info,
+        level,
+      );
+    }, 1000);
   }
 
   _teardownSubscriber(_pid, sub) {
@@ -680,6 +732,10 @@ export class Stage extends Emitter {
     if (sub.reconnectTimer) {
       clearTimeout(sub.reconnectTimer);
       sub.reconnectTimer = null;
+    }
+    if (sub.audioLevelTimer) {
+      clearInterval(sub.audioLevelTimer);
+      sub.audioLevelTimer = null;
     }
     if (sub.resource) {
       try {
@@ -871,11 +927,24 @@ function normalizeParticipant(msg) {
   const id = p.participantId || p.id || p.producerId || msg.participantId
     || msg.producerId || msg.id;
   if (!id) return null;
+  // SFU emits `${baseId}:screen` as the participantId for screen-share
+  // tracks (msid colon is preserved end-to-end by the SDP rewriter — see
+  // SFU commits 5846c8c/208bd7f). Surface this as a discriminator so
+  // consumers (gateway useHangoutEmbed) can render a screen-share tile
+  // distinct from the camera tile of the same human.
+  const colonIdx = typeof id === 'string' ? id.lastIndexOf(':') : -1;
+  const isScreenShare = colonIdx >= 0 && id.slice(colonIdx + 1) === 'screen';
   return {
     id,
     arn: p.arn || msg.arn || null,
     attributes: p.attributes || {},
     isLocal: false,
+    isScreenShare,
+    // The "human" pid this track belongs to. Equal to id for camera
+    // tracks; the base half for `${base}:screen` tracks. Lets consumers
+    // group screen + camera under one Participant in their UI without
+    // re-parsing the suffix everywhere.
+    sourceParticipantId: isScreenShare ? id.slice(0, colonIdx) : id,
   };
 }
 
