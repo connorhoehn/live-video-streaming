@@ -1,5 +1,39 @@
 # Roadmap: Local IVS-Compatible Streaming Cluster
 
+## Status snapshot — 2026-05-30
+
+The IVS-parity data plane is **complete** (see `.agent/CONSTITUTION.md`
+lines 52–89). Phase F (post-parity extensions) and Phase G (drop-in IVS
+tools) are also largely shipped — what the original roadmap framed as
+"future work" mostly exists in tree today. This file was last refreshed
+on 2026-05-30; it now carries explicit status per subsection.
+
+What's actually pending vs the original Phase F/G framing:
+
+- **F3 Tap API** — `src/taps/TapManager.js` in tree + POST/GET/DELETE
+  `/api/channels/:arn/taps` wired in `src/api/channels/index.js`.
+  Pending: Redis persistence for tap configs (so they survive pod
+  restarts) + a webhook-PCM integration test. Tracked in hub#995.
+- **F4 storage backends** — `src/storage/` provides local + S3; GCS and
+  Azure configs are accepted by `PUT /:arn/recording-config` but the
+  upload adapters are partial. Streaming-segment uploads land per
+  recording-config; long-stream disk pressure path not fully validated.
+- **F7 rotation API** — RS256 + JWKS shipped (`/.well-known/jwks.json`
+  in IVS-parity matrix). Programmatic key rotation endpoint
+  (`POST /api/admin/keys/rotate`) still optional, tracked in hub#996.
+- **G8 mobile shims** — intentionally unstarted; out-of-scope unless
+  mobile re-enters the picture.
+
+Active work this cycle is the **integration loop** with the
+`websocket-gateway` hangout/call/recording widgets — see
+`CLAUDE.md` and `HANDOFF-FROM-WSG-FOLLOWUPS.md` for the open
+bug-class queue (remote-peer black-screen, screen-share fan-out,
+intermittent recording playback). The hub is the source of truth
+for current task IDs; this roadmap deliberately avoids hardcoding
+them so it doesn't rot between cycles.
+
+---
+
 ## Goal
 
 A self-hosted, locally-runnable alternative to AWS IVS — same conceptual surface (channels, stream keys, WHIP/WHEP, RTMP, HLS, recording, webhooks) running on a developer's laptop, an on-prem box, or a small cloud VM, with no AWS dependency.
@@ -132,11 +166,39 @@ been removed; distributed-core is the only coordination mode.
 
 ---
 
+## Phase F status — Extensions beyond IVS parity
+
+| Item | Status | Notes |
+|---|---|---|
+| F1 Auto-generated thumbnails | ✅ shipped | `src/thumbnails/ThumbnailManager.js`; `GET /api/channels/:arn/thumbnail.jpg`; per-recording thumbnail at stop time (5b9f587) |
+| F2 Real ops dashboard | ✅ shipped | `ui/src/` — React SPA w/ routes for channels, cluster, dashboard, metrics, nodes, recordings, studio, watch; Tailwind v4 conversion shipped (66d28db onwards) |
+| F3 Tap API | 🟡 partial | `src/taps/TapManager.js` + POST/GET/DELETE `/api/channels/:arn/taps`; WHIP outbound negotiation (87dcbaf); Redis persistence + integration test pending (hub#995) |
+| F4 Storage backends | 🟡 partial | `src/storage/`; local + S3 work; GCS/Azure configs accepted but adapter coverage incomplete; streaming-segment uploads on the per-recording-config path |
+| F5 WebSocket push for stream state | ✅ shipped | `src/ws/stageWsServer.js`, `streamEvents.js`; cross-pod fan-out via `clusterAdapter.pubsub`; recording.state.changed on the bus (1ce8b9d, hub#991) |
+| F6 DVR / time-shifted playback | ✅ shipped | `src/dvr/DvrPlaylist.js`; `GET /api/channels/:arn/dvr/playlist.m3u8` + segments by index; directory-shape recordings + segment-streaming hardening (1938b8d) |
+| F7 Production JWT (RS256 + JWKS) | ✅ shipped | `src/auth/keys.js`, JWKS endpoint always mounted; rotation API still optional (hub#996) |
+| F8 AWS SDK shim packages | ✅ shipped | `sdk-shim/`, `web-broadcast-shim/`, `player-shim/` in tree; consumer integration ongoing |
+
+## Phase G status — IVS tools compatibility
+
+| Item | Status | Notes |
+|---|---|---|
+| G1 Web Broadcast SDK shim | ✅ shipped | `web-broadcast-shim/` implements `@amazon-ivs/web-broadcast` surface (314320e); active-speaker (audioLevel) + `:screen` track-kind hint (470a5b8) |
+| G2 Player SDK shim | ✅ shipped | `player-shim/` wraps hls.js against `/api/channels/:arn/hls/playlist.m3u8`; metadata test in tree |
+| G3 AWS CLI shim (`local-ivs`) | ✅ shipped | `cli/src/local-ivs.js`, `cli/src/local-ivs-realtime.js` |
+| G4 CloudWatch exporter | ✅ shipped | `src/exporters/CloudWatchExporter.js`; lazy-requires `@aws-sdk/client-cloudwatch`, opt-in via `CLOUDWATCH_NAMESPACE` |
+| G5 EventBridge envelope for webhooks | ✅ shipped | `src/services/webhookDispatcher.js` `buildEventBridgePayload`; opt-in via `WEBHOOK_FORMAT=eventbridge` |
+| G6 IVS Chat compatibility | ✅ shipped | `src/ws/ChatHub.js`, `chatWsServer.js`; ban/unban + chat-token mint via `/api/channels/:arn/chat/*` and `/chat-tokens` |
+| G7 Browser broadcast studio | ✅ shipped | `ui/src/Studio.tsx` + `ui/src/routes/studio/` (ChannelCombobox, PreviewOverlays, StatusStrip); multi-tile HangoutLayout (2fd7a71) |
+| G8 iOS / Android Broadcast SDK shims | ❌ unstarted | Intentionally out-of-scope; revisit only if mobile re-enters scope |
+
+---
+
 ## Phase F — Extensions beyond IVS parity
 
 These are user-driven additions that go beyond IVS feature parity and make the cluster useful for richer use cases.
 
-### F1. Auto-generated thumbnails (~1 hr)
+### F1. Auto-generated thumbnails (~1 hr) — ✅ shipped
 FFmpeg already runs per channel for HLS. Add a second output path:
 ```
 -vf fps=1/10 -update 1 -y /thumbnails/<arn>.jpg
@@ -145,7 +207,7 @@ FFmpeg already runs per channel for HLS. Add a second output path:
 - Webhook `stream.thumbnail.updated` fires every N seconds for downstream pipelines (cards, previews, OG images).
 - Configurable interval per channel (`thumbnailIntervalSeconds`, default 10).
 
-### F2. Real ops dashboard (~half-day)
+### F2. Real ops dashboard (~half-day) — ✅ shipped
 Replace `public/index.html` (producer test) with a proper React/Svelte SPA at `/admin`:
 - Channels table — name, ARN, streamKey (rotate inline), live status, current viewers, ingest URL, playback URL, thumbnail preview.
 - Per-channel detail — live producer list with codecs/bitrate, recording state, webhook config, rotate key, delete.
@@ -156,7 +218,7 @@ Replace `public/index.html` (producer test) with a proper React/Svelte SPA at `/
 
 Stack tradeoff: Svelte/Vite is fastest to scaffold, React if your other apps use it. State management trivially small (just polling + HTMX-style updates would suffice).
 
-### F3. Tap API for transcription / agentic consumers (~half-day)
+### F3. Tap API for transcription / agentic consumers (~half-day) — 🟡 partial (hub#995)
 Today's egress paths are WHEP (browser) and HLS (player). Downstream services (transcription, moderation, agent reactions) need a simpler interface. Add:
 
 ```
@@ -175,22 +237,22 @@ Each tap creates a Consumer + PlainTransport (or WHIP forwarder), optionally re-
 
 This unlocks: Whisper transcription, Anthropic API for moderation/captions, real-time agent reactions on stream events, archival, content scanning.
 
-### F4. Per-channel storage backend abstraction (~2 hr)
+### F4. Per-channel storage backend abstraction (~2 hr) — 🟡 partial
 - Already have local + S3 for recording. Add: minio-compatible (auto-detected via `S3_ENDPOINT` env), GCS, Azure Blob.
 - Make recording uploads streaming (not "wait until ffmpeg exits then upload entire MP4") so long streams don't blow disk. FFmpeg `-f segment` + per-segment upload.
 
-### F5. WebSocket push for stream state (~1 hr)
+### F5. WebSocket push for stream state (~1 hr) — ✅ shipped
 Today clients poll `/api/channels/:arn/producers` to discover new participants. Add a WebSocket per channel that pushes `participant.joined / left / producer.added / removed` events as they happen. Wire into MeshPipeManager hooks.
 
-### F6. DVR / time-shifted playback (~half-day)
+### F6. DVR / time-shifted playback (~half-day) — ✅ shipped
 Recording already exists. Add:
 - `GET /api/channels/:arn/dvr/playlist.m3u8?from=ISO&to=ISO` — synthesize HLS playlist from recorded segments within the time window.
 - "Pause and resume" UX: client adds `?from=NOW-30s` to start watching from 30s ago.
 
-### F7. Production JWT (~2 hr)
+### F7. Production JWT (~2 hr) — ✅ shipped (rotation API still optional, hub#996)
 Move from HS256 with shared secret to RS256 with rotating key pairs. JWKS endpoint `/.well-known/jwks.json`.
 
-### F8. AWS SDK shim package (~1 day)
+### F8. AWS SDK shim package (~1 day) — ✅ shipped
 Optional npm package `@local-ivs/sdk-shim` exposing the AWS SDK shape (CreateChannel, CreateStage, CreateParticipantToken, etc.) but pointing at our cluster. Lets your existing IVS-using apps drop in without code changes.
 
 ---
@@ -199,7 +261,7 @@ Optional npm package `@local-ivs/sdk-shim` exposing the AWS SDK shape (CreateCha
 
 These make the cluster usable from IVS's standard developer surface so existing apps, scripts, and infra-as-code don't need to be rewritten.
 
-### G1. Web Broadcast SDK shim (~half-day)
+### G1. Web Broadcast SDK shim (~half-day) — ✅ shipped
 Browser-side npm package `@local-ivs/web-broadcast` mimicking [`@amazon-ivs/web-broadcast`](https://docs.aws.amazon.com/ivs/latest/RealTimeUserGuide/broadcast-web.html). API surface:
 - `Stage` class — `new Stage(token, strategy)`, `.join()`, `.leave()`, `.publish(stream)`, `.unpublish()`.
 - `LocalStageStream` wraps a `MediaStreamTrack`.
@@ -209,10 +271,10 @@ Under the hood: WHIP for publish, WHEP for subscribe (one per remote participant
 
 **Discovery channel:** `/api/channels/:arn/ws` (raw WebSocket, JWT in `subscribe-channel` body) IS mounted and verified end-to-end (5/5 cross-pod test green per commit b3d5db3). Server-side adapter in `src/ws/stageWsServer.js` bridges `StreamEventsHub` fan-out (`producer.added` / `producer.removed` / `participant.left`) into flat JSON frames the shim's `_handleWsMessage()` consumes. Integration test: `test/stage-ws-server.test.js`. Cross-pod propagation (a viewer on sfu-1 seeing `producer.added` from a WHIP publisher on sfu-2) is always active via `clusterAdapter.pubsub`.
 
-### G2. Player SDK shim (~2 hr)
+### G2. Player SDK shim (~2 hr) — ✅ shipped
 Browser-side `@local-ivs/player` mimicking [`@amazon-ivs/player`](https://docs.aws.amazon.com/ivs/latest/LowLatencyUserGuide/player-web.html). Internally wraps `hls.js` pointed at our `/api/channels/:arn/hls/playlist.m3u8`. Methods: `attachHTMLVideoElement`, `load(url)`, `play`, `pause`, `setVolume`, `addEventListener('Player.PLAYING' | 'Error' | 'StateChange')`.
 
-### G3. AWS CLI shim (`local-ivs` command) (~2 hr)
+### G3. AWS CLI shim (`local-ivs` command) (~2 hr) — ✅ shipped
 Bash/Node script installable as `local-ivs` that mimics `aws ivs` and `aws ivs-realtime` commands:
 ```bash
 local-ivs create-channel --name foo
@@ -223,16 +285,16 @@ local-ivs-realtime create-participant-token --stage-arn ... --capabilities PUBLI
 ```
 All POSTs to local cluster; outputs AWS-CLI-compatible JSON. Reads endpoint from `~/.local-ivs/config` or env.
 
-### G4. CloudWatch metrics exporter (~3 hr)
+### G4. CloudWatch metrics exporter (~3 hr) — ✅ shipped
 Sidecar (or in-process) that pulls our `/api/metrics` Prometheus output and pushes to a configurable CloudWatch endpoint. Metric names mapped to AWS IVS metric shapes (`IngestVideoBitrate`, `IngestAudioBitrate`, `ConcurrentViews`, `WatchTime`, etc.). Optional — only enabled if `CLOUDWATCH_NAMESPACE` env is set.
 
-### G5. EventBridge envelope for webhooks (~1 hr)
+### G5. EventBridge envelope for webhooks (~1 hr) — ✅ shipped
 Webhook payloads currently use our own `{type, channelArn, occurredAt, data}`. Add an env-toggle `WEBHOOK_FORMAT=eventbridge` that wraps in EventBridge's standard envelope (`source: 'aws.ivs', detail-type: 'IVS Stream State Change', detail: {...}`). Lets EventBridge-aware consumers receive events as-is.
 
-### G6. IVS Chat compatibility (~half-day)
+### G6. IVS Chat compatibility (~half-day) — ✅ shipped
 Add `/api/channels/:arn/chat` WebSocket endpoint mimicking the [Amazon IVS Chat](https://docs.aws.amazon.com/ivs/latest/ChatUserGuide/) wire protocol — `SendMessage`, `DeleteMessage`, `DisconnectUser`, message types. Backed by Redis pub/sub. Token: same JWT (additional scope in JWT claim).
 
-### G7. Browser-based broadcast studio (~1 day)
+### G7. Browser-based broadcast studio (~1 day) — ✅ shipped
 Replace the need for OBS for casual users — a `/admin/studio` page in the existing dashboard that:
 - Captures local camera/screen via `getUserMedia`/`getDisplayMedia`.
 - Picks a channel to publish to.
@@ -241,7 +303,7 @@ Replace the need for OBS for casual users — a `/admin/studio` page in the exis
 
 Mirrors what AWS provides in the IVS Console.
 
-### G8. iOS/Android Broadcast SDK shims (~1 week each, optional, big lift)
+### G8. iOS/Android Broadcast SDK shims (~1 week each, optional, big lift) — ❌ unstarted (out of scope unless mobile re-enters)
 Wrap WHIP + standard mobile WebRTC into Swift Package / Android library mimicking IVS Broadcast SDK API. Ship only if mobile is in scope.
 
 ---
@@ -274,7 +336,22 @@ The crossover where IVS becomes worth it: **low concurrent broadcaster count (< 
 
 ## Immediate next step
 
-Run `scripts/validate-all.sh` to verify the integrated state after the multi-agent merge. Then pick from Phase F based on what unblocks your downstream apps fastest:
-- **For agents/transcription** → F3 (tap API).
-- **For UX/ops** → F1 (thumbnails) then F2 (dashboard).
-- **For drop-in IVS replacement** → F8 (SDK shim).
+Phase F + Phase G are largely shipped — see the status tables above.
+Remaining roadmap-tracked work is narrow:
+
+- **F3 Tap API** — Redis-persisted tap configs + a webhook-PCM
+  integration test (hub#995).
+- **F4 storage** — round out GCS/Azure upload adapters and validate
+  long-stream streaming-upload pressure.
+- **F7 JWT rotation API** — `POST /api/admin/keys/rotate` admin
+  endpoint over the existing keyring (hub#996).
+
+Outside the roadmap, the active grind is the **integration loop** with
+`websocket-gateway`'s hangout / call / recording widgets — bug-class
+queue (remote-peer black-screen, screen-share fan-out across tabs,
+intermittent recording playback) lives in the hub. The validation
+surface is `../websocket-gateway/e2e/{calls,hangout,recordings}/`
+under Playwright.
+
+For end-to-end verification of an integrated cluster, run
+`scripts/validate-all.sh`.
