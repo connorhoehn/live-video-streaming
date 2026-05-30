@@ -85,6 +85,12 @@ module.exports = (deps) => {
 
       const channel = await channelStore.get(arn);
       if (!channel) {
+        // 410 Gone vs 404 Not Found — gateway FE keys off this distinction
+        // to clear stale local state (cached session id, lingering REC pill,
+        // etc.) on 410 while treating 404 as a typo / wrong region.
+        if (channelStore.wasDeleted && (await channelStore.wasDeleted(arn))) {
+          return res.status(410).json({ error: 'session ended' });
+        }
         return res.status(404).json({ error: 'session not found' });
       }
 
@@ -120,9 +126,23 @@ module.exports = (deps) => {
   });
 
   // ── POST /api/sessions/:id/end ─────────────────────────────────────────────
-  // Body: { reason? }
+  // Body: { reason? } — also accepts navigator.sendBeacon() POSTs whose
+  //   body is `Content-Type: text/plain` (the default for sendBeacon
+  //   with a string payload). The handler does not read req.body, so
+  //   the global express.json() middleware leaving req.body undefined
+  //   on a text/plain hit is fine. No preflight: sendBeacon's POST
+  //   with text/plain is a CORS-simple request.
   // Returns: { sessionId, endedAt, durationMs }
   router.post('/:id/end', async (req, res) => {
+    // Reflective CORS so a sendBeacon from a third-party origin (gateway
+    // running on a different host than the SFU) is accepted regardless of
+    // the global cors() defaults. Reflective rather than '*' because if
+    // future callers add credentials:'include', the spec disallows '*'.
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    }
     try {
       const arn = decodeURIComponent(req.params.id);
 

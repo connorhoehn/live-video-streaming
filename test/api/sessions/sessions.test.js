@@ -73,21 +73,32 @@ function buildDispatcher(deps) {
 // Lightweight supertest-equivalent using node:http for zero extra deps.
 const http = require('http');
 
-function request(app, method, path, body) {
+function request(app, method, path, body, extraHeaders) {
   return new Promise((resolve, reject) => {
     const server = http.createServer(app);
     server.listen(0, '127.0.0.1', () => {
       const port = server.address().port;
-      const bodyStr = body ? JSON.stringify(body) : '';
+      // String body → send as-is (used by sendBeacon-shaped tests).
+      // Object body → JSON-encode.
+      let bodyStr;
+      let contentType = 'application/json';
+      if (typeof body === 'string') {
+        bodyStr = body;
+        contentType = 'text/plain';
+      } else if (body) {
+        bodyStr = JSON.stringify(body);
+      } else {
+        bodyStr = '';
+      }
       const options = {
         hostname: '127.0.0.1',
         port,
         path,
         method: method.toUpperCase(),
-        headers: {
-          'Content-Type': 'application/json',
+        headers: Object.assign({
+          'Content-Type': contentType,
           'Content-Length': Buffer.byteLength(bodyStr),
-        },
+        }, extraHeaders || {}),
       };
       const req = http.request(options, (res) => {
         let data = '';
@@ -96,7 +107,7 @@ function request(app, method, path, body) {
           server.close();
           let parsed;
           try { parsed = JSON.parse(data); } catch (_) { parsed = data; }
-          resolve({ status: res.statusCode, body: parsed });
+          resolve({ status: res.statusCode, headers: res.headers, body: parsed });
         });
       });
       req.on('error', (err) => { server.close(); reject(err); });
@@ -110,6 +121,7 @@ function request(app, method, path, body) {
 
 function makeChannelStore({ failCreate = false, stored = null } = {}) {
   const channels = new Map();
+  const tombstones = new Set();
   if (stored) channels.set(stored.arn, stored);
 
   return {
@@ -126,6 +138,7 @@ function makeChannelStore({ failCreate = false, stored = null } = {}) {
         streamKey: 'sk_test',
       };
       channels.set(arn, ch);
+      tombstones.delete(arn); // re-create clears any prior tombstone
       return ch;
     },
     async get(arn) {
@@ -134,7 +147,11 @@ function makeChannelStore({ failCreate = false, stored = null } = {}) {
     async delete(arn) {
       const had = channels.has(arn);
       channels.delete(arn);
+      if (had) tombstones.add(arn);
       return had;
+    },
+    async wasDeleted(arn) {
+      return tombstones.has(arn);
     },
   };
 }
@@ -289,6 +306,68 @@ async function main() {
     assert.strictEqual(status, 200);
     assert.strictEqual(body.sessionId, BASE_ARN);
     assert.strictEqual(body.durationMs, 0);
+  });
+
+  // ── hub#992 — sendBeacon + 404/410 stale-session UX ──────────────────────
+
+  await test('POST /sessions/:id/end — sendBeacon-shaped text/plain body works', async () => {
+    // navigator.sendBeacon() with a string payload sends Content-Type:
+    // text/plain. express.json() ignores non-JSON, leaving req.body
+    // undefined; the handler only reads req.params so this MUST succeed.
+    // The body content itself is irrelevant (browsers often send an empty
+    // string or a small "tab-closing" marker).
+    const ch = { arn: BASE_ARN, createdAt: new Date(Date.now() - 1000).toISOString() };
+    const app = buildDispatcher({ channelStore: makeChannelStore({ stored: ch }) });
+    const { status, body, headers } = await request(
+      app, 'POST', `/sessions/${encodeURIComponent(BASE_ARN)}/end`,
+      'tab-closing', // raw text/plain string body
+      { Origin: 'https://gateway.example.com' },
+    );
+    assert.strictEqual(status, 200, `sendBeacon-shaped POST should succeed, got ${status}`);
+    assert.strictEqual(body.sessionId, BASE_ARN);
+    assert.strictEqual(headers['access-control-allow-origin'], 'https://gateway.example.com',
+      'CORS Allow-Origin should reflect the request origin (sendBeacon cross-origin support)');
+  });
+
+  await test('POST /sessions/:id/end — double-end is idempotent (2nd hit still 200)', async () => {
+    // sendBeacon's at-least-once nature means /end can fire from beforeunload
+    // AND from an explicit cleanup call. The second hit must NOT 4xx — the
+    // tombstone fall-through path already returns 200 with durationMs=0.
+    const ch = { arn: BASE_ARN, createdAt: new Date(Date.now() - 2000).toISOString() };
+    const store = makeChannelStore({ stored: ch });
+    const app = buildDispatcher({ channelStore: store });
+
+    const first = await request(app, 'POST', `/sessions/${encodeURIComponent(BASE_ARN)}/end`, {});
+    assert.strictEqual(first.status, 200, '1st end should 200');
+    assert.ok(first.body.durationMs >= 1000, '1st end carries durationMs from createdAt');
+
+    const second = await request(app, 'POST', `/sessions/${encodeURIComponent(BASE_ARN)}/end`, {});
+    assert.strictEqual(second.status, 200, '2nd end (idempotent) should also 200');
+    assert.strictEqual(second.body.durationMs, 0, '2nd end durationMs collapses to 0');
+    assert.strictEqual(second.body.sessionId, BASE_ARN, '2nd end still echoes the ARN');
+  });
+
+  await test('POST /sessions/:id/join — 410 Gone for deleted, 404 for never-existed', async () => {
+    // Gateway FE keys off this distinction: on 410 it clears local cached
+    // state (lingering session id, REC pill, etc.); on 404 it treats as a
+    // typo / wrong region.
+    const ch = { arn: BASE_ARN, createdAt: new Date().toISOString() };
+    const store = makeChannelStore({ stored: ch });
+    const app = buildDispatcher({ channelStore: store });
+
+    // First, end the session — populates the tombstone.
+    const endRes = await request(app, 'POST', `/sessions/${encodeURIComponent(BASE_ARN)}/end`, {});
+    assert.strictEqual(endRes.status, 200);
+
+    // Now join the deleted ARN → 410.
+    const goneRes = await request(app, 'POST', `/sessions/${encodeURIComponent(BASE_ARN)}/join`, { userId: 'u1' });
+    assert.strictEqual(goneRes.status, 410, 'deleted session should return 410 Gone');
+    assert.ok(goneRes.body.error, 'error body present on 410');
+
+    // A different ARN that was never created → 404.
+    const unknownArn = 'arn:local:ivs:channel/never-existed';
+    const notFoundRes = await request(app, 'POST', `/sessions/${encodeURIComponent(unknownArn)}/join`, { userId: 'u2' });
+    assert.strictEqual(notFoundRes.status, 404, 'unknown session should return 404 Not Found');
   });
 
   // ── Cognito auth middleware ─────────────────────────────────────────────

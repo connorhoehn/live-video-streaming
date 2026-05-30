@@ -162,7 +162,24 @@ class ChannelStore {
     if (!ch) return false;
     await this.client.del(`channel:${arn}`);
     if (ch.streamKey) await this.client.del(`streamkey:${ch.streamKey}`);
+    // Tombstone so callers (eg POST /api/sessions/:id/join) can distinguish
+    // "channel was deleted out from under you" (410 Gone — gateway FE should
+    // clear stale state) from "channel ARN never existed" (404 — likely a
+    // typo / wrong region). 1h TTL is plenty for any stale client/tab to
+    // discover the deletion before we let the ARN look like a 404 again.
+    try { await this.client.set(`tombstone:${arn}`, '1', { EX: 3600 }); }
+    catch (_) { /* tombstone is best-effort; missing it falls back to 404 */ }
     return true;
+  }
+
+  async wasDeleted(arn) {
+    if (!this.connected) return false;
+    try {
+      const v = await this.client.get(`tombstone:${arn}`);
+      return v != null;
+    } catch (_) {
+      return false;
+    }
   }
 
   async rotateKey(arn) {
