@@ -467,6 +467,7 @@ class Application {
         webhookDispatcher: this.dependencies.webhookDispatcher,
         coordination: this.dependencies.coordination || null,
         uploadRetry,
+        streamEventsHub: this.dependencies.streamEventsHub,
         outputDir: process.env.RECORDING_DIR || '/tmp/recordings',
       });
       this.dependencies.recordingManager.startTickLoop(3000);

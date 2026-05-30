@@ -291,13 +291,19 @@ function arnSafe(arn) {
 }
 
 class RecordingManager {
-  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, coordination, uploadRetry, outputDir = '/tmp/recordings' }) {
+  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, coordination, uploadRetry, streamEventsHub, outputDir = '/tmp/recordings' }) {
     this.router = router;
     this.transportManager = transportManager;
     this.channelStore = channelStore;
     this.roomManager = roomManager;
     this.meshPipeManager = meshPipeManager;
     this.webhookDispatcher = webhookDispatcher;
+    // Optional — when present, recording start/stop emits a
+    // `recording.state.changed` frame on the per-channel signal bus so
+    // stage-WS subscribers (gateway HangoutOverlay) can drop their
+    // GET /:arn/recording poll loop. Cross-pod fan-out is the hub's
+    // concern via clusterAdapter.pubsub.
+    this.streamEventsHub = streamEventsHub || null;
     // Optional — when present, recording records are stamped with the
     // current claim epoch (TD-6 fencing). Without it, records carry no
     // epoch and validateEpoch will treat them as legacy.
@@ -374,6 +380,15 @@ class RecordingManager {
       });
     }
     return out;
+  }
+
+  _emitStateChange(arn, payload) {
+    if (!this.streamEventsHub) return;
+    try {
+      this.streamEventsHub.emit(arn, 'recording.state.changed', payload);
+    } catch (err) {
+      log.warn({ arn, err: err && err.message }, 'recording.state.changed emit failed');
+    }
   }
 
   _backendFor(cfg) {
@@ -646,6 +661,12 @@ class RecordingManager {
             recordingId, startedAt: startedAt.toISOString(), destination: cfg.destination || 'local'
           }).catch(() => {});
         }
+
+        this._emitStateChange(arn, {
+          isRecording: true,
+          recordingId,
+          startedAt: startedAt.toISOString(),
+        });
 
         return session;
       } catch (err) {
@@ -971,6 +992,12 @@ class RecordingManager {
         () => { try { metrics.recordWebhookDelivery('recording.completed', 'fail'); } catch (_) {} },
       );
     }
+
+    this._emitStateChange(arn, {
+      isRecording: false,
+      recordingId: record.recordingId,
+      startedAt: record.startedAt,
+    });
 
     try { fs.unlinkSync(s.sdpPath); } catch (_) {}
 

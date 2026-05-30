@@ -341,6 +341,26 @@ const declarations = [
       additionalProperties: false,
     },
   },
+  {
+    namespace: 'sfu',
+    name: 'sfu.recording.state.changed',
+    transport: 'signal',
+    producer: SFU_PRODUCER,
+    description: 'Recording started or stopped for a channel. Pushed onto the per-channel stream-events bus so stage-WS subscribers (gateway HangoutOverlay) can drop their GET /:arn/recording poll. Source: src/recording/RecordingManager.js startRecording (isRecording=true) + stopRecording (isRecording=false).',
+    tags: ['sfu', 'control-plane', 'recording'],
+    channel: 'stream-events',
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        isRecording: { type: 'boolean' },
+        recordingId: { type: 'string' },
+        startedAt: { type: 'string', format: 'date-time' },
+      },
+      required: ['channelArn', 'isRecording'],
+      additionalProperties: false,
+    },
+  },
 
   // ── Chat-bus (signal) events ─────────────────────────────────────────
   //
