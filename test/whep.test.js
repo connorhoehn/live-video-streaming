@@ -713,6 +713,118 @@ async function testDtlsNewProducerIsRejected() {
   }
 }
 
+async function testScreenShareParticipantRouting() {
+  // hub#1073: Screen-share publishers convention `${basePid}:screen` MUST
+  // be routable as a distinct participant from their base camera publisher.
+  // Tab 0 publishes camera as `hank` and screen-share as `hank:screen` via
+  // a separate WHIP. Tab 1 WHEPs with `?participantId=hank:screen` and
+  // must receive ONLY the screen producer, not the camera. Asserts the
+  // SFU-side invariant that gateway/useLVSHangout's parallel-WHEP path
+  // depends on.
+  const arn = 'arn:local:channel:test/screen-share-routing';
+  const channelStore = mockChannelStore({ channels: [{ arn, streamKey: 'k' }] });
+
+  const cameraPart = {
+    participantId: 'hank',
+    producers: new Map([['hank-cam-video', { id: 'hank-cam-video', kind: 'video' }]]),
+  };
+  const screenPart = {
+    participantId: 'hank:screen',
+    producers: new Map([['hank-screen-video', { id: 'hank-screen-video', kind: 'video' }]]),
+  };
+  const room = { roomId: arn, participants: new Map([['hank', cameraPart], ['hank:screen', screenPart]]) };
+  const roomManager = mockRoomManager({ rooms: [room] });
+  const transportManager = mockTransportManager();
+  const router = mockRouter();
+
+  const flags = require('../src/config/flags');
+  const orig = flags.WHEP_REQUIRE_AUTH;
+  flags.WHEP_REQUIRE_AUTH = false;
+  try {
+    const [authMw, handler] = require('../src/api/channels/whep')({ channelStore, roomManager, transportManager, router });
+
+    // Case 1: explicit ?participantId=hank:screen routes to screen producer.
+    const req = makeReq({
+      params: { arn: encodeURIComponent(arn) },
+      query: { participantId: 'hank:screen' },
+      body: VALID_RECVONLY_SDP,
+    });
+    const res = makeRes();
+    await authMw(req, res, () => {});
+    await handler(req, res);
+    assert.strictEqual(res.statusCode, 201, 'WHEP for hank:screen must succeed');
+    const consumers = Array.from(transportManager.consumers.values()).map((c) => c.consumer);
+    const videoConsumer = consumers.find((c) => c.kind === 'video');
+    assert.strictEqual(
+      videoConsumer.producerId,
+      'hank-screen-video',
+      `consumer must bind to hank:screen's producer, got ${videoConsumer.producerId}`
+    );
+    // Case 2: msid must preserve the literal `:` in the answer body so the
+    // subscriber's onTrack can route screen tracks to the right tile.
+    assert.ok(
+      typeof res.body === 'string' && res.body.includes('a=msid:hank:screen'),
+      'answer SDP must include `a=msid:hank:screen` (colon preserved)'
+    );
+  } finally {
+    flags.WHEP_REQUIRE_AUTH = orig;
+  }
+}
+
+async function testExcludeParticipantIdSkipsScreenShareSubPid() {
+  // hub#1073: When the requester is `hank` (their own camera), excluding
+  // `hank` MUST also skip `hank:screen` — otherwise hank's WHEP would be
+  // handed back their own screen-share producer, mediasoup canConsume()
+  // refuses, m-line drops, and the WHEP eventually 409s with zero useful
+  // remote tracks.
+  const arn = 'arn:local:channel:test/exclude-screen-subpid';
+  const channelStore = mockChannelStore({ channels: [{ arn, streamKey: 'k' }] });
+  const ownerCamera = {
+    participantId: 'hank',
+    producers: new Map([['hank-cam-video', { id: 'hank-cam-video', kind: 'video' }]]),
+  };
+  const ownerScreen = {
+    participantId: 'hank:screen',
+    producers: new Map([['hank-screen-video', { id: 'hank-screen-video', kind: 'video' }]]),
+  };
+  const peer = {
+    participantId: 'carol',
+    producers: new Map([['carol-video', { id: 'carol-video', kind: 'video' }]]),
+  };
+  const room = {
+    roomId: arn,
+    participants: new Map([['hank', ownerCamera], ['hank:screen', ownerScreen], ['carol', peer]]),
+  };
+  const roomManager = mockRoomManager({ rooms: [room] });
+  const transportManager = mockTransportManager();
+  const router = mockRouter();
+
+  const flags = require('../src/config/flags');
+  const orig = flags.WHEP_REQUIRE_AUTH;
+  flags.WHEP_REQUIRE_AUTH = false;
+  try {
+    const [authMw, handler] = require('../src/api/channels/whep')({ channelStore, roomManager, transportManager, router });
+    const req = makeReq({
+      params: { arn: encodeURIComponent(arn) },
+      query: { excludeParticipantId: 'hank' },
+      body: VALID_RECVONLY_SDP,
+    });
+    const res = makeRes();
+    await authMw(req, res, () => {});
+    await handler(req, res);
+    assert.strictEqual(res.statusCode, 201, 'WHEP must succeed (carol\'s producer remains)');
+    const consumers = Array.from(transportManager.consumers.values()).map((c) => c.consumer);
+    const videoConsumer = consumers.find((c) => c.kind === 'video');
+    assert.strictEqual(
+      videoConsumer.producerId,
+      'carol-video',
+      `WHEP with excludeParticipantId=hank must skip both hank's camera AND hank:screen; got ${videoConsumer.producerId}`
+    );
+  } finally {
+    flags.WHEP_REQUIRE_AUTH = orig;
+  }
+}
+
 async function testDtlsConnectedFiresPliKeyframe() {
   // hub#1072: PLI on dtls=connected. The legacy 500/1500/3000ms timers
   // miss when DTLS takes >3s (busy cluster, MTU probe retry); a state-
@@ -779,6 +891,8 @@ async function main() {
   results.push(await runTest('producer with dtls=connecting is selectable (race-window fix)', testDtlsConnectingProducerIsAcceptable));
   results.push(await runTest('producer stuck in dtls=new is skipped', testDtlsNewProducerIsRejected));
   results.push(await runTest('dtls=connected fires PLI keyframe (hub#1072)', testDtlsConnectedFiresPliKeyframe));
+  results.push(await runTest('?participantId=hank:screen routes to screen producer (hub#1073)', testScreenShareParticipantRouting));
+  results.push(await runTest('?excludeParticipantId=hank skips hank:screen sub-pid (hub#1073)', testExcludeParticipantIdSkipsScreenShareSubPid));
 
   const passed = results.filter(Boolean).length;
   const total = results.length;

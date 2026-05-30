@@ -785,13 +785,36 @@ class RecordingManager {
       try { metrics.setActiveRecordings(this.activeRecordings.size); } catch (_) {}
 
     // SIGTERM → ffmpeg flushes the final segment.
+    // hub#1075: the previous 3s blind timeout was racing the post-exit
+    // upload pass — on a slow disk / under load, SIGTERM-to-flush can
+    // exceed 3s, in which case the for-each upload below picks up a
+    // not-yet-fully-written final segment (partial bytes, manifest then
+    // references a truncated file → intermittent black/stalled
+    // playback). Now: wait for actual `exit`, with a SIGKILL escalation
+    // at 10s and a hard ceiling at 15s. The mock ffmpeg in the tests
+    // exits in 10ms so neither timer ever fires in unit tests.
     if (s.ffmpegProc && !s.ffmpegProc.killed) {
       try { s.ffmpegProc.kill('SIGTERM'); } catch (_) {}
       await new Promise(resolve => {
         let done = false;
         const finish = () => { if (!done) { done = true; resolve(); } };
         s.ffmpegProc.once('exit', finish);
-        setTimeout(finish, 3000);
+        const sigkillTimer = setTimeout(() => {
+          if (!done) {
+            log.warn({ arn }, 'ffmpeg SIGTERM unresponsive after 10s — escalating to SIGKILL');
+            try { s.ffmpegProc.kill('SIGKILL'); } catch (_) {}
+          }
+        }, 10000);
+        const hardCeiling = setTimeout(() => {
+          if (!done) {
+            log.error({ arn }, 'ffmpeg failed to exit within 15s — abandoning (final segment may be truncated)');
+          }
+          finish();
+        }, 15000);
+        s.ffmpegProc.once('exit', () => {
+          clearTimeout(sigkillTimer);
+          clearTimeout(hardCeiling);
+        });
       });
     }
 
