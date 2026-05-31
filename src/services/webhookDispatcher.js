@@ -1,7 +1,20 @@
 // Webhook dispatcher for stream.state.change events.
 // Emits stream.started / stream.ended JSON POSTs to the channel's webhookUrl.
-// Failed deliveries are queued in Redis (webhook:retry:<arn>) and retried with
-// exponential backoff (5s, 15s, 60s, 300s) up to 5 attempts total.
+// Failed deliveries are queued in a single Redis sorted set `webhook:retry`
+// keyed by notBefore (ms epoch) and retried with exponential backoff
+// (5s, 15s, 60s, 300s) up to 5 attempts total.
+//
+// Prior implementation kept one LIST per channel (`webhook:retry:<arn>`)
+// and walked them every 2s via `KEYS webhook:retry:*`. Redis KEYS is O(N)
+// over the entire keyspace; at >1k channels with retries the per-tick
+// scan stalled the same Redis instance that owns mesh state + chatHub
+// fan-out, so a flapping receiver could degrade ICE-state propagation
+// and chat delivery.
+//
+// The new layout uses ZRANGEBYSCORE LIMIT 100 to drain only the due
+// batch (O(log N + k)) and per-item ZREM to claim atomically — two
+// workers (multi-pod deploy) racing the same item: only the one whose
+// ZREM returns 1 actually delivers.
 const crypto = require('crypto');
 const http = require('http');
 const https = require('https');
@@ -41,7 +54,14 @@ const WORKER_TICK_MS = 2000;
 const POST_TIMEOUT_MS = 4000;
 const WEBHOOK_FORMAT = (process.env.WEBHOOK_FORMAT || 'native').toLowerCase();
 
-function retryKey(arn) { return `webhook:retry:${arn}`; }
+// New unified queue: single Redis sorted set, scored by notBefore (ms epoch).
+const RETRY_ZSET = 'webhook:retry';
+// Legacy per-arn list keys migrated to RETRY_ZSET on first worker start.
+const LEGACY_KEY_PREFIX = 'webhook:retry:';
+const LEGACY_SCAN_COUNT = 100;
+// One bad receiver must not starve the queue: a single tick processes at
+// most this many items even if more are ready.
+const DRAIN_BATCH_MAX = 100;
 
 const EB_DETAIL_TYPES = {
   'stream.started': 'IVS Stream State Change',
@@ -77,10 +97,14 @@ function buildEventBridgePayload(eventType, channelArn, channel, data) {
 }
 
 class WebhookDispatcher {
-  constructor({ channelStore, redisMesh }) {
+  constructor({ channelStore, redisMesh, httpPost }) {
     this.channelStore = channelStore;
     this.redisMesh = redisMesh;
     this._workerTimer = null;
+    this._migrated = false;
+    // HTTP POST is injectable so tests don't need to round-trip a real
+    // socket. Defaults to the file-level postRaw.
+    this._httpPost = httpPost || postRaw;
     // Global subscriptions: consumers that receive events for ALL channels
     // matching their filter pattern (IVS EventBridge-style rules).
     // Array of { id, url, filter } where filter is a detail-type string or '*'.
@@ -175,7 +199,7 @@ class WebhookDispatcher {
         const sig = crypto.createHmac('sha256', secret).update(bodyBuf).digest('hex');
         headers['X-LVS-Signature'] = `sha256=${sig}`;
       }
-      const res = await postRaw({
+      const res = await this._httpPost({
         protocol: u.protocol,
         hostname: u.hostname,
         port: u.port || (u.protocol === 'https:' ? 443 : 80),
@@ -209,12 +233,19 @@ class WebhookDispatcher {
     }
     const nextAttempt = attempt + 1;
     const delay = BACKOFF_MS[Math.min(attempt - 1, BACKOFF_MS.length - 1)];
-    const item = JSON.stringify({
-      url, event, attempt: nextAttempt,
-      notBefore: Date.now() + delay
+    const notBefore = Date.now() + delay;
+    // Member encodes everything needed to re-deliver. channelArn used to
+    // live in the key suffix; it is now part of the JSON body so the
+    // sorted-set member is self-contained.
+    // A nonce prevents identical retries (same url/event/attempt within a
+    // single ms) from collapsing into one ZSET member.
+    const member = JSON.stringify({
+      url, event, attempt: nextAttempt, channelArn,
+      notBefore,
+      nonce: crypto.randomBytes(6).toString('hex'),
     });
     try {
-      await this.client.rPush(retryKey(channelArn), item);
+      await this.client.zAdd(RETRY_ZSET, [{ score: notBefore, value: member }]);
     } catch (err) {
       log.error({ err: err.message, channelArn }, 'enqueue retry failed');
     }
@@ -222,6 +253,13 @@ class WebhookDispatcher {
 
   startRetryWorker() {
     if (this._workerTimer) return;
+    // Fire-and-forget legacy migration on first start. The drain tick may
+    // run concurrently; that is safe because migration only writes to the
+    // sorted set and deletes legacy list keys, while drain reads/removes
+    // from the sorted set — disjoint write sets per item.
+    this._migrateLegacyKeys().catch(err => {
+      log.error({ err: err.message }, 'legacy migration failed');
+    });
     this._workerTimer = setInterval(() => this._drain().catch(err => {
       log.error({ err: err.message }, 'retry worker error');
     }), WORKER_TICK_MS);
@@ -235,27 +273,127 @@ class WebhookDispatcher {
     }
   }
 
+  /**
+   * Cursor-paged SCAN over legacy `webhook:retry:<arn>` lists, migrating
+   * each item into the unified sorted set, then deleting the list.
+   *
+   * Idempotent: a second invocation finds no matching keys and is a no-op.
+   * Safe under rolling upgrade — multiple pods may run migration at the
+   * same time; LPOP-per-item drains each list serially so no item is
+   * double-migrated (the first pod to LPOP wins; the loser sees null).
+   */
+  async _migrateLegacyKeys() {
+    if (!this.connected) return { migrated: 0, lists: 0 };
+    if (this._migrated) return { migrated: 0, lists: 0 };
+    this._migrated = true;
+    const client = this.client;
+    if (typeof client.scan !== 'function') {
+      log.warn('redis client lacks SCAN; skipping legacy migration');
+      return { migrated: 0, lists: 0 };
+    }
+    let migrated = 0;
+    let listsSeen = 0;
+    let cursor = '0';
+    const seen = new Set();
+    do {
+      let reply;
+      try {
+        reply = await client.scan(cursor, { MATCH: `${LEGACY_KEY_PREFIX}*`, COUNT: LEGACY_SCAN_COUNT });
+      } catch (_) {
+        try {
+          reply = await client.scan(cursor, 'MATCH', `${LEGACY_KEY_PREFIX}*`, 'COUNT', LEGACY_SCAN_COUNT);
+        } catch (err) {
+          log.error({ err: err.message }, 'legacy SCAN failed');
+          return { migrated, lists: listsSeen };
+        }
+      }
+      if (Array.isArray(reply)) {
+        cursor = String(reply[0]);
+        var keys = reply[1] || [];
+      } else {
+        cursor = String(reply.cursor);
+        var keys = reply.keys || [];
+      }
+      for (const key of keys) {
+        if (seen.has(key)) continue;
+        seen.add(key);
+        listsSeen++;
+        const arn = key.substring(LEGACY_KEY_PREFIX.length);
+        // LPOP one at a time so a sibling pod doing migration at the
+        // same time can't double-migrate the same payload.
+        for (;;) {
+          let raw;
+          try {
+            raw = await client.lPop(key);
+          } catch (err) {
+            log.error({ err: err.message, key }, 'legacy LPOP failed');
+            break;
+          }
+          if (!raw) break;
+          let item;
+          try { item = JSON.parse(raw); } catch { continue; }
+          const notBefore = Number(item.notBefore) || Date.now();
+          const member = JSON.stringify({
+            url: item.url,
+            event: item.event,
+            attempt: item.attempt,
+            channelArn: arn,
+            notBefore,
+            nonce: crypto.randomBytes(6).toString('hex'),
+          });
+          try {
+            await client.zAdd(RETRY_ZSET, [{ score: notBefore, value: member }]);
+            migrated++;
+          } catch (err) {
+            log.error({ err: err.message, key }, 'legacy zAdd failed');
+          }
+        }
+        try { await client.del(key); } catch (_) { /* best-effort */ }
+      }
+    } while (cursor !== '0');
+    if (migrated > 0 || listsSeen > 0) {
+      log.info({ migrated, lists: listsSeen }, 'legacy retry keys migrated to sorted set');
+    }
+    return { migrated, lists: listsSeen };
+  }
+
   async _drain() {
     if (!this.connected) return;
-    const keys = await this.client.keys('webhook:retry:*');
-    for (const key of keys) {
-      const arn = key.substring('webhook:retry:'.length);
-      const len = await this.client.lLen(key);
-      for (let i = 0; i < len; i++) {
-        const raw = await this.client.lPop(key);
-        if (!raw) break;
-        let item;
-        try { item = JSON.parse(raw); } catch { continue; }
-        if (item.notBefore && item.notBefore > Date.now()) {
-          // Not ready; put back at tail.
-          await this.client.rPush(key, raw);
-          continue;
-        }
-        await this._deliver(item.url, item.event, item.attempt, arn);
+    const now = Date.now();
+    let ready;
+    try {
+      ready = await this.client.zRangeByScore(
+        RETRY_ZSET,
+        0,
+        now,
+        { LIMIT: { offset: 0, count: DRAIN_BATCH_MAX } }
+      );
+    } catch (err) {
+      log.error({ err: err.message }, 'zRangeByScore failed');
+      return;
+    }
+    if (!ready || ready.length === 0) return;
+    for (const member of ready) {
+      // Atomic claim: ZREM returns 1 if WE removed it, 0 if a sibling
+      // pod beat us. Skip on 0 — they own the delivery.
+      let removed = 0;
+      try {
+        removed = await this.client.zRem(RETRY_ZSET, member);
+      } catch (err) {
+        log.error({ err: err.message }, 'zRem failed');
+        continue;
       }
+      if (!removed) continue;
+      let item;
+      try { item = JSON.parse(member); } catch { continue; }
+      await this._deliver(item.url, item.event, item.attempt, item.channelArn);
     }
   }
 }
 
 module.exports = WebhookDispatcher;
 module.exports.buildEventBridgePayload = buildEventBridgePayload;
+module.exports.postRaw = postRaw;
+module.exports.RETRY_ZSET = RETRY_ZSET;
+module.exports.LEGACY_KEY_PREFIX = LEGACY_KEY_PREFIX;
+module.exports.DRAIN_BATCH_MAX = DRAIN_BATCH_MAX;
