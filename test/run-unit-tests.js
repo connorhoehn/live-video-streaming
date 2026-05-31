@@ -108,6 +108,7 @@ const UNIT_TESTS = [
   'quota-middleware.test.js',
   'rateLimit.test.js',
   'recording-gc.test.js',
+  'recording-gc-resumable.test.js',
   'recording-integrity-probe.test.js',
   'recording-manager.test.js',
   'recording-repair.test.js',

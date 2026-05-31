@@ -11,8 +11,9 @@
  * - metrics-aggregator: CloudWatch metrics push
  * - chat-cleanup: expired chat message pruning (future)
  *
- * Replaces ad-hoc Redis SETNX gates (e.g., recording-gc.js SINGLE_POD_KEY)
- * with proper leader election + fencing.
+ * Replaces ad-hoc Redis SETNX gates with proper leader election + fencing.
+ * The earlier recording-gc.js SINGLE_POD_KEY gate was removed in hub#1251
+ * once this manager became the sole source of truth.
  *
  * Refs hub#812 (Phase 4: LeaderElection for singletons)
  */

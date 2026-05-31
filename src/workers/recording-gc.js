@@ -1,17 +1,27 @@
-// Recording-retention worker (hub#144).
+// Recording-retention worker (hub#144, hub#1251).
 //
-// Runs every TICK_MS on every pod. Single-pod gating via Redis SETNX of
-// `recording-gc:running` with a 5-minute TTL — at most one pod actually
-// performs deletions per tick. Once phase 3 of the distributed-core
-// migration lands, this becomes a leader-elected worker via the kernel
-// and the SETNX gate can come out.
+// Runs every TICK_MS on the pod elected as `recording-gc` leader. Leader
+// election is performed by SingletonManager via dcore ClusterLeaderElection
+// (15s lease + 5s renew) — this worker no longer maintains its own SETNX
+// gate. See hub#1251 for the removal of the redundant `recording-gc:running`
+// gate, which created a deposition race window where the old gate was held
+// while a new leader was already running.
 //
 // What it does:
-//   1. Iterate every `recordings:*` Redis list.
+//   1. SCAN every `recordings:*` Redis key (cursor-based, COUNT=100 hint —
+//      no blocking O(all-keys) KEYS).
 //   2. For each entry: if `now - endedAt > ttlMs`, delete the underlying
 //      files (local path or S3 key) and remove the entry from the list.
 //   3. Tick metrics: `recording_gc_deleted_total`,
 //      `recording_gc_skipped_total`, `recording_gc_errors_total`.
+//
+// Resumable sweeps: the cursor + cutoff are persisted to Redis under
+// `recording-gc:checkpoint` (TTL = 2 × tickMs) after each batch. If the
+// leader is deposed mid-sweep (pod restart, lease lost), the next elected
+// leader picks up from the saved cursor on its first runOnce(), so a 10k-
+// recording sweep that exceeds the tick cadence doesn't restart from key 0
+// after every rolling-restart. Once SCAN returns cursor='0' the checkpoint
+// is cleared.
 //
 // What it does NOT do:
 //   - Touch in-flight recordings — only entries with `endedAt` set are
@@ -32,9 +42,9 @@ const log = require('../log').child({ subsystem: 'recording-gc' });
 
 const DEFAULT_TTL_DAYS = parseInt(process.env.RECORDING_TTL_DAYS || '30', 10);
 const DEFAULT_TICK_MS = parseInt(process.env.RECORDING_GC_TICK_MS || String(6 * 60 * 60 * 1000), 10);
-const SINGLE_POD_TTL_SEC = 5 * 60;
-const SINGLE_POD_REFRESH_MS = 60 * 1000; // refresh the gate every 60s during sweep
-const SINGLE_POD_KEY = 'recording-gc:running';
+const CHECKPOINT_KEY = 'recording-gc:checkpoint';
+const SCAN_COUNT = 100;
+const SCAN_PATTERN = 'recordings:*';
 
 class RecordingGc {
   /**
@@ -44,7 +54,7 @@ class RecordingGc {
    * @param {number} [opts.ttlMs]      - retention threshold in ms. Default
    *                                     RECORDING_TTL_DAYS env or 30 days.
    * @param {number} [opts.tickMs]     - sweep cadence. Default 6h.
-   * @param {string} [opts.nodeId]     - for single-pod gate diagnostics.
+   * @param {string} [opts.nodeId]     - diagnostics tag for log lines.
    * @param {object} [opts.fsImpl]     - test seam; defaults to node:fs.
    * @param {function} [opts.now]      - test seam; defaults to Date.now.
    */
@@ -69,6 +79,7 @@ class RecordingGc {
     this.now = now;
     this.backendFactory = backendFactory;
     this.timer = null;
+    this._aborted = false;
     this.stats = { deleted: 0, skipped: 0, errors: 0 };
   }
 
@@ -77,74 +88,174 @@ class RecordingGc {
   }
 
   /**
-   * Fire one sweep. Single-pod-gated via Redis SETNX. Returns the per-tick
-   * stats delta for diagnostics + tests.
+   * Read the persisted checkpoint, if any. A checkpoint older than 2× tickMs
+   * is treated as stale (no longer reflects the right cutoff window) and
+   * discarded so the next sweep starts fresh.
+   */
+  async _loadCheckpoint(client) {
+    let raw;
+    try {
+      raw = await client.get(CHECKPOINT_KEY);
+    } catch (err) {
+      log.warn({ err: err && err.message }, 'checkpoint read failed');
+      return null;
+    }
+    if (!raw) return null;
+    let cp;
+    try { cp = JSON.parse(raw); }
+    catch (_) {
+      log.warn({ raw }, 'checkpoint corrupt; discarding');
+      return null;
+    }
+    if (!cp || typeof cp.cursor !== 'string' || !Number.isFinite(cp.cutoff)) {
+      return null;
+    }
+    const age = this.now() - (cp.startedAt || 0);
+    if (age > 2 * this.tickMs) {
+      log.info({ ageMs: age, tickMs: this.tickMs }, 'checkpoint stale; discarding');
+      return null;
+    }
+    return cp;
+  }
+
+  async _saveCheckpoint(client, cp) {
+    const ttlSec = Math.max(60, Math.floor((2 * this.tickMs) / 1000));
+    try {
+      await client.set(CHECKPOINT_KEY, JSON.stringify(cp), { EX: ttlSec });
+    } catch (err) {
+      // Checkpoint loss is recoverable (next sweep restarts from 0). Don't
+      // bail the sweep over a persistence hiccup — but do log it so the
+      // operator sees the sweep is no longer resumable on this run.
+      log.warn({ err: err && err.message }, 'checkpoint write failed');
+    }
+  }
+
+  async _clearCheckpoint(client) {
+    try { await client.del(CHECKPOINT_KEY); } catch (_) {}
+  }
+
+  /**
+   * Call SCAN with the given cursor. Supports node-redis v5
+   * (`scan(cursor, { MATCH, COUNT })` → `{ cursor, keys }`) and an
+   * ioredis-style fallback (`scan(cursor, 'MATCH', pat, 'COUNT', n)` →
+   * `[cursor, keys]`).
+   */
+  async _scan(client, cursor) {
+    if (typeof client.scan !== 'function') {
+      throw new Error('redis client missing SCAN support');
+    }
+    let reply;
+    try {
+      reply = await client.scan(cursor, { MATCH: SCAN_PATTERN, COUNT: SCAN_COUNT });
+    } catch (err) {
+      // Try positional-args form (ioredis-compat shim) before giving up.
+      try {
+        reply = await client.scan(cursor, 'MATCH', SCAN_PATTERN, 'COUNT', SCAN_COUNT);
+      } catch (_) {
+        throw err;
+      }
+    }
+    if (Array.isArray(reply)) {
+      return { cursor: String(reply[0]), keys: reply[1] || [] };
+    }
+    return { cursor: String(reply.cursor), keys: reply.keys || [] };
+  }
+
+  /**
+   * Fire one sweep. Returns the per-tick stats delta for diagnostics + tests.
+   *
+   * Delta shape:
+   *   { deleted, skipped, errors, scanned, resumed, completed }
+   *
+   * - `resumed`  true when this run picked up an existing checkpoint
+   * - `completed` true when SCAN returned cursor='0' (full sweep finished)
+   * - `scanned`  number of keys SCAN surfaced this run
    */
   async runOnce() {
-    const delta = { deleted: 0, skipped: 0, errors: 0, gateAcquired: false };
+    const delta = { deleted: 0, skipped: 0, errors: 0, scanned: 0, resumed: false, completed: false };
     if (!this._isReady()) return delta;
     const client = this.redisMesh.client;
 
-    // Single-pod gate — only one pod runs the sweep per tick. NX + EX
-    // is the canonical safe-acquire pattern for redis@5.
-    let gate;
-    try {
-      gate = await client.set(SINGLE_POD_KEY, this.nodeId, {
-        NX: true,
-        EX: SINGLE_POD_TTL_SEC,
-      });
-    } catch (err) {
-      log.warn({ err: err && err.message }, 'gate acquire failed');
-      delta.errors += 1;
-      this.stats.errors += 1;
-      return delta;
-    }
-    if (gate !== 'OK') {
-      // Some other pod is already sweeping. That's fine — count as skipped
-      // for diagnostics; not an error.
-      return delta;
-    }
-    delta.gateAcquired = true;
+    // Reset the abort flag each runOnce — `stop()` sets it to signal in-
+    // flight sweeps to wind down between batches. Without this reset, a
+    // restart after a previous deposition would abort immediately.
+    this._aborted = false;
 
-    const cutoff = this.now() - this.ttlMs;
+    let cursor = '0';
+    let cutoff = this.now() - this.ttlMs;
+    let startedAt = this.now();
+
+    const cp = await this._loadCheckpoint(client);
+    if (cp) {
+      cursor = cp.cursor;
+      cutoff = cp.cutoff;
+      startedAt = cp.startedAt;
+      delta.resumed = true;
+      log.info({
+        nodeId: this.nodeId,
+        cursor,
+        cutoffTimestamp: new Date(cutoff).toISOString(),
+        checkpointAgeMs: this.now() - startedAt,
+      }, 'sweep resumed from checkpoint');
+    } else {
+      log.info({
+        nodeId: this.nodeId,
+        ttlMs: this.ttlMs,
+        cutoffTimestamp: new Date(cutoff).toISOString(),
+      }, 'sweep started');
+    }
+
     const sweepStart = this.now();
-    log.info({
-      nodeId: this.nodeId,
-      ttlMs: this.ttlMs,
-      cutoffTimestamp: new Date(cutoff).toISOString(),
-    }, 'sweep started');
 
-    // Refresh the gate's TTL every SINGLE_POD_REFRESH_MS while the sweep
-    // runs. Without this, a sweep that takes longer than the gate TTL
-    // would let another pod SETNX successfully and start sweeping
-    // concurrently — both pods' list-rewrites would then race and lose
-    // each other's deletes. The interval is unrefed so it never holds
-    // the process open by itself.
-    const refresher = setInterval(() => {
-      client.expire(SINGLE_POD_KEY, SINGLE_POD_TTL_SEC).catch((err) => {
-        // EXPIRE failure is best-effort: the next refresh tick may
-        // succeed, and the worst case (gate already expired) is the
-        // same problem this refresher is preventing — no point bailing
-        // the sweep over it.
-        log.warn({ err: err && err.message }, 'gate refresh failed');
-      });
-    }, SINGLE_POD_REFRESH_MS);
-    if (typeof refresher.unref === 'function') refresher.unref();
-
-    let keysScanned = 0;
     try {
-      const keys = await client.keys('recordings:*');
-      keysScanned = keys.length;
-      for (const key of keys) {
-        await this._sweepKey(client, key, cutoff, delta);
+      // SCAN loop: bounded by checking for abort between batches. Cursor
+      // semantics — '0' means "no more"; any other value is opaque and
+      // must be passed back verbatim to the next SCAN call.
+      //
+      // Mid-batch aborts persist the cursor that produced THIS batch (so
+      // the next leader re-fetches and re-processes it). End-of-batch
+      // aborts persist the next cursor. _sweepKey is idempotent for keys
+      // whose lists were already drained, so re-processing is safe.
+      do {
+        const cursorBeforeScan = cursor;
+        const { cursor: nextCursor, keys } = await this._scan(client, cursor);
+        delta.scanned += keys.length;
+
+        let abortedMidBatch = false;
+        for (const key of keys) {
+          if (this._aborted) { abortedMidBatch = true; break; }
+          await this._sweepKey(client, key, cutoff, delta);
+        }
+
+        if (abortedMidBatch) {
+          await this._saveCheckpoint(client, { cursor: cursorBeforeScan, cutoff, startedAt });
+          log.info({ nodeId: this.nodeId, cursor: cursorBeforeScan }, 'sweep aborted mid-batch; checkpoint persisted');
+          break;
+        }
+
+        cursor = nextCursor;
+
+        if (cursor !== '0') {
+          // Persist progress after every batch so a deposition between
+          // batches doesn't replay the keys we just processed.
+          await this._saveCheckpoint(client, { cursor, cutoff, startedAt });
+        }
+
+        if (this._aborted) {
+          log.info({ nodeId: this.nodeId, cursor }, 'sweep aborted at batch boundary; checkpoint persisted');
+          break;
+        }
+      } while (cursor !== '0');
+
+      if (cursor === '0' && !this._aborted) {
+        delta.completed = true;
+        await this._clearCheckpoint(client);
       }
     } catch (err) {
       log.error({ err: err && err.message }, 'sweep failed');
       delta.errors += 1;
-    } finally {
-      clearInterval(refresher);
-      // Release the gate. Best-effort; the EX TTL is the safety net.
-      try { await client.del(SINGLE_POD_KEY); } catch (_) {}
+      // Leave the checkpoint as-is so the next tick resumes from the last
+      // persisted cursor rather than restarting from 0.
     }
 
     const sweepEnd = this.now();
@@ -156,14 +267,16 @@ class RecordingGc {
 
     log.info({
       nodeId: this.nodeId,
-      keysScanned,
+      scanned: delta.scanned,
       deleted: delta.deleted,
       skipped: delta.skipped,
       errors: delta.errors,
+      resumed: delta.resumed,
+      completed: delta.completed,
       durationMs,
       cutoffTimestamp: new Date(cutoff).toISOString(),
       ttlMs: this.ttlMs,
-    }, 'sweep completed');
+    }, delta.completed ? 'sweep completed' : 'sweep paused');
 
     return delta;
   }
@@ -309,6 +422,7 @@ class RecordingGc {
       log.warn('redisMesh absent — start() is a no-op');
       return;
     }
+    this._aborted = false;
     // Don't fire immediately — pods need to settle. First tick fires after
     // tickMs.
     this.timer = setInterval(
@@ -319,6 +433,9 @@ class RecordingGc {
   }
 
   async stop() {
+    // Signal any in-flight runOnce() to wind down at the next batch
+    // boundary, persisting the current cursor so the next leader resumes.
+    this._aborted = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -330,6 +447,6 @@ module.exports = RecordingGc;
 module.exports.RecordingGc = RecordingGc;
 module.exports.DEFAULT_TTL_DAYS = DEFAULT_TTL_DAYS;
 module.exports.DEFAULT_TICK_MS = DEFAULT_TICK_MS;
-module.exports.SINGLE_POD_KEY = SINGLE_POD_KEY;
-module.exports.SINGLE_POD_TTL_SEC = SINGLE_POD_TTL_SEC;
-module.exports.SINGLE_POD_REFRESH_MS = SINGLE_POD_REFRESH_MS;
+module.exports.CHECKPOINT_KEY = CHECKPOINT_KEY;
+module.exports.SCAN_COUNT = SCAN_COUNT;
+module.exports.SCAN_PATTERN = SCAN_PATTERN;

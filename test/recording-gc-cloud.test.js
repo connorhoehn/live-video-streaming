@@ -26,6 +26,7 @@ function makeMockRedis() {
   const lists = new Map();
   const kvs = new Map();
   const client = {
+    async get(key) { return kvs.has(key) ? kvs.get(key) : null; },
     async set(key, value, opts) {
       if (opts && opts.NX && kvs.has(key)) return null;
       kvs.set(key, value);
@@ -37,9 +38,11 @@ function makeMockRedis() {
       const b = lists.delete(key);
       return (a || b) ? 1 : 0;
     },
-    async keys(pattern) {
+    async scan(_cursor, opts) {
+      const pattern = opts && opts.MATCH ? opts.MATCH : '*';
       const prefix = pattern.endsWith('*') ? pattern.slice(0, -1) : pattern;
-      return [...lists.keys()].filter((k) => k.startsWith(prefix));
+      const keys = [...lists.keys()].filter((k) => k.startsWith(prefix));
+      return { cursor: '0', keys };
     },
     async lRange(key) { return [...(lists.get(key) || [])]; },
     async rPush(key, items) {
