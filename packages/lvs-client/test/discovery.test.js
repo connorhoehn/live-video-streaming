@@ -92,3 +92,74 @@ test('StageDiscovery.stop() prevents further reconnects', async () => {
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(FakeWebSocket.instances.length, 1);
 });
+
+test('StageDiscovery sends lastEventId on reconnect to enable server gap-replay (hub#1245)', async () => {
+  FakeWebSocket.reset();
+  const d = new StageDiscovery({
+    httpOrigin: 'https://lvs.example',
+    channelArn: 'arn:c1',
+    token: 'tok',
+    participantId: 'alice',
+    WebSocketImpl: FakeWebSocket,
+    reconnectMs: 5,
+  });
+  await d.start();
+
+  // First connection: subscribe-channel has NO lastEventId yet.
+  const firstWs = FakeWebSocket.instances[0];
+  const firstSub = JSON.parse(firstWs.sent[0]);
+  assert.equal(firstSub.type, 'subscribe-channel');
+  assert.equal(firstSub.lastEventId, undefined,
+    'first connect must not include lastEventId');
+
+  // Deliver two frames; client tracks the most recent eventId.
+  firstWs._deliver({ type: 'producer.added', participantId: 'bob', eventId: 'sfu-A:7' });
+  firstWs._deliver({ type: 'producer.added', participantId: 'carol', eventId: 'sfu-A:8' });
+
+  // Simulate transport close → auto-reconnect.
+  firstWs.onclose();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(FakeWebSocket.instances.length, 2, 'reconnect should open new ws');
+
+  const secondWs = FakeWebSocket.instances[1];
+  const secondSub = JSON.parse(secondWs.sent[0]);
+  assert.equal(secondSub.type, 'subscribe-channel');
+  assert.equal(secondSub.lastEventId, 'sfu-A:8',
+    'reconnect must echo the most recently observed eventId');
+
+  d.stop();
+});
+
+test('StageDiscovery tracks lastEventId from replayed frames so a second reconnect does not re-replay', async () => {
+  FakeWebSocket.reset();
+  const d = new StageDiscovery({
+    httpOrigin: 'https://lvs.example',
+    channelArn: 'arn:c1',
+    token: 'tok',
+    participantId: 'alice',
+    WebSocketImpl: FakeWebSocket,
+    reconnectMs: 5,
+  });
+  await d.start();
+
+  // First session sees eventId 3.
+  FakeWebSocket.instances[0]._deliver({ type: 'producer.added', participantId: 'bob', eventId: 'sfu-A:3' });
+  FakeWebSocket.instances[0].onclose();
+  await new Promise((r) => setTimeout(r, 25));
+
+  // Second connect echoes lastEventId=3; server replays 4 and 5.
+  const second = FakeWebSocket.instances[1];
+  assert.equal(JSON.parse(second.sent[0]).lastEventId, 'sfu-A:3');
+  second._deliver({ type: 'producer.added', participantId: 'carol', eventId: 'sfu-A:4' });
+  second._deliver({ type: 'producer.added', participantId: 'dave',  eventId: 'sfu-A:5' });
+
+  // Another bounce — third connect should now echo 5, not 3.
+  second.onclose();
+  await new Promise((r) => setTimeout(r, 25));
+  const third = FakeWebSocket.instances[2];
+  assert.equal(JSON.parse(third.sent[0]).lastEventId, 'sfu-A:5',
+    'lastEventId advances through replayed frames');
+
+  d.stop();
+});
+

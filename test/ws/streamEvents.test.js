@@ -316,6 +316,53 @@ describe('src/ws/streamEvents.js', () => {
       assert.strictEqual(sock1.emitted.length, 1);
       assert.strictEqual(sock2.emitted.length, 0);
     });
+
+    it('stamps eventId monotonically per arn (no nodeId — single-pod mode)', () => {
+      const hub = new StreamEventsHub();
+      const sock = makeMockSocket();
+      hub.subscribe('arn:channel:seq', sock);
+
+      hub.emit('arn:channel:seq', 'producer.added', { producerId: 'p1' });
+      hub.emit('arn:channel:seq', 'producer.added', { producerId: 'p2' });
+      hub.emit('arn:channel:seq', 'producer.added', { producerId: 'p3' });
+
+      assert.strictEqual(sock.emitted[0].data.eventId, '1');
+      assert.strictEqual(sock.emitted[1].data.eventId, '2');
+      assert.strictEqual(sock.emitted[2].data.eventId, '3');
+    });
+
+    it('eventId per-arn counters are independent', () => {
+      const hub = new StreamEventsHub();
+      const sockA = makeMockSocket();
+      const sockB = makeMockSocket();
+      hub.subscribe('arn:channel:A', sockA);
+      hub.subscribe('arn:channel:B', sockB);
+
+      hub.emit('arn:channel:A', 'producer.added', {});
+      hub.emit('arn:channel:B', 'producer.added', {});
+      hub.emit('arn:channel:A', 'producer.added', {});
+      hub.emit('arn:channel:B', 'producer.added', {});
+
+      assert.strictEqual(sockA.emitted[0].data.eventId, '1');
+      assert.strictEqual(sockA.emitted[1].data.eventId, '2');
+      assert.strictEqual(sockB.emitted[0].data.eventId, '1');
+      assert.strictEqual(sockB.emitted[1].data.eventId, '2');
+    });
+
+    it('eventId is nodeId-prefixed when cluster adapter is wired', () => {
+      const hub = new StreamEventsHub();
+      // Minimal pubsub adapter — we're only verifying eventId prefix, not fanout.
+      const pubsub = { subscribe: () => 'sub-id', publish: () => Promise.resolve() };
+      hub.setClusterAdapter({ pubsub }, 'sfu-7');
+
+      const sock = makeMockSocket();
+      hub.subscribe('arn:channel:p', sock);
+      hub.emit('arn:channel:p', 'producer.added', {});
+      hub.emit('arn:channel:p', 'producer.added', {});
+
+      assert.strictEqual(sock.emitted[0].data.eventId, 'sfu-7:1');
+      assert.strictEqual(sock.emitted[1].data.eventId, 'sfu-7:2');
+    });
   });
 
   describe('subscriberCount()', () => {

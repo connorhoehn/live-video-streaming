@@ -1,16 +1,30 @@
 // Stage discovery WebSocket endpoint (hub#146 G1 follow-up).
 // Path: /api/channels/:arn/ws
 //
-// Consumed by @local-ivs/web-broadcast Stage SDK (web-broadcast-shim/) for
-// participant discovery push. The shim opens this socket after join() and
-// expects producer.added / producer.removed / participant.left frames.
+// Consumed by @local-ivs/web-broadcast Stage SDK (web-broadcast-shim/, deprecated)
+// and @connorhoehn/lvs-client (packages/lvs-client/src/discovery.js). Both open
+// this socket after join() and expect producer.added / producer.removed /
+// participant.left frames.
 //
 // Wire shape (JSON frames, one per ws.send):
-//   client -> { type: 'subscribe-channel', channelArn, participantId, token }
+//   client -> { type: 'subscribe-channel', channelArn, participantId, token,
+//               lastEventId? }
 //   server -> { type: 'subscribed', channelArn }
-//   server -> { type: 'producer.added',  channelArn, producerId, participantId, kind, ... }
-//   server -> { type: 'producer.removed', channelArn, producerId, participantId, kind, ... }
-//   server -> { type: 'participant.left', channelArn, participantId, ... }
+//   server -> { type: 'producer.added',  channelArn, eventId, producerId, ... }
+//   server -> { type: 'producer.removed', channelArn, eventId, producerId, ... }
+//   server -> { type: 'participant.left', channelArn, eventId, participantId, ... }
+//
+// Resilience features (hub#1245):
+//   - Server-side ws ping heartbeat (default 25s); clients that miss a pong
+//     for the next interval are terminated, so stale browsers don't pin a
+//     channel subscription forever.
+//   - Per-arn ring buffer of recent fan-out frames. On `subscribe-channel`,
+//     the client MAY pass its most recent observed eventId in `lastEventId`.
+//     If the lastEventId was issued by THIS pod (nodeId prefix matches),
+//     the server replays any buffered frames the client missed during the
+//     reconnect gap. If the lastEventId came from a different pod (cross-
+//     pod failover), gap-replay is skipped — the producer-state replay still
+//     reconverges the discovery view.
 //
 // Auth: bearer JWT (RS256 via participantTokens / JWKS / HS256 fallback).
 // Token's `arn` claim must match the channel arn in the URL path. Role is
@@ -28,6 +42,22 @@ const log = require('../log').child({ subsystem: 'stage-ws' });
 const { traceContextFromHeader } = require('../middleware/traceContext');
 
 const PATH_RE = /^\/api\/channels\/([^/]+)\/ws\/?$/;
+
+// Defaults — overridable via env. Math.max(1, ...) guards against 0/negative
+// values without imposing a production-shaped floor; operators picking
+// extreme values is their problem (and tests need small numbers).
+const REPLAY_BUFFER_SIZE = Math.max(
+  1,
+  parseInt(process.env.STAGE_WS_REPLAY_BUFFER_SIZE, 10) || 200
+);
+const REPLAY_BUFFER_TTL_MS = Math.max(
+  1,
+  parseInt(process.env.STAGE_WS_REPLAY_BUFFER_TTL_MS, 10) || 5 * 60 * 1000
+);
+const PING_INTERVAL_MS = Math.max(
+  1,
+  parseInt(process.env.STAGE_WS_PING_INTERVAL_MS, 10) || 25 * 1000
+);
 
 function parseUrl(reqUrl) {
   const u = url.parse(reqUrl, true);
@@ -47,6 +77,108 @@ function _eventBelongsToSelf(participantId, selfId) {
   return false;
 }
 
+// Build the flat wire frame from a hub message. Pure — used for both live
+// fan-out and replay so the shapes are guaranteed identical.
+function _toWireFrame(msg) {
+  const data = msg.data || {};
+  return Object.assign(
+    {
+      type: msg.type,
+      channelArn: msg.channelArn,
+      occurredAt: msg.occurredAt,
+      ...(msg.eventId ? { eventId: msg.eventId } : {}),
+      ...(msg.sourceNodeId ? { sourceNodeId: msg.sourceNodeId } : {}),
+    },
+    data
+  );
+}
+
+// Parse an eventId of form `<nodeId>:<seq>` into its parts. Returns
+// { nodeId, seq } or null if the id isn't comparable for gap-replay (e.g.
+// single-pod-mode bare numeric id, or malformed).
+function _parseEventId(eventId) {
+  if (typeof eventId !== 'string' || eventId.length === 0) return null;
+  const idx = eventId.lastIndexOf(':');
+  if (idx <= 0 || idx === eventId.length - 1) {
+    // Bare numeric (no nodeId prefix — single-pod / test mode).
+    const seq = Number(eventId);
+    if (Number.isFinite(seq)) return { nodeId: null, seq };
+    return null;
+  }
+  const nodeId = eventId.slice(0, idx);
+  const seq = Number(eventId.slice(idx + 1));
+  if (!Number.isFinite(seq)) return null;
+  return { nodeId, seq };
+}
+
+// Per-arn replay buffer factory. The buffer is a simple array of
+// { at, eventId, msg } records, capped by size+TTL. Insertion is O(1)
+// amortized (shift on overflow); replay is O(N) scan from oldest. N is
+// bounded by REPLAY_BUFFER_SIZE so this is fine in practice.
+function _createBufferRegistry() {
+  const buffers = new Map(); // arn -> [{at, eventId, msg}]
+  const seenIds = new Map(); // arn -> Set<eventId>  (de-dup across multi-subscriber emits)
+
+  function _evictExpired(buf, seen) {
+    const cutoff = Date.now() - REPLAY_BUFFER_TTL_MS;
+    while (buf.length > 0 && buf[0].at < cutoff) {
+      const dropped = buf.shift();
+      seen.delete(dropped.eventId);
+    }
+  }
+
+  function append(arn, msg) {
+    if (!msg || !msg.eventId) return;
+    let buf = buffers.get(arn);
+    let seen = seenIds.get(arn);
+    if (!buf) {
+      buf = [];
+      buffers.set(arn, buf);
+      seen = new Set();
+      seenIds.set(arn, seen);
+    }
+    // De-dup — multiple WS subscribers emit the same msg; we only want one
+    // buffer entry per eventId.
+    if (seen.has(msg.eventId)) return;
+    seen.add(msg.eventId);
+    buf.push({ at: Date.now(), eventId: msg.eventId, msg });
+    while (buf.length > REPLAY_BUFFER_SIZE) {
+      const dropped = buf.shift();
+      seen.delete(dropped.eventId);
+    }
+    _evictExpired(buf, seen);
+  }
+
+  // Return frames the client is missing. Returns [] if the lastEventId is
+  // not comparable (cross-pod or malformed) or no frames are newer.
+  function frameSince(arn, lastEventId, localNodeId) {
+    const buf = buffers.get(arn);
+    if (!buf || buf.length === 0) return [];
+    const parsed = _parseEventId(lastEventId);
+    if (!parsed) return [];
+    // Cross-pod failover: client's lastEventId came from a different pod.
+    // We can't compare seqs across pods (independent counters), so skip
+    // gap-replay and let producer-state replay reconverge.
+    if (parsed.nodeId !== localNodeId) return [];
+    _evictExpired(buf, seenIds.get(arn));
+    const out = [];
+    for (const entry of buf) {
+      const ep = _parseEventId(entry.eventId);
+      if (ep && ep.nodeId === localNodeId && ep.seq > parsed.seq) {
+        out.push(entry.msg);
+      }
+    }
+    return out;
+  }
+
+  function size(arn) {
+    const buf = buffers.get(arn);
+    return buf ? buf.length : 0;
+  }
+
+  return { append, frameSince, size };
+}
+
 // Adapt a raw `ws` connection to the socket.io-shaped interface that
 // StreamEventsHub.emit() expects (sock.emit('stream-event', msg)).
 // Flattens msg.data into the top-level JSON frame.
@@ -63,40 +195,56 @@ function makeHubSubscriber(ws, arn, selfId) {
     arn,
     emit(_event, msg) {
       if (ws.readyState !== 1) return; // OPEN
+
       // Self-filter producer.* and participant.* events — the hub fans out
       // to all subscribers on the arn, but a publisher should not learn
       // about its own producers via the discovery channel.
       const data = msg.data || {};
       if (selfId && _eventBelongsToSelf(data.participantId, selfId)) return;
-      // Flatten msg.data into the top-level frame so the shim's
-      // normalizeParticipant() reads producerId/participantId at the root.
-      // Preserve sourceNodeId at top level — set by streamEventsHub on
-      // cross-pod fan-out so operators can trace event provenance across
-      // pods. Without this, all events appear sourceless when arriving
-      // via cluster pubsub.
-      const flat = Object.assign(
-        {
-          type: msg.type,
-          channelArn: msg.channelArn,
-          occurredAt: msg.occurredAt,
-          ...(msg.sourceNodeId ? { sourceNodeId: msg.sourceNodeId } : {}),
-        },
-        data
-      );
-      try { ws.send(JSON.stringify(flat)); } catch (_) { /* */ }
+
+      try { ws.send(JSON.stringify(_toWireFrame(msg))); } catch (_) { /* */ }
     },
   };
 }
 
-function attach(httpServer, { streamEventsHub, roomManager }) {
+// Subscriber that exists solely to populate the replay buffer. Marked
+// `_isInternal: true` so StreamEventsHub.subscriberCount (operator-facing)
+// doesn't count it as a real WS client. Registered lazily per arn on first
+// WS subscribe; never unsubscribed for the life of the WS server, so the
+// buffer can serve a reconnect that arrives during an arn-quiet window
+// (no live WS subscribers).
+function _makeBufferSubscriber(arn, bufferRegistry) {
+  return {
+    arn,
+    _isInternal: true,
+    emit(_event, msg) { bufferRegistry.append(arn, msg); },
+  };
+}
+
+function attach(httpServer, { streamEventsHub, roomManager, nodeId }) {
   if (!streamEventsHub) {
     throw new Error('stageWsServer.attach: streamEventsHub is required');
   }
   if (!roomManager) {
     log.warn('stageWsServer.attach: roomManager not provided — late-joiner replay disabled');
   }
+  // Local pod id — needed so we can compare a client's lastEventId nodeId
+  // prefix against our own. Falls back to the hub's nodeId (set in
+  // setClusterAdapter) when not passed explicitly.
+  const localNodeId = nodeId || streamEventsHub._nodeId || null;
 
   const wss = new WebSocketServer({ noServer: true });
+  const bufferRegistry = _createBufferRegistry();
+  // arn -> internal buffer subscriber. Registered on first WS subscribe to
+  // that arn; never released — so a reconnect that arrives during a quiet
+  // window (no live WS clients) still finds buffered frames.
+  const bufferSubscribers = new Map();
+  function ensureBufferSubscriber(arn) {
+    if (bufferSubscribers.has(arn)) return;
+    const sub = _makeBufferSubscriber(arn, bufferRegistry);
+    bufferSubscribers.set(arn, sub);
+    streamEventsHub.subscribe(arn, sub);
+  }
 
   httpServer.on('upgrade', (req, socket, head) => {
     const parsed = parseUrl(req.url);
@@ -120,12 +268,40 @@ function attach(httpServer, { streamEventsHub, roomManager }) {
     });
   });
 
+  // Heartbeat sweep — terminate stale clients, then ping the survivors.
+  // The browser auto-responds to ping frames with pong (no app code needed
+  // on the client). Node clients via `ws` do the same.
+  const heartbeatTimer = setInterval(() => {
+    for (const ws of wss.clients) {
+      if (ws.isAlive === false) {
+        log.info({ arn: ws._stageArn }, 'terminating stale ws (missed pong)');
+        try { ws.terminate(); } catch (_) { /* */ }
+        continue;
+      }
+      ws.isAlive = false;
+      try { ws.ping(); } catch (_) { /* */ }
+    }
+  }, PING_INTERVAL_MS);
+  // Don't hold the event loop open just for the heartbeat — the http server
+  // closing should let the process exit cleanly during tests.
+  if (heartbeatTimer.unref) heartbeatTimer.unref();
+  // Tear down the interval when the wss is shut down, so closing the server
+  // doesn't leak the timer reference.
+  wss.on('close', () => clearInterval(heartbeatTimer));
+
   wss.on('connection', (ws, req, ctx) => {
     const { arn } = ctx;
     let connLog = ctx.connLog || log.child({ arn });
     let subscriber = null;
     let subscribedArn = null;
     let authed = false;
+
+    // Heartbeat bookkeeping per-ws — fresh sockets are alive; pong refreshes
+    // the flag; the sweep above terminates anything still false at the next
+    // tick.
+    ws.isAlive = true;
+    ws._stageArn = arn;
+    ws.on('pong', () => { ws.isAlive = true; });
 
     const closeWith = (code, reason) => {
       try { ws.close(code, reason); } catch (_) { /* */ }
@@ -172,6 +348,9 @@ function attach(httpServer, { streamEventsHub, roomManager }) {
       authed = true;
       subscribedArn = arn;
       subscriber = makeHubSubscriber(ws, arn, selfId);
+      // Ensure the per-arn buffer subscriber exists BEFORE we subscribe the
+      // WS client. Same arn, single internal subscriber, lives forever.
+      ensureBufferSubscriber(arn);
       streamEventsHub.subscribe(arn, subscriber);
       // hub#1233 — once subscriber identity is established, fold it into
       // connLog so producer-replay + close logs carry the same shape as
@@ -181,6 +360,30 @@ function attach(httpServer, { streamEventsHub, roomManager }) {
       try {
         ws.send(JSON.stringify({ type: 'subscribed', channelArn: arn }));
       } catch (_) { /* */ }
+
+      // Gap-replay: if the client carried a lastEventId from a prior
+      // session on this same pod, replay any frames they missed during the
+      // reconnect gap. Apply the same self-filter as live fan-out so a
+      // publisher reconnecting never sees its own buffered frames.
+      const lastEventId = typeof msg.lastEventId === 'string' ? msg.lastEventId : null;
+      if (lastEventId) {
+        const missed = bufferRegistry.frameSince(arn, lastEventId, localNodeId);
+        let replayed = 0;
+        for (const m of missed) {
+          const data = m.data || {};
+          if (selfId && _eventBelongsToSelf(data.participantId, selfId)) continue;
+          try {
+            ws.send(JSON.stringify(_toWireFrame(m)));
+            replayed += 1;
+          } catch (_) { /* */ }
+        }
+        if (replayed > 0) {
+          log.info({ arn, replayed, lastEventId }, 'replayed buffered frames to reconnecting client');
+        } else {
+          log.info({ arn, lastEventId, bufferSize: bufferRegistry.size(arn) },
+            'no gap-replay frames (cross-pod, malformed, or no gap)');
+        }
+      }
 
       // Replay existing producer state so late joiners discover publishers
       // that started BEFORE their subscribe. Without this, the second-to-join
@@ -234,4 +437,11 @@ function attach(httpServer, { streamEventsHub, roomManager }) {
   return wss;
 }
 
-module.exports = { attach, parseUrl };
+module.exports = {
+  attach,
+  parseUrl,
+  // Exposed for tests; internal otherwise.
+  _parseEventId,
+  _createBufferRegistry,
+  _toWireFrame,
+};

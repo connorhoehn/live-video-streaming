@@ -34,7 +34,18 @@ function freshRequire(p) {
   return require(p);
 }
 
-function setupServer({ arn, roomManager } = {}) {
+function setupServer({ arn, roomManager, nodeId, env } = {}) {
+  // Apply env overrides (heartbeat interval, replay buffer size/TTL) BEFORE
+  // freshRequire of stageWsServer — the module reads them at load time so
+  // tests can shrink the heartbeat interval down to <100ms.
+  const prevEnv = {};
+  if (env) {
+    for (const k of Object.keys(env)) {
+      prevEnv[k] = process.env[k];
+      process.env[k] = env[k];
+    }
+  }
+
   // Re-require so each test starts from clean module state (keys cache,
   // _jwksCache in bearerAuth, etc.).
   freshRequire('../src/auth/keys');
@@ -45,11 +56,26 @@ function setupServer({ arn, roomManager } = {}) {
   const StreamEventsHub = freshRequire('../src/ws/streamEvents');
   const stageWsServer = freshRequire('../src/ws/stageWsServer');
 
-  const streamEventsHub = new StreamEventsHub();
-  const httpServer = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
-  stageWsServer.attach(httpServer, { streamEventsHub, roomManager });
+  // Restore env after module load so other tests aren't affected by lingering
+  // overrides.
+  for (const k of Object.keys(prevEnv)) {
+    if (prevEnv[k] === undefined) delete process.env[k];
+    else process.env[k] = prevEnv[k];
+  }
 
-  return { httpServer, streamEventsHub };
+  const streamEventsHub = new StreamEventsHub();
+  // Wire a nodeId so emit() stamps `${nodeId}:${seq}` eventIds — the
+  // gap-replay path requires this prefix to compare client lastEventId
+  // against locally-buffered frames.
+  if (nodeId) {
+    const fakePubsub = { subscribe: () => 'sub', publish: () => Promise.resolve() };
+    streamEventsHub.setClusterAdapter({ pubsub: fakePubsub }, nodeId);
+  }
+
+  const httpServer = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
+  stageWsServer.attach(httpServer, { streamEventsHub, roomManager, nodeId });
+
+  return { httpServer, streamEventsHub, stageWsServer };
 }
 
 async function listen(httpServer) {
@@ -331,6 +357,258 @@ async function testNoReplayWhenRoomEmpty() {
   await new Promise((r) => httpServer.close(r));
 }
 
+// ── hub#1245: gap-replay buffer + heartbeat ────────────────────────────
+
+async function testGapReplayWithMatchingNodeId() {
+  // Same-pod reconnect: client carries lastEventId from this pod's seq, so
+  // the server replays only the frames it missed during the gap.
+  const arn = 'arn:test:stage-gap-A';
+  const nodeId = 'sfu-test-A';
+  const { httpServer, streamEventsHub } = setupServer({ arn, nodeId });
+  const pt = require('../src/auth/participantTokens');
+  const token = pt.sign({ arn, role: 'subscriber' });
+
+  const port = await listen(httpServer);
+
+  // First session — receive 3 events, record the most recent eventId.
+  const c1 = openWs(port, arn);
+  await waitFor(c1.ws, 'open');
+  c1.ws.send(JSON.stringify({ type: 'subscribe-channel', channelArn: arn, participantId: 'p-alice', token }));
+  await waitForMessage(c1.messages, (m) => m.type === 'subscribed');
+
+  streamEventsHub.emit(arn, 'producer.added', { producerId: 'pr-1', participantId: 'p-bob',     kind: 'video' });
+  streamEventsHub.emit(arn, 'producer.added', { producerId: 'pr-2', participantId: 'p-carol',   kind: 'audio' });
+  streamEventsHub.emit(arn, 'producer.added', { producerId: 'pr-3', participantId: 'p-dan',     kind: 'video' });
+
+  await waitForMessage(c1.messages, (m) => m.type === 'producer.added' && m.producerId === 'pr-3');
+  const lastSeen = c1.messages.filter((m) => m.eventId).pop().eventId;
+  assert.match(lastSeen, /^sfu-test-A:\d+$/, `expected nodeId-prefixed eventId; got ${lastSeen}`);
+
+  // Disconnect — frames 4 and 5 happen while client is offline.
+  c1.ws.close();
+  await new Promise((r) => setTimeout(r, 30));
+  streamEventsHub.emit(arn, 'producer.added', { producerId: 'pr-4', participantId: 'p-eve',  kind: 'video' });
+  streamEventsHub.emit(arn, 'producer.added', { producerId: 'pr-5', participantId: 'p-faye', kind: 'audio' });
+
+  // Reconnect, carry lastEventId — server should replay pr-4 + pr-5.
+  const c2 = openWs(port, arn);
+  await waitFor(c2.ws, 'open');
+  c2.ws.send(JSON.stringify({
+    type: 'subscribe-channel',
+    channelArn: arn,
+    participantId: 'p-alice',
+    token,
+    lastEventId: lastSeen,
+  }));
+
+  await waitForMessage(c2.messages, (m) => m.type === 'subscribed');
+  const replay4 = await waitForMessage(c2.messages, (m) => m.type === 'producer.added' && m.producerId === 'pr-4');
+  const replay5 = await waitForMessage(c2.messages, (m) => m.type === 'producer.added' && m.producerId === 'pr-5');
+  assert.ok(replay4.eventId, 'replayed frame must carry the original eventId');
+  assert.ok(replay5.eventId);
+
+  // Settle and confirm only the two missed frames were delivered (no
+  // re-replay of pr-1..3, no extras).
+  await new Promise((r) => setTimeout(r, 50));
+  const added = c2.messages.filter((m) => m.type === 'producer.added');
+  assert.strictEqual(added.length, 2,
+    `expected exactly 2 replayed frames; got ${JSON.stringify(added)}`);
+
+  c2.ws.close();
+  await new Promise((r) => httpServer.close(r));
+}
+
+async function testGapReplaySkippedForCrossPodLastEventId() {
+  // Cross-pod failover: client's lastEventId comes from a different pod.
+  // Server cannot compare seqs across pods, so gap-replay is skipped.
+  // Producer-state replay (separate path) is left to reconverge the view.
+  const arn = 'arn:test:stage-gap-X';
+  const nodeId = 'sfu-test-X';
+  const { httpServer, streamEventsHub } = setupServer({ arn, nodeId });
+  const pt = require('../src/auth/participantTokens');
+  const token = pt.sign({ arn, role: 'subscriber' });
+  const port = await listen(httpServer);
+
+  // Buffer a frame.
+  const seeder = openWs(port, arn);
+  await waitFor(seeder.ws, 'open');
+  seeder.ws.send(JSON.stringify({ type: 'subscribe-channel', channelArn: arn, participantId: 'seeder', token }));
+  await waitForMessage(seeder.messages, (m) => m.type === 'subscribed');
+  streamEventsHub.emit(arn, 'producer.added', { producerId: 'pr-seed', participantId: 'p-z', kind: 'video' });
+  await waitForMessage(seeder.messages, (m) => m.type === 'producer.added');
+  seeder.ws.close();
+  await new Promise((r) => setTimeout(r, 30));
+
+  // New client claims a lastEventId from a DIFFERENT pod.
+  const { ws, messages } = openWs(port, arn);
+  await waitFor(ws, 'open');
+  ws.send(JSON.stringify({
+    type: 'subscribe-channel',
+    channelArn: arn,
+    participantId: 'p-alice',
+    token,
+    lastEventId: 'sfu-OTHER:1',
+  }));
+  await waitForMessage(messages, (m) => m.type === 'subscribed');
+
+  // Wait long enough for any (incorrect) gap-replay to have fired.
+  await new Promise((r) => setTimeout(r, 80));
+  const replayed = messages.filter((m) => m.type === 'producer.added');
+  assert.strictEqual(replayed.length, 0,
+    `cross-pod lastEventId must not trigger gap-replay; got ${JSON.stringify(replayed)}`);
+
+  ws.close();
+  await new Promise((r) => httpServer.close(r));
+}
+
+async function testBufferOverflowDropsOldestFrames() {
+  // Buffer capped at 3 for this test — emit 5 frames, reconnect with the
+  // ORIGINAL lastEventId (1). Only the most recent 3 (3, 4, 5) survive in
+  // the buffer; client should receive those 3, not 4 (would require id=2
+  // to still be present, which was evicted).
+  const arn = 'arn:test:stage-overflow';
+  const nodeId = 'sfu-test-O';
+  const { httpServer, streamEventsHub } = setupServer({
+    arn, nodeId, env: { STAGE_WS_REPLAY_BUFFER_SIZE: '3' },
+  });
+  const pt = require('../src/auth/participantTokens');
+  const token = pt.sign({ arn, role: 'subscriber' });
+  const port = await listen(httpServer);
+
+  // Initial session captures eventId=1.
+  const c1 = openWs(port, arn);
+  await waitFor(c1.ws, 'open');
+  c1.ws.send(JSON.stringify({ type: 'subscribe-channel', channelArn: arn, participantId: 'p', token }));
+  await waitForMessage(c1.messages, (m) => m.type === 'subscribed');
+  streamEventsHub.emit(arn, 'producer.added', { producerId: 'pr-1', participantId: 'a', kind: 'video' });
+  const first = await waitForMessage(c1.messages, (m) => m.type === 'producer.added');
+  assert.equal(first.eventId, `${nodeId}:1`);
+  c1.ws.close();
+  await new Promise((r) => setTimeout(r, 30));
+
+  // 4 more frames while offline — buffer evicts id=1 and id=2, keeps 3/4/5.
+  streamEventsHub.emit(arn, 'producer.added', { producerId: 'pr-2', participantId: 'b', kind: 'video' });
+  streamEventsHub.emit(arn, 'producer.added', { producerId: 'pr-3', participantId: 'c', kind: 'video' });
+  streamEventsHub.emit(arn, 'producer.added', { producerId: 'pr-4', participantId: 'd', kind: 'video' });
+  streamEventsHub.emit(arn, 'producer.added', { producerId: 'pr-5', participantId: 'e', kind: 'video' });
+
+  // Reconnect with lastEventId=1.
+  const c2 = openWs(port, arn);
+  await waitFor(c2.ws, 'open');
+  c2.ws.send(JSON.stringify({
+    type: 'subscribe-channel', channelArn: arn, participantId: 'p', token,
+    lastEventId: `${nodeId}:1`,
+  }));
+  await waitForMessage(c2.messages, (m) => m.type === 'subscribed');
+  await new Promise((r) => setTimeout(r, 80));
+
+  const got = c2.messages
+    .filter((m) => m.type === 'producer.added')
+    .map((m) => m.producerId)
+    .sort();
+  assert.deepStrictEqual(got, ['pr-3', 'pr-4', 'pr-5'],
+    `buffer-size=3 should yield only the 3 most recent; got ${JSON.stringify(got)}`);
+
+  c2.ws.close();
+  await new Promise((r) => httpServer.close(r));
+}
+
+async function testNoGapReplayWhenLastEventIdIsCurrent() {
+  // Reconnect with the most recent eventId — server has nothing newer to
+  // replay; client receives only the `subscribed` ack.
+  const arn = 'arn:test:stage-no-gap';
+  const nodeId = 'sfu-test-N';
+  const { httpServer, streamEventsHub } = setupServer({ arn, nodeId });
+  const pt = require('../src/auth/participantTokens');
+  const token = pt.sign({ arn, role: 'subscriber' });
+  const port = await listen(httpServer);
+
+  const c1 = openWs(port, arn);
+  await waitFor(c1.ws, 'open');
+  c1.ws.send(JSON.stringify({ type: 'subscribe-channel', channelArn: arn, participantId: 'p', token }));
+  await waitForMessage(c1.messages, (m) => m.type === 'subscribed');
+  streamEventsHub.emit(arn, 'producer.added', { producerId: 'pr-1', participantId: 'a', kind: 'video' });
+  const seen = await waitForMessage(c1.messages, (m) => m.type === 'producer.added');
+  c1.ws.close();
+  await new Promise((r) => setTimeout(r, 30));
+
+  // Reconnect with the latest eventId — should NOT receive a replay frame.
+  const c2 = openWs(port, arn);
+  await waitFor(c2.ws, 'open');
+  c2.ws.send(JSON.stringify({
+    type: 'subscribe-channel', channelArn: arn, participantId: 'p', token,
+    lastEventId: seen.eventId,
+  }));
+  await waitForMessage(c2.messages, (m) => m.type === 'subscribed');
+  await new Promise((r) => setTimeout(r, 80));
+  const added = c2.messages.filter((m) => m.type === 'producer.added');
+  assert.strictEqual(added.length, 0,
+    `current lastEventId should yield no replay; got ${JSON.stringify(added)}`);
+
+  c2.ws.close();
+  await new Promise((r) => httpServer.close(r));
+}
+
+async function testHeartbeatKeepsConnectionAliveAndPongsAreTracked() {
+  // Aggressive ping interval (50ms) — confirm a normal Node ws client (which
+  // auto-pongs) survives multiple ping cycles without being terminated.
+  const arn = 'arn:test:stage-heartbeat';
+  const { httpServer } = setupServer({ arn, env: { STAGE_WS_PING_INTERVAL_MS: '50' } });
+  const pt = require('../src/auth/participantTokens');
+  const token = pt.sign({ arn, role: 'subscriber' });
+  const port = await listen(httpServer);
+
+  const { ws, messages } = openWs(port, arn);
+  await waitFor(ws, 'open');
+  ws.send(JSON.stringify({ type: 'subscribe-channel', channelArn: arn, participantId: 'p', token }));
+  await waitForMessage(messages, (m) => m.type === 'subscribed');
+
+  // Track pong frames received by our test client — `ws` auto-responds to
+  // pings, but it also emits a 'ping' event so we can count them.
+  let pingsReceived = 0;
+  ws.on('ping', () => { pingsReceived += 1; });
+
+  // Wait ~3 ping intervals.
+  await new Promise((r) => setTimeout(r, 175));
+
+  assert.ok(pingsReceived >= 2,
+    `expected at least 2 server pings in 175ms (interval=50ms); got ${pingsReceived}`);
+  assert.strictEqual(ws.readyState, 1,
+    'normally-pong-ing client must not be terminated by heartbeat sweep');
+
+  ws.close();
+  await new Promise((r) => httpServer.close(r));
+}
+
+async function testHeartbeatTerminatesStaleClient() {
+  // Suppress the auto-pong by intercepting the ping event on the test
+  // client — simulates a dead browser that the TCP socket hasn't yet noticed.
+  // The server's next sweep (50ms later) sees isAlive===false and terminates.
+  const arn = 'arn:test:stage-heartbeat-stale';
+  const { httpServer } = setupServer({ arn, env: { STAGE_WS_PING_INTERVAL_MS: '50' } });
+  const pt = require('../src/auth/participantTokens');
+  const token = pt.sign({ arn, role: 'subscriber' });
+  const port = await listen(httpServer);
+
+  const { ws, messages } = openWs(port, arn);
+  await waitFor(ws, 'open');
+  ws.send(JSON.stringify({ type: 'subscribe-channel', channelArn: arn, participantId: 'p', token }));
+  await waitForMessage(messages, (m) => m.type === 'subscribed');
+
+  // Monkey-patch `pong` send to be a no-op so the server never observes our
+  // liveness. Need to also drop the auto-pong response. `ws` library lets
+  // us prevent it by overriding the internal pong method.
+  ws.pong = () => { /* silenced — simulate dead client */ };
+
+  // Wait long enough for: tick1 marks isAlive=false, tick2 terminates.
+  // 50ms interval ⇒ wait ~140ms.
+  const closeP = waitFor(ws, 'close', 600);
+  await closeP;
+  assert.notStrictEqual(ws.readyState, 1, 'stale client must be terminated');
+
+  await new Promise((r) => httpServer.close(r));
+}
+
 async function main() {
   console.log('\n=== stage WS discovery (hub#146 G1) ===');
   const results = [];
@@ -341,6 +619,14 @@ async function main() {
   results.push(await runTest('parseUrl claims only /api/channels/:arn/ws', testParseUrlExtraction));
   results.push(await runTest('late joiner receives replayed producer.added frames', testLateJoinerReceivesReplayedProducers));
   results.push(await runTest('empty room => no replay, only subscribed ack', testNoReplayWhenRoomEmpty));
+
+  console.log('\n=== stage WS resilience (hub#1245) ===');
+  results.push(await runTest('gap-replay sends missed frames on same-pod reconnect', testGapReplayWithMatchingNodeId));
+  results.push(await runTest('cross-pod lastEventId skips gap-replay safely', testGapReplaySkippedForCrossPodLastEventId));
+  results.push(await runTest('buffer overflow drops oldest frames; only the cap survives', testBufferOverflowDropsOldestFrames));
+  results.push(await runTest('reconnect at current eventId triggers no gap-replay', testNoGapReplayWhenLastEventIdIsCurrent));
+  results.push(await runTest('server ping keeps a pong-responsive client connected', testHeartbeatKeepsConnectionAliveAndPongsAreTracked));
+  results.push(await runTest('heartbeat sweep terminates a client that stops ponging', testHeartbeatTerminatesStaleClient));
 
   const passed = results.filter(Boolean).length;
   const total = results.length;

@@ -22,6 +22,22 @@ class StreamEventsHub {
     this._clusterAdapter = null;
     this._nodeId = null;
     this._clusterSubId = null;
+    // arn -> monotonically increasing seq for eventId stamping. Reset only
+    // on process restart; bounded growth in practice because arns are
+    // recycled but seq values are bounded by N events/arn over uptime.
+    // Used by stage WS replay buffer + lvs-client gap detection.
+    this._arnSeq = new Map();
+  }
+
+  // Stamp a sequential eventId on a fanout payload. nodeId-prefixed so a
+  // subscriber that reconnects to a DIFFERENT pod can detect the change
+  // (different nodeId in incoming eventIds) and fall back to producer-
+  // state replay instead of attempting a gap-fill with non-comparable ids.
+  _nextEventId(arn) {
+    const prev = this._arnSeq.get(arn) || 0;
+    const next = prev + 1;
+    this._arnSeq.set(arn, next);
+    return this._nodeId ? `${this._nodeId}:${next}` : String(next);
   }
 
   /**
@@ -72,6 +88,7 @@ class StreamEventsHub {
       channelArn: arn,
       occurredAt: new Date().toISOString(),
       sourceNodeId: this._nodeId,
+      eventId: this._nextEventId(arn),
       data: payload || {}
     };
     // 1. Local fanout always.
@@ -96,7 +113,13 @@ class StreamEventsHub {
 
   subscriberCount(arn) {
     const set = this.subs.get(arn);
-    return set ? set.size : 0;
+    if (!set) return 0;
+    // Skip internal subscribers (e.g. stageWsServer's replay-buffer hook)
+    // so operator-facing diagnostics report only real WS clients, not
+    // server-internal book-keeping subscribers.
+    let n = 0;
+    for (const s of set) if (!s || !s._isInternal) n += 1;
+    return n;
   }
 }
 

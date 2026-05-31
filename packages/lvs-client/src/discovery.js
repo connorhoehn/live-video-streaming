@@ -40,6 +40,10 @@ export class StageDiscovery extends TypedEmitter {
     this._ws = null;
     this._reconnectTimer = null;
     this._stopped = false;
+    // Most recent server-assigned eventId we've successfully observed. Sent
+    // back in subscribe-channel on reconnect so the server can replay any
+    // frames we missed during the gap (hub#1245).
+    this._lastEventId = null;
   }
 
   start() {
@@ -57,13 +61,20 @@ export class StageDiscovery extends TypedEmitter {
       this._ws = ws;
 
       ws.onopen = () => {
+        const sub = {
+          type: 'subscribe-channel',
+          channelArn: this._channelArn,
+          participantId: this._participantId,
+          token: this._token,
+        };
+        // Carry lastEventId across reconnects so the server can gap-replay
+        // any frames we missed while the socket was down. Server tolerates
+        // unknown / cross-pod ids gracefully (falls back to producer-state
+        // replay), so it's safe to send even on the first connection of a
+        // brand-new logical session — though _lastEventId will be null there.
+        if (this._lastEventId) sub.lastEventId = this._lastEventId;
         try {
-          ws.send(JSON.stringify({
-            type: 'subscribe-channel',
-            channelArn: this._channelArn,
-            participantId: this._participantId,
-            token: this._token,
-          }));
+          ws.send(JSON.stringify(sub));
         } catch (err) {
           this.emit('error', err);
         }
@@ -76,6 +87,13 @@ export class StageDiscovery extends TypedEmitter {
         catch (err) {
           this.emit('error', err);
           return;
+        }
+        // Track the most recent eventId we've successfully parsed. Includes
+        // replayed frames (server stamps the same eventId on a replay) — that
+        // way a second reconnect during the same gap doesn't ask the server
+        // to re-replay frames already delivered.
+        if (msg && typeof msg.eventId === 'string') {
+          this._lastEventId = msg.eventId;
         }
         this._dispatch(msg);
       };
