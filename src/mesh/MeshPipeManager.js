@@ -334,6 +334,7 @@ class MeshPipeManager {
         log.warn({ arn: roomId, remoteId: remote.id, producerId: producer.id }, 'no pipe yet, skipping fan-out');
         continue;
       }
+      const fanOutStart = Date.now();
       try {
         const info = this.transportManager.getPipeTransport(pipe.localTransportId);
         if (!info) {
@@ -355,7 +356,18 @@ class MeshPipeManager {
         });
 
         pipe.failures = 0;
-        log.info({ arn: roomId, producerId: producer.id, remoteId: remote.id, remoteProducerId: result.id }, 'fanned out producer');
+        // hub#1236 — sourceNodeId + targetNodeId + durationMs on the
+        // success line so on-call can compute per-hop pipe latency from
+        // log queries without correlating two events.
+        log.info({
+          arn: roomId,
+          producerId: producer.id,
+          sourceNodeId: this.nodeId,
+          targetNodeId: remote.id,
+          remoteId: remote.id,
+          remoteProducerId: result.id,
+          durationMs: Date.now() - fanOutStart
+        }, 'fanned out producer');
       } catch (err) {
         pipe.failures = (pipe.failures || 0) + 1;
         log.error({ arn: roomId, remoteId: remote.id, failures: pipe.failures, maxFailures: MAX_PIPE_FAILURES, err: err.message }, 'fan-out failed');

@@ -12,6 +12,8 @@ const lifecycle = require('../../cluster/lifecycle');
 const { proxySignalingRequest } = require('../../services/signaling-proxy');
 const flags = require('../../config/flags');
 const clusterMetrics = require('../../observability/cluster-metrics');
+const metrics = require('../../observability/metrics');
+const { computeFanoutSnapshot } = require('../../observability/fanoutSnapshot');
 
 /**
  * Find a producer of `kind` for the channel, optionally restricted to a
@@ -250,6 +252,46 @@ module.exports = (deps) => {
       });
       req.log.info({ consumerId: c.consumer.id, producerId, kind: m.type }, 'WHEP consumer created');
       consumers.push(c.consumer);
+      // hub#1236 — first-frame SLI on the subscriber side. Records
+      // consumer-create → first RTP delivered to the consumer. screen
+      // is detected via the PRODUCER's participantId sub-pid (a viewer
+      // subscribing to alice:screen records role=subscriber kind=screen).
+      // Defensive: tests use synthetic consumer objects without
+      // enableTraceEvent or observer; instrumentation must never throw.
+      const isScreenProducer = typeof producerPid === 'string' && producerPid.endsWith(':screen');
+      const firstFrameKind = m.type === 'video' && isScreenProducer ? 'screen' : m.type;
+      const firstFrameStart = Date.now();
+      let firstFrameSeen = false;
+      const recordFirstFrame = () => {
+        if (firstFrameSeen) return;
+        firstFrameSeen = true;
+        const latencyMs = Date.now() - firstFrameStart;
+        metrics.observeFirstMedia({
+          kind: firstFrameKind, role: 'subscriber', durationSec: latencyMs / 1000
+        });
+        req.log.info({
+          msg: 'session.first_media',
+          kind: firstFrameKind, role: 'subscriber', latencyMs,
+          consumerId: c.consumer.id, producerId, sessionId: tInfo.id
+        }, 'session.first_media');
+      };
+      try {
+        if (c.consumer && typeof c.consumer.enableTraceEvent === 'function') {
+          c.consumer.enableTraceEvent(['rtp']).catch((err) => {
+            req.log.debug({ err: err && err.message, consumerId: c.consumer.id }, 'enableTraceEvent failed; falling back to score observer');
+          });
+          if (typeof c.consumer.on === 'function') {
+            c.consumer.on('trace', (e) => {
+              if (e && e.type === 'rtp') recordFirstFrame();
+            });
+          }
+        }
+        if (c.consumer && c.consumer.observer && typeof c.consumer.observer.on === 'function') {
+          c.consumer.observer.on('score', () => recordFirstFrame());
+        }
+      } catch (e) {
+        req.log.warn({ err: e && e.message, consumerId: c.consumer.id }, 'first-frame instrumentation failed (continuing)');
+      }
       // Use the offer's mid so Chrome maps RTP to the correct transceiver.
       // mediasoup's consumer.rtpParameters.mid is an internal value that won't
       // match the browser's transceiver mid from the offer.
@@ -272,6 +314,16 @@ module.exports = (deps) => {
       req.log.warn('WHEP no producers available — returning 409');
       return res.status(409).type('text/plain').send('no producers available in channel');
     }
+
+    // hub#1236 — refresh per-arn fan-out gauge now that we wired N
+    // new consumers. The next /metrics scrape carries the updated
+    // actual count; the WHIP path keeps the expected count in sync.
+    try {
+      const snap = computeFanoutSnapshot({
+        roomManager: deps.roomManager, transportManager: deps.transportManager, arn
+      });
+      metrics.setFanoutCounts(arn, snap.expected, snap.actual);
+    } catch (_) {}
 
     // Filter parsed offer to only m-lines we answered (drop nulls)
     const offerForAnswer = {
@@ -314,6 +366,16 @@ module.exports = (deps) => {
       if (deps.transportManager) {
         deps.transportManager.transports.delete(tInfo.id);
       }
+      // hub#1236 — refresh per-arn fan-out gauge to reflect dropped
+      // consumers. If the room has fully drained, clear the series so
+      // SfuFanoutSkew doesn't latch on a closed channel.
+      try {
+        const snap = computeFanoutSnapshot({
+          roomManager: deps.roomManager, transportManager: deps.transportManager, arn
+        });
+        if (snap.participants === 0) metrics.clearFanoutCounts(arn);
+        else metrics.setFanoutCounts(arn, snap.expected, snap.actual);
+      } catch (_) {}
     };
     // Expose cleanup on the entry so the DELETE handler can call it
     // (rather than duplicating teardown + decrement, which is what

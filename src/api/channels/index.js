@@ -17,6 +17,7 @@ const bearerAuthFactory = require('../../auth/bearerAuth');
 const adminAuth = require('../../auth/adminAuth');
 const metrics = require('../../observability/metrics');
 const clusterMetrics = require('../../observability/cluster-metrics');
+const { computeFanoutSnapshot } = require('../../observability/fanoutSnapshot');
 const { checkStreamQuota, checkViewerQuota } = require('../../middleware/quotaMiddleware');
 const { createWhipRateLimit, createWhepRateLimit } = require('../../middleware/rateLimit');
 const { createWithRetry } = require('./createRetry');
@@ -164,6 +165,11 @@ function makeWhipHandler(deps) {
         });
       }
       const producers = [];
+      // hub#1236 — distinguish camera video from screen-share for the
+      // first-media SLI. The publisher uses a separate WHIP with a
+      // `:screen` sub-pid for screen-share (see hub#1073), so the
+      // suffix on the WHIP's participantId is the canonical signal.
+      const isScreenPublisher = typeof participantId === 'string' && participantId.endsWith(':screen');
       for (const plan of mediaPlans) {
         const p = await deps.transportManager.createProducer(tInfo.id, {
           kind: plan.kind, rtpParameters: plan.rtpParameters
@@ -171,6 +177,47 @@ function makeWhipHandler(deps) {
         const live = deps.transportManager.getProducer(p.id);
         producers.push(live);
         await deps.roomManager.addProducerToParticipant(arn, participantId, p.id, { kind: plan.kind });
+        // hub#1236 — first-media SLI on the publisher side. Records
+        // transport-create → first RTP via the producer trace event.
+        // Falls back to the producer `score` observer for older mediasoup
+        // versions or test mocks. Defensive throughout — instrumentation
+        // must never crash the WHIP path.
+        const firstMediaKind = plan.kind === 'video' && isScreenPublisher ? 'screen' : plan.kind;
+        const firstMediaStart = Date.now();
+        let firstMediaSeen = false;
+        const recordFirstMedia = () => {
+          if (firstMediaSeen) return;
+          firstMediaSeen = true;
+          const latencyMs = Date.now() - firstMediaStart;
+          metrics.observeFirstMedia({
+            kind: firstMediaKind, role: 'publisher', durationSec: latencyMs / 1000
+          });
+          req.log.info({
+            msg: 'session.first_media',
+            kind: firstMediaKind, role: 'publisher', latencyMs,
+            producerId: p.id, transportId: tInfo.id, sessionId: tInfo.id
+          }, 'session.first_media');
+        };
+        try {
+          if (live && typeof live.enableTraceEvent === 'function') {
+            live.enableTraceEvent(['rtp']).catch((err) => {
+              req.log.debug({ err: err && err.message, producerId: p.id }, 'enableTraceEvent failed; falling back to score observer');
+            });
+            if (typeof live.on === 'function') {
+              live.on('trace', (e) => {
+                if (e && e.type === 'rtp') recordFirstMedia();
+              });
+            }
+          }
+          if (live && live.observer && typeof live.observer.on === 'function') {
+            // Score observer is a belt-and-suspenders fallback; mediasoup
+            // fires it on the first RTCP report (close enough to first
+            // RTP for SLI purposes when trace events are unavailable).
+            live.observer.on('score', () => recordFirstMedia());
+          }
+        } catch (e) {
+          req.log.warn({ err: e && e.message, producerId: p.id }, 'first-media instrumentation failed (continuing)');
+        }
         // Auto-cleanup when mediasoup closes the transport (ICE timeout / disconnect)
         if (live && live.observer) {
           live.observer.once('close', () => {
@@ -180,6 +227,16 @@ function makeWhipHandler(deps) {
               const pt = r2.participants.get(participantId);
               if (pt && pt.producers.size === 0) deps.roomManager.leaveRoom(participantId).catch(() => {});
             }
+            // hub#1236 — fan-out snapshot: refresh after producer close so
+            // the gauge reflects the shrunken room. If the room is gone,
+            // clear the series so the alert doesn't latch.
+            try {
+              const snap = computeFanoutSnapshot({
+                roomManager: deps.roomManager, transportManager: deps.transportManager, arn
+              });
+              if (snap.participants === 0) metrics.clearFanoutCounts(arn);
+              else metrics.setFanoutCounts(arn, snap.expected, snap.actual);
+            } catch (_) {}
           });
         }
         if (deps.meshPipeManager) {
@@ -225,6 +282,16 @@ function makeWhipHandler(deps) {
         deps.recordingManager.startRecording(arn)
           .catch(err => { if (err && err.code !== 'NO_PRODUCERS') req.log.error({ err: err.message }, 'WHIP recording start failed'); });
       }
+      // hub#1236 — refresh per-arn fan-out gauge now that the producer
+      // count has grown. WHEP-side refresh (after consumer-create) lands
+      // the matching "actual" delta — together they give SfuFanoutSkew
+      // a coherent expected/actual ratio within ~one scrape interval.
+      try {
+        const snap = computeFanoutSnapshot({
+          roomManager: deps.roomManager, transportManager: deps.transportManager, arn
+        });
+        metrics.setFanoutCounts(arn, snap.expected, snap.actual);
+      } catch (_) {}
       const answerSdp = buildAnswer({ transport: tInfo, producers, parsedOffer: parsed });
       res.status(201)
         .set('Content-Type', 'application/sdp')

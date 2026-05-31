@@ -22,6 +22,7 @@ const UNIT_TESTS = [
   'middleware/quotaMiddleware.test.js',
   'middleware/redisRateLimiter.test.js',
   'middleware/traceContext.test.js',
+  'observability/first-media-fanout.test.js',
   'clip-manager.test.js',
   'playback-auth.test.js',
   'auth/bearerAuth.test.js',

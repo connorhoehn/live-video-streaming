@@ -237,6 +237,46 @@ const podTransportCount = new promClient.Gauge({
   registers: [register]
 });
 
+// hub#1236 — first-media SLI. Distinguishes "WHIP returned 201" from
+// "media is actually flowing." Recorded at the producer side (publisher
+// transport-create → first RTP packet seen on the producer) and at the
+// consumer side (consumer-create → first RTP delivered to the consumer).
+// kind="screen" is set when the participantId carries the `:screen`
+// sub-pid; bounded cardinality 3 kinds × 2 roles = 6 series per pod.
+const sessionFirstMedia = new promClient.Histogram({
+  name: 'sfu_session_first_media_seconds',
+  help: 'Time from transport creation to first RTP observed at producer (publisher) or first RTP delivered at consumer (subscriber)',
+  labelNames: ['node_id', 'kind', 'role'],
+  buckets: [0.1, 0.25, 0.5, 1, 2, 3, 5, 10],
+  registers: [register]
+});
+
+// hub#1236 — fan-out skew gauges. Per-arn (sha256(arn)[0:8] as arn_hash
+// label so cardinality stays under ~64 at 1000-channel scale; a hot
+// channel that should be visible to 5 viewers shows up as
+// `expected=5, actual=4` until we close the gap. Drives the
+// SfuFanoutSkew alert (actual/expected < 0.95 for 2m).
+const fanoutExpected = new promClient.Gauge({
+  name: 'sfu_session_fanout_expected_consumers',
+  help: 'Expected number of consumers per arn (= local producers × (room participants - 1)) — what we should see if fan-out is healthy',
+  labelNames: ['node_id', 'arn_hash'],
+  registers: [register]
+});
+
+const fanoutActual = new promClient.Gauge({
+  name: 'sfu_session_fanout_actual_consumers',
+  help: 'Actual number of consumers wired on this pod for this arn (sum of appData.consumers across consumer transports for the room)',
+  labelNames: ['node_id', 'arn_hash'],
+  registers: [register]
+});
+
+const fanoutSkew = new promClient.Gauge({
+  name: 'sfu_session_fanout_skew',
+  help: 'Ratio of actual / expected fan-out consumers per arn — 1.0 is healthy; <0.95 indicates one or more peers are not receiving the producer they should',
+  labelNames: ['node_id', 'arn_hash'],
+  registers: [register]
+});
+
 // -------- Helper API --------
 
 function nodeLabel() {
@@ -393,6 +433,72 @@ function setPodTransportCount(count) {
   podTransportCount.labels(nodeLabel()).set(typeof count === 'number' ? count : 0);
 }
 
+// hub#1236 — bounded arn hash for fan-out gauges. First 8 hex of sha256(arn)
+// keeps label cardinality at ~64 distinct series at 1000-channel scale
+// (Prometheus best practice: <100 series per metric). A tiny in-process cache
+// avoids re-hashing the same ARN on every WHIP/WHEP — the cache is bounded
+// to MAX_ARN_HASH_CACHE entries; on overflow we drop the whole thing rather
+// than evict-by-LRU (avoids touching every gauge series mid-scrape).
+const _crypto = require('crypto');
+const MAX_ARN_HASH_CACHE = 4096;
+const _arnHashCache = new Map();
+function arnHash(arn) {
+  if (!arn || typeof arn !== 'string') return 'unknown';
+  const cached = _arnHashCache.get(arn);
+  if (cached) return cached;
+  const h = _crypto.createHash('sha256').update(arn).digest('hex').slice(0, 8);
+  if (_arnHashCache.size >= MAX_ARN_HASH_CACHE) _arnHashCache.clear();
+  _arnHashCache.set(arn, h);
+  return h;
+}
+
+// hub#1236 — `kind` validation. The label set is exactly
+// {audio, video, screen}; anything else collapses to 'unknown' so a
+// future code path bug can't blow cardinality. `role` is
+// {publisher, subscriber}.
+const _FIRST_MEDIA_KINDS = new Set(['audio', 'video', 'screen']);
+const _FIRST_MEDIA_ROLES = new Set(['publisher', 'subscriber']);
+function observeFirstMedia({ kind, role, durationSec }) {
+  const k = _FIRST_MEDIA_KINDS.has(kind) ? kind : 'unknown';
+  const r = _FIRST_MEDIA_ROLES.has(role) ? role : 'unknown';
+  if (typeof durationSec !== 'number' || !isFinite(durationSec) || durationSec < 0) return;
+  try {
+    sessionFirstMedia.labels(nodeLabel(), k, r).observe(durationSec);
+  } catch (_) { /* metrics shouldn't ever crash the request path */ }
+}
+
+// hub#1236 — fan-out snapshot. Sets the per-arn expected/actual/skew gauges
+// from caller-computed totals (see src/observability/fanout-snapshot.js).
+// `expected` is producers × (participants - 1); `actual` is the count of
+// wired consumers on this pod for the arn. skew defaults to 1.0 when
+// expected==0 (single-participant or empty room) so the alert doesn't fire
+// for legitimately quiet channels.
+function setFanoutCounts(arn, expected, actual) {
+  if (!arn) return;
+  const exp = Number.isFinite(expected) ? Math.max(0, expected) : 0;
+  const act = Number.isFinite(actual) ? Math.max(0, actual) : 0;
+  const skew = exp > 0 ? act / exp : 1.0;
+  const h = arnHash(arn);
+  try {
+    fanoutExpected.labels(nodeLabel(), h).set(exp);
+    fanoutActual.labels(nodeLabel(), h).set(act);
+    fanoutSkew.labels(nodeLabel(), h).set(skew);
+  } catch (_) { /* defensive */ }
+}
+
+// hub#1236 — when a room fully drains we want the gauge series to disappear
+// from /metrics so the SfuFanoutSkew alert doesn't latch on a closed
+// channel. The Gauge `.remove(...)` API takes the label values.
+function clearFanoutCounts(arn) {
+  if (!arn) return;
+  const h = arnHash(arn);
+  try {
+    fanoutExpected.remove(nodeLabel(), h);
+    fanoutActual.remove(nodeLabel(), h);
+    fanoutSkew.remove(nodeLabel(), h);
+  } catch (_) { /* defensive */ }
+}
+
 module.exports = {
   register,
   contentType: register.contentType,
@@ -402,10 +508,16 @@ module.exports = {
     localProducers, localConsumers, pipeCount, pipedProducers,
     nodeTotalBitrate, streamBitrate, streamPacketsLost, streamPackets,
     streamBytes, streamJitter, streamRtt, streamFps, streamKeyframeInterval,
-    pipeStreamBitrate, pipeStreamPacketsLost, activeTransports, podTransportCount
+    pipeStreamBitrate, pipeStreamPacketsLost, activeTransports, podTransportCount,
+    // hub#1236
+    fanoutExpected, fanoutActual, fanoutSkew
   },
   counters: { icePairSelected, meshPipeBytes, recordingBytes },
-  histograms: { dtlsHandshakeDuration, whipDuration, recordingDuration },
+  histograms: {
+    dtlsHandshakeDuration, whipDuration, recordingDuration,
+    // hub#1236
+    sessionFirstMedia
+  },
   // helpers — preferred call surface from application code
   observeDtlsHandshake,
   incIcePairSelected,
@@ -423,5 +535,10 @@ module.exports = {
   observeSegmentUpload,
   recordWebhookDelivery,
   observeParticipantReap,
+  // hub#1236 — first-media + fan-out skew SLI surface
+  observeFirstMedia,
+  setFanoutCounts,
+  clearFanoutCounts,
+  arnHash,
   nodeLabel
 };
