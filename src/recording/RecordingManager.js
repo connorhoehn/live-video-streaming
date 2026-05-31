@@ -769,6 +769,28 @@ class RecordingManager {
   }
 
   async stopRecording(arn) {
+    // hub#1255 — finalize SLI. Wall-clock start; per-stage timers
+    // accumulate below so the final `recording stopped` log carries
+    // {composeMs, uploadMs, manifestMs, totalMs} and the
+    // sfu_recording_finalize_seconds histogram observes from here.
+    const finalizeStartedAt = Date.now();
+    let stageComposeMs = 0;
+    let stageUploadMs = 0;
+    let stageManifestMs = 0;
+    let finalizeDestination = 'local';
+    let finalizeOutcome = 'fail';
+    const _emitStage = (stage, durationMs, outcome) => {
+      try {
+        log.info({
+          arn,
+          msg: 'recording.finalize.stage',
+          stage,
+          durationMs,
+          outcome,
+        }, 'recording.finalize.stage');
+      } catch (_) {}
+    };
+
     // Phase 5: distributed lock to prevent concurrent recording start/stop
     let lockHandle = null;
     const useLock = this.coordination && this.coordination.lock && this.coordination.lock.isAvailable();
@@ -795,6 +817,16 @@ class RecordingManager {
       this.activeRecordings.delete(arn);
       // P2 — refresh active-recordings gauge after deletion.
       try { metrics.setActiveRecordings(this.activeRecordings.size); } catch (_) {}
+
+      // hub#1255 — capture destination early so the finalize histogram in
+      // the catch path can still label correctly if we throw mid-finalize.
+      finalizeDestination = (s.config && s.config.destination) || 'local';
+
+      // hub#1255 — stage 1 "upload": SIGTERM → ffmpeg flush → drain
+      // in-flight uploads → final segment-loop catch-up → thumbnail.
+      // (Thumbnail is small and the per-segment count dominates; folding
+      // them into one stage keeps the dashboard panel uncluttered.)
+      const stageUploadStart = Date.now();
 
     // SIGTERM → ffmpeg flushes the final segment.
     // hub#1075: the previous 3s blind timeout was racing the post-exit
@@ -949,6 +981,14 @@ class RecordingManager {
       log.warn({ arn, err: e && e.message }, 'thumbnail generation failed');
     }
 
+    // hub#1255 — close stage 1 "upload". Stage outcome is best-effort:
+    // an individual segment upload failure is logged inline (line ~855)
+    // but doesn't throw, so we treat the stage as `ok` from the
+    // finalize-pipeline perspective. A throw bubbles to the outer catch
+    // where the histogram is observed with outcome=fail.
+    stageUploadMs = Date.now() - stageUploadStart;
+    _emitStage('upload', stageUploadMs, 'ok');
+
     // R2 — post-stop compose. When the session captured >=2 per-peer
     // mp4s alongside the main file, grid them via xstack into ONE
     // playable composed.mp4 and upload that as the FE's primary
@@ -961,11 +1001,20 @@ class RecordingManager {
     // nonzero, upload fail) is logged and swallowed — the recording
     // still lands without composedUrl set; FE renders segments[0].url
     // as it did pre-R2.
+    // hub#1255 — stage 2 "compose". Records ffmpeg xstack wall-clock.
+    // Skipped entirely when composePerPeer is off or only one producer
+    // is in the session; we still emit a stage event with durationMs:0
+    // so a dashboard panel can attribute the missing tail correctly.
+    const stageComposeStart = Date.now();
+    let composeStageOutcome = 'ok';
+    let composeRan = false;
+
     let composedLocalPath = null;
     const composeEnabled = !!(s.config && s.config.composePerPeer);
     if (composeEnabled && Array.isArray(s.perPeerOutputs) && s.perPeerOutputs.length >= 2) {
       const inputs = s.perPeerOutputs.filter((p) => fs.existsSync(p));
       if (inputs.length >= 2) {
+        composeRan = true;
         const composedPath = path.join(s.segDir, 'composed.mp4');
         try {
           const result = await this.composePerPeerRecording(inputs, composedPath);
@@ -981,13 +1030,25 @@ class RecordingManager {
               log.info({ arn, composedKey, size: up.size, durationMs: result.durationMs }, 'composed recording uploaded');
             } catch (upErr) {
               log.warn({ arn, err: upErr.message }, 'composed recording upload failed — proceeding without composedUrl');
+              composeStageOutcome = 'fail';
             }
+          } else {
+            // ffmpeg ran but didn't produce a playable file → degraded compose
+            composeStageOutcome = 'fail';
           }
         } catch (composeErr) {
           log.warn({ arn, err: composeErr.message }, 'compose ffmpeg spawn threw — proceeding without composedUrl');
+          composeStageOutcome = 'fail';
         }
       }
     }
+    // hub#1255 — close stage 2 "compose". durationMs is 0 when compose
+    // was skipped (single producer / config off); a non-zero
+    // durationMs + outcome=fail means ffmpeg ran but produced no
+    // playable composed.mp4 — runbook directs on-call to the per-peer
+    // file logs in that case.
+    stageComposeMs = Date.now() - stageComposeStart;
+    if (composeRan) _emitStage('compose', stageComposeMs, composeStageOutcome);
 
     // R2 — populate tracks[] from per-peer outputs (with their uploaded
     // segment URLs). When compose is off OR there's only one producer,
@@ -1002,6 +1063,12 @@ class RecordingManager {
         kind: t.kind || 'av',
       }));
     }
+
+    // hub#1255 — stage 3 "manifest": integrity probe + _persistRecord +
+    // webhook emit + state-change event. This is the stage that flips a
+    // record from "files on disk + uploaded" to "discoverable + playable
+    // via channelStore + manifest webhook."
+    const stageManifestStart = Date.now();
 
     // hub#1275 — integrity gate. Probe the local recording files we just
     // finalized (per-segment mp4s + composed if present). Any ffprobe
@@ -1117,8 +1184,47 @@ class RecordingManager {
 
     try { fs.unlinkSync(s.sdpPath); } catch (_) {}
 
-      log.info({ arn, recordingId: s.recordingId, segmentCount: s.segments.length, totalSize }, 'recording stopped');
+      // hub#1255 — close stage 3 "manifest" and the overall finalize tail.
+      // The manifest stage covers integrity probe + _persistRecord +
+      // webhook + state-change. If any of those threw, we're already
+      // in the outer catch (below) and this line doesn't run.
+      stageManifestMs = Date.now() - stageManifestStart;
+      _emitStage('manifest', stageManifestMs, 'ok');
+      finalizeOutcome = 'ok';
+
+      const totalMs = Date.now() - finalizeStartedAt;
+      log.info({
+        arn,
+        recordingId: s.recordingId,
+        segmentCount: s.segments.length,
+        totalSize,
+        // hub#1255 — per-stage breakdown for log-side triage
+        composeMs: stageComposeMs,
+        uploadMs: stageUploadMs,
+        manifestMs: stageManifestMs,
+        totalMs,
+      }, 'recording stopped');
+      try {
+        metrics.observeRecordingFinalize({
+          destination: finalizeDestination,
+          outcome: 'ok',
+          durationSec: totalMs / 1000,
+        });
+      } catch (_) {}
       return record;
+    } catch (err) {
+      // hub#1255 — capture the finalize tail even when we throw mid-pipeline
+      // (S3 5xx, persist failure, etc.). outcome=fail differentiates from
+      // a clean return so the alert can compose with the existing
+      // RecordingFinalizeIntegrity counter.
+      try {
+        metrics.observeRecordingFinalize({
+          destination: finalizeDestination,
+          outcome: 'fail',
+          durationSec: (Date.now() - finalizeStartedAt) / 1000,
+        });
+      } catch (_) {}
+      throw err;
     } finally {
       // Release lock after recording is stopped (or failed to stop)
       if (lockHandle && useLock) {

@@ -253,3 +253,53 @@ test('computeFanoutSnapshot handles null roomManager/transportManager gracefully
   const snap = computeFanoutSnapshot({ roomManager: null, transportManager: null, arn: 'arn:x' });
   assert.deepEqual(snap, { expected: 0, actual: 0, participants: 0, producers: 0 });
 });
+
+// ---- hub#1255 — observeRecordingFinalize ------------------------------------
+
+test('observeRecordingFinalize records ok/fail × s3/local/gcs/azure', async () => {
+  metrics.observeRecordingFinalize({ destination: 's3',    outcome: 'ok',   durationSec: 2.5 });
+  metrics.observeRecordingFinalize({ destination: 'local', outcome: 'ok',   durationSec: 0.7 });
+  metrics.observeRecordingFinalize({ destination: 'gcs',   outcome: 'fail', durationSec: 130 });
+  metrics.observeRecordingFinalize({ destination: 'azure', outcome: 'ok',   durationSec: 4.0 });
+  const m = await readSeries('sfu_recording_finalize_seconds');
+  assert.ok(m, 'histogram registered');
+  const labelSets = new Set(m.values
+    .filter(v => v.metricName === 'sfu_recording_finalize_seconds_count')
+    .map(v => `${v.labels.destination}|${v.labels.outcome}`));
+  assert.ok(labelSets.has('s3|ok'));
+  assert.ok(labelSets.has('gcs|fail'));
+  assert.ok(labelSets.has('azure|ok'));
+});
+
+test('observeRecordingFinalize collapses unknown destination → local, unknown outcome → fail', async () => {
+  const before = await readSeries('sfu_recording_finalize_seconds');
+  const localFailBefore = before.values
+    .filter(v => v.metricName === 'sfu_recording_finalize_seconds_count'
+            && v.labels.destination === 'local'
+            && v.labels.outcome === 'fail')
+    .reduce((s, v) => s + v.value, 0);
+  metrics.observeRecordingFinalize({ destination: 'mars', outcome: 'maybe', durationSec: 1.0 });
+  const after = await readSeries('sfu_recording_finalize_seconds');
+  const localFailAfter = after.values
+    .filter(v => v.metricName === 'sfu_recording_finalize_seconds_count'
+            && v.labels.destination === 'local'
+            && v.labels.outcome === 'fail')
+    .reduce((s, v) => s + v.value, 0);
+  assert.equal(localFailAfter, localFailBefore + 1, 'invalid labels collapse to local|fail');
+});
+
+test('observeRecordingFinalize drops NaN/negative/missing durations', async () => {
+  const before = await readSeries('sfu_recording_finalize_seconds');
+  const beforeCount = before.values
+    .filter(v => v.metricName === 'sfu_recording_finalize_seconds_count')
+    .reduce((s, v) => s + v.value, 0);
+  metrics.observeRecordingFinalize({ destination: 's3', outcome: 'ok', durationSec: NaN });
+  metrics.observeRecordingFinalize({ destination: 's3', outcome: 'ok', durationSec: -1 });
+  metrics.observeRecordingFinalize({ destination: 's3', outcome: 'ok' });
+  metrics.observeRecordingFinalize({ destination: 's3', outcome: 'ok', durationSec: 'string' });
+  const after = await readSeries('sfu_recording_finalize_seconds');
+  const afterCount = after.values
+    .filter(v => v.metricName === 'sfu_recording_finalize_seconds_count')
+    .reduce((s, v) => s + v.value, 0);
+  assert.equal(afterCount, beforeCount, 'invalid durations must not increment the histogram count');
+});

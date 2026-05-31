@@ -277,6 +277,20 @@ const fanoutSkew = new promClient.Gauge({
   registers: [register]
 });
 
+// hub#1255 — recording finalize SLI. Records wall-clock from
+// stopRecording() entry to the per-record manifest having been
+// persisted (record returned from stopRecording). Decomposes user
+// complaints like "recording finished 10min ago but playback still
+// 404s" into the three observable stages (compose, upload, manifest).
+// Cardinality: 4 destinations × 2 outcomes × pod count.
+const recordingFinalize = new promClient.Histogram({
+  name: 'sfu_recording_finalize_seconds',
+  help: 'Recording finalize tail: stopRecording() entry → record persisted (compose + upload + manifest stages combined)',
+  labelNames: ['node_id', 'destination', 'outcome'],
+  buckets: [1, 5, 10, 30, 60, 120, 300, 600],
+  registers: [register]
+});
+
 // -------- Helper API --------
 
 function nodeLabel() {
@@ -486,6 +500,22 @@ function setFanoutCounts(arn, expected, actual) {
   } catch (_) { /* defensive */ }
 }
 
+// hub#1255 — recording finalize observer. outcome distinguishes a clean
+// `recording stopped` return from any throw inside stopRecording (caught
+// at the call-site so we still record the tail latency). Bucket layout
+// is tuned for the 1s–10min user-visible range; >10min should already
+// have paged on the existing RecordingFinalizeSlow surface.
+const _FINALIZE_OUTCOMES = new Set(['ok', 'fail']);
+const _FINALIZE_DESTINATIONS = new Set(['local', 's3', 'gcs', 'azure']);
+function observeRecordingFinalize({ destination, outcome, durationSec }) {
+  const dest = _FINALIZE_DESTINATIONS.has(destination) ? destination : 'local';
+  const out = _FINALIZE_OUTCOMES.has(outcome) ? outcome : 'fail';
+  if (typeof durationSec !== 'number' || !isFinite(durationSec) || durationSec < 0) return;
+  try {
+    recordingFinalize.labels(nodeLabel(), dest, out).observe(durationSec);
+  } catch (_) { /* defensive */ }
+}
+
 // hub#1236 — when a room fully drains we want the gauge series to disappear
 // from /metrics so the SfuFanoutSkew alert doesn't latch on a closed
 // channel. The Gauge `.remove(...)` API takes the label values.
@@ -516,7 +546,9 @@ module.exports = {
   histograms: {
     dtlsHandshakeDuration, whipDuration, recordingDuration,
     // hub#1236
-    sessionFirstMedia
+    sessionFirstMedia,
+    // hub#1255
+    recordingFinalize
   },
   // helpers — preferred call surface from application code
   observeDtlsHandshake,
@@ -540,5 +572,7 @@ module.exports = {
   setFanoutCounts,
   clearFanoutCounts,
   arnHash,
+  // hub#1255 — recording finalize SLI
+  observeRecordingFinalize,
   nodeLabel
 };
