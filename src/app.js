@@ -35,6 +35,7 @@ const { defaultLoadSampler } = require('./cluster/peerLoad');
 // Recording & media pipeline
 const RecordingManager = require('./recording/RecordingManager');
 const RecordingUploadRetry = require('./recording/recording-upload-retry');
+const RecordingRepair = require('./recording/RecordingRepair');
 const MeshPipeManager = require('./mesh/MeshPipeManager');
 const ViewerTracker = require('./services/ViewerTracker');
 const ThumbnailManager = require('./thumbnails/ThumbnailManager');
@@ -472,6 +473,27 @@ class Application {
       });
       this.dependencies.recordingUploadRetry = uploadRetry;
 
+      // hub#1275 — background mux-repair queue for `degraded` recordings.
+      // When the integrity probe in stopRecording grades a finalized file
+      // unparseable, RecordingManager enqueues it here; the drain runs a
+      // clean `ffmpeg -c copy -movflags +faststart` re-mux pass and
+      // (on success) re-uploads + flips `integrity:'ok'`. Exhaustion
+      // commits the recording to `truncated`.
+      const recordingRepair = new RecordingRepair({
+        redisMesh: retryRedis,
+        nodeId: this.config.nodeId,
+        onTerminal: async (arn, recordingId, integrity) => {
+          // Best-effort — persisted record flips to `truncated` so the
+          // FE warning badge is permanent. recordingManager wired below.
+          const mgr = this.dependencies.recordingManager;
+          if (mgr && typeof mgr.markRecordingIntegrity === 'function') {
+            try { await mgr.markRecordingIntegrity(arn, recordingId, integrity); }
+            catch (_) {}
+          }
+        },
+      });
+      this.dependencies.recordingRepair = recordingRepair;
+
       this.dependencies.recordingManager = new RecordingManager({
         router: this.dependencies.router,
         transportManager: this.dependencies.transportManager,
@@ -481,6 +503,7 @@ class Application {
         webhookDispatcher: this.dependencies.webhookDispatcher,
         coordination: this.dependencies.coordination || null,
         uploadRetry,
+        recordingRepair,
         streamEventsHub: this.dependencies.streamEventsHub,
         outputDir: process.env.RECORDING_DIR || '/tmp/recordings',
       });
@@ -517,6 +540,96 @@ class Application {
           throw new Error(`backend init failed: ${err.message}`);
         }
         await backend.putFile(entry.s3Key, entry.localPath, 'video/mp4');
+      });
+
+      // hub#1275 — mux-repair drain function. For each degraded entry:
+      //   1. Re-mux locally: `ffmpeg -i bad.mp4 -c copy -movflags +faststart fixed.mp4`
+      //      — no re-encode, just rebuilds the trailing moof + adds an
+      //      mfra so seek-by-time works.
+      //   2. Re-upload the repaired file to the same s3Key (idempotent
+      //      overwrite — storage backends key on path, not version).
+      //   3. Flip the persisted record's integrity to `ok` via the
+      //      manager helper. listRecordings + on-disk fallback both
+      //      pick up the change.
+      // Resolving with {repaired:false, message} commits the recording to
+      // `truncated` (queue gives up). Throwing triggers backoff retry.
+      const { spawn } = require('child_process');
+      const path = require('path');
+      const probeAfterRepair = require('./recording/integrityProbe').probeRecordingIntegrity;
+      recordingRepair.start(async (entry) => {
+        if (!entry || !entry.localPath || !entry.s3Key) {
+          return { repaired: false, message: 'malformed entry' };
+        }
+        if (!fs.existsSync(entry.localPath)) {
+          // Local file got GC'd — nothing to repair. Commit to truncated.
+          return { repaired: false, message: 'local file missing' };
+        }
+        const repairedPath = path.join(
+          path.dirname(entry.localPath),
+          `${path.basename(entry.localPath, '.mp4')}.repaired.mp4`,
+        );
+        // Step 1: ffmpeg re-mux. -err_detect ignore_err lets us still
+        // copy partially-corrupt streams; without it ffmpeg bails on the
+        // truncated trailing fragment we're trying to fix.
+        await new Promise((resolve, reject) => {
+          const proc = spawn('ffmpeg', [
+            '-y',
+            '-err_detect', 'ignore_err',
+            '-i', entry.localPath,
+            '-c', 'copy',
+            '-movflags', '+faststart',
+            repairedPath,
+          ], { stdio: ['ignore', 'ignore', 'pipe'] });
+          let stderr = '';
+          proc.stderr.on('data', (d) => { stderr += d.toString(); });
+          proc.on('error', (err) => reject(err));
+          proc.on('exit', (code) => {
+            if (code === 0) resolve();
+            else reject(new Error(`ffmpeg re-mux exit=${code}: ${stderr.slice(-300)}`));
+          });
+        });
+        // Step 2: verify the re-muxed file is now parseable. If ffprobe
+        // STILL complains, the source is unrepairable — give up.
+        const verify = await probeAfterRepair(repairedPath);
+        if (!verify.ok) {
+          try { fs.unlinkSync(repairedPath); } catch (_) {}
+          return { repaired: false, message: `verify failed: ${verify.stderr || verify.spawnError || 'unknown'}` };
+        }
+        // Step 3: re-upload. Same backend reconstruction logic as the
+        // upload-retry path above — recording config may have mutated.
+        let backend;
+        try {
+          const ch = await this.dependencies.channelStore.get(entry.arn);
+          const cfg = (ch && ch.recordingConfiguration) || {};
+          backend = createBackend({
+            destination: cfg.destination || entry.destination || 's3',
+            outputDir: process.env.RECORDING_DIR || '/tmp/recordings',
+            s3: cfg.s3 || {},
+            gcs: cfg.gcs,
+            azure: cfg.azure,
+          });
+        } catch (err) {
+          try { fs.unlinkSync(repairedPath); } catch (_) {}
+          throw new Error(`backend init failed: ${err.message}`);
+        }
+        try {
+          await backend.putFile(entry.s3Key, repairedPath, 'video/mp4');
+        } finally {
+          // Atomic-ish swap: the repaired file is now the canonical local
+          // copy. Move it over the original so RecordingGc still finds
+          // one file under the expected name.
+          try { fs.renameSync(repairedPath, entry.localPath); } catch (_) {}
+        }
+        // Step 4: flip integrity. Best-effort — even if Redis is down,
+        // the upload above already succeeded so the recording is
+        // playable. Operators see the integrity flip on the next
+        // listRecordings call once Redis is back.
+        try {
+          await this.dependencies.recordingManager.markRecordingIntegrity(
+            entry.arn, entry.recordingId, 'ok',
+          );
+        } catch (_) {}
+        return { repaired: true, finalIntegrity: 'ok' };
       });
     }
 

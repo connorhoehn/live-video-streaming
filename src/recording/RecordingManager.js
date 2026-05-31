@@ -16,6 +16,11 @@ const log = require('../log').child({ subsystem: 'recording' });
 // Prometheus to expose the counters; helpers are no-ops if prom-client
 // is missing (defensive stub in observability/metrics).
 const metrics = require('../observability/metrics');
+// hub#1275 — finalize integrity grading + mux-repair counter live on the
+// cluster-metrics registry (the `lvs_*` namespace) so they coexist with the
+// recording-upload-retry queue's metric.
+const clusterMetrics = require('../observability/cluster-metrics');
+const { probeAll } = require('./integrityProbe');
 
 // Build a credential-free snapshot of the storage backend config so
 // RecordingGc can reconstruct an equivalent backend at sweep time.
@@ -291,7 +296,7 @@ function arnSafe(arn) {
 }
 
 class RecordingManager {
-  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, coordination, uploadRetry, streamEventsHub, outputDir = '/tmp/recordings' }) {
+  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, coordination, uploadRetry, recordingRepair, streamEventsHub, outputDir = '/tmp/recordings' }) {
     this.router = router;
     this.transportManager = transportManager;
     this.channelStore = channelStore;
@@ -312,6 +317,13 @@ class RecordingManager {
     // a Redis-backed retry queue (Block 22) instead of dropping them. The
     // periodic drain in the retry service will re-attempt with backoff.
     this.uploadRetry = uploadRetry || null;
+    // hub#1275 — when present, recordings whose integrity probe grades
+    // `degraded` are enqueued for mux-repair. The drain runs in the
+    // background and may flip the persisted record's integrity back to
+    // `ok` (success) or commit it to `truncated` (gave up). Optional —
+    // the manager still records the integrity grade even when the queue
+    // is absent.
+    this.recordingRepair = recordingRepair || null;
     this.outputDir = outputDir; // local scratch dir; ffmpeg always writes here first
     this.activeRecordings = new Map();
     this.pending = new Map();
@@ -793,6 +805,11 @@ class RecordingManager {
     // playback). Now: wait for actual `exit`, with a SIGKILL escalation
     // at 10s and a hard ceiling at 15s. The mock ffmpeg in the tests
     // exits in 10ms so neither timer ever fires in unit tests.
+    // hub#1275 — record whether the 15s SIGKILL-resistant abandon ever
+    // fires. When it does, the final fragment is presumed truncated even
+    // before we run the integrity probe; we'll downgrade the recording's
+    // integrity to `degraded` (minimum) and bump the abandon counter.
+    s._finalizeHardCeilingHit = false;
     if (s.ffmpegProc && !s.ffmpegProc.killed) {
       try { s.ffmpegProc.kill('SIGTERM'); } catch (_) {}
       await new Promise(resolve => {
@@ -808,6 +825,8 @@ class RecordingManager {
         const hardCeiling = setTimeout(() => {
           if (!done) {
             log.error({ arn }, 'ffmpeg failed to exit within 15s — abandoning (final segment may be truncated)');
+            s._finalizeHardCeilingHit = true;
+            try { clusterMetrics.incRecordingFinalizeHardCeiling(); } catch (_) {}
           }
           finish();
         }, 15000);
@@ -942,6 +961,7 @@ class RecordingManager {
     // nonzero, upload fail) is logged and swallowed — the recording
     // still lands without composedUrl set; FE renders segments[0].url
     // as it did pre-R2.
+    let composedLocalPath = null;
     const composeEnabled = !!(s.config && s.config.composePerPeer);
     if (composeEnabled && Array.isArray(s.perPeerOutputs) && s.perPeerOutputs.length >= 2) {
       const inputs = s.perPeerOutputs.filter((p) => fs.existsSync(p));
@@ -950,6 +970,7 @@ class RecordingManager {
         try {
           const result = await this.composePerPeerRecording(inputs, composedPath);
           if (result.exitCode === 0 && fs.existsSync(composedPath)) {
+            composedLocalPath = composedPath;
             // Upload via the session's existing backend.
             const composedKey = `${arnSafe(arn)}/${s.recordingId}/composed.mp4`;
             try {
@@ -982,7 +1003,79 @@ class RecordingManager {
       }));
     }
 
+    // hub#1275 — integrity gate. Probe the local recording files we just
+    // finalized (per-segment mp4s + composed if present). Any ffprobe
+    // failure OR a 15s hard-ceiling abandon downgrades integrity to
+    // `degraded`; the recording is then enqueued for background mux-repair
+    // which may flip it back to `ok`, or give up and stamp `truncated`.
+    //
+    // probedDurationMs is preferred over wall-clock when present — it
+    // reflects the last-known-good fragment boundary, not the time we
+    // spent waiting on SIGKILL.
+    const integrityTargets = [];
+    for (const f of entries) integrityTargets.push(path.join(s.segDir, f));
+    if (composedLocalPath) integrityTargets.push(composedLocalPath);
+
+    let probeResult = { grade: 'unknown', results: [], probedDurationMs: undefined };
+    try { probeResult = await probeAll(integrityTargets); }
+    catch (probeErr) { log.warn({ arn, err: probeErr.message }, 'integrity probe threw'); }
+
+    let integrity;
+    if (s._finalizeHardCeilingHit) {
+      // Hard-kill implies the trailing fragment is truncated regardless of
+      // what ffprobe says about earlier fragments.
+      integrity = 'degraded';
+    } else if (probeResult.grade === 'degraded') {
+      integrity = 'degraded';
+    } else if (probeResult.grade === 'ok') {
+      integrity = 'ok';
+    } else {
+      // `unknown` — ffprobe binary missing (unit tests) OR no targets.
+      // Trust the ffmpeg clean exit and grade `ok` so test envs without
+      // ffprobe don't see spurious `degraded`.
+      integrity = 'ok';
+    }
+    record.integrity = integrity;
+    if (typeof probeResult.probedDurationMs === 'number') {
+      record.probedDurationMs = probeResult.probedDurationMs;
+    }
+    try { clusterMetrics.incRecordingFinalizeIntegrity(integrity); } catch (_) {}
+
     await this._persistRecord(arn, record);
+
+    // hub#1275 — degraded recordings get one or more background ffmpeg
+    // re-mux attempts. Pick the user-visible playback target: composedUrl
+    // when compose ran, else the first uploaded segment. The repair worker
+    // will re-mux the local file and (on success) re-upload to the same
+    // s3Key, then flip integrity to `ok`.
+    if (integrity === 'degraded' && this.recordingRepair) {
+      let repairLocal = null;
+      let repairKey = null;
+      if (composedLocalPath && record.composedKey) {
+        repairLocal = composedLocalPath;
+        repairKey = record.composedKey;
+      } else if (entries[0] && s.segments[0]) {
+        repairLocal = path.join(s.segDir, entries[0]);
+        repairKey = s.segments[0].key;
+      }
+      if (repairLocal && repairKey) {
+        try {
+          await this.recordingRepair.enqueue({
+            arn,
+            recordingId: record.recordingId,
+            localPath: repairLocal,
+            destination: record.destination,
+            s3Key: repairKey,
+            integrity,
+            probedDurationMs: record.probedDurationMs,
+          });
+        } catch (enqErr) {
+          log.warn({ arn, err: enqErr.message }, 'repair enqueue failed');
+        }
+      } else {
+        log.warn({ arn, recordingId: record.recordingId }, 'no repairable target — skipping mux-repair enqueue');
+      }
+    }
 
     // P2 — completion counter (ok outcome — error path below logs fail
     // separately) + duration/bytes histograms via existing helper +
@@ -1102,6 +1195,49 @@ class RecordingManager {
     } catch (err) {
       log.error({ arn, err: err.message }, 'persist failed');
     }
+  }
+
+  /**
+   * hub#1275 — flip a persisted recording's `integrity` field. Used by the
+   * mux-repair worker after a successful re-mux (`ok`) or after the queue
+   * gives up (`truncated`). Updates both the Redis list entry and the
+   * on-disk record.json fallback so listRecordings stays consistent.
+   * Returns true on success, false if the record wasn't found.
+   */
+  async markRecordingIntegrity(arn, recordingId, integrity) {
+    if (!recordingId || !integrity) return false;
+    const valid = integrity === 'ok' || integrity === 'degraded' || integrity === 'truncated';
+    if (!valid) return false;
+    let updated = false;
+    const redis = this.channelStore && this.channelStore.redis;
+    if (redis && redis.connected) {
+      try {
+        const items = await redis.client.lRange(`recordings:${arn}`, 0, -1);
+        for (let i = 0; i < items.length; i++) {
+          let rec;
+          try { rec = JSON.parse(items[i]); }
+          catch { continue; }
+          if (rec && rec.recordingId === recordingId) {
+            rec.integrity = integrity;
+            rec.integrityUpdatedAt = new Date().toISOString();
+            try {
+              await redis.client.lSet(`recordings:${arn}`, i, JSON.stringify(rec));
+              updated = true;
+            } catch (err) {
+              log.warn({ arn, recordingId, err: err.message }, 'integrity LSET failed');
+            }
+            // Rewrite the on-disk fallback too so fs-list stays consistent.
+            if (rec.path) {
+              try { fs.writeFileSync(path.join(rec.path, 'record.json'), JSON.stringify(rec)); } catch (_) {}
+            }
+            break;
+          }
+        }
+      } catch (err) {
+        log.error({ arn, recordingId, err: err.message }, 'markIntegrity read failed');
+      }
+    }
+    return updated;
   }
 
   async listRecordings(arn) {

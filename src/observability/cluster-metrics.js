@@ -152,6 +152,39 @@ const recordingUploadRetryTotal = new Counter({
   registers: [register]
 });
 
+// Recording finalize integrity grading (hub#1275). Every finalized
+// recording is graded against ffprobe:
+//   ok        — exit=0, no error stderr; recording is end-to-end parseable
+//   degraded  — ffprobe surfaced errors OR ffmpeg hit the 15s hard ceiling;
+//               enqueued for mux-repair, integrity may flip back to ok
+//   truncated — mux-repair gave up; FE renders with a warning badge.
+const recordingFinalizeIntegrityTotal = new Counter({
+  name: 'lvs_recording_finalize_integrity_total',
+  help: 'Recording finalize integrity grades (ok|degraded|truncated)',
+  labelNames: ['result'],
+  registers: [register]
+});
+
+// 15s SIGKILL-resistant ffmpeg abandons (hub#1275). Increments every time
+// stopRecording() walks past the hard ceiling without a clean ffmpeg exit;
+// the final fragment is presumed truncated and integrity ≥ degraded.
+const recordingFinalizeHardCeilingTotal = new Counter({
+  name: 'lvs_recording_finalize_hard_ceiling_total',
+  help: 'Recording finalize 15s hard-ceiling abandons',
+  registers: [register]
+});
+
+// Recording mux-repair queue outcomes (hub#1275):
+//   success   — re-mux pass completed cleanly; integrity flipped ok
+//   fail      — single repair attempt threw, will retry
+//   exhausted — gave up after maxAttempts; integrity stays truncated
+const recordingRepairTotal = new Counter({
+  name: 'lvs_recording_repair_total',
+  help: 'Recording mux-repair queue outcomes (success|fail|exhausted)',
+  labelNames: ['result'],
+  registers: [register]
+});
+
 // Derived: in-flight / capacity ratio. 0 = idle, 1 = saturated, can exceed 1
 // transiently between an acquire+reject and the gauge's next sample. This is
 // the canonical autoscaling signal — sustained values approaching 1.0 mean
@@ -230,6 +263,13 @@ workerRestartTotal.inc(0);
 recordingUploadRetryTotal.labels('success').inc(0);
 recordingUploadRetryTotal.labels('fail').inc(0);
 recordingUploadRetryTotal.labels('dropped').inc(0);
+recordingFinalizeIntegrityTotal.labels('ok').inc(0);
+recordingFinalizeIntegrityTotal.labels('degraded').inc(0);
+recordingFinalizeIntegrityTotal.labels('truncated').inc(0);
+recordingFinalizeHardCeilingTotal.inc(0);
+recordingRepairTotal.labels('success').inc(0);
+recordingRepairTotal.labels('fail').inc(0);
+recordingRepairTotal.labels('exhausted').inc(0);
 
 module.exports = {
   // Metric objects (exposed for tests and advanced wiring; prefer setters below).
@@ -246,6 +286,9 @@ module.exports = {
   admissionGateCapacity,
   admissionGateRejectedTotal,
   recordingUploadRetryTotal,
+  recordingFinalizeIntegrityTotal,
+  recordingFinalizeHardCeilingTotal,
+  recordingRepairTotal,
   admissionGateUtilization,
   activeSessions,
   mediasoupWorkerCpuSecondsTotal,
@@ -267,6 +310,11 @@ module.exports = {
   incAdmissionGateRejected: () => admissionGateRejectedTotal.inc(),
   // result: 'success' | 'fail' | 'dropped'
   incRecordingUploadRetry: (result) => recordingUploadRetryTotal.labels(result).inc(),
+  // result: 'ok' | 'degraded' | 'truncated'
+  incRecordingFinalizeIntegrity: (result) => recordingFinalizeIntegrityTotal.labels(result).inc(),
+  incRecordingFinalizeHardCeiling: () => recordingFinalizeHardCeilingTotal.inc(),
+  // result: 'success' | 'fail' | 'exhausted'
+  incRecordingRepair: (result) => recordingRepairTotal.labels(result).inc(),
   setActiveSessions: (n) => activeSessions.set(n),
   // Pass the per-interval delta (seconds of CPU consumed since last sample).
   // Counter is monotonic; gauge is instantaneous fraction-of-one-core.
