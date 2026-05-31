@@ -20,8 +20,11 @@ if (!fs.existsSync(pkgDir)) {
   process.exit(1);
 }
 
+// integration.test.js runs against a real cluster — it skips cleanly when env
+// vars are missing, but the unit-test bridge here excludes it to match the
+// repo's existing UNIT_TESTS vs INTEGRATION_TESTS split in run-unit-tests.js.
 const testFiles = fs.readdirSync(pkgDir)
-  .filter((f) => f.endsWith('.test.js'))
+  .filter((f) => f.endsWith('.test.js') && f !== 'integration.test.js')
   .map((f) => path.join(pkgDir, f));
 
 if (testFiles.length === 0) {
