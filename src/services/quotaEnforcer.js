@@ -2,6 +2,7 @@
 // Uses distributed-core RateLimiter for rate-based checks and Redis counters
 // for cross-pod aggregation of concurrent streams and viewers.
 
+const crypto = require('crypto');
 const log = require('../log').child({ subsystem: 'quota-enforcer' });
 
 const DEFAULT_QUOTAS = {
@@ -40,6 +41,37 @@ const DECR_WITH_FLOOR_LUA = "local v = redis.call('DECR', KEYS[1])\n"
   + "  return 0\n"
   + "end\n"
   + "return v";
+
+// Atomic CHECK-AND-INCR with TTL backstop and rollback (hub#1231).
+// Replaces the two-step GET-then-INCR admission gate where checkViewerLimit
+// resolved a snapshot count on one round-trip and incrementViewers wrote on
+// a later one. At limit-1 under cluster scale, every concurrent WHEP would
+// pass the GET (snapshot still < limit), all would INCR, and the counter
+// would overshoot by the concurrency factor. This Lua collapses the gate to
+// a single atomic op: INCR; if it would exceed the limit, DECR and signal
+// reject; otherwise apply the TTL backstop and return the new value.
+//
+// KEYS[1] = counter key
+// ARGV[1] = limit (integer, > 0 — caller short-circuits the 0=unlimited case
+//           so the script stays pure: it never has to interpret "0 means no
+//           cap" semantics).
+// ARGV[2] = TTL seconds
+// returns: new counter value on admit, or -1 on reject (caller treats this
+//          as a sentinel so we don't have to multiplex via a Lua table).
+const CHECK_INCR_WITH_TTL_LUA = "local v = redis.call('INCR', KEYS[1])\n"
+  + "if v > tonumber(ARGV[1]) then\n"
+  + "  redis.call('DECR', KEYS[1])\n"
+  + "  return -1\n"
+  + "end\n"
+  + "redis.call('EXPIRE', KEYS[1], ARGV[2])\n"
+  + "return v";
+
+// SHA1 hashes of the Lua scripts, precomputed at module load. Used by
+// EVALSHA to avoid sending the script body on every call. The script body
+// is unchanged across the process lifetime so the hashes are constants.
+const INCR_WITH_TTL_LUA_SHA = crypto.createHash('sha1').update(INCR_WITH_TTL_LUA).digest('hex');
+const DECR_WITH_FLOOR_LUA_SHA = crypto.createHash('sha1').update(DECR_WITH_FLOOR_LUA).digest('hex');
+const CHECK_INCR_WITH_TTL_LUA_SHA = crypto.createHash('sha1').update(CHECK_INCR_WITH_TTL_LUA).digest('hex');
 
 class QuotaEnforcer {
   constructor({ redisMesh, rateLimiter = null, accountLimits = null }) {
@@ -132,6 +164,53 @@ class QuotaEnforcer {
     }
     const n = typeof reply === 'number' ? reply : parseInt(reply, 10);
     return Number.isFinite(n) ? n : 0;
+  }
+
+  /**
+   * Run a Lua script via EVALSHA (preferred — server stores only the hash
+   * after first send) and fall back to EVAL on NOSCRIPT. The Redis server's
+   * script cache is process-scoped; on failover or restart the cache resets,
+   * which is what NOSCRIPT signals. EVAL loads the script into the cache as
+   * a side-effect so subsequent EVALSHA calls succeed.
+   *
+   * Coerces the reply to a Number. Used by the hot path
+   * (tryIncrementViewers) so we don't ship the 200-byte Lua body on every
+   * admission. Falls back transparently for redis clients that don't expose
+   * evalSha — same shim ladder as _evalNumber.
+   * @private
+   */
+  async _evalShaNumber(sha, script, keys, args) {
+    const client = this.redis.client;
+    if (typeof client.eval !== 'function' && typeof client.evalSha !== 'function' && typeof client.evalsha !== 'function') {
+      throw new Error('redis client does not support eval/evalSha');
+    }
+
+    const isNoScript = (err) => {
+      if (!err) return false;
+      const msg = (err.message || err.code || '').toString();
+      return msg.includes('NOSCRIPT');
+    };
+
+    // First try EVALSHA (node-redis v5 → evalSha; ioredis → evalsha).
+    try {
+      if (typeof client.evalSha === 'function') {
+        const reply = await client.evalSha(sha, { keys, arguments: args });
+        const n = typeof reply === 'number' ? reply : parseInt(reply, 10);
+        return Number.isFinite(n) ? n : 0;
+      }
+      if (typeof client.evalsha === 'function') {
+        const reply = await client.evalsha(sha, keys.length, ...keys, ...args);
+        const n = typeof reply === 'number' ? reply : parseInt(reply, 10);
+        return Number.isFinite(n) ? n : 0;
+      }
+    } catch (err) {
+      if (!isNoScript(err)) throw err;
+      // fall through to EVAL — Redis script cache flushed (failover / SCRIPT FLUSH).
+    }
+
+    // EVAL loads the script body into Redis's script cache as a side-effect,
+    // so the *next* call's EVALSHA will hit. Same shim ladder as _evalNumber.
+    return this._evalNumber(script, keys, args);
   }
 
   /**
@@ -247,6 +326,74 @@ class QuotaEnforcer {
     } catch (err) {
       log.error({ err: err.message, arn, account }, 'checkViewerLimit failed');
       return { allowed: true, current: 0, limit: 0 }; // fail open
+    }
+  }
+
+  /**
+   * Atomic CHECK-AND-INCR for the per-channel viewer counter (hub#1231).
+   *
+   * Collapses the two-step admission gate (separate checkViewerLimit GET
+   * followed by incrementViewers INCR) into a single Lua round-trip so
+   * concurrent WHEPs cannot over-admit. At limit-1 with N concurrent
+   * requests across the cluster, the old GET-then-INCR pattern let every
+   * request pass the snapshot check and then INCR — counter overshoots
+   * by N. This call admits at most `limit - currentCount` of those, and
+   * rolls back the surplus INCRs inside the Lua script.
+   *
+   * Callers MUST short-circuit limit === 0 (unlimited) before invoking
+   * this method — the script body assumes the limit is meaningful (>0)
+   * so it stays free of conditional logic.
+   *
+   * Returns:
+   *   - { admitted: true, current, limit } — INCR applied + TTL refreshed
+   *   - { admitted: false, current: limit, limit } — INCR rolled back inside
+   *     the script, counter unchanged from caller's perspective. The cleanup
+   *     hook in WHEP relies on this: if admitted is false, _viewerIncremented
+   *     stays false and no decrement is issued on session teardown.
+   *   - { admitted: true, current: 0, limit: 0, error } — fail-open on Redis
+   *     disconnect or script error, matching the existing incrementViewers
+   *     fail-open semantics so we don't reject legitimate sessions during a
+   *     transient Redis blip.
+   *
+   * @param {string} arn - Channel ARN
+   * @param {number} limit - Resolved viewer cap (must be > 0; caller short-circuits 0=unlimited)
+   * @returns {Promise<{admitted: boolean, current: number, limit: number, error?: string}>}
+   */
+  async tryIncrementViewers(arn, limit) {
+    if (!this.redis || !this.redis.connected) {
+      // Fail-open: matches incrementViewers behavior so a Redis blip doesn't
+      // 429-storm legitimate viewers. The pod-local audit metric will still
+      // fire from the caller, so operators can correlate fail-open windows
+      // with actual Redis incidents.
+      return { admitted: true, current: 0, limit, error: 'redis-unavailable' };
+    }
+    if (!Number.isFinite(limit) || limit <= 0) {
+      // Caller violated the contract — limit must be > 0 here. Defend by
+      // returning admitted=true (unlimited semantics) so we don't 429 over a
+      // wiring bug, but log it so it shows up in incident review.
+      log.warn({ arn, limit }, 'tryIncrementViewers called with non-positive limit — treating as unlimited');
+      return { admitted: true, current: 0, limit: 0 };
+    }
+    try {
+      const key = `quota:viewers:${arn}`;
+      const result = await this._evalShaNumber(
+        CHECK_INCR_WITH_TTL_LUA_SHA,
+        CHECK_INCR_WITH_TTL_LUA,
+        [key],
+        [String(limit), String(QUOTA_KEY_TTL_SEC)]
+      );
+      if (result === -1) {
+        log.info({ arn, limit }, 'viewer admission rejected — at cap');
+        return { admitted: false, current: limit, limit };
+      }
+      log.debug({ arn, current: result, limit }, 'viewer admission granted');
+      return { admitted: true, current: result, limit };
+    } catch (err) {
+      // Fail-open on script error so we don't 429-storm during a Redis
+      // incident. The cleanup hook stays consistent: _viewerIncremented
+      // remains false, so no spurious decrement on teardown.
+      log.error({ err: err.message, arn, limit }, 'tryIncrementViewers failed — failing open');
+      return { admitted: true, current: 0, limit, error: err.message };
     }
   }
 

@@ -63,7 +63,20 @@ function checkStreamQuota(deps) {
 }
 
 /**
- * Middleware to check viewer quota before WHEP/HLS connections
+ * Middleware that resolves viewer-quota context for WHEP/HLS connections
+ * and attaches it to req for the handler's atomic CHECK-AND-INCR.
+ *
+ * hub#1231: the old pattern did a GET-based snapshot check here and the
+ * handler INCR'd later — those two operations across pods were not atomic
+ * and over-admitted at limit-1 under concurrency. The middleware no longer
+ * gates; it just resolves the account and the effective limit, attaches
+ * both to req, and lets the handler decide via tryIncrementViewers (which
+ * collapses the gate to one round-trip via Lua).
+ *
+ * Sets:
+ *   req.quotaAccount       — string ('default' or tenant id)
+ *   req.viewerQuotaLimit   — number (0 means unlimited; handler short-circuits)
+ *
  * @param {object} deps - Application dependencies
  * @param {object} deps.quotaEnforcer - QuotaEnforcer instance
  * @param {object} [deps.channelStore] - ChannelStore for tenant lookup
@@ -77,16 +90,20 @@ function checkViewerQuota(deps) {
       const arn = decodeURIComponent(req.params.arn);
       const account = await resolveQuotaAccount(req, deps.channelStore, arn);
 
-      const check = await deps.quotaEnforcer.checkViewerLimit(arn, account);
-      if (!check.allowed) {
-        log.info({ arn, account, current: check.current, limit: check.limit }, 'viewer quota exceeded');
-        return res.status(429)
-          .set('Retry-After', '30')
-          .type('text/plain')
-          .send(`Viewer limit exceeded for this channel (${check.current}/${check.limit})`);
+      // Resolve the effective limit so the handler can short-circuit
+      // unlimited (0) and call tryIncrementViewers with a concrete cap.
+      // We do NOT gate here — that's the whole point of hub#1231.
+      let limit = 0;
+      try {
+        limit = await deps.quotaEnforcer.resolveQuota(account, 'MAX_VIEWERS_PER_CHANNEL');
+      } catch (err) {
+        // Fall open: limit stays 0 (unlimited). matches the prior failure
+        // mode when checkViewerLimit threw — we never blocked there either.
+        log.error({ err: err.message, arn, account }, 'resolveQuota(viewers) failed; admitting unlimited');
       }
 
       req.quotaAccount = account;
+      req.viewerQuotaLimit = limit;
       next();
     } catch (err) {
       log.error({ err: err.message }, 'checkViewerQuota failed');

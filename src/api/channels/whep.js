@@ -309,11 +309,70 @@ module.exports = (deps) => {
     // caused the double-decrement bug).
     tInfo._cleanupSession = cleanupSession;
 
-    // Increment viewer counter on successful WHEP connection (hub#798).
-    // The `_viewerIncremented` flag lets cleanupSession know whether to
-    // decrement — if increment fails (Redis down) we MUST NOT decrement
-    // below zero on close.
-    if (deps.quotaEnforcer) {
+    // Atomic CHECK-AND-INCR for the per-channel viewer counter (hub#1231).
+    // Replaces the prior two-step (middleware GET + handler INCR) admission
+    // gate. Under concurrent WHEPs at limit-1, the old pattern overshot the
+    // cap because the GET-snapshot was always under-limit at check time and
+    // every concurrent INCR landed. tryIncrementViewers collapses both into
+    // a single Lua round-trip with internal DECR-on-reject — at-or-below
+    // limit is hard.
+    //
+    // Ordering vs cleanupSession (audit C2 + W6): the cleanup is wired ~20
+    // lines above this and gated on `_viewerIncremented`. On reject we DO
+    // NOT set the flag (the Lua rolled the counter back inside the script),
+    // so cleanupSession's decrement path stays no-op on reject teardown.
+    //
+    // Fail-open behavior: tryIncrementViewers returns admitted:true with
+    // current:0 + error:<reason> on Redis disconnect or script error,
+    // matching the prior fail-open semantics so transient Redis incidents
+    // don't 429-storm legitimate viewers. We still set _viewerIncremented
+    // in that case so a subsequent decrement balances IF the counter ever
+    // recovered — the existing decrement-with-floor Lua guards against
+    // going negative if it didn't.
+    if (deps.quotaEnforcer && typeof deps.quotaEnforcer.tryIncrementViewers === 'function') {
+      const limit = typeof req.viewerQuotaLimit === 'number' ? req.viewerQuotaLimit : 0;
+      if (limit > 0) {
+        try {
+          const admission = await deps.quotaEnforcer.tryIncrementViewers(arn, limit);
+          if (!admission.admitted) {
+            // Cap-bound rejection. cleanupSession is already wired, but
+            // `_viewerIncremented` is still false so it won't issue a
+            // spurious decrement when we close the transport on the way out.
+            log.info({
+              arn, transportId: tInfo.id, account: req.quotaAccount,
+              current: admission.current, limit: admission.limit
+            }, 'WHEP rejected — viewer limit exceeded');
+            cleanupSession();
+            return res.status(429)
+              .set('Retry-After', '30')
+              .type('text/plain')
+              .send(`Viewer limit exceeded for this channel (${admission.current}/${admission.limit})`);
+          }
+          tInfo._viewerIncremented = true;
+          if (admission.error) {
+            // Fail-open admit on Redis blip — operators can correlate with
+            // Redis health metrics via the structured log.
+            log.warn({ arn, transportId: tInfo.id, err: admission.error }, 'WHEP viewer admission failed-open (Redis blip)');
+          }
+        } catch (err) {
+          // Defensive — tryIncrementViewers already catches internally and
+          // returns fail-open, but if a future refactor makes it throw we
+          // preserve the prior fail-open behavior here too.
+          log.warn({ arn, transportId: tInfo.id, err: err && err.message }, 'WHEP viewer increment threw (continuing)');
+        }
+      } else {
+        // limit === 0 means unlimited (no env cap + no override). We still
+        // bump the counter via the older incrementViewers so the per-channel
+        // gauge stays accurate for analytics, matching prior behavior.
+        try {
+          await deps.quotaEnforcer.incrementViewers(arn);
+          tInfo._viewerIncremented = true;
+        } catch (err) {
+          log.warn({ arn, transportId: tInfo.id, err: err && err.message }, 'WHEP viewer increment failed (continuing)');
+        }
+      }
+    } else if (deps.quotaEnforcer) {
+      // Back-compat for callers wiring an older QuotaEnforcer (test rigs).
       try {
         await deps.quotaEnforcer.incrementViewers(arn);
         tInfo._viewerIncremented = true;

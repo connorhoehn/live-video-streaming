@@ -140,13 +140,28 @@ async function testCheckStreamQuotaDecodesArn() {
 // checkViewerQuota tests
 // ──────────────────────────────────────────────────────────────────────
 
-async function testCheckViewerQuotaAllowed() {
+// hub#1231 — checkViewerQuota architectural change: the middleware no longer
+// GATES on the current viewer count (that race-overshot the cap at limit-1
+// under concurrency). It now RESOLVES the per-account limit via
+// resolveQuota(account, 'MAX_VIEWERS_PER_CHANNEL') and attaches it to req
+// alongside req.quotaAccount. The WHEP handler performs the atomic admit
+// via QuotaEnforcer.tryIncrementViewers — that's where 429s now come from
+// (see quota-viewer-over-admission.test.js for the admission-side tests).
+//
+// Consequently:
+//   - the "exceeded → 429" middleware test moved to the WHEP handler's
+//     surface (or is exercised at the enforcer level in the new test file)
+//   - the "passes ARN to enforcer" test was rewritten to assert the new
+//     contract (passes account to resolveQuota)
+//   - "allowed" / "decode ARN" tests stay but now verify req.viewerQuotaLimit
+//     is attached.
+
+async function testCheckViewerQuotaAttachesLimit() {
   const enforcer = {
-    checkViewerLimit: async (arn, account) => ({
-      allowed: true,
-      current: 50,
-      limit: 100
-    })
+    resolveQuota: async (account, quotaName) => {
+      assert.strictEqual(quotaName, 'MAX_VIEWERS_PER_CHANNEL');
+      return 100;
+    }
   };
 
   const req = makeReq({ params: { arn: 'arn:channel:viewer-1' } });
@@ -155,18 +170,18 @@ async function testCheckViewerQuotaAllowed() {
 
   await checkViewerQuota({ quotaEnforcer: enforcer })(req, res, () => { nextCalled = true; });
 
-  assert.strictEqual(nextCalled, true, 'next() should be called when quota allowed');
+  assert.strictEqual(nextCalled, true, 'next() should always be called (middleware no longer gates)');
   assert.strictEqual(req.quotaAccount, 'default', 'should attach quotaAccount to req');
+  assert.strictEqual(req.viewerQuotaLimit, 100, 'should attach resolved limit to req');
   assert.strictEqual(res.statusCode, 200, 'should not modify status');
 }
 
-async function testCheckViewerQuotaExceeded() {
+async function testCheckViewerQuotaPassesThroughEvenAtCap() {
+  // hub#1231: middleware no longer 429s when the counter equals the cap.
+  // The handler's atomic CHECK-AND-INCR is the only gate now. The middleware
+  // unconditionally calls next() so the handler can do the admit.
   const enforcer = {
-    checkViewerLimit: async (arn, account) => ({
-      allowed: false,
-      current: 100,
-      limit: 100
-    })
+    resolveQuota: async () => 100
   };
 
   const req = makeReq({ params: { arn: 'arn:channel:viewer-2' } });
@@ -175,12 +190,9 @@ async function testCheckViewerQuotaExceeded() {
 
   await checkViewerQuota({ quotaEnforcer: enforcer })(req, res, () => { nextCalled = true; });
 
-  assert.strictEqual(nextCalled, false, 'next() should not be called when quota exceeded');
-  assert.strictEqual(res.statusCode, 429, 'should return 429 status');
-  assert.strictEqual(res.getHeader('Retry-After'), '30', 'should set Retry-After header (30s for viewers)');
-  assert.strictEqual(res.contentType, 'text/plain', 'should set content-type to text/plain');
-  assert.ok(res.body.includes('Viewer limit exceeded'), 'body should mention viewer limit');
-  assert.ok(res.body.includes('100/100'), 'body should include current/limit counts');
+  assert.strictEqual(nextCalled, true, 'middleware no longer gates — should call next()');
+  assert.strictEqual(res.statusCode, 200, 'middleware should not 429 anymore');
+  assert.strictEqual(req.viewerQuotaLimit, 100);
 }
 
 async function testCheckViewerQuotaEnforcerMissing() {
@@ -195,8 +207,10 @@ async function testCheckViewerQuotaEnforcerMissing() {
 }
 
 async function testCheckViewerQuotaFailOpen() {
+  // resolveQuota throws → middleware admits with limit=0 (unlimited fallback)
+  // so a Redis blip during quota lookup doesn't 429-storm legitimate viewers.
   const enforcer = {
-    checkViewerLimit: async () => {
+    resolveQuota: async () => {
       throw new Error('Redis query timeout');
     }
   };
@@ -209,17 +223,19 @@ async function testCheckViewerQuotaFailOpen() {
 
   assert.strictEqual(nextCalled, true, 'next() should be called on error (fail open)');
   assert.strictEqual(res.statusCode, 200, 'should not block request on error');
+  assert.strictEqual(req.viewerQuotaLimit, 0, 'fail-open fallback is unlimited (limit=0)');
 }
 
-async function testCheckViewerQuotaPassesArnToEnforcer() {
-  let capturedArn = null;
+async function testCheckViewerQuotaResolvesAccount() {
+  // hub#1231 contract: middleware passes the resolved account to
+  // resolveQuota (not the ARN — the limit is per-account, not per-channel).
   let capturedAccount = null;
 
   const enforcer = {
-    checkViewerLimit: async (arn, account) => {
-      capturedArn = arn;
+    resolveQuota: async (account, quotaName) => {
       capturedAccount = account;
-      return { allowed: true, current: 0, limit: 100 };
+      assert.strictEqual(quotaName, 'MAX_VIEWERS_PER_CHANNEL');
+      return 100;
     }
   };
 
@@ -228,17 +244,12 @@ async function testCheckViewerQuotaPassesArnToEnforcer() {
 
   await checkViewerQuota({ quotaEnforcer: enforcer })(req, res, () => {});
 
-  assert.strictEqual(capturedArn, 'arn:channel:viewer-5', 'should pass decoded ARN to enforcer');
-  assert.strictEqual(capturedAccount, 'default', 'should pass default account to enforcer');
+  assert.strictEqual(capturedAccount, 'default', 'should pass default account to resolveQuota');
 }
 
 async function testCheckViewerQuotaDecodesArn() {
   const enforcer = {
-    checkViewerLimit: async (arn, account) => ({
-      allowed: true,
-      current: 0,
-      limit: 100
-    })
+    resolveQuota: async () => 100
   };
 
   const req = makeReq({ params: { arn: 'arn%3Achannel%3Aviewer-6' } });
@@ -262,12 +273,13 @@ async function testCheckViewerQuotaDecodesArn() {
     ['checkStreamQuota: enforcer missing (pass through)', testCheckStreamQuotaEnforcerMissing],
     ['checkStreamQuota: fail open on error', testCheckStreamQuotaFailOpen],
     ['checkStreamQuota: decodes URL-encoded ARN', testCheckStreamQuotaDecodesArn],
-    // checkViewerQuota
-    ['checkViewerQuota: allowed', testCheckViewerQuotaAllowed],
-    ['checkViewerQuota: quota exceeded (429)', testCheckViewerQuotaExceeded],
+    // checkViewerQuota (hub#1231 — middleware no longer gates; admission
+    // moved to the WHEP handler via tryIncrementViewers)
+    ['checkViewerQuota: attaches resolved limit to req', testCheckViewerQuotaAttachesLimit],
+    ['checkViewerQuota: passes through even at cap (handler gates now)', testCheckViewerQuotaPassesThroughEvenAtCap],
     ['checkViewerQuota: enforcer missing (pass through)', testCheckViewerQuotaEnforcerMissing],
     ['checkViewerQuota: fail open on error', testCheckViewerQuotaFailOpen],
-    ['checkViewerQuota: passes ARN to enforcer', testCheckViewerQuotaPassesArnToEnforcer],
+    ['checkViewerQuota: resolves account for resolveQuota call', testCheckViewerQuotaResolvesAccount],
     ['checkViewerQuota: decodes URL-encoded ARN', testCheckViewerQuotaDecodesArn]
   ];
 

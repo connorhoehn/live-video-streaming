@@ -106,6 +106,7 @@ const UNIT_TESTS = [
   'player-shim-metadata.test.js',
   'qoe-collector.test.js',
   'quota-middleware.test.js',
+  'quota-viewer-over-admission.test.js',
   'rateLimit.test.js',
   'recording-gc.test.js',
   'recording-gc-resumable.test.js',
