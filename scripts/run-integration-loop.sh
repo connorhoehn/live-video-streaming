@@ -16,6 +16,9 @@
 #   CLUSTER_TIMEOUT_SEC max wait for cluster after Tilt up (default 180)
 #   LOOP_PARSER_BIN     parser entrypoint, invoked on red. Default
 #                       scripts/loop-parser/cli.js — skipped if absent.
+#   LOOP_ESCALATOR_BIN  escalator entrypoint, invoked after parser on
+#                       every run (green or red — green resets strikes).
+#                       Default scripts/loop-parser/escalator.js — skipped if absent.
 #   AGENT_HUB_DB        hub sqlite path (default ~/.agent-hub/hub.db)
 #   AGENT_NAME          agent name for heartbeat (default live-video-streaming)
 #   GW_E2E_DIR          path to websocket-gateway e2e (default ../websocket-gateway/e2e)
@@ -26,6 +29,7 @@ LOOP_MAX_RUNS="${LOOP_MAX_RUNS:-0}"
 LVS_HEALTH_URL="${LVS_HEALTH_URL:-http://localhost:3901/health}"
 CLUSTER_TIMEOUT_SEC="${CLUSTER_TIMEOUT_SEC:-180}"
 LOOP_PARSER_BIN="${LOOP_PARSER_BIN:-scripts/loop-parser/cli.js}"
+LOOP_ESCALATOR_BIN="${LOOP_ESCALATOR_BIN:-scripts/loop-parser/escalator.js}"
 AGENT_HUB_DB="${AGENT_HUB_DB:-$HOME/.agent-hub/hub.db}"
 AGENT_NAME="${AGENT_NAME:-live-video-streaming}"
 GW_E2E_DIR="${GW_E2E_DIR:-../websocket-gateway/e2e}"
@@ -77,6 +81,12 @@ run_parser() {
   node "$LOOP_PARSER_BIN" "$ARTIFACTS" || log "  parser exited non-zero — continuing"
 }
 
+run_escalator() {
+  [[ -f "$LOOP_ESCALATOR_BIN" ]] || return 0
+  log "  invoking escalator: $LOOP_ESCALATOR_BIN $ARTIFACTS"
+  node "$LOOP_ESCALATOR_BIN" "$ARTIFACTS" || log "  escalator exited non-zero — continuing"
+}
+
 trap 'log "exiting (signal)"; exit 0' INT TERM
 
 run_iter=0
@@ -92,9 +102,11 @@ while :; do
     log "  skipping run — cluster bring-up failed"
   elif run_e2e; then
     log "  GREEN (results $ARTIFACTS/playwright.json)"
+    run_escalator
   else
     log "  RED (results $ARTIFACTS/playwright.json)"
     run_parser
+    run_escalator
   fi
   heartbeat
   (( LOOP_MAX_RUNS > 0 && run_iter >= LOOP_MAX_RUNS )) && { log "reached LOOP_MAX_RUNS=$LOOP_MAX_RUNS"; exit 0; }

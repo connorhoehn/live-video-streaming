@@ -1,0 +1,22 @@
+{{COUNT}} consecutive e2e runs have failed in the "{{SLUG}}" class without any green recovery. The auto-loop has been appending a comment per occurrence to hub#{{TASK_ID}}; it now needs a human call before more agent time is spent on this class.
+
+Recommended: Option B
+Three strikes means the fix-attempt loop is not converging — pause this class and triage before more code lands. Option A risks another round of churn; option C is only right if the slug is genuinely too coarse.
+
+Options:
+(A) Keep grinding — let agents keep self-driving fixes against this class.
+    Cost: high   Risk: med   Long-term value: med
+    Pick A if: the failure pattern looks shallow and likely one fix away.
+
+(B) Pause this class — mark blocker, stop new auto-tasks for the slug, agents focus elsewhere.
+    Cost: low   Risk: low   Long-term value: high
+    Pick B if: three strikes is a clear signal this bug needs human triage.
+
+(C) Re-scope — split the taxonomy row into two narrower slugs so each variant gets its own counter.
+    Cost: med   Risk: low   Long-term value: med
+    Pick C if: the three failures are actually three different sub-bugs and the slug is too coarse.
+
+---
+Technical detail
+Slug: {{SLUG}}. Strike counter file: {{STRIKES_FILE}}. Linked task: hub#{{TASK_ID}}.
+Threshold: {{THRESHOLD}} consecutive matched failures. Resets to 0 on any spec-name match of the slug's specPatterns landing in playwright.json with status=passed. Escalator: scripts/loop-parser/escalator.js. Taxonomy source: .agent/E2E-RUNNER-DESIGN.md.

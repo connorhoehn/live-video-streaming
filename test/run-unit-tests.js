@@ -126,6 +126,7 @@ const UNIT_TESTS = [
   'whep.test.js',
   'event-declarations.test.js',
   'loop-parser.test.js',
+  'loop-escalator.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)

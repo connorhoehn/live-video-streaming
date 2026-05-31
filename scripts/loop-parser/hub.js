@@ -49,6 +49,23 @@ function open(dbPath = process.env.AGENT_HUB_DB || path.join(process.env.HOME, '
         fs.appendFileSync(path.join(logsDir, `${agentName}.log`), `[${now}] ${message}\n`);
       } catch (_) { /* best-effort mirror */ }
     },
+    findOpenBlocker(taskId) {
+      return db
+        .prepare("SELECT id, reason FROM blockers WHERE task_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1")
+        .get(taskId);
+    },
+    raiseBlocker(agentName, taskId, reason) {
+      const now = isoNow();
+      const info = db
+        .prepare("INSERT INTO blockers(agent_name, task_id, reason, status, created_at) VALUES (?, ?, ?, 'open', ?)")
+        .run(agentName, taskId, reason, now);
+      if (taskId) {
+        db.prepare("UPDATE tasks SET status = 'blocked' WHERE id = ?").run(taskId);
+      }
+      db.prepare("INSERT INTO activity(agent_name, kind, detail, created_at) VALUES (?, 'blocker.raise', ?, ?)")
+        .run(agentName, `task=${taskId || 'global'} reason=${reason.split('\n')[0].slice(0, 160)}`, now);
+      return Number(info.lastInsertRowid);
+    },
     createTask({ title, description = '', owner = null, priority = 3 }) {
       const now = isoNow();
       const info = db
