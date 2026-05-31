@@ -14,6 +14,14 @@ const flags = require('../../config/flags');
 const clusterMetrics = require('../../observability/cluster-metrics');
 const metrics = require('../../observability/metrics');
 const { computeFanoutSnapshot } = require('../../observability/fanoutSnapshot');
+const {
+  tryClaimIdempotency,
+  completeIdempotency,
+  releaseIdempotency,
+  writeReplay,
+  hashBody,
+  DEFAULT_TTL_MS: IDEMPOTENCY_TTL_MS,
+} = require('../../middleware/idempotency');
 
 /**
  * Find a producer of `kind` for the channel, optionally restricted to a
@@ -110,6 +118,51 @@ module.exports = (deps) => {
       .set('Retry-After', '5')
       .type('application/json')
       .send(JSON.stringify({ error: 'pod draining', retryAfter: 5 }));
+  }
+  // hub#1242 — idempotency check BEFORE the admission gate. WHEP retries
+  // from a network blip between `res.send(answerSdp)` and FE
+  // `setRemoteDescription()` arrive with the same `Idempotency-Key` and
+  // body; we replay the cached 201 (including the ETag the ICE-restart
+  // PATCH path keys on) without binding a second consumer transport.
+  let idempotency = null;
+  const idemKey = req.headers['idempotency-key'];
+  const idemRedis =
+    idemKey && deps.channelRedis && deps.channelRedis.connected && deps.channelRedis.client
+      ? deps.channelRedis.client : null;
+  if (idemRedis) {
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      const sdp = req.body;
+      if (typeof sdp === 'string' && sdp.includes('v=0')) {
+        const bodyHash = hashBody(sdp);
+        const claim = await tryClaimIdempotency({
+          redis: idemRedis, scope: 'whep', arn, key: idemKey, bodyHash,
+          ttlMs: IDEMPOTENCY_TTL_MS,
+        });
+        switch (claim.state) {
+          case 'replay':
+            req.log.info({ idemKey, arn }, 'WHEP idempotent replay — returning cached 201');
+            return writeReplay(res, claim.record);
+          case 'pending':
+            req.log.info({ idemKey, arn }, 'WHEP idempotent retry — first attempt in flight');
+            return res.status(425)
+              .set('Retry-After', '1')
+              .type('text/plain')
+              .send('request still in flight; retry shortly');
+          case 'conflict':
+            req.log.warn({ idemKey, arn }, 'WHEP idempotency-key conflict — body hash differs');
+            return res.status(409).type('text/plain').send('idempotency-key conflicts with prior request');
+          case 'claimed':
+            idempotency = { key: idemKey, scope: 'whep', arn, bodyHash };
+            break;
+          case 'skipped':
+          default:
+            break;
+        }
+      }
+    } catch (e) {
+      req.log.warn({ err: e && e.message }, 'WHEP idempotency check failed (continuing)');
+    }
   }
   let gateAcquired = false;
   if (deps.admissionGate) {
@@ -526,17 +579,39 @@ module.exports = (deps) => {
     if (entry) entry.etag = etag;
 
     req.log.info({ consumerCount: consumers.length }, 'WHEP response sent — 201');
+    const whepHeaders = {
+      'Content-Type': 'application/sdp',
+      'Location': `/api/channels/${encodeURIComponent(arn)}/whep/${tInfo.id}`,
+      'X-SFU-Node': process.env.NODE_ID || 'unknown',
+      'ETag': etag,
+    };
     res.status(201)
-      .set('Content-Type', 'application/sdp')
-      .set('Location', `/api/channels/${encodeURIComponent(arn)}/whep/${tInfo.id}`)
-      .set('X-SFU-Node', process.env.NODE_ID || 'unknown')
-      .set('ETag', etag)
+      .set('Content-Type', whepHeaders['Content-Type'])
+      .set('Location', whepHeaders['Location'])
+      .set('X-SFU-Node', whepHeaders['X-SFU-Node'])
+      .set('ETag', whepHeaders['ETag'])
       .send(answerSdp);
+    // hub#1242 — promote the pending claim to a completed cache entry. A
+    // retry arriving inside the TTL window replays this exact response —
+    // including the ETag so the ICE-restart PATCH stays addressable —
+    // without binding a second consumer transport.
+    if (idempotency) {
+      completeIdempotency({
+        redis: idemRedis,
+        scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key,
+        bodyHash: idempotency.bodyHash,
+        response: { status: 201, headers: whepHeaders, body: answerSdp },
+        ttlMs: IDEMPOTENCY_TTL_MS,
+      }).catch(() => {});
+    }
   } catch (err) {
     // Admission control: pod is at MAX_TRANSPORTS_PER_POD. Bounce the viewer
     // with 503 + Retry-After so the LB binds them to a less-saturated pod.
     if (err && err.code === 'POD_AT_CAPACITY') {
       req.log.warn({ err: err.message }, 'WHEP rejected — pod at capacity');
+      if (idempotency) {
+        releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
+      }
       return res.status(503)
         .set('Retry-After', '5')
         .type('application/json')
@@ -544,6 +619,11 @@ module.exports = (deps) => {
     }
     req.log.error({ err: err.message, stack: err.stack }, 'WHEP failed — 500');
     res.status(500).type('text/plain').send(err.message);
+    // hub#1242 — drop the pending marker so a legitimate retry isn't
+    // blocked by 425 for the full TTL after a transient failure.
+    if (idempotency) {
+      releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
+    }
   } finally {
     if (gateAcquired) deps.admissionGate.release();
   }

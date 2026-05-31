@@ -20,6 +20,14 @@ const clusterMetrics = require('../../observability/cluster-metrics');
 const { computeFanoutSnapshot } = require('../../observability/fanoutSnapshot');
 const { checkStreamQuota, checkViewerQuota } = require('../../middleware/quotaMiddleware');
 const { createWhipRateLimit, createWhepRateLimit } = require('../../middleware/rateLimit');
+const {
+  tryClaimIdempotency,
+  completeIdempotency,
+  releaseIdempotency,
+  writeReplay,
+  hashBody,
+  DEFAULT_TTL_MS: IDEMPOTENCY_TTL_MS,
+} = require('../../middleware/idempotency');
 const { createWithRetry } = require('./createRetry');
 
 // WHIP POST handler — inlined so admin-token bypass + producer auto-cleanup survive pod restarts
@@ -46,13 +54,66 @@ function makeWhipHandler(deps) {
     const whipStart = Date.now();
     let whipOutcome = 'fail';
     let gateAcquired = false;
+    let idempotency = null;
     // hub#1233 — fall back to module log if upstream middleware didn't run
     // (older test rigs mount the router without the app's traceContext).
     if (!req.log) req.log = log;
+    // hub#1242 — idempotency check BEFORE the admission gate so cache hits
+    // don't consume a gate slot. A retry from a network blip between
+    // `res.send(answerSdp)` and FE `setRemoteDescription()` arrives with the
+    // same `Idempotency-Key` and the same SDP body; we replay the cached 201
+    // without creating a second transport (the primary leak source under
+    // WiFi/4G handoff). Wrapped in try/catch separate from the main handler
+    // so a redis blip never 5xx's the WHIP path.
+    const idemKey = req.headers['idempotency-key'];
+    const idemRedis =
+      idemKey && deps.channelRedis && deps.channelRedis.connected && deps.channelRedis.client
+        ? deps.channelRedis.client : null;
+    if (idemRedis) {
+      try {
+        const arn = decodeURIComponent(req.params.arn);
+        const sdp = req.body;
+        if (typeof sdp === 'string' && sdp.includes('v=0')) {
+          const bodyHash = hashBody(sdp);
+          const claim = await tryClaimIdempotency({
+            redis: idemRedis, scope: 'whip', arn, key: idemKey, bodyHash,
+            ttlMs: IDEMPOTENCY_TTL_MS,
+          });
+          switch (claim.state) {
+            case 'replay':
+              req.log.info({ idemKey, arn }, 'WHIP idempotent replay — returning cached 201');
+              metrics.observeWhip('success', (Date.now() - whipStart) / 1000);
+              return writeReplay(res, claim.record);
+            case 'pending':
+              req.log.info({ idemKey, arn }, 'WHIP idempotent retry — first attempt in flight');
+              metrics.observeWhip('pending', (Date.now() - whipStart) / 1000);
+              return res.status(425)
+                .set('Retry-After', '1')
+                .type('text/plain')
+                .send('request still in flight; retry shortly');
+            case 'conflict':
+              req.log.warn({ idemKey, arn }, 'WHIP idempotency-key conflict — body hash differs');
+              metrics.observeWhip('conflict', (Date.now() - whipStart) / 1000);
+              return res.status(409).type('text/plain').send('idempotency-key conflicts with prior request');
+            case 'claimed':
+              idempotency = { key: idemKey, scope: 'whip', arn, bodyHash };
+              break;
+            case 'skipped':
+            default:
+              break;
+          }
+        }
+      } catch (e) {
+        req.log.warn({ err: e && e.message }, 'WHIP idempotency check failed (continuing)');
+      }
+    }
     if (deps.admissionGate) {
       if (!deps.admissionGate.acquire()) {
         clusterMetrics.incAdmissionGateRejected();
         metrics.observeWhip('rejected', 0);
+        if (idempotency) {
+          releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
+        }
         return res.status(503)
           .set('Retry-After', '1')
           .type('application/json')
@@ -293,15 +354,41 @@ function makeWhipHandler(deps) {
         metrics.setFanoutCounts(arn, snap.expected, snap.actual);
       } catch (_) {}
       const answerSdp = buildAnswer({ transport: tInfo, producers, parsedOffer: parsed });
+      const whipHeaders = {
+        'Content-Type': 'application/sdp',
+        'Location': `/api/channels/${encodeURIComponent(arn)}/whip/${tInfo.id}`,
+        'X-SFU-Node': process.env.NODE_ID || 'unknown',
+      };
       res.status(201)
-        .set('Content-Type', 'application/sdp')
-        .set('Location', `/api/channels/${encodeURIComponent(arn)}/whip/${tInfo.id}`)
-        .set('X-SFU-Node', process.env.NODE_ID || 'unknown')
+        .set('Content-Type', whipHeaders['Content-Type'])
+        .set('Location', whipHeaders['Location'])
+        .set('X-SFU-Node', whipHeaders['X-SFU-Node'])
         .send(answerSdp);
       whipOutcome = 'success';
+      // hub#1242 — promote the pending claim to a completed cache entry so
+      // any in-flight retry (or one arriving within the TTL window) replays
+      // this exact response without touching mediasoup state. Fire-and-forget;
+      // a redis blip here just means the next retry creates a fresh transport.
+      if (idempotency) {
+        completeIdempotency({
+          redis: idemRedis,
+          scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key,
+          bodyHash: idempotency.bodyHash,
+          response: { status: 201, headers: whipHeaders, body: answerSdp },
+          ttlMs: IDEMPOTENCY_TTL_MS,
+        }).catch(() => {});
+      }
     } catch (err) {
       req.log.error({ err: err.message, stack: err.stack }, 'WHIP failed');
       res.status(500).type('text/plain').send(err.message);
+      // hub#1242 — drop the pending marker so a legitimate retry isn't
+      // blocked by a 425 for the full TTL after a transient failure.
+      if (idempotency) {
+        releaseIdempotency({
+          redis: idemRedis,
+          scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key,
+        }).catch(() => {});
+      }
     } finally {
       if (gateAcquired) deps.admissionGate.release();
       metrics.observeWhip(whipOutcome, (Date.now() - whipStart) / 1000);
@@ -1184,3 +1271,7 @@ module.exports = (deps) => {
 
   return r;
 };
+
+// Exported for integration tests that exercise the WHIP handler without
+// constructing the full express router (auth + rate-limit + quota stack).
+module.exports.makeWhipHandler = makeWhipHandler;

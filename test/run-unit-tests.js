@@ -130,6 +130,8 @@ const UNIT_TESTS = [
   'web-broadcast-reconnect.test.js',
   'webhook-dispatcher.test.js',
   'whep.test.js',
+  'whip-whep-idempotency.test.js',
+  'idempotency-middleware.test.js',
   'event-declarations.test.js',
   'loop-parser.test.js',
   'loop-escalator.test.js',
