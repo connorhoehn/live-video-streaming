@@ -28,7 +28,7 @@ const StreamHealthMonitor = require('./services/streamHealthMonitor');
 const AccountLimitsService = require('./services/accountLimits');
 const QuotaEnforcer = require('./services/quotaEnforcer');
 const ClusterEventStream = require('./services/clusterEventStream');
-const { AdmissionGate, RebalancePolicy } = require('distributed-core');
+const { AdmissionGate, RebalanceManager } = require('distributed-core');
 const PeerLoadGossip = require('./cluster/peerLoad');
 const { defaultLoadSampler } = require('./cluster/peerLoad');
 
@@ -773,7 +773,7 @@ class Application {
       qoeCollector: this.dependencies.qoeCollector,
     }));
 
-    // ── RebalancePolicy (TD-20 phase 3) ─────────────────────────────────────
+    // ── RebalanceManager (TD-20 phase 3) ────────────────────────────────────
     // Periodic rebalancer: walks locally-owned channels every 30s; if this
     // pod's egressBps is >30% above the cluster mean (and P95 over a 60s
     // window agrees), transfers ownership of the worst channels to the
@@ -786,6 +786,12 @@ class Application {
     // maxTransfersPerSecond=2 because SFU transfers tear down the producer
     // on the source pod and re-pipe it from the new owner — expensive
     // compared to a pure-coordinator transfer.
+    //
+    // distributed-core 0.39.0 moved the public surface from RebalancePolicy
+    // to RebalanceManager: the manager wraps the underlying RebalancePolicy,
+    // drives the periodic timer at the manager level (autoRebalanceIntervalMs),
+    // and re-emits the policy's rebalance:* events unchanged so this site's
+    // listeners keep working untouched.
     if (clusterAdapter.router && clusterAdapter.placement) {
       const rebalanceIntervalMs = parseInt(process.env.REBALANCE_INTERVAL_MS, 10) || 30000;
       const rebalanceThreshold = (() => {
@@ -793,28 +799,33 @@ class Application {
         return Number.isFinite(raw) && raw > 0 ? raw : 0.30;
       })();
       const rebalanceMaxTps = parseInt(process.env.REBALANCE_MAX_TRANSFERS_PER_SECOND, 10) || 2;
-      this.dependencies.rebalancePolicy = new RebalancePolicy(clusterAdapter.router, {
-        strategy: clusterAdapter.placement,
-        trigger: 'periodic',
-        periodicIntervalMs: rebalanceIntervalMs,
-        jitterMs: 2000,
-        maxTransfersPerSecond: rebalanceMaxTps,
-        thresholdAboveMean: rebalanceThreshold,
-        peerLoadProvider: this.dependencies.peerLoadGossip.peerLoadProvider.bind(this.dependencies.peerLoadGossip),
-      });
+      this.dependencies.rebalanceManager = new RebalanceManager(
+        clusterAdapter.router,
+        clusterAdapter.cluster,
+        {
+          autoRebalanceIntervalMs: rebalanceIntervalMs,
+          rebalancePolicy: {
+            strategy: clusterAdapter.placement,
+            jitterMs: 2000,
+            maxTransfersPerSecond: rebalanceMaxTps,
+            thresholdAboveMean: rebalanceThreshold,
+            peerLoadProvider: this.dependencies.peerLoadGossip.peerLoadProvider.bind(this.dependencies.peerLoadGossip),
+          },
+        },
+      );
       // Surface rebalance decisions in the logs so operators can see the
       // policy doing its job (or not). Emit at info level — these fire
       // every 30s and the pass-evaluated event is the heartbeat.
-      const rp = this.dependencies.rebalancePolicy;
-      rp.on('rebalance:evaluated', (e) => {
+      const rm = this.dependencies.rebalanceManager;
+      rm.on('rebalance:evaluated', (e) => {
         // Suppress pass-complete heartbeat on single-node clusters — it's noise.
         if ((this.dependencies.metricsManager._clusterSize || 1) <= 1) return;
         log.info({ ...e }, 'rebalance pass complete');
       });
-      rp.on('rebalance:transferred', (e) => {
+      rm.on('rebalance:transferred', (e) => {
         log.info({ ...e }, 'channel ownership transferred for load-balancing');
       });
-      rp.on('rebalance:skipped', (e) => {
+      rm.on('rebalance:skipped', (e) => {
         // Suppress skipped events entirely on single-node clusters — no peers
         // means peer-load-unavailable fires every pass and is pure noise.
         if ((this.dependencies.metricsManager._clusterSize || 1) <= 1) return;
@@ -827,18 +838,17 @@ class Application {
           log.info({ ...e }, 'rebalance skipped');
         }
       });
-      rp.on('rebalance:failed', (e) => {
+      rm.on('rebalance:failed', (e) => {
         log.warn({ ...e }, 'rebalance transfer failed');
       });
-      rp.start();
+      await rm.start();
       log.info({
-        trigger: 'periodic',
         intervalMs: rebalanceIntervalMs,
         thresholdAboveMean: rebalanceThreshold,
         maxTransfersPerSecond: rebalanceMaxTps,
-      }, 'RebalancePolicy started');
+      }, 'RebalanceManager started');
     } else {
-      log.info('RebalancePolicy NOT started (router or placement strategy missing)');
+      log.info('RebalanceManager NOT started (router or placement strategy missing)');
     }
 
     // Re-wire meshPipeManager with coordination now that it's available
@@ -1157,9 +1167,9 @@ class Application {
     // Stop the rebalancer + peer-load gossip BEFORE the cluster shuts down,
     // so we don't issue transfers against a dying router or write a final
     // load sample that lingers in Redis after we're gone.
-    if (this.dependencies.rebalancePolicy) {
-      try { this.dependencies.rebalancePolicy.stop(); } catch (err) {
-        log.warn({ err: err.message }, 'rebalancePolicy.stop failed');
+    if (this.dependencies.rebalanceManager) {
+      try { await this.dependencies.rebalanceManager.stop(); } catch (err) {
+        log.warn({ err: err.message }, 'rebalanceManager.stop failed');
       }
     }
     if (this.dependencies.peerLoadGossip) {
