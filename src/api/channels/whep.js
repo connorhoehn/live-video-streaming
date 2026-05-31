@@ -95,11 +95,15 @@ module.exports = (deps) => {
     ? bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'subscriber' })
     : (req, res, next) => next();
   return [auth, async (req, res) => {
+  // hub#1233 — module-log fallback for tests that bypass the app's
+  // traceContext mount. Once we have arn / transportId / participantId
+  // we re-child req.log so every downstream record carries them.
+  if (!req.log) req.log = log;
   // Drain guard: don't bind new viewers to a pod that's about to exit —
   // the WHEP session would die seconds later. 503 + Retry-After bumps the
   // client to whichever pod replaces this one in the StatefulSet.
   if (lifecycle.isDraining()) {
-    log.warn('WHEP request rejected — pod draining');
+    req.log.warn('WHEP request rejected — pod draining');
     return res.status(503)
       .set('Retry-After', '5')
       .type('application/json')
@@ -109,7 +113,7 @@ module.exports = (deps) => {
   if (deps.admissionGate) {
     if (!deps.admissionGate.acquire()) {
       clusterMetrics.incAdmissionGateRejected();
-      log.warn('WHEP rejected — admission gate saturated');
+      req.log.warn('WHEP rejected — admission gate saturated');
       return res.status(503)
         .set('Retry-After', '1')
         .type('application/json')
@@ -120,10 +124,11 @@ module.exports = (deps) => {
   try {
     const arn = decodeURIComponent(req.params.arn);
     const clientIp = req.headers['x-forwarded-for'] || req.socket?.remoteAddress;
-    log.info({ arn, clientIp }, 'WHEP request received');
+    req.log = req.log.child({ arn });
+    req.log.info({ clientIp }, 'WHEP request received');
     const ch = await deps.channelStore.get(arn);
     if (!ch) {
-      log.warn({ arn }, 'WHEP channel not found');
+      req.log.warn('WHEP channel not found');
       return res.status(404).type('text/plain').send('channel not found');
     }
 
@@ -138,7 +143,7 @@ module.exports = (deps) => {
     if (deps.clusterAdapter && !req.headers['x-sfu-proxied'] && !directMode) {
       const entity = deps.clusterAdapter.roomScope.getEntity(arn);
       if (entity && !deps.clusterAdapter.roomScope.isLocal(arn)) {
-        log.info({ arn, ownerNodeId: entity.ownerNodeId }, 'WHEP proxying to owner');
+        req.log.info({ ownerNodeId: entity.ownerNodeId }, 'WHEP proxying to owner');
         return proxySignalingRequest(req, res, {
           coordination: deps.coordination,
           targetNodeId: entity.ownerNodeId,
@@ -149,7 +154,7 @@ module.exports = (deps) => {
 
     const sdp = req.body;
     if (typeof sdp !== 'string' || !sdp.includes('v=0')) {
-      log.warn({ arn }, 'WHEP invalid SDP body');
+      req.log.warn('WHEP invalid SDP body');
       return res.status(415).type('text/plain').send('expected application/sdp body');
     }
 
@@ -179,9 +184,15 @@ module.exports = (deps) => {
     const tInfo = await deps.transportManager.createConsumerTransport({
       roomId: arn, participantId
     });
-    log.info({ arn, transportId: tInfo.id, participantId, targetParticipantId }, 'WHEP transport created');
+    // hub#1233 — fold transportId / sessionId / participantId into every
+    // subsequent log on this request so on-call can `jq` a single set of
+    // fields to follow the session through DTLS / consume / cleanup. The
+    // session and transport ids are the same value on the WHEP path;
+    // emitted as both names so the field reads the same across WHIP/WHEP.
+    req.log = req.log.child({ transportId: tInfo.id, sessionId: tInfo.id, participantId });
+    req.log.info({ targetParticipantId }, 'WHEP transport created');
     await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
-    log.info({ arn, transportId: tInfo.id }, 'WHEP DTLS connect success');
+    req.log.info('WHEP DTLS connect success');
 
     // For each m-line in the offer, find a matching producer and consume.
     const consumers = [];
@@ -193,8 +204,8 @@ module.exports = (deps) => {
     if (room) {
       const roomMembers = [];
       for (const pid of room.participants.keys()) roomMembers.push(pid);
-      log.debug({
-        arn, requesterPid: participantId, targetParticipantId,
+      req.log.debug({
+        requesterPid: participantId, targetParticipantId,
         excludeParticipantId, roomMembers,
       }, 'WHEP request — room snapshot');
     }
@@ -216,19 +227,19 @@ module.exports = (deps) => {
           }
           producerKindsSeen = [...kinds];
         }
-        log.warn({
-          arn, kind: m.type, targetParticipantId, excludeParticipantId,
+        req.log.warn({
+          kind: m.type, targetParticipantId, excludeParticipantId,
           roomParticipantCount, producerKindsSeen, excludedSelfWhenSet,
         }, 'WHEP producer lookup — none available');
         producerSurrogates.push(null);
         continue;
       }
       const { producerId, participantId: producerPid } = found;
-      log.info({ arn, transportId: tInfo.id, producerId, producerPid, kind: m.type, roomParticipantCount }, 'WHEP producer found');
+      req.log.info({ producerId, producerPid, kind: m.type, roomParticipantCount }, 'WHEP producer found');
       if (!deps.transportManager.canConsume(tInfo.id, {
         producerId, rtpCapabilities: deps.router.rtpCapabilities
       })) {
-        log.warn({ arn, transportId: tInfo.id, producerId, kind: m.type }, 'WHEP canConsume returned false');
+        req.log.warn({ producerId, kind: m.type }, 'WHEP canConsume returned false');
         producerSurrogates.push(null);
         continue;
       }
@@ -237,7 +248,7 @@ module.exports = (deps) => {
         rtpCapabilities: deps.router.rtpCapabilities,
         paused: false
       });
-      log.info({ arn, transportId: tInfo.id, consumerId: c.consumer.id, producerId, kind: m.type }, 'WHEP consumer created');
+      req.log.info({ consumerId: c.consumer.id, producerId, kind: m.type }, 'WHEP consumer created');
       consumers.push(c.consumer);
       // Use the offer's mid so Chrome maps RTP to the correct transceiver.
       // mediasoup's consumer.rtpParameters.mid is an internal value that won't
@@ -258,7 +269,7 @@ module.exports = (deps) => {
     }
 
     if (consumers.length === 0) {
-      log.warn({ arn, transportId: tInfo.id }, 'WHEP no producers available — returning 409');
+      req.log.warn('WHEP no producers available — returning 409');
       return res.status(409).type('text/plain').send('no producers available in channel');
     }
 
@@ -292,12 +303,12 @@ module.exports = (deps) => {
       if (tInfo._cleanedUp) return;
       tInfo._cleanedUp = true;
       const consumerIds = consumers.map(c => c.id);
-      log.info({ arn, transportId: tInfo.id, consumerIds, consumerCount: consumers.length }, 'WHEP session cleanup triggered — closing consumers');
+      req.log.info({ consumerIds, consumerCount: consumers.length }, 'WHEP session cleanup triggered — closing consumers');
       for (const c of consumers) {
         try { c.close(); } catch (_) {}
       }
       if (deps.quotaEnforcer && tInfo._viewerIncremented) {
-        log.info({ arn, transportId: tInfo.id }, 'WHEP decrementing viewer count');
+        req.log.info('WHEP decrementing viewer count');
         deps.quotaEnforcer.decrementViewers(arn).catch(() => {});
       }
       if (deps.transportManager) {
@@ -338,8 +349,8 @@ module.exports = (deps) => {
             // Cap-bound rejection. cleanupSession is already wired, but
             // `_viewerIncremented` is still false so it won't issue a
             // spurious decrement when we close the transport on the way out.
-            log.info({
-              arn, transportId: tInfo.id, account: req.quotaAccount,
+            req.log.info({
+              account: req.quotaAccount,
               current: admission.current, limit: admission.limit
             }, 'WHEP rejected — viewer limit exceeded');
             cleanupSession();
@@ -352,13 +363,13 @@ module.exports = (deps) => {
           if (admission.error) {
             // Fail-open admit on Redis blip — operators can correlate with
             // Redis health metrics via the structured log.
-            log.warn({ arn, transportId: tInfo.id, err: admission.error }, 'WHEP viewer admission failed-open (Redis blip)');
+            req.log.warn({ err: admission.error }, 'WHEP viewer admission failed-open (Redis blip)');
           }
         } catch (err) {
           // Defensive — tryIncrementViewers already catches internally and
           // returns fail-open, but if a future refactor makes it throw we
           // preserve the prior fail-open behavior here too.
-          log.warn({ arn, transportId: tInfo.id, err: err && err.message }, 'WHEP viewer increment threw (continuing)');
+          req.log.warn({ err: err && err.message }, 'WHEP viewer increment threw (continuing)');
         }
       } else {
         // limit === 0 means unlimited (no env cap + no override). We still
@@ -368,7 +379,7 @@ module.exports = (deps) => {
           await deps.quotaEnforcer.incrementViewers(arn);
           tInfo._viewerIncremented = true;
         } catch (err) {
-          log.warn({ arn, transportId: tInfo.id, err: err && err.message }, 'WHEP viewer increment failed (continuing)');
+          req.log.warn({ err: err && err.message }, 'WHEP viewer increment failed (continuing)');
         }
       }
     } else if (deps.quotaEnforcer) {
@@ -377,7 +388,7 @@ module.exports = (deps) => {
         await deps.quotaEnforcer.incrementViewers(arn);
         tInfo._viewerIncremented = true;
       } catch (err) {
-        log.warn({ arn, transportId: tInfo.id, err: err && err.message }, 'WHEP viewer increment failed (continuing)');
+        req.log.warn({ err: err && err.message }, 'WHEP viewer increment failed (continuing)');
       }
     }
 
@@ -390,14 +401,14 @@ module.exports = (deps) => {
     if (tInfo.transport && tInfo.transport.observer) {
       tInfo.transport.observer.on('dtlsstatechange', (state) => {
         if (state === 'closed' || state === 'failed') {
-          log.info({ arn, transportId: tInfo.id, dtlsState: state }, 'WHEP transport closed/failed');
+          req.log.info({ dtlsState: state }, 'WHEP transport closed/failed');
           cleanupSession();
           return;
         }
         if (state === 'connected') {
           const videoConsumers = consumers.filter(c => c.kind === 'video');
           if (videoConsumers.length) {
-            log.info({ arn, transportId: tInfo.id, videoConsumerCount: videoConsumers.length }, 'WHEP dtls=connected — firing PLI');
+            req.log.info({ videoConsumerCount: videoConsumers.length }, 'WHEP dtls=connected — firing PLI');
             for (const c of videoConsumers) {
               try { c.requestKeyFrame(); } catch (_) {}
             }
@@ -409,7 +420,7 @@ module.exports = (deps) => {
     // Watchdog: cleanup if transport stuck in 'connecting' for >60s (hub#1033)
     const watchdogTimer = setTimeout(() => {
       if (tInfo.transport && tInfo.transport.dtlsState === 'connecting') {
-        log.warn({ arn, transportId: tInfo.id }, 'WHEP transport stuck in connecting state, cleaning up');
+        req.log.warn('WHEP transport stuck in connecting state, cleaning up');
         try { tInfo.transport.close(); } catch (_) {}
         cleanupSession();
       }
@@ -434,7 +445,7 @@ module.exports = (deps) => {
     // PLIs to ensure the decoder starts.
     const videoConsumers = consumers.filter(c => c.kind === 'video');
     if (videoConsumers.length) {
-      log.info({ arn, transportId: tInfo.id, videoConsumerCount: videoConsumers.length }, 'WHEP scheduling keyframe requests');
+      req.log.info({ videoConsumerCount: videoConsumers.length }, 'WHEP scheduling keyframe requests');
       const requestKeyFrames = () => {
         for (const c of videoConsumers) {
           try { c.requestKeyFrame(); } catch (_) {}
@@ -452,7 +463,7 @@ module.exports = (deps) => {
     const entry = deps.transportManager.transports.get(tInfo.id);
     if (entry) entry.etag = etag;
 
-    log.info({ arn, transportId: tInfo.id, consumerCount: consumers.length }, 'WHEP response sent — 201');
+    req.log.info({ consumerCount: consumers.length }, 'WHEP response sent — 201');
     res.status(201)
       .set('Content-Type', 'application/sdp')
       .set('Location', `/api/channels/${encodeURIComponent(arn)}/whep/${tInfo.id}`)
@@ -463,13 +474,13 @@ module.exports = (deps) => {
     // Admission control: pod is at MAX_TRANSPORTS_PER_POD. Bounce the viewer
     // with 503 + Retry-After so the LB binds them to a less-saturated pod.
     if (err && err.code === 'POD_AT_CAPACITY') {
-      log.warn({ err: err.message }, 'WHEP rejected — pod at capacity');
+      req.log.warn({ err: err.message }, 'WHEP rejected — pod at capacity');
       return res.status(503)
         .set('Retry-After', '5')
         .type('application/json')
         .send(JSON.stringify({ error: 'pod at capacity', retryAfter: 5 }));
     }
-    log.error({ err: err.message, stack: err.stack }, 'WHEP failed — 500');
+    req.log.error({ err: err.message, stack: err.stack }, 'WHEP failed — 500');
     res.status(500).type('text/plain').send(err.message);
   } finally {
     if (gateAcquired) deps.admissionGate.release();

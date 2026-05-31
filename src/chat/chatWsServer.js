@@ -3,6 +3,7 @@ const url = require('url');
 const { WebSocketServer } = require('ws');
 const { verify, hasCapability, hasChatCapability } = require('../auth/participantTokens');
 const log = require('../log').child({ subsystem: 'chat-ws' });
+const { traceContextFromHeader } = require('../middleware/traceContext');
 
 const PATH_RE = /^\/api\/channels\/([^/]+)\/chat\/socket\/?$/;
 
@@ -40,8 +41,22 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50 }) {
       socket.destroy();
       return;
     }
+    // hub#1233 — bind a per-connection child logger at upgrade time so the
+    // traceparent / requestId arrive with the very first connect log line,
+    // not after the first chat frame. WSG injects `traceparent` on its
+    // outbound upgrade headers; for direct callers we synthesize one.
+    const trace = traceContextFromHeader(
+      req.headers && req.headers.traceparent,
+      { baseLog: log, fields: { arn: parsed.arn } }
+    );
     wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, req, { arn: parsed.arn, payload });
+      wss.emit('connection', ws, req, {
+        arn: parsed.arn,
+        payload,
+        traceparent: trace.traceparent,
+        requestId: trace.requestId,
+        connLog: trace.log,
+      });
     });
   });
 
@@ -53,7 +68,11 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50 }) {
       capabilities: payload.capabilities || payload.Capabilities || []
     };
     chatHub.subscribe(arn, ws, userInfo);
-    log.info({ arn, userId: userInfo.userId }, 'connect');
+    // hub#1233 — fold userId into the connection log once identity is
+    // established so every chat record carries {traceparent, requestId,
+    // arn, userId} without re-passing fields on each call.
+    const connLog = (ctx.connLog || log.child({ arn })).child({ userId: userInfo.userId });
+    connLog.info('connect');
 
     // Send historical messages.
     try {
@@ -62,7 +81,7 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50 }) {
         if (ws.readyState === 1) ws.send(JSON.stringify(m));
       }
     } catch (e) {
-      log.warn({ arn, err: e.message }, 'history send failed');
+      connLog.warn({ err: e.message }, 'history send failed');
     }
 
     ws.on('message', async (raw) => {
@@ -97,9 +116,9 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50 }) {
 
     ws.on('close', () => {
       chatHub.unsubscribe(arn, ws);
-      log.info({ arn, userId: userInfo.userId }, 'disconnect');
+      connLog.info('disconnect');
     });
-    ws.on('error', (e) => log.error({ arn, err: e.message }, 'ws error'));
+    ws.on('error', (e) => connLog.error({ err: e.message }, 'ws error'));
   });
 
   return wss;

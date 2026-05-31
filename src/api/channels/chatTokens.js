@@ -25,6 +25,8 @@ const { signChat, CHAT_CAPABILITIES } = require('../../auth/participantTokens');
 const { isAuthorized } = require('../../auth/adminAuth');
 
 const post = (deps) => async (req, res) => {
+  // hub#1233 — module-log fallback for tests that bypass app middleware.
+  if (!req.log) req.log = log;
   try {
     if (!process.env.ADMIN_TOKEN) {
       return res.status(500).json({ error: 'server misconfigured: ADMIN_TOKEN unset' });
@@ -33,6 +35,7 @@ const post = (deps) => async (req, res) => {
       return res.status(401).type('text/plain').send('unauthorized');
     }
     const arn = decodeURIComponent(req.params.arn);
+    req.log = req.log.child({ arn });
     const ch = await deps.channelStore.get(arn);
     if (!ch) return res.status(404).type('text/plain').send('channel not found');
 
@@ -73,7 +76,7 @@ const post = (deps) => async (req, res) => {
       tokenExpirationTime: exp,
     });
   } catch (err) {
-    log.error({ err: err.message }, 'chat-tokens post failed');
+    req.log.error({ err: err.message }, 'chat-tokens post failed');
     res.status(500).json({ error: err.message });
   }
 };

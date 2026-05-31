@@ -45,6 +45,9 @@ function makeWhipHandler(deps) {
     const whipStart = Date.now();
     let whipOutcome = 'fail';
     let gateAcquired = false;
+    // hub#1233 — fall back to module log if upstream middleware didn't run
+    // (older test rigs mount the router without the app's traceContext).
+    if (!req.log) req.log = log;
     if (deps.admissionGate) {
       if (!deps.admissionGate.acquire()) {
         clusterMetrics.incAdmissionGateRejected();
@@ -69,6 +72,7 @@ function makeWhipHandler(deps) {
       // and listener-attach previously leaked the counter (DTLS handshake
       // failed → no listener wired → 429 forever until pod restart).
       const quotaAccount = req.quotaAccount || 'default';
+      req.log = req.log.child({ arn, account: quotaAccount });
       // Phase 3: claim ownership BEFORE parsing/creating transport so any
       // concurrent request on another pod resolves the redirect target.
       // Prefer the coordination façade when wired; fall back to direct
@@ -102,6 +106,11 @@ function makeWhipHandler(deps) {
       await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
       const sessionId = tInfo.id;
       const sessionStart = Date.now();
+      // hub#1233 — once transportId/sessionId/participantId are known, fold
+      // them into every subsequent log on this request. Captured req.log is
+      // referenced by the producer/transport observer closures below so
+      // even post-response teardown logs carry the same correlation set.
+      req.log = req.log.child({ transportId: tInfo.id, sessionId, participantId });
       if (deps.webhookDispatcher) {
         deps.webhookDispatcher.emit(arn, 'session.created', { sessionId, participantId }).catch(() => {});
       }
@@ -119,7 +128,7 @@ function makeWhipHandler(deps) {
           await deps.quotaEnforcer.incrementStreams(quotaAccount);
           quotaIncremented = true;
         } catch (err) {
-          log.warn({ arn, account: quotaAccount, err: err && err.message }, 'WHIP stream increment failed (continuing)');
+          req.log.warn({ err: err && err.message }, 'WHIP stream increment failed (continuing)');
         }
       }
       if (tInfo.transport && tInfo.transport.observer) {
@@ -139,7 +148,7 @@ function makeWhipHandler(deps) {
           if (quotaIncremented && deps.quotaEnforcer && !tInfo._quotaDecremented) {
             tInfo._quotaDecremented = true;
             deps.quotaEnforcer.decrementStreams(quotaAccount).catch((e) => {
-              log.warn({ err: e && e.message, arn, account: quotaAccount }, 'WHIP auto-decrement failed');
+              req.log.warn({ err: e && e.message }, 'WHIP auto-decrement failed');
             });
           }
           // W6 — release channel ownership when this transport's producers
@@ -175,7 +184,7 @@ function makeWhipHandler(deps) {
         }
         if (deps.meshPipeManager) {
           deps.meshPipeManager.fanOutProducer({ producer: live, roomId: arn, participantId })
-            .catch(err => log.error({ err: err.message }, 'WHIP fan-out failed'));
+            .catch(err => req.log.error({ err: err.message, producerId: p.id, kind: plan.kind }, 'WHIP fan-out failed'));
         }
         if (deps.streamEventsHub) {
           deps.streamEventsHub.emit(arn, 'producer.added', { producerId: p.id, kind: plan.kind, participantId, isPiped: false });
@@ -187,7 +196,7 @@ function makeWhipHandler(deps) {
         }
         if (deps.thumbnailManager && plan.kind === 'video') {
           deps.thumbnailManager.ensureChannel(arn)
-            .catch(err => { if (err && err.code !== 'NO_PRODUCERS') log.error({ err: err.message }, 'WHIP thumbnail start failed'); });
+            .catch(err => { if (err && err.code !== 'NO_PRODUCERS') req.log.error({ err: err.message }, 'WHIP thumbnail start failed'); });
         }
         // K11: register intent with hlsMuxer so the tick loop starts the
         // session as soon as DTLS connects. Calling ensureChannel() inline
@@ -214,7 +223,7 @@ function makeWhipHandler(deps) {
       if (deps.recordingManager) {
         deps.recordingManager.requestChannel(arn);
         deps.recordingManager.startRecording(arn)
-          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') log.error({ err: err.message }, 'WHIP recording start failed'); });
+          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') req.log.error({ err: err.message }, 'WHIP recording start failed'); });
       }
       const answerSdp = buildAnswer({ transport: tInfo, producers, parsedOffer: parsed });
       res.status(201)
@@ -224,7 +233,7 @@ function makeWhipHandler(deps) {
         .send(answerSdp);
       whipOutcome = 'success';
     } catch (err) {
-      log.error({ err: err.message }, 'WHIP failed');
+      req.log.error({ err: err.message, stack: err.stack }, 'WHIP failed');
       res.status(500).type('text/plain').send(err.message);
     } finally {
       if (gateAcquired) deps.admissionGate.release();
@@ -393,7 +402,7 @@ module.exports = (deps) => {
       if (deps._clusterAdapter && typeof deps._clusterAdapter.getAliveNodes === 'function') {
         const aliveIds = deps._clusterAdapter.getAliveNodes().map((n) => n.id || n.nodeId);
         if (!aliveIds.includes(owner.nodeId)) {
-          log.info(
+          (req.log || log).info(
             { arn, deadOwner: owner.nodeId },
             'redirect-skipped — owner not in alive-set, falling through to local handler'
           );
@@ -407,7 +416,7 @@ module.exports = (deps) => {
       res.setHeader('X-Sfu-Owner', owner.nodeId);
       return res.status(307).type('text/plain').send(`owner is ${owner.nodeId}`);
     } catch (err) {
-      log.warn({ err: err.message }, 'redirect middleware failed');
+      (req.log || log).warn({ err: err.message }, 'redirect middleware failed');
       return next();
     }
   });
@@ -416,9 +425,11 @@ module.exports = (deps) => {
   r.post('/:arn/whip', whipRateLimit, express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), checkStreamQuota(deps), makeWhipHandler(deps));
   // WHIP teardown — close transport + remove participant so tick loop stops recording.
   r.delete('/:arn/whip/:transportId', async (req, res) => {
+    if (!req.log) req.log = log;
     try {
       const arn = decodeURIComponent(req.params.arn);
       const { transportId } = req.params;
+      req.log = req.log.child({ arn, transportId });
       const { transportManager, roomManager } = deps;
       const entry = transportManager.transports.get(transportId);
       if (!entry) return res.status(404).type('text/plain').send('transport not found');
@@ -458,10 +469,10 @@ module.exports = (deps) => {
         await deps.quotaEnforcer.decrementStreams(acct);
       }
 
-      log.info({ arn, transportId, participantId }, 'WHIP DELETE');
+      req.log.info({ participantId }, 'WHIP DELETE');
       res.status(200).end();
     } catch (err) {
-      log.error({ err: err.message }, 'WHIP DELETE failed');
+      req.log.error({ err: err.message }, 'WHIP DELETE failed');
       res.status(500).type('text/plain').send(err.message);
     }
   });
@@ -485,9 +496,11 @@ module.exports = (deps) => {
   // Idempotent: a second call after a successful reap returns 404 (NOT 500).
   r.delete('/:arn/participants/:participantId', async (req, res) => {
     let outcome = 'error';
+    if (!req.log) req.log = log;
     try {
       const arn = decodeURIComponent(req.params.arn);
       const participantId = decodeURIComponent(req.params.participantId);
+      req.log = req.log.child({ arn, participantId });
       if (!(req.headers.authorization || '').match(/^Bearer\s+/)) {
         return res.status(401).json({ error: 'missing bearer token' });
       }
@@ -541,10 +554,10 @@ module.exports = (deps) => {
       }
 
       outcome = 'reaped';
-      log.info({ arn, participantId, reaped }, 'participant reap');
+      req.log.info({ reaped }, 'participant reap');
       return res.status(204).end();
     } catch (err) {
-      log.error({ err: err.message, arn: req.params.arn, participantId: req.params.participantId },
+      req.log.error({ err: err.message, arn: req.params.arn, participantId: req.params.participantId },
         'participant reap failed');
       // Don't echo internal err.message; mirrors WHEP DELETE.
       return res.status(500).json({ error: 'internal error' });
@@ -587,9 +600,11 @@ module.exports = (deps) => {
     playbackAuthMiddleware(deps),
     whepPatchAuth,
     async (req, res) => {
+    if (!req.log) req.log = log;
     try {
       const arn = decodeURIComponent(req.params.arn);
       const { transportId } = req.params;
+      req.log = req.log.child({ arn, transportId });
       const { transportManager } = deps;
       const entry = transportManager.transports.get(transportId);
       if (!entry) return res.status(404).type('text/plain').send('transport not found');
@@ -607,10 +622,10 @@ module.exports = (deps) => {
           deps.quotaEnforcer.decrementViewers(arn).catch(() => { /* best effort */ });
         }
       }
-      log.info({ arn, transportId }, 'WHEP DELETE');
+      req.log.info({}, 'WHEP DELETE');
       res.status(204).end();
     } catch (err) {
-      log.error({ err: err.message, transportId: req.params.transportId }, 'WHEP DELETE failed');
+      req.log.error({ err: err.message, transportId: req.params.transportId }, 'WHEP DELETE failed');
       res.status(500).type('text/plain').send('internal error');
     }
   });
@@ -647,9 +662,11 @@ module.exports = (deps) => {
   // DVR / time-shifted playback (Phase F6) — synthesize HLS m3u8 from past
   // recordings overlapping [from, to]. Defaults: from = now-1h, to = now.
   r.get('/:arn/dvr/playlist.m3u8', async (req, res) => {
+    if (!req.log) req.log = log;
     dvrCors(res);
     try {
       const arn = decodeURIComponent(req.params.arn);
+      req.log = req.log.child({ arn });
       const ch = await channelStore.get(arn);
       if (!ch) return res.status(404).type('text/plain').send('channel not found');
       const now = new Date();
@@ -674,16 +691,18 @@ module.exports = (deps) => {
       res.setHeader('Cache-Control', 'no-cache');
       res.send(result.body);
     } catch (e) {
-      log.error({ err: e.message }, 'DVR playlist failed');
+      req.log.error({ err: e.message }, 'DVR playlist failed');
       res.status(500).type('text/plain').send(e.message);
     }
   });
 
   // DVR segment by index — re-synthesizes (cheap) to map idx -> path, then streams.
   r.get('/:arn/dvr/segments/:idx', async (req, res) => {
+    if (!req.log) req.log = log;
     dvrCors(res);
     try {
       const arn = decodeURIComponent(req.params.arn);
+      req.log = req.log.child({ arn, segmentIdx: req.params.idx });
       const idx = parseInt(req.params.idx, 10);
       if (!Number.isInteger(idx) || idx < 0) {
         return res.status(400).type('text/plain').send('bad segment index');
@@ -707,7 +726,7 @@ module.exports = (deps) => {
       const ctype = ext === '.m4s' || ext === '.mp4' ? 'video/mp4' : 'application/octet-stream';
       serveFileRange(req, res, seg.path, ctype);
     } catch (e) {
-      log.error({ err: e.message }, 'DVR segment failed');
+      req.log.error({ err: e.message }, 'DVR segment failed');
       res.status(500).type('text/plain').send(e.message);
     }
   });
@@ -752,8 +771,10 @@ module.exports = (deps) => {
 
   // GET /:arn/thumbnail.jpg — stream the most recent JPEG. Auto-starts pipeline.
   r.get('/:arn/thumbnail.jpg', async (req, res) => {
+    if (!req.log) req.log = log;
     try {
       const arn = decodeURIComponent(req.params.arn);
+      req.log = req.log.child({ arn });
       const ch = await channelStore.get(arn);
       if (!ch) return res.status(404).type('text/plain').send('channel not found');
       if (!thumbnailManager) return res.status(503).type('text/plain').send('thumbnails disabled');
@@ -779,7 +800,7 @@ module.exports = (deps) => {
       res.setHeader('Access-Control-Allow-Origin', '*');
       fs.createReadStream(p).pipe(res);
     } catch (e) {
-      log.error({ err: e.message }, 'thumbnail serve failed');
+      req.log.error({ err: e.message }, 'thumbnail serve failed');
       res.status(500).type('text/plain').send(e.message);
     }
   });
@@ -789,9 +810,11 @@ module.exports = (deps) => {
   // from the live thumbnail above. Served from disk for LocalBackend; for
   // S3/etc the recording row's thumbnailUrl points directly at the backend.
   r.get('/:arn/recordings/:recordingId/thumbnail.jpg', async (req, res) => {
+    if (!req.log) req.log = log;
     try {
       const arn = decodeURIComponent(req.params.arn);
       const recordingId = req.params.recordingId;
+      req.log = req.log.child({ arn, recordingId });
       const dir = recordingDir || (recordingManager && recordingManager.outputDir);
       if (!dir) return res.status(503).type('text/plain').send('recording-dir not configured');
       const arnSafe = arn.replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -802,7 +825,7 @@ module.exports = (deps) => {
       res.setHeader('Access-Control-Allow-Origin', '*');
       fs.createReadStream(p).pipe(res);
     } catch (e) {
-      log.error({ err: e.message }, 'recording thumbnail serve failed');
+      req.log.error({ err: e.message }, 'recording thumbnail serve failed');
       res.status(500).type('text/plain').send('internal error');
     }
   });
@@ -849,8 +872,10 @@ module.exports = (deps) => {
   // (no streamKey, no segment URLs), and the gateway FE polls this to
   // drive the in-call REC pill.
   r.get('/:arn/recording', async (req, res) => {
+    if (!req.log) req.log = log;
     try {
       const arn = decodeURIComponent(req.params.arn);
+      req.log = req.log.child({ arn });
       if (!recordingManager) {
         return res.status(200).json({ isRecording: false });
       }
@@ -868,7 +893,7 @@ module.exports = (deps) => {
         startedAt,
       });
     } catch (e) {
-      log.error({ err: e.message }, 'GET /:arn/recording failed');
+      req.log.error({ err: e.message }, 'GET /:arn/recording failed');
       return res.status(500).json({ error: e.message });
     }
   });

@@ -886,6 +886,15 @@ class Application {
     sfuApp.use(cors());
     sfuApp.use(express.json());
 
+    // hub#1233 — per-request traceparent + req.log child. Reads incoming
+    // W3C `traceparent` (websocket-gateway already injects on its outbound
+    // SFU calls), generates one when absent so direct curl tests still
+    // carry a correlation id. Must mount before `/api` so every WHIP,
+    // WHEP, chat-tokens, timed-metadata, clips, playlist handler sees
+    // `req.log` already bound.
+    const traceContext = require('./middleware/traceContext');
+    sfuApp.use(traceContext({ subsystem: 'api-channels' }));
+
     // Mount API routes. Expose the distributed-core Cluster facade as
     // `kernel` so cluster/snapshot + metrics-bridge can read membership
     // from gossip instead of falling back to the redis-mesh view. Without

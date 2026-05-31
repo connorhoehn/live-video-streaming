@@ -25,6 +25,7 @@ const url = require('url');
 const { WebSocketServer } = require('ws');
 const { verifyAny } = require('../auth/bearerAuth');
 const log = require('../log').child({ subsystem: 'stage-ws' });
+const { traceContextFromHeader } = require('../middleware/traceContext');
 
 const PATH_RE = /^\/api\/channels\/([^/]+)\/ws\/?$/;
 
@@ -100,13 +101,28 @@ function attach(httpServer, { streamEventsHub, roomManager }) {
   httpServer.on('upgrade', (req, socket, head) => {
     const parsed = parseUrl(req.url);
     if (!parsed) return; // not for us — let other upgrade handlers (chat) try
+    // hub#1233 — bind a per-connection child logger at upgrade time so the
+    // traceparent / requestId arrive WITH the subscribe frame, not after
+    // it. WSG injects `traceparent` on its outbound upgrade headers; for
+    // direct callers we synthesize one so every stage-ws log row carries
+    // a correlation id.
+    const trace = traceContextFromHeader(
+      req.headers && req.headers.traceparent,
+      { baseLog: log, fields: { arn: parsed.arn } }
+    );
     wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, req, { arn: parsed.arn });
+      wss.emit('connection', ws, req, {
+        arn: parsed.arn,
+        traceparent: trace.traceparent,
+        requestId: trace.requestId,
+        connLog: trace.log,
+      });
     });
   });
 
   wss.on('connection', (ws, req, ctx) => {
     const { arn } = ctx;
+    let connLog = ctx.connLog || log.child({ arn });
     let subscriber = null;
     let subscribedArn = null;
     let authed = false;
@@ -157,8 +173,11 @@ function attach(httpServer, { streamEventsHub, roomManager }) {
       subscribedArn = arn;
       subscriber = makeHubSubscriber(ws, arn, selfId);
       streamEventsHub.subscribe(arn, subscriber);
-
-      log.info({ arn, participantId: selfId, role: payload.role }, 'subscribed');
+      // hub#1233 — once subscriber identity is established, fold it into
+      // connLog so producer-replay + close logs carry the same shape as
+      // every other per-session record.
+      connLog = connLog.child({ participantId: selfId, role: payload.role });
+      connLog.info('subscribed');
       try {
         ws.send(JSON.stringify({ type: 'subscribed', channelArn: arn }));
       } catch (_) { /* */ }
@@ -195,10 +214,10 @@ function attach(httpServer, { streamEventsHub, roomManager }) {
             } catch (_) { /* */ }
           }
           if (replayed > 0) {
-            log.info({ arn, replayed }, 'replayed existing producers to late joiner');
+            connLog.info({ replayed }, 'replayed existing producers to late joiner');
           }
         } catch (e) {
-          log.warn({ arn, err: e.message }, 'producer replay failed');
+          connLog.warn({ err: e.message }, 'producer replay failed');
         }
       }
     });
@@ -207,9 +226,9 @@ function attach(httpServer, { streamEventsHub, roomManager }) {
       if (subscriber && subscribedArn) {
         streamEventsHub.unsubscribe(subscribedArn, subscriber);
       }
-      log.info({ arn }, 'disconnect');
+      connLog.info('disconnect');
     });
-    ws.on('error', (e) => log.error({ arn, err: e.message }, 'ws error'));
+    ws.on('error', (e) => connLog.error({ err: e.message }, 'ws error'));
   });
 
   return wss;

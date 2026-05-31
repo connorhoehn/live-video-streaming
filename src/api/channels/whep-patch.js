@@ -50,6 +50,8 @@ module.exports = function whepPatch(deps) {
     : (req, res, next) => next();
 
   return [auth, async (req, res) => {
+    // hub#1233 — module-log fallback for tests that bypass app middleware.
+    if (!req.log) req.log = log;
     try {
       const ct = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
       if (ct !== CT) {
@@ -58,6 +60,7 @@ module.exports = function whepPatch(deps) {
 
       const arn = decodeURIComponent(req.params.arn);
       const transportId = req.params.transportId;
+      req.log = req.log.child({ arn, transportId, sessionId: transportId });
 
       const ch = await deps.channelStore.get(arn);
       if (!ch) {
@@ -80,7 +83,7 @@ module.exports = function whepPatch(deps) {
       if (!isRestart) {
         // Trickle path — mediasoup is ICE-Lite, client candidates arrive via STUN
         // binding requests on the wire; nothing to feed into the SFU.
-        log.info({ arn, transportId, mode: 'trickle' }, 'WHEP PATCH ok');
+        req.log.info({ mode: 'trickle' }, 'WHEP PATCH ok');
         return res.status(204).end();
       }
 
@@ -100,7 +103,7 @@ module.exports = function whepPatch(deps) {
         const newEtag = '"' + crypto.randomBytes(8).toString('hex') + '"';
         entry.etag = newEtag;
         const body = `a=ice-ufrag:${newIce.usernameFragment}\r\na=ice-pwd:${newIce.password}\r\n`;
-        log.info({ arn, transportId, mode: 'restart' }, 'WHEP PATCH ok');
+        req.log.info({ mode: 'restart' }, 'WHEP PATCH ok');
         res.status(200)
           .set('Content-Type', CT)
           .set('ETag', newEtag)
@@ -110,7 +113,7 @@ module.exports = function whepPatch(deps) {
       entry._patchLock = (entry._patchLock || Promise.resolve())
         .then(doRestart)
         .catch((err) => {
-          log.error({ err: err && err.message, stack: err && err.stack, arn, transportId }, 'WHEP PATCH restart failed');
+          req.log.error({ err: err && err.message, stack: err && err.stack }, 'WHEP PATCH restart failed');
           if (!res.headersSent) {
             try { res.status(500).type('text/plain').send('ice restart failed'); } catch (_) {}
           }
@@ -120,7 +123,7 @@ module.exports = function whepPatch(deps) {
       // Audit fix #4: log internal error details server-side but
       // return a static body to clients. Echoing err.message can
       // expose mediasoup internals + stack frames.
-      log.error({ err: err && err.message, stack: err && err.stack, transportId: req.params.transportId }, 'WHEP PATCH failed');
+      req.log.error({ err: err && err.message, stack: err && err.stack, transportId: req.params.transportId }, 'WHEP PATCH failed');
       if (!res.headersSent) {
         res.status(500).type('text/plain').send('internal error');
       }
