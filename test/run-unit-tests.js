@@ -125,6 +125,7 @@ const UNIT_TESTS = [
   'webhook-dispatcher.test.js',
   'whep.test.js',
   'event-declarations.test.js',
+  'loop-parser.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
