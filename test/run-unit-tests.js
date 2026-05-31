@@ -127,6 +127,7 @@ const UNIT_TESTS = [
   'event-declarations.test.js',
   'loop-parser.test.js',
   'loop-escalator.test.js',
+  'lvs-client.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)

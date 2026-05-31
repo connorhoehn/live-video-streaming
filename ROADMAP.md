@@ -1,36 +1,33 @@
 # Roadmap: Local IVS-Compatible Streaming Cluster
 
-## Status snapshot — 2026-05-30
+## Status snapshot — 2026-05-31
 
 The IVS-parity data plane is **complete** (see `.agent/CONSTITUTION.md`
 lines 52–89). Phase F (post-parity extensions) and Phase G (drop-in IVS
-tools) are also largely shipped — what the original roadmap framed as
-"future work" mostly exists in tree today. This file was last refreshed
-on 2026-05-30; it now carries explicit status per subsection.
+tools) are essentially shipped. Direction shift on 2026-05-30 (operator
+handoff hub#408): stop building deeper into the IVS-emulation shims;
+ship a first-class LVS-native client SDK and the comprehensive engineering
+surface tracked as Phase H below.
 
 What's actually pending vs the original Phase F/G framing:
 
-- **F3 Tap API** — `src/taps/TapManager.js` in tree + POST/GET/DELETE
-  `/api/channels/:arn/taps` wired in `src/api/channels/index.js`.
-  Pending: Redis persistence for tap configs (so they survive pod
-  restarts) + a webhook-PCM integration test. Tracked in hub#995.
 - **F4 storage backends** — `src/storage/` provides local + S3; GCS and
   Azure configs are accepted by `PUT /:arn/recording-config` but the
   upload adapters are partial. Streaming-segment uploads land per
   recording-config; long-stream disk pressure path not fully validated.
-- **F7 rotation API** — RS256 + JWKS shipped (`/.well-known/jwks.json`
-  in IVS-parity matrix). Programmatic key rotation endpoint
-  (`POST /api/admin/keys/rotate`) still optional, tracked in hub#996.
 - **G8 mobile shims** — intentionally unstarted; out-of-scope unless
   mobile re-enters the picture.
+- **F8 SDK shim packages** and **G1 Web Broadcast SDK shim** —
+  `sdk-shim/`, `web-broadcast-shim/`, `player-shim/` remain in tree
+  for consumer back-compat, but are now **deprecated** in favor of the
+  LVS-native `@connorhoehn/lvs-client` SDK (Phase H1, hub#1179). Shim
+  deletion tracked as hub#1190.
 
-Active work this cycle is the **integration loop** with the
-`websocket-gateway` hangout/call/recording widgets — see
-`CLAUDE.md` and `HANDOFF-FROM-WSG-FOLLOWUPS.md` for the open
-bug-class queue (remote-peer black-screen, screen-share fan-out,
-intermittent recording playback). The hub is the source of truth
-for current task IDs; this roadmap deliberately avoids hardcoding
-them so it doesn't rot between cycles.
+Phase H (LVS-native engineering surface) is loaded as hub tasks
+#1179–1190 and tracked below in a new section. Active integration-loop
+grind with `websocket-gateway` is unchanged — `CLAUDE.md` and
+`HANDOFF-FROM-WSG-FOLLOWUPS.md` carry the bug-class queue; the hub is
+the source of truth for current task IDs.
 
 ---
 
@@ -172,18 +169,18 @@ been removed; distributed-core is the only coordination mode.
 |---|---|---|
 | F1 Auto-generated thumbnails | ✅ shipped | `src/thumbnails/ThumbnailManager.js`; `GET /api/channels/:arn/thumbnail.jpg`; per-recording thumbnail at stop time (5b9f587) |
 | F2 Real ops dashboard | ✅ shipped | `ui/src/` — React SPA w/ routes for channels, cluster, dashboard, metrics, nodes, recordings, studio, watch; Tailwind v4 conversion shipped (66d28db onwards) |
-| F3 Tap API | 🟡 partial | `src/taps/TapManager.js` + POST/GET/DELETE `/api/channels/:arn/taps`; WHIP outbound negotiation (87dcbaf); Redis persistence + integration test pending (hub#995) |
+| F3 Tap API | ✅ shipped | `src/taps/TapManager.js` + POST/GET/DELETE `/api/channels/:arn/taps`; WHIP outbound negotiation (87dcbaf); Redis-backed `loadAllTapConfigs` boot-restore + churn poller (ce85105, hub#995). Production Whisper + Deepgram sinks tracked as Phase H6 (hub#1184). |
 | F4 Storage backends | 🟡 partial | `src/storage/`; local + S3 work; GCS/Azure configs accepted but adapter coverage incomplete; streaming-segment uploads on the per-recording-config path |
 | F5 WebSocket push for stream state | ✅ shipped | `src/ws/stageWsServer.js`, `streamEvents.js`; cross-pod fan-out via `clusterAdapter.pubsub`; recording.state.changed on the bus (1ce8b9d, hub#991) |
 | F6 DVR / time-shifted playback | ✅ shipped | `src/dvr/DvrPlaylist.js`; `GET /api/channels/:arn/dvr/playlist.m3u8` + segments by index; directory-shape recordings + segment-streaming hardening (1938b8d) |
-| F7 Production JWT (RS256 + JWKS) | ✅ shipped | `src/auth/keys.js`, JWKS endpoint always mounted; rotation API still optional (hub#996) |
-| F8 AWS SDK shim packages | ✅ shipped | `sdk-shim/`, `web-broadcast-shim/`, `player-shim/` in tree; consumer integration ongoing |
+| F7 Production JWT (RS256 + JWKS) | ✅ shipped | `src/auth/keys.js`, JWKS endpoint always mounted; runtime rotation via `POST /api/admin/keys/rotate` (f4fd85f, hub#996). Tenant claims + per-channel scopes tracked as Phase H8 (hub#1186). |
+| F8 AWS SDK shim packages | 🟡 deprecated | `sdk-shim/`, `web-broadcast-shim/`, `player-shim/` retained for back-compat. Direction shift 2026-05-30: superseded by `@connorhoehn/lvs-client` (Phase H1, hub#1179). Shim deletion: hub#1190. |
 
 ## Phase G status — IVS tools compatibility
 
 | Item | Status | Notes |
 |---|---|---|
-| G1 Web Broadcast SDK shim | ✅ shipped | `web-broadcast-shim/` implements `@amazon-ivs/web-broadcast` surface (314320e); active-speaker (audioLevel) + `:screen` track-kind hint (470a5b8) |
+| G1 Web Broadcast SDK shim | 🟡 deprecated | `web-broadcast-shim/` retained for back-compat (314320e + 470a5b8). Replaced by LVS-native `@connorhoehn/lvs-client` (Phase H1, hub#1179). Removal: hub#1190. |
 | G2 Player SDK shim | ✅ shipped | `player-shim/` wraps hls.js against `/api/channels/:arn/hls/playlist.m3u8`; metadata test in tree |
 | G3 AWS CLI shim (`local-ivs`) | ✅ shipped | `cli/src/local-ivs.js`, `cli/src/local-ivs-realtime.js` |
 | G4 CloudWatch exporter | ✅ shipped | `src/exporters/CloudWatchExporter.js`; lazy-requires `@aws-sdk/client-cloudwatch`, opt-in via `CLOUDWATCH_NAMESPACE` |
@@ -218,7 +215,7 @@ Replace `public/index.html` (producer test) with a proper React/Svelte SPA at `/
 
 Stack tradeoff: Svelte/Vite is fastest to scaffold, React if your other apps use it. State management trivially small (just polling + HTMX-style updates would suffice).
 
-### F3. Tap API for transcription / agentic consumers (~half-day) — 🟡 partial (hub#995)
+### F3. Tap API for transcription / agentic consumers (~half-day) — ✅ shipped (hub#995); production sinks Phase H6 (hub#1184)
 Today's egress paths are WHEP (browser) and HLS (player). Downstream services (transcription, moderation, agent reactions) need a simpler interface. Add:
 
 ```
@@ -249,7 +246,7 @@ Recording already exists. Add:
 - `GET /api/channels/:arn/dvr/playlist.m3u8?from=ISO&to=ISO` — synthesize HLS playlist from recorded segments within the time window.
 - "Pause and resume" UX: client adds `?from=NOW-30s` to start watching from 30s ago.
 
-### F7. Production JWT (~2 hr) — ✅ shipped (rotation API still optional, hub#996)
+### F7. Production JWT (~2 hr) — ✅ shipped (rotation API hub#996, tenant scopes Phase H8 hub#1186)
 Move from HS256 with shared secret to RS256 with rotating key pairs. JWKS endpoint `/.well-known/jwks.json`.
 
 ### F8. AWS SDK shim package (~1 day) — ✅ shipped
@@ -334,24 +331,50 @@ The crossover where IVS becomes worth it: **low concurrent broadcaster count (< 
 
 ---
 
+## Phase H — LVS-native engineering surface (post-shim direction)
+
+Direction shift 2026-05-30 (operator handoff hub#408): IVS-emulation
+shim packages (F8, G1) are deprecated; the next chunk of work is
+first-class LVS-native infrastructure. The comprehensive scope is
+loaded into the hub as tasks #1179–1190; one-line summary below.
+
+| Item | Hub | Priority | Status |
+|---|---|---|---|
+| H1. `@connorhoehn/lvs-client` SDK — typed, ESM+CJS, native WHIP/WHEP, mediasoup-rtc bridge, direct `getStats()` | hub#1179 | P1 | 🟡 in flight |
+| H2. Multi-SFU mesh — cascading participants beyond single-pod capacity (pipe-transports + SFUMesh coordinator) | hub#1180 | P1 | open |
+| H3. Server-side TranscoderService — mixed-output recording + simulcast preview (grid / spotlight / screen-primary layouts) | hub#1181 | P1 | open |
+| H4. Adaptive bitrate + simulcast — per-consumer BWE + LayerSelector | hub#1182 | P2 | open |
+| H5. DVR seekable playback — key-frame index + thumbnail strip + dvr.m3u8 | hub#1183 | P2 | open |
+| H6. Tap framework production sinks — Whisper (HTTP batch) + Deepgram (live WS) | hub#1184 | P2 | open |
+| H7. WHIP/WHEP hardening — ICE restart + network-quality survey + TURN relay fallback | hub#1185 | P2 | open |
+| H8. Tenant isolation + per-channel permission scopes (production auth) | hub#1186 | P2 | open |
+| H9. RTP-level Prometheus metrics — per-track jitter / loss / NACK / PLI / FIR | hub#1187 | P3 | open |
+| H10. 1000-participant load baseline + chaos coverage | hub#1188 | P3 | open |
+| H11. Recording lifecycle — S3 multi-part upload + retention policies + lifecycle hooks | hub#1189 | P3 | open |
+| H12. Web-broadcast-shim deprecation + delete | hub#1190 | P3 | open |
+
+---
+
 ## Immediate next step
 
-Phase F + Phase G are largely shipped — see the status tables above.
-Remaining roadmap-tracked work is narrow:
+Phase F + Phase G are essentially shipped — see the status tables above.
+Remaining Phase F roadmap work is narrow:
 
-- **F3 Tap API** — Redis-persisted tap configs + a webhook-PCM
-  integration test (hub#995).
 - **F4 storage** — round out GCS/Azure upload adapters and validate
   long-stream streaming-upload pressure.
-- **F7 JWT rotation API** — `POST /api/admin/keys/rotate` admin
-  endpoint over the existing keyring (hub#996).
 
-Outside the roadmap, the active grind is the **integration loop** with
-`websocket-gateway`'s hangout / call / recording widgets — bug-class
-queue (remote-peer black-screen, screen-share fan-out across tabs,
+The active engineering surface is **Phase H** (hub#1179–1190 above);
+priority order is H1 (SDK, unblocks shim deprecation) → H2 (mesh) → H3
+(transcoder) → P2 tier in any order.
+
+In parallel, the **integration loop** with `websocket-gateway`'s
+hangout / call / recording widgets continues — bug-class queue
+(remote-peer black-screen, screen-share fan-out across tabs,
 intermittent recording playback) lives in the hub. The validation
 surface is `../websocket-gateway/e2e/{calls,hangout,recordings}/`
-under Playwright.
+under Playwright. The integration-loop runner (`scripts/run-integration-loop.sh`,
+shipped hub#1143/1144/1145) auto-files comments-or-tasks per failure class
+and raises a blocker after three consecutive strikes.
 
 For end-to-end verification of an integrated cluster, run
 `scripts/validate-all.sh`.

@@ -1,0 +1,43 @@
+{
+  "name": "@connorhoehn/lvs-client",
+  "version": "0.1.0",
+  "description": "First-class LVS-native client SDK. Direct WHIP/WHEP signaling against a self-hosted live-video-streaming cluster, no AWS-IVS emulation.",
+  "type": "module",
+  "main": "./src/index.js",
+  "module": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.js",
+      "default": "./src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "live-video-streaming",
+    "lvs",
+    "webrtc",
+    "whip",
+    "whep",
+    "mediasoup",
+    "sfu"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/connorhoehn/live-video-streaming.git",
+    "directory": "packages/lvs-client"
+  }
+}

@@ -1,0 +1,203 @@
+/**
+ * Browser-API mocks for the lvs-client SDK test suite.
+ *
+ * The SDK depends on RTCPeerConnection + WebSocket + fetch + MediaStreamTrack.
+ * Node has none of these, so we build minimal in-memory stand-ins that
+ * preserve enough of the contract to drive the SDK end-to-end.
+ */
+
+import { EventEmitter } from 'node:events';
+
+export class FakeMediaStreamTrack {
+  constructor(kind, id = `track-${Math.random().toString(36).slice(2, 8)}`) {
+    this.kind = kind;
+    this.id = id;
+    this.enabled = true;
+    this.stopped = false;
+  }
+  stop() { this.stopped = true; }
+  addEventListener() {}
+  removeEventListener() {}
+}
+
+export class FakeRTCSender {
+  constructor(track) { this.track = track; }
+  replaceTrack(next) { this.track = next; }
+}
+
+export class FakeRTCStatsReport {
+  constructor(entries = []) {
+    this._entries = entries;
+  }
+  forEach(cb) {
+    for (const e of this._entries) cb(e);
+  }
+}
+
+export class FakeRTCPeerConnection {
+  constructor(config) {
+    this.config = config;
+    this._listeners = new Map();
+    this._senders = [];
+    this._transceivers = [];
+    this.iceGatheringState = 'complete'; // Skip ICE wait in tests.
+    this.connectionState = 'new';
+    this.iceConnectionState = 'new';
+    this.localDescription = null;
+    this.remoteDescription = null;
+    this._statsEntries = [];
+    this._closed = false;
+    FakeRTCPeerConnection.instances.push(this);
+  }
+
+  addTransceiver(kind, init) {
+    const tr = { kind, direction: init && init.direction };
+    this._transceivers.push(tr);
+    return tr;
+  }
+
+  addTrack(track) {
+    const sender = new FakeRTCSender(track);
+    this._senders.push(sender);
+    return sender;
+  }
+
+  getSenders() { return [...this._senders]; }
+  getTransceivers() { return [...this._transceivers]; }
+
+  async createOffer() {
+    const sdp = buildFakeSdp(this._transceivers.length ? this._transceivers.map((t) => t.kind) : this._senders.map((s) => s.track && s.track.kind).filter(Boolean));
+    return { type: 'offer', sdp };
+  }
+
+  async setLocalDescription(desc) { this.localDescription = desc; }
+  async setRemoteDescription(desc) { this.remoteDescription = desc; }
+
+  async getStats(track) {
+    return new FakeRTCStatsReport(this._statsEntries);
+  }
+
+  addEventListener(type, handler) {
+    let set = this._listeners.get(type);
+    if (!set) { set = new Set(); this._listeners.set(type, set); }
+    set.add(handler);
+  }
+  removeEventListener(type, handler) {
+    const set = this._listeners.get(type);
+    if (set) set.delete(handler);
+  }
+
+  /** Test hook: emit a 'track' event with the given inbound track. */
+  _emitTrack(track) {
+    const set = this._listeners.get('track');
+    if (set) for (const h of set) h({ track });
+  }
+
+  /** Test hook: seed stats entries returned by getStats(). */
+  _setStats(entries) {
+    this._statsEntries = entries;
+  }
+
+  close() { this._closed = true; }
+}
+FakeRTCPeerConnection.instances = [];
+FakeRTCPeerConnection.reset = () => { FakeRTCPeerConnection.instances = []; };
+
+function buildFakeSdp(kinds) {
+  const lines = [
+    'v=0',
+    'o=- 0 0 IN IP4 0.0.0.0',
+    's=-',
+    't=0 0',
+  ];
+  for (const k of kinds) {
+    lines.push(`m=${k} 9 UDP/TLS/RTP/SAVPF 0`);
+    lines.push('a=rtcp-mux');
+    lines.push(`a=sendrecv`);
+  }
+  return lines.join('\r\n') + '\r\n';
+}
+
+export class FakeWebSocket {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 0;
+    this.sent = [];
+    this.onopen = null;
+    this.onmessage = null;
+    this.onerror = null;
+    this.onclose = null;
+    FakeWebSocket.instances.push(this);
+    // Open async to mimic real WS.
+    queueMicrotask(() => {
+      this.readyState = 1;
+      if (this.onopen) this.onopen();
+    });
+  }
+  send(data) { this.sent.push(data); }
+  close() {
+    this.readyState = 3;
+    if (this.onclose) this.onclose();
+  }
+  /** Test hook: deliver an inbound frame. */
+  _deliver(obj) {
+    if (this.onmessage) this.onmessage({ data: JSON.stringify(obj) });
+  }
+}
+FakeWebSocket.instances = [];
+FakeWebSocket.reset = () => { FakeWebSocket.instances = []; };
+
+/** Build a fetch mock that returns scripted responses by URL+method. */
+export function makeFetchMock(routes) {
+  const calls = [];
+  const fetch = async (url, init = {}) => {
+    calls.push({ url, init });
+    const method = (init.method || 'GET').toUpperCase();
+    for (const route of routes) {
+      const matchUrl = route.url instanceof RegExp ? route.url.test(url) : route.url === url || url.startsWith(route.url);
+      const matchMethod = !route.method || route.method === method;
+      if (matchUrl && matchMethod) {
+        if (typeof route.handler === 'function') return route.handler({ url, init });
+        return makeResponse(route);
+      }
+    }
+    throw new Error(`fetch mock: no route for ${method} ${url}`);
+  };
+  fetch.calls = calls;
+  return fetch;
+}
+
+export function makeResponse({ status = 200, statusText = 'OK', body = '', headers = {} } = {}) {
+  const hdrs = new Map();
+  for (const [k, v] of Object.entries(headers)) hdrs.set(k.toLowerCase(), v);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    statusText,
+    headers: { get: (k) => hdrs.get(String(k).toLowerCase()) ?? null },
+    text: async () => body,
+  };
+}
+
+/** Minimal HS256-shaped JWT (payload only — signature is `xxx`). */
+export function makeTestJwt(claims) {
+  const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+  const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+  return `${header}.${payload}.xxx`;
+}
+
+/** Tiny answer-SDP builder for WHIP/WHEP responses. */
+export function fakeAnswerSdp(kinds) {
+  const lines = [
+    'v=0',
+    'o=- 0 0 IN IP4 0.0.0.0',
+    's=-',
+    't=0 0',
+  ];
+  for (const k of kinds) {
+    lines.push(`m=${k} 9 UDP/TLS/RTP/SAVPF 0`);
+    lines.push('a=rtcp-mux');
+    lines.push(`a=recvonly`);
+  }
+  return lines.join('\r\n') + '\r\n';
+}

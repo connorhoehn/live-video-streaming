@@ -1,6 +1,13 @@
 /**
  * @local-ivs/web-broadcast
  *
+ * DEPRECATED — superseded by `@connorhoehn/lvs-client` (packages/lvs-client/).
+ * New consumers should adopt the LVS-native SDK directly. This shim is kept
+ * in tree for existing consumers (gateway, OrgIQ) during their migration
+ * window; removal is tracked in hub#1190.
+ *
+ * Migration guide: docs/migration/web-broadcast-shim-to-lvs-client.md
+ *
  * Browser-side SDK that mimics the surface of `@amazon-ivs/web-broadcast`'s
  * `Stage` API but talks to a local IVS-compatible cluster using:
  *  - WHIP (POST SDP, get SDP answer) for publishing.
@@ -10,6 +17,25 @@
  * No build tooling, no deps. Browser-native APIs only:
  *   RTCPeerConnection, fetch, WebSocket.
  */
+
+// One-shot deprecation warning on first import. Suppressed via env (Node)
+// or window flag (browser) so test suites and known migration windows
+// don't spam.
+let _warnedDeprecation = false;
+function emitDeprecationWarning() {
+  if (_warnedDeprecation) return;
+  _warnedDeprecation = true;
+  const suppress = (typeof process !== 'undefined' && process.env && process.env.LVS_SUPPRESS_SHIM_DEPRECATION)
+    || (typeof globalThis !== 'undefined' && globalThis.LVS_SUPPRESS_SHIM_DEPRECATION);
+  if (suppress) return;
+  // eslint-disable-next-line no-console
+  console.warn(
+    '[@local-ivs/web-broadcast] DEPRECATED: this shim has been superseded by '
+    + '@connorhoehn/lvs-client. See docs/migration/web-broadcast-shim-to-lvs-client.md '
+    + 'for the migration recipe. Set LVS_SUPPRESS_SHIM_DEPRECATION=1 to silence this warning.'
+  );
+}
+emitDeprecationWarning();
 
 // ----------------------------------------------------------------------------
 // Enums

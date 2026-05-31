@@ -1,8 +1,9 @@
 {
   "name": "@local-ivs/web-broadcast",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
-  "description": "Browser-side drop-in shim that mimics @amazon-ivs/web-broadcast against a self-hosted LVS cluster (WHIP/WHEP).",
+  "deprecated": "Replaced by @connorhoehn/lvs-client. See docs/migration/web-broadcast-shim-to-lvs-client.md.",
+  "description": "DEPRECATED — superseded by @connorhoehn/lvs-client. Browser-side drop-in shim that mimics @amazon-ivs/web-broadcast against a self-hosted LVS cluster (WHIP/WHEP).",
   "type": "module",
   "main": "./src/index.js",
   "module": "./src/index.js",
