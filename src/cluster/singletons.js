@@ -20,7 +20,7 @@
 
 'use strict';
 
-const { ClusterLeaderElection } = require('distributed-core');
+const { ClusterLeaderElection } = require('distributed-core/cluster/locks');
 const log = require('../log').child({ subsystem: 'singletons' });
 
 class SingletonManager {

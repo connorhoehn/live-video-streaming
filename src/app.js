@@ -801,7 +801,7 @@ class Application {
       const rebalanceMaxTps = parseInt(process.env.REBALANCE_MAX_TRANSFERS_PER_SECOND, 10) || 2;
       this.dependencies.rebalanceManager = new RebalanceManager(
         clusterAdapter.router,
-        clusterAdapter.cluster,
+        clusterAdapter.clusterManager,
         {
           autoRebalanceIntervalMs: rebalanceIntervalMs,
           rebalancePolicy: {

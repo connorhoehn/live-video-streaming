@@ -9,8 +9,8 @@ const {
   Cluster,
   MetricsRegistry,
   FailureDetectorBridge,
-  PeerMessageDispatcher,
 } = require('distributed-core');
+const { PeerMessageDispatcher } = require('distributed-core/messaging/peer');
 
 const MediaSoupLoadPlacement = require('../placement/MediaSoupLoadPlacement');
 
@@ -241,6 +241,7 @@ class ClusterAdapter {
 
   get started() { return this._started; }
   get cluster() { return this._cluster; }
+  get clusterManager() { return this._cluster?.clusterManager; }
   get router() { return this._cluster?.router; }
   get pubsub() { return this._cluster?.pubsub; }
   get registry() { return this._cluster?.registry; }
