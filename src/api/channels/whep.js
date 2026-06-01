@@ -378,17 +378,21 @@ module.exports = (deps) => {
       metrics.setFanoutCounts(arn, snap.expected, snap.actual);
     } catch (_) {}
 
-    // Filter parsed offer to only m-lines we answered (drop nulls)
-    const offerForAnswer = {
-      ...parsed,
-      media: parsed.media.filter((_, i) => producerSurrogates[i])
-    };
-    const compactProducers = producerSurrogates.filter(Boolean);
-    // Patch direction in answer to sendonly via post-process below
+    // Pass the parsed offer and producerSurrogates AS-IS (with null slots
+    // preserved on both sides). RFC 8829 §5.3.1: an SDP answer MUST have
+    // the same number of m= sections as the offer, in the same order.
+    // Previously this site filtered nulls out of BOTH arrays before
+    // calling buildAnswer — when a participant had only a camera (no
+    // audio producer found, or audio still racing WHIP completion) the
+    // answer had fewer m-lines than the offer and Chrome rejected with
+    // "order of m-lines in answer doesn't match order in offer".
+    // buildAnswer emits an `a=inactive` placeholder for null producer
+    // entries so count + order stay aligned even when some kinds are
+    // missing.
     let answerSdp = buildAnswer({
       transport: tInfo,
-      producers: compactProducers,
-      parsedOffer: offerForAnswer
+      producers: producerSurrogates,
+      parsedOffer: parsed
     });
     // sdpUtils marks recvonly (it was built for WHIP); flip to sendonly for WHEP.
     answerSdp = answerSdp.replace(/a=recvonly/g, 'a=sendonly');

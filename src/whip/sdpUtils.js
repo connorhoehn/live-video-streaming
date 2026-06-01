@@ -209,7 +209,42 @@ function buildAnswer({ transport, producers, parsedOffer }) {
   for (let i = 0; i < parsedOffer.media.length; i++) {
     const offerM = parsedOffer.media[i];
     const producer = producers[i];
-    if (!producer) continue;
+    if (!producer) {
+      // RFC 8829 §5.3.1 — answer m= count + order must match the offer.
+      // When the SFU has no producer for this slot (e.g. subscriber's
+      // offer contains both video+audio recvonly transceivers but the
+      // target publisher only has a video producer, or audio is still
+      // racing WHIP completion), emit a minimal inactive m-section so
+      // the count stays aligned. Without this, Chrome rejects the answer
+      // with "order of m-lines in answer doesn't match order in offer."
+      mediaSections.push({
+        type: offerM.type,
+        // port=0 marks the m-line as rejected/inactive per RFC 3264.
+        port: 0,
+        protocol: offerM.protocol || 'UDP/TLS/RTP/SAVPF',
+        // Preserve the offer's payload-types so the line is well-formed;
+        // sdp-transform requires this attribute.
+        payloads: offerM.payloads || '0',
+        connection: { version: 4, ip: '0.0.0.0' },
+        // BUNDLE the inactive mid with the rest so a single ICE/DTLS
+        // transport carries the (zero) RTP for this section. Chrome
+        // tolerates inactive mids in BUNDLE; dropping the mid would
+        // poison `a=group:BUNDLE` (mid count vs section count mismatch).
+        mid: offerM.mid,
+        direction: 'inactive',
+        iceUfrag: iceParameters.usernameFragment,
+        icePwd: iceParameters.password,
+        fingerprint: (() => {
+          const fps = dtlsParameters.fingerprints || [];
+          const priority = ['sha-512', 'sha-384', 'sha-256', 'sha-224', 'sha-1'];
+          const chosen = priority.map(p => fps.find(f => f.algorithm === p)).find(Boolean) || fps[0];
+          return { type: chosen.algorithm, hash: chosen.value };
+        })(),
+        setup: dtlsParameters.role === 'client' ? 'active' : 'passive',
+        rtcpMux: 'rtcp-mux',
+      });
+      continue;
+    }
     const mainCodec = producer.rtpParameters.codecs.find(c => !/rtx/i.test(c.mimeType));
     const rtxCodec = producer.rtpParameters.codecs.find(c => /rtx/i.test(c.mimeType));
 

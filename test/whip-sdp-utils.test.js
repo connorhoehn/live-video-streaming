@@ -584,6 +584,78 @@ a=ssrc:20000 cname:multi
   assert.strictEqual(bundle.mids, '0 1');
 }
 
+async function testBuildAnswerNullProducerEmitsInactiveSection() {
+  // Regression for the 2026-06-01 "order of m-lines doesn't match" Chrome
+  // rejection. When a subscriber's offer carries both audio and video
+  // recvonly transceivers but the target publisher only has a video
+  // producer (or audio is still racing WHIP completion), the SFU used to
+  // skip the audio slot in the answer — Chrome strictly enforces equal
+  // m-section count + order per RFC 8829 §5.3.1 and rejected with
+  // "order of m-lines in answer doesn't match order in offer". The fix:
+  // buildAnswer emits a port=0 a=inactive placeholder for any null entry
+  // in `producers[]` so the answer's section count + order stay aligned.
+  const offerAudioVideo = `v=0
+o=- 1 1 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0 1
+m=audio 9 UDP/TLS/RTP/SAVPF 111
+c=IN IP4 0.0.0.0
+a=ice-ufrag:test
+a=ice-pwd:testpassword1234567890ab
+a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00
+a=setup:actpass
+a=mid:0
+a=rtpmap:111 opus/48000/2
+a=ssrc:10000 cname:multi
+m=video 9 UDP/TLS/RTP/SAVPF 96
+c=IN IP4 0.0.0.0
+a=mid:1
+a=rtpmap:96 VP8/90000
+a=ssrc:20000 cname:multi
+`;
+  const { parsed } = parseOffer(offerAudioVideo);
+  const transport = {
+    iceParameters: { usernameFragment: 'd', password: '12345678901234567890abcd' },
+    iceCandidates: [{ protocol: 'udp', ip: '2.2.2.2', port: 9000, type: 'host', priority: 1, component: 1 }],
+    dtlsParameters: {
+      role: 'server',
+      fingerprints: [{ algorithm: 'sha-256', value: '55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55' }]
+    }
+  };
+  // Only the video producer; audio slot is null.
+  const producers = [
+    null,
+    {
+      participantId: 'hank:screen',
+      rtpParameters: {
+        mid: '1',
+        codecs: [{ mimeType: 'video/VP8', payloadType: 96, clockRate: 90000, parameters: {}, rtcpFeedback: [] }],
+        encodings: [{ ssrc: 40000 }],
+        rtcp: { cname: 'v' },
+        headerExtensions: []
+      }
+    }
+  ];
+  const answerSdp = buildAnswer({ transport, producers, parsedOffer: parsed });
+  const answerParsed = sdpTransform.parse(answerSdp);
+
+  // Count + order must match the offer exactly.
+  assert.strictEqual(answerParsed.media.length, 2, 'answer must have same m-section count as offer');
+  assert.strictEqual(answerParsed.media[0].type, 'audio', 'first m-section must stay audio');
+  assert.strictEqual(answerParsed.media[1].type, 'video', 'second m-section must stay video');
+
+  // The null slot must be marked inactive (port=0 + a=inactive).
+  assert.strictEqual(answerParsed.media[0].port, 0, 'null-producer slot must have port=0');
+  assert.strictEqual(answerParsed.media[0].direction, 'inactive', 'null-producer slot must be a=inactive');
+
+  // The video slot still carries the producer's msid (colon preserved).
+  assert.ok(
+    answerSdp.includes('a=msid:hank:screen'),
+    'video slot must still include the producer msid'
+  );
+}
+
 // ──────────────────────────────────────────────────────────────────────
 // Helper function tests
 // ──────────────────────────────────────────────────────────────────────
@@ -629,6 +701,7 @@ async function testFmtpRoundTrip() {
     ['buildAnswer negotiates DTLS setup correctly', testBuildAnswerDtlsSetupNegotiation],
     ['buildAnswer picks fingerprint by priority order', testBuildAnswerFingerprintPriorityOrder],
     ['buildAnswer includes BUNDLE group', testBuildAnswerBundleGroup],
+    ['buildAnswer emits inactive section for null producer slot', testBuildAnswerNullProducerEmitsInactiveSection],
 
     // Helpers
     ['fmtp parameter parsing preserves types', testFmtpRoundTrip]
