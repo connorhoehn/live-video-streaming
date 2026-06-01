@@ -12,9 +12,23 @@
 //     "orphanedTotal": int,
 //     "duplicateClaimTotal": int,
 //     "lockHeldLocally": int,
+//     "integrationHealth": {
+//       "whipSuccessRate": number in [0,1],         // success_count / total
+//       "fanoutSkewMax": number in [0,1],           // max(1 - actual/expected)
+//       "recordingFinalizeP95Sec": number,          // p95 from histogram buckets
+//       "admissionGateUtilization": number in [0,Inf)  // pod_count / pod_cap
+//     },
 //     "source": "kernel" | "redis" | "none",
 //     "ts": ISO8601
 //   }
+//
+// Integration health is derived from the local prom-client registry. No
+// external Prometheus query — all four signals come from `register.getMetricsAsJSON()`
+// (cumulative counters for whip outcomes, gauges for fanout-skew + pod transport
+// count, histogram buckets for the recording finalize tail). The "5m" label
+// that prometheus alert rules use to window these is computed by Prometheus
+// itself at query time; the snapshot just exposes the current per-process
+// cumulative state so the UI panel can show a live single-pod read.
 //
 // Source resolution mirrors src/cluster/metrics-bridge.js:
 //   - When COORDINATION_KERNEL=on AND the kernel is wired, members come
@@ -89,6 +103,154 @@ async function readMetricValue(deps, name, labelMatch) {
   }
 }
 
+/**
+ * Load the app-metrics registry (separate from clusterMetrics — the WHIP /
+ * fanout / recording / pod-transport gauges live in src/observability/metrics.js,
+ * not cluster-metrics). Falls back to clusterMetrics when only one registry
+ * is available (test contexts that pass a single combined mock).
+ */
+function _resolveAppMetrics(deps) {
+  if (deps.appMetrics && deps.appMetrics.register) return deps.appMetrics;
+  try {
+    const mod = require('../../observability/metrics');
+    if (mod && mod.register) return mod;
+  } catch (_) { /* not installed in test */ }
+  // Fall through to cluster-metrics as a single combined source — tests can
+  // pass a mock that covers both metric families on the same register.
+  if (deps.clusterMetrics && deps.clusterMetrics.register) return deps.clusterMetrics;
+  return null;
+}
+
+async function _allMetricsAsJSON(appMetrics) {
+  if (!appMetrics || !appMetrics.register) return [];
+  try {
+    const arr = await appMetrics.register.getMetricsAsJSON();
+    return Array.isArray(arr) ? arr : [];
+  } catch (_) { return []; }
+}
+
+/**
+ * Compute success ratio of the WHIP histogram by reading its cumulative
+ * `_count` labelled by outcome. Counts include every bucket boundary's
+ * tally, so we filter on `metricName === histogram_name + '_count'` (this is
+ * how prom-client renders a Histogram in JSON). When no requests have been
+ * recorded yet, return 1.0 — "no traffic means no problem" matches the alert
+ * rule semantics (rate(...) over 5m is undefined → does not fire).
+ */
+function _computeWhipSuccessRate(allMetrics) {
+  const hist = allMetrics.find((m) => m.name === 'sfu_whip_duration_seconds');
+  if (!hist || !Array.isArray(hist.values)) return 1.0;
+  let success = 0;
+  let total = 0;
+  for (const v of hist.values) {
+    if (!v.metricName) continue;
+    if (!v.metricName.endsWith('_count')) continue;
+    const labels = v.labels || {};
+    const n = Number(v.value) || 0;
+    total += n;
+    if (labels.outcome === 'success') success += n;
+  }
+  if (total <= 0) return 1.0;
+  return Math.max(0, Math.min(1, success / total));
+}
+
+/**
+ * Max observed fan-out deviation across active channels. Returns max(1 - skew)
+ * where skew = actual/expected and the gauge is `sfu_session_fanout_skew`.
+ * A healthy channel reports skew=1.0 (or the room is single-participant and
+ * the producer side defaults to 1.0 in `setFanoutCounts`). 0 = all channels
+ * healthy; 1 = at least one channel has zero actual consumers.
+ */
+function _computeFanoutSkewMax(allMetrics) {
+  const gauge = allMetrics.find((m) => m.name === 'sfu_session_fanout_skew');
+  if (!gauge || !Array.isArray(gauge.values) || gauge.values.length === 0) return 0;
+  let worst = 0; // max deviation from healthy
+  for (const v of gauge.values) {
+    const skew = Number(v.value);
+    if (!Number.isFinite(skew)) continue;
+    const dev = Math.max(0, 1 - skew);
+    if (dev > worst) worst = dev;
+  }
+  return Math.min(1, worst);
+}
+
+/**
+ * p95 of the recording-finalize histogram by linear interpolation across the
+ * cumulative bucket counts (prom-client emits histogram buckets as
+ * `{metricName, value, labels: {le: '5'}}` rows plus a `_sum` / `_count`
+ * pair). Sums across all destination/outcome labels for a single
+ * cluster-wide tail metric. Returns 0 when no observations have been recorded.
+ */
+function _computeRecordingFinalizeP95(allMetrics) {
+  const hist = allMetrics.find((m) => m.name === 'sfu_recording_finalize_seconds');
+  if (!hist || !Array.isArray(hist.values)) return 0;
+  // Bucket-aggregate: sum the cumulative `le` counts across all label-tuples.
+  // Two tuples observing 3 obs each at le=10 contribute le=10 → 6.
+  const byBucket = new Map(); // le-as-number → cumulative count
+  let totalCount = 0;
+  for (const v of hist.values) {
+    if (!v.metricName) continue;
+    if (v.metricName.endsWith('_sum')) continue;
+    if (v.metricName.endsWith('_count')) {
+      totalCount += Number(v.value) || 0;
+      continue;
+    }
+    // bucket row: metricName === histogram_name + '_bucket'
+    const leRaw = v.labels && v.labels.le;
+    if (leRaw === undefined) continue;
+    const le = leRaw === '+Inf' ? Infinity : Number(leRaw);
+    if (!Number.isFinite(le) && le !== Infinity) continue;
+    byBucket.set(le, (byBucket.get(le) || 0) + (Number(v.value) || 0));
+  }
+  if (totalCount <= 0 || byBucket.size === 0) return 0;
+  // Sort buckets ascending. Find the smallest bucket whose cumulative count
+  // crosses the 0.95 mark.
+  const buckets = [...byBucket.entries()].sort((a, b) => a[0] - b[0]);
+  const target = totalCount * 0.95;
+  let prevLe = 0;
+  let prevCount = 0;
+  for (const [le, count] of buckets) {
+    if (count >= target) {
+      if (le === Infinity) return prevLe; // saturated upper bucket — pin at prev boundary
+      // Linear interpolation within the bucket (matches Prometheus histogram_quantile).
+      const fraction = (target - prevCount) / Math.max(1e-9, count - prevCount);
+      return prevLe + Math.max(0, Math.min(1, fraction)) * (le - prevLe);
+    }
+    prevLe = le === Infinity ? prevLe : le;
+    prevCount = count;
+  }
+  return prevLe;
+}
+
+/**
+ * Per-pod admission gate utilization: current pod transport count divided by
+ * the configured cap (MAX_TRANSPORTS_PER_POD, default 1000 — matches
+ * src/managers/TransportManager.js:_maxTransportsPerPod). Reads
+ * `sfu_pod_transport_count` gauge. Bounded at the bottom by 0; can exceed 1
+ * briefly if the gauge is over the cap (admission gate refuses new transports
+ * at 100% — existing ones can still drain).
+ */
+function _computeAdmissionGateUtilization(allMetrics) {
+  const gauge = allMetrics.find((m) => m.name === 'sfu_pod_transport_count');
+  if (!gauge || !Array.isArray(gauge.values) || gauge.values.length === 0) return 0;
+  let podCount = 0;
+  for (const v of gauge.values) podCount += Number(v.value) || 0;
+  const raw = parseInt(process.env.MAX_TRANSPORTS_PER_POD, 10);
+  const cap = Number.isFinite(raw) && raw > 0 ? raw : 1000;
+  return Math.max(0, podCount / cap);
+}
+
+async function readIntegrationHealth(deps) {
+  const appMetrics = _resolveAppMetrics(deps);
+  const all = await _allMetricsAsJSON(appMetrics);
+  return {
+    whipSuccessRate: _computeWhipSuccessRate(all),
+    fanoutSkewMax: _computeFanoutSkewMax(all),
+    recordingFinalizeP95Sec: _computeRecordingFinalizeP95(all),
+    admissionGateUtilization: _computeAdmissionGateUtilization(all),
+  };
+}
+
 const handler = (deps) => async (req, res) => {
   corsHeaders(res);
   try {
@@ -105,11 +267,13 @@ const handler = (deps) => async (req, res) => {
       orphanedTotal,
       duplicateClaimTotal,
       lockHeldLocally,
+      integrationHealth,
     ] = await Promise.all([
       readMetricValue(deps, 'dcore_router_owned_locally'),
       readMetricValue(deps, 'dcore_router_orphaned_total'),
       readMetricValue(deps, 'dcore_router_duplicate_claim_total'),
       readMetricValue(deps, 'dcore_lock_held_locally'),
+      readIntegrationHealth(deps),
     ]);
 
     res.setHeader('Cache-Control', 'no-cache');
@@ -119,6 +283,7 @@ const handler = (deps) => async (req, res) => {
       orphanedTotal,
       duplicateClaimTotal,
       lockHeldLocally,
+      integrationHealth,
       source,
       ts: new Date().toISOString(),
     });

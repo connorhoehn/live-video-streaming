@@ -64,7 +64,7 @@ function mockRedisMesh({ nodes = null, throwError = false } = {}) {
   };
 }
 
-function mockClusterMetrics({ values = {} } = {}) {
+function mockClusterMetrics({ values = {}, appMetrics = [] } = {}) {
   const metrics = [
     {
       name: 'dcore_router_owned_locally',
@@ -82,6 +82,7 @@ function mockClusterMetrics({ values = {} } = {}) {
       name: 'dcore_lock_held_locally',
       values: [{ value: values.locks || 0 }],
     },
+    ...appMetrics,
   ];
   return {
     register: {
@@ -90,6 +91,67 @@ function mockClusterMetrics({ values = {} } = {}) {
       },
     },
   };
+}
+
+/**
+ * Build mock prom-client metric rows matching what the live registry emits.
+ *  - whip: { success, fail } total counts on sfu_whip_duration_seconds_count.
+ *  - fanout: array of skew values across active arn_hash series.
+ *  - finalize: array of { le, count } cumulative bucket rows on the
+ *    sfu_recording_finalize_seconds histogram, plus the matching _count.
+ *  - podCount: scalar sfu_pod_transport_count.
+ */
+function mockAppMetricRows({ whip, fanout, finalize, podCount } = {}) {
+  const rows = [];
+  if (whip) {
+    const whipVals = [];
+    if (typeof whip.success === 'number') {
+      whipVals.push({
+        metricName: 'sfu_whip_duration_seconds_count',
+        labels: { outcome: 'success' },
+        value: whip.success,
+      });
+    }
+    if (typeof whip.fail === 'number') {
+      whipVals.push({
+        metricName: 'sfu_whip_duration_seconds_count',
+        labels: { outcome: 'fail' },
+        value: whip.fail,
+      });
+    }
+    rows.push({ name: 'sfu_whip_duration_seconds', values: whipVals });
+  }
+  if (Array.isArray(fanout)) {
+    rows.push({
+      name: 'sfu_session_fanout_skew',
+      values: fanout.map((skew, i) => ({
+        labels: { arn_hash: `arn-${i}` },
+        value: skew,
+      })),
+    });
+  }
+  if (finalize && Array.isArray(finalize.buckets)) {
+    const finalizeVals = finalize.buckets.map((b) => ({
+      metricName: 'sfu_recording_finalize_seconds_bucket',
+      labels: { le: String(b.le), destination: 'local', outcome: 'ok' },
+      value: b.count,
+    }));
+    if (typeof finalize.total === 'number') {
+      finalizeVals.push({
+        metricName: 'sfu_recording_finalize_seconds_count',
+        labels: { destination: 'local', outcome: 'ok' },
+        value: finalize.total,
+      });
+    }
+    rows.push({ name: 'sfu_recording_finalize_seconds', values: finalizeVals });
+  }
+  if (typeof podCount === 'number') {
+    rows.push({
+      name: 'sfu_pod_transport_count',
+      values: [{ labels: {}, value: podCount }],
+    });
+  }
+  return rows;
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -210,6 +272,7 @@ async function testStableJsonShape() {
     clusterMetrics: mockClusterMetrics({
       values: { owned: 99, orphaned: 5, duplicate: 2, locks: 3 },
     }),
+    appMetrics: { register: { async getMetricsAsJSON() { return []; } } },
   };
   const handler = snapshotHandler(deps);
   const res = makeRes();
@@ -217,7 +280,7 @@ async function testStableJsonShape() {
   const keys = Object.keys(res.body).sort();
   assert.deepStrictEqual(
     keys,
-    ['duplicateClaimTotal', 'lockHeldLocally', 'members', 'orphanedTotal', 'ownedLocally', 'source', 'ts'],
+    ['duplicateClaimTotal', 'integrationHealth', 'lockHeldLocally', 'members', 'orphanedTotal', 'ownedLocally', 'source', 'ts'],
     'expected stable keys'
   );
   assert.ok(Array.isArray(res.body.members), 'members must be array');
@@ -227,6 +290,117 @@ async function testStableJsonShape() {
   assert.ok(typeof res.body.lockHeldLocally === 'number');
   assert.ok(['kernel', 'redis', 'none'].includes(res.body.source), 'source must be enum value');
   assert.ok(typeof res.body.ts === 'string', 'ts must be string');
+  const ih = res.body.integrationHealth;
+  assert.ok(ih && typeof ih === 'object', 'integrationHealth must be object');
+  assert.ok(typeof ih.whipSuccessRate === 'number');
+  assert.ok(typeof ih.fanoutSkewMax === 'number');
+  assert.ok(typeof ih.recordingFinalizeP95Sec === 'number');
+  assert.ok(typeof ih.admissionGateUtilization === 'number');
+}
+
+async function testIntegrationHealthEmpty() {
+  console.log('  integrationHealth defaults when no app metrics present');
+  const deps = {
+    kernel: mockKernel({ members: [{ id: 'node', status: 'ALIVE' }] }),
+    clusterMetrics: mockClusterMetrics(),
+    appMetrics: { register: { async getMetricsAsJSON() { return []; } } },
+  };
+  const handler = snapshotHandler(deps);
+  const res = makeRes();
+  await handler(makeReq(), res);
+  const ih = res.body.integrationHealth;
+  assert.strictEqual(ih.whipSuccessRate, 1.0, 'no traffic → healthy (1.0)');
+  assert.strictEqual(ih.fanoutSkewMax, 0, 'no series → 0 deviation');
+  assert.strictEqual(ih.recordingFinalizeP95Sec, 0, 'no observations → 0');
+  assert.strictEqual(ih.admissionGateUtilization, 0, 'no pod count → 0');
+}
+
+async function testWhipSuccessRateCalculation() {
+  console.log('  whipSuccessRate computed from success/fail counts');
+  const rows = mockAppMetricRows({ whip: { success: 95, fail: 5 } });
+  const deps = {
+    kernel: mockKernel({ members: [{ id: 'n', status: 'ALIVE' }] }),
+    clusterMetrics: mockClusterMetrics(),
+    appMetrics: { register: { async getMetricsAsJSON() { return rows; } } },
+  };
+  const handler = snapshotHandler(deps);
+  const res = makeRes();
+  await handler(makeReq(), res);
+  assert.ok(Math.abs(res.body.integrationHealth.whipSuccessRate - 0.95) < 1e-9,
+    `expected 0.95, got ${res.body.integrationHealth.whipSuccessRate}`);
+}
+
+async function testFanoutSkewMaxReportsWorstChannel() {
+  console.log('  fanoutSkewMax returns the worst-channel deviation');
+  // 4 active channels — three healthy (skew=1.0) and one at 0.6 (40% deviation).
+  const rows = mockAppMetricRows({ fanout: [1.0, 1.0, 1.0, 0.6] });
+  const deps = {
+    kernel: mockKernel({ members: [{ id: 'n', status: 'ALIVE' }] }),
+    clusterMetrics: mockClusterMetrics(),
+    appMetrics: { register: { async getMetricsAsJSON() { return rows; } } },
+  };
+  const handler = snapshotHandler(deps);
+  const res = makeRes();
+  await handler(makeReq(), res);
+  assert.ok(Math.abs(res.body.integrationHealth.fanoutSkewMax - 0.4) < 1e-9,
+    `expected 0.4 (= 1 - 0.6), got ${res.body.integrationHealth.fanoutSkewMax}`);
+}
+
+async function testRecordingFinalizeP95Interpolation() {
+  console.log('  recordingFinalizeP95Sec interpolated across buckets');
+  // Cumulative buckets: 19 obs in [0,30s], 1 obs in (30s,60s]. p95 of 20 obs
+  // is the 19th observation — sits at the boundary of the 30s bucket.
+  // Linear interpolation across the (30s,60s] bucket: target=19 obs.
+  // prevLe=30, prevCount=19, curLe=60, curCount=20. (19-19)/(20-19) = 0,
+  // p95 = 30 + 0 * 30 = 30.
+  const rows = mockAppMetricRows({
+    finalize: {
+      buckets: [
+        { le: 1, count: 0 },
+        { le: 5, count: 0 },
+        { le: 10, count: 5 },
+        { le: 30, count: 19 },
+        { le: 60, count: 20 },
+        { le: 120, count: 20 },
+        { le: 300, count: 20 },
+        { le: 600, count: 20 },
+        { le: '+Inf', count: 20 },
+      ],
+      total: 20,
+    },
+  });
+  const deps = {
+    kernel: mockKernel({ members: [{ id: 'n', status: 'ALIVE' }] }),
+    clusterMetrics: mockClusterMetrics(),
+    appMetrics: { register: { async getMetricsAsJSON() { return rows; } } },
+  };
+  const handler = snapshotHandler(deps);
+  const res = makeRes();
+  await handler(makeReq(), res);
+  const p95 = res.body.integrationHealth.recordingFinalizeP95Sec;
+  assert.ok(p95 >= 30 && p95 <= 60, `expected p95 in [30,60], got ${p95}`);
+}
+
+async function testAdmissionGateUtilizationRatio() {
+  console.log('  admissionGateUtilization = podCount / MAX_TRANSPORTS_PER_POD');
+  const prev = process.env.MAX_TRANSPORTS_PER_POD;
+  process.env.MAX_TRANSPORTS_PER_POD = '400';
+  try {
+    const rows = mockAppMetricRows({ podCount: 320 });
+    const deps = {
+      kernel: mockKernel({ members: [{ id: 'n', status: 'ALIVE' }] }),
+      clusterMetrics: mockClusterMetrics(),
+      appMetrics: { register: { async getMetricsAsJSON() { return rows; } } },
+    };
+    const handler = snapshotHandler(deps);
+    const res = makeRes();
+    await handler(makeReq(), res);
+    assert.ok(Math.abs(res.body.integrationHealth.admissionGateUtilization - 0.8) < 1e-9,
+      `expected 0.8, got ${res.body.integrationHealth.admissionGateUtilization}`);
+  } finally {
+    if (prev === undefined) delete process.env.MAX_TRANSPORTS_PER_POD;
+    else process.env.MAX_TRANSPORTS_PER_POD = prev;
+  }
 }
 
 async function testKernelMemberWithoutStatus() {
