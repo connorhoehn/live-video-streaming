@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 — 2026-06-01
+
+- **`getAuthToken` async refresh hook** on `LvsClient`, `WhipPublisher`,
+  `WhepSubscriber`, `StageDiscovery`. Called immediately before each WHIP/WHEP
+  request and each `subscribe-channel` WS handshake (initial + every
+  auto-reconnect). Lets a long-lived session survive the default 1-hour
+  stage-token expiry without tearing down. `token` option is still required
+  (used to decode JWT claims). Omitting `getAuthToken` keeps the static-token
+  contract — full back-compat. (hub#1249 — SDK side)
+
 ## 0.1.0 — 2026-05-31
 
 Initial release. First-class LVS-native client SDK; replacement for
