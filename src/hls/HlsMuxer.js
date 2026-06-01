@@ -340,10 +340,17 @@ class HlsMuxer {
           log.info({ arn, transportId: t.id, kind: 'video' }, 'HLS PlainTransport created');
           videoPort = await pickFreeUdpPortRange(1);
           await t.connect({ ip: '127.0.0.1', port: videoPort });
+          // K15 (mirrored from RecordingManager): create consumer PAUSED so
+          // ffmpeg can bind its UDP socket BEFORE RTP starts flowing.
+          // Otherwise the first ~hundreds-of-ms of RTP — including the
+          // initial keyframe — is sent to a closed port and dropped. The
+          // decoder then waits for the next IDR, which under encoder back-off
+          // doesn't arrive for ~5-10s, leaving the first HLS segment
+          // un-renderable. Consumer is resumed below after ffmpeg spawn.
           const c = await t.consume({
             producerId: producers.video,
             rtpCapabilities: this.router.rtpCapabilities,
-            paused: false
+            paused: true
           });
           log.info({ arn, consumerId: c.id, producerId: producers.video, kind: 'video', transportId: t.id }, 'HLS consumer created');
           this.transportManager.transports.set(t.id, {
@@ -365,7 +372,7 @@ class HlsMuxer {
           const c = await t.consume({
             producerId: producers.audio,
             rtpCapabilities: this.router.rtpCapabilities,
-            paused: false
+            paused: true  // K15 — see video consumer above
           });
           log.info({ arn, consumerId: c.id, producerId: producers.audio, kind: 'audio', transportId: t.id }, 'HLS consumer created');
           this.transportManager.transports.set(t.id, {
@@ -511,15 +518,24 @@ class HlsMuxer {
           }
         });
 
-        // Request keyframes after a short delay to ensure FFmpeg has bound
-        // its UDP ports. The consumer starts immediately (paused: false) so
-        // mediasoup sends a PLI on creation, but FFmpeg may not be listening
-        // yet. Fire additional PLIs to guarantee decoder start.
+        // K15 (mirrored from RecordingManager): give ffmpeg ~200ms to bind
+        // its UDP sockets, THEN resume the (paused) consumers + immediately
+        // request a keyframe. Without this ordering, RTP raced ahead of
+        // ffmpeg's listen and the first keyframe got dropped — leaving the
+        // decoder stuck waiting ~5-10s for the next IDR, so the first HLS
+        // segment was un-renderable. Belt-and-suspenders PLIs at 700/1500ms
+        // cover any RTCP-not-yet-up race within mediasoup itself.
+        setTimeout(async () => {
+          try { if (videoConsumer) await videoConsumer.resume(); } catch (_) {}
+          try { if (audioConsumer) await audioConsumer.resume(); } catch (_) {}
+          try { if (videoConsumer) videoConsumer.requestKeyFrame(); } catch (_) {}
+        }, 200);
+
         let pliTimer = null;
         if (videoConsumer) {
           setTimeout(() => {
             try { videoConsumer.requestKeyFrame(); } catch (_) {}
-          }, 500);
+          }, 700);
           setTimeout(() => {
             try { videoConsumer.requestKeyFrame(); } catch (_) {}
           }, 1500);
