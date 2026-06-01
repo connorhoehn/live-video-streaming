@@ -5,8 +5,6 @@
 # migration-validation backlog:
 #
 #   I1 cross-pod fan-out          → scripts/validate-cross-pod-watch.sh
-#                                   (run twice: vanilla, then with
-#                                   USE_DCORE_PEER_MESSAGING=true)
 #   I2 channel ownership routing  → scripts/validate-channel-pinning.sh
 #   I3 pod-restart resilience     → scripts/validate-pod-kill.sh
 #
@@ -20,9 +18,6 @@
 # validate-mode-parity.sh.
 #
 # Env:
-#   SKIP_PEER_MESSAGING=1   skip the second cross-pod-watch run with the
-#                           Phase F flag on (set when distributed-core's
-#                           PeerMessaging instance isn't available)
 #   PUBLISH_SECS / WHEP_SECS  forwarded to validate-cross-pod-watch.sh
 #
 # Exit codes: 0 all green, 1 any validator failed, 2 tooling missing.
@@ -30,7 +25,6 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-SKIP_PEER_MESSAGING=${SKIP_PEER_MESSAGING:-0}
 
 if [ -t 1 ]; then
   G='\033[32m'; R='\033[31m'; Y='\033[33m'; B='\033[36m'; D='\033[2m'; N='\033[0m'
@@ -70,41 +64,9 @@ run_step() {
   fi
 }
 
-# ── I1: cross-pod fan-out, twice ─────────────────────────────────────────────
-run_step "I1.a cross-pod-watch (HTTP mesh-pipe — default)" \
+# ── I1: cross-pod fan-out (mesh-pipe RPC via dcore PeerMessaging) ────────────
+run_step "I1 cross-pod-watch" \
   "$SCRIPT_DIR/validate-cross-pod-watch.sh" || true
-
-if [ "$SKIP_PEER_MESSAGING" -ne 1 ]; then
-  hdr "I1.b cross-pod-watch with USE_DCORE_PEER_MESSAGING=true"
-  printf "  ${D}setting env on every sfu pod via kubectl set env...${N}\n"
-  if kubectl -n live-streaming set env statefulset/sfu USE_DCORE_PEER_MESSAGING=true \
-       >/tmp/peer-msg-env.log 2>&1; then
-    printf "  ${G}✓${N} env applied\n"
-    if kubectl -n live-streaming rollout status statefulset/sfu --timeout=180s \
-         >/dev/null 2>&1; then
-      printf "  ${G}✓${N} rollout converged\n"
-      if "$SCRIPT_DIR/validate-cross-pod-watch.sh"; then
-        printf "${G}✓ I1.b passed${N}\n"
-      else
-        printf "${R}✗ I1.b FAILED${N}\n"
-        FAILED+=("I1.b cross-pod-watch with peer-messaging")
-      fi
-    else
-      printf "${R}✗${N} rollout did not converge after env change\n"
-      FAILED+=("I1.b rollout")
-    fi
-    printf "  ${D}reverting env...${N}\n"
-    kubectl -n live-streaming set env statefulset/sfu USE_DCORE_PEER_MESSAGING- \
-      >/dev/null 2>&1 || true
-    kubectl -n live-streaming rollout status statefulset/sfu --timeout=180s \
-      >/dev/null 2>&1 || true
-  else
-    printf "${R}✗${N} could not set USE_DCORE_PEER_MESSAGING env\n"
-    FAILED+=("I1.b env-set")
-  fi
-else
-  hdr "I1.b cross-pod-watch with peer-messaging (SKIPPED via SKIP_PEER_MESSAGING=1)"
-fi
 
 # ── I2: channel ownership routing ────────────────────────────────────────────
 run_step "I2 channel-pinning (ownership routing)" \

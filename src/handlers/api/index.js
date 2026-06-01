@@ -52,11 +52,6 @@ const jwksHandler = require('../../api/jwks');
 const metricsHandler = require('../../api/metrics');
 const getProducers = require('../../api/producers/index');
 
-// Mesh pipe API (inter-node fan-out)
-const meshHandshake = require('../../api/mesh/handshake');
-const meshProduce = require('../../api/mesh/produce');
-const meshReset = require('../../api/mesh/reset');
-
 // Debug state snapshot
 const debugState = require('../../api/debug/state');
 const debugAggregate = require('../../api/debug/aggregate');
@@ -567,11 +562,6 @@ module.exports = (dependencies) => {
     const mappings = dependencies.peerManager.getAllStreamMappings();
     res.json(mappings);
   });
-
-  // Mesh pipe routes (inter-node fan-out)
-  router.post('/mesh/pipe/handshake', meshHandshake(dependencies));
-  router.post('/mesh/pipe/produce', meshProduce(dependencies));
-  router.post('/mesh/pipe/reset', meshReset(dependencies));
 
   // Cluster snapshot (dashboard Cluster tab)
   router.get('/cluster/snapshot', clusterSnapshot(dependencies));

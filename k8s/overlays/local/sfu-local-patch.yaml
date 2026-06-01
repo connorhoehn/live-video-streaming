@@ -9,8 +9,6 @@
 #
 # This overlay turns the base into a *fully distributed dev cluster*:
 #   - 3 SFU replicas so Raft / mesh fan-out / cross-pod media all exercise.
-#   - dcore mode on by default (COORDINATION_OWNERSHIP
-#     + USE_DCORE_PEER_MESSAGING), so local matches what production runs.
 #   - SEED_NODES uses the headless StatefulSet DNS so cross-pod gossip
 #     converges without manual configuration.
 #   - MEDIASOUP_ANNOUNCED_IP_TCP=127.0.0.1 so the browser-publish path
@@ -34,22 +32,12 @@
   path: /spec/replicas
   value: 3
 
-# ── Dcore activation env ────────────────────────────────────────────────────
-- op: add
-  path: /spec/template/spec/containers/0/env/-
-  value:
-    name: COORDINATION_OWNERSHIP
-    value: "on"
+# ── SEED_NODES for cross-pod gossip via headless StatefulSet DNS ───────────
 - op: add
   path: /spec/template/spec/containers/0/env/-
   value:
     name: SEED_NODES
     value: "sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101"
-- op: add
-  path: /spec/template/spec/containers/0/env/-
-  value:
-    name: USE_DCORE_PEER_MESSAGING
-    value: "true"
 
 # ── Browser-publishable: ICE-TCP candidate IP = host loopback ──────────────
 # Cross-pod media still uses UDP via MEDIASOUP_ANNOUNCED_IP (pod IP, from

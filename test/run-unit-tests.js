@@ -61,7 +61,6 @@ const UNIT_TESTS = [
   'api/cluster/snapshot.test.js',
   'api/rooms/rooms.test.js',
   'api/stats/getStats.test.js',
-  'api/mesh/produce.test.js',
   'api/pipe-transports/pipe-transports.test.js',
   'api/pipe-transports/cleanup-pipe-produce.test.js',
   'api/jwks-metrics.test.js',

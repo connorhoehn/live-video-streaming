@@ -9,29 +9,28 @@
  *   - Phase 2's resource:claimed listener can call ensurePipe freely
  *     alongside _scan() without double-handshake.
  *
- * Mocks transportManager + http so no real network/mediasoup involved.
+ * Mocks transportManager + peerMessaging so no real network/mediasoup
+ * involved. (HTTP fan-out path was removed in hub#1007; handshake now
+ * rides distributed-core PeerMessaging.)
  */
 
 const assert = require('assert');
 
-// We need to intercept makeHttpRequest. The simplest approach is to
-// mock the utils/http module via require.cache.
-const httpMockKey = require.resolve('../src/utils/http');
-let httpCalls = 0;
-require.cache[httpMockKey] = {
-  id: httpMockKey,
-  filename: httpMockKey,
-  loaded: true,
-  exports: {
-    makeHttpRequest: async () => {
-      httpCalls++;
-      // Simulate handshake response.
-      return JSON.stringify({ ip: '10.0.0.2', port: 41001, srtpParameters: null });
-    },
-  },
-};
-
 const MeshPipeManager = require('../src/mesh/MeshPipeManager');
+
+let handshakeCalls = 0;
+function makeMockPeerMessaging() {
+  return {
+    requestPeer: async (_peerId, topic, _payload, _opts) => {
+      if (topic === 'mesh.pipe.handshake') {
+        handshakeCalls++;
+        return { ip: '10.0.0.2', port: 41001, srtpParameters: null };
+      }
+      return null;
+    },
+    sendToPeer: async () => {},
+  };
+}
 
 function mockTransportManager() {
   let id = 0;
@@ -60,7 +59,7 @@ function mockTransportManager() {
 
 async function testConcurrentEnsureReturnsSamePromise() {
   console.log('  Concurrent ensurePipe returns the same in-flight promise');
-  httpCalls = 0;
+  handshakeCalls = 0;
   const m = new MeshPipeManager({
     nodeId: 'sfu-A',
     router: {},
@@ -68,6 +67,7 @@ async function testConcurrentEnsureReturnsSamePromise() {
     redisMesh: { connected: true, getActiveNodes: async () => [] },
     listenIp: '10.0.0.1',
     announcedIp: '10.0.0.1',
+    peerMessaging: makeMockPeerMessaging(),
   });
 
   const remote = { id: 'sfu-B', host: '10.0.0.2', port: 3001 };
@@ -78,14 +78,14 @@ async function testConcurrentEnsureReturnsSamePromise() {
   ]);
   assert.strictEqual(a, b, 'first two ensurePipe calls must return same pipe');
   assert.strictEqual(b, c, 'all three concurrent calls must return same pipe');
-  // Critical: only ONE handshake HTTP call regardless of concurrency.
-  assert.strictEqual(httpCalls, 1, `expected 1 handshake, got ${httpCalls}`);
+  // Critical: only ONE handshake RPC regardless of concurrency.
+  assert.strictEqual(handshakeCalls, 1, `expected 1 handshake, got ${handshakeCalls}`);
   console.log('  [PASS]');
 }
 
 async function testRepeatedEnsureNoExtraHandshake() {
   console.log('  Repeated ensurePipe after settle returns existing pipe — no new handshake');
-  httpCalls = 0;
+  handshakeCalls = 0;
   const m = new MeshPipeManager({
     nodeId: 'sfu-A',
     router: {},
@@ -93,6 +93,7 @@ async function testRepeatedEnsureNoExtraHandshake() {
     redisMesh: { connected: true, getActiveNodes: async () => [] },
     listenIp: '10.0.0.1',
     announcedIp: '10.0.0.1',
+    peerMessaging: makeMockPeerMessaging(),
   });
 
   const remote = { id: 'sfu-B', host: '10.0.0.2', port: 3001 };
@@ -101,7 +102,7 @@ async function testRepeatedEnsureNoExtraHandshake() {
   const third = await m.ensurePipe(remote);
   assert.strictEqual(first, second);
   assert.strictEqual(second, third);
-  assert.strictEqual(httpCalls, 1, `expected 1 handshake total, got ${httpCalls}`);
+  assert.strictEqual(handshakeCalls, 1, `expected 1 handshake total, got ${handshakeCalls}`);
   console.log('  [PASS]');
 }
 
