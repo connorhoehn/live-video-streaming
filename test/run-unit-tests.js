@@ -100,6 +100,7 @@ const UNIT_TESTS = [
   'jwks.test.js',
   'jwt-metrics.test.js',
   'MediaSoupLoadPlacement.test.js',
+  'mesh-pipe-dcore-transport.test.js',
   'meshpipe-idempotency.test.js',
   'metrics-prom.test.js',
   'participant-tokens.test.js',

@@ -95,21 +95,9 @@ if [ "$DCORE_BOOTS" -lt "$COUNT" ]; then
   SUMMARY="FAIL: $((COUNT - DCORE_BOOTS))/$COUNT pods not in dcore mode"; exit 1
 fi
 
-# ──────────────────────────────────────────────────────────────────────────────
-hdr "3. assert USE_DISTRIBUTED_CORE=true env on each pod"
-ENV_OK=0
-for pod in $PODS; do
-  VAL=$(kubectl -n "$NS" exec "$pod" -- /bin/sh -c 'echo "$USE_DISTRIBUTED_CORE"' 2>/dev/null | tr -d ' \r\n')
-  if [ "$VAL" = "true" ]; then
-    ok "$pod: USE_DISTRIBUTED_CORE=true"
-    ENV_OK=$((ENV_OK+1))
-  else
-    bad "$pod: USE_DISTRIBUTED_CORE='$VAL' (expected 'true')"
-  fi
-done
-if [ "$ENV_OK" -lt "$COUNT" ]; then
-  SUMMARY="FAIL: $((COUNT - ENV_OK))/$COUNT pods missing dcore env"; exit 1
-fi
+# Step 3 (env-var probe for USE_DISTRIBUTED_CORE) removed 2026-06-01 —
+# the flag was deleted from source. dcore is now unconditionally on.
+# The boot-log probe above is sufficient evidence the pods are in dcore mode.
 
 # ──────────────────────────────────────────────────────────────────────────────
 hdr "4. discover wcli + sfu-0 + sfu-1"

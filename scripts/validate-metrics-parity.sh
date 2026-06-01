@@ -101,18 +101,11 @@ DCORE_ONLY=(
 )
 
 # ── auto-detect mode ─────────────────────────────────────────────────────────
+# USE_DISTRIBUTED_CORE flag was deleted 2026-06-01 — dcore is unconditionally
+# on, so this always reports dcore. Kept for invocation back-compat
+# (other scripts pass --mode auto).
 detect_mode() {
-  # Probe sfu-0's env directly. Previously we sniffed /api/metrics for the
-  # presence of dcore_cluster_size, but that metric is now eagerly registered
-  # at app boot regardless of mode (K1 fix), so it always emits even in
-  # legacy. Env probe is the authoritative signal.
-  local v
-  v=$(kubectl -n "$NS" exec sfu-0 -- /bin/sh -c 'echo $USE_DISTRIBUTED_CORE' 2>/dev/null | tr -d '\r')
-  if [ "$v" = "true" ]; then
-    echo dcore
-  else
-    echo legacy
-  fi
+  echo dcore
 }
 
 if [ "$MODE" = "auto" ]; then

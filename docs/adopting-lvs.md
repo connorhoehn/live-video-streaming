@@ -42,7 +42,6 @@ The repo ships two Kustomize overlays under `k8s/overlays/`:
 
 For a production 3-pod cluster, start from `k8s/base/` and patch in:
 - `SEED_NODES=sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101` — gossip seeds
-- `USE_DCORE_PEER_MESSAGING=true` — mesh.pipe.* RPCs over PeerMessaging (optional)
 - Domain / TLS / scaling specifics
 
 ---
@@ -283,18 +282,20 @@ The Grafana dashboard lives at `k8s/grafana.yaml`.
 | `GetStream` | `GET /api/channels/:arn` + `/producers` | Live state from the SFU |
 | EventBridge events | `webhookUrl` per channel | LVS dispatches `stream.started`, `stream.ended`, `recording.completed`, etc. |
 
-### Web Broadcast SDK shim
+### Web Broadcast SDK shim (deprecated)
 
-The shim lives at `web-broadcast-shim/` and exposes the IVS Stage SDK
-surface against LVS endpoints. It handles RTCPeerConnection health,
-auto-reconnect, and the standard `PUBLISH_ERROR` / `SUBSCRIBE_ERROR`
-states. Drop-in for `@amazon-ivs/stage-sdk` consumers.
+`web-broadcast-shim/` still exists for back-compat with `@amazon-ivs/stage-sdk`
+consumers, but is **deprecated**. New code should use the LVS-native SDK at
+`packages/lvs-client/` (`@connorhoehn/lvs-client`). Shim deletion is tracked
+as hub#1190 (blocked on external consumer migration).
 
-### Player SDK shim
+### Player
 
-The shim at `player-shim/` wraps `hls.js` plus the
-`TEXT_METADATA_CUE` extraction logic so existing `@amazon-ivs/player`
-code paths work against the LVS HLS surface.
+LVS does not ship a player shim. Use `hls.js` directly against
+`/api/channels/:arn/hls/playlist.m3u8`. For consumers that previously bound
+to IVS Player's `TEXT_METADATA_CUE`, read DATERANGE tags via hls.js
+`frag-changed` events instead (`@amazon-ivs/player`'s `TEXT_METADATA_CUE`
+only fired on in-band ID3, not DATERANGE).
 
 ---
 
@@ -319,8 +320,9 @@ limits from a per-account config service.
 
 ## Feature status
 
-All features are always active — `USE_DISTRIBUTED_CORE` has been removed;
-distributed-core is the only coordination mode.
+All features are always active — both `USE_DISTRIBUTED_CORE` and
+`USE_DCORE_PEER_MESSAGING` have been removed; distributed-core is the only
+coordination mode, mesh-pipe RPC always rides PeerMessaging.
 
 | Feature | Status |
 |---|---|
@@ -332,7 +334,7 @@ distributed-core is the only coordination mode.
 | `recording-gc` retention worker | ✅ always on (leader-elected) |
 | In-process `channel-reaper` singleton | ✅ always on (leader-elected) |
 | Raft-backed channel ownership router | ✅ always on |
-| Mesh pipe RPC over PeerMessaging | optional — set `USE_DCORE_PEER_MESSAGING=true` |
+| Mesh pipe RPC over PeerMessaging | ✅ always on |
 
 ---
 

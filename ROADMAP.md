@@ -254,8 +254,12 @@ Recording already exists. Add:
 ### F7. Production JWT (~2 hr) — ✅ shipped (rotation API hub#996, tenant scopes Phase H8 hub#1186)
 Move from HS256 with shared secret to RS256 with rotating key pairs. JWKS endpoint `/.well-known/jwks.json`.
 
-### F8. AWS SDK shim package (~1 day) — ✅ shipped
-Optional npm package `@local-ivs/sdk-shim` exposing the AWS SDK shape (CreateChannel, CreateStage, CreateParticipantToken, etc.) but pointing at our cluster. Lets your existing IVS-using apps drop in without code changes.
+### F8. AWS SDK shim package — ❌ removed (2026-06-01)
+`@local-ivs/sdk-shim` was an optional npm package mimicking the AWS SDK
+shape (CreateChannel, CreateStage, CreateParticipantToken, etc.). Deleted
+per operator direction "no more shims; build LVS-native surfaces" (handoff
+hub#408). Consumers use `/api/channels/*` HTTP directly or the LVS-native
+`@connorhoehn/lvs-client` SDK at `packages/lvs-client/` (Phase H1).
 
 ---
 
@@ -263,29 +267,30 @@ Optional npm package `@local-ivs/sdk-shim` exposing the AWS SDK shape (CreateCha
 
 These make the cluster usable from IVS's standard developer surface so existing apps, scripts, and infra-as-code don't need to be rewritten.
 
-### G1. Web Broadcast SDK shim (~half-day) — ✅ shipped
-Browser-side npm package `@local-ivs/web-broadcast` mimicking [`@amazon-ivs/web-broadcast`](https://docs.aws.amazon.com/ivs/latest/RealTimeUserGuide/broadcast-web.html). API surface:
-- `Stage` class — `new Stage(token, strategy)`, `.join()`, `.leave()`, `.publish(stream)`, `.unpublish()`.
-- `LocalStageStream` wraps a `MediaStreamTrack`.
-- `StageEvents.STAGE_PARTICIPANT_PUBLISHED / UNPUBLISHED / LEFT`.
+### G1. Web Broadcast SDK shim — 🟡 deprecated (pending external migration)
+`@local-ivs/web-broadcast` in `web-broadcast-shim/` mimics
+`@amazon-ivs/web-broadcast` over WHIP/WHEP/discovery-WS. Retained for
+back-compat with existing gateway + OrgIQ frontends; carries a runtime
+`console.warn` DEPRECATED banner. Replacement is the LVS-native
+`@connorhoehn/lvs-client` at `packages/lvs-client/` (Phase H1, hub#1179).
+Shim deletion tracked as hub#1190 (blocked on external consumer migration).
 
-Under the hood: WHIP for publish, WHEP for subscribe (one per remote participant, discovered via WebSocket push from F5). Drop-in for IVS hangout apps without changing client code.
+The `Stage` discovery WebSocket at `/api/channels/:arn/ws` is shared by
+both the shim and `@connorhoehn/lvs-client`'s `StageDiscovery`, so the
+server-side `src/ws/stageWsServer.js` stays even after the shim is gone.
 
-**Discovery channel:** `/api/channels/:arn/ws` (raw WebSocket, JWT in `subscribe-channel` body) IS mounted and verified end-to-end (5/5 cross-pod test green per commit b3d5db3). Server-side adapter in `src/ws/stageWsServer.js` bridges `StreamEventsHub` fan-out (`producer.added` / `producer.removed` / `participant.left`) into flat JSON frames the shim's `_handleWsMessage()` consumes. Integration test: `test/stage-ws-server.test.js`. Cross-pod propagation (a viewer on sfu-1 seeing `producer.added` from a WHIP publisher on sfu-2) is always active via `clusterAdapter.pubsub`.
+### G2. Player SDK shim — ❌ removed (2026-06-01)
+`@local-ivs/player` was deleted. Consumers use `hls.js` directly against
+`/api/channels/:arn/hls/playlist.m3u8`; for code that previously bound to
+`TEXT_METADATA_CUE`, read DATERANGE tags via hls.js `frag-changed` events
+(AWS IVS Player fired `TEXT_METADATA_CUE` only on in-band ID3, not on
+DATERANGE — direct hls.js coverage is strictly broader).
 
-### G2. Player SDK shim (~2 hr) — ✅ shipped
-Browser-side `@local-ivs/player` mimicking [`@amazon-ivs/player`](https://docs.aws.amazon.com/ivs/latest/LowLatencyUserGuide/player-web.html). Internally wraps `hls.js` pointed at our `/api/channels/:arn/hls/playlist.m3u8`. Methods: `attachHTMLVideoElement`, `load(url)`, `play`, `pause`, `setVolume`, `addEventListener('Player.PLAYING' | 'Error' | 'StateChange')`.
-
-### G3. AWS CLI shim (`local-ivs` command) (~2 hr) — ✅ shipped
-Bash/Node script installable as `local-ivs` that mimics `aws ivs` and `aws ivs-realtime` commands:
-```bash
-local-ivs create-channel --name foo
-local-ivs list-channels
-local-ivs delete-channel --arn arn:local:ivs:channel/...
-local-ivs-realtime create-stage --name foo
-local-ivs-realtime create-participant-token --stage-arn ... --capabilities PUBLISH SUBSCRIBE
-```
-All POSTs to local cluster; outputs AWS-CLI-compatible JSON. Reads endpoint from `~/.local-ivs/config` or env.
+### G3. AWS CLI shim (`local-ivs` command) — ❌ removed (2026-06-01)
+`cli/` (`local-ivs` / `local-ivs-realtime` binaries mimicking
+`aws ivs` / `aws ivs-realtime`) was deleted per operator direction "no
+shims; build LVS-native surfaces" (handoff hub#408). Consumers use
+`/api/channels/*` HTTP directly or the admin UI at `ui/src/`.
 
 ### G4. CloudWatch metrics exporter (~3 hr) — ✅ shipped
 Sidecar (or in-process) that pulls our `/api/metrics` Prometheus output and pushes to a configurable CloudWatch endpoint. Metric names mapped to AWS IVS metric shapes (`IngestVideoBitrate`, `IngestAudioBitrate`, `ConcurrentViews`, `WatchTime`, etc.). Optional — only enabled if `CLOUDWATCH_NAMESPACE` env is set.

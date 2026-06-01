@@ -63,17 +63,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-hdr "0. preflight — dcore mode + ≥2 sfu pods"
-ENV_OUT=$(kubectl -n "$NS" exec sfu-0 -- /bin/sh -c 'echo $USE_DISTRIBUTED_CORE' 2>/dev/null | tr -d '\r')
-if [ "$ENV_OUT" != "true" ]; then
-  bad "sfu-0 not in dcore mode (USE_DISTRIBUTED_CORE='$ENV_OUT')"; exit 1
-fi
-ok "sfu-0 in dcore mode"
-COORD_OUT=$(kubectl -n "$NS" exec sfu-0 -- /bin/sh -c 'echo $COORDINATION_OWNERSHIP' 2>/dev/null | tr -d '\r')
-if [ "$COORD_OUT" != "on" ]; then
-  bad "sfu-0 COORDINATION_OWNERSHIP='$COORD_OUT' (expected 'on')"; exit 1
-fi
-ok "COORDINATION_OWNERSHIP=on"
+hdr "0. preflight — ≥2 sfu pods"
+# dcore mode + COORDINATION_OWNERSHIP env probes removed 2026-06-01 — both
+# flags were deleted from source; dcore is unconditionally on.
 WCLI=$(kubectl -n "$NS" get pod -l app=wcli -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
 [ -z "$WCLI" ] && { bad "wcli pod not found"; exit 1; }
 ok "wcli driver = $WCLI"

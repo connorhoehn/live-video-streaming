@@ -301,7 +301,7 @@ const declarations = [
     name: 'sfu.producer.added',
     transport: 'signal',
     producer: SFU_PRODUCER,
-    description: 'A mediasoup Producer was created on the cluster — either locally (isPiped=false) or by accepting a pipe from another pod (isPiped=true). Emitted from src/api/channels/index.js:129, src/api/channels/transports.js:102, and src/api/mesh/produce.js:41.',
+    description: 'A mediasoup Producer was created on the cluster — either locally (isPiped=false) or by accepting a pipe from another pod (isPiped=true). Emitted from src/api/channels/index.js + src/api/channels/transports.js; cross-pod pipes are accepted via MeshPipeManager.handleRemoteProduce (PeerMessaging dispatcher).',
     tags: ['sfu', 'control-plane', 'producer'],
     channel: 'stream-events',
     schema: {
@@ -324,7 +324,7 @@ const declarations = [
     name: 'sfu.producer.removed',
     transport: 'signal',
     producer: SFU_PRODUCER,
-    description: 'A mediasoup Producer was closed. Emitted when the underlying transport observer fires "close". Source: src/api/channels/index.js:132, src/api/channels/transports.js:107, src/api/mesh/produce.js:48.',
+    description: 'A mediasoup Producer was closed. Emitted when the underlying transport observer fires "close". Source: src/api/channels/index.js + src/api/channels/transports.js + MeshPipeManager.handleRemoteProduce for cross-pod pipes.',
     tags: ['sfu', 'control-plane', 'producer'],
     channel: 'stream-events',
     schema: {

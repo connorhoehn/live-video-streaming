@@ -85,16 +85,8 @@ if [ "$NUM_PODS" -lt 2 ]; then
   exit 1
 fi
 ok "found $NUM_PODS sfu pods: $PODS"
-
-for pod in $PODS; do
-  ENV_OUT=$(kubectl -n "$NS" exec "$pod" -- /bin/sh -c 'echo $USE_DISTRIBUTED_CORE' 2>/dev/null | tr -d '\r')
-  if [ "$ENV_OUT" = "true" ]; then
-    ok "$pod has USE_DISTRIBUTED_CORE=true"
-  else
-    bad "$pod NOT in dcore mode (USE_DISTRIBUTED_CORE='$ENV_OUT'); skip rest"
-    exit 1
-  fi
-done
+# Per-pod USE_DISTRIBUTED_CORE env probe removed 2026-06-01 — flag was
+# deleted from source; dcore is unconditionally on.
 
 hdr "1. gossip convergence — every pod must see every peer"
 note "settling ${GOSSIP_SETTLE_SEC}s..."

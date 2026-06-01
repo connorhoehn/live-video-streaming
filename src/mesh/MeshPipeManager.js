@@ -238,7 +238,7 @@ class MeshPipeManager {
   }
 
   /**
-   * Called when a remote node POSTs to /api/mesh/pipe/handshake.
+   * Called when a remote peer dispatches mesh.pipe.handshake via PeerMessaging.
    * We are the responder: create our local pipe transport, connect to remote.
    */
   async handleHandshake({ sourceNodeId, ip, port, srtpParameters }) {
@@ -423,7 +423,7 @@ class MeshPipeManager {
         // exists [method:transport.produce]" when the worker has already
         // registered a handler for `id`. This can happen when the pipe
         // transport auto-mirrors producers as a side-effect of consume()
-        // on the source side — by the time our /api/mesh/pipe/produce
+        // on the source side — by the time our mesh.pipe.produce dispatch
         // arrives, mediasoup already has the producer registered.
         // Treating this as idempotent success is safe: the producer
         // exists on this pipe transport with our requested id, which is
