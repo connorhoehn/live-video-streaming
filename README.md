@@ -8,13 +8,12 @@ rewriting their player code.
 ## 1. What this is
 
 **Strategic role.** This repo is infrastructure: the streaming-backend
-substitute for AWS IVS. Consumers point an `@amazon-ivs/web-broadcast`
-or `@amazon-ivs/player` instance at our HTTP/WebSocket surface and the
-familiar IVS API verbs (channels, stream keys, WHIP/WHEP for Stages,
-HLS for broadcast, recording, IVS Chat over WebSocket, timed metadata)
-all behave the way the existing client code expects. Drop-in shims at
-`web-broadcast-shim/` and `player-shim/` ship as `@local-ivs/*` packages
-for consumers that want a typed surface.
+substitute for AWS IVS. The HTTP / WebSocket surface (channels, stream
+keys, WHIP/WHEP, HLS, recording, IVS Chat, timed metadata) is the
+contract. New consumers use `@connorhoehn/lvs-client` (LVS-native
+TypeScript SDK at `packages/lvs-client/`). One deprecated drop-in shim
+remains for back-compat with existing AWS-IVS-shaped consumers:
+`web-broadcast-shim/` (gateway + OrgIQ migration tracked as hub#1190).
 
 **Dependencies.** Consumes [`distributed-core`](../distributed-core)
 for cluster membership, channel-ownership routing, and leader election
@@ -132,7 +131,9 @@ Key invariants:
 | `hack/`                                     | `dev-up.sh`, `doctor.sh` — the only scripts you need day-to-day  |
 | `scripts/validate-*.sh`                     | Black-box integration tests                                      |
 | `Tiltfile`                                  | Builds, deploys, port-forwards, live-reloads everything          |
-| `cli/`, `wcli/`, `sdk-shim/`, `player-shim/`| IVS-compatible client shims and CLIs                             |
+| `packages/lvs-client/`                      | LVS-native TypeScript SDK (`@connorhoehn/lvs-client`)            |
+| `web-broadcast-shim/`                       | AWS IVS Web-Broadcast drop-in (deprecated, hub#1190)             |
+| `wcli/`                                     | Go-based WHIP publish CLI used by validation scripts             |
 | `ROADMAP.md`, `k8s/README.md`               | Phase tracker; deployment matrix                                 |
 
 ## 4. Local dev setup

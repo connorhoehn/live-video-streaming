@@ -93,10 +93,9 @@ docker_build(
 #
 # The `local` overlay extends `base` with:
 #   - Dev-only pods: tester, wcli + local Traefik ingress (local-ivs.test).
-#   - SFU patch: 3 replicas (full distributed exercise), dcore activation env
-#     (USE_DISTRIBUTED_CORE + COORDINATION_OWNERSHIP + USE_DCORE_PEER_MESSAGING),
-#     SEED_NODES for cross-pod gossip, MEDIASOUP_ANNOUNCED_IP_TCP=127.0.0.1
-#     so browser publish works via `kubectl port-forward 40001:40001`.
+#   - SFU patch: 3 replicas (full distributed exercise), SEED_NODES for
+#     cross-pod gossip, MEDIASOUP_ANNOUNCED_IP_TCP=127.0.0.1 so browser
+#     publish works via `kubectl port-forward 40001:40001`.
 #   - managed-by=tilt label so the Tiltfile guard at line 13 recognizes
 #     ownership.
 #

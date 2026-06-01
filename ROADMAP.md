@@ -1,12 +1,12 @@
 # Roadmap: Local IVS-Compatible Streaming Cluster
 
-## Status snapshot — 2026-05-31
+## Status snapshot — 2026-06-01
 
 The IVS-parity data plane is **complete** (see `.agent/CONSTITUTION.md`
 lines 52–89). Phase F (post-parity extensions) and Phase G (drop-in IVS
-tools) are essentially shipped. Direction shift on 2026-05-30 (operator
-handoff hub#408): stop building deeper into the IVS-emulation shims;
-ship a first-class LVS-native client SDK and the comprehensive engineering
+tools) are shipped. Direction shift on 2026-05-30 (operator handoff
+hub#408): stop building deeper into the IVS-emulation shims; ship a
+first-class LVS-native client SDK and the comprehensive engineering
 surface tracked as Phase H below.
 
 What's actually pending vs the original Phase F/G framing:
@@ -17,11 +17,16 @@ What's actually pending vs the original Phase F/G framing:
   recording-config; long-stream disk pressure path not fully validated.
 - **G8 mobile shims** — intentionally unstarted; out-of-scope unless
   mobile re-enters the picture.
-- **F8 SDK shim packages** and **G1 Web Broadcast SDK shim** —
-  `sdk-shim/`, `web-broadcast-shim/`, `player-shim/` remain in tree
-  for consumer back-compat, but are now **deprecated** in favor of the
-  LVS-native `@connorhoehn/lvs-client` SDK (Phase H1, hub#1179). Shim
-  deletion tracked as hub#1190.
+- **Phase F mesh-pipe RPC flip** — completed 2026-06-01:
+  `USE_DCORE_PEER_MESSAGING` flag deleted, legacy HTTP fan-out path
+  (`src/api/mesh/{handshake,produce,reset}.js`) deleted; cross-pod RPC
+  always rides distributed-core PeerMessaging (hub#1007).
+- **IVS-emulation shims removed (2026-06-01):** `sdk-shim/` (AWS SDK
+  shape) and `cli/` (`local-ivs` / `local-ivs-realtime` AWS-CLI shape)
+  + `player-shim/` (IVS player wrapper) deleted from tree. Consumers
+  migrated to `@connorhoehn/lvs-client` (Phase H1, hub#1179) or direct
+  `/api/channels/*` HTTP. `web-broadcast-shim/` retained for one more
+  external-consumer migration cycle (gateway + OrgIQ → hub#1190).
 
 Phase H (LVS-native engineering surface) is loaded as hub tasks
 #1179–1190 and tracked below in a new section. Active integration-loop
@@ -174,15 +179,15 @@ been removed; distributed-core is the only coordination mode.
 | F5 WebSocket push for stream state | ✅ shipped | `src/ws/stageWsServer.js`, `streamEvents.js`; cross-pod fan-out via `clusterAdapter.pubsub`; recording.state.changed on the bus (1ce8b9d, hub#991) |
 | F6 DVR / time-shifted playback | ✅ shipped | `src/dvr/DvrPlaylist.js`; `GET /api/channels/:arn/dvr/playlist.m3u8` + segments by index; directory-shape recordings + segment-streaming hardening (1938b8d) |
 | F7 Production JWT (RS256 + JWKS) | ✅ shipped | `src/auth/keys.js`, JWKS endpoint always mounted; runtime rotation via `POST /api/admin/keys/rotate` (f4fd85f, hub#996). Tenant claims + per-channel scopes tracked as Phase H8 (hub#1186). |
-| F8 AWS SDK shim packages | 🟡 deprecated | `sdk-shim/`, `web-broadcast-shim/`, `player-shim/` retained for back-compat. Direction shift 2026-05-30: superseded by `@connorhoehn/lvs-client` (Phase H1, hub#1179). Shim deletion: hub#1190. |
+| F8 AWS SDK shim packages | ❌ removed (2026-06-01) | `sdk-shim/`, `cli/`, `player-shim/` deleted from tree. `web-broadcast-shim/` retained pending external migration (gateway + OrgIQ → `@connorhoehn/lvs-client`, hub#1190). |
 
 ## Phase G status — IVS tools compatibility
 
 | Item | Status | Notes |
 |---|---|---|
-| G1 Web Broadcast SDK shim | 🟡 deprecated | `web-broadcast-shim/` retained for back-compat (314320e + 470a5b8). Replaced by LVS-native `@connorhoehn/lvs-client` (Phase H1, hub#1179). Removal: hub#1190. |
-| G2 Player SDK shim | ✅ shipped | `player-shim/` wraps hls.js against `/api/channels/:arn/hls/playlist.m3u8`; metadata test in tree |
-| G3 AWS CLI shim (`local-ivs`) | ✅ shipped | `cli/src/local-ivs.js`, `cli/src/local-ivs-realtime.js` |
+| G1 Web Broadcast SDK shim | 🟡 deprecated | `web-broadcast-shim/` retained pending external-consumer migration (gateway + OrgIQ → `@connorhoehn/lvs-client`, hub#1190). Has DEPRECATED runtime banner. |
+| G2 Player SDK shim | ❌ removed (2026-06-01) | `player-shim/` deleted. Consumer migration path: hls.js + DATERANGE via `frag-changed` events. |
+| G3 AWS CLI shim (`local-ivs`) | ❌ removed (2026-06-01) | `cli/` deleted. Use `/api/channels/*` HTTP directly or LVS admin UI (`ui/src/`). |
 | G4 CloudWatch exporter | ✅ shipped | `src/exporters/CloudWatchExporter.js`; lazy-requires `@aws-sdk/client-cloudwatch`, opt-in via `CLOUDWATCH_NAMESPACE` |
 | G5 EventBridge envelope for webhooks | ✅ shipped | `src/services/webhookDispatcher.js` `buildEventBridgePayload`; opt-in via `WEBHOOK_FORMAT=eventbridge` |
 | G6 IVS Chat compatibility | ✅ shipped | `src/ws/ChatHub.js`, `chatWsServer.js`; ban/unban + chat-token mint via `/api/channels/:arn/chat/*` and `/chat-tokens` |
