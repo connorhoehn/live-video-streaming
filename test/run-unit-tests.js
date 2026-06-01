@@ -155,6 +155,10 @@ const UNIT_TESTS = [
   'ws/streamEvents.test.js',
   'mesh-pipe-idempotency.test.js',
   'recording-gc-cloud.test.js',
+  // Registered 2026-06-01 — node:test runner style (see NODE_TEST_FILES).
+  'managers/ConfigManager.test.js',
+  'managers/PeerManager.test.js',
+  'dvr/DvrPlaylist.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
@@ -167,6 +171,15 @@ const INTEGRATION_TESTS = [
   'api-timed-metadata.test.js',
 ];
 
+// Tests that use Node's built-in `node:test` runner (describe/it/beforeEach).
+// Invoked with `node --test <file>` instead of `node <file>` so describe/it
+// resolve from the test runner's globals + per-suite assertion reporting works.
+const NODE_TEST_FILES = [
+  'managers/ConfigManager.test.js',
+  'managers/PeerManager.test.js',
+  'dvr/DvrPlaylist.test.js',
+];
+
 async function runTest(file) {
   return new Promise((resolve, reject) => {
     const testPath = path.join(__dirname, file);
@@ -175,7 +188,9 @@ async function runTest(file) {
       return resolve({ file, skipped: true });
     }
 
-    const proc = spawn('node', [testPath], {
+    const useNodeTest = NODE_TEST_FILES.includes(file);
+    const args = useNodeTest ? ['--test', testPath] : [testPath];
+    const proc = spawn('node', args, {
       stdio: 'inherit',
       cwd: path.join(__dirname, '..')
     });
