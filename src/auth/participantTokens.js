@@ -19,6 +19,19 @@ function metrics() {
 function sign({ arn, role, participantId, ttlSeconds = 3600 }) {
   if (!arn) throw new Error('arn required');
   if (role !== 'publisher' && role !== 'subscriber') throw new Error('invalid role');
+  // Local-dev escape hatch (hub#1287): when LVS_ISSUE_ADMIN_TOKEN=true and
+  // ADMIN_TOKEN is configured, return the admin token as the participant
+  // token. The JWT RS256 path uses an ephemeral keypair (src/auth/keys.js
+  // generateEphemeral) that rotates on every pod restart, invalidating
+  // every previously-issued token. In local dev this means a single SFU
+  // pod cycle bricks the gateway's hangout flow until the user reloads.
+  // Pairing this with `verifyAny`'s ADMIN_TOKEN wildcard accept makes the
+  // stage-ws + WHEP auth survive SFU restarts. Off by default; flip
+  // explicitly via env so prod never accidentally hands out admin
+  // credentials.
+  if (process.env.LVS_ISSUE_ADMIN_TOKEN === 'true' && process.env.ADMIN_TOKEN) {
+    return process.env.ADMIN_TOKEN;
+  }
   const k = activeKey();
   // participantId is included in the claim so the @local-ivs/web-broadcast
   // shim's isLocal detection works correctly. Without it the shim falls back

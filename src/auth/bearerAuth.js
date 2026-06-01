@@ -14,6 +14,20 @@ function metrics() {
 }
 
 function verifyAny(tok) {
+  // Local-dev escape hatch (hub#1287): when the bearer matches ADMIN_TOKEN,
+  // treat it as a wildcard token good for any arn. This bypasses the JWT
+  // RS256 keypair check entirely, which on this codepath is ephemeral per
+  // pod restart (src/auth/keys.js generateEphemeral) — every SFU pod cycle
+  // invalidates every previously-issued stage token, and the
+  // realtime-modules useLVSHangout stage-ws then immediately 401s. With
+  // ADMIN_TOKEN configured (env-gated; defaults unset in prod), the
+  // frontend can pass the admin secret through as the stage token and the
+  // local-dev hangout flow survives SFU restarts. Callers downstream that
+  // enforce per-arn scoping accept the literal '*' as a wildcard match
+  // (see middleware below + stageWsServer.js).
+  if (process.env.ADMIN_TOKEN && tok === process.env.ADMIN_TOKEN) {
+    return { arn: '*', role: 'admin', exp: Math.floor(Date.now() / 1000) + 3600 };
+  }
   try { return verify(tok); } catch (e) {
     const secret = process.env.JWT_SECRET;
     if (!secret) throw e;
@@ -54,9 +68,13 @@ module.exports = (channelStore) => ({ allowStreamKey, allowJwt, requireRole } = 
       if (allowJwt) {
         try {
           const decoded = verifyAny(tok);
-          if (decoded.arn === arn && (!requireRole || decoded.role === requireRole)) {
+          // arn==='*' is the ADMIN_TOKEN wildcard (see verifyAny header).
+          // role==='admin' bypasses the per-route requireRole gate too.
+          const arnOk = decoded.arn === '*' || decoded.arn === arn;
+          const roleOk = !requireRole || decoded.role === requireRole || decoded.role === 'admin';
+          if (arnOk && roleOk) {
             req.token = decoded;
-            req.authMode = 'jwt';
+            req.authMode = decoded.arn === '*' ? 'admin' : 'jwt';
             return next();
           }
         } catch (_) { /* fall through to 403 */ }

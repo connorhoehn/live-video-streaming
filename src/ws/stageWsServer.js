@@ -337,7 +337,9 @@ function attach(httpServer, { streamEventsHub, roomManager, nodeId }) {
         return closeWith(4401, 'unauthorized');
       }
 
-      if (payload.arn !== arn) {
+      // payload.arn === '*' is the ADMIN_TOKEN wildcard set by verifyAny —
+      // accepts any arn (local-dev escape hatch, see bearerAuth.js header).
+      if (payload.arn !== '*' && payload.arn !== arn) {
         try { ws.send(JSON.stringify({ type: 'error', code: 403, message: 'arn mismatch' })); } catch (_) {}
         return closeWith(4403, 'forbidden');
       }
