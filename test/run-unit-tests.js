@@ -159,6 +159,7 @@ const UNIT_TESTS = [
   'managers/ConfigManager.test.js',
   'managers/PeerManager.test.js',
   'dvr/DvrPlaylist.test.js',
+  'api/admin/disconnect-session.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
@@ -178,6 +179,7 @@ const NODE_TEST_FILES = [
   'managers/ConfigManager.test.js',
   'managers/PeerManager.test.js',
   'dvr/DvrPlaylist.test.js',
+  'api/admin/disconnect-session.test.js',
 ];
 
 async function runTest(file) {

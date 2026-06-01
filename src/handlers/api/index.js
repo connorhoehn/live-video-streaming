@@ -45,6 +45,9 @@ const diagnoseAdmin = require('../../api/admin/diagnose');
 // careful ordering to coexist as routers.
 const { disconnectParticipant, disconnectChatUser } = require('../../api/admin/disconnect');
 
+// Admin: per-transport disconnect (hub#1249 server-side revocation).
+const { disconnectSession } = require('../../api/admin/disconnect-session');
+
 // JWKS endpoint — publishes RS256 public keys so external services
 // (platform-api, websocket-gateway) can verify SFU-minted participant tokens.
 const jwksHandler = require('../../api/jwks');
@@ -102,6 +105,8 @@ module.exports = (dependencies) => {
   // the channels reaper but at different sub-paths.
   router.delete('/admin/channels/:arn/participants/:participantId', disconnectParticipant(dependencies));
   router.delete('/admin/channels/:arn/chat-users/:userId', disconnectChatUser(dependencies));
+  // hub#1249 — per-transport surgical disconnect (reactive revocation).
+  router.post('/admin/channels/:arn/sessions/:transportId/disconnect', disconnectSession(dependencies));
 
   // JWKS — public keys for participant-token verification by external services.
   // Mounted at /api/.well-known/jwks.json (so it lives under the same /api prefix
