@@ -12,11 +12,10 @@
 //     between ffmpeg and the on-disk segment write — that's another
 //     bounded task on its own.
 //
-// Consumer-side note: AWS IVS Player fires `TEXT_METADATA_CUE` only on
-// in-band ID3 frames, NOT on DATERANGE tags. Apps that bind to it (e.g.
-// videonowandlater's AdOverlay.tsx) will need a client-side path that
-// reads DATERANGE — either via hls.js' frag-changed events or via the
-// `@local-ivs/player` shim once that lands. Tracked separately.
+// Consumer-side note: clients that previously bound to AWS IVS Player's
+// `TEXT_METADATA_CUE` (in-band ID3 only) should read DATERANGE directly via
+// hls.js `frag-changed` events. LVS does not ship a player shim — consumers
+// adopt hls.js + LVS-native DATERANGE reading directly.
 //
 // Reads first: docs/audits/2026-04-30-strategic-refresh.md §5.
 
