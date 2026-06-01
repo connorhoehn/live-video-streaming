@@ -515,6 +515,7 @@ class HlsMuxer {
         // its UDP ports. The consumer starts immediately (paused: false) so
         // mediasoup sends a PLI on creation, but FFmpeg may not be listening
         // yet. Fire additional PLIs to guarantee decoder start.
+        let pliTimer = null;
         if (videoConsumer) {
           setTimeout(() => {
             try { videoConsumer.requestKeyFrame(); } catch (_) {}
@@ -522,6 +523,21 @@ class HlsMuxer {
           setTimeout(() => {
             try { videoConsumer.requestKeyFrame(); } catch (_) {}
           }, 1500);
+
+          // hub#1354: sustained PLI loop so ffmpeg can keep closing HLS
+          // segments on IDR boundaries (-hls_flags independent_segments ties
+          // segment rolls to IDRs). Without this, the browser publisher's
+          // encoder back-off raises its idle keyframe interval past
+          // `-hls_time`, ffmpeg writes into seg_00000.ts forever, and the
+          // playlist never advances past MEDIA-SEQUENCE:0. Interval matches
+          // `-hls_time` so every requested IDR gives ffmpeg a fresh segment
+          // boundary within ~1 RTT.
+          const pliIntervalMs = parseInt(process.env.HLS_PLI_INTERVAL_MS, 10) || 2000;
+          pliTimer = setInterval(() => {
+            if (!videoConsumer || videoConsumer.closed || videoConsumer.producerPaused) return;
+            try { videoConsumer.requestKeyFrame(); } catch (_) {}
+          }, pliIntervalMs);
+          if (typeof pliTimer.unref === 'function') pliTimer.unref();
         }
 
         // Optional in-band ID3 injection (hub#148) — operator opts in via
@@ -558,7 +574,7 @@ class HlsMuxer {
 
         this.sessions.set(arn, {
           dir, transports, consumers, ffmpegProc, startedAt: new Date(),
-          sdpPath, videoPort, audioPort, abr, id3Injector,
+          sdpPath, videoPort, audioPort, abr, id3Injector, pliTimer,
         });
         // Session started successfully — clear any previous failure timestamp.
         this._failedAt.delete(arn);
@@ -594,6 +610,9 @@ class HlsMuxer {
     const s = this.sessions.get(arn);
     if (!s) return;
     this.sessions.delete(arn);
+    if (s.pliTimer) {
+      try { clearInterval(s.pliTimer); } catch (_) {}
+    }
     if (s.id3Injector) {
       try { s.id3Injector.stop(); } catch (_) {}
     }
