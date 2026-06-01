@@ -291,6 +291,28 @@ const recordingFinalize = new promClient.Histogram({
   registers: [register]
 });
 
+// hub#1356 — HLS segment-roll SLI. Surface for "HLS playback cut off after
+// the first few seconds" (hub#1354 class of bug). The gauge tracks
+// seconds-since-last-segment-roll per active HLS arn; the counter
+// increments each time the watchdog observes a stall threshold cross.
+// Together they answer "is ffmpeg still rolling segments?" without
+// requiring an SSH-into-pod-and-ls dance.
+//
+// Cardinality: per-arn (hashed via arnHash) — at most one entry per
+// active HLS session. Removed on session cleanup via clearHlsSession.
+const hlsSegmentSecondsSinceRoll = new promClient.Gauge({
+  name: 'sfu_hls_segment_seconds_since_last_roll',
+  help: 'Seconds since the most recent HLS segment file was written for this arn (0 = healthy; >3x hls_time = ffmpeg stalled)',
+  labelNames: ['node_id', 'arn_hash'],
+  registers: [register]
+});
+const hlsSegmentWatchdog = new promClient.Counter({
+  name: 'sfu_hls_segment_watchdog_total',
+  help: 'Count of HLS sessions where the segment-roll watchdog detected a stall (>3x hls_time since last write)',
+  labelNames: ['node_id', 'arn_hash'],
+  registers: [register]
+});
+
 // -------- Helper API --------
 
 function nodeLabel() {
@@ -516,6 +538,30 @@ function observeRecordingFinalize({ destination, outcome, durationSec }) {
   } catch (_) { /* defensive */ }
 }
 
+// hub#1356 — HLS segment-roll SLI helpers.
+function setHlsSecondsSinceRoll(arn, secondsSinceRoll) {
+  if (!arn) return;
+  if (typeof secondsSinceRoll !== 'number' || !isFinite(secondsSinceRoll) || secondsSinceRoll < 0) return;
+  try {
+    hlsSegmentSecondsSinceRoll.labels(nodeLabel(), arnHash(arn)).set(secondsSinceRoll);
+  } catch (_) { /* defensive */ }
+}
+function incHlsSegmentWatchdog(arn) {
+  if (!arn) return;
+  try {
+    hlsSegmentWatchdog.labels(nodeLabel(), arnHash(arn)).inc();
+  } catch (_) { /* defensive */ }
+}
+function clearHlsSession(arn) {
+  if (!arn) return;
+  const h = arnHash(arn);
+  try {
+    hlsSegmentSecondsSinceRoll.remove(nodeLabel(), h);
+  } catch (_) { /* defensive */ }
+  // counter not removed — keep historical inc count for the "this channel
+  // has had N watchdog hits over its lifetime" trace.
+}
+
 // hub#1236 — when a room fully drains we want the gauge series to disappear
 // from /metrics so the SfuFanoutSkew alert doesn't latch on a closed
 // channel. The Gauge `.remove(...)` API takes the label values.
@@ -540,9 +586,15 @@ module.exports = {
     streamBytes, streamJitter, streamRtt, streamFps, streamKeyframeInterval,
     pipeStreamBitrate, pipeStreamPacketsLost, activeTransports, podTransportCount,
     // hub#1236
-    fanoutExpected, fanoutActual, fanoutSkew
+    fanoutExpected, fanoutActual, fanoutSkew,
+    // hub#1356
+    hlsSegmentSecondsSinceRoll
   },
-  counters: { icePairSelected, meshPipeBytes, recordingBytes },
+  counters: {
+    icePairSelected, meshPipeBytes, recordingBytes,
+    // hub#1356
+    hlsSegmentWatchdog
+  },
   histograms: {
     dtlsHandshakeDuration, whipDuration, recordingDuration,
     // hub#1236
@@ -574,5 +626,9 @@ module.exports = {
   arnHash,
   // hub#1255 — recording finalize SLI
   observeRecordingFinalize,
+  // hub#1356 — HLS segment-roll SLI
+  setHlsSecondsSinceRoll,
+  incHlsSegmentWatchdog,
+  clearHlsSession,
   nodeLabel
 };

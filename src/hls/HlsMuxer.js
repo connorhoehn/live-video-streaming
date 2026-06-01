@@ -14,6 +14,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const net = require('net');
 const log = require('../log').child({ subsystem: 'hls' });
+const metrics = require('../observability/metrics');
 
 const ANNOUNCED_IP = process.env.MESH_ANNOUNCED_IP || '127.0.0.1';
 
@@ -637,6 +638,9 @@ class HlsMuxer {
       try { this.transportManager.transports.delete(t.id); } catch (_) {}
       try { t.close(); } catch (_) {}
     }
+    // hub#1356 — remove this arn's gauge so the SfuHlsSegmentsNotRolling
+    // alert doesn't latch on a closed session.
+    metrics.clearHlsSession(arn);
   }
 
   /**
@@ -686,7 +690,10 @@ class HlsMuxer {
       }
     }
 
-    // Pass 2: stop running sessions whose producers are all gone.
+    // Pass 2: stop running sessions whose producers are all gone, AND
+    // observe segment-roll cadence for the rest (hub#1356 SLI).
+    const hlsTimeSec = parseInt(process.env.HLS_TIME_SEC, 10) || 2;
+    const stallThresholdSec = hlsTimeSec * 3;
     for (const arn of [...this.sessions.keys()]) {
       const s = this.sessions.get(arn);
       if (!s || !s.ffmpegProc || s.ffmpegProc.killed) continue;
@@ -696,7 +703,28 @@ class HlsMuxer {
         // Once stopped, drop the wanted bit too — re-WHIP creates a fresh
         // producer which will re-request via the WHIP handler.
         this._wantedChannels.delete(arn);
+        continue;
       }
+      // hub#1356 — segment-roll watchdog. Observes mtime of playlist.m3u8
+      // (rewritten each segment roll) and reports seconds-since-last-roll.
+      // If stalled past 3x hls_time, increments the watchdog counter — the
+      // SfuHlsSegmentsNotRolling alert (followup) keys off this signal.
+      try {
+        const playlistPath = path.join(s.dir, 'playlist.m3u8');
+        const st = fs.statSync(playlistPath);
+        const secondsSinceRoll = Math.max(0, (Date.now() - st.mtimeMs) / 1000);
+        metrics.setHlsSecondsSinceRoll(arn, secondsSinceRoll);
+        if (secondsSinceRoll > stallThresholdSec) {
+          metrics.incHlsSegmentWatchdog(arn);
+          if (!s._stallWarned) {
+            log.warn({ arn, secondsSinceRoll, stallThresholdSec }, 'HLS segment-roll stalled');
+            s._stallWarned = true;
+          }
+        } else if (s._stallWarned && secondsSinceRoll < hlsTimeSec) {
+          log.info({ arn, secondsSinceRoll }, 'HLS segment-roll recovered');
+          s._stallWarned = false;
+        }
+      } catch (_) { /* playlist not yet written — first tick, no problem */ }
     }
   }
 

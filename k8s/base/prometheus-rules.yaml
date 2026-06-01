@@ -91,3 +91,24 @@ data:
                 User-visible symptom: "some viewers see black tiles while
                 others see the publisher." Current value: {{ $value | printf "%.3f" }}.
               runbook_url: "docs/runbooks/RUNBOOK-FANOUT-SKEW.md"
+
+          - alert: SfuHlsSegmentsNotRolling
+            expr: |
+              sfu_hls_segment_seconds_since_last_roll > 6
+            for: 1m
+            labels:
+              severity: warning
+              service: sfu
+            annotations:
+              summary: "HLS segments stopped rolling (>6s, 1m window)"
+              description: |
+                On pod {{ $labels.pod }}, channel {{ $labels.arn_hash }}
+                has not rolled an HLS segment in {{ $value | printf "%.0f" }}s
+                (threshold: 3x default hls_time=2s). User-visible symptom:
+                "HLS playback cut off after the first few seconds." Likely
+                cause: encoder back-off raised the publisher's IDR cadence
+                past `-hls_time`, ffmpeg can't find an IDR boundary to close
+                the open segment. The sustained PLI loop (hub#1354 fix)
+                should normally prevent this — if firing, ffmpeg or the
+                consumer is wedged.
+              runbook_url: "docs/runbooks/RUNBOOK-HLS-SEGMENTS-NOT-ROLLING.md"
