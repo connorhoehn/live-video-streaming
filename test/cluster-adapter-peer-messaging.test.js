@@ -89,8 +89,18 @@ const dcoreStub = {
 
 const Module = require('module');
 const origLoad = Module._load;
+// dcore v0.39+ exposes PeerMessageDispatcher via a subpath
+// (`distributed-core/messaging/peer`); the bare root barrel still works
+// historically. Intercept BOTH so the stub stays effective regardless of
+// which import style the adapter uses.
 Module._load = function patched(request, parent, ...rest) {
   if (request === 'distributed-core') return dcoreStub;
+  if (request === 'distributed-core/messaging/peer') {
+    return { PeerMessageDispatcher: dcoreStub.PeerMessageDispatcher };
+  }
+  if (request === 'distributed-core/cluster/locks') {
+    return { ClusterLeaderElection: dcoreStub.ClusterLeaderElection || class {} };
+  }
   return origLoad.call(this, request, parent, ...rest);
 };
 

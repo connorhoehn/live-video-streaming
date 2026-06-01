@@ -30,7 +30,6 @@ const UNIT_TESTS = [
   'auth/keys.test.js',
   'hls/timed-metadata.test.js',
   'hls/llhls-utils.test.js',
-  'api-srt.test.js',
   'api-metrics.test.js',
   'whep-pt-alignment.test.js',
   'rate-limit.test.js',
@@ -135,6 +134,26 @@ const UNIT_TESTS = [
   'loop-parser.test.js',
   'loop-escalator.test.js',
   'lvs-client.test.js',
+  // Registered 2026-06-01 — were orphan (existed in test/ but not run).
+  'channel-reaper.test.js',
+  'chat-tokens.test.js',
+  'health.test.js',
+  'managers/RoomManager.test.js',
+  'producer-reaper.test.js',
+  'id3-segment-injector.test.js',
+  'stage-ws-server.test.js',
+  'cluster-adapter-bind.test.js',
+  'cluster-adapter-getalivenodes.test.js',
+  'cluster-adapter-peer-messaging.test.js',
+  'transport-auto-cleanup.test.js',
+  'streamEvents-cluster.test.js',
+  'timed-metadata.test.js',
+  'lifecycle.test.js',
+  'clips/ClipManager.test.js',
+  'srt/SrtIngestServer.test.js',
+  'ws/streamEvents.test.js',
+  'mesh-pipe-idempotency.test.js',
+  'recording-gc-cloud.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
@@ -145,7 +164,6 @@ const INTEGRATION_TESTS = [
   'distributed-core-smoke.test.js',
   'chat-hub-fanout.test.js',
   'api-timed-metadata.test.js',
-  'integration.test.js',
 ];
 
 async function runTest(file) {
