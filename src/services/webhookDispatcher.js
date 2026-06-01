@@ -190,6 +190,15 @@ class WebhookDispatcher {
       const headers = {
         'Content-Type': 'application/json',
         'Content-Length': bodyBuf.length,
+        // platform-api's lvsWebhooks receiver pairs HMAC verification with a
+        // replay-window check on `x-webhook-timestamp` (±5min, see
+        // platform-api/src/lib/webhook-replay.ts). Without this header it
+        // rejects with 401 `missing x-webhook-timestamp header`, the
+        // recording is never registered in the platform-api DB, and the
+        // gateway recordings page shows empty even though the SFU has
+        // captured the recording on disk. The header is informational —
+        // not included in the HMAC — so this is purely additive.
+        'X-Webhook-Timestamp': new Date().toISOString(),
       };
       const secret = process.env.WEBHOOK_HMAC_SECRET;
       if (secret) {
