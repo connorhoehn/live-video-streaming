@@ -126,6 +126,44 @@ else
   exit 1
 fi
 
+# hub#1354 / hub#1356 — sustained-HLS check. The original validate-hls.sh
+# bug class was "first segment exists; assume success." The hub#1354
+# regression — ffmpeg stops rolling segments after seg_00000.ts — was
+# invisible to that contract. This block waits 10s and asserts:
+#   (a) #EXT-X-MEDIA-SEQUENCE has advanced past 0
+#   (b) at least 3 distinct segment filenames are referenced in the playlist
+# Either assertion fires on a stuck muxer.
+hdr "6. sustained HLS (hub#1354 regression guard)"
+INITIAL_SEQ=$(echo "$PLAYLIST" | grep '^#EXT-X-MEDIA-SEQUENCE:' | sed 's/^#EXT-X-MEDIA-SEQUENCE://' | tr -d ' \r')
+note "initial MEDIA-SEQUENCE: ${INITIAL_SEQ:-(missing)}"
+SUSTAIN_SECS=${HLS_SUSTAIN_SECS:-10}
+sleep "$SUSTAIN_SECS"
+kubectl -n "$NS" exec "$WCLI" -- curl -sS --max-time 4 \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "http://$SFU0_IP:3001/api/channels/$ARN_ENC/hls/playlist.m3u8" -o /tmp/playlist2.m3u8 >/dev/null 2>&1
+PLAYLIST2=$(kubectl -n "$NS" exec "$WCLI" -- cat /tmp/playlist2.m3u8 2>/dev/null || true)
+LATER_SEQ=$(echo "$PLAYLIST2" | grep '^#EXT-X-MEDIA-SEQUENCE:' | sed 's/^#EXT-X-MEDIA-SEQUENCE://' | tr -d ' \r')
+SEG_COUNT=$(echo "$PLAYLIST2" | grep -cE '\.(ts|m4s)$' || echo 0)
+note "after ${SUSTAIN_SECS}s: MEDIA-SEQUENCE=${LATER_SEQ:-(missing)}  distinct segs in window=${SEG_COUNT}"
+
+if [ -z "$INITIAL_SEQ" ] || [ -z "$LATER_SEQ" ]; then
+  bad "MEDIA-SEQUENCE header missing — playlist malformed"
+  printf '%s\n' "$PLAYLIST2" | head -10 | sed 's/^/    /'
+  exit 1
+fi
+if [ "$LATER_SEQ" -gt "$INITIAL_SEQ" ]; then
+  ok "MEDIA-SEQUENCE advanced: $INITIAL_SEQ → $LATER_SEQ"
+else
+  bad "MEDIA-SEQUENCE did NOT advance in ${SUSTAIN_SECS}s (stayed at $INITIAL_SEQ) — ffmpeg likely wedged (hub#1354)"
+  exit 1
+fi
+if [ "${SEG_COUNT:-0}" -ge 3 ]; then
+  ok "at least 3 segs in window: $SEG_COUNT"
+else
+  bad "fewer than 3 segs after ${SUSTAIN_SECS}s (got ${SEG_COUNT}) — segment rolling is too slow or stalled"
+  exit 1
+fi
+
 hdr "summary"
 printf "${G}all %d checks passed${N}\n" "$PASSC"
 exit 0
