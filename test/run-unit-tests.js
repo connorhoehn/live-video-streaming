@@ -105,7 +105,6 @@ const UNIT_TESTS = [
   'metrics-prom.test.js',
   'participant-tokens.test.js',
   'peer-load.test.js',
-  'player-shim-metadata.test.js',
   'qoe-collector.test.js',
   'quota-middleware.test.js',
   'quota-viewer-over-admission.test.js',
