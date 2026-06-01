@@ -16,5 +16,6 @@ resources:
   - sfu.yaml
   - sfu-hpa.yaml
   - prometheus.yaml
+  - prometheus-rules.yaml
   - grafana.yaml
   - cert-issuer.yaml

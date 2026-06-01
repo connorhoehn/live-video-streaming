@@ -1,0 +1,93 @@
+---
+# Prometheus alert rules for live-video-streaming (hub#1353).
+#
+# Mounted at /etc/prometheus/rules in the prometheus deployment via the
+# `rule_files:` directive in `k8s/prometheus.yaml`. Each alert annotates its
+# runbook URL (relative repo path — the on-call dashboard renders these as
+# links).
+#
+# Rule cadence: matches `evaluation_interval: 10s` set in prometheus.yml.
+# Alert `for:` windows are chosen to be longer than a single transient burst
+# but shorter than a normal demo / on-call rotation.
+#
+# Three signals correspond to the three user-facing pain reports surfaced
+# in the integration loop:
+#   1. SfuWhipSuccessRateLow      — "publishers aren't joining"
+#   2. SfuAdmissionGateSaturated  — "the pod is rejecting new transports"
+#   3. SfuFanoutSkew              — "some viewers see black tiles" (runbook
+#                                    already existed at
+#                                    docs/runbooks/RUNBOOK-FANOUT-SKEW.md)
+#
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-rules
+  namespace: live-streaming
+  labels:
+    app: prometheus
+data:
+  sfu-integration.yaml: |
+    groups:
+      - name: sfu-integration-health
+        interval: 30s
+        rules:
+          - alert: SfuWhipSuccessRateLow
+            expr: |
+              (
+                sum(rate(sfu_whip_duration_seconds_count{outcome="success"}[5m]))
+                /
+                sum(rate(sfu_whip_duration_seconds_count[5m]))
+              ) < 0.95
+            for: 5m
+            labels:
+              severity: warning
+              service: sfu
+            annotations:
+              summary: "WHIP success rate < 95% (5m window)"
+              description: |
+                Less than 95% of WHIP publish attempts have succeeded over
+                the last 5 minutes. Surface for "publishers aren't joining"
+                user reports. Current value: {{ $value | printf "%.3f" }}.
+              runbook_url: "docs/runbooks/RUNBOOK-WHIP-SUCCESS-RATE-LOW.md"
+
+          - alert: SfuAdmissionGateSaturated
+            expr: |
+              (
+                sum by (pod) (sfu_pod_transport_count)
+                /
+                1000
+              ) > 0.9
+            for: 5m
+            labels:
+              severity: warning
+              service: sfu
+            annotations:
+              summary: "Pod admission gate >90% utilized (5m window)"
+              description: |
+                Pod {{ $labels.pod }} has been carrying >90% of its
+                MAX_TRANSPORTS_PER_POD (default 1000) for 5 minutes. New
+                WHIP/WHEP requests will start receiving POD_AT_CAPACITY
+                rejections. Either the pod's HPA scaling lag is too long
+                or a transport leak is accumulating. Current value:
+                {{ $value | printf "%.3f" }}.
+              runbook_url: "docs/runbooks/RUNBOOK-ADMISSION-GATE-SATURATED.md"
+
+          - alert: SfuFanoutSkew
+            expr: |
+              (
+                sfu_session_fanout_actual_consumers
+                /
+                sfu_session_fanout_expected_consumers
+              ) < 0.95
+            for: 2m
+            labels:
+              severity: warning
+              service: sfu
+            annotations:
+              summary: "Fan-out skew — some viewers missing producer (2m window)"
+              description: |
+                On pod {{ $labels.pod }}, channel {{ $labels.arn_hash }}
+                has actual / expected consumer ratio < 0.95 for 2 minutes.
+                User-visible symptom: "some viewers see black tiles while
+                others see the publisher." Current value: {{ $value | printf "%.3f" }}.
+              runbook_url: "docs/runbooks/RUNBOOK-FANOUT-SKEW.md"

@@ -45,6 +45,10 @@ data:
       scrape_interval: 10s
       evaluation_interval: 10s
 
+    rule_files:
+      # Mounted from the prometheus-rules ConfigMap (k8s/base/prometheus-rules.yaml).
+      - /etc/prometheus/rules/*.yaml
+
     scrape_configs:
       # Kubernetes pod service discovery — only pods in the live-streaming namespace
       # with label app in (sfu, coordinator). For SFU pods we target port 3001;
@@ -120,6 +124,8 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /etc/prometheus
+            - name: rules
+              mountPath: /etc/prometheus/rules
             - name: storage
               mountPath: /prometheus
           readinessProbe:
@@ -139,6 +145,9 @@ spec:
         - name: config
           configMap:
             name: prometheus-config
+        - name: rules
+          configMap:
+            name: prometheus-rules
         - name: storage
           emptyDir: {}
 ---
