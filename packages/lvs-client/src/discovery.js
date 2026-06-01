@@ -21,6 +21,10 @@ export class StageDiscovery extends TypedEmitter {
    * @param {string} opts.channelArn
    * @param {string} opts.token
    * @param {string} opts.participantId  Local wire identity (used as `subscribe-channel` hint).
+   * @param {() => string | Promise<string>} [opts.getAuthToken]  Async refresh hook.
+   *        Called before each subscribe-channel handshake (initial + every
+   *        reconnect), so the WS survives stage-token expiry (hub#1249).
+   *        When absent, the static `opts.token` is used (back-compat).
    * @param {typeof WebSocket} [opts.WebSocketImpl]
    * @param {number} [opts.reconnectMs]
    */
@@ -29,6 +33,7 @@ export class StageDiscovery extends TypedEmitter {
     this._httpOrigin = opts.httpOrigin;
     this._channelArn = opts.channelArn;
     this._token = opts.token;
+    this._getAuthToken = typeof opts.getAuthToken === 'function' ? opts.getAuthToken : null;
     this._participantId = opts.participantId;
     const WS = opts.WebSocketImpl
       || (typeof WebSocket !== 'undefined' ? WebSocket : null);
@@ -46,8 +51,18 @@ export class StageDiscovery extends TypedEmitter {
     this._lastEventId = null;
   }
 
-  start() {
-    if (this._ws || this._stopped) return Promise.resolve();
+  async start() {
+    if (this._ws || this._stopped) return;
+    // Resolve a fresh token before each connection (including auto-reconnects
+    // that call start() again on ws.onclose). Keeps the WS alive across
+    // stage-token expiry — see hub#1249.
+    let resolvedToken;
+    try {
+      resolvedToken = await this._resolveToken();
+    } catch (err) {
+      this.emit('error', err);
+      throw err;
+    }
     return new Promise((resolve, reject) => {
       let settled = false;
       const wsUrl = `${httpToWs(this._httpOrigin)}/api/channels/${encodeURIComponent(this._channelArn)}/ws`;
@@ -65,7 +80,7 @@ export class StageDiscovery extends TypedEmitter {
           type: 'subscribe-channel',
           channelArn: this._channelArn,
           participantId: this._participantId,
-          token: this._token,
+          token: resolvedToken,
         };
         // Carry lastEventId across reconnects so the server can gap-replay
         // any frames we missed while the socket was down. Server tolerates
@@ -125,6 +140,15 @@ export class StageDiscovery extends TypedEmitter {
       this._ws = null;
     }
     this.removeAllListeners();
+  }
+
+  async _resolveToken() {
+    if (!this._getAuthToken) return this._token;
+    const next = await this._getAuthToken();
+    if (typeof next !== 'string' || !next) {
+      throw new Error('StageDiscovery: getAuthToken returned an empty token');
+    }
+    return next;
   }
 
   _dispatch(msg) {

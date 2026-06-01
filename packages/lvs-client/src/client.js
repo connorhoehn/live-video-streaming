@@ -26,6 +26,13 @@ export class LvsClient extends TypedEmitter {
    * @param {object} opts
    * @param {string} opts.endpoint                  Cluster origin (http(s)://).
    * @param {string} opts.token                     JWT (RS256/HS256 acceptable).
+   * @param {() => string | Promise<string>} [opts.getAuthToken]
+   *        Optional async refresh hook. When provided, the SDK calls it
+   *        immediately before each WHIP/WHEP request and each StageDiscovery
+   *        WS (re)connect, so a long-lived session survives the 1-hour
+   *        stage-token expiry (hub#1249). `opts.token` is still required —
+   *        the SDK reads it once to decode JWT claims (channelArn,
+   *        participantId). When omitted, all transports reuse `opts.token`.
    * @param {string} [opts.participantId]           Override the JWT-derived id.
    * @param {string} [opts.channelArn]              Override the JWT-derived arn.
    * @param {RTCConfiguration} [opts.rtcConfig]
@@ -45,6 +52,7 @@ export class LvsClient extends TypedEmitter {
     if (!opts.token) throw new Error('LvsClient requires options.token');
 
     this._token = opts.token;
+    this._getAuthToken = typeof opts.getAuthToken === 'function' ? opts.getAuthToken : null;
     this._claims = decodeJwtClaims(this._token) || {};
     this._httpOrigin = normalizeHttpOrigin(opts.endpoint);
     this._channelArn = opts.channelArn
@@ -118,6 +126,7 @@ export class LvsClient extends TypedEmitter {
         httpOrigin: this._httpOrigin,
         channelArn: this._channelArn,
         token: this._token,
+        getAuthToken: this._getAuthToken,
         participantId: this._participantId,
         WebSocketImpl: this._WS,
       });
@@ -153,6 +162,7 @@ export class LvsClient extends TypedEmitter {
       httpOrigin: this._httpOrigin,
       channelArn: this._channelArn,
       token: this._token,
+      getAuthToken: this._getAuthToken,
       participantId: this._participantId,
       tracks,
       rtcConfig: this._rtcConfig,
@@ -205,6 +215,7 @@ export class LvsClient extends TypedEmitter {
       httpOrigin: this._httpOrigin,
       channelArn: this._channelArn,
       token: this._token,
+      getAuthToken: this._getAuthToken,
       participantId: screenPid,
       tracks,
       rtcConfig: this._rtcConfig,
@@ -349,6 +360,7 @@ export class LvsClient extends TypedEmitter {
       httpOrigin: this._httpOrigin,
       channelArn: this._channelArn,
       token: this._token,
+      getAuthToken: this._getAuthToken,
       targetParticipantId: wireId,
       excludeParticipantId: this._participantId,
       kinds: this._subscribeKinds,

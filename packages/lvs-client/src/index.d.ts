@@ -98,6 +98,14 @@ export interface LvsClientOptions {
   endpoint: string;
   /** Participant JWT minted by the cluster's `participant-tokens` endpoint. */
   token: string;
+  /**
+   * Optional async refresh hook. When provided, the SDK calls it immediately
+   * before each WHIP/WHEP request and each StageDiscovery WS (re)connect, so
+   * a long-lived session survives the 1-hour stage-token expiry. `token` is
+   * still required (the SDK reads it once to decode JWT claims). When
+   * omitted, all transports reuse `token`.
+   */
+  getAuthToken?: () => string | Promise<string>;
   /** Override the JWT-derived participant id. */
   participantId?: string;
   /** Override the JWT-derived channel ARN. */
@@ -161,6 +169,8 @@ export interface WhipPublisherOptions {
   httpOrigin: string;
   channelArn: string;
   token: string;
+  /** Async refresh hook invoked before each POST / DELETE. */
+  getAuthToken?: () => string | Promise<string>;
   participantId: string;
   tracks: Iterable<MediaStreamTrack>;
   rtcConfig?: RTCConfiguration;
@@ -182,6 +192,8 @@ export interface WhepSubscriberOptions {
   httpOrigin: string;
   channelArn: string;
   token: string;
+  /** Async refresh hook invoked before each POST / DELETE. */
+  getAuthToken?: () => string | Promise<string>;
   targetParticipantId: string;
   excludeParticipantId?: string;
   kinds?: LvsSubscribeKinds;
@@ -203,6 +215,8 @@ export interface StageDiscoveryOptions {
   httpOrigin: string;
   channelArn: string;
   token: string;
+  /** Async refresh hook invoked before each subscribe-channel handshake. */
+  getAuthToken?: () => string | Promise<string>;
   participantId: string;
   WebSocketImpl?: typeof WebSocket;
   reconnectMs?: number;

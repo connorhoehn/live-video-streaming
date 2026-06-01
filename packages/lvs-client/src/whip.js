@@ -15,6 +15,12 @@ export class WhipPublisher {
    * @param {string} opts.token
    * @param {string} opts.participantId  Wire identity (may include :screen suffix).
    * @param {Iterable<MediaStreamTrack>} opts.tracks
+   * @param {() => string | Promise<string>} [opts.getAuthToken]  Async refresh hook.
+   *        Called immediately before each WHIP request (POST, DELETE). When
+   *        present, its return value supersedes `opts.token` for the wire
+   *        Authorization header — that's how long-lived publishers survive
+   *        token expiry (hub#1249) without needing to be torn down. When
+   *        absent, the static `opts.token` is used (back-compat).
    * @param {RTCConfiguration} [opts.rtcConfig]
    * @param {typeof RTCPeerConnection} [opts.RTCPeerConnectionImpl]
    * @param {typeof fetch} [opts.fetchImpl]
@@ -23,6 +29,7 @@ export class WhipPublisher {
     this._httpOrigin = opts.httpOrigin;
     this._channelArn = opts.channelArn;
     this._token = opts.token;
+    this._getAuthToken = typeof opts.getAuthToken === 'function' ? opts.getAuthToken : null;
     this._participantId = opts.participantId;
     this._initialTracks = [...opts.tracks];
     this._rtcConfig = opts.rtcConfig || { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
@@ -65,13 +72,14 @@ export class WhipPublisher {
     }
 
     const url = this._endpointUrl();
+    const token = await this._resolveToken();
     let res;
     try {
       res = await this._fetch(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/sdp',
-          'Authorization': `Bearer ${this._token}`,
+          'Authorization': `Bearer ${token}`,
         },
         body: sdp,
       });
@@ -118,9 +126,10 @@ export class WhipPublisher {
     this.state = 'closed';
     if (this.resourceUrl) {
       try {
+        const token = await this._resolveToken();
         await this._fetch(this.resourceUrl, {
           method: 'DELETE',
-          headers: { 'Authorization': `Bearer ${this._token}` },
+          headers: { 'Authorization': `Bearer ${token}` },
         });
       } catch (_e) { /* swallow — teardown is best-effort */ }
     }
@@ -132,5 +141,14 @@ export class WhipPublisher {
 
   _endpointUrl() {
     return `${this._httpOrigin}/api/channels/${encodeURIComponent(this._channelArn)}/whip`;
+  }
+
+  async _resolveToken() {
+    if (!this._getAuthToken) return this._token;
+    const next = await this._getAuthToken();
+    if (typeof next !== 'string' || !next) {
+      throw new Error('WHIP: getAuthToken returned an empty token');
+    }
+    return next;
   }
 }
