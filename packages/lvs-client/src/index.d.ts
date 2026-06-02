@@ -48,6 +48,59 @@ export class LvsParticipant {
 }
 
 // -----------------------------------------------------------------------------
+// Wave 6: SessionMember / SessionTrack — the canonical seat + track types
+// (introduced 2026-06-02). Structurally an additive layer over
+// LvsParticipant / LvsTrack, with the LVS-native identifier shape exposed.
+//
+// Identifier story:
+//   - `memberId` is the deterministic per-(channelArn, userId) seat key.
+//     Same across tabs of the same user; different per session.
+//   - `userId` is the Cognito sub (or equivalent identity).
+//   - `isSelf` is server-truth: true iff the JWT `sub` matches.
+//   - `isOwner` is set when this tab won the cross-tab ownership race
+//     server-side (Wave 5 — SETNX session:<sid>:owner:<memberId>). When
+//     the server can't arbitrate (no sessionStore), every tab is owner.
+//
+// Wave 7 will delete the legacy `HangoutParticipant` shape in favor of
+// SessionMember. Both ship side-by-side in v0.2.x.
+// -----------------------------------------------------------------------------
+
+export interface SessionTrack {
+  /** Server-minted opaque id. Stable across reconnects of the same producer. */
+  trackId: string;
+  kind: LvsTrackKind;
+  /** memberId of the owning member — duplicated here for ergonomic routing. */
+  memberId: string | null;
+  /** The underlying browser MediaStreamTrack. */
+  mediaStreamTrack: MediaStreamTrack;
+  muted: boolean;
+}
+
+export interface SessionMember {
+  /** Deterministic per-(session, user) seat key (uuidv5(arn#userId)). */
+  memberId: string | null;
+  /** Cognito sub or equivalent. Null on legacy tokens. */
+  userId: string | null;
+  /** Channel ARN. Always present. */
+  sessionId: string;
+  /** True iff this member is the local participant. */
+  isSelf: boolean;
+  /** True iff this tab claimed the server-side cross-tab owner lock. */
+  isOwner: boolean;
+  /** Display name from JWT or fallback to participantId. */
+  displayName: string;
+  /** Per-track records. Replaces the `${pid}:screen` suffix convention. */
+  tracks: SessionTrack[];
+  /** Aggregate connection health rollup across this member's transports. */
+  connectionQuality: LvsConnectionQuality;
+  /** Wall-clock first-seen for ghost-producer policy (Wave 1 carry-over). */
+  firstSeenAt?: number;
+  /** Legacy participantId alias — same as memberId when mid is present,
+   *  else the wire-level transport id. Deletion gated on Wave 7. */
+  participantId: string;
+}
+
+// -----------------------------------------------------------------------------
 // Event payloads
 // -----------------------------------------------------------------------------
 
@@ -143,6 +196,18 @@ export class LvsClient {
   readonly channelArn: string;
   readonly connectionState: LvsConnectionState;
   readonly localParticipant: LvsParticipant;
+  /**
+   * Wave 6 (Track B of the lvs-react migration): deterministic
+   * per-(channelArn, userId) seat key from the JWT `mid` claim. Same
+   * across tabs of the same user, different per session. Null on
+   * legacy tokens that don't carry a `mid` claim.
+   */
+  readonly memberId: string | null;
+  /**
+   * Wave 6: userId (Cognito sub) from the JWT `sub` claim. Null on
+   * legacy tokens.
+   */
+  readonly userId: string | null;
 
   participants(): LvsParticipant[];
 

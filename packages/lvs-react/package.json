@@ -1,6 +1,6 @@
 {
   "name": "@connorhoehn/lvs-react",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "React hooks for live-video-streaming. Drop-in replacement for @connorhoehn/realtime-modules/client/video — same public API, wraps @connorhoehn/lvs-client underneath. Consumed via `file:` pin from sibling repos (Tilt rsync friendly), not via npm.",
   "type": "module",

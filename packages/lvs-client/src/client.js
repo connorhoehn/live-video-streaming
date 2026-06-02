@@ -65,9 +65,26 @@ export class LvsClient extends TypedEmitter {
     }
     const baseId = opts.participantId
       || this._claims.participantId
+      || this._claims.mid
       || this._claims.sub
       || `lvs-${Math.random().toString(36).slice(2, 10)}`;
     this._participantId = normalizeParticipantId(baseId);
+
+    // Wave 6 of the lvs-react migration: surface the LVS-side canonical
+    // identifiers when the JWT carries them. Backward-compat: both fields
+    // are null on legacy tokens (the SessionMember shape gracefully falls
+    // back to participantId-based identity).
+    //
+    // - `_memberId` is the deterministic per-(sessionId, userId) seat key.
+    //   Same across tabs of the same user; different across calls.
+    // - `_userId` is the Cognito sub (or equivalent) carried as the JWT
+    //   `sub` claim.
+    this._memberId = (typeof this._claims.mid === 'string' && this._claims.mid)
+      ? this._claims.mid
+      : null;
+    this._userId = (typeof this._claims.sub === 'string' && this._claims.sub)
+      ? this._claims.sub
+      : null;
 
     this._rtcConfig = opts.rtcConfig;
     this._autoSubscribe = opts.autoSubscribe !== false;
@@ -100,6 +117,10 @@ export class LvsClient extends TypedEmitter {
   get channelArn() { return this._channelArn; }
   get connectionState() { return this._connectionState; }
   get localParticipant() { return this._localParticipant; }
+  /** Wave 6: deterministic per-(session, user) memberId from JWT `mid` claim. Null on legacy tokens. */
+  get memberId() { return this._memberId; }
+  /** Wave 6: userId (Cognito sub) from JWT. Null on legacy tokens. */
+  get userId() { return this._userId; }
 
   /**
    * Iterable view of remote participants in the channel (excludes local).

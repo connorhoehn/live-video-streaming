@@ -48,7 +48,58 @@ function computeMediaFlags(streams) {
 }
 
 /**
- * Build a HangoutParticipant from an LvsParticipant (or the local seed).
+ * Build a SessionMember view (Wave 6) from an LvsParticipant. Same fields
+ * as HangoutParticipant + the canonical identifier surface (memberId,
+ * userId, isSelf, isOwner) + tracks: SessionTrack[]. Both views share
+ * the same underlying data — `members` is `participants` with extra fields.
+ */
+function buildMemberView({
+  lvsParticipant,
+  displayName,
+  memberId,
+  userId,
+  isOwner,
+  firstSeenAt,
+  now,
+  streams,
+  screenStream,
+}) {
+  const tracks = [];
+  for (const t of lvsParticipant.tracks || []) {
+    tracks.push({
+      trackId: t.id ?? null,
+      kind: t.kind,
+      memberId: memberId ?? lvsParticipant.id,
+      mediaStreamTrack: t.mediaStreamTrack,
+      muted: Boolean(t.muted),
+    });
+  }
+  const view = {
+    memberId: memberId ?? lvsParticipant.id,
+    userId: userId ?? null,
+    sessionId: lvsParticipant.channelArn ?? null,
+    isSelf: Boolean(lvsParticipant.isLocal),
+    isOwner: Boolean(isOwner),
+    displayName,
+    tracks,
+    connectionQuality: lvsParticipant.connectionQuality ?? 'unknown',
+    // Legacy alias retained until Wave 7. Equal to memberId when the
+    // server is on Wave-5+ tokens; otherwise the wire-level pid.
+    participantId: lvsParticipant.id,
+  };
+  if (!lvsParticipant.isLocal && firstSeenAt) {
+    view.firstSeenAt = firstSeenAt;
+  }
+  // Streams + screenStream surfaced so consumers can route into video
+  // elements without re-grouping tracks. Matches HangoutParticipant.
+  view.streams = streams;
+  if (screenStream) view.screenStream = screenStream;
+  void now;
+  return view;
+}
+
+/**
+ * Build a HangoutParticipant (legacy v0.1 shape) from an LvsParticipant.
  * Tracks are grouped: camera (audio + video kinds) into `streams[0]`,
  * screen-share into `screenStream`.
  */
@@ -113,6 +164,10 @@ export function useLVSHangout(opts) {
 
   // ── state ────────────────────────────────────────────────────────────
   const [participants, setParticipants] = useState([]);
+  // Wave 6: `members` is the canonical SessionMember-shaped view. Returned
+  // alongside `participants` (deprecated) so consumers migrate field-by-field.
+  // Wave 7 deletes `participants`.
+  const [members, setMembers] = useState([]);
   const [isJoined, setIsJoined] = useState(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [isCameraEnabled, setIsCameraEnabled] = useState(false);
@@ -127,30 +182,77 @@ export function useLVSHangout(opts) {
   const firstSeenAtRef = useRef(new Map());  // wireParticipantId → ts
   const effectEpochRef = useRef(0);
   const leftRef = useRef(false);
+  // Wave 6: server-confirmed `isOwner` for the local member. Default true
+  // until the server says otherwise — backward-compat with pre-Wave-5
+  // SFUs that don't emit member.owner.changed.
+  const isOwnerRef = useRef(true);
+  // Wave 6: cache memberId → { userId, isOwner } learned from
+  // member.owner.changed events on the stage-WS bus.
+  const memberOwnerRef = useRef(new Map());
 
   const arn = useMemo(() => decodeArn(stageToken), [stageToken]);
 
-  // Helper to publish the current participants list from the client.
+  // Helper to publish the current participants + members lists from the
+  // client. Both views derive from the same LvsParticipant snapshots.
   const refreshParticipants = useCallback(() => {
     const client = clientRef.current;
     if (!client) {
       setParticipants([]);
+      setMembers([]);
       return;
     }
     const now = Date.now();
     const localScreen = localScreenStreamRef.current;
-    const built = [];
+    const builtParticipants = [];
+    const builtMembers = [];
+
+    function emit(lvsP, opts) {
+      const partView = buildParticipantView({
+        lvsParticipant: lvsP,
+        displayName: opts.displayName,
+        localScreenStream: opts.localScreenStream,
+        firstSeenAt: opts.firstSeenAt,
+        now,
+      });
+      builtParticipants.push(partView);
+      // Wave 6: derive memberId / userId / isOwner per side.
+      let memberIdForView;
+      let userIdForView;
+      let isOwnerForView;
+      if (lvsP.isLocal) {
+        memberIdForView = client.memberId ?? lvsP.id;
+        userIdForView = client.userId ?? null;
+        isOwnerForView = isOwnerRef.current;
+      } else {
+        const cached = memberOwnerRef.current.get(lvsP.id);
+        memberIdForView = cached?.memberId ?? lvsP.id;
+        userIdForView = cached?.userId ?? null;
+        // Without server-side member.owner.changed for this pid, assume
+        // the remote tab is its own owner. (Multi-tab-same-user dedup
+        // for remotes lands in Wave 7 once member.* events fan out.)
+        isOwnerForView = cached?.isOwner ?? true;
+      }
+      builtMembers.push(buildMemberView({
+        lvsParticipant: lvsP,
+        displayName: opts.displayName,
+        memberId: memberIdForView,
+        userId: userIdForView,
+        isOwner: isOwnerForView,
+        firstSeenAt: opts.firstSeenAt,
+        now,
+        streams: partView.streams,
+        screenStream: partView.screenStream,
+      }));
+    }
 
     // Local first.
     const local = client.localParticipant;
     if (local) {
-      built.push(buildParticipantView({
-        lvsParticipant: local,
+      emit(local, {
         displayName: userId,
         localScreenStream: localScreen,
         firstSeenAt: null,
-        now,
-      }));
+      });
     }
 
     // Remotes in insertion order.
@@ -159,15 +261,14 @@ export function useLVSHangout(opts) {
       if (!firstSeenAtRef.current.has(remote.id)) {
         firstSeenAtRef.current.set(remote.id, now);
       }
-      built.push(buildParticipantView({
-        lvsParticipant: remote,
+      emit(remote, {
         displayName: remote.attributes?.displayName ?? remote.id,
         localScreenStream: undefined,
         firstSeenAt,
-        now,
-      }));
+      });
     }
-    setParticipants(built);
+    setParticipants(builtParticipants);
+    setMembers(builtMembers);
   }, [userId]);
 
   // ── main lifecycle effect ────────────────────────────────────────────
@@ -223,11 +324,41 @@ export function useLVSHangout(opts) {
     client.on('participantJoined', onChange);
     client.on('participantLeft', (e) => {
       firstSeenAtRef.current.delete(e.participant.id);
+      memberOwnerRef.current.delete(e.participant.id);
       onChange();
     });
     client.on('trackPublished', onChange);
     client.on('trackUnpublished', onChange);
     client.on('error', onError);
+
+    // Wave 6: member.owner.changed updates the remote isOwner map AND
+    // (when the change refers to our own local member) the local ref.
+    // The stage-WS server fires this event after server-arbitrating the
+    // cross-tab owner lock. Forwarded by lvs-client's StageDiscovery via
+    // the generic `message` event when the type isn't one of the named
+    // producer/participant verbs.
+    client.on('message', (msg) => {
+      if (cancelled || effectEpochRef.current !== epoch) return;
+      if (!msg || msg.type !== 'member.owner.changed') return;
+      const wirePid = msg.participantId;
+      const remoteMid = msg.memberId;
+      const remoteUser = msg.userId || null;
+      const ownerClient = msg.ownerClientId || null;
+      if (wirePid) {
+        memberOwnerRef.current.set(wirePid, {
+          memberId: remoteMid || wirePid,
+          userId: remoteUser,
+          // Server says THIS client is the owner; from our local POV,
+          // any tab listed as owner = "isOwner true for that pid".
+          isOwner: Boolean(ownerClient),
+        });
+      }
+      // If the change refers to OUR own member, fold it into the local ref.
+      if (client.memberId && remoteMid === client.memberId) {
+        isOwnerRef.current = Boolean(ownerClient);
+      }
+      onChange();
+    });
 
     (async () => {
       try {
@@ -428,7 +559,12 @@ export function useLVSHangout(opts) {
   }, []);
 
   return {
+    // Legacy v0.1 shape — deprecated since v0.2 / Wave 6, removed in v0.3 / Wave 7.
     participants,
+    // Wave 6 canonical shape — SessionMember[]. Carries memberId, userId,
+    // isSelf, isOwner, tracks: SessionTrack[]. Drop-in replacement for
+    // `participants` once consumers migrate field-by-field.
+    members,
     isJoined,
     isScreenSharing,
     isCameraEnabled,

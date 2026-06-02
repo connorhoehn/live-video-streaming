@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.2.0 — 2026-06-02 (Wave 6 — SessionMember / SessionTrack)
+
+Additive surface. **Drop-in compatible with v0.1 — every v0.1 field
+remains on the same return shape.**
+
+- `useLVSHangout` now returns a `members: SessionMember[]` field
+  alongside the legacy `participants: HangoutParticipant[]`. Both views
+  derive from the same underlying LvsParticipant snapshots — `members`
+  carries memberId / userId / isSelf / isOwner / tracks: SessionTrack[]
+  plus the same streams / screenStream / displayName / connectionQuality
+  fields. Consumers migrate field-by-field; Wave 7 / v0.3 retires
+  `participants`.
+- New exported types: `SessionMember`, `SessionTrack`, `LvsTrackKind`,
+  `LvsConnectionQuality` (re-exports from lvs-client's type surface so
+  consumers don't need to depend on both packages for TS).
+- Wave 5 server emits `member.owner.changed` over the stage-WS bus when
+  the SETNX cross-tab owner lock is claimed. lvs-react's `useLVSHangout`
+  now listens for it via lvs-client's generic `message` event:
+  - For the local member: folds the server's owner verdict into the
+    `isOwner` field of the SessionMember view.
+  - For remote members: caches the (wirePid → memberId / userId /
+    isOwner) mapping so the consumer's same-user-cross-tab dedup can
+    rely on server truth instead of client-side guessing.
+- Requires `@connorhoehn/lvs-client@^0.3.0` for the new `LvsClient.memberId`
+  + `LvsClient.userId` accessors.
+
+### Migration
+
+```tsx
+// Before (v0.1)
+const { participants } = useLVSHangout({ stageToken, participantId, userId });
+participants.forEach((p) => render(p.participantId, p.streams));
+
+// After (v0.2 — both fields available)
+const { members } = useLVSHangout({ stageToken, participantId, userId });
+members
+  .filter((m) => !m.isSelf || m.isOwner)        // server-arbitrated dedup
+  .forEach((m) => render(m.memberId, m.streams));
+```
+
+`selfSiblingPids` can be deleted in the consumer. The `:screen` suffix
+convention is gone too — screen tracks are `kind: 'screen'` in
+`member.tracks[]` alongside camera tracks of the same memberId.
+
+### Reversibility
+
+Pin back to v0.1.x. The Wave-5 server still emits the legacy
+`participant.left` / `producer.added` etc. — the `members` view never
+becomes load-bearing for clients that don't read it.
+
 ## 0.1.0 — 2026-06-02 (Wave 1+2 — local file: pin, no npm)
 
 Initial release. Drop-in replacement for `@connorhoehn/realtime-modules/client/video`. **Local-only**

@@ -66,8 +66,57 @@ export type RemoteParticipant = HangoutParticipant;
 export type HangoutConnectionState =
   | 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'failed';
 
+// Wave 6: SessionMember / SessionTrack — the canonical seat + track shapes.
+// Re-exported from `@connorhoehn/lvs-client`'s type surface for ergonomic
+// consumer imports (so a consumer doesn't need to depend on both packages
+// in TS contexts).
+export type LvsTrackKind = 'audio' | 'video' | 'screen';
+export type LvsConnectionQuality = 'excellent' | 'good' | 'poor' | 'lost' | 'unknown';
+
+export interface SessionTrack {
+  trackId: string | null;
+  kind: LvsTrackKind;
+  memberId: string | null;
+  mediaStreamTrack: MediaStreamTrack;
+  muted: boolean;
+}
+
+export interface SessionMember {
+  /** Deterministic per-(session, user) seat key. Same across tabs of
+   *  the same user. Falls back to wire-level pid on pre-Wave-5 tokens. */
+  memberId: string | null;
+  /** Cognito sub / equivalent. Null on legacy tokens. */
+  userId: string | null;
+  /** Channel ARN. */
+  sessionId: string | null;
+  isSelf: boolean;
+  /** Server-arbitrated owner flag (Wave 5). True until member.owner.changed
+   *  tells us otherwise. */
+  isOwner: boolean;
+  displayName: string;
+  tracks: SessionTrack[];
+  connectionQuality: LvsConnectionQuality;
+  firstSeenAt?: number;
+  /** Legacy alias retained until Wave 7. */
+  participantId: string;
+  /** Streams for camera + audio. Same array as HangoutParticipant.streams. */
+  streams: MediaStream[];
+  /** Active screen-share stream if any. */
+  screenStream?: MediaStream;
+}
+
 export interface UseLVSHangoutResult {
+  /**
+   * Legacy v0.1 shape. Deprecated since v0.2 (Wave 6 of the lvs-react
+   * migration). Removed in v0.3 (Wave 7). Use `members` going forward.
+   */
   participants: HangoutParticipant[];
+  /**
+   * Wave 6 canonical shape. SessionMember[] with memberId, userId, isSelf,
+   * isOwner, tracks: SessionTrack[]. Drop-in replacement for `participants`
+   * once consumers migrate field-by-field.
+   */
+  members: SessionMember[];
   isJoined: boolean;
   isScreenSharing: boolean;
   isCameraEnabled: boolean;

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0 — 2026-06-02 (Wave 6 of the lvs-react migration)
+
+- **`SessionMember` + `SessionTrack` types** added as the canonical
+  seat + track shapes. Carries `memberId` (deterministic per-session
+  uuidv5 from JWT `mid` claim), `userId`, `isSelf`, `isOwner`,
+  `displayName`, `tracks: SessionTrack[]`, `connectionQuality`, plus
+  the legacy `participantId` aliased for back-compat. Both
+  `LvsParticipant`/`LvsTrack` (legacy) and `SessionMember`/`SessionTrack`
+  (new) ship side-by-side. Wave 7 will retire the legacy shape.
+- **`LvsClient.memberId`** + **`LvsClient.userId`** getters read the
+  Wave-5 JWT `mid` + `sub` claims. Null on legacy tokens (back-compat).
+- ParticipantId resolution now prefers `claims.mid` over `claims.sub`
+  for the fallback chain — keeps determinism across tabs of the same
+  user when the legacy `participantId` claim isn't passed.
+
 ## 0.2.0 — 2026-06-01
 
 - **`getAuthToken` async refresh hook** on `LvsClient`, `WhipPublisher`,
