@@ -383,6 +383,97 @@ async function testDisableUdp() {
   console.log('  [PASS]');
 }
 
+// ── hub#1253 — load-aware getNextWorker ──────────────────────────────────────
+
+async function testLoadAwareSkipsHighLoadedWorker() {
+  console.log('  hub#1253: getNextWorker skips a heavily-loaded worker');
+  resetMocks();
+
+  process.env.MEDIASOUP_WORKERS = '3';
+  const pool = new WorkerPool();
+  await pool.initialize({
+    workerConfig: {},
+    routerConfig: { mediaCodecs: VALID_MEDIA_CODECS },
+    announcedIp: '10.0.0.1',
+    baseRtcPort: 40001,
+  });
+
+  // Pile load on worker 0; workers 1 + 2 stay at 0.
+  for (let i = 0; i < 50; i++) pool.incTransport(0, 'producer');
+
+  // Min-load is 0 on workers 1 + 2. From nextWorkerIndex=0, we should land on
+  // worker 1 (first min-loaded at-or-after 0). Then worker 2. Then back to 1.
+  assert.strictEqual(pool.getNextWorker().index, 1);
+  assert.strictEqual(pool.getNextWorker().index, 2);
+  assert.strictEqual(pool.getNextWorker().index, 1);
+
+  await pool.close();
+  console.log('  [PASS]');
+}
+
+async function testLoadAwarePodAtCapacity() {
+  console.log('  hub#1253: getNextWorker throws POD_AT_CAPACITY when all at cap');
+  resetMocks();
+
+  process.env.MEDIASOUP_WORKERS = '2';
+  process.env.MEDIASOUP_WORKER_MAX_PRODUCERS = '3';
+  const pool = new WorkerPool();
+  await pool.initialize({
+    workerConfig: {},
+    routerConfig: { mediaCodecs: VALID_MEDIA_CODECS },
+    announcedIp: '10.0.0.1',
+    baseRtcPort: 40001,
+  });
+
+  for (let i = 0; i < 3; i++) {
+    pool.incTransport(0, 'producer');
+    pool.incTransport(1, 'producer');
+  }
+
+  assert.throws(() => pool.getNextWorker({ kind: 'producer' }), (err) => {
+    return err.code === 'POD_AT_CAPACITY';
+  });
+
+  delete process.env.MEDIASOUP_WORKER_MAX_PRODUCERS;
+  await pool.close();
+  console.log('  [PASS]');
+}
+
+async function testIncDecAndSnapshot() {
+  console.log('  hub#1253: incTransport / decTransport / getLoadSnapshot');
+  resetMocks();
+
+  process.env.MEDIASOUP_WORKERS = '2';
+  const pool = new WorkerPool();
+  await pool.initialize({
+    workerConfig: {},
+    routerConfig: { mediaCodecs: VALID_MEDIA_CODECS },
+    announcedIp: '10.0.0.1',
+    baseRtcPort: 40001,
+  });
+
+  pool.incTransport(0, 'producer');
+  pool.incTransport(0, 'consumer');
+  pool.incTransport(1, 'consumer');
+  pool.decTransport(1, 'consumer');
+
+  const snap = pool.getLoadSnapshot();
+  assert.strictEqual(snap.length, 2);
+  assert.strictEqual(snap[0].producers, 1);
+  assert.strictEqual(snap[0].consumers, 1);
+  // weighted load = 5×1 + 1 = 6
+  assert.strictEqual(snap[0].weightedLoad, 6);
+  assert.strictEqual(snap[1].producers, 0);
+  assert.strictEqual(snap[1].consumers, 0);
+
+  // Out-of-bounds index is a no-op (doesn't throw).
+  pool.incTransport(99, 'producer');
+  pool.decTransport(-1, 'consumer');
+
+  await pool.close();
+  console.log('  [PASS]');
+}
+
 // ── Runner ───────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -401,6 +492,9 @@ async function main() {
     testInitializeFailure,
     testUdpAndTcpPorts,
     testDisableUdp,
+    testLoadAwareSkipsHighLoadedWorker,
+    testLoadAwarePodAtCapacity,
+    testIncDecAndSnapshot,
   ];
 
   let passed = 0;

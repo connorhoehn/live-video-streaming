@@ -22,6 +22,17 @@ class WorkerPool {
     this._clusterEventStream = null;
     this._io = null;
     this._roomManager = null;
+    // hub#1253: per-worker live transport counts so getNextWorker can
+    // spread mixed-weight traffic (1080p simulcast publisher vs.
+    // audio-only WHEP) instead of pure round-robin. TransportManager
+    // increments/decrements via incTransport/decTransport on every
+    // create/close. Capped per the per-worker cap below.
+    this._producerCounts = [];
+    this._consumerCounts = [];
+    // Caps default to the operator guidance from hub#1253: 200 producers
+    // OR 800 consumers per worker. Env-tunable.
+    this._maxProducersPerWorker = parseInt(process.env.MEDIASOUP_WORKER_MAX_PRODUCERS, 10) || 200;
+    this._maxConsumersPerWorker = parseInt(process.env.MEDIASOUP_WORKER_MAX_CONSUMERS, 10) || 800;
   }
 
   setDependencies({ clusterEventStream, io, roomManager }) {
@@ -114,6 +125,10 @@ class WorkerPool {
       this.workers[index] = worker;
       this.routers[index] = router;
       this.webRtcServers[index] = webRtcServer;
+      // hub#1253: initialize per-worker counters. On restart, reset to 0
+      // (the dying worker dragged every transport down with it).
+      this._producerCounts[index] = 0;
+      this._consumerCounts[index] = 0;
 
       log.info({ workerIndex: index, pid: worker.pid, tcpPort, udpPort }, 'worker initialized');
     } catch (err) {
@@ -136,23 +151,111 @@ class WorkerPool {
   }
 
   /**
-   * Get the next worker using round-robin allocation
+   * Pick the next worker for a new transport.
+   *
+   * hub#1253: load-aware selection. Replaces the round-robin that
+   * counted a 1080p simulcast publisher and an audio-only WHEP equally —
+   * which let one worker pin to 100% CPU under skewed traffic (mediasoup
+   * workers are single-threaded; once one core saturates, round-robin
+   * keeps assigning transports to it).
+   *
+   * Selection: minimum weighted load across all workers under the cap.
+   * Weight uses the placement constitution's formula
+   * (`src/placement/MediaSoupLoadPlacement.js`): producers 5×, consumers 1×.
+   *
+   * @param {object} [opts]
+   * @param {'producer'|'consumer'} [opts.kind] — controls cap check.
+   *        producer kind → reject if every worker at producer cap;
+   *        consumer kind → reject if every worker at consumer cap.
+   *        omitted → cap check uses whichever counter would be incremented.
    * @returns {{worker, router, webRtcServer, index}} Worker tuple
+   * @throws {Error} POD_AT_CAPACITY when all workers are at cap.
    */
-  getNextWorker() {
+  getNextWorker(opts = {}) {
     if (this.workers.length === 0) {
       throw new Error('WorkerPool not initialized');
     }
 
-    const index = this.nextWorkerIndex;
-    this.nextWorkerIndex = (this.nextWorkerIndex + 1) % this.workers.length;
+    const kind = opts.kind || null;
+
+    // Build a candidate list of (index, weightedLoad) pairs, skipping
+    // workers at their kind-specific cap. The "weight" formula mirrors
+    // MediaSoupLoadPlacement: producers count 5× a consumer because
+    // they drive the encoder, decoder, and fanout cost.
+    const candidates = [];
+    for (let i = 0; i < this.workers.length; i++) {
+      const w = this.workers[i];
+      if (!w || w.closed) continue;
+      const p = this._producerCounts[i] || 0;
+      const c = this._consumerCounts[i] || 0;
+      if (kind === 'producer' && p >= this._maxProducersPerWorker) continue;
+      if (kind === 'consumer' && c >= this._maxConsumersPerWorker) continue;
+      // When no kind is provided, fall back to the stricter cap so we
+      // never overshoot either dimension.
+      if (!kind && (p >= this._maxProducersPerWorker || c >= this._maxConsumersPerWorker)) continue;
+      candidates.push({ index: i, load: 5 * p + c });
+    }
+
+    if (candidates.length === 0) {
+      const err = new Error('POD_AT_CAPACITY: all workers at per-worker cap');
+      err.code = 'POD_AT_CAPACITY';
+      throw err;
+    }
+
+    // Two-stage selection:
+    //   1. Filter to workers at the minimum weighted load (skip overloaded).
+    //   2. Within the min-load group, rotate via nextWorkerIndex — so on
+    //      a cold pod (all loads 0) we still get classic round-robin
+    //      spread instead of always picking worker 0. Load-aware kicks
+    //      in once load distribution diverges across workers.
+    let minLoad = Infinity;
+    for (const c of candidates) if (c.load < minLoad) minLoad = c.load;
+    const minLoaded = candidates.filter((c) => c.load === minLoad);
+    minLoaded.sort((a, b) => a.index - b.index);
+
+    // Pick the first min-loaded worker at-or-after nextWorkerIndex, wrapping.
+    let index = minLoaded[0].index;
+    for (const c of minLoaded) {
+      if (c.index >= this.nextWorkerIndex) { index = c.index; break; }
+    }
+    this.nextWorkerIndex = (index + 1) % this.workers.length;
 
     return {
       worker: this.workers[index],
       router: this.routers[index],
       webRtcServer: this.webRtcServers[index],
-      index
+      index,
     };
+  }
+
+  /**
+   * hub#1253: increment the per-worker producer/consumer counter at
+   * transport-create time. Symmetric `decTransport` fires on close.
+   * Idempotent under index bounds; caller passes whichever dimension
+   * applies (mediasoup transports themselves are kind-agnostic, but
+   * the counter is — a WHIP transport carries producers; a WHEP
+   * transport carries consumers).
+   */
+  incTransport(index, kind) {
+    if (index < 0 || index >= this.workers.length) return;
+    if (kind === 'producer') this._producerCounts[index] = (this._producerCounts[index] || 0) + 1;
+    else if (kind === 'consumer') this._consumerCounts[index] = (this._consumerCounts[index] || 0) + 1;
+  }
+
+  decTransport(index, kind) {
+    if (index < 0 || index >= this.workers.length) return;
+    if (kind === 'producer') this._producerCounts[index] = Math.max(0, (this._producerCounts[index] || 0) - 1);
+    else if (kind === 'consumer') this._consumerCounts[index] = Math.max(0, (this._consumerCounts[index] || 0) - 1);
+  }
+
+  /** Read the current load snapshot — used by /api/health + observability. */
+  getLoadSnapshot() {
+    return this.workers.map((_, i) => ({
+      index: i,
+      producers: this._producerCounts[i] || 0,
+      consumers: this._consumerCounts[i] || 0,
+      weightedLoad: 5 * (this._producerCounts[i] || 0) + (this._consumerCounts[i] || 0),
+    }));
   }
 
   /**

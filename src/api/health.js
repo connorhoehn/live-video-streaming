@@ -29,8 +29,13 @@ const PROBE_TIMEOUT_MS = 1000;
 const CACHE_BUCKET_MS = 2000;
 
 /** Collect mediasoup workers from the dependencies bag. Multiple shapes
- *  exist in this codebase (single `worker` plus `routerManager.workers[]`),
- *  so we look in both and dedupe by pid. */
+ *  exist in this codebase:
+ *    - `workerPool.workers[]` (hub#1334; the primary source post-wiring)
+ *    - single `worker` (legacy / backward-compat alias)
+ *    - `workers[]` array on deps (older test fixtures)
+ *    - `routerManager.workers[]` (RouterManager's view)
+ *  Dedupe by pid so the same worker referenced from multiple sources
+ *  doesn't get probed twice. */
 function collectWorkers(deps) {
   const seen = new Map();
   const add = (w) => {
@@ -40,6 +45,12 @@ function collectWorkers(deps) {
   };
 
   if (deps) {
+    // hub#1334: workerPool is the primary source. /api/health must
+    // iterate every worker — a wedged worker on index 3 fails the pod
+    // regardless of whether worker[0] is healthy.
+    if (deps.workerPool && Array.isArray(deps.workerPool.workers)) {
+      deps.workerPool.workers.forEach(add);
+    }
     if (Array.isArray(deps.workers)) deps.workers.forEach(add);
     if (deps.worker) add(deps.worker);
     if (deps.routerManager && Array.isArray(deps.routerManager.workers)) {

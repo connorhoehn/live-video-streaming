@@ -12,6 +12,7 @@ const PeerManager = require('./managers/PeerManager');
 const MetricsManager = require('./managers/MetricsManager');
 const RoomManager = require('./managers/RoomManager');
 const TransportManager = require('./managers/TransportManager');
+const WorkerPool = require('./managers/WorkerPool');
 const RouterManager = require('./managers/RouterManager');
 const CallManager = require('./managers/CallManager');
 
@@ -208,76 +209,103 @@ class Application {
       }
     };
 
-    // Create MediaSoup worker
-    this.dependencies.worker = await mediasoup.createWorker(mediasoupConfig.worker);
-
-    // Attach crash detection handler
-    this.dependencies.worker.on('died', () => {
-      log.error({ pid: this.dependencies.worker.pid }, 'MediaSoup worker died');
-      this.restartWorker();
-    });
-
-    // Create router
-    this.dependencies.router = await this.dependencies.worker.createRouter({
-      mediaCodecs: mediasoupConfig.router.mediaCodecs
-    });
-
-    // WebRtcServer: pin all transports to a single TCP port so
-    // `kubectl port-forward` works.
+    // hub#1334: pool of N workers (default = os.cpus().length) — replaces
+    // the single-worker bottleneck that capped each pod at ~one CPU core's
+    // throughput. Per-pod TCP-port scheme preserved: pod ordinal still
+    // shifts the base port (`baseTcpPort + podOrdinal*10`), and within a
+    // pod each worker binds a unique TCP port (`baseTcpPort + ordinal*10 +
+    // workerIndex`). UDP behaves the same. Cross-worker piped routing
+    // between routers in the same pod is a separate concern; today we
+    // expose the primary worker's router + WebRtcServer on
+    // `dependencies.router` / `dependencies.webRtcServer` so existing
+    // call sites keep working. hub#1253 (load-aware getNextWorker) layers
+    // intra-pod load balancing on top.
     //
-    // Per-pod port scheme (local dev):
-    //   sfu-0 → bind+announce 40001 (port-forward 40001:40001)
-    //   sfu-1 → bind+announce 40011 (port-forward 40011:40011)
-    //   sfu-2 → bind+announce 40021 (port-forward 40021:40021)
+    // Per-pod port scheme (local dev), POD_ORDINAL=0, MEDIASOUP_WORKERS=2:
+    //   worker 0 → bind+announce 40001 (TCP), 40000 (UDP)
+    //   worker 1 → bind+announce 40002 (TCP), 40001 (UDP)
+    // POD_ORDINAL=1 → base += 10:
+    //   worker 0 → 40011 / 40010, worker 1 → 40012 / 40011
     //
     // mediasoup's `listenInfo` does NOT support a separate
     // `announcedPort` (the announced port always equals the bound port),
-    // so each pod must literally bind a different TCP port. The bind port
-    // is derived from MEDIASOUP_RTC_TCP_PORT + ordinal*10 (override the
-    // base with the env var, or with MEDIASOUP_RTC_TCP_PORT_PER_POD=false
-    // to force the legacy uniform-port behavior for cloud deployments
-    // where every pod has its own externally-routable IP).
+    // so each (pod, worker) tuple binds a unique TCP port.
     //
-    // Split UDP/TCP announced addresses so the browser-publish path can
-    // route through `127.0.0.1:<port-forward>` while cross-pod media stays
-    // on the UDP pod-IP path. MEDIASOUP_ANNOUNCED_IP_TCP defaults to the
-    // UDP announce IP for cloud deployments where there's no port-forward,
-    // but local overlays set it to 127.0.0.1.
+    // MEDIASOUP_RTC_TCP_PORT_PER_POD=false forces legacy uniform-port
+    // behavior for cloud deployments where every pod has its own
+    // externally-routable IP; the ordinal*10 term goes to zero.
+    //
+    // MEDIASOUP_ANNOUNCED_IP_TCP defaults to the UDP announce IP for
+    // cloud where there's no port-forward, but local overlays set it
+    // to 127.0.0.1 so the browser-publish path can route through
+    // `kubectl port-forward` while cross-pod media stays on UDP/pod-IP.
     const baseTcpPort = parseInt(process.env.MEDIASOUP_RTC_TCP_PORT) || 40001;
     const podOrdinalMatch = String(this.config.nodeId || '').match(/-(\d+)$/);
     const podOrdinal = podOrdinalMatch ? parseInt(podOrdinalMatch[1], 10) : 0;
     const perPodTcpPort = process.env.MEDIASOUP_RTC_TCP_PORT_PER_POD !== 'false';
-    const rtcPort = perPodTcpPort ? baseTcpPort + podOrdinal * 10 : baseTcpPort;
+    const podBaseTcpPort = perPodTcpPort ? baseTcpPort + podOrdinal * 10 : baseTcpPort;
     const tcpAnnouncedIp = process.env.MEDIASOUP_ANNOUNCED_IP_TCP || this.config.mediasoupAnnouncedIp;
-    const listenInfos = [
-      { protocol: 'tcp', ip: '0.0.0.0', announcedAddress: tcpAnnouncedIp, port: rtcPort },
-    ];
-    if (process.env.ENABLE_UDP !== 'false') {
-      const udpPort = parseInt(process.env.MEDIASOUP_RTC_PORT) || 40000;
-      listenInfos.unshift({ protocol: 'udp', ip: '0.0.0.0', announcedAddress: this.config.mediasoupAnnouncedIp, port: udpPort });
-    }
-    this.dependencies.webRtcServer = await this.dependencies.worker.createWebRtcServer({ listenInfos });
-    mediasoupConfig.webRtcServer = this.dependencies.webRtcServer;
+
+    this.dependencies.workerPool = new WorkerPool();
+    this.dependencies.workerPool.setDependencies({
+      clusterEventStream: this.dependencies.clusterEventStream,
+      io: this.dependencies.io,
+      roomManager: this.dependencies.roomManager,
+    });
+    await this.dependencies.workerPool.initialize({
+      workerConfig: mediasoupConfig.worker,
+      routerConfig: mediasoupConfig.router,
+      announcedIp: tcpAnnouncedIp,
+      baseRtcPort: podBaseTcpPort,
+      enableUdp: process.env.ENABLE_UDP !== 'false',
+    });
+
+    // Backward-compat exposure of `router` / `webRtcServer` / `worker` to
+    // call sites that haven't been migrated to consult the pool yet
+    // (TransportManager, RecordingManager, HlsMuxer, etc.). hub#1253 will
+    // replace these direct reads with `workerPool.getNextWorker()` /
+    // load-aware selection. For now: primary worker provides the default.
+    const primary = this.dependencies.workerPool.getWorker(0);
+    this.dependencies.worker = primary.worker;
+    this.dependencies.router = primary.router;
+    this.dependencies.webRtcServer = primary.webRtcServer;
+    mediasoupConfig.webRtcServer = primary.webRtcServer;
 
     this.dependencies.mediasoupConfig = mediasoupConfig;
 
-    log.info({ nodeId: this.config.nodeId }, 'MediaSoup worker and router created');
+    log.info({
+      nodeId: this.config.nodeId,
+      numWorkers: this.dependencies.workerPool.workers.length,
+    }, 'MediaSoup worker pool initialized');
   }
 
+  /**
+   * Restart the primary worker. hub#1334: under the WorkerPool, each
+   * worker already has its own `died` handler that calls
+   * `WorkerPool._restartWorker(index)` — so individual worker deaths
+   * heal in-place without taking the whole pod down. This top-level
+   * method is retained for explicit operator-triggered "restart the
+   * primary worker" calls AND for the historic backward-compat path
+   * (legacy tests / scripts) that reach into `this.restartWorker()`.
+   *
+   * The closeAll() orphan-cleanup step is preserved but scoped to ALL
+   * pod transports (the pre-pool behavior). Once hub#1253 lands and
+   * call sites use `workerPool.getNextWorker()`, this can be tightened
+   * to per-worker transport eviction.
+   */
   async restartWorker() {
     try {
-      log.info('restarting MediaSoup worker');
+      log.info('restarting MediaSoup primary worker');
 
-      // Force-close every transport tied to the dead worker BEFORE spinning
-      // up a new one. The old worker's router has already closed every
-      // transport/producer/consumer handle on the C++ side; the JS-side
-      // handles are orphaned (mediasoup raises 'transport.routerClosed'
-      // but app code doesn't react). Without an explicit close() here,
-      // WHIP/WHEP clients see successful HTTP responses and then hang
-      // forever — no media, no error event, no chance to reconnect via
-      // the LB. closeAll() propagates a clean `transport-closed` event
-      // to every producer/consumer so the cleanup chain fires and clients
-      // observe the disconnect.
+      // Force-close every transport before spinning up a new worker. The
+      // old worker's router has already closed every transport/producer/
+      // consumer handle on the C++ side; the JS-side handles are orphaned
+      // (mediasoup raises 'transport.routerClosed' but app code doesn't
+      // react). Without explicit close() here, WHIP/WHEP clients see
+      // successful HTTP responses and then hang forever — no media, no
+      // error event, no reconnect path. closeAll() propagates a clean
+      // `transport-closed` to every producer/consumer so the cleanup
+      // chain fires and clients observe the disconnect.
       let closedTransports = 0;
       if (this.dependencies.transportManager &&
           typeof this.dependencies.transportManager.closeAll === 'function') {
@@ -285,26 +313,23 @@ class Application {
         log.info({ closedTransports }, 'force-closed orphaned transports before worker restart');
       }
 
-      const newWorker = await mediasoup.createWorker(this.dependencies.mediasoupConfig.worker);
+      // Delegate the actual restart to the pool — it already knows how
+      // to recreate the worker + router + WebRtcServer at the right
+      // port for index 0, and to wire the new `died` handler.
+      await this.dependencies.workerPool._restartWorker(0);
 
-      newWorker.on('died', () => {
-        log.error({ pid: newWorker.pid }, 'MediaSoup worker died');
-        this.restartWorker();
-      });
+      // Refresh the legacy backward-compat aliases.
+      const primary = this.dependencies.workerPool.getWorker(0);
+      this.dependencies.worker = primary.worker;
+      this.dependencies.router = primary.router;
+      this.dependencies.webRtcServer = primary.webRtcServer;
+      this.dependencies.mediasoupConfig.webRtcServer = primary.webRtcServer;
 
-      const newRouter = await newWorker.createRouter({
-        mediaCodecs: this.dependencies.mediasoupConfig.router.mediaCodecs
-      });
-
-      this.dependencies.worker = newWorker;
-      this.dependencies.router = newRouter;
-
-      await this.dependencies.routerManager.addRouter(newRouter, {
+      await this.dependencies.routerManager.addRouter(primary.router, {
         isDefault: true,
-        workerId: newWorker.pid
+        workerId: primary.worker.pid,
       });
-
-      this.dependencies.transportManager.router = newRouter;
+      this.dependencies.transportManager.router = primary.router;
 
       try {
         const clusterMetrics = require('./observability/cluster-metrics');
@@ -314,10 +339,10 @@ class Application {
       }
 
       log.info({
-        pid: newWorker.pid,
-        newRouterId: newRouter.id,
+        pid: primary.worker.pid,
+        newRouterId: primary.router.id,
         closedTransports
-      }, 'worker restart complete');
+      }, 'primary worker restart complete');
     } catch (error) {
       log.error({ err: error.message, stack: error.stack }, 'failed to restart MediaSoup worker');
       setTimeout(() => this.restartWorker(), 5000);
