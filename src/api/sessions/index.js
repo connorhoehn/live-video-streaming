@@ -1,17 +1,25 @@
 'use strict';
 /**
- * /api/sessions alias layer — Path B gateway VNL→LVS cutover.
+ * /api/sessions — canonical session-owner endpoints (Wave 4 of the
+ * lvs-react migration; see `.agent/WAVE-PLAN-LVS-REACT-2026-06-01.md`).
  *
- * Three routes map the gateway's VNL-shaped session contract onto existing
- * channelStore + participantToken primitives so websocket-gateway can point
- * VNL_API_URL at this service without changing its social-api code.
+ * The Path B alias layer for the gateway VNL→LVS cutover is now backed by
+ * a real `sessionStore` (Redis-backed), not a thin derivation over
+ * `channelStore`. New endpoints introduced for the canonical-owner work:
  *
- *   POST /api/sessions              → create LVS channel, return session shape
- *   POST /api/sessions/:id/join     → mint participant token for channel
- *   POST /api/sessions/:id/end      → delete channel
+ *   POST /api/sessions                    create channel + session (with optional findOrCreate by lobbyName)
+ *   POST /api/sessions/:id/join           mint participant token + register participant
+ *   POST /api/sessions/:id/end            soft-end (last participant) or hard-end (admin)
+ *   POST /api/sessions/:id/refresh-token  rotate a participant's stage token (hub#1249 server completion)
+ *   GET  /api/sessions/by-lobby/:lobby    lookup-by-name (replaces gateway lobby-state ownership)
  *
  * The sessionId is the channelArn (stable string PK). :id params arrive
  * URL-encoded; we decode internally so callers can pass the raw ARN.
+ *
+ * All new behaviour is additive — existing 3-endpoint contract preserved.
+ * sessionStore writes are best-effort: if Redis is unavailable, we still
+ * fall back to the original channelStore-only path so existing consumers
+ * don't break.
  */
 
 const express = require('express');
@@ -27,25 +35,57 @@ function mintParticipantId() {
 
 module.exports = (deps) => {
   const router = express.Router();
-  const { channelStore } = deps;
+  const { channelStore, sessionStore } = deps;
 
-  // Cognito JWT validation is wired PER-ROUTE on the 3 lifecycle endpoints
-  // (POST /, /:id/join, /:id/end). Mount-level cognito would also gate the
-  // /api/sessions/<arn>/* channels-router alias (mounted alongside this
-  // router at the same prefix), but those alias routes use participant
-  // tokens / stream keys — not Cognito — so the gates must be disjoint.
-  // Tests that don't pass cognitoAuth get a no-op pass-through.
+  // Cognito JWT validation is wired PER-ROUTE on the lifecycle endpoints
+  // (POST /, /:id/join, /:id/end, /:id/refresh-token, GET /by-lobby/*).
+  // Mount-level cognito would also gate the /api/sessions/<arn>/* channels-router
+  // alias (mounted alongside this router at the same prefix), but those alias
+  // routes use participant tokens / stream keys — not Cognito — so the gates
+  // must be disjoint. Tests that don't pass cognitoAuth get a no-op pass-through.
   const cognitoAuth = deps.cognitoAuth || ((_req, _res, next) => next());
 
   // ── POST /api/sessions ─────────────────────────────────────────────────────
-  // Body: { name?, type?, creatorId, metadata? }
-  // Returns: { sessionId, channelArn, createdAt, joinUrl, viewerUrl, hostToken }
+  // Body: { name?, type?, creatorId, metadata?, lobbyName?, findOrCreate?, expiresInSec? }
+  // Returns: { sessionId, channelArn, createdAt, joinUrl, viewerUrl, hostToken,
+  //            lobbyName?, sessionFound? }
   router.post('/', cognitoAuth, async (req, res) => {
     try {
-      const { name, type, creatorId, metadata } = req.body || {};
+      const {
+        name, type, creatorId, metadata,
+        lobbyName, findOrCreate, expiresInSec,
+      } = req.body || {};
 
       if (!creatorId) {
         return res.status(400).json({ error: 'creatorId is required' });
+      }
+
+      // findOrCreate path: if lobbyName already has a live session, return it.
+      if (findOrCreate && lobbyName && sessionStore && sessionStore.connected) {
+        const existing = await sessionStore.readByLobby(lobbyName);
+        if (existing && existing.status !== 'ended') {
+          const channel = await channelStore.get(existing.sid);
+          if (channel) {
+            const ttlSeconds = 3600;
+            const hostToken = signParticipantToken({
+              arn: channel.arn,
+              role: 'publisher',
+              participantId: `host-${creatorId}`,
+              ttlSeconds,
+            });
+            log.info({ sessionId: existing.sid, lobbyName, creatorId }, 'session reused (findOrCreate)');
+            return res.status(200).json({
+              sessionId: existing.sid,
+              channelArn: channel.arn,
+              createdAt: channel.createdAt,
+              joinUrl: channel.ingestEndpoint,
+              viewerUrl: channel.playbackUrl,
+              hostToken,
+              lobbyName: existing.lobbyName,
+              sessionFound: true,
+            });
+          }
+        }
       }
 
       const channelType = type === 'PRIVATE' ? 'PRIVATE' : 'STANDARD';
@@ -64,7 +104,28 @@ module.exports = (deps) => {
         ttlSeconds,
       });
 
-      log.info({ sessionId, creatorId }, 'session created');
+      // Session record is additive: failure here doesn't block the response.
+      if (sessionStore && sessionStore.connected) {
+        try {
+          await sessionStore.create({
+            sid: sessionId,
+            lobbyName: lobbyName || undefined,
+            creatorId,
+            metadata,
+            expiresInSec,
+          });
+        } catch (err) {
+          if (err.code === 'LOBBY_TAKEN') {
+            // Lobby was claimed between our findOrCreate-miss and our create.
+            // Surface as 409 so the caller can retry with the resolved sid.
+            await channelStore.delete(channel.arn).catch(() => undefined);
+            return res.status(409).json({ error: 'lobbyName already claimed', lobbyName });
+          }
+          log.warn({ err: err.message, sessionId }, 'sessionStore.create failed (non-fatal)');
+        }
+      }
+
+      log.info({ sessionId, creatorId, lobbyName: lobbyName || null }, 'session created');
       return res.status(201).json({
         sessionId,
         channelArn: channel.arn,
@@ -72,6 +133,7 @@ module.exports = (deps) => {
         joinUrl: channel.ingestEndpoint,
         viewerUrl: channel.playbackUrl,
         hostToken,
+        ...(lobbyName ? { lobbyName, sessionFound: false } : {}),
       });
     } catch (err) {
       log.error({ err: err.message }, 'POST /api/sessions failed');
@@ -79,9 +141,42 @@ module.exports = (deps) => {
     }
   });
 
+  // ── GET /api/sessions/by-lobby/:lobbyName ──────────────────────────────────
+  // Returns: { sessionId, channelArn, status, participantCount, createdAt, lastActiveAt }
+  // 404 if no active session exists for that name.
+  //
+  // Replaces the gateway's CallStateStore lobby-name lookup for video calls.
+  router.get('/by-lobby/:lobbyName', cognitoAuth, async (req, res) => {
+    try {
+      if (!sessionStore || !sessionStore.connected) {
+        return res.status(503).json({ error: 'sessionStore unavailable' });
+      }
+      const lobbyName = decodeURIComponent(req.params.lobbyName);
+      const record = await sessionStore.readByLobby(lobbyName);
+      if (!record || record.status === 'ended') {
+        return res.status(404).json({ error: 'no active session for lobby' });
+      }
+      const channel = await channelStore.get(record.sid);
+      return res.json({
+        sessionId: record.sid,
+        channelArn: record.sid,
+        lobbyName: record.lobbyName,
+        status: record.status,
+        participantCount: record.participantCount,
+        createdAt: new Date(record.createdAt).toISOString(),
+        lastActiveAt: new Date(record.lastActiveAt).toISOString(),
+        joinUrl: channel ? channel.ingestEndpoint : null,
+        viewerUrl: channel ? channel.playbackUrl : null,
+      });
+    } catch (err) {
+      log.error({ err: err.message }, 'GET /api/sessions/by-lobby failed');
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
   // ── POST /api/sessions/:id/join ────────────────────────────────────────────
   // Body: { userId, displayName, role? }
-  // Returns: { token, websocketUrl, expiresAt }
+  // Returns: { token, websocketUrl, expiresAt, participantId, role, displayName }
   router.post('/:id/join', cognitoAuth, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.id);
@@ -113,12 +208,23 @@ module.exports = (deps) => {
         ttlSeconds,
       });
 
+      // Register participant in the session store so /refresh-token can verify them later.
+      if (sessionStore && sessionStore.connected) {
+        await sessionStore.addParticipant(arn, {
+          participantId,
+          identity: userId,
+          role: participantRole,
+        }).catch((err) => {
+          log.warn({ err: err.message, arn, participantId }, 'sessionStore.addParticipant failed (non-fatal)');
+        });
+      }
+
       const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
       const websocketUrl = channel.ingestEndpoint
         ? channel.ingestEndpoint.replace(/^http/, 'ws').replace(/\/whip$/, '')
         : null;
 
-      log.info({ sessionId: arn, userId, role: participantRole }, 'participant joined session');
+      log.info({ sessionId: arn, userId, role: participantRole, participantId }, 'participant joined session');
       return res.json({
         token,
         websocketUrl,
@@ -133,19 +239,69 @@ module.exports = (deps) => {
     }
   });
 
+  // ── POST /api/sessions/:id/refresh-token ───────────────────────────────────
+  // Body: { participantId, role? }
+  // Returns: { token, expiresAt, participantId, role }
+  //
+  // hub#1249 server-side completion. Mints a fresh JWT for a participant
+  // already registered in the session — proves they belong here before
+  // issuing the new token. Same TTL as initial join (1 hour). The caller
+  // (lvs-react via getAuthToken hook) re-issues this just before the old
+  // token's exp.
+  router.post('/:id/refresh-token', cognitoAuth, async (req, res) => {
+    try {
+      const arn = decodeURIComponent(req.params.id);
+      const { participantId, role } = req.body || {};
+
+      if (!participantId) {
+        return res.status(400).json({ error: 'participantId is required' });
+      }
+
+      const channel = await channelStore.get(arn);
+      if (!channel) {
+        if (channelStore.wasDeleted && (await channelStore.wasDeleted(arn))) {
+          return res.status(410).json({ error: 'session ended' });
+        }
+        return res.status(404).json({ error: 'session not found' });
+      }
+
+      if (!sessionStore || !sessionStore.connected) {
+        return res.status(503).json({ error: 'sessionStore unavailable' });
+      }
+      const registered = await sessionStore.hasParticipant(arn, participantId);
+      if (!registered) {
+        return res.status(404).json({ error: 'participant not registered in session' });
+      }
+
+      const participantRole = role === 'publisher' ? 'publisher' : 'subscriber';
+      const ttlSeconds = 3600;
+      const token = signParticipantToken({
+        arn,
+        role: participantRole,
+        participantId,
+        ttlSeconds,
+      });
+      await sessionStore.recordRefresh(arn, participantId).catch(() => undefined);
+
+      const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+      log.info({ sessionId: arn, participantId }, 'participant token refreshed');
+      return res.json({ token, expiresAt, participantId, role: participantRole });
+    } catch (err) {
+      log.error({ err: err.message }, 'POST /api/sessions/:id/refresh-token failed');
+      return res.status(500).json({ error: err.message });
+    }
+  });
+
   // ── POST /api/sessions/:id/end ─────────────────────────────────────────────
-  // Body: { reason? } — also accepts navigator.sendBeacon() POSTs whose
-  //   body is `Content-Type: text/plain` (the default for sendBeacon
-  //   with a string payload). The handler does not read req.body, so
-  //   the global express.json() middleware leaving req.body undefined
-  //   on a text/plain hit is fine. No preflight: sendBeacon's POST
-  //   with text/plain is a CORS-simple request.
-  // Returns: { sessionId, endedAt, durationMs }
+  // Body: { reason?, participantId?, hard? }
+  //   - participantId present + !hard → soft-end: decrement count; if 0 → hard-end
+  //   - hard=true OR no participantId → hard-end immediately
+  //   - sendBeacon text/plain bodies accepted (legacy gateway behavior)
+  // Returns: { sessionId, endedAt, durationMs, participantsRemaining? }
   router.post('/:id/end', cognitoAuth, async (req, res) => {
     // Reflective CORS so a sendBeacon from a third-party origin (gateway
     // running on a different host than the SFU) is accepted regardless of
-    // the global cors() defaults. Reflective rather than '*' because if
-    // future callers add credentials:'include', the spec disallows '*'.
+    // the global cors() defaults.
     const origin = req.headers.origin;
     if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
@@ -153,8 +309,9 @@ module.exports = (deps) => {
     }
     try {
       const arn = decodeURIComponent(req.params.id);
+      const body = (req.body && typeof req.body === 'object') ? req.body : {};
+      const { participantId, hard } = body;
 
-      // Fetch before delete so we can compute durationMs from createdAt.
       const channel = await channelStore.get(arn);
       if (!channel) {
         // Idempotent — already ended / never existed
@@ -163,6 +320,26 @@ module.exports = (deps) => {
       }
 
       const createdAt = channel.createdAt ? new Date(channel.createdAt).getTime() : Date.now();
+
+      // Soft-end path: participant departing, not last → just decrement.
+      if (participantId && !hard && sessionStore && sessionStore.connected) {
+        const remaining = await sessionStore.removeParticipant(arn, participantId);
+        if (remaining > 0) {
+          log.info({ sessionId: arn, participantId, remaining }, 'participant left session (soft-end)');
+          return res.json({
+            sessionId: arn,
+            endedAt: null,
+            durationMs: Date.now() - createdAt,
+            participantsRemaining: remaining,
+          });
+        }
+        // Fall through to hard-end below.
+      }
+
+      // Hard-end: delete channel + session record.
+      if (sessionStore && sessionStore.connected) {
+        await sessionStore.end(arn).catch(() => undefined);
+      }
       await channelStore.delete(arn);
 
       const endedAt = new Date().toISOString();

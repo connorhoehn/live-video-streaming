@@ -27,6 +27,9 @@ class ChannelReaper {
   /**
    * @param {object} opts
    * @param {object} opts.channelStore   - must expose .list(), .delete(arn), .redis.client
+   * @param {object} [opts.sessionStore] - optional; when present, channel deletion is gated on
+   *                                       sessionStore.isReapable(sid) — sessions with live
+   *                                       participants OR recent activity are preserved.
    * @param {number} [opts.olderThanMs]  - age threshold; default 4h
    * @param {number} [opts.tickMs]       - sweep cadence; default 5m
    * @param {number} [opts.limit]        - max deletions per tick; default 500
@@ -34,18 +37,20 @@ class ChannelReaper {
    */
   constructor({
     channelStore,
+    sessionStore,
     olderThanMs,
     tickMs,
     limit,
     now = () => Date.now(),
   } = {}) {
     this.channelStore = channelStore || null;
+    this.sessionStore = sessionStore || null;
     this.olderThanMs = Number.isFinite(olderThanMs) ? olderThanMs : DEFAULT_OLDER_THAN_MS;
     this.tickMs = Number.isFinite(tickMs) ? tickMs : DEFAULT_TICK_MS;
     this.limit = Number.isFinite(limit) ? limit : DEFAULT_LIMIT;
     this.now = now;
     this.timer = null;
-    this.stats = { runs: 0, deleted: 0, kept: 0, errors: 0 };
+    this.stats = { runs: 0, deleted: 0, kept: 0, errors: 0, sessionKept: 0 };
   }
 
   _isReady() {
@@ -87,12 +92,32 @@ class ChannelReaper {
       try { owner = await redis.get(`channel:owner:${arn}`); }
       catch (_) { delta.kept += 1; continue; } // fail-safe: keep when redis flaps
       if (owner) { delta.kept += 1; continue; }
+
+      // SessionStore gate (Wave 4): channels with a live session (any
+      // participantCount > 0 OR lastActiveAt within idleTtl) are NOT
+      // candidates — even if the publisher's owner-key TTL expired.
+      // Without this, a brief WHIP-stall after a publisher rejoin could
+      // race the reaper and delete a still-live call.
+      if (this.sessionStore && this.sessionStore.connected) {
+        let reapable;
+        try { reapable = await this.sessionStore.isReapable(arn, { now: this.now() }); }
+        catch (_) { reapable = true; } // fail-safe: don't block reaper on store error
+        if (!reapable) {
+          delta.kept += 1;
+          this.stats.sessionKept += 1;
+          continue;
+        }
+      }
+
       candidates.push({ arn, createdAt: ch.createdAt });
       if (candidates.length >= this.limit) break;
     }
 
     for (const c of candidates) {
       try {
+        if (this.sessionStore && this.sessionStore.connected) {
+          await this.sessionStore.end(c.arn).catch(() => undefined);
+        }
         await this.channelStore.delete(c.arn);
         delta.deleted += 1;
       } catch (e) {

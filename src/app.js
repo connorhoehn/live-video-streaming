@@ -20,6 +20,7 @@ const RedisMeshState = require('./services/redis-mesh-state');
 const ClusterAdapter = require('./services/cluster-adapter');
 const EntityRegistryMeshAdapter = require('./services/entity-registry-mesh-adapter');
 const ChannelStore = require('./services/channelStore');
+const SessionStore = require('./services/sessionStore');
 const ChannelOwnershipRouter = require('./cluster/channel-ownership-router');
 const buildCoordination = require('./cluster/coordination');
 const QoeCollector = require('./services/qoeCollector');
@@ -351,6 +352,15 @@ class Application {
       redisMesh: this.dependencies.channelRedis,
       ingestEndpoint: `http://localhost:${this.config.sfuPort}`,
       playbackBase: `http://localhost:${this.config.sfuPort}`
+    });
+
+    // SessionStore — canonical session-owner primitive (Wave 4 of the
+    // lvs-react migration plan). Owns: session:<sid> HASH +
+    // session:byname:<lobby> reverse index + session:<sid>:participants SET
+    // + per-participant HASH. ChannelReaper consults it to gate
+    // channel deletion on session liveness.
+    this.dependencies.sessionStore = new SessionStore({
+      redisMesh: this.dependencies.channelRedis,
     });
 
     this.dependencies.roomManager = new RoomManager();
@@ -873,6 +883,7 @@ class Application {
     }) : null;
     const channelReaper = new ChannelReaper({
       channelStore: this.dependencies.channelStore,
+      sessionStore: this.dependencies.sessionStore,
     });
     this.dependencies.recordingGc = recordingGc;
     this.dependencies.channelReaper = channelReaper;

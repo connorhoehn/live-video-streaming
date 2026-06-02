@@ -478,6 +478,117 @@ async function main() {
     assert.strictEqual(body.error, 'auth_failed');
   });
 
+  // ── Wave 4: canonical session-owner endpoints (sessionStore-backed) ─────
+
+  const SessionStore = require('../../../src/services/sessionStore');
+  // Tiny in-memory Redis mirror so sessionStore can run without a real Redis.
+  function makeFakeRedisMesh() {
+    const hash = new Map(), string = new Map(), set = new Map();
+    const now = () => Date.now();
+    return {
+      connected: true,
+      client: {
+        async hSet(k, f) { const h = hash.get(k) || new Map(); for (const [kk,v] of Object.entries(f)) h.set(kk, String(v)); hash.set(k, h); return Object.keys(f).length; },
+        async hGet(k, f) { return hash.get(k)?.get(f) ?? null; },
+        async hGetAll(k) { const h = hash.get(k); return h ? Object.fromEntries(h.entries()) : {}; },
+        async hIncrBy(k, f, d) { const h = hash.get(k) || new Map(); const n = (parseInt(h.get(f)||'0',10)||0)+d; h.set(f,String(n)); hash.set(k,h); return n; },
+        async set(k, v, opts) { if (opts?.NX) { const cur = string.get(k); if (cur && (!cur.expireAtMs || cur.expireAtMs > now())) return null; } string.set(k, { value: String(v), expireAtMs: opts?.EX ? now()+opts.EX*1000 : 0 }); return 'OK'; },
+        async get(k) { const v = string.get(k); if (!v) return null; if (v.expireAtMs && v.expireAtMs <= now()) { string.delete(k); return null; } return v.value; },
+        async del(keys) { const list = Array.isArray(keys)?keys:[keys]; let n=0; for (const x of list) { if(hash.delete(x))n++; if(string.delete(x))n++; if(set.delete(x))n++; } return n; },
+        async expire(k, s) { const v = string.get(k); if (!v) return 0; v.expireAtMs = now()+s*1000; return 1; },
+        async sAdd(k, m) { const s = set.get(k) || new Set(); const b = s.size; s.add(m); set.set(k, s); return s.size-b; },
+        async sRem(k, m) { const s = set.get(k); if (!s) return 0; return s.delete(m)?1:0; },
+        async sIsMember(k, m) { return Boolean(set.get(k)?.has(m)); },
+        async sMembers(k) { return [...(set.get(k)||[])]; },
+      },
+    };
+  }
+
+  await test('POST /sessions with findOrCreate=true reuses session on lobby hit', async () => {
+    const channelStore = makeChannelStore();
+    const sessionStore = new SessionStore({ redisMesh: makeFakeRedisMesh() });
+    const app = buildDispatcher({ channelStore, sessionStore });
+
+    const first = await request(app, 'POST', '/sessions', {
+      creatorId: 'alice', lobbyName: 'room:alice-bob', findOrCreate: true,
+    });
+    assert.strictEqual(first.status, 201);
+    assert.strictEqual(first.body.lobbyName, 'room:alice-bob');
+    assert.strictEqual(first.body.sessionFound, false);
+    const sid = first.body.sessionId;
+
+    const second = await request(app, 'POST', '/sessions', {
+      creatorId: 'bob', lobbyName: 'room:alice-bob', findOrCreate: true,
+    });
+    assert.strictEqual(second.status, 200, 'second findOrCreate returns 200 (found)');
+    assert.strictEqual(second.body.sessionId, sid, 'second call returns SAME sid');
+    assert.strictEqual(second.body.sessionFound, true);
+  });
+
+  await test('GET /sessions/by-lobby/:name returns session record', async () => {
+    const channelStore = makeChannelStore();
+    const sessionStore = new SessionStore({ redisMesh: makeFakeRedisMesh() });
+    const app = buildDispatcher({ channelStore, sessionStore });
+
+    await request(app, 'POST', '/sessions', { creatorId: 'a', lobbyName: 'dm:a-b' });
+    const found = await request(app, 'GET', '/sessions/by-lobby/dm%3Aa-b');
+    assert.strictEqual(found.status, 200);
+    assert.strictEqual(found.body.lobbyName, 'dm:a-b');
+    assert.strictEqual(found.body.status, 'active');
+    assert.strictEqual(found.body.participantCount, 0);
+
+    const notFound = await request(app, 'GET', '/sessions/by-lobby/never-existed');
+    assert.strictEqual(notFound.status, 404);
+  });
+
+  await test('POST /sessions/:id/refresh-token mints fresh token for registered participant', async () => {
+    const channelStore = makeChannelStore();
+    const sessionStore = new SessionStore({ redisMesh: makeFakeRedisMesh() });
+    const app = buildDispatcher({ channelStore, sessionStore });
+
+    const created = await request(app, 'POST', '/sessions', { creatorId: 'a' });
+    const sid = encodeURIComponent(created.body.sessionId);
+    const joined = await request(app, 'POST', `/sessions/${sid}/join`, { userId: 'alice' });
+    const pid = joined.body.participantId;
+
+    const refreshed = await request(app, 'POST', `/sessions/${sid}/refresh-token`, { participantId: pid, role: 'subscriber' });
+    assert.strictEqual(refreshed.status, 200, JSON.stringify(refreshed.body));
+    assert.ok(refreshed.body.token.startsWith('tok.'));
+    assert.strictEqual(refreshed.body.participantId, pid);
+  });
+
+  await test('POST /sessions/:id/refresh-token rejects unknown participants', async () => {
+    const channelStore = makeChannelStore();
+    const sessionStore = new SessionStore({ redisMesh: makeFakeRedisMesh() });
+    const app = buildDispatcher({ channelStore, sessionStore });
+
+    const created = await request(app, 'POST', '/sessions', { creatorId: 'a' });
+    const sid = encodeURIComponent(created.body.sessionId);
+    const out = await request(app, 'POST', `/sessions/${sid}/refresh-token`, { participantId: 'stranger' });
+    assert.strictEqual(out.status, 404, JSON.stringify(out.body));
+  });
+
+  await test('POST /sessions/:id/end with participantId does soft-end (last participant)', async () => {
+    const channelStore = makeChannelStore();
+    const sessionStore = new SessionStore({ redisMesh: makeFakeRedisMesh() });
+    const app = buildDispatcher({ channelStore, sessionStore });
+
+    const created = await request(app, 'POST', '/sessions', { creatorId: 'a' });
+    const sid = encodeURIComponent(created.body.sessionId);
+    const jA = await request(app, 'POST', `/sessions/${sid}/join`, { userId: 'alice' });
+    const jB = await request(app, 'POST', `/sessions/${sid}/join`, { userId: 'bob' });
+
+    // Alice leaves: 1 remaining → soft-end (channel still alive)
+    const leftA = await request(app, 'POST', `/sessions/${sid}/end`, { participantId: jA.body.participantId });
+    assert.strictEqual(leftA.body.participantsRemaining, 1);
+    assert.ok(await channelStore.get(created.body.sessionId), 'channel still exists after soft-end');
+
+    // Bob leaves: 0 remaining → hard-end (channel deleted)
+    const leftB = await request(app, 'POST', `/sessions/${sid}/end`, { participantId: jB.body.participantId });
+    assert.strictEqual(leftB.status, 200);
+    assert.strictEqual(await channelStore.get(created.body.sessionId), null, 'channel deleted after last participant left');
+  });
+
   // ── Summary ───────────────────────────────────────────────────────────────
 
   console.log('');

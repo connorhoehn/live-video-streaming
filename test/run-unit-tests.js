@@ -118,6 +118,7 @@ const UNIT_TESTS = [
   'recording-upload-retry.test.js',
   'redis-pubsub-duplicate.test.js',
   'rtmp-ingest.test.js',
+  'services/sessionStore.test.js',
   'self-healing.test.js',
   'worker-restart.test.js',
   'storage-local.test.js',
