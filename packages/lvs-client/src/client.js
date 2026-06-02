@@ -95,7 +95,11 @@ export class LvsClient extends TypedEmitter {
       || (typeof RTCPeerConnection !== 'undefined' ? RTCPeerConnection : null);
     this._WS = opts.WebSocketImpl
       || (typeof WebSocket !== 'undefined' ? WebSocket : null);
-    this._fetch = opts.fetchImpl || globalThis.fetch;
+    // Native fetch must be invoked with `this === globalThis` (or Window),
+    // otherwise the browser throws "Failed to execute 'fetch' on 'Window':
+    // Illegal invocation". Assigning to an instance field detaches `this`,
+    // so bind explicitly.
+    this._fetch = opts.fetchImpl || globalThis.fetch.bind(globalThis);
 
     this._connectionState = 'disconnected';
     this._cameraPublisher = null;   // WhipPublisher for camera+mic

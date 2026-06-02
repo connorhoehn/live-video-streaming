@@ -39,7 +39,7 @@ export class WhipPublisher {
       throw new Error('RTCPeerConnection is not available in this environment; pass options.RTCPeerConnectionImpl');
     }
     this._RTCPC = RTCPC;
-    this._fetch = opts.fetchImpl || globalThis.fetch;
+    this._fetch = opts.fetchImpl || globalThis.fetch.bind(globalThis);
     this.pc = null;
     this.resourceUrl = null;
     this.state = 'idle';

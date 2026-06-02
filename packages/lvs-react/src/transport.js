@@ -31,7 +31,7 @@ export async function whipPublish({
   getAuthToken,
   fetchImpl,
 }) {
-  const fetchFn = fetchImpl || globalThis.fetch;
+  const fetchFn = fetchImpl || globalThis.fetch.bind(globalThis);
   const token = typeof getAuthToken === 'function' ? await getAuthToken() : '';
   const url = `${baseUrl}/api/channels/${encodeURIComponent(channelArn)}/whip?participantId=${encodeURIComponent(participantId)}`;
   const res = await fetchFn(url, {
@@ -72,7 +72,7 @@ export async function whepPublish({
   getAuthToken,
   fetchImpl,
 }) {
-  const fetchFn = fetchImpl || globalThis.fetch;
+  const fetchFn = fetchImpl || globalThis.fetch.bind(globalThis);
   const token = typeof getAuthToken === 'function' ? await getAuthToken() : '';
   const params = new URLSearchParams();
   params.set('participantId', targetParticipantId);
@@ -108,7 +108,7 @@ export async function whepPublish({
  */
 export async function whepTeardown(resourceUrl, getAuthToken, fetchImpl) {
   if (!resourceUrl) return;
-  const fetchFn = fetchImpl || globalThis.fetch;
+  const fetchFn = fetchImpl || globalThis.fetch.bind(globalThis);
   try {
     const token = typeof getAuthToken === 'function' ? await getAuthToken() : '';
     await fetchFn(resourceUrl, {
@@ -125,7 +125,7 @@ export async function whepTeardown(resourceUrl, getAuthToken, fetchImpl) {
  * passing directly to `new RTCPeerConnection({ iceServers })`.
  */
 export async function fetchIceServers({ baseUrl, getAuthToken, fetchImpl }) {
-  const fetchFn = fetchImpl || globalThis.fetch;
+  const fetchFn = fetchImpl || globalThis.fetch.bind(globalThis);
   const token = typeof getAuthToken === 'function' ? await getAuthToken() : '';
   try {
     const res = await fetchFn(`${baseUrl}/api/ice-servers`, {
