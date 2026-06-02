@@ -959,6 +959,13 @@ class Application {
     this.dependencies.recordingGc = recordingGc;
     this.dependencies.channelReaper = channelReaper;
     this.dependencies.singletonManager = new SingletonManager({
+      // LeasedKVLock-backed election (replaces the ClusterLeaderElection
+      // path). `channelRedis` carries the connected node-redis client and
+      // is the same instance every singleton + channelStore + sessionStore
+      // already share. `clusterAdapter` is kept for the metrics gauge hop
+      // only — no longer load-bearing for election.
+      channelRedis: this.dependencies.channelRedis,
+      nodeId: this.config.nodeId,
       clusterAdapter,
       recordingGc,
       channelReaper,

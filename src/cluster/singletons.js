@@ -1,217 +1,191 @@
 /**
- * Singleton Manager (Phase 4: Leader Election)
+ * Singleton Manager
  *
- * Manages leader-elected singleton tasks that should run on only one pod in
- * the cluster. Uses distributed-core's ClusterLeaderElection to fence work:
- * only the leader runs the singleton, and leadership changes trigger automatic
- * stop/start.
+ * Leader-elects in-process singleton tasks (recording-gc, channel-reaper,
+ * metrics-aggregator) so exactly one pod runs each across the cluster.
  *
- * Singletons managed:
- * - recording-gc: recording retention worker (TTL sweep)
- * - metrics-aggregator: CloudWatch metrics push
- * - chat-cleanup: expired chat message pruning (future)
+ * Backing primitive: dcore `LeasedKVLock` over a Redis-backed `LeaseStore`
+ * (src/cluster/RedisLeaseStore.js). Lighter than the prior
+ * `ClusterLeaderElection` path — no dependency on `clusterAdapter.lock` /
+ * `.router`, no entity-registry coupling. Operator can verify leadership
+ * with a plain `redis-cli get singleton:recording-gc`.
  *
- * Replaces ad-hoc Redis SETNX gates with proper leader election + fencing.
- * The earlier recording-gc.js SINGLE_POD_KEY gate was removed in hub#1251
- * once this manager became the sole source of truth.
+ * Historical context: `.agent/SINGLETON-SPLIT-BRAIN-2026-05-13.md` flagged
+ * a CRDT-mode split-brain that was fixed at the dcore layer via
+ * RedisLockProvider. This migration moves us off the cluster-coupled
+ * election path to the leaner LeasedKVLock primitive.
  *
- * Refs hub#812 (Phase 4: LeaderElection for singletons)
+ * API surface (preserved):
+ *   const mgr = new SingletonManager({ channelRedis, recordingGc, channelReaper, nodeId })
+ *   await mgr.start()
+ *   mgr.isLeader('recording-gc')  // boolean
+ *   await mgr.stop()
  */
 
 'use strict';
 
-const { ClusterLeaderElection } = require('distributed-core/cluster/locks');
+const { LeasedKVLock } = require('distributed-core/cluster/locks');
+const RedisLeaseStore = require('./RedisLeaseStore');
 const log = require('../log').child({ subsystem: 'singletons' });
+
+// Lease TTL — long enough to survive a brief Redis hiccup, short enough that
+// a crashed leader is replaced within ~15s. heartbeatIntervalMs defaults to
+// ttlMs/3 so we survive two missed renewals before expiry.
+const DEFAULT_LEASE_TTL_MS = 15000;
 
 class SingletonManager {
   /**
    * @param {object} deps
-   * @param {object} deps.clusterAdapter - ClusterAdapter instance (provides cluster, lock, router)
-   * @param {object} [deps.recordingGc] - RecordingGc worker instance
-   * @param {object} [deps.cloudWatchExporter] - CloudWatchExporter instance
-   * @param {object} [deps.channelReaper] - Channel reaper (ghost-channel sweep)
-   * @param {object} [deps.chatCleanup] - Future: chat message cleanup worker
+   * @param {object} deps.channelRedis   Connected RedisMeshState (or anything with
+   *                                     a node-redis-v4-compatible `.client`).
+   * @param {string} [deps.nodeId]       Identifier used as the lease owner prefix.
+   * @param {object} [deps.recordingGc]  Worker with start/stop methods.
+   * @param {object} [deps.channelReaper] Worker with start/stop methods.
+   * @param {object} [deps.cloudWatchExporter] Worker with start/stop methods.
+   * @param {object} [deps.clusterAdapter]  Accepted for back-compat; unused
+   *                                        by the LeasedKVLock path. Will go
+   *                                        away once all callers migrate.
+   * @param {number} [deps.ttlMs=DEFAULT_LEASE_TTL_MS]
+   * @param {object} [deps.leaseStore]   Inject a custom LeaseStore for tests.
    */
   constructor(deps = {}) {
     this.deps = deps;
-    this.elections = new Map();
+    this.nodeId = deps.nodeId || (deps.clusterAdapter && deps.clusterAdapter.nodeId) || `pod-${process.pid}`;
+    this.ttlMs = deps.ttlMs || DEFAULT_LEASE_TTL_MS;
+    this._leases = new Map(); // groupId -> { lock, worker, claimTimer, running }
     this._started = false;
   }
 
   async start() {
     if (this._started) return;
-    if (!this.deps.clusterAdapter || !this.deps.clusterAdapter.started) {
-      log.warn('clusterAdapter not started, singletons disabled');
+
+    const store = this.deps.leaseStore || this._buildRedisStore();
+    if (!store) {
+      log.warn('no LeaseStore available (channelRedis not connected), singletons disabled');
       return;
     }
 
-    const adapter = this.deps.clusterAdapter;
-    if (!adapter.lock) {
-      log.warn('cluster.lock unavailable, singletons disabled');
-      return;
-    }
+    const candidates = [
+      ['recording-gc', this.deps.recordingGc],
+      ['channel-reaper', this.deps.channelReaper],
+      ['metrics-aggregator', this.deps.cloudWatchExporter],
+    ];
 
-    const nodeId = adapter.nodeId;
-
-    // Lock backend for leader election is selected by ClusterAdapter at
-    // initialize() — `Cluster.create({ locks: { backend: 'redis' } })`
-    // is wired when pubsub is Redis (multi-pod deployments). The CRDT-LWW
-    // split-brain referenced in
-    // `.agent/SINGLETON-SPLIT-BRAIN-2026-05-13.md` is now fixed at the
-    // distributed-core layer (v0.19.0) — `adapter.lock` is either
-    // RedisLockProvider (SETNX/EX, cluster-wide exactly-one) or
-    // DistributedLock (single-pod / memory-pubsub dev).
-    const electionLock = adapter.lock;
-
-    // Singleton: recording-gc (recording retention worker)
-    if (this.deps.recordingGc) {
-      const election = new ClusterLeaderElection(
-        'recording-gc',
-        nodeId,
-        electionLock,
-        adapter.router,
-        {
-          leaseDurationMs: 15000,
-          renewIntervalMs: 5000,
-          ownsRouter: false, // shared router
-          metrics: adapter.metrics
-        }
+    for (const [groupId, worker] of candidates) {
+      if (!worker) continue;
+      const owner = `${this.nodeId}:${groupId}`;
+      const lock = new LeasedKVLock({
+        store,
+        lockKey: groupId,
+        ttlMs: this.ttlMs,
+        ownerId: owner,
+        onLeaseLost: () => {
+          log.warn({ group: groupId }, 'lease lost — stopping worker');
+          this._handleDeposed(groupId).catch((err) =>
+            log.warn({ group: groupId, err: err.message }, 'deposed handler failed'),
+          );
+        },
+      });
+      const entry = { lock, worker, claimTimer: null, running: false };
+      this._leases.set(groupId, entry);
+      // Kick off an immediate claim attempt + start the poll loop.
+      this._claim(groupId).catch((err) =>
+        log.warn({ group: groupId, err: err.message }, 'initial claim attempt failed'),
       );
-
-      election.on('elected', () => {
-        log.info({ group: 'recording-gc' }, 'elected leader, starting worker');
-        this.deps.recordingGc.start();
-        this._updateGauge('recording-gc', 1);
-      });
-
-      election.on('deposed', () => {
-        log.info({ group: 'recording-gc' }, 'deposed, stopping worker');
-        this.deps.recordingGc.stop().catch((err) => {
-          log.warn({ group: 'recording-gc', err: err.message }, 'stop failed');
-        });
-        this._updateGauge('recording-gc', 0);
-      });
-
-      await election.start();
-      this.elections.set('recording-gc', election);
-    }
-
-    // Singleton: metrics-aggregator (CloudWatch push)
-    if (this.deps.cloudWatchExporter) {
-      const election = new ClusterLeaderElection(
-        'metrics-aggregator',
-        nodeId,
-        electionLock,
-        adapter.router,
-        {
-          leaseDurationMs: 15000,
-          renewIntervalMs: 5000,
-          ownsRouter: false,
-          metrics: adapter.metrics
-        }
+      entry.claimTimer = setInterval(
+        () => this._claim(groupId).catch(() => undefined),
+        Math.floor(this.ttlMs / 3),
       );
-
-      election.on('elected', () => {
-        log.info({ group: 'metrics-aggregator' }, 'elected leader, starting exporter');
-        this.deps.cloudWatchExporter.start();
-        this._updateGauge('metrics-aggregator', 1);
-      });
-
-      election.on('deposed', () => {
-        log.info({ group: 'metrics-aggregator' }, 'deposed, stopping exporter');
-        this.deps.cloudWatchExporter.stop();
-        this._updateGauge('metrics-aggregator', 0);
-      });
-
-      await election.start();
-      this.elections.set('metrics-aggregator', election);
+      if (entry.claimTimer.unref) entry.claimTimer.unref();
     }
-
-    // Singleton: channel-reaper (ghost-channel TTL sweep). Replaces the
-    // curlimages/curl CronJob at k8s/cron-channel-reaper.yaml — in-process
-    // leader-elected reaper has no external-auth concerns and auto-rebalances
-    // when the leader pod dies.
-    if (this.deps.channelReaper) {
-      const election = new ClusterLeaderElection(
-        'channel-reaper',
-        nodeId,
-        electionLock,
-        adapter.router,
-        {
-          leaseDurationMs: 15000,
-          renewIntervalMs: 5000,
-          ownsRouter: false,
-          metrics: adapter.metrics
-        }
-      );
-
-      election.on('elected', () => {
-        log.info({ group: 'channel-reaper' }, 'elected leader, starting reaper');
-        this.deps.channelReaper.start();
-        this._updateGauge('channel-reaper', 1);
-      });
-
-      election.on('deposed', () => {
-        log.info({ group: 'channel-reaper' }, 'deposed, stopping reaper');
-        this.deps.channelReaper.stop().catch((err) => {
-          log.warn({ group: 'channel-reaper', err: err.message }, 'stop failed');
-        });
-        this._updateGauge('channel-reaper', 0);
-      });
-
-      await election.start();
-      this.elections.set('channel-reaper', election);
-    }
-
-    // Singleton: chat-cleanup (future)
-    // When implemented, follow the same pattern:
-    //   election = new ClusterLeaderElection('chat-cleanup', ...);
-    //   election.on('elected', () => { this.deps.chatCleanup.start(); });
-    //   election.on('deposed', () => { this.deps.chatCleanup.stop(); });
 
     this._started = true;
-    log.info({ groups: [...this.elections.keys()] }, 'singleton manager started');
+    log.info({ groups: [...this._leases.keys()], nodeId: this.nodeId }, 'singleton manager started');
   }
 
   async stop() {
     if (!this._started) return;
-
-    for (const [groupId, election] of this.elections.entries()) {
-      try {
-        await election.stop();
-        log.info({ group: groupId }, 'election stopped');
-      } catch (err) {
-        log.warn({ group: groupId, err: err.message }, 'election stop failed');
+    for (const [groupId, entry] of this._leases.entries()) {
+      if (entry.claimTimer) {
+        clearInterval(entry.claimTimer);
+        entry.claimTimer = null;
       }
+      if (entry.running) {
+        try { await Promise.resolve(entry.worker.stop()); }
+        catch (err) { log.warn({ group: groupId, err: err.message }, 'worker.stop failed'); }
+        entry.running = false;
+      }
+      try { await entry.lock.stop(); }
+      catch (err) { log.warn({ group: groupId, err: err.message }, 'lease release failed'); }
+      this._updateGauge(groupId, 0);
     }
-
-    this.elections.clear();
+    this._leases.clear();
     this._started = false;
     log.info('singleton manager stopped');
   }
 
-  /**
-   * Check if this node is the leader for a given singleton group.
-   * @param {string} groupId - 'recording-gc' | 'metrics-aggregator' | 'chat-cleanup'
-   * @returns {boolean}
-   */
   isLeader(groupId) {
-    const election = this.elections.get(groupId);
-    return election ? election.isLeader() : false;
+    const entry = this._leases.get(groupId);
+    return !!(entry && entry.lock.isLeader());
+  }
+
+  // ── internals ────────────────────────────────────────────────────────
+
+  _buildRedisStore() {
+    const cr = this.deps.channelRedis;
+    if (!cr || !cr.client || !cr.connected) return null;
+    return new RedisLeaseStore({ client: cr.client });
+  }
+
+  // Attempt to claim the lease for `groupId`. If we win and the worker isn't
+  // running, start it. If we already hold it (idempotent re-claim), no-op.
+  // Workers themselves are start/stop idempotent — both legacy workers
+  // implement that contract — so a double-start here is harmless.
+  async _claim(groupId) {
+    const entry = this._leases.get(groupId);
+    if (!entry) return;
+    if (entry.lock.isLeader()) return; // already running
+
+    let acquired = false;
+    try {
+      acquired = await entry.lock.start();
+    } catch (err) {
+      log.warn({ group: groupId, err: err.message }, 'lease start failed');
+      return;
+    }
+    if (!acquired) return; // contention — another pod holds the lease
+
+    log.info({ group: groupId, ownerId: entry.lock.ownerId }, 'lease acquired — starting worker');
+    try {
+      await Promise.resolve(entry.worker.start());
+      entry.running = true;
+      this._updateGauge(groupId, 1);
+    } catch (err) {
+      log.error({ group: groupId, err: err.message }, 'worker.start threw — releasing lease');
+      try { await entry.lock.stop(); } catch (_) { /* */ }
+    }
+  }
+
+  // Stop the local worker copy when our lease expires. We do NOT need to
+  // start a poll timer here — the existing claimTimer keeps polling and
+  // will reclaim the lease on the next tick if no other pod has taken it.
+  async _handleDeposed(groupId) {
+    const entry = this._leases.get(groupId);
+    if (!entry) return;
+    if (!entry.running) return;
+    entry.running = false;
+    this._updateGauge(groupId, 0);
+    try { await Promise.resolve(entry.worker.stop()); }
+    catch (err) { log.warn({ group: groupId, err: err.message }, 'worker.stop failed on deposed'); }
   }
 
   _updateGauge(group, value) {
-    // Drive the prom-client `dcore_election_leader{group=...}` gauge so the
-    // metric is visible via /api/metrics + Grafana. Writing only to
-    // clusterAdapter.metrics (dcore's MetricsRegistry) used to leave the
-    // Prometheus scrape blind, surfaced live during Block 9 verification.
+    // Prom-client gauge for the operator dashboard.
     try {
       const cm = require('../observability/cluster-metrics');
       cm.setElectionLeader(group, value > 0);
-    } catch (_) { /* metrics module may be stubbed in tests */ }
-
-    // Keep the dcore-side gauge wired too, so any cross-node aggregation
-    // off `clusterAdapter.metrics` continues to work.
+    } catch (_) { /* */ }
+    // dcore-side gauge for any cross-node aggregation off clusterAdapter.metrics.
     const metrics = this.deps.clusterAdapter && this.deps.clusterAdapter.metrics;
     if (metrics && metrics.gauge) {
       metrics.gauge('lvs_singleton_leader', { group }).set(value);
