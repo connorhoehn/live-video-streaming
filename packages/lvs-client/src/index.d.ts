@@ -130,6 +130,23 @@ export interface LvsRecordingStateEvent {
   [extra: string]: unknown;
 }
 
+/**
+ * Producer-state envelope. Extensible — known v1 field is `muted`; future
+ * fields (handRaised, spotlight, qualityHint, etc.) ride the same wire
+ * shape and the same PATCH endpoint without an SDK bump.
+ */
+export interface LvsProducerState {
+  muted?: boolean;
+  [extra: string]: unknown;
+}
+
+export interface LvsProducerStateChangedEvent {
+  producerId: string;
+  participantId: string;
+  kind: 'audio' | 'video' | 'screen' | null;
+  state: LvsProducerState;
+}
+
 export interface LvsClientEvents {
   participantJoined: (e: LvsParticipantEvent) => void;
   participantLeft: (e: LvsParticipantEvent) => void;
@@ -139,6 +156,7 @@ export interface LvsClientEvents {
   connectionQualityChanged: (e: LvsConnectionQualityEvent) => void;
   connectionStateChanged: (state: LvsConnectionState) => void;
   recordingStateChanged: (e: LvsRecordingStateEvent) => void;
+  producerStateChanged: (e: LvsProducerStateChangedEvent) => void;
   error: (err: unknown) => void;
 }
 
@@ -218,6 +236,28 @@ export class LvsClient {
   unpublishScreenShare(): Promise<void>;
   leave(): Promise<void>;
   destroy(): void;
+
+  /**
+   * Producer-state primitive (extensible). PATCH the state envelope of a
+   * specific producer. Owner-authz on the server: the caller's JWT must
+   * own the producer (mid match), or be an admin token. Resolves to the
+   * server's full state envelope. Emits `producerStateChanged` to all
+   * other clients via stage-WS.
+   */
+  setProducerState(
+    producerId: string,
+    patch: LvsProducerState,
+  ): Promise<{ producerId: string; participantId: string; kind: string | null; state: LvsProducerState; changed: boolean }>;
+
+  /**
+   * Mute / unmute one of this tab's local producer tracks by kind. Flips
+   * the local `MediaStreamTrack.enabled` for instant UI feedback and
+   * PATCHes the server so other clients re-render. Idempotent.
+   */
+  setLocalTrackMuted(
+    kind: 'audio' | 'video' | 'screen',
+    muted: boolean,
+  ): Promise<{ producerId: string | null; queued?: boolean } | { producerId: string; state: LvsProducerState; changed: boolean }>;
 
   on<E extends keyof LvsClientEvents>(event: E, handler: LvsClientEvents[E]): this;
   off<E extends keyof LvsClientEvents>(event: E, handler: LvsClientEvents[E]): this;

@@ -221,7 +221,7 @@ function _makeBufferSubscriber(arn, bufferRegistry) {
   };
 }
 
-function attach(httpServer, { streamEventsHub, roomManager, sessionStore, nodeId }) {
+function attach(httpServer, { streamEventsHub, roomManager, transportManager, sessionStore, nodeId }) {
   if (!streamEventsHub) {
     throw new Error('stageWsServer.attach: streamEventsHub is required');
   }
@@ -476,6 +476,15 @@ function attach(httpServer, { streamEventsHub, roomManager, sessionStore, nodeId
             if (selfId && typeof p.participantId === 'string'
                 && p.participantId.startsWith(selfId + ':')) continue;
             try {
+              // Producer-state envelope on replay — late-joiners see the
+              // CURRENT mute / state without waiting for a fresh PATCH.
+              let state;
+              const liveProd = transportManager
+                && typeof transportManager.getProducer === 'function'
+                && transportManager.getProducer(p.id);
+              if (liveProd && liveProd.appData && liveProd.appData.state) {
+                state = liveProd.appData.state;
+              }
               ws.send(JSON.stringify({
                 type: 'producer.added',
                 channelArn: arn,
@@ -484,6 +493,7 @@ function attach(httpServer, { streamEventsHub, roomManager, sessionStore, nodeId
                 participantId: p.participantId,
                 kind: p.kind,
                 isPiped: false,
+                ...(state ? { state } : {}),
               }));
               replayed += 1;
             } catch (_) { /* */ }

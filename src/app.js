@@ -989,6 +989,9 @@ class Application {
       streamEventsHub: this.dependencies.streamEventsHub,
       // roomManager enables producer replay to late joiners (see stageWsServer).
       roomManager: this.dependencies.roomManager,
+      // transportManager lets the late-joiner replay include the current
+      // producer-state envelope (mute icons stay correct on join).
+      transportManager: this.dependencies.transportManager,
       // Wave 5: sessionStore arbitrates cross-tab ownership via
       // SETNX session:<sid>:owner:<memberId>. Absent → legacy behavior
       // (every tab treats itself as the owner).

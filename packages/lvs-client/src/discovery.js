@@ -165,6 +165,12 @@ export class StageDiscovery extends TypedEmitter {
       case 'participant.left':
         this.emit('participant.left', msg);
         break;
+      case 'producer.state-changed':
+        // Producer-state envelope update (initial whitelist: { muted }).
+        // Forward-compatible — payload.state is opaque to discovery; the
+        // client layer maps it onto the right LvsTrack.
+        this.emit('producer.state-changed', msg);
+        break;
       case 'recording.state.changed':
         this.emit('recording.state.changed', msg);
         break;

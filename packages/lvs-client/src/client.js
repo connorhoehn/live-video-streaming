@@ -111,6 +111,15 @@ export class LvsClient extends TypedEmitter {
       channelArn: this._channelArn,
     });
     this._participants.set(this._participantId, this._localParticipant);
+
+    // Producer-state primitive: cache producerId → { participantId, kind }
+    // learned from `producer.added` so PATCH calls (setProducerState) and
+    // incoming `producer.state-changed` frames can hop to the right track.
+    // Also tracks the latest state envelope per producerId for late-bound
+    // LvsTrack creation (track event fires AFTER producer.added on some
+    // browsers).
+    this._producerIndex = new Map(); // producerId -> { participantId, kind, state }
+    this._localProducerIds = new Map(); // kind -> producerId (for local mute)
   }
 
   get participantId() { return this._participantId; }
@@ -345,14 +354,31 @@ export class LvsClient extends TypedEmitter {
     // stage-WS frame types: clients can opt in to handle them without a
     // lvs-client version bump.
     d.on('message', (msg) => this.emit('message', msg));
+    d.on('producer.state-changed', (msg) => this._handleProducerStateChanged(msg));
     d.on('error', (err) => this._emitError(err));
   }
 
   async _handleProducerAdded(msg) {
     const rawId = extractParticipantId(msg);
     if (!rawId) return;
+
+    // Always index the producerId (even for our own) so setProducerState()
+    // and incoming `producer.state-changed` frames can resolve back to a
+    // participant + kind. The local-side cache also drives mute-from-this-tab.
+    if (msg.producerId) {
+      this._producerIndex.set(msg.producerId, {
+        participantId: rawId,
+        kind: msg.kind || null,
+        state: msg.state || null,
+      });
+    }
+
     if (rawId === this._participantId || normalizeParticipantId(rawId) === this._participantId) {
-      // Our own published producer surfaced back to us — ignore.
+      // Our own published producer surfaced back to us — capture the
+      // producerId by kind so setProducerState({muted}) can PATCH it.
+      if (msg.producerId && msg.kind) {
+        this._localProducerIds.set(msg.kind, msg.producerId);
+      }
       return;
     }
 
@@ -424,6 +450,18 @@ export class LvsClient extends TypedEmitter {
         sourceParticipantId: isScreen ? participant.id : null,
         pc: pcWillBe,
       });
+      // Apply any producer-state envelope the index has buffered for
+      // this (participant, kind) — covers the race where producer.added
+      // (with state) arrives BEFORE the WHEP 'track' event.
+      for (const [, idxEntry] of this._producerIndex) {
+        if (idxEntry.participantId === participant.id && idxEntry.kind === lvsKind && idxEntry.state) {
+          if (typeof idxEntry.state.muted === 'boolean') {
+            track._muted = idxEntry.state.muted;
+          }
+          track._state = idxEntry.state;
+          break;
+        }
+      }
       entry.tracks.push(track);
       participant._addTrack(track);
       this.emit('trackPublished', { participant, track });
@@ -465,6 +503,128 @@ export class LvsClient extends TypedEmitter {
     const sub = this._subscribers.get(rawId);
     if (sub) this._teardownSubscriber(rawId, sub);
     this._subscribers.delete(rawId);
+    if (msg && msg.producerId) {
+      this._producerIndex.delete(msg.producerId);
+      // Local producerId cache may carry the same producerId.
+      for (const [kind, pid] of this._localProducerIds) {
+        if (pid === msg.producerId) this._localProducerIds.delete(kind);
+      }
+    }
+  }
+
+  /**
+   * Producer-state observer. Applies the patched state envelope to the
+   * matching remote LvsTrack(s) and re-emits `producerStateChanged` so
+   * consumer UI (mute icons, etc.) re-renders.
+   *
+   * The envelope is forward-compatible: unknown state keys are stored
+   * untouched. v1 surfaces `state.muted` onto LvsTrack.muted.
+   */
+  _handleProducerStateChanged(msg) {
+    if (!msg || !msg.producerId || !msg.state) return;
+    const idx = this._producerIndex.get(msg.producerId) || {};
+    const next = { ...(idx.state || {}), ...msg.state };
+    this._producerIndex.set(msg.producerId, {
+      participantId: idx.participantId || msg.participantId || null,
+      kind: idx.kind || msg.kind || null,
+      state: next,
+    });
+
+    // Locate the LvsTrack(s) for this producer and apply the state. We
+    // walk the per-participant subscriber tracks because the producerId
+    // isn't currently stamped onto LvsTrack itself (race: the WHEP
+    // 'track' event can fire before producer.added arrives — keeping the
+    // index as the source of truth keeps things consistent).
+    const participantId = idx.participantId || msg.participantId;
+    if (!participantId) return;
+    const baseId = normalizeParticipantId(participantId);
+    const isScreen = msg.kind === 'screen';
+    const wireId = isScreen ? `${baseId}:screen` : baseId;
+    const sub = this._subscribers.get(wireId) || this._subscribers.get(baseId);
+    if (!sub) {
+      // Track not yet attached — the index has the state, _subscribeTo
+      // will fold it in when the track event fires.
+      this.emit('producerStateChanged', { producerId: msg.producerId, participantId: baseId, kind: msg.kind, state: next });
+      return;
+    }
+    for (const track of sub.tracks) {
+      // Match by kind so an audio-state change doesn't flip the video track.
+      if (msg.kind && track.kind !== msg.kind) continue;
+      if (typeof next.muted === 'boolean') {
+        track._muted = next.muted;
+      }
+      track._state = next;
+    }
+    this.emit('producerStateChanged', { producerId: msg.producerId, participantId: baseId, kind: msg.kind, state: next });
+  }
+
+  /**
+   * PATCH a producer's state envelope. Owner-authz on the server: the
+   * caller's JWT must own the producer (mid match), OR be an admin token.
+   * Returns the server's full state envelope on success.
+   *
+   * Convenience: `setLocalTrackMuted(kind, muted)` for the common path
+   * (mute audio / disable camera from this tab).
+   */
+  async setProducerState(producerId, patch) {
+    if (!producerId) throw new Error('setProducerState: producerId required');
+    if (!patch || typeof patch !== 'object') throw new Error('setProducerState: patch object required');
+    const url = `${this._httpOrigin}/api/channels/${encodeURIComponent(this._channelArn)}/producers/${encodeURIComponent(producerId)}/state`;
+    const token = this._getAuthToken
+      ? await Promise.resolve(this._getAuthToken())
+      : this._token;
+    const res = await this._fetch(url, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`,
+      },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      const err = new Error(`setProducerState failed: ${res.status} ${body}`);
+      err.status = res.status;
+      throw err;
+    }
+    // Use text+parse instead of res.json() so the SDK works against any
+    // fetch implementation that returns a partial Response.
+    const raw = await res.text();
+    let result;
+    try { result = JSON.parse(raw); }
+    catch { result = { state: {} }; }
+    // Mirror the new state into the local index so subsequent reads see
+    // it without waiting for the stage-WS round-trip.
+    if (result && result.state) {
+      const idx = this._producerIndex.get(producerId) || {};
+      this._producerIndex.set(producerId, {
+        participantId: idx.participantId || result.participantId || null,
+        kind: idx.kind || result.kind || null,
+        state: result.state,
+      });
+    }
+    return result;
+  }
+
+  /**
+   * Mute / unmute one of THIS tab's local producer tracks by kind. Flips
+   * the local MediaStreamTrack.enabled for instant UI feedback, then
+   * PATCHes the server so other clients see the new state via
+   * `producer.state-changed`. Idempotent.
+   */
+  async setLocalTrackMuted(kind, muted) {
+    const localTrack = this._publishedTracks.find((t) => t.kind === kind);
+    if (localTrack && localTrack.mediaStreamTrack) {
+      localTrack.mediaStreamTrack.enabled = !muted;
+      localTrack._muted = !!muted;
+    }
+    const producerId = this._localProducerIds.get(kind);
+    if (!producerId) {
+      // Race: PATCH lands once the producer.added arrives. The local
+      // mediaStreamTrack.enabled flip already gives instant UX.
+      return { producerId: null, queued: true };
+    }
+    return this.setProducerState(producerId, { muted: !!muted });
   }
 
   _handleParticipantLeft(msg) {

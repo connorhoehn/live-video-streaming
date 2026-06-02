@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const channelTransports = require('./transports');
 const whepHandler = require('./whep');
+const { patchProducerState, defaultState: defaultProducerState } = require('./producerState');
 const participantTokensHandler = require('./participantTokens');
 const playbackTokensHandler = require('./playbackTokens');
 const { playlist: hlsPlaylist, segment: hlsSegment } = require('./hls');
@@ -257,7 +258,14 @@ function makeWhipHandler(deps) {
       const isScreenPublisher = typeof participantId === 'string' && participantId.endsWith(':screen');
       for (const plan of mediaPlans) {
         const p = await deps.transportManager.createProducer(tInfo.id, {
-          kind: plan.kind, rtpParameters: plan.rtpParameters
+          kind: plan.kind,
+          rtpParameters: plan.rtpParameters,
+          // Producer-state envelope (extensible). Initial state lives on
+          // appData.state and is mutated via the PATCH endpoint. Tag the
+          // owner here so the endpoint's authz check has a direct hop
+          // instead of walking roomManager (still walks today; keeping
+          // the tag is forward-cheap and lets us tighten later).
+          appData: { participantId, kind: plan.kind, state: defaultProducerState() },
         });
         const live = deps.transportManager.getProducer(p.id);
         producers.push(live);
@@ -329,7 +337,13 @@ function makeWhipHandler(deps) {
             .catch(err => req.log.error({ err: err.message, producerId: p.id, kind: plan.kind }, 'WHIP fan-out failed'));
         }
         if (deps.streamEventsHub) {
-          deps.streamEventsHub.emit(arn, 'producer.added', { producerId: p.id, kind: plan.kind, participantId, isPiped: false });
+          // `state` carries the producer-state envelope so late-joiners
+          // and replay consumers reconstruct the same UI without waiting
+          // for a fresh `producer.state-changed`.
+          deps.streamEventsHub.emit(arn, 'producer.added', {
+            producerId: p.id, kind: plan.kind, participantId, isPiped: false,
+            state: (live && live.appData && live.appData.state) || defaultProducerState(),
+          });
           if (live && live.observer) {
             live.observer.once('close', () => {
               deps.streamEventsHub.emit(arn, 'producer.removed', { producerId: p.id, kind: plan.kind, participantId });
@@ -601,6 +615,15 @@ module.exports = (deps) => {
 
   // WHIP: raw SDP body with quota check (hub#798) + rate limit (hub#1032)
   r.post('/:arn/whip', whipRateLimit, express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), checkStreamQuota(deps), makeWhipHandler(deps));
+
+  // PATCH /:arn/producers/:producerId/state — owner mutates the producer-
+  // state envelope (initial whitelist: { muted: boolean }). Stage-WS fans
+  // out `producer.state-changed` so every subscriber re-renders.
+  r.patch('/:arn/producers/:producerId/state',
+    express.json({ limit: '4kb' }),
+    bearerAuthFactory(deps.channelStore)({ allowJwt: true, requireRole: 'publisher' }),
+    patchProducerState(deps),
+  );
   // WHIP teardown — close transport + remove participant so tick loop stops recording.
   r.delete('/:arn/whip/:transportId', async (req, res) => {
     if (!req.log) req.log = log;
