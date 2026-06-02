@@ -1,0 +1,51 @@
+{
+  "name": "@connorhoehn/lvs-react",
+  "version": "0.1.0",
+  "private": true,
+  "description": "React hooks for live-video-streaming. Drop-in replacement for @connorhoehn/realtime-modules/client/video — same public API, wraps @connorhoehn/lvs-client underneath.",
+  "type": "module",
+  "main": "./src/index.js",
+  "module": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.js",
+      "default": "./src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "live-video-streaming",
+    "lvs",
+    "react",
+    "hooks",
+    "webrtc",
+    "whip",
+    "whep",
+    "sfu"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "dependencies": {
+    "@connorhoehn/lvs-client": "file:../lvs-client"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/connorhoehn/live-video-streaming.git",
+    "directory": "packages/lvs-react"
+  }
+}

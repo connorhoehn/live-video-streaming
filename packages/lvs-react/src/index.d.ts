@@ -1,0 +1,238 @@
+/**
+ * @connorhoehn/lvs-react — typed surface. Mirrors
+ * `@connorhoehn/realtime-modules/client/video` as of v0.11.1 so consumer
+ * imports can swap with a one-line change.
+ */
+
+import type { ReactNode } from 'react';
+
+// -----------------------------------------------------------------------------
+// LVSProvider
+// -----------------------------------------------------------------------------
+
+export type LogLevel = 'info' | 'warn' | 'err' | 'ok';
+export type LVSLog = (msg: string, level?: LogLevel) => void;
+
+export interface LVSConfig {
+  baseUrl: string;
+  getAuthToken: () => string | Promise<string>;
+  log: LVSLog;
+}
+
+export interface LVSProviderProps {
+  baseUrl?: string;
+  getAuthToken: () => string | Promise<string>;
+  log?: LVSLog;
+  children: ReactNode;
+}
+
+export function LVSProvider(props: LVSProviderProps): JSX.Element;
+export function useLVSContext(): LVSConfig;
+export function useSafeLVSContext(): LVSConfig | null;
+export function resolveLVSConfig(opts: {
+  baseUrl?: string;
+  getAuthToken?: () => string | Promise<string>;
+  log?: LVSLog;
+}): LVSConfig | null;
+
+// -----------------------------------------------------------------------------
+// useLVSHangout
+// -----------------------------------------------------------------------------
+
+export interface UseLVSHangoutOptions {
+  stageToken: string | null;
+  participantId: string | null;
+  userId: string;
+  media?: MediaStreamConstraints;
+  baseUrl?: string;
+  getAuthToken?: () => string | Promise<string>;
+}
+
+export interface HangoutParticipant {
+  participantId: string;
+  displayName: string;
+  isLocal: boolean;
+  streams: MediaStream[];
+  screenStream?: MediaStream;
+  userId: string;
+  hasAudio: boolean;
+  hasVideo: boolean;
+  firstSeenAt?: number;
+  subscriberMs?: number;
+}
+
+export type RemoteParticipant = HangoutParticipant;
+
+export type HangoutConnectionState =
+  | 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'failed';
+
+export interface UseLVSHangoutResult {
+  participants: HangoutParticipant[];
+  isJoined: boolean;
+  isScreenSharing: boolean;
+  isCameraEnabled: boolean;
+  error: string | null;
+  connectionState: HangoutConnectionState;
+  toggleMute: (muted: boolean) => void;
+  toggleCamera: (off: boolean) => void;
+  enableCamera: () => Promise<void>;
+  disableCamera: () => Promise<void>;
+  setCameraEnabled: (on: boolean) => Promise<void>;
+  startScreenShare: () => Promise<void>;
+  stopScreenShare: () => void;
+  leave: () => void;
+}
+
+export function useLVSHangout(opts: UseLVSHangoutOptions): UseLVSHangoutResult;
+
+// -----------------------------------------------------------------------------
+// useLVSPublisher / useLVSSubscriber
+// -----------------------------------------------------------------------------
+
+export type LVSPhase = 'idle' | 'connecting' | 'live' | 'reconnecting' | 'error' | 'failed';
+
+export interface LVSPublisherStats {
+  bitrateBps: number | null;
+  lossPct: number;
+  fps: number | null;
+  netq: 'good' | 'medium' | 'poor' | 'dead';
+}
+
+export interface UseLVSPublisherOptions {
+  stageToken: string | null;
+  participantId: string | null;
+  stream: MediaStream | null;
+  baseUrl?: string;
+  getAuthToken?: () => string | Promise<string>;
+}
+
+export interface UseLVSPublisherResult {
+  phase: LVSPhase;
+  error: string | null;
+  stats: LVSPublisherStats;
+  republish: (stream: MediaStream) => Promise<void>;
+  stop: () => void;
+}
+
+export function useLVSPublisher(opts: UseLVSPublisherOptions): UseLVSPublisherResult;
+
+export type LVSSubscriberPhase =
+  | 'idle' | 'connecting' | 'waiting-for-producer' | 'live' | 'reconnecting' | 'error';
+
+export interface LVSSubscriberStats {
+  bitrateBps: number | null;
+  lossPct: number;
+  fps: number | null;
+}
+
+export interface UseLVSSubscriberOptions {
+  stageToken: string | null;
+  targetParticipantId: string | null;
+  excludeParticipantId?: string;
+  kinds?: 'audio' | 'video' | 'audio-video';
+  baseUrl?: string;
+  getAuthToken?: () => string | Promise<string>;
+}
+
+export interface UseLVSSubscriberResult {
+  phase: LVSSubscriberPhase;
+  error: string | null;
+  stream: MediaStream | null;
+  stats: LVSSubscriberStats;
+}
+
+export function useLVSSubscriber(opts: UseLVSSubscriberOptions): UseLVSSubscriberResult;
+
+// -----------------------------------------------------------------------------
+// Stubs (parity surface; no consumers today)
+// -----------------------------------------------------------------------------
+
+export interface LVSRecording {
+  recordingId: string;
+  channelArn: string;
+  startedAt: string;
+  endedAt: string | null;
+  segments: LVSRecordingSegment[];
+}
+export interface LVSRecordingSegment { url: string; startMs: number; durationMs: number; }
+export interface UseLVSRecordingsOptions { channelArn: string | null; baseUrl?: string; }
+export interface UseLVSRecordingsResult {
+  recordings: LVSRecording[];
+  loading: boolean;
+  error: string | null;
+  refresh: () => Promise<void>;
+}
+export function useLVSRecordings(opts: UseLVSRecordingsOptions): UseLVSRecordingsResult;
+
+export interface UseLVSHlsPlayerOptions { src: string | null; }
+export interface UseLVSHlsPlayerResult {
+  videoRef: null;
+  state: 'idle' | 'loading' | 'playing' | 'error';
+  error: string | null;
+  retry: () => void;
+}
+export function useLVSHlsPlayer(opts: UseLVSHlsPlayerOptions): UseLVSHlsPlayerResult;
+
+export interface CaptionLine { id: string; text: string; ts: number; speakerId?: string; }
+export interface UseLiveCaptionsOptions { channelArn: string | null; }
+export function useLiveCaptions(opts: UseLiveCaptionsOptions): {
+  captions: CaptionLine[];
+  partial: string | null;
+  error: string | null;
+};
+
+// -----------------------------------------------------------------------------
+// Transport / SDP / JWT helpers
+// -----------------------------------------------------------------------------
+
+export class LVSApiError extends Error {
+  status: number;
+  body: string | null;
+}
+
+export interface WhipPublishOptions {
+  baseUrl: string;
+  channelArn: string;
+  participantId: string;
+  offerSdp: string;
+  getAuthToken: () => string | Promise<string>;
+  fetchImpl?: typeof fetch;
+}
+export function whipPublish(opts: WhipPublishOptions): Promise<{ answerSdp: string; resourceUrl: string | null }>;
+
+export interface WhepPublishOptions {
+  baseUrl: string;
+  channelArn: string;
+  targetParticipantId: string;
+  excludeParticipantId?: string;
+  kinds?: 'audio' | 'video' | 'audio-video';
+  offerSdp: string;
+  getAuthToken: () => string | Promise<string>;
+  fetchImpl?: typeof fetch;
+}
+export function whepPublish(opts: WhepPublishOptions): Promise<{ answerSdp: string; resourceUrl: string | null }>;
+export function whepTeardown(resourceUrl: string | null, getAuthToken: () => string | Promise<string>, fetchImpl?: typeof fetch): Promise<void>;
+
+export function fetchIceServers(opts: {
+  baseUrl: string;
+  getAuthToken: () => string | Promise<string>;
+  fetchImpl?: typeof fetch;
+}): Promise<RTCIceServer[]>;
+
+export interface DecodedToken {
+  sub?: string;
+  arn?: string;
+  channelArn?: string;
+  role?: string;
+  participantId?: string;
+  exp?: number;
+  [key: string]: unknown;
+}
+export function decodeJwt(token: string | null | undefined): DecodedToken | null;
+export function decodeArn(token: string | null | undefined): string | null;
+export function jwtSecondsRemaining(token: string | null | undefined, now?: Date): number | null;
+
+export function waitForIceGather(pc: RTCPeerConnection, timeoutMs?: number): Promise<void>;
+export function formatBitrate(bps: number | null | undefined): string;
+export type NetQuality = 'good' | 'medium' | 'poor' | 'dead';
+export function classifyNetQ(lossPct: number, hasRecentPackets: boolean): NetQuality;

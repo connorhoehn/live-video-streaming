@@ -1,0 +1,14 @@
+// Public barrel — drop-in replacement for the
+// `@connorhoehn/realtime-modules/client/video` subpath exports as of
+// `realtime-modules-v0.11.1`. Same symbols, same signatures.
+
+export { LVSProvider, useLVSContext, useSafeLVSContext, resolveLVSConfig } from './LVSProvider.js';
+export { useLVSHangout } from './useLVSHangout.js';
+export { useLVSPublisher } from './useLVSPublisher.js';
+export { useLVSSubscriber } from './useLVSSubscriber.js';
+export { useLVSRecordings, useLVSHlsPlayer, useLiveCaptions } from './stubs.js';
+
+// Transport / SDP / JWT helpers — proxy to lvs-client where possible.
+export { whipPublish, whepPublish, whepTeardown, fetchIceServers, LVSApiError } from './transport.js';
+export { decodeJwt, decodeArn, jwtSecondsRemaining } from './jwt.js';
+export { waitForIceGather, formatBitrate, classifyNetQ } from './sdp.js';
