@@ -12,6 +12,21 @@
 
 'use strict';
 
+// Defensive metrics require — boot-order safe (mirrors auth/participantTokens.js).
+let _metrics;
+function metrics() {
+  if (_metrics !== undefined) return _metrics;
+  try { _metrics = require('../../observability/metrics'); }
+  catch (_) { _metrics = null; }
+  return _metrics;
+}
+function obs(o) {
+  const m = metrics();
+  if (m && typeof m.observeProducerStatePatch === 'function') {
+    try { m.observeProducerStatePatch(o); } catch (_) { /* */ }
+  }
+}
+
 // Whitelist of patchable state fields and their validators. Unknown fields
 // → 400. Field-level validators return either {ok: true, value} or
 // {ok: false, error}.
@@ -105,10 +120,13 @@ async function applySideEffects(producer, changedKeys, newState) {
 // state envelope.
 function patchProducerState(deps) {
   return async function handler(req, res) {
+    const t0 = process.hrtime.bigint();
+    const dur = () => Number(process.hrtime.bigint() - t0) / 1e9;
     const arn = decodeURIComponent(req.params.arn);
     const producerId = req.params.producerId;
     const caller = callerIdentity(req.token);
     if (!caller && req.authMode !== 'admin') {
+      obs({ outcome: 'denied', durationSec: dur() });
       return res.status(401).json({ error: 'missing token claim' });
     }
 
@@ -117,12 +135,14 @@ function patchProducerState(deps) {
       // 404 with X-SFU-Node hint mirrors the disconnect-session shape so
       // the caller can re-route to the owning pod.
       if (deps.nodeId) res.setHeader('X-SFU-Node', deps.nodeId);
+      obs({ outcome: 'not_found', durationSec: dur() });
       return res.status(404).json({ error: 'producer not found on this pod', producerId });
     }
     // Admin tokens (req.authMode === 'admin', arn === '*') bypass the
     // owner check — useful for moderator-driven force-mute. JWT
     // participant tokens must match the producer's owner.
     if (req.authMode !== 'admin' && found.participantId !== caller) {
+      obs({ outcome: 'denied', durationSec: dur() });
       return res.status(403).json({
         error: 'producer not owned by caller',
         producerId,
@@ -134,10 +154,14 @@ function patchProducerState(deps) {
     for (const [field, value] of Object.entries(body)) {
       const def = PATCH_FIELDS[field];
       if (!def) {
+        obs({ field, outcome: 'validation_error', durationSec: dur() });
         return res.status(400).json({ error: `unknown state field: ${field}` });
       }
       const v = def.validate(value);
-      if (!v.ok) return res.status(400).json({ error: v.error });
+      if (!v.ok) {
+        obs({ field, outcome: 'validation_error', durationSec: dur() });
+        return res.status(400).json({ error: v.error });
+      }
       patch[field] = v.value;
     }
 
@@ -149,6 +173,7 @@ function patchProducerState(deps) {
       try {
         await applySideEffects(found.producer, changed, merged);
       } catch (err) {
+        obs({ field: changed[0], outcome: 'error', durationSec: dur() });
         return res.status(500).json({ error: `apply failed: ${err && err.message}` });
       }
       found.producer.appData.state = merged;
@@ -161,6 +186,15 @@ function patchProducerState(deps) {
           state: merged,
         });
       }
+      // One observation per PATCH; emit-side fanout-by-kind counter is
+      // tracked inside observeProducerStatePatch when outcome === 'changed'.
+      for (const f of changed) {
+        obs({ field: f, outcome: 'changed', kind: found.kind, durationSec: dur() });
+      }
+    } else {
+      // No-op patch — still record so dashboards can see idempotency rate.
+      const onlyField = Object.keys(patch)[0] || 'unknown';
+      obs({ field: onlyField, outcome: 'idempotent', durationSec: dur() });
     }
 
     return res.status(200).json({

@@ -28,6 +28,21 @@ const log = require('../../log').child({ subsystem: 'api-sessions' });
 
 const crypto = require('crypto');
 
+// Defensive metrics require — boot-order safe.
+let _metrics;
+function metrics() {
+  if (_metrics !== undefined) return _metrics;
+  try { _metrics = require('../../observability/metrics'); }
+  catch (_) { _metrics = null; }
+  return _metrics;
+}
+function obsRefresh(result) {
+  const m = metrics();
+  if (m && typeof m.observeSessionRefresh === 'function') {
+    try { m.observeSessionRefresh(result); } catch (_) { /* */ }
+  }
+}
+
 function mintParticipantId() {
   return (crypto.randomUUID && crypto.randomUUID()) ||
     `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -262,22 +277,27 @@ module.exports = (deps) => {
       const { participantId, role } = req.body || {};
 
       if (!participantId) {
+        obsRefresh('error');
         return res.status(400).json({ error: 'participantId is required' });
       }
 
       const channel = await channelStore.get(arn);
       if (!channel) {
         if (channelStore.wasDeleted && (await channelStore.wasDeleted(arn))) {
+          obsRefresh('ended');
           return res.status(410).json({ error: 'session ended' });
         }
+        obsRefresh('unknown');
         return res.status(404).json({ error: 'session not found' });
       }
 
       if (!sessionStore || !sessionStore.connected) {
+        obsRefresh('error');
         return res.status(503).json({ error: 'sessionStore unavailable' });
       }
       const registered = await sessionStore.hasParticipant(arn, participantId);
       if (!registered) {
+        obsRefresh('unknown');
         return res.status(404).json({ error: 'participant not registered in session' });
       }
 
@@ -293,9 +313,11 @@ module.exports = (deps) => {
 
       const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
       log.info({ sessionId: arn, participantId }, 'participant token refreshed');
+      obsRefresh('minted');
       return res.json({ token, expiresAt, participantId, role: participantRole });
     } catch (err) {
       log.error({ err: err.message }, 'POST /api/sessions/:id/refresh-token failed');
+      obsRefresh('error');
       return res.status(500).json({ error: err.message });
     }
   });

@@ -457,6 +457,76 @@ function observeParticipantReap(outcome) {
   try { participantReap.labels(nodeLabel(), out).inc(); } catch (_) {}
 }
 
+// Producer-state primitive (PATCH /api/channels/:arn/producers/:pid/state).
+// Surfaces:
+//   - patches_total{field, outcome} — every PATCH attempt by patched field
+//     and outcome (changed=200 with state delta, idempotent=200 no-op,
+//     denied=403, not_found=404, validation_error=400, error=5xx).
+//   - fanout_total{kind} — `producer.state-changed` emits to stage-WS.
+//   - patch_duration_seconds — server-side handler latency. Includes
+//     producer.pause()/resume() + the stage-WS emit.
+const producerStatePatches = new promClient.Counter({
+  name: 'sfu_producer_state_patches_total',
+  help: 'PATCH /producers/:pid/state attempts by field + outcome',
+  labelNames: ['node_id', 'field', 'outcome'],
+  registers: [register],
+});
+
+const producerStateFanout = new promClient.Counter({
+  name: 'sfu_producer_state_fanout_total',
+  help: 'producer.state-changed frames emitted to stage-WS subscribers',
+  labelNames: ['node_id', 'kind'],
+  registers: [register],
+});
+
+const producerStatePatchDuration = new promClient.Histogram({
+  name: 'sfu_producer_state_patch_duration_seconds',
+  help: 'PATCH /producers/:pid/state handler duration end-to-end',
+  labelNames: ['node_id', 'outcome'],
+  buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2],
+  registers: [register],
+});
+
+// Outcome labels are a closed set — drop unknown values into 'error' so a
+// stray code path can't blow label cardinality.
+const _PRODUCER_STATE_OUTCOMES = new Set([
+  'changed', 'idempotent', 'denied', 'not_found', 'validation_error', 'error',
+]);
+const _PRODUCER_STATE_KINDS = new Set(['audio', 'video', 'screen']);
+
+function observeProducerStatePatch({ field, outcome, kind, durationSec }) {
+  const o = _PRODUCER_STATE_OUTCOMES.has(outcome) ? outcome : 'error';
+  const f = typeof field === 'string' && field.length > 0 && field.length < 32 ? field : 'unknown';
+  try { producerStatePatches.labels(nodeLabel(), f, o).inc(); } catch (_) {}
+  if (typeof durationSec === 'number' && isFinite(durationSec) && durationSec >= 0) {
+    try { producerStatePatchDuration.labels(nodeLabel(), o).observe(durationSec); } catch (_) {}
+  }
+  if (outcome === 'changed' && kind) {
+    const k = _PRODUCER_STATE_KINDS.has(kind) ? kind : 'unknown';
+    try { producerStateFanout.labels(nodeLabel(), k).inc(); } catch (_) {}
+  }
+}
+
+// Session token refresh (POST /api/sessions/:id/refresh-token).
+// hub#1249 server completion. Result labels:
+//   minted      — fresh token issued
+//   unknown     — participant not registered
+//   ended       — session has been hard-ended
+//   error       — sessionStore / signing failure
+const sessionRefreshToken = new promClient.Counter({
+  name: 'sfu_session_refresh_token_total',
+  help: 'POST /api/sessions/:id/refresh-token attempts',
+  labelNames: ['node_id', 'result'],
+  registers: [register],
+});
+
+const _REFRESH_RESULTS = new Set(['minted', 'unknown', 'ended', 'error']);
+
+function observeSessionRefresh(result) {
+  const r = _REFRESH_RESULTS.has(result) ? result : 'error';
+  try { sessionRefreshToken.labels(nodeLabel(), r).inc(); } catch (_) {}
+}
+
 function setActiveTransports({ producer, consumer, pipe, plainRecording }) {
   const n = nodeLabel();
   activeTransports.labels(n, 'producer').set(producer || 0);
@@ -619,6 +689,10 @@ module.exports = {
   observeSegmentUpload,
   recordWebhookDelivery,
   observeParticipantReap,
+  // Producer-state primitive (commit f2105ee).
+  observeProducerStatePatch,
+  // hub#1249 server completion.
+  observeSessionRefresh,
   // hub#1236 — first-media + fan-out skew SLI surface
   observeFirstMedia,
   setFanoutCounts,
