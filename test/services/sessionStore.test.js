@@ -251,6 +251,60 @@ async function testMissingSessionIsReapable() {
     'absent sessions are reapable (no record means no liveness signal)');
 }
 
+async function testOwnerClaimFirstTabWins() {
+  const s = makeStore();
+  await s.create({ sid: 'arn:o:1', creatorId: 'a' });
+
+  const tab1 = await s.claimOwner('arn:o:1', 'member-x', 'client-tab1');
+  assert.equal(tab1.acquired, true);
+  assert.equal(tab1.ownerClientId, 'client-tab1');
+
+  const tab2 = await s.claimOwner('arn:o:1', 'member-x', 'client-tab2');
+  assert.equal(tab2.acquired, false, 'second tab does NOT acquire');
+  assert.equal(tab2.ownerClientId, 'client-tab1', 'second tab sees first tab as owner');
+}
+
+async function testOwnerClaimDistinctMembersDoNotCollide() {
+  const s = makeStore();
+  await s.create({ sid: 'arn:o:2', creatorId: 'a' });
+
+  const alice = await s.claimOwner('arn:o:2', 'member-alice', 'c-a');
+  const bob   = await s.claimOwner('arn:o:2', 'member-bob',   'c-b');
+  assert.equal(alice.acquired, true);
+  assert.equal(bob.acquired, true, 'different members claim independently');
+}
+
+async function testReleaseOwnerOnlyByHolder() {
+  const s = makeStore();
+  await s.create({ sid: 'arn:o:3', creatorId: 'a' });
+  await s.claimOwner('arn:o:3', 'm', 'client-A');
+
+  // Non-holder tries to release → no-op
+  const fromImpostor = await s.releaseOwner('arn:o:3', 'm', 'client-B');
+  assert.equal(fromImpostor, false);
+
+  // Verify lock still held by A
+  const stillHeld = await s.claimOwner('arn:o:3', 'm', 'client-C');
+  assert.equal(stillHeld.acquired, false);
+  assert.equal(stillHeld.ownerClientId, 'client-A');
+
+  // Holder releases → succeeds, next claim wins
+  const fromHolder = await s.releaseOwner('arn:o:3', 'm', 'client-A');
+  assert.equal(fromHolder, true);
+  const next = await s.claimOwner('arn:o:3', 'm', 'client-D');
+  assert.equal(next.acquired, true);
+}
+
+async function testOwnerClaimFallbackWhenNotConnected() {
+  // Mimic the path where sessionStore isn't wired: claimOwner is a no-op
+  // that grants ownership to whoever asks (backward-compat with pre-Wave-5
+  // clients that don't read isOwner).
+  const s = makeStore();
+  s.redis.connected = false;
+  const out = await s.claimOwner('arn:o:4', 'm', 'client-A');
+  assert.equal(out.acquired, true, 'no-redis path defaults to acquired=true');
+}
+
 async function main() {
   console.log('sessionStore (Wave 4 — canonical session-owner primitive):');
   const cases = [
@@ -263,6 +317,10 @@ async function main() {
     ['end() removes session + lobby index + per-pid hashes',   testEndRemovesAllKeys],
     ['isReapable: false with live participants; true on idle', testIsReapable],
     ['isReapable: true when no session record exists',         testMissingSessionIsReapable],
+    ['claimOwner: first tab wins; second sees holder',         testOwnerClaimFirstTabWins],
+    ['claimOwner: different members do not collide',           testOwnerClaimDistinctMembersDoNotCollide],
+    ['releaseOwner: only the holder may release',              testReleaseOwnerOnlyByHolder],
+    ['claimOwner: no-redis fallback grants ownership',         testOwnerClaimFallbackWhenNotConnected],
   ];
   for (const [name, fn] of cases) await runTest(name, fn);
 }

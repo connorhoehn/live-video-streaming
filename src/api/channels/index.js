@@ -145,7 +145,11 @@ function makeWhipHandler(deps) {
         deps.channelOwnership.claim(arn).catch(() => {});
       }
       const { parsed, dtlsParameters, mediaPlans } = parseOffer(sdp);
-      const participantId = req.query.participantId || `whip-${Date.now()}`;
+      // Wave 5: accept `?memberId=` as an alias for `?participantId=`.
+      // Either resolves to the same identity in roomManager; new clients
+      // pass memberId, legacy clients pass participantId. The two never
+      // need to coexist on the same request — first non-empty wins.
+      const participantId = req.query.memberId || req.query.participantId || `whip-${Date.now()}`;
       const room = deps.roomManager.getRoom(arn) || await deps.roomManager.createRoom({ roomId: arn });
       // W7 — register the WHIP publisher through roomManager.joinRoom() rather
       // than poking room.participants directly. The bare Map.set bypassed

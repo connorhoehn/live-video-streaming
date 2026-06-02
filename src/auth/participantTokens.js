@@ -3,6 +3,7 @@
 
 const jwt = require('jsonwebtoken');
 const { activeKey, allPublicKeys } = require('./keys');
+const { deriveMemberId } = require('./memberId');
 
 // Defensive metric require: cluster-metrics is wired into prom-client at
 // process boot; if it isn't loadable yet (test entrypoints with poisoned
@@ -16,7 +17,29 @@ function metrics() {
   return _metrics;
 }
 
-function sign({ arn, role, participantId, ttlSeconds = 3600 }) {
+/**
+ * Mint a participant token (mirrors AWS IVS Stages CreateParticipantToken).
+ *
+ * Wave 5 (lvs-react migration) added the canonical identifier claims:
+ *
+ *   - `sub` — userId (Cognito subject). Same across tabs, different per user.
+ *   - `mid` — memberId = uuidv5(arn#userId). Same across tabs of the same
+ *     user within a session; different per (session, user). Deterministic.
+ *
+ * Backward-compat: the legacy `participantId` claim is preserved (set to
+ *   the memberId when userId is known, otherwise to the caller-supplied
+ *   participantId). The combined participantId-and-mid-aliased shape
+ *   keeps every shim/realtime-modules client working — they read
+ *   participantId, see a stable per-tab key. Wave 7 deletes the alias.
+ *
+ * @param {object} opts
+ * @param {string} opts.arn        channel ARN (becomes JWT `arn` claim)
+ * @param {string} opts.role       'publisher' | 'subscriber'
+ * @param {string} [opts.userId]   Cognito sub or equivalent identity (new in Wave 5)
+ * @param {string} [opts.participantId]  caller-supplied legacy participantId; falls back to derived mid
+ * @param {number} [opts.ttlSeconds=3600]
+ */
+function sign({ arn, role, userId, participantId, ttlSeconds = 3600 }) {
   if (!arn) throw new Error('arn required');
   if (role !== 'publisher' && role !== 'subscriber') throw new Error('invalid role');
   // Local-dev escape hatch (hub#1287): when LVS_ISSUE_ADMIN_TOKEN=true and
@@ -33,13 +56,21 @@ function sign({ arn, role, participantId, ttlSeconds = 3600 }) {
     return process.env.ADMIN_TOKEN;
   }
   const k = activeKey();
-  // participantId is included in the claim so the @local-ivs/web-broadcast
-  // shim's isLocal detection works correctly. Without it the shim falls back
-  // to the ARN, which never matches the SFU's participantId-keyed producer
-  // events — every self-published producer appears "remote", inflating
-  // participant counts and triggering self-WHEP 409s.
+
+  // Derive memberId when userId is known. Falls back to caller-supplied
+  // participantId for legacy callers (gateway VNL flow still passes
+  // participantId without userId during Wave 5's compat window).
+  const mid = userId ? deriveMemberId(arn, userId) : null;
+  const legacyPid = participantId ? String(participantId) : (mid || null);
+
   const claims = { arn, role };
-  if (participantId) claims.participantId = String(participantId);
+  if (userId) claims.sub = String(userId);
+  if (mid) claims.mid = mid;
+  // participantId stays as the load-bearing per-tab key for legacy clients
+  // (web-broadcast-shim, realtime-modules-v0.11.1). Set to memberId when
+  // available so the legacy code path lines up with the Wave 6+ shape.
+  if (legacyPid) claims.participantId = legacyPid;
+
   const tok = jwt.sign(claims, k.privateKey, {
     algorithm: 'RS256',
     expiresIn: ttlSeconds,
@@ -136,6 +167,7 @@ function verify(token, _opts) {
         arn: decoded.arn,
         role: decoded.role,
         sub: decoded.sub,
+        mid: decoded.mid,
         participantId: decoded.participantId,
         capabilities: Array.isArray(decoded.capabilities) ? decoded.capabilities.slice() : [],
         attributes: decoded.attributes || {},

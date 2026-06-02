@@ -198,12 +198,16 @@ module.exports = (deps) => {
       }
 
       const participantRole = role === 'publisher' ? 'publisher' : 'subscriber';
+      // participantId is still per-call (timestamp-suffixed) for legacy
+      // callers + audit log clarity. Wave 5 also stamps `sub` + `mid` on
+      // the token so the same userId across tabs maps to the same memberId.
       const participantId = `${userId}-${Date.now().toString(36)}`;
       const ttlSeconds = 3600;
 
       const token = signParticipantToken({
         arn,
         role: participantRole,
+        userId,                 // Wave 5: derives `mid` via uuidv5(arn#userId)
         participantId,
         ttlSeconds,
       });

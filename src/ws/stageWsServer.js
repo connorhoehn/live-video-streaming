@@ -221,12 +221,18 @@ function _makeBufferSubscriber(arn, bufferRegistry) {
   };
 }
 
-function attach(httpServer, { streamEventsHub, roomManager, nodeId }) {
+function attach(httpServer, { streamEventsHub, roomManager, sessionStore, nodeId }) {
   if (!streamEventsHub) {
     throw new Error('stageWsServer.attach: streamEventsHub is required');
   }
   if (!roomManager) {
     log.warn('stageWsServer.attach: roomManager not provided — late-joiner replay disabled');
+  }
+  if (!sessionStore) {
+    // Wave 5: cross-tab ownership arbitration relies on sessionStore's
+    // Redis SETNX. Without it, every tab is treated as `isOwner: true`
+    // — backward-compat with pre-Wave-5 clients that don't read isOwner.
+    log.warn('stageWsServer.attach: sessionStore not provided — cross-tab ownership arbitration disabled');
   }
   // Local pod id — needed so we can compare a client's lastEventId nodeId
   // prefix against our own. Falls back to the hub's nodeId (set in
@@ -347,6 +353,11 @@ function attach(httpServer, { streamEventsHub, roomManager, nodeId }) {
       const selfId = (msg.participantId && typeof msg.participantId === 'string')
         ? msg.participantId
         : null;
+      // Wave 5: prefer JWT `mid` claim (deterministic memberId) over the
+      // legacy `participantId` for cross-tab ownership arbitration. selfId
+      // stays as the legacy per-tab key used in producer-replay self-filter.
+      const memberId = payload.mid || selfId;
+      const userId = payload.sub || null;
       authed = true;
       subscribedArn = arn;
       subscriber = makeHubSubscriber(ws, arn, selfId);
@@ -357,11 +368,70 @@ function attach(httpServer, { streamEventsHub, roomManager, nodeId }) {
       // hub#1233 — once subscriber identity is established, fold it into
       // connLog so producer-replay + close logs carry the same shape as
       // every other per-session record.
-      connLog = connLog.child({ participantId: selfId, role: payload.role });
+      connLog = connLog.child({
+        participantId: selfId,
+        ...(memberId !== selfId ? { memberId } : {}),
+        ...(userId ? { userId } : {}),
+        role: payload.role,
+      });
       connLog.info('subscribed');
+
+      // Wave 5: server-arbitrated cross-tab ownership. When sessionStore
+      // is wired AND the token carries a memberId, claim the per-member
+      // owner lock via Redis SETNX. The first tab wins; sibling tabs of
+      // the same userId become `isOwner: false` silent observers.
+      // Backward-compat: clients that don't read isOwner just treat
+      // themselves as the owner — the realtime-modules-v0.11.1 path is
+      // unchanged.
+      let isOwner = true;
+      let ownerClientId = null;
+      const ownerClaimClientId = `${selfId}::${Date.now().toString(36)}::${Math.random().toString(36).slice(2, 8)}`;
+      if (sessionStore && sessionStore.connected && memberId) {
+        try {
+          const claim = await sessionStore.claimOwner(arn, memberId, ownerClaimClientId);
+          isOwner = Boolean(claim.acquired);
+          ownerClientId = claim.ownerClientId || null;
+        } catch (err) {
+          connLog.warn({ err: err.message }, 'owner-claim failed (defaulting to isOwner=true)');
+        }
+      }
+
       try {
-        ws.send(JSON.stringify({ type: 'subscribed', channelArn: arn }));
+        ws.send(JSON.stringify({
+          type: 'subscribed',
+          channelArn: arn,
+          ...(memberId ? { memberId } : {}),
+          ...(userId ? { userId } : {}),
+          isOwner,
+        }));
       } catch (_) { /* */ }
+
+      // Fan a member.owner.changed event so other tabs (including the
+      // current one's siblings) hear the assignment via the bus.
+      //
+      // Gated on payload.mid being present — i.e., a Wave 5+ token. Legacy
+      // tokens (no mid claim) don't trigger this emit so the eventId
+      // sequence stays stable for older replay-buffer consumers.
+      if (payload.mid) {
+        try {
+          streamEventsHub.emit(arn, 'member.owner.changed', {
+            memberId,
+            ...(userId ? { userId } : {}),
+            ownerClientId,
+            // participantId aliased so legacy listeners (web-broadcast-shim)
+            // can still see which tab is the owner without speaking the new
+            // mid vocabulary.
+            participantId: selfId,
+          });
+        } catch (_) { /* defensive */ }
+      }
+
+      // Release the owner lock on disconnect — sibling tab can take over.
+      ws.once('close', () => {
+        if (sessionStore && sessionStore.connected && memberId && isOwner) {
+          sessionStore.releaseOwner(arn, memberId, ownerClaimClientId).catch(() => undefined);
+        }
+      });
 
       // Gap-replay: if the client carried a lastEventId from a prior
       // session on this same pod, replay any frames they missed during the

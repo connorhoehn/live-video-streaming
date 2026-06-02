@@ -220,21 +220,26 @@ module.exports = (deps) => {
     // ?participantId= query param that tells us which PUBLISHER they want
     // to consume from (next).
     const participantId = `whep-${Date.now()}`;
-    // ?participantId=X (or JWT participantId claim) selects a specific
-    // publisher to consume. Without it, findProducerOfKind returns the
-    // first matching producer in the room — fine for single-publisher
-    // channels, ambiguous for IVS Stages multi-publisher.
+    // ?participantId=X / ?memberId=X (or JWT participantId / mid claim)
+    // selects a specific publisher to consume. Wave 5 added memberId as
+    // an alias — same identity, two URL names during the compat window.
+    // Without either, findProducerOfKind returns the first matching
+    // producer in the room — fine for single-publisher channels,
+    // ambiguous for multi-publisher.
     const targetParticipantId =
-      (req.query && typeof req.query.participantId === 'string' && req.query.participantId.trim())
-      || (req.token && req.token.participantId)
+      (req.query && typeof req.query.memberId === 'string' && req.query.memberId.trim())
+      || (req.query && typeof req.query.participantId === 'string' && req.query.participantId.trim())
+      || (req.token && (req.token.mid || req.token.participantId))
       || null;
-    // ?excludeParticipantId=X tells the SFU to skip the requester's own
-    // producers. The client (useLVSSubscriber) sends this on every WHEP
-    // so a multi-publisher channel doesn't hand a peer their own audio/
-    // video back (which onTrack would self-filter, resulting in zero
-    // remote tracks rendered).
+    // ?excludeParticipantId=X / ?excludeMemberId=X tells the SFU to skip
+    // the requester's own producers. (Same alias — pick whichever the
+    // client passes.) The client sends this on every WHEP so a
+    // multi-publisher channel doesn't hand a peer their own audio/video
+    // back (which onTrack would self-filter, resulting in zero remote
+    // tracks rendered).
     const excludeParticipantId =
-      (req.query && typeof req.query.excludeParticipantId === 'string' && req.query.excludeParticipantId.trim())
+      (req.query && typeof req.query.excludeMemberId === 'string' && req.query.excludeMemberId.trim())
+      || (req.query && typeof req.query.excludeParticipantId === 'string' && req.query.excludeParticipantId.trim())
       || null;
     const tInfo = await deps.transportManager.createConsumerTransport({
       roomId: arn, participantId

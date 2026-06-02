@@ -250,6 +250,49 @@ class SessionStore {
     return false;
   }
 
+  /**
+   * Server-arbitrated cross-tab ownership claim (Wave 5).
+   *
+   * The first stage-WS subscribe for a given (sid, memberId) wins the
+   * "owner" lock; subsequent tabs of the same user receive `isOwner:
+   * false` and become silent observers (no WHIP). When the owning tab
+   * disconnects, `releaseOwner` clears the lock so the next reconnect
+   * can claim it.
+   *
+   * Lock TTL is short (5min) so a crashed tab's lock self-releases —
+   * a sibling tab reconnecting after a crash gets ownership cleanly
+   * without a manual release.
+   *
+   * @returns {Promise<{ acquired: boolean, ownerClientId: string }>}
+   */
+  async claimOwner(sid, memberId, clientId, { ttlSec = 300 } = {}) {
+    if (!this.connected || !sid || !memberId || !clientId) {
+      return { acquired: true, ownerClientId: clientId || null };
+    }
+    const key = `session:${sid}:owner:${memberId}`;
+    const acquired = await this.client.set(key, clientId, { NX: true, EX: ttlSec });
+    if (acquired) {
+      return { acquired: true, ownerClientId: clientId };
+    }
+    const existing = await this.client.get(key);
+    return { acquired: false, ownerClientId: existing || null };
+  }
+
+  /**
+   * Release the cross-tab owner lock when a tab disconnects. Only releases
+   * if the caller is the current holder (compare-and-delete via re-read).
+   */
+  async releaseOwner(sid, memberId, clientId) {
+    if (!this.connected || !sid || !memberId || !clientId) return false;
+    const key = `session:${sid}:owner:${memberId}`;
+    const current = await this.client.get(key);
+    if (current === clientId) {
+      await this.client.del(key);
+      return true;
+    }
+    return false;
+  }
+
   async _participantCount(sid) {
     const count = await this.client.hGet(`session:${sid}`, 'participantCount');
     return parseInt(count || '0', 10);

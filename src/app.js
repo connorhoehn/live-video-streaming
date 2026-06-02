@@ -942,6 +942,10 @@ class Application {
       streamEventsHub: this.dependencies.streamEventsHub,
       // roomManager enables producer replay to late joiners (see stageWsServer).
       roomManager: this.dependencies.roomManager,
+      // Wave 5: sessionStore arbitrates cross-tab ownership via
+      // SETNX session:<sid>:owner:<memberId>. Absent → legacy behavior
+      // (every tab treats itself as the owner).
+      sessionStore: this.dependencies.sessionStore,
       // nodeId enables the hub#1245 lastEventId gap-replay path — a client's
       // lastEventId is only comparable against frames originated on the
       // same pod. Falls back to the hub's nodeId if omitted.

@@ -111,6 +111,62 @@ describe('auth/participantTokens', () => {
       assert.ok(decoded.exp >= before + 1800);
       assert.ok(decoded.exp <= after + 1800);
     });
+
+    // ── Wave 5: userId + mid claims ────────────────────────────────────
+    it('Wave 5 — userId is stamped as `sub` claim when provided', () => {
+      const token = participantTokens.sign({
+        arn: 'arn:test:wave5-sub',
+        role: 'publisher',
+        userId: 'cognito-sub-alice',
+      });
+      const decoded = jwt.decode(token);
+      assert.strictEqual(decoded.sub, 'cognito-sub-alice');
+    });
+
+    it('Wave 5 — `mid` is deterministic per (arn, userId)', () => {
+      const t1 = participantTokens.sign({ arn: 'arn:test:mid', role: 'publisher', userId: 'u-1' });
+      const t2 = participantTokens.sign({ arn: 'arn:test:mid', role: 'subscriber', userId: 'u-1' });
+      const t3 = participantTokens.sign({ arn: 'arn:test:mid', role: 'publisher', userId: 'u-2' });
+      assert.strictEqual(jwt.decode(t1).mid, jwt.decode(t2).mid, 'same arn+userId → same mid (across role)');
+      assert.notStrictEqual(jwt.decode(t1).mid, jwt.decode(t3).mid, 'different userId → different mid');
+      // mid is a valid UUID v5 (the deriveMemberId contract)
+      assert.match(jwt.decode(t1).mid, /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    });
+
+    it('Wave 5 — backward-compat: participantId claim aliased to mid when userId present', () => {
+      const token = participantTokens.sign({
+        arn: 'arn:test:legacy-alias',
+        role: 'publisher',
+        userId: 'u-x',
+      });
+      const decoded = jwt.decode(token);
+      // participantId claim is preserved for legacy clients; equals the derived mid.
+      assert.strictEqual(decoded.participantId, decoded.mid);
+    });
+
+    it('Wave 5 — caller-supplied participantId still wins when userId omitted', () => {
+      const token = participantTokens.sign({
+        arn: 'arn:test:legacy-pid',
+        role: 'subscriber',
+        participantId: 'legacy-tab-123',
+      });
+      const decoded = jwt.decode(token);
+      assert.strictEqual(decoded.participantId, 'legacy-tab-123');
+      assert.strictEqual(decoded.sub, undefined);
+      assert.strictEqual(decoded.mid, undefined);
+    });
+
+    it('Wave 5 — verify() exposes mid alongside legacy fields', () => {
+      const token = participantTokens.sign({
+        arn: 'arn:test:verify',
+        role: 'publisher',
+        userId: 'verify-user',
+      });
+      const out = participantTokens.verify(token);
+      assert.strictEqual(out.sub, 'verify-user');
+      assert.ok(out.mid);
+      assert.strictEqual(out.participantId, out.mid, 'legacy participantId = mid in alias window');
+    });
   });
 
   describe('signChat() - IVS Chat tokens', () => {
