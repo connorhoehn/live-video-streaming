@@ -46,6 +46,21 @@ export interface UseLVSHangoutOptions {
   media?: MediaStreamConstraints;
   baseUrl?: string;
   getAuthToken?: () => string | Promise<string>;
+  /**
+   * Optional refresh hook for long-lived calls. When provided, useLVSHangout
+   * lazily refreshes the stage token before each SDK request whose cached
+   * token is <90s from expiry — the call survives the 1-hour stage-token
+   * TTL without a full WHIP/WHEP re-handshake (hub#1249 consumer side).
+   *
+   * The hook should return a fresh stage token for the same (channel,
+   * participant) — typically by POSTing to your platform's refresh-token
+   * endpoint which proxies LVS `POST /api/sessions/:id/refresh-token`.
+   *
+   * Concurrent SDK requests share one in-flight refresh; the hook is
+   * called at most once per refresh window. Failures are logged via
+   * the LVSProvider's `log` and don't tear down the call.
+   */
+  refreshStageToken?: () => Promise<string>;
 }
 
 export interface HangoutParticipant {

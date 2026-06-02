@@ -29,6 +29,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LvsClient } from '@connorhoehn/lvs-client';
 import { useSafeLVSContext } from './LVSProvider.js';
 import { decodeArn, jwtSecondsRemaining } from './jwt.js';
+import { makeLazyRefreshGetAuthToken } from './tokenRefresh.js';
 
 const DEFAULT_MEDIA = {
   video: { width: { ideal: 1280 }, height: { ideal: 720 } },
@@ -155,12 +156,43 @@ export function useLVSHangout(opts) {
     media,
     baseUrl: optsBaseUrl,
     getAuthToken: optsGetAuthToken,
+    refreshStageToken,
   } = opts;
 
   const ctx = useSafeLVSContext();
   const baseUrl = optsBaseUrl ?? ctx?.baseUrl ?? '';
+
+  // Token cache + in-flight refresh guard so simultaneous WHIP/WHEP requests
+  // don't race to refresh the same token. The ref is updated whenever the
+  // caller passes a fresh `stageToken` prop, OR whenever a lazy refresh
+  // resolves a new one.
+  const tokenRef = useRef(stageToken);
+  const refreshInFlightRef = useRef(null);
+  useEffect(() => { tokenRef.current = stageToken; }, [stageToken]);
+
+  // Lazy-refresh getAuthToken: every SDK call (WHIP/WHEP/stage-WS reconnect/
+  // setProducerState PATCH) routes through this. Delegates the actual
+  // refresh logic to the pure factory in `tokenRefresh.js` — the hook
+  // layer just owns the storage refs.
+  const lazyRefreshGetAuthToken = useMemo(() => makeLazyRefreshGetAuthToken({
+    getCurrent: () => tokenRef.current || '',
+    setCurrent: (t) => { tokenRef.current = t; },
+    getInFlight: () => refreshInFlightRef.current,
+    setInFlight: (p) => { refreshInFlightRef.current = p; },
+    refreshStageToken,
+    log: ctx?.log,
+  }), [refreshStageToken, ctx]);
+
+  // getAuthToken resolution order:
+  //   1. Caller-supplied opts.getAuthToken (escape hatch / full custom).
+  //   2. LVSProvider's getAuthToken.
+  //   3. Our lazy-refresh wrapper around the per-hook stageToken +
+  //      refreshStageToken callback (most common path).
+  //   4. Fallback to a static stageToken-only closure when no refresh hook
+  //      is wired (back-compat).
   const getAuthToken = optsGetAuthToken
-    ?? (ctx?.getAuthToken ? ctx.getAuthToken : () => stageToken ?? '');
+    ?? ctx?.getAuthToken
+    ?? (refreshStageToken ? lazyRefreshGetAuthToken : () => tokenRef.current || '');
 
   // ── state ────────────────────────────────────────────────────────────
   // `members` is the canonical SessionMember-shaped view (memberId, userId,
@@ -272,14 +304,17 @@ export function useLVSHangout(opts) {
       return undefined;
     }
 
-    // JWT expiry preemption (gap #7).
+    // JWT expiry preemption (gap #7). When a refreshStageToken hook is
+    // wired, an already-expired token is recoverable — the first
+    // getAuthToken call will refresh. Without a refresh hook, an expired
+    // token is terminal.
     const secsLeft = jwtSecondsRemaining(stageToken);
-    if (secsLeft !== null && secsLeft <= 0) {
+    if (secsLeft !== null && secsLeft <= 0 && !refreshStageToken) {
       setError('Stage token expired before connect');
       setConnectionState('failed');
       return undefined;
     }
-    if (typeof secsLeft === 'number' && secsLeft < 60 && secsLeft > 0 && ctx?.log) {
+    if (typeof secsLeft === 'number' && secsLeft < 60 && secsLeft > 0 && ctx?.log && !refreshStageToken) {
       ctx.log(`stage token expires in ${secsLeft}s; refresh recommended`, 'warn');
     }
 
