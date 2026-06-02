@@ -49,22 +49,45 @@ const disconnectSession = (deps) => async (req, res) => {
     }
 
     // Resolve the transport so we can include the participantId in the
-    // emitted event. If it doesn't exist on this pod, the request is a
-    // no-op — return 404 so the operator knows the transport id may
-    // belong to a peer pod.
+    // emitted event. Even if the transport doesn't exist on this pod, we
+    // still want to write the denylist entry so other pods close their
+    // own copies. The "participantId" body param is the fallback for
+    // that case.
     const wt = tm.transports && tm.transports.get(transportId);
-    if (!wt) {
+    const localParticipantId = wt ? (wt.participantId || null) : null;
+    const participantId = localParticipantId || (req.body && req.body.participantId) || null;
+
+    if (!wt && !participantId) {
       return res.status(404).json({
-        error: 'transport not found on this pod',
+        error: 'transport not found on this pod and no participantId in body',
         transportId,
-        hint: 'check X-SFU-Node header from the original WHIP/WHEP 201 to route to the owning pod',
+        hint: 'pass `participantId` in body to revoke cluster-wide via denylist; check X-SFU-Node from the original WHIP/WHEP 201 to route to the owning pod for direct close',
       });
     }
-    const participantId = wt.participantId || null;
 
-    const ok = await tm.closeTransport(transportId);
-    if (!ok) {
-      return res.status(500).json({ error: 'closeTransport returned false', transportId });
+    let closedLocally = false;
+    if (wt) {
+      closedLocally = await tm.closeTransport(transportId);
+      if (!closedLocally) {
+        log.warn({ transportId }, 'local closeTransport returned false; falling through to denylist write');
+      }
+    }
+
+    // hub#1249 third quarter: write the participant to the denylist so
+    // every pod's DenyListWatcher closes its OWN matching transports.
+    // This is the cluster-wide propagation path — a participant may have
+    // N transports across N pods after a multi-WHIP fan-out, and the
+    // admin only needs to hit one endpoint. broadcast:true makes the
+    // entry visible to peer pods via the deny-list pub/sub topic.
+    let denylisted = false;
+    if (deps.denyList && deps.denyList.connected && participantId) {
+      try {
+        denylisted = await deps.denyList.add(arn, participantId, {
+          reason: reason || 'admin disconnect',
+        });
+      } catch (err) {
+        log.warn({ err: err.message, arn, participantId }, 'denyList.add failed (non-fatal)');
+      }
     }
 
     // Fan a participant.disconnected event so other channel subscribers
@@ -78,19 +101,25 @@ const disconnectSession = (deps) => async (req, res) => {
           participantId,
           transportId,
           reason,
+          source: 'admin-disconnect',
         });
       } catch (err) {
         log.warn({ err: err.message, arn, transportId }, 'streamEventsHub.emit failed (non-fatal)');
       }
     }
 
-    log.info({ arn, transportId, participantId, reason }, 'admin disconnected session');
+    log.info({
+      arn, transportId, participantId, reason,
+      closedLocally, denylisted,
+    }, 'admin disconnected session');
     res.status(200).json({
       ok: true,
       arn,
       transportId,
       participantId,
       reason,
+      closedLocally,
+      denylisted,
     });
   } catch (err) {
     log.error({ err: err.message }, 'disconnect session failed');

@@ -119,6 +119,8 @@ const UNIT_TESTS = [
   'redis-pubsub-duplicate.test.js',
   'rtmp-ingest.test.js',
   'services/sessionStore.test.js',
+  'services/denyList.test.js',
+  'workers/denyListWatcher.test.js',
   'auth/memberId.test.js',
   'wave5-contract.test.js',
   'self-healing.test.js',

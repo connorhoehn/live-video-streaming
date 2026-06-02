@@ -21,6 +21,8 @@ const ClusterAdapter = require('./services/cluster-adapter');
 const EntityRegistryMeshAdapter = require('./services/entity-registry-mesh-adapter');
 const ChannelStore = require('./services/channelStore');
 const SessionStore = require('./services/sessionStore');
+const DenyList = require('./services/denyList');
+const DenyListWatcher = require('./workers/denyListWatcher');
 const ChannelOwnershipRouter = require('./cluster/channel-ownership-router');
 const buildCoordination = require('./cluster/coordination');
 const QoeCollector = require('./services/qoeCollector');
@@ -361,6 +363,15 @@ class Application {
     // channel deletion on session liveness.
     this.dependencies.sessionStore = new SessionStore({
       redisMesh: this.dependencies.channelRedis,
+    });
+
+    // DenyList — cross-pod token/participant revocation (hub#1249 third
+    // quarter). DenyListWatcher starts after clusterAdapter wiring below;
+    // here we just construct the store so /api/admin/disconnect-session
+    // can write to it from any pod.
+    this.dependencies.denyList = new DenyList({
+      redisMesh: this.dependencies.channelRedis,
+      nodeId: this.config.nodeId,
     });
 
     this.dependencies.roomManager = new RoomManager();
@@ -711,6 +722,17 @@ class Application {
     // re-emits to its own local /ws subscribers (sourceNodeId echo-suppression
     // prevents loops).
     this.dependencies.streamEventsHub.setClusterAdapter(clusterAdapter, this.config.nodeId);
+
+    // DenyList — wire the clusterAdapter so add/remove events fan out to
+    // every pod. DenyListWatcher then closes matching local transports
+    // on each pod (hub#1249 cross-pod revocation).
+    this.dependencies.denyList.clusterAdapter = clusterAdapter;
+    this.dependencies.denyListWatcher = new DenyListWatcher({
+      denyList: this.dependencies.denyList,
+      transportManager: this.dependencies.transportManager,
+      streamEventsHub: this.dependencies.streamEventsHub,
+    });
+    this.dependencies.denyListWatcher.start();
 
     // Handle room reclaim after node failure: re-create the room shell so new
     // participants are routed here. Existing participants on the dead node must
