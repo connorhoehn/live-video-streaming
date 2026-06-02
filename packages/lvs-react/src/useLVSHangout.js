@@ -163,10 +163,9 @@ export function useLVSHangout(opts) {
     ?? (ctx?.getAuthToken ? ctx.getAuthToken : () => stageToken ?? '');
 
   // ── state ────────────────────────────────────────────────────────────
-  const [participants, setParticipants] = useState([]);
-  // Wave 6: `members` is the canonical SessionMember-shaped view. Returned
-  // alongside `participants` (deprecated) so consumers migrate field-by-field.
-  // Wave 7 deletes `participants`.
+  // `members` is the canonical SessionMember-shaped view (memberId, userId,
+  // isSelf, isOwner, tracks). The legacy `participants` field was removed
+  // in v0.3.0; consumers read `members` directly.
   const [members, setMembers] = useState([]);
   const [isJoined, setIsJoined] = useState(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
@@ -192,18 +191,16 @@ export function useLVSHangout(opts) {
 
   const arn = useMemo(() => decodeArn(stageToken), [stageToken]);
 
-  // Helper to publish the current participants + members lists from the
-  // client. Both views derive from the same LvsParticipant snapshots.
+  // Publish the current `members` list from the client. Builds the
+  // canonical SessionMember view from each LvsParticipant snapshot.
   const refreshParticipants = useCallback(() => {
     const client = clientRef.current;
     if (!client) {
-      setParticipants([]);
       setMembers([]);
       return;
     }
     const now = Date.now();
     const localScreen = localScreenStreamRef.current;
-    const builtParticipants = [];
     const builtMembers = [];
 
     function emit(lvsP, opts) {
@@ -214,8 +211,6 @@ export function useLVSHangout(opts) {
         firstSeenAt: opts.firstSeenAt,
         now,
       });
-      builtParticipants.push(partView);
-      // Wave 6: derive memberId / userId / isOwner per side.
       let memberIdForView;
       let userIdForView;
       let isOwnerForView;
@@ -227,9 +222,9 @@ export function useLVSHangout(opts) {
         const cached = memberOwnerRef.current.get(lvsP.id);
         memberIdForView = cached?.memberId ?? lvsP.id;
         userIdForView = cached?.userId ?? null;
-        // Without server-side member.owner.changed for this pid, assume
-        // the remote tab is its own owner. (Multi-tab-same-user dedup
-        // for remotes lands in Wave 7 once member.* events fan out.)
+        // Default remote tabs to owner=true until member.owner.changed
+        // says otherwise — server-arbitrated ownership only fans out for
+        // same-user multi-tab cases (Wave 5).
         isOwnerForView = cached?.isOwner ?? true;
       }
       builtMembers.push(buildMemberView({
@@ -267,7 +262,6 @@ export function useLVSHangout(opts) {
         firstSeenAt,
       });
     }
-    setParticipants(builtParticipants);
     setMembers(builtMembers);
   }, [userId]);
 
@@ -559,11 +553,9 @@ export function useLVSHangout(opts) {
   }, []);
 
   return {
-    // Legacy v0.1 shape — deprecated since v0.2 / Wave 6, removed in v0.3 / Wave 7.
-    participants,
-    // Wave 6 canonical shape — SessionMember[]. Carries memberId, userId,
-    // isSelf, isOwner, tracks: SessionTrack[]. Drop-in replacement for
-    // `participants` once consumers migrate field-by-field.
+    // Canonical SessionMember[]. Carries memberId, userId, isSelf, isOwner,
+    // tracks: SessionTrack[]. Replaced the legacy v0.1 `participants` field
+    // in v0.3.0.
     members,
     isJoined,
     isScreenSharing,

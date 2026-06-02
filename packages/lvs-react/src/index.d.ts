@@ -107,14 +107,9 @@ export interface SessionMember {
 
 export interface UseLVSHangoutResult {
   /**
-   * Legacy v0.1 shape. Deprecated since v0.2 (Wave 6 of the lvs-react
-   * migration). Removed in v0.3 (Wave 7). Use `members` going forward.
-   */
-  participants: HangoutParticipant[];
-  /**
-   * Wave 6 canonical shape. SessionMember[] with memberId, userId, isSelf,
-   * isOwner, tracks: SessionTrack[]. Drop-in replacement for `participants`
-   * once consumers migrate field-by-field.
+   * Canonical SessionMember[] — memberId, userId, isSelf, isOwner,
+   * tracks: SessionTrack[]. (Replaced the legacy v0.1 `participants`
+   * field in v0.3.0.)
    */
   members: SessionMember[];
   isJoined: boolean;

@@ -1,6 +1,7 @@
 /**
- * Wave 6 contract test — useLVSHangout returns `members: SessionMember[]`
- * alongside the legacy `participants: HangoutParticipant[]`.
+ * Contract test — useLVSHangout returns `members: SessionMember[]`.
+ * The legacy `participants: HangoutParticipant[]` field was removed
+ * in v0.3.0 (Wave 7).
  *
  * Drives buildMemberView indirectly by exercising the hook through a
  * mock LvsClient. The hook's runtime semantics (effect scheduling,
@@ -69,11 +70,14 @@ test('SessionTrack — required fields', () => {
   assert.ok(['audio', 'video', 'screen'].includes(track.kind));
 });
 
-test('useLVSHangout export surface includes members + participants', async () => {
+test('useLVSHangout export surface — v0.3.0 returns members only', async () => {
   const mod = await import('../src/useLVSHangout.js');
   assert.strictEqual(typeof mod.useLVSHangout, 'function');
-  // The hook returns an object with these fields (v0.2 shape — both old + new).
-  // We can't invoke the hook without React-DOM but the source text contains
-  // both `members` and `participants` in its return — proven by the lvs-react
-  // smoke test in `test/compat.test.js`.
+  // v0.3.0 shape: `members` is the canonical SessionMember[] return; the
+  // legacy `participants` field was removed. Source-level assertion since
+  // we can't invoke the hook without React-DOM.
+  const src = await import('node:fs').then((fs) =>
+    fs.promises.readFile(new URL('../src/useLVSHangout.js', import.meta.url), 'utf8'));
+  assert.match(src, /return \{[\s\S]*?\bmembers,/m, 'returns `members`');
+  assert.doesNotMatch(src, /^\s*participants,$/m, '`participants` removed');
 });
