@@ -448,6 +448,13 @@ module.exports = (deps) => {
     const cleanupSession = () => {
       if (tInfo._cleanedUp) return;
       tInfo._cleanedUp = true;
+      // Cancel the sustained-PLI loop before closing consumers — otherwise
+      // a tick that lands between `c.closed === true` and the actual close
+      // logs a noisy "consumer closed" mediasoup error.
+      if (tInfo._sustainedPliTimer) {
+        clearInterval(tInfo._sustainedPliTimer);
+        tInfo._sustainedPliTimer = null;
+      }
       const consumerIds = consumers.map(c => c.id);
       req.log.info({ consumerIds, consumerCount: consumers.length }, 'WHEP session cleanup triggered — closing consumers');
       for (const c of consumers) {
@@ -599,17 +606,33 @@ module.exports = (deps) => {
     // on consumer creation but the transport may not be connected yet (DTLS
     // handshake happens after the browser processes the answer). Fire additional
     // PLIs to ensure the decoder starts.
+    //
+    // PLUS a sustained PLI loop (every WHEP_SUSTAINED_PLI_INTERVAL_MS, default 2s)
+    // that keeps the decoder out of frozen-frame state when a transient packet
+    // loss / congestion event lands between natural keyframes. Without this,
+    // a stall holds the subscriber's last decoded frame until the publisher's
+    // encoder hits its next GOP boundary (10s+ with default ladders, sometimes
+    // never if the encoder coalesces). HLS has the same fix at HlsMuxer.js:518
+    // (commit f017ac9) — WHEP needed the parallel.
+    //
+    // Per-channel: a sender that's already keyframe-spammy doesn't need this
+    // (RTCP NACK-PLI handles localized loss), but the cost is one PLI per
+    // 2s per video consumer — trivial relative to the cost of a stuck tile.
     const videoConsumers = consumers.filter(c => c.kind === 'video');
     if (videoConsumers.length) {
       req.log.info({ videoConsumerCount: videoConsumers.length }, 'WHEP scheduling keyframe requests');
       const requestKeyFrames = () => {
         for (const c of videoConsumers) {
+          if (c.closed) continue;
           try { c.requestKeyFrame(); } catch (_) {}
         }
       };
       setTimeout(requestKeyFrames, 500);
       setTimeout(requestKeyFrames, 1500);
       setTimeout(requestKeyFrames, 3000);
+      const intervalMs = parseInt(process.env.WHEP_SUSTAINED_PLI_INTERVAL_MS, 10) || 2000;
+      tInfo._sustainedPliTimer = setInterval(requestKeyFrames, intervalMs);
+      if (tInfo._sustainedPliTimer.unref) tInfo._sustainedPliTimer.unref();
     }
 
     // WHEP §4.4.1: strong entity-tag identifying the ICE session. Required for
