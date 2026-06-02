@@ -277,6 +277,30 @@ class Application {
       nodeId: this.config.nodeId,
       numWorkers: this.dependencies.workerPool.workers.length,
     }, 'MediaSoup worker pool initialized');
+
+    // Boot-time ICE config dump. Surfaces announcedAddress / port / UDP-vs-TCP
+    // for every worker so a misconfig is visible in the first 100 lines of
+    // pod logs (instead of needing curl /api/debug/ice-config after the fact).
+    try {
+      const primaryServer = primary.webRtcServer;
+      const listenInfos = (primaryServer && primaryServer.listenInfos)
+        || (primaryServer && primaryServer._internal && primaryServer._internal.listenInfos)
+        || [];
+      const summary = listenInfos.map((i) => ({
+        protocol: i.protocol,
+        announcedAddress: i.announcedAddress || i.announcedIp,
+        port: i.port,
+      }));
+      log.info({
+        nodeId: this.config.nodeId,
+        ENABLE_UDP: process.env.ENABLE_UDP,
+        MEDIASOUP_ANNOUNCED_IP: process.env.MEDIASOUP_ANNOUNCED_IP,
+        MEDIASOUP_ANNOUNCED_IP_TCP: process.env.MEDIASOUP_ANNOUNCED_IP_TCP,
+        listenInfos: summary,
+      }, 'ICE config (worker[0]) — see /api/debug/ice-config for full state');
+    } catch (e) {
+      log.warn({ err: e && e.message }, 'failed to dump boot-time ICE config');
+    }
   }
 
   /**

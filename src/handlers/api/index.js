@@ -59,6 +59,7 @@ const getProducers = require('../../api/producers/index');
 const debugState = require('../../api/debug/state');
 const debugAggregate = require('../../api/debug/aggregate');
 const debugClusterMembership = require('../../api/debug/cluster-membership');
+const debugIceConfig = require('../../api/debug/ice-config');
 
 // Proxy + cluster snapshot (dashboard observability)
 const proxyHandler = require('../../api/proxy');
@@ -456,6 +457,12 @@ module.exports = (dependencies) => {
   router.get('/debug/cluster-membership', debugClusterMembership(dependencies));
   // Aggregated state from all cluster nodes
   router.get('/debug/aggregate', debugAggregate(dependencies));
+
+  // ICE / mediasoup listenInfo + announcedAddress diagnostic. First port
+  // of call when a publisher reports "DTLS never completes" — distinguishes
+  // misconfigured announcedAddress / kubectl port-forward UDP gaps / pod
+  // IP NAT from real network-path failures. See ice-config.js header.
+  router.get('/debug/ice-config', debugIceConfig(dependencies));
 
   // Diagnostic: dump live transport/consumer/producer state (hub#1040)
   // Returns { webRtc: [...], pipe: [...] } — pipe transports surface
