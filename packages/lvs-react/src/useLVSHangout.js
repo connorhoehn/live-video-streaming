@@ -425,18 +425,39 @@ export function useLVSHangout(opts) {
   }, [isJoined]);
 
   // ── action callbacks ─────────────────────────────────────────────────
+  // Mute / camera toggles flip the local mediaStreamTrack.enabled for
+  // instant UX AND PATCH the server's producer-state envelope so other
+  // participants see the change via `producer.state-changed`. The
+  // server-side PATCH is fire-and-forget — instant local feedback never
+  // waits on the network round-trip, but if the round-trip fails the
+  // server view drifts. Log + swallow rather than reverting local state
+  // (which would surprise the user mid-meeting).
   const toggleMute = useCallback((muted) => {
-    const local = clientRef.current?.localParticipant;
+    const client = clientRef.current;
+    if (!client) return;
+    const local = client.localParticipant;
     const audio = local?.getTrack?.('audio');
     if (audio) audio.setMuted(muted);
-  }, []);
+    if (typeof client.setLocalTrackMuted === 'function') {
+      client.setLocalTrackMuted('audio', muted).catch((err) => {
+        ctx?.log?.(`setLocalTrackMuted(audio) failed: ${err?.message || err}`, 'warn');
+      });
+    }
+  }, [ctx]);
 
   const toggleCamera = useCallback((off) => {
-    const local = clientRef.current?.localParticipant;
+    const client = clientRef.current;
+    if (!client) return;
+    const local = client.localParticipant;
     const video = local?.getTrack?.('video');
     if (video) video.setMuted(off);
     setIsCameraEnabled(!off);
-  }, []);
+    if (typeof client.setLocalTrackMuted === 'function') {
+      client.setLocalTrackMuted('video', off).catch((err) => {
+        ctx?.log?.(`setLocalTrackMuted(video) failed: ${err?.message || err}`, 'warn');
+      });
+    }
+  }, [ctx]);
 
   const enableCamera = useCallback(async () => {
     const client = clientRef.current;
@@ -476,9 +497,14 @@ export function useLVSHangout(opts) {
       const liveTrack = videoTrack?.mediaStreamTrack;
 
       if (liveTrack && liveTrack.readyState === 'live') {
-        // Gap #4 happy-path: live track → flip enabled.
+        // Gap #4 happy-path: live track → flip enabled and PATCH server.
         videoTrack.setMuted(!on);
         setIsCameraEnabled(on);
+        if (typeof client.setLocalTrackMuted === 'function') {
+          client.setLocalTrackMuted('video', !on).catch((err) => {
+            ctx?.log?.(`setLocalTrackMuted(video) failed: ${err?.message || err}`, 'warn');
+          });
+        }
         return;
       }
 
@@ -501,7 +527,7 @@ export function useLVSHangout(opts) {
     } finally {
       settingCameraRef.current = false;
     }
-  }, [disableCamera, enableCamera, refreshParticipants]);
+  }, [disableCamera, enableCamera, refreshParticipants, ctx]);
 
   const startScreenShare = useCallback(async () => {
     const client = clientRef.current;
