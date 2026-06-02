@@ -93,6 +93,10 @@ module.exports = (deps) => {
         name: name || undefined,
         type: channelType,
         webhookUrl: metadata && metadata.webhookUrl ? metadata.webhookUrl : undefined,
+        // Pass through recordingConfiguration so platform-api callers
+        // (and any other session-creating consumer) can configure
+        // recording without dropping to the lower-level POST /api/channels.
+        recordingConfiguration: req.body && req.body.recordingConfiguration ? req.body.recordingConfiguration : undefined,
       });
 
       const sessionId = channel.arn;
