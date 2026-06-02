@@ -351,6 +351,7 @@ loaded into the hub as tasks #1179–1190; one-line summary below.
 | Item | Hub | Priority | Status |
 |---|---|---|---|
 | H1. `@connorhoehn/lvs-client` SDK — typed, ESM+CJS, native WHIP/WHEP, mediasoup-rtc bridge, direct `getStats()` | hub#1179 | P1 | 🟡 in flight |
+| H1.5. `@connorhoehn/lvs-react` React hooks — drop-in replacement for `realtime-modules/client/video`; wraps `lvs-client`; local `file:` pin (no npm) | — | P1 | 🟢 Wave 1+2 shipped 2026-06-02; full 7-wave migration plan at `.agent/WAVE-PLAN-LVS-REACT-2026-06-01.md` |
 | H2. Multi-SFU mesh — cascading participants beyond single-pod capacity (pipe-transports + SFUMesh coordinator) | hub#1180 | P1 | open |
 | H3. Server-side TranscoderService — mixed-output recording + simulcast preview (grid / spotlight / screen-primary layouts) | hub#1181 | P1 | open |
 | H4. Adaptive bitrate + simulcast — per-consumer BWE + LayerSelector | hub#1182 | P2 | open |

@@ -106,30 +106,31 @@ Seven waves across two tracks. Wave 1 starts immediately (LVS-only, full autonom
 
 ---
 
-## Wave 2 — Publish `lvs-react@0.1.0` + handoff WSG shadow adoption
+## Wave 2 — Tag `lvs-react@0.1.0` ready + handoff WSG shadow adoption (LOCAL, NO NPM)
 
-**Goal**: Get `@connorhoehn/lvs-react@0.1.0` on npm with zero consumers (low-risk publish). File handoff to websocket-gateway to add it as a parallel dep behind a feature flag. **Reversibility: `npm deprecate` (>72h after publish is permanent on npm but harmless if no consumers).**
+**Goal**: Mark `@connorhoehn/lvs-react@0.1.0` consumable via `file:` pin (no npm — this project is local-only per operator decision 2026-06-01). File handoff to websocket-gateway to add it as a parallel dep using the existing `file:../live-video-streaming/packages/lvs-react` pattern (mirrors the historical `web-broadcast-shim` pin shape). **Reversibility: revert the WSG dep + import alias; lvs-react stays in the SFU repo unconsumed.**
 
-### A-2.1 — Flip `"private": false` + version metadata
-- **Ship**: `package.json` cleanup (description, keywords, repository.directory, files allowlist, scripts).
-- **Done when**: `npm pack` produces a tarball with exactly the intended files; size sanity-check (<500KB for v0.1).
+### A-2.1 — Package metadata for local consumption
+- **Ship**: `package.json` stays `"private": true` (never to npm). Description / repository.directory clean. CHANGELOG `0.1.0` dated 2026-06-02.
+- **Done when**: `npm install @connorhoehn/lvs-react --no-save` from a sibling directory (using `file:` pin) succeeds.
 
-### A-2.2 — Publish to npm
-- **Ship**: `npm publish --access public` from `packages/lvs-react/`. (User-driven — this agent can prepare but the publish itself requires the user's npm creds.)
-- **Done when**: `npm install @connorhoehn/lvs-react@0.1.0` in a throwaway dir succeeds and `node -e "console.log(Object.keys(require('@connorhoehn/lvs-react')))"` lists the expected exports.
+### A-2.2 — *(intentionally omitted — no npm publish)*
+This sub-step was "publish to npm". The operator confirmed there is no npm publishing for this project; consumers pin via `file:` paths instead. Skipped.
 
 ### A-2.3 — Handoff to websocket-gateway
-- **Ship**: handoff via `mcp__agent-hub__create_handoff` to `websocket-gateway` with subject `"@connorhoehn/lvs-react@0.1.0 ready for shadow adoption"`. Includes:
+- **Ship**: handoff via `mcp__agent-hub__create_handoff` to `websocket-gateway` with subject `"@connorhoehn/lvs-react@0.1.0 ready for file: pin shadow adoption"`. Includes:
   - The drop-in-compatibility guarantee + verification recipe (`Object.keys()` diff).
+  - Exact `frontend/package.json` edit: `"@connorhoehn/lvs-react": "file:../live-video-streaming/packages/lvs-react"`.
   - The shadow-mode pattern: add `@connorhoehn/lvs-react` as a parallel dep, add `VITE_VIDEO_PROVIDER=lvs-react|realtime-modules` flag in `vite.config.ts`, default to `realtime-modules` (no behavioral change). Vite alias `@connorhoehn/realtime-modules/client/video` → `@connorhoehn/lvs-react` when flag = `lvs-react`.
   - The acceptance test set: all 29 specs from `e2e/tests/{calls,hangout}/` must pass with `VITE_VIDEO_PROVIDER=lvs-react`.
+  - Tilt rsync note: lvs-react ships as part of the SFU repo, so the existing Tilt rsync that mirrors `live-video-streaming/` already covers it.
 - **Done when**: Handoff filed.
 
 ### A-2.4 — CHANGELOG entry on this repo
-- **Ship**: `packages/lvs-react/CHANGELOG.md` `0.1.0` entry; root `ROADMAP.md` updated to reflect Phase H1.5 (lvs-react ships).
+- **Ship**: `packages/lvs-react/CHANGELOG.md` `0.1.0` entry dated; root `ROADMAP.md` updated to reflect Phase H1.5 (lvs-react ships).
 - **Done when**: Committed.
 
-**Wave 2 gate to Wave 3**: npm publish success + handoff acknowledged by websocket-gateway agent.
+**Wave 2 gate to Wave 3**: Handoff filed + WSG agent acknowledges + lvs-react boot-check / compat test green.
 
 ---
 
@@ -305,7 +306,7 @@ Must pass at the end of every wave. Sourced from `../websocket-gateway/e2e/tests
 | Cancelled after | Recovery story | Worst remaining state |
 |---|---|---|
 | Wave 1 | `git rm -r packages/lvs-react/` | Clean. |
-| Wave 2 | `npm deprecate @connorhoehn/lvs-react@0.1.0`. No consumer adopted. | Package published forever; harmless. |
+| Wave 2 | No publish happened (local file: pin). Delete the dir. No consumer. | Clean. |
 | Wave 3.1-3.3 | WSG env-var flip `VITE_VIDEO_PROVIDER=realtime-modules` | Slight bundle bloat until cleanup; functional. |
 | Wave 3.4 (one-way) | Re-publish `realtime-modules@v0.11.2` from git history. WSG re-pins. | Multi-hour outage if discovered in prod; ~30min if caught in soak. |
 | Wave 4 | Revert LVS commit. Existing routes intact. | Clean. Gateway never adopted new endpoints. |
@@ -327,8 +328,8 @@ Must pass at the end of every wave. Sourced from `../websocket-gateway/e2e/tests
 
 ## Pinning + publishing decisions
 
-- **Publish to npm.** Not SHA-pin. Tag-pin regressions broke the team twice; SHA pins still break under Tilt rsync.
-- **Tilt rsync remains available for fast iteration** via `file:../live-video-streaming/packages/lvs-react` overrides in `frontend/package.json` (per existing pattern).
+- **`file:` pin pattern, no npm.** Operator decision 2026-06-01: this project is local-only; nothing publishes to npm. lvs-react ships from the SFU repo and is consumed via `"@connorhoehn/lvs-react": "file:../live-video-streaming/packages/lvs-react"` (matches the historical `web-broadcast-shim` shape WSG already knows).
+- **Tilt rsync covers cross-repo sync** — when WSG's Tilt mounts `live-video-streaming/` for the SFU image build, the same rsync makes `packages/lvs-react/` available to the gateway's frontend `node_modules` resolver.
 - **Drop-in compatibility is the load-bearing design constraint** of Wave 1. Every prop-name change, every return-field rename happens in Wave 6 — never in Track A.
 
 ## References

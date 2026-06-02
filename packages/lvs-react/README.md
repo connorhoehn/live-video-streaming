@@ -28,6 +28,27 @@ import { useLVSHangout, LVSProvider, decodeArn } from '@connorhoehn/realtime-mod
 import { useLVSHangout, LVSProvider, decodeArn } from '@connorhoehn/lvs-react';
 ```
 
+## Install (local file: pin, no npm)
+
+This project is **local-only** — nothing publishes to npm. Consumers pin via `file:` paths,
+matching the historical `web-broadcast-shim` pattern WSG already uses.
+
+```jsonc
+// frontend/package.json (sibling repo, e.g. websocket-gateway/frontend)
+{
+  "dependencies": {
+    "@connorhoehn/lvs-react": "file:../live-video-streaming/packages/lvs-react"
+  }
+}
+```
+
+Then `npm install` from the sibling repo wires `node_modules/@connorhoehn/lvs-react/` to the
+SFU repo's source. Tilt's existing rsync of `live-video-streaming/` to sibling workspaces keeps it
+fresh across edits — no rebuild step.
+
+The lvs-react package depends on `@connorhoehn/lvs-client` via a workspace-local `file:../lvs-client`
+pin, so a single sibling-repo install resolves the whole chain.
+
 ## Status — v0.1.0
 
 - `LVSProvider`, `useLVSContext`, `useSafeLVSContext` — full parity.
