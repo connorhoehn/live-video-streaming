@@ -337,6 +337,14 @@ export class LvsClient extends TypedEmitter {
     d.on('participant.left', (msg) => this._handleParticipantLeft(msg));
     d.on('recording.state.changed', (msg) => this.emit('recordingStateChanged', msg));
     d.on('audio.level', (msg) => this._handleAudioLevel(msg));
+    // Forward generic `message` events for any frame type the discovery
+    // WS didn't promote to a named verb. Wave 6 of the lvs-react
+    // migration relies on this for `member.owner.changed` propagation
+    // (see useLVSHangout's `client.on('message', ...)` listener) and
+    // it's the canonical forward-compat path for any new server-emitted
+    // stage-WS frame types: clients can opt in to handle them without a
+    // lvs-client version bump.
+    d.on('message', (msg) => this.emit('message', msg));
     d.on('error', (err) => this._emitError(err));
   }
 

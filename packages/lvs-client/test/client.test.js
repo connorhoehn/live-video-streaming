@@ -214,6 +214,64 @@ test('LvsClient.recordingStateChanged fires from WS', async () => {
   await client.leave();
 });
 
+test('LvsClient forwards generic stage-WS messages via `message` event (Wave 6 contract)', async () => {
+  const { client } = buildClient();
+  await client.connect();
+  const messages = [];
+  client.on('message', (m) => messages.push(m));
+  const ws = FakeWebSocket.instances[0];
+  // member.owner.changed isn't a named verb in StageDiscovery; it should
+  // surface via the generic `message` event so useLVSHangout's Wave 6
+  // listener can pick it up without an SDK version bump.
+  ws._deliver({
+    type: 'member.owner.changed',
+    memberId: 'mid-alice',
+    userId: 'alice',
+    ownerClientId: 'tab-A',
+    participantId: 'alice',
+  });
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].type, 'member.owner.changed');
+  assert.equal(messages[0].memberId, 'mid-alice');
+  await client.leave();
+});
+
+test('LvsClient.memberId + userId read JWT mid/sub claims (Wave 6 contract)', async () => {
+  FakeRTCPeerConnection.reset();
+  FakeWebSocket.reset();
+  const token = makeTestJwt({
+    participantId: 'alice-tab1',
+    mid: 'b6c1f0ec-6f0a-5f3a-a9e5-1e2d3c4b5a69',
+    sub: 'cognito-sub-alice',
+    arn: 'arn:c1',
+    role: 'publisher',
+  });
+  const client = new LvsClient({
+    endpoint: 'https://lvs.example',
+    token,
+    RTCPeerConnectionImpl: FakeRTCPeerConnection,
+    WebSocketImpl: FakeWebSocket,
+    fetchImpl: () => { throw new Error('not used'); },
+  });
+  assert.equal(client.memberId, 'b6c1f0ec-6f0a-5f3a-a9e5-1e2d3c4b5a69');
+  assert.equal(client.userId, 'cognito-sub-alice');
+});
+
+test('LvsClient.memberId + userId are null on legacy tokens (Wave 6 back-compat)', async () => {
+  FakeRTCPeerConnection.reset();
+  FakeWebSocket.reset();
+  const token = makeTestJwt({ participantId: 'legacy-tab', arn: 'arn:c1', role: 'subscriber' });
+  const client = new LvsClient({
+    endpoint: 'https://lvs.example',
+    token,
+    RTCPeerConnectionImpl: FakeRTCPeerConnection,
+    WebSocketImpl: FakeWebSocket,
+    fetchImpl: () => { throw new Error('not used'); },
+  });
+  assert.equal(client.memberId, null);
+  assert.equal(client.userId, null);
+});
+
 test('LvsClient.leave() tears down publishers, subscribers, discovery', async () => {
   const { client } = buildClient();
   await client.connect();
