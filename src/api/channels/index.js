@@ -150,6 +150,26 @@ function makeWhipHandler(deps) {
       // pass memberId, legacy clients pass participantId. The two never
       // need to coexist on the same request — first non-empty wins.
       const participantId = req.query.memberId || req.query.participantId || `whip-${Date.now()}`;
+      // hub#1249 admission-gate: reject the WHIP at entry if the
+      // (arn, participantId) is denylisted. Without this gate, the
+      // transport gets created and the watcher closes it ~1 RTT later —
+      // wasted handshake. Reject upfront is cleaner.
+      if (deps.denyList && deps.denyList.connected) {
+        try {
+          const denied = await deps.denyList.isDenied(arn, participantId);
+          if (denied) {
+            req.log.warn({ arn, participantId }, 'WHIP rejected — participant denylisted');
+            return res.status(403).json({
+              error: 'participant denylisted',
+              participantId,
+              reason: 'denylist',
+            });
+          }
+        } catch (err) {
+          // Fail-open: don't block legitimate publishes if Redis blips
+          req.log.warn({ err: err.message }, 'denylist check failed (fail-open)');
+        }
+      }
       const room = deps.roomManager.getRoom(arn) || await deps.roomManager.createRoom({ roomId: arn });
       // W7 — register the WHIP publisher through roomManager.joinRoom() rather
       // than poking room.participants directly. The bare Map.set bypassed

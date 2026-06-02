@@ -241,6 +241,38 @@ module.exports = (deps) => {
       (req.query && typeof req.query.excludeMemberId === 'string' && req.query.excludeMemberId.trim())
       || (req.query && typeof req.query.excludeParticipantId === 'string' && req.query.excludeParticipantId.trim())
       || null;
+
+    // hub#1249 admission-gate: reject the WHEP at entry if the requester's
+    // OWN identity (JWT mid/participantId claim, or the explicit
+    // excludeParticipantId hint) is on the denylist. Without this gate,
+    // a revoked subscriber still gets a working transport and the
+    // watcher closes it ~1 RTT later — wasted handshake.
+    //
+    // Note: we don't gate on `targetParticipantId` being denylisted —
+    // that's the PUBLISHER being denied, which means there will be no
+    // producers to consume; the request can complete cleanly with an
+    // empty answer SDP. Subscribers querying a denied publisher learn
+    // via the 0-producer answer rather than 403.
+    const requesterIdentity =
+      (req.token && (req.token.mid || req.token.participantId))
+      || excludeParticipantId
+      || null;
+    if (requesterIdentity && deps.denyList && deps.denyList.connected) {
+      try {
+        const denied = await deps.denyList.isDenied(arn, requesterIdentity);
+        if (denied) {
+          req.log.warn({ arn, requesterIdentity }, 'WHEP rejected — requester denylisted');
+          return res.status(403).json({
+            error: 'requester denylisted',
+            participantId: requesterIdentity,
+            reason: 'denylist',
+          });
+        }
+      } catch (err) {
+        req.log.warn({ err: err.message }, 'denylist check failed (fail-open)');
+      }
+    }
+
     const tInfo = await deps.transportManager.createConsumerTransport({
       roomId: arn, participantId
     });
