@@ -42,19 +42,15 @@ function metrics() {
 function sign({ arn, role, userId, participantId, ttlSeconds = 3600 }) {
   if (!arn) throw new Error('arn required');
   if (role !== 'publisher' && role !== 'subscriber') throw new Error('invalid role');
-  // Local-dev escape hatch (hub#1287): when LVS_ISSUE_ADMIN_TOKEN=true and
-  // ADMIN_TOKEN is configured, return the admin token as the participant
-  // token. The JWT RS256 path uses an ephemeral keypair (src/auth/keys.js
-  // generateEphemeral) that rotates on every pod restart, invalidating
-  // every previously-issued token. In local dev this means a single SFU
-  // pod cycle bricks the gateway's hangout flow until the user reloads.
-  // Pairing this with `verifyAny`'s ADMIN_TOKEN wildcard accept makes the
-  // stage-ws + WHEP auth survive SFU restarts. Off by default; flip
-  // explicitly via env so prod never accidentally hands out admin
-  // credentials.
-  if (process.env.LVS_ISSUE_ADMIN_TOKEN === 'true' && process.env.ADMIN_TOKEN) {
-    return process.env.ADMIN_TOKEN;
-  }
+  // NOTE: an earlier LVS_ISSUE_ADMIN_TOKEN escape hatch lived here —
+  // returning the literal ADMIN_TOKEN as the participant token. That
+  // broke lvs-react v0.3.0 which depends on `decodeArn(stageToken)` to
+  // pull the arn out of the JWT payload. The admin token isn't a JWT,
+  // so `decodeArn("admin") === null` and `useLVSHangout` short-circuits
+  // before the connect effect runs (no `[lvs]` logs, no fetched ICE,
+  // spinner stuck on "Connecting…"). Always mint a proper JWT here;
+  // the `verifyAny` wildcard-accept path in src/auth/bearerAuth.js
+  // stays in place for admin-RPC use cases that don't hit lvs-react.
   const k = activeKey();
 
   // Derive memberId when userId is known. Falls back to caller-supplied
