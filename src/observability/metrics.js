@@ -592,6 +592,77 @@ function setFanoutCounts(arn, expected, actual) {
   } catch (_) { /* defensive */ }
 }
 
+// compose-grid (post-processing) metrics. The on-demand POST
+// /:arn/recordings/:recordingId/compose endpoint runs an async ffmpeg
+// xstack job; these series let the dashboard show queue saturation,
+// outcome breakdown, and per-input throughput.
+const composeTotal = new promClient.Counter({
+  name: 'lvs_compose_total',
+  help: 'Compose-grid jobs that reached a terminal state, by outcome',
+  labelNames: ['node_id', 'outcome'], // ok|failed|skipped|degraded
+  registers: [register],
+});
+const composeDuration = new promClient.Histogram({
+  name: 'lvs_compose_duration_seconds',
+  help: 'Compose-grid wall-clock duration (s), labelled by input count',
+  labelNames: ['node_id', 'n_inputs'],
+  buckets: [1, 5, 15, 30, 60, 120, 300, 600],
+  registers: [register],
+});
+const composeInputsTotal = new promClient.Counter({
+  name: 'lvs_compose_inputs_total',
+  help: 'Compose-grid input legs by triage result',
+  labelNames: ['node_id', 'result'], // kept|skipped|repaired
+  registers: [register],
+});
+const composeActive = new promClient.Gauge({
+  name: 'lvs_compose_active',
+  help: 'Compose-grid jobs currently running on this node',
+  labelNames: ['node_id'],
+  registers: [register],
+});
+const composeQueueDepth = new promClient.Gauge({
+  name: 'lvs_compose_queue_depth',
+  help: 'Compose-grid concurrency budget currently in-use (per-pod semaphore)',
+  labelNames: ['node_id'],
+  registers: [register],
+});
+const composeQueueFullTotal = new promClient.Counter({
+  name: 'lvs_compose_queue_full_total',
+  help: 'Compose-grid POSTs rejected because the per-pod semaphore was full',
+  labelNames: ['node_id'],
+  registers: [register],
+});
+
+const _COMPOSE_OUTCOMES = new Set(['ok', 'failed', 'skipped', 'degraded']);
+function incComposeTotal(outcome) {
+  const o = _COMPOSE_OUTCOMES.has(outcome) ? outcome : 'failed';
+  try { composeTotal.labels(nodeLabel(), o).inc(); } catch (_) {}
+}
+function observeComposeDuration(nInputs, durationSec) {
+  if (typeof durationSec !== 'number' || !isFinite(durationSec) || durationSec < 0) return;
+  // Clamp the n_inputs label to a small bounded set so the cardinality
+  // can't blow up — anything >16 buckets as '16+'.
+  const n = Number.isFinite(nInputs) && nInputs >= 1
+    ? (nInputs >= 16 ? '16+' : String(Math.floor(nInputs)))
+    : 'unknown';
+  try { composeDuration.labels(nodeLabel(), n).observe(durationSec); } catch (_) {}
+}
+const _COMPOSE_INPUT_RESULTS = new Set(['kept', 'skipped', 'repaired']);
+function incComposeInputs(result, n = 1) {
+  const r = _COMPOSE_INPUT_RESULTS.has(result) ? result : 'skipped';
+  try { composeInputsTotal.labels(nodeLabel(), r).inc(n); } catch (_) {}
+}
+function setComposeActive(n) {
+  try { composeActive.labels(nodeLabel()).set(Number(n) || 0); } catch (_) {}
+}
+function setComposeQueueDepth(n) {
+  try { composeQueueDepth.labels(nodeLabel()).set(Number(n) || 0); } catch (_) {}
+}
+function incComposeQueueFull() {
+  try { composeQueueFullTotal.labels(nodeLabel()).inc(); } catch (_) {}
+}
+
 // hub#1255 — recording finalize observer. outcome distinguishes a clean
 // `recording stopped` return from any throw inside stopRecording (caught
 // at the call-site so we still record the tail latency). Bucket layout
@@ -700,6 +771,13 @@ module.exports = {
   arnHash,
   // hub#1255 — recording finalize SLI
   observeRecordingFinalize,
+  // compose-grid (on-demand post-processing)
+  incComposeTotal,
+  observeComposeDuration,
+  incComposeInputs,
+  setComposeActive,
+  setComposeQueueDepth,
+  incComposeQueueFull,
   // hub#1356 — HLS segment-roll SLI
   setHlsSecondsSinceRoll,
   incHlsSegmentWatchdog,

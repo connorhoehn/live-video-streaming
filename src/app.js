@@ -630,6 +630,16 @@ class Application {
       });
       this.dependencies.recordingManager.startTickLoop(3000);
 
+      // Startup sweep: drop any composed.mp4.tmp-* files left behind by
+      // a pod crash mid-compose. Idempotent + best-effort — failures
+      // log but never block boot.
+      try {
+        const r = this.dependencies.recordingManager.sweepOrphanComposeTmp();
+        if (r && r.swept > 0) log.info({ swept: r.swept }, 'orphan compose-tmp files removed at boot');
+      } catch (err) {
+        log.warn({ err: err && err.message }, 'compose-tmp sweep failed at boot (ignoring)');
+      }
+
       // Drain function: rebuild the storage backend from the per-recording
       // channel config and re-issue the putFile. Recording config may have
       // mutated since the original attempt; we accept that — the s3Key is

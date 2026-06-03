@@ -3,8 +3,16 @@
 // without server-side changes.
 
 export class ApiError extends Error {
-  constructor(public msg: string, public status: number, public path: string) {
+  /**
+   * Parsed response body when the server returned application/json (e.g.
+   * 409 from /compose returns `{ composeJobId, status }` so the caller can
+   * recover the in-flight job instead of re-POSTing). Falls back to the
+   * raw text snippet otherwise. `null` for network failures.
+   */
+  public body?: unknown;
+  constructor(public msg: string, public status: number, public path: string, body?: unknown) {
     super(`${msg} @ ${path} (${status})`);
+    this.body = body;
   }
 }
 
@@ -41,7 +49,17 @@ async function call<T = unknown>(path: string, opts: CallOpts = {}, auth?: strin
   }
   if (!r.ok) {
     const text = await r.text().catch(() => '');
-    throw new ApiError(`${r.status} ${r.statusText}`.trim() + (text ? ` — ${text.slice(0, 200)}` : ''), r.status, path);
+    let parsed: unknown = undefined;
+    const ct = r.headers.get('content-type') || '';
+    if (ct.includes('application/json') && text) {
+      try { parsed = JSON.parse(text); } catch { /* fall through to text */ }
+    }
+    throw new ApiError(
+      `${r.status} ${r.statusText}`.trim() + (text ? ` — ${text.slice(0, 200)}` : ''),
+      r.status,
+      path,
+      parsed ?? (text || undefined),
+    );
   }
   if (r.status === 204) return null as T;
   const ct = r.headers.get('content-type') || '';
@@ -118,6 +136,44 @@ export interface RecordingSegment {
   url: string;
   size?: number;
 }
+export interface ComposedSegment {
+  key?: string;
+  url?: string;
+  size?: number;
+  legCount?: number;
+  composedAt?: string;
+}
+/**
+ * Final compose job status — matches GET
+ * `/api/channels/:arn/recordings/:recordingId/compose/:composeJobId`.
+ * `queued` / `running` are polling states; `ok` / `failed` are terminal.
+ */
+export interface ComposeJobStatus {
+  composeJobId: string;
+  status: 'queued' | 'running' | 'ok' | 'failed';
+  progressPct?: number | null;
+  composedSegment?: ComposedSegment;
+  error?: string;
+  stderrTail?: string;
+  report?: {
+    inputs: Array<{ legId: string; kept: boolean; reason?: string }>;
+    gridCols?: number;
+    gridRows?: number;
+    ffmpegExitCode?: number;
+    wallMs?: number;
+    outputBytes?: number;
+    outputProbedDurationMs?: number;
+    repairedLegIds?: string[];
+  };
+}
+/** Body returned by POST /compose (202). When a job is already in flight
+ *  for this (arn, recordingId) the server returns the existing jobId, so
+ *  duplicate clicks dedupe. */
+export interface ComposeJobAccepted {
+  composeJobId: string;
+  status: 'queued' | 'running';
+  pollUrl?: string;
+}
 export interface Recording {
   id?: string;
   recordingId?: string;
@@ -131,6 +187,24 @@ export interface Recording {
   path?: string;
   location?: string;
   segments?: RecordingSegment[];
+  /** Per-peer leg files (R2 multi-leg flow). */
+  tracks?: RecordingTrack[];
+  /** Grid composite — present only when N>=2 legs were composed. */
+  composedSegment?: ComposedSegment;
+  /** Latest compose stage outcome (server-side hint). */
+  composeStatus?: 'queued' | 'running' | 'ok' | 'failed';
+}
+
+export interface RecordingTrack {
+  legId?: string;
+  participantId?: string;
+  file?: string;
+  key?: string;
+  url?: string;
+  sizeBytes?: number;
+  size?: number;
+  kind?: string;
+  durationMs?: number;
 }
 
 export interface NodeInfo {
@@ -227,6 +301,19 @@ export const api = {
   listProducers:  ()             => call<Producer[]>('/api/producers'),
   listTaps:       (arn: string)  => call<Tap[]>(`/api/channels/${encodeURIComponent(arn)}/taps`),
   listRecordings: (arn: string)  => call<Recording[]>(`/api/channels/${encodeURIComponent(arn)}/recordings`),
+  // POST /compose — returns 202 with the new (or existing in-flight) job.
+  // Callers poll `getComposeJob` on the returned jobId until status is
+  // 'ok' or 'failed'. Optional body lets the caller force a recompose
+  // or filter which leg IDs go into the grid.
+  composeRecording: (arn: string, recordingId: string, body?: { force?: boolean; include?: string[]; minLegDurationMs?: number }) =>
+    call<ComposeJobAccepted>(
+      `/api/channels/${encodeURIComponent(arn)}/recordings/${encodeURIComponent(recordingId)}/compose`,
+      { method: 'POST', body: body ?? {} },
+    ),
+  getComposeJob: (arn: string, recordingId: string, composeJobId: string) =>
+    call<ComposeJobStatus>(
+      `/api/channels/${encodeURIComponent(arn)}/recordings/${encodeURIComponent(recordingId)}/compose/${encodeURIComponent(composeJobId)}`,
+    ),
   listNodes:      ()             => call<NodeInfo[]>('/api/nodes'),
   probeNode:      (nodeId: string) => call<{ port: number; source: string }>(`/api/nodes/probe?nodeId=${encodeURIComponent(nodeId)}`),
   registerSfu:    (nodeId: string, port: number) => call<unknown>('/api/register-sfu', {

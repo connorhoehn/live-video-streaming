@@ -149,8 +149,134 @@ async function probeAll(filePaths, opts = {}) {
   return { grade: 'unknown', results, probedDurationMs };
 }
 
+/**
+ * Compose-grid extension: detailed per-file probe used by
+ * RecordingManager.selectComposeInputs(). Unlike probeRecordingIntegrity
+ * (which returns a binary ok/fail), this surfaces stream-level metadata
+ * the compose-grid path needs to decide:
+ *   - hasVideo / hasAudio — so an audio-only / video-only leg can be
+ *     synthesized into the grid with anullsrc / color=black.
+ *   - codecVideo / codecAudio — so the caller can log mismatches when
+ *     ffmpeg later fails to mux them.
+ *   - durationMs — same as probedDurationMs above; renamed for symmetry
+ *     with the rest of the compose-grid plumbing.
+ *
+ * Resolves (never rejects). On any spawn / parse failure:
+ *   { ok: false, durationMs: undefined, hasVideo: false, hasAudio: false,
+ *     codecVideo: null, codecAudio: null, error: '<reason>' }
+ *
+ * Uses `ffprobe -print_format json -show_streams -show_format` so we get
+ * stream codecs + format-level duration in one shot.
+ */
+function probeMp4({ file, timeoutMs = DEFAULT_TIMEOUT_MS }) {
+  return new Promise((resolve) => {
+    if (!file) {
+      resolve({
+        ok: false, durationMs: undefined,
+        hasVideo: false, hasAudio: false,
+        codecVideo: null, codecAudio: null,
+        error: 'no file path',
+      });
+      return;
+    }
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let settled = false;
+    let proc;
+    try {
+      proc = spawn('ffprobe', [
+        '-v', 'error',
+        '-print_format', 'json',
+        '-show_streams',
+        '-show_format',
+        '-i', file,
+      ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      resolve({
+        ok: false, durationMs: undefined,
+        hasVideo: false, hasAudio: false,
+        codecVideo: null, codecAudio: null,
+        error: `spawn: ${err.message}`,
+      });
+      return;
+    }
+
+    const finalize = ({ exitCode, timedOut = false, spawnError }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(killTimer);
+      if (timedOut) {
+        resolve({
+          ok: false, durationMs: undefined,
+          hasVideo: false, hasAudio: false,
+          codecVideo: null, codecAudio: null,
+          error: 'probe timeout',
+        });
+        return;
+      }
+      if (spawnError) {
+        resolve({
+          ok: false, durationMs: undefined,
+          hasVideo: false, hasAudio: false,
+          codecVideo: null, codecAudio: null,
+          error: `spawn: ${spawnError}`,
+        });
+        return;
+      }
+      if (exitCode !== 0) {
+        resolve({
+          ok: false, durationMs: undefined,
+          hasVideo: false, hasAudio: false,
+          codecVideo: null, codecAudio: null,
+          error: `ffprobe exit=${exitCode}: ${(stderrBuf || '').trim().slice(-200)}`,
+        });
+        return;
+      }
+      let parsed;
+      try { parsed = JSON.parse(stdoutBuf); }
+      catch (err) {
+        resolve({
+          ok: false, durationMs: undefined,
+          hasVideo: false, hasAudio: false,
+          codecVideo: null, codecAudio: null,
+          error: `parse: ${err.message}`,
+        });
+        return;
+      }
+      const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+      const v = streams.find((s) => s.codec_type === 'video');
+      const a = streams.find((s) => s.codec_type === 'audio');
+      const formatDuration = parsed.format && parsed.format.duration;
+      const durationSec = parseFloat(formatDuration);
+      const durationMs = Number.isFinite(durationSec) && durationSec >= 0
+        ? Math.round(durationSec * 1000)
+        : undefined;
+      resolve({
+        ok: true,
+        durationMs,
+        hasVideo: !!v,
+        hasAudio: !!a,
+        codecVideo: v ? (v.codec_name || null) : null,
+        codecAudio: a ? (a.codec_name || null) : null,
+        error: null,
+      });
+    };
+
+    const killTimer = setTimeout(() => {
+      try { proc.kill('SIGKILL'); } catch (_) {}
+      finalize({ exitCode: -1, timedOut: true });
+    }, timeoutMs);
+
+    if (proc.stdout) proc.stdout.on('data', (d) => { stdoutBuf += d.toString(); });
+    if (proc.stderr) proc.stderr.on('data', (d) => { stderrBuf += d.toString(); });
+    proc.on('error', (err) => finalize({ exitCode: -1, spawnError: err.message }));
+    proc.on('exit', (exitCode) => finalize({ exitCode: typeof exitCode === 'number' ? exitCode : -1 }));
+  });
+}
+
 module.exports = {
   probeRecordingIntegrity,
   probeAll,
+  probeMp4,
   DEFAULT_TIMEOUT_MS,
 };

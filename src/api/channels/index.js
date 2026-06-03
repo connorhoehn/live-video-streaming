@@ -616,6 +616,11 @@ module.exports = (deps) => {
     // wrong pod (segments live on the recording pod's local FS / PVC).
     /^\/[^\/]+\/dvr\/playlist\.m3u8$/,   // GET DVR HLS playlist
     /^\/[^\/]+\/dvr\/segments\/[^\/]+$/, // GET DVR segment by index
+    // compose-grid (on-demand): the leg files live on the pod that
+    // wrote the recording; route both POST and GET to that pod so the
+    // job's local FS reads succeed.
+    /^\/[^\/]+\/recordings\/[^\/]+\/compose$/,
+    /^\/[^\/]+\/recordings\/[^\/]+\/compose\/[^\/]+$/,
   ];
   r.use(async (req, res, next) => {
     try {
@@ -1184,6 +1189,184 @@ module.exports = (deps) => {
       const items = await recordingManager.listRecordings(arn);
       res.json(items);
     } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // POST /:arn/recordings/:recordingId/compose
+  // GET  /:arn/recordings/:recordingId/compose/:composeJobId
+  //
+  // Assemble a Google-Meet-style grid mp4 from the recording's per-peer
+  // leg files (peer_leg-NNN.mp4). The POST returns 202 with a jobId and
+  // pollUrl; the GET returns the job's current status / progressPct /
+  // terminal result. The job runs in-process under a Redis lock keyed
+  // on (arn, recordingId) so two pods can never race on the same
+  // recording. The compose job is robust against empty / truncated /
+  // mismatched legs — selectComposeInputs triages, the repair pass
+  // attempts ffmpeg -c copy re-mux on probe-failed legs, and a 0.9x
+  // duration check downgrades the terminal status to 'degraded'.
+  //
+  // Auth: Bearer streamKey for the channel, or admin token.
+  // Multi-pod: routed via OWNED_PATTERNS to the pod that wrote the
+  // recording; if a stale pointer sends us a recording from another
+  // pod, we 409 with `recordedNodeId` so the caller can re-route.
+  function _composeBuildCandidates(rec, segDir) {
+    const candidates = [];
+    for (const t of (rec.tracks || [])) {
+      const fnMatch = (t.file || t.url || t.key || '').match(/(?:peer_leg-\d+|recording_\d+)\.mp4$/);
+      if (!fnMatch) continue;
+      candidates.push({
+        file: path.join(segDir, fnMatch[0]),
+        legId: t.legId || null,
+        participantId: t.participantId || null,
+        integrity: t.integrity || null,
+      });
+    }
+    for (const s of (rec.segments || [])) {
+      const fnMatch = (s.url || s.key || '').match(/recording_\d+\.mp4$/);
+      if (!fnMatch) continue;
+      candidates.push({ file: path.join(segDir, fnMatch[0]), legId: null, participantId: null });
+    }
+    return candidates;
+  }
+
+  r.post('/:arn/recordings/:recordingId/compose',
+    express.json({ limit: '8kb' }),
+    async (req, res) => {
+      if (!req.log) req.log = log;
+      try {
+        const arn = decodeURIComponent(req.params.arn);
+        const recordingId = req.params.recordingId;
+        req.log = req.log.child({ arn, recordingId });
+
+        if (!(req.headers.authorization || '').match(/^Bearer\s+/)) {
+          return res.status(401).json({ error: 'missing bearer token' });
+        }
+        const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
+        if (!ch) return res.status(403).json({ error: 'invalid credentials' });
+
+        if (!recordingManager) {
+          return res.status(503).json({ error: 'recording manager not available' });
+        }
+        const redis = channelStore && channelStore.redis;
+        if (!redis || redis.connected === false) {
+          return res.status(503).json({ error: 'redis not available' });
+        }
+
+        const all = await recordingManager.listRecordings(arn);
+        const rec = (all || []).find((rr) => rr.recordingId === recordingId);
+        if (!rec) return res.status(404).json({ error: 'recording not found' });
+
+        // 409 — still in progress (endedAt missing) unless override.
+        const allowInProgress = req.query && (req.query['allow-in-progress'] === '1' || req.query.allowInProgress === '1');
+        if (!rec.endedAt && !allowInProgress) {
+          return res.status(409).json({ error: 'recording still in progress', recordingId });
+        }
+
+        // 409 — recording's nodeId doesn't match this pod. The OWNED_PATTERNS
+        // middleware should have already 307'd; this is the defensive belt.
+        const myNodeId = nodeId || process.env.NODE_ID || null;
+        if (rec.nodeId && myNodeId && rec.nodeId !== myNodeId) {
+          return res.status(409).json({ error: 'recording files not on this pod', recordedNodeId: rec.nodeId });
+        }
+
+        const dir = recordingDir || recordingManager.outputDir;
+        if (!dir) return res.status(503).json({ error: 'recording-dir not configured' });
+        const arnSafe = arn.replace(/[^a-zA-Z0-9._-]/g, '_');
+        const segDir = path.join(dir, arnSafe, recordingId);
+
+        const body = (req.body && typeof req.body === 'object') ? req.body : {};
+        const force = !!body.force;
+        const minLegDurationMs = (typeof body.minLegDurationMs === 'number' && body.minLegDurationMs >= 0)
+          ? body.minLegDurationMs : 500;
+
+        let candidates = _composeBuildCandidates(rec, segDir);
+        if (Array.isArray(body.include) && body.include.length > 0) {
+          const wanted = new Set(body.include);
+          candidates = candidates.filter((c) => wanted.has(c.legId));
+        }
+
+        if (candidates.length === 0) {
+          return res.status(400).json({ error: 'no source legs resolvable for this recording' });
+        }
+
+        // Build the per-recording backend from the recording's destination /
+        // _storage snapshot so the composed upload lands in the same bucket.
+        let backend = null;
+        try {
+          const cfg = (ch.recordingConfiguration || {});
+          const { createBackend } = require('../../storage');
+          backend = createBackend({
+            destination: rec.destination || cfg.destination || 'local',
+            outputDir: dir,
+            s3: cfg.s3, gcs: cfg.gcs, azure: cfg.azure,
+          });
+        } catch (err) {
+          req.log.warn({ err: err.message }, 'compose backend init failed — using file:// URLs');
+        }
+
+        let kicked;
+        try {
+          kicked = await recordingManager.enqueueComposeJob({
+            arn, recordingId, segDir, candidates, force, minLegDurationMs, backend,
+          });
+        } catch (err) {
+          if (err.code === 'ComposeQueueFull') {
+            return res.status(503).json({ error: 'compose queue full', queueDepth: err.queueDepth });
+          }
+          req.log.warn({ err: err.message }, 'compose enqueue failed');
+          return res.status(500).json({ error: err.message });
+        }
+
+        const pollUrl = `/api/channels/${encodeURIComponent(arn)}/recordings/${encodeURIComponent(recordingId)}/compose/${kicked.composeJobId}`;
+        req.log.info({ jobId: kicked.composeJobId, status: kicked.status, dedup: kicked.dedup }, 'compose accepted');
+        return res.status(202).json({
+          composeJobId: kicked.composeJobId,
+          status: kicked.status,
+          pollUrl,
+        });
+      } catch (e) {
+        if (req.log) req.log.error({ err: e.message }, 'compose POST crashed');
+        res.status(500).json({ error: e.message });
+      }
+    }
+  );
+
+  r.get('/:arn/recordings/:recordingId/compose/:composeJobId', async (req, res) => {
+    if (!req.log) req.log = log;
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      const recordingId = req.params.recordingId;
+      const composeJobId = req.params.composeJobId;
+      req.log = req.log.child({ arn, recordingId, composeJobId });
+
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) {
+        return res.status(401).json({ error: 'missing bearer token' });
+      }
+      const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
+      if (!ch) return res.status(403).json({ error: 'invalid credentials' });
+
+      if (!recordingManager) {
+        return res.status(503).json({ error: 'recording manager not available' });
+      }
+
+      const job = await recordingManager.getComposeJob(composeJobId);
+      if (!job) return res.status(404).json({ error: 'compose job not found' });
+      if (job.arn && job.arn !== arn) {
+        return res.status(404).json({ error: 'compose job not found' });
+      }
+      const payload = {
+        composeJobId,
+        status: job.status,
+        progressPct: job.status === 'running' ? (job.progressPct || 0) : null,
+      };
+      if (job.composedSegment) payload.composedSegment = job.composedSegment;
+      if (job.error) payload.error = job.error;
+      if (job.stderrTail) payload.stderrTail = job.stderrTail;
+      if (job.report) payload.report = job.report;
+      return res.status(200).json(payload);
+    } catch (e) {
+      if (req.log) req.log.error({ err: e.message }, 'compose GET crashed');
+      res.status(500).json({ error: e.message });
+    }
   });
 
   // GET /:arn/recording — live recording state for the channel.

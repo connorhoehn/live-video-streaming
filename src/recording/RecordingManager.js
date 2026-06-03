@@ -358,6 +358,45 @@ class RecordingManager {
     // makes the inline startRecording call NO_PRODUCERS.
     this._wantedChannels = new Set();
     try { fs.mkdirSync(this.outputDir, { recursive: true }); } catch (_) {}
+
+    // compose-grid (on-demand post-processing) — per-pod concurrency
+    // budget. ffmpeg xstack is CPU-bound (per-input scale + libx264) so
+    // letting an arbitrary number of jobs run in parallel would starve
+    // the live recording paths. Default 2; tunable via env.
+    const composeCap = parseInt(process.env.LVS_COMPOSE_MAX_CONCURRENCY, 10);
+    this._composeSemaphore = {
+      capacity: Number.isFinite(composeCap) && composeCap > 0 ? composeCap : 2,
+      inUse: 0,
+    };
+    // jobId -> { arn, recordingId, status, progressPct, ... } — kept in
+    // Redis as the durable record; this Map is a per-pod cache used by
+    // the spawn callback (stderr progress updates) so we don't read-
+    // modify-write every line.
+    this._composeJobs = new Map();
+  }
+
+  // compose-grid: try to grab a semaphore slot. Returns true on success.
+  // Caller MUST call _composeSemaphoreRelease() on the same pod.
+  _composeSemaphoreAcquire() {
+    if (this._composeSemaphore.inUse >= this._composeSemaphore.capacity) return false;
+    this._composeSemaphore.inUse += 1;
+    try {
+      const m = require('../observability/metrics');
+      m.setComposeQueueDepth(this._composeSemaphore.inUse);
+      m.setComposeActive(this._composeSemaphore.inUse);
+    } catch (_) {}
+    return true;
+  }
+  _composeSemaphoreRelease() {
+    if (this._composeSemaphore.inUse > 0) this._composeSemaphore.inUse -= 1;
+    try {
+      const m = require('../observability/metrics');
+      m.setComposeQueueDepth(this._composeSemaphore.inUse);
+      m.setComposeActive(this._composeSemaphore.inUse);
+    } catch (_) {}
+  }
+  composeSemaphoreDepth() {
+    return { inUse: this._composeSemaphore.inUse, capacity: this._composeSemaphore.capacity };
   }
 
   /**
@@ -2070,6 +2109,802 @@ class RecordingManager {
       try { this.roomManager.off('producerAdded', onAdded); } catch (_) {}
       try { this.roomManager.off('producerRemoved', onRemoved); } catch (_) {}
     };
+  }
+
+  // ───────────────────────────── compose-grid (on-demand) ─────────────────────
+  //
+  // Asynchronously composes a recording's per-peer leg files
+  // (peer_leg-NNN.mp4) into a single Google-Meet-style grid composed.mp4.
+  // Robust against empty, truncated, or mismatched legs — the kept set is
+  // probed with ffprobe and only legs with usable video AND/OR audio enter
+  // the xstack. The hot-path POST /:arn/recordings/:recordingId/compose
+  // endpoint kicks off `runComposeJob` in the background under a Redis
+  // lock keyed on `(arn, recordingId)` so two pods can never race on the
+  // same recording.
+
+  // The exact ffmpeg argv this code emits, for one input file, is:
+  //   ffmpeg -y -fflags +genpts+discardcorrupt -err_detect ignore_err \
+  //     -threads 2 -i <file> -filter_complex \
+  //     '[0:v]setpts=PTS-STARTPTS,scale=640:360:force_original_aspect_ratio=decrease,
+  //      pad=640:360:(ow-iw)/2:(oh-ih)/2,fps=30,setsar=1[vout];
+  //      [0:a]asetpts=PTS-STARTPTS,dynaudnorm=f=200:g=5[aout]' \
+  //     -map [vout] -map [aout] -c:v libx264 -preset veryfast -crf 22 \
+  //     -g 60 -pix_fmt yuv420p -c:a aac -b:a 128k -ar 48000 \
+  //     -max_muxing_queue_size 1024 -movflags +faststart <output>
+  //
+  // For N>=2 inputs an xstack with the same per-input scale chain is
+  // emitted plus amix=duration=longest:dropout_transition=2:normalize=0,
+  // followed by dynaudnorm.
+
+  // Pure: pick grid dimensions for N tiles. Same heuristic as
+  // buildXStackComposeArgv so dashboards relating the two stay sane.
+  _composeGridDims(n) {
+    if (n <= 1) return { cols: 1, rows: 1 };
+    if (n === 2) return { cols: 2, rows: 1 };
+    if (n <= 4) return { cols: 2, rows: 2 };
+    if (n <= 6) return { cols: 3, rows: 2 };
+    if (n <= 9) return { cols: 3, rows: 3 };
+    return { cols: 4, rows: Math.ceil(n / 4) };
+  }
+
+  /**
+   * Build the refined ffmpeg argv for the on-demand compose path.
+   *
+   * Differences from buildXStackComposeArgv:
+   *   - PTS reset per-input (setpts=PTS-STARTPTS / asetpts=PTS-STARTPTS),
+   *     so a leg that joined the call late doesn't shove its tile to the
+   *     end of the timeline.
+   *   - `-fflags +genpts+discardcorrupt -err_detect ignore_err` — survives
+   *     a truncated trailing fragment in any input (peer_leg-NNN.mp4 that
+   *     ffmpeg never got a chance to finalize).
+   *   - amix `duration=longest:dropout_transition=2:normalize=0` +
+   *     dynaudnorm — handles legs of unequal length (audio-only joiner
+   *     leaving mid-call) without dropping the mix at the shortest leg.
+   *   - Tile size 640×360 (vs 480×270) — high enough to keep faces
+   *     legible at 2x2 / 3x2 grids on a 1080p export.
+   *
+   * keptInputs: [{ legId, file, hasVideo, hasAudio, durationMs, synthetic? }]
+   * options:    { tileW=640, tileH=360, fps=30 }
+   */
+  buildRefinedComposeArgv(keptInputs, outputFile, options = {}) {
+    if (!Array.isArray(keptInputs) || keptInputs.length === 0) {
+      throw new Error('buildRefinedComposeArgv: keptInputs must be non-empty');
+    }
+    const tileW = options.tileW || 640;
+    const tileH = options.tileH || 360;
+    const fps = options.fps || 30;
+    const n = keptInputs.length;
+    const { cols, rows } = this._composeGridDims(n);
+
+    // Pre-input flags — survive truncated trailing fragments + cap thread fanout.
+    const preInput = [
+      '-y',
+      '-fflags', '+genpts+discardcorrupt',
+      '-err_detect', 'ignore_err',
+      '-threads', '2',
+    ];
+
+    // Per-input -i list (real file or synthetic anullsrc / color=black
+    // when the leg is audio-only or video-only). Synthetic legs use
+    // lavfi inputs and inherit the kept leg's longest duration as the
+    // implicit ceiling via amix duration=longest.
+    const inputArgs = [];
+    const videoLabels = [];
+    const audioLabels = [];
+    keptInputs.forEach((leg, idx) => {
+      if (leg.synthetic === 'video') {
+        // video-missing leg: synthesize a black tile with the leg's audio.
+        inputArgs.push('-f', 'lavfi', '-i', `color=c=black:s=${tileW}x${tileH}:r=${fps}`);
+        inputArgs.push('-i', leg.file);
+        // Real input is at offset (idx*2)+1; synthetic black is at (idx*2).
+      } else if (leg.synthetic === 'audio') {
+        inputArgs.push('-i', leg.file);
+        inputArgs.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo');
+      } else {
+        inputArgs.push('-i', leg.file);
+      }
+    });
+
+    // Build filter_complex. We track an absolute input index because
+    // synthetic legs consume two -i slots.
+    const filterParts = [];
+    let inputIdx = 0;
+    keptInputs.forEach((leg, i) => {
+      let videoStream, audioStream;
+      if (leg.synthetic === 'video') {
+        videoStream = `${inputIdx}:v`;
+        audioStream = `${inputIdx + 1}:a`;
+        inputIdx += 2;
+      } else if (leg.synthetic === 'audio') {
+        videoStream = `${inputIdx}:v`;
+        audioStream = `${inputIdx + 1}:a`;
+        inputIdx += 2;
+      } else {
+        videoStream = leg.hasVideo ? `${inputIdx}:v` : null;
+        audioStream = leg.hasAudio ? `${inputIdx}:a` : null;
+        inputIdx += 1;
+      }
+      if (videoStream) {
+        filterParts.push(
+          `[${videoStream}]setpts=PTS-STARTPTS,` +
+          `scale=${tileW}:${tileH}:force_original_aspect_ratio=decrease,` +
+          `pad=${tileW}:${tileH}:(ow-iw)/2:(oh-ih)/2,` +
+          `fps=${fps},setsar=1[v${i}]`
+        );
+        videoLabels.push(`[v${i}]`);
+      }
+      if (audioStream) {
+        filterParts.push(`[${audioStream}]asetpts=PTS-STARTPTS[a${i}]`);
+        audioLabels.push(`[a${i}]`);
+      }
+    });
+
+    // Compose video graph.
+    const mapArgs = [];
+    if (videoLabels.length === 1) {
+      // Single-video degenerate path — output the lone scaled tile.
+      filterParts.push(`${videoLabels[0]}null[vout]`);
+      mapArgs.push('-map', '[vout]');
+    } else if (videoLabels.length >= 2) {
+      const layoutCells = [];
+      for (let i = 0; i < videoLabels.length; i++) {
+        const r = Math.floor(i / cols);
+        const c = i % cols;
+        layoutCells.push(`${c * tileW}_${r * tileH}`);
+      }
+      filterParts.push(
+        `${videoLabels.join('')}xstack=inputs=${videoLabels.length}:` +
+        `layout=${layoutCells.join('|')}:fill=black[vout]`
+      );
+      mapArgs.push('-map', '[vout]');
+    }
+    // Audio graph: amix all (or pass-through when only one).
+    if (audioLabels.length === 1) {
+      filterParts.push(`${audioLabels[0]}dynaudnorm=f=200:g=5[aout]`);
+      mapArgs.push('-map', '[aout]');
+    } else if (audioLabels.length >= 2) {
+      filterParts.push(
+        `${audioLabels.join('')}amix=inputs=${audioLabels.length}:` +
+        `duration=longest:dropout_transition=2:normalize=0,` +
+        `dynaudnorm=f=200:g=5[aout]`
+      );
+      mapArgs.push('-map', '[aout]');
+    }
+
+    const argv = [
+      ...preInput,
+      ...inputArgs,
+      '-filter_complex', filterParts.join(';'),
+      ...mapArgs,
+    ];
+    if (videoLabels.length > 0) {
+      argv.push(
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22',
+        '-g', '60', '-pix_fmt', 'yuv420p',
+      );
+    }
+    if (audioLabels.length > 0) {
+      argv.push('-c:a', 'aac', '-b:a', '128k', '-ar', '48000');
+    }
+    argv.push(
+      '-max_muxing_queue_size', '1024',
+      '-movflags', '+faststart',
+      outputFile,
+    );
+    return { argv, cols, rows, videoCount: videoLabels.length, audioCount: audioLabels.length };
+  }
+
+  /**
+   * Pure-ish triage of the per-peer candidate list. Each candidate has
+   * `{ legId, file, participantId?, integrity? }`. ffprobes each file
+   * (via the injected `probeFn` for tests) and bucket-sorts:
+   *
+   *   kept             — has video AND/OR audio + size > 0 + dur >= minDur
+   *   skipped          — missing / 0-byte / no media / synthesizable-but-disabled
+   *   repairCandidates — present but probe failed (likely truncated)
+   *
+   * For mismatched legs (video-only or audio-only), we synthesize the
+   * missing side with a black tile / silent anullsrc so the leg can
+   * still join the grid. The synthetic flag is propagated to the argv
+   * builder.
+   */
+  async selectComposeInputs(candidates, { minLegDurationMs = 500, probeFn } = {}) {
+    const probe = probeFn || (async (file) => {
+      const { probeMp4 } = require('./integrityProbe');
+      return probeMp4({ file });
+    });
+    const kept = [];
+    const skipped = [];
+    const repairCandidates = [];
+    for (const c of (candidates || [])) {
+      if (!c || !c.file) {
+        skipped.push({ legId: c && c.legId, reason: 'no file path' });
+        continue;
+      }
+      let st;
+      try { st = fs.statSync(c.file); } catch (_) {
+        skipped.push({ legId: c.legId, reason: 'missing' });
+        continue;
+      }
+      if (!st || st.size === 0) {
+        skipped.push({ legId: c.legId, reason: 'empty (0 bytes)' });
+        continue;
+      }
+      // eslint-disable-next-line no-await-in-loop
+      const p = await probe(c.file);
+      if (!p || !p.ok) {
+        // Probe failed — bytes on disk but ffprobe choked. Worth a repair pass.
+        repairCandidates.push({ legId: c.legId, file: c.file, reason: (p && p.error) || 'probe failed' });
+        continue;
+      }
+      if (!p.hasVideo && !p.hasAudio) {
+        skipped.push({ legId: c.legId, reason: 'no media streams' });
+        continue;
+      }
+      const dur = typeof p.durationMs === 'number' ? p.durationMs : 0;
+      if (dur < minLegDurationMs) {
+        skipped.push({ legId: c.legId, reason: `duration ${dur}ms < ${minLegDurationMs}ms` });
+        continue;
+      }
+      let synthetic = null;
+      if (!p.hasVideo) synthetic = 'video';   // synthesize black tile
+      else if (!p.hasAudio) synthetic = 'audio'; // synthesize silent audio
+      kept.push({
+        legId: c.legId,
+        file: c.file,
+        participantId: c.participantId || null,
+        hasVideo: p.hasVideo,
+        hasAudio: p.hasAudio,
+        durationMs: dur,
+        codecVideo: p.codecVideo,
+        codecAudio: p.codecAudio,
+        synthetic,
+      });
+    }
+    return { kept, skipped, repairCandidates };
+  }
+
+  // Update a compose-job record in Redis + local cache. Best-effort —
+  // a Redis transient should not crash the job.
+  async _composeJobWrite(jobId, mutation) {
+    const cached = this._composeJobs.get(jobId) || {};
+    const next = { ...cached, ...mutation, updatedAt: Date.now() };
+    this._composeJobs.set(jobId, next);
+    const redis = this.channelStore && this.channelStore.redis;
+    if (redis && redis.connected && redis.client) {
+      try {
+        const ttl = 3600;
+        const setArgs = ['compose-job:' + jobId, JSON.stringify(next)];
+        // node-redis v4 — set(key, value, { EX: 3600 })
+        await redis.client.set(setArgs[0], setArgs[1], { EX: ttl });
+      } catch (err) {
+        log.warn({ jobId, err: err.message }, 'compose-job write failed');
+      }
+    }
+    return next;
+  }
+
+  async _composeJobRead(jobId) {
+    const cached = this._composeJobs.get(jobId);
+    if (cached) return cached;
+    const redis = this.channelStore && this.channelStore.redis;
+    if (!redis || !redis.connected || !redis.client) return null;
+    try {
+      const raw = await redis.client.get('compose-job:' + jobId);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      this._composeJobs.set(jobId, parsed);
+      return parsed;
+    } catch (err) {
+      log.warn({ jobId, err: err.message }, 'compose-job read failed');
+      return null;
+    }
+  }
+
+  // Public getter used by the GET endpoint.
+  async getComposeJob(jobId) { return this._composeJobRead(jobId); }
+
+  // Returns the currently-running compose jobId for (arn, recordingId),
+  // or null. Used by POST to dedupe in-flight requests.
+  async getInflightComposeJobId(arn, recordingId) {
+    const redis = this.channelStore && this.channelStore.redis;
+    if (!redis || !redis.connected || !redis.client) return null;
+    try {
+      const v = await redis.client.get(`compose-job:byrec:${arn}:${recordingId}`);
+      return v || null;
+    } catch (_) { return null; }
+  }
+
+  /**
+   * Persist the composed.mp4 metadata onto the recording record. Modeled
+   * on markRecordingIntegrity (Redis list lSet + on-disk record.json
+   * rewrite). composeStatus is one of 'ok' | 'failed' | 'skipped' |
+   * 'degraded'. Returns true on successful Redis update.
+   */
+  async updateComposedSegment(arn, recordingId, composedSegment, composeStatus, report) {
+    if (!recordingId) return false;
+    const valid = composeStatus === 'ok' || composeStatus === 'failed'
+      || composeStatus === 'skipped' || composeStatus === 'degraded';
+    if (!valid) return false;
+    let updated = false;
+    const redis = this.channelStore && this.channelStore.redis;
+    if (redis && redis.connected) {
+      try {
+        const items = await redis.client.lRange(`recordings:${arn}`, 0, -1);
+        for (let i = 0; i < items.length; i++) {
+          let rec;
+          try { rec = JSON.parse(items[i]); } catch { continue; }
+          if (rec && rec.recordingId === recordingId) {
+            if (composedSegment) rec.composedSegment = composedSegment;
+            rec.composeStatus = composeStatus;
+            if (report) rec.composeReport = report;
+            rec.composeUpdatedAt = new Date().toISOString();
+            try {
+              await redis.client.lSet(`recordings:${arn}`, i, JSON.stringify(rec));
+              updated = true;
+            } catch (err) {
+              log.warn({ arn, recordingId, err: err.message }, 'composedSegment LSET failed');
+            }
+            if (rec.path) {
+              try { fs.writeFileSync(path.join(rec.path, 'record.json'), JSON.stringify(rec)); } catch (_) {}
+            }
+            break;
+          }
+        }
+      } catch (err) {
+        log.error({ arn, recordingId, err: err.message }, 'updateComposedSegment read failed');
+      }
+    }
+    return updated;
+  }
+
+  // Probe the freshly-built composed.mp4 for its real duration. Used to
+  // detect degraded outputs (where ffmpeg "succeeded" but the trailing
+  // moof is truncated and the played-back file is half the expected len).
+  async _probeComposedDurationMs(file) {
+    try {
+      const { probeMp4 } = require('./integrityProbe');
+      const p = await probeMp4({ file });
+      if (p && p.ok && typeof p.durationMs === 'number') return p.durationMs;
+    } catch (_) {}
+    return null;
+  }
+
+  /**
+   * Acquire the per-(arn,recordingId) compose lock via Redis SET NX EX.
+   * Returns { token, release() } on success, null on contention.
+   * token is a uuid fence so the release Lua compare-and-deletes only
+   * its own key (no risk of releasing a successor's lock after a TTL
+   * expiry).
+   */
+  async _acquireComposeLock(arn, recordingId, ttlSec = 300) {
+    const redis = this.channelStore && this.channelStore.redis;
+    if (!redis || !redis.connected || !redis.client) {
+      // No Redis → treat as solo pod with no lock. Best-effort.
+      return { token: crypto.randomBytes(8).toString('hex'), release: async () => {} };
+    }
+    const token = crypto.randomBytes(16).toString('hex');
+    const key = `compose-lock:${arn}:${recordingId}`;
+    let acquired;
+    try {
+      // node-redis v4: set(key, value, { NX: true, EX: ttlSec }).
+      acquired = await redis.client.set(key, token, { NX: true, EX: ttlSec });
+    } catch (err) {
+      log.warn({ arn, recordingId, err: err.message }, 'compose-lock acquire failed');
+      return null;
+    }
+    if (!acquired) return null;
+    return {
+      token,
+      async release() {
+        // Compare-and-delete Lua so a stale TTL-expired token doesn't
+        // release the next holder's lock.
+        const script = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end";
+        try {
+          if (typeof redis.client.eval === 'function') {
+            await redis.client.eval(script, { keys: [key], arguments: [token] });
+          } else {
+            // Fallback for clients without eval — best-effort delete.
+            await redis.client.del(key);
+          }
+        } catch (_) {}
+      },
+    };
+  }
+
+  /**
+   * Run a compose job synchronously in this process. Caller is
+   * responsible for holding the semaphore slot AND the Redis lock.
+   *
+   * candidates: [{ legId, file, participantId?, integrity? }]
+   * Returns: { ok, composedSegment?, composeStatus, report, error? }
+   */
+  async runComposeJob({
+    arn,
+    recordingId,
+    segDir,
+    candidates,
+    force = false,
+    minLegDurationMs = 500,
+    jobId,
+    backend = null,
+    probeFn,
+    spawnFn,
+  }) {
+    const startedAt = Date.now();
+    const metricsMod = (() => { try { return require('../observability/metrics'); } catch (_) { return null; } })();
+    const composedFinal = path.join(segDir, 'composed.mp4');
+    const composedTmp = path.join(segDir, `composed.mp4.tmp-${jobId || crypto.randomBytes(4).toString('hex')}`);
+    const composedPrev = path.join(segDir, 'composed.prev.mp4');
+
+    // 1. Triage inputs.
+    const triage = await this.selectComposeInputs(candidates, { minLegDurationMs, probeFn });
+    let { kept } = triage;
+    const { skipped, repairCandidates } = triage;
+    const repairedLegIds = [];
+
+    // 2. Repair pass (bounded to 30s total). Use RecordingRepair primitive
+    // when available; otherwise fall back to an inline ffmpeg -c copy
+    // re-mux + re-probe.
+    if (repairCandidates.length > 0) {
+      const REPAIR_BUDGET_MS = 30000;
+      const repairStart = Date.now();
+      for (const r of repairCandidates) {
+        if (Date.now() - repairStart > REPAIR_BUDGET_MS) break;
+        const repairedPath = path.join(
+          path.dirname(r.file),
+          `${path.basename(r.file, '.mp4')}.repaired.mp4`
+        );
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          await new Promise((resolve, reject) => {
+            const proc = spawn('ffmpeg', [
+              '-y',
+              '-err_detect', 'ignore_err',
+              '-i', r.file,
+              '-c', 'copy',
+              '-movflags', '+faststart',
+              repairedPath,
+            ], { stdio: ['ignore', 'ignore', 'pipe'] });
+            let stderr = '';
+            proc.stderr.on('data', (d) => { stderr += d.toString(); });
+            proc.on('error', reject);
+            proc.on('exit', (code) => code === 0 ? resolve() : reject(new Error(`ffmpeg re-mux exit=${code}: ${stderr.slice(-200)}`)));
+          });
+          // Re-triage just this one path.
+          // eslint-disable-next-line no-await-in-loop
+          const post = await this.selectComposeInputs(
+            [{ legId: r.legId, file: repairedPath }],
+            { minLegDurationMs, probeFn },
+          );
+          if (post.kept.length === 1) {
+            kept.push(post.kept[0]);
+            repairedLegIds.push(r.legId);
+            if (metricsMod) metricsMod.incComposeInputs('repaired', 1);
+          } else {
+            skipped.push({ legId: r.legId, reason: 'repair did not produce playable file' });
+          }
+        } catch (err) {
+          skipped.push({ legId: r.legId, reason: `repair failed: ${err.message}` });
+          try { fs.unlinkSync(repairedPath); } catch (_) {}
+        }
+      }
+    }
+
+    if (metricsMod) {
+      metricsMod.incComposeInputs('kept', kept.length);
+      metricsMod.incComposeInputs('skipped', skipped.length);
+    }
+
+    // 3. Need at least 2 to compose unless `force` (which permits 1 → degenerate copy).
+    if (kept.length === 0 || (kept.length < 2 && !force)) {
+      const err = new Error('not enough viable inputs to compose');
+      err.code = 'NoViableInputs';
+      err.kept = kept.length;
+      err.skipped = skipped;
+      throw err;
+    }
+
+    // 4. Backup any existing composed.mp4 so a failed re-compose can roll back.
+    let backedUp = false;
+    if (fs.existsSync(composedFinal)) {
+      try {
+        fs.renameSync(composedFinal, composedPrev);
+        backedUp = true;
+      } catch (err) {
+        log.warn({ arn, recordingId, err: err.message }, 'composed.prev backup failed (continuing)');
+      }
+    }
+
+    // 5. Build argv + spawn.
+    const { argv, cols, rows } = this.buildRefinedComposeArgv(kept, composedTmp);
+    log.info({ arn, recordingId, jobId, nKept: kept.length, cols, rows, repairedLegIds }, 'compose started');
+
+    const stderrTail = [];
+    let progressPct = 0;
+    const expectedMaxMs = Math.max(...kept.map((k) => k.durationMs || 0), 1);
+    const spawnImpl = spawnFn || spawn;
+
+    const result = await new Promise((resolve) => {
+      let settled = false;
+      const proc = spawnImpl('ffmpeg', argv, { stdio: ['ignore', 'ignore', 'pipe'] });
+      const handleStderr = (chunk) => {
+        const lines = chunk.toString().split(/\r?\n/);
+        for (const line of lines) {
+          if (!line) continue;
+          stderrTail.push(line);
+          while (stderrTail.length > 5) stderrTail.shift();
+          // Parse `frame=NN time=HH:MM:SS.ms` for progress.
+          const m = line.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
+          if (m) {
+            const hours = parseInt(m[1], 10) || 0;
+            const mins = parseInt(m[2], 10) || 0;
+            const secs = parseFloat(m[3]) || 0;
+            const elapsedMs = ((hours * 3600) + (mins * 60) + secs) * 1000;
+            const pct = Math.min(99, Math.round((elapsedMs / expectedMaxMs) * 100));
+            if (pct > progressPct) {
+              progressPct = pct;
+              // Best-effort progress write; don't await inside the stderr handler.
+              if (jobId) {
+                this._composeJobWrite(jobId, {
+                  status: 'running',
+                  progressPct,
+                  stderrTail: stderrTail.join('\n'),
+                }).catch(() => {});
+              }
+            }
+          }
+        }
+      };
+      if (proc.stderr) proc.stderr.on('data', handleStderr);
+      proc.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        resolve({ exitCode: -1, spawnError: err.message });
+      });
+      proc.on('exit', (exitCode, signal) => {
+        if (settled) return;
+        settled = true;
+        resolve({ exitCode: typeof exitCode === 'number' ? exitCode : -1, signal });
+      });
+    });
+
+    const wallMs = Date.now() - startedAt;
+
+    // 6. Handle exit code + atomic rename.
+    if (result.exitCode !== 0 || !fs.existsSync(composedTmp)) {
+      try { fs.unlinkSync(composedTmp); } catch (_) {}
+      if (backedUp) {
+        try { fs.renameSync(composedPrev, composedFinal); } catch (_) {}
+      }
+      const report = {
+        inputs: [
+          ...kept.map((k) => ({ legId: k.legId, kept: true, reason: 'ok' })),
+          ...skipped.map((s) => ({ legId: s.legId, kept: false, reason: s.reason })),
+        ],
+        gridCols: cols,
+        gridRows: rows,
+        ffmpegExitCode: result.exitCode,
+        wallMs,
+        outputBytes: 0,
+        outputProbedDurationMs: null,
+        repairedLegIds,
+      };
+      log.warn({ arn, recordingId, jobId, exitCode: result.exitCode, wallMs }, 'compose failed');
+      if (metricsMod) {
+        metricsMod.incComposeTotal('failed');
+        metricsMod.observeComposeDuration(kept.length, wallMs / 1000);
+      }
+      const err = new Error(result.spawnError || `ffmpeg exit=${result.exitCode}`);
+      err.code = 'ComposeFailed';
+      err.report = report;
+      err.stderrTail = stderrTail.join('\n');
+      throw err;
+    }
+
+    // Atomic rename .tmp → composed.mp4
+    try {
+      fs.renameSync(composedTmp, composedFinal);
+    } catch (err) {
+      throw new Error(`atomic rename failed: ${err.message}`);
+    }
+    if (backedUp) {
+      try { fs.unlinkSync(composedPrev); } catch (_) {}
+    }
+
+    // 7. Probe duration for degraded detection.
+    const outputProbedDurationMs = await this._probeComposedDurationMs(composedFinal);
+    let outputBytes = 0;
+    try { outputBytes = fs.statSync(composedFinal).size; } catch (_) {}
+
+    let composeStatus = 'ok';
+    if (outputProbedDurationMs != null && outputProbedDurationMs < (expectedMaxMs * 0.9)) {
+      composeStatus = 'degraded';
+    }
+
+    // 8. Upload (when a backend is provided).
+    const arnSafeStr = arnSafe(arn);
+    const composedKey = `${arnSafeStr}/${recordingId}/composed.mp4`;
+    let composedUrl = `file://${composedFinal}`;
+    if (backend && typeof backend.putFile === 'function') {
+      try {
+        const up = await backend.putFile(composedKey, composedFinal, 'video/mp4');
+        if (up && up.url) composedUrl = up.url;
+        if (up && up.size) outputBytes = up.size;
+      } catch (upErr) {
+        log.warn({ arn, recordingId, err: upErr.message }, 'compose upload failed — keeping file:// URL');
+      }
+    }
+
+    const composedSegment = {
+      key: composedKey,
+      url: composedUrl,
+      size: outputBytes,
+      legCount: kept.length,
+      composedAt: new Date().toISOString(),
+    };
+    const report = {
+      inputs: [
+        ...kept.map((k) => ({ legId: k.legId, kept: true, reason: 'ok' })),
+        ...skipped.map((s) => ({ legId: s.legId, kept: false, reason: s.reason })),
+      ],
+      gridCols: cols,
+      gridRows: rows,
+      ffmpegExitCode: 0,
+      wallMs,
+      outputBytes,
+      outputProbedDurationMs,
+      repairedLegIds,
+    };
+
+    // 9. Persist + emit telemetry.
+    await this.updateComposedSegment(arn, recordingId, composedSegment, composeStatus, report);
+    if (metricsMod) {
+      metricsMod.incComposeTotal(composeStatus);
+      metricsMod.observeComposeDuration(kept.length, wallMs / 1000);
+    }
+    log.info({ arn, recordingId, jobId, wallMs, composeStatus, outputBytes, outputProbedDurationMs }, 'compose ok');
+
+    return {
+      ok: true,
+      composedSegment,
+      composeStatus,
+      report,
+      stderrTail: stderrTail.join('\n'),
+    };
+  }
+
+  /**
+   * Hot-path POST handler entrypoint. Validates lock state, spawns the
+   * background compose, returns immediately with a jobId. The actual
+   * compose runs in this same process (single-pod) under the
+   * (arn, recordingId) lock.
+   */
+  async enqueueComposeJob({ arn, recordingId, segDir, candidates, force, minLegDurationMs, backend }) {
+    // Dedupe in-flight: caller may want to surface the running jobId
+    // instead of starting a new one.
+    const existing = await this.getInflightComposeJobId(arn, recordingId);
+    if (existing) {
+      const j = await this._composeJobRead(existing);
+      // Treat any non-terminal record as live. If the cached record is
+      // gone (TTL expired) we still surface the id — the GET endpoint
+      // returns 404 if Redis lost it.
+      if (!j || j.status === 'queued' || j.status === 'running') {
+        return { composeJobId: existing, status: (j && j.status) || 'running', dedup: true };
+      }
+    }
+
+    // Capacity check.
+    if (!this._composeSemaphoreAcquire()) {
+      if (require('../observability/metrics').incComposeQueueFull) {
+        require('../observability/metrics').incComposeQueueFull();
+      }
+      const err = new Error('compose queue full');
+      err.code = 'ComposeQueueFull';
+      err.queueDepth = this._composeSemaphore.capacity;
+      throw err;
+    }
+
+    const jobId = crypto.randomUUID
+      ? crypto.randomUUID()
+      : crypto.randomBytes(16).toString('hex');
+
+    // Acquire the per-recording lock. If we lose the race, release the
+    // semaphore + return the in-flight id (read after lock acquire fails
+    // to handle the case where another pod just won).
+    const lock = await this._acquireComposeLock(arn, recordingId);
+    if (!lock) {
+      this._composeSemaphoreRelease();
+      const id2 = await this.getInflightComposeJobId(arn, recordingId);
+      if (id2) return { composeJobId: id2, status: 'running', dedup: true };
+      const err = new Error('another compose is already running for this recording');
+      err.code = 'ComposeLockHeld';
+      throw err;
+    }
+
+    // Persist the initial job record + byrec pointer.
+    await this._composeJobWrite(jobId, {
+      jobId, arn, recordingId,
+      status: 'queued',
+      progressPct: 0,
+      createdAt: Date.now(),
+    });
+    const redis = this.channelStore && this.channelStore.redis;
+    if (redis && redis.connected && redis.client) {
+      try { await redis.client.set(`compose-job:byrec:${arn}:${recordingId}`, jobId, { EX: 3600 }); }
+      catch (_) {}
+    }
+
+    // Detach. Errors land in the job record, never throw to the request path.
+    setImmediate(async () => {
+      try {
+        await this._composeJobWrite(jobId, { status: 'running', progressPct: 0 });
+        const result = await this.runComposeJob({
+          arn, recordingId, segDir, candidates, force, minLegDurationMs, jobId, backend,
+        });
+        await this._composeJobWrite(jobId, {
+          status: result.composeStatus === 'degraded' ? 'ok' : 'ok', // both terminal-ok
+          progressPct: 100,
+          composedSegment: result.composedSegment,
+          report: result.report,
+          stderrTail: result.stderrTail,
+          composeStatus: result.composeStatus,
+        });
+      } catch (err) {
+        await this._composeJobWrite(jobId, {
+          status: 'failed',
+          progressPct: 100,
+          error: err.message,
+          stderrTail: err.stderrTail || null,
+          report: err.report || null,
+        });
+        log.warn({ arn, recordingId, jobId, err: err.message }, 'compose job errored');
+      } finally {
+        try { await lock.release(); } catch (_) {}
+        this._composeSemaphoreRelease();
+        const r = this.channelStore && this.channelStore.redis;
+        if (r && r.connected && r.client) {
+          try { await r.client.del(`compose-job:byrec:${arn}:${recordingId}`); } catch (_) {}
+        }
+      }
+    });
+    return { composeJobId: jobId, status: 'queued', dedup: false };
+  }
+
+  /**
+   * Startup sweep: remove `composed.mp4.tmp-*` files left behind by a
+   * pod crash mid-compose. Walks the recordings outputDir. Best-effort —
+   * a missing dir or unreadable subdir is logged once and skipped.
+   */
+  sweepOrphanComposeTmp(rootDir) {
+    const root = rootDir || this.outputDir;
+    if (!root) return { swept: 0 };
+    let swept = 0;
+    let scanned = 0;
+    let chanDirs;
+    try { chanDirs = fs.readdirSync(root); }
+    catch (_) { return { swept: 0 }; }
+    for (const channel of chanDirs) {
+      let recDirs;
+      try { recDirs = fs.readdirSync(path.join(root, channel)); }
+      catch (_) { continue; }
+      for (const rec of recDirs) {
+        let entries;
+        try { entries = fs.readdirSync(path.join(root, channel, rec)); }
+        catch (_) { continue; }
+        for (const entry of entries) {
+          if (!/^composed\.mp4\.tmp-/.test(entry)) continue;
+          scanned += 1;
+          const fp = path.join(root, channel, rec, entry);
+          try { fs.unlinkSync(fp); swept += 1; }
+          catch (_) {}
+        }
+      }
+    }
+    if (swept > 0 || scanned > 0) {
+      log.info({ root, scanned, swept }, 'compose-tmp sweep');
+    }
+    return { swept, scanned };
   }
 
   async _persistRecord(arn, record) {
