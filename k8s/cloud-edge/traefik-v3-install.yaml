@@ -1,0 +1,170 @@
+# Traefik v3 install — minimal manifest sufficient for the local-ivs.test
+# ingress on Colima. Picked over k3s-bundled Traefik because the Colima
+# install in this project ships with the k3s `traefik` HelmChart disabled
+# (verified: `kubectl get pods -n kube-system` shows only coredns +
+# local-path-provisioner + metrics-server). Re-deploying the HelmChart
+# resource is brittle across k3s versions, so we declare Traefik directly.
+#
+# Networking on Colima: hostNetwork=true binds :80 and :443 on the Colima VM
+# itself, and Colima 1:1 forwards macOS-host ports to the VM, so the host can
+# reach the ingress at https://local-ivs.test on the default :443.
+#
+# IngressRoute (Traefik CRD) is used for the actual routes — see ingress.yaml.
+# The Traefik CRD definitions are bundled below so a fresh cluster picks them
+# up in a single `kubectl apply -k`.
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: traefik
+  namespace: live-streaming
+
+---
+# Cluster role — Traefik needs to read Service / Endpoints / Secrets across
+# the namespaces it serves. We scope to the live-streaming namespace only via
+# the --providers.kubernetescrd.namespaces flag below; the ClusterRole is
+# still cluster-wide because Kubernetes RBAC requires the *Role* type to
+# match the watched resources (Endpoints / Services span the cluster API
+# surface).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: traefik-live-streaming
+rules:
+  - apiGroups: [""]
+    resources: ["services", "endpoints", "secrets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["extensions", "networking.k8s.io"]
+    resources: ["ingresses", "ingressclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["extensions", "networking.k8s.io"]
+    resources: ["ingresses/status"]
+    verbs: ["update"]
+  - apiGroups: ["traefik.io"]
+    resources:
+      - middlewares
+      - middlewaretcps
+      - ingressroutes
+      - traefikservices
+      - ingressroutetcps
+      - ingressrouteudps
+      - tlsoptions
+      - tlsstores
+      - serverstransports
+      - serverstransporttcps
+    verbs: ["get", "list", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: traefik-live-streaming
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: traefik-live-streaming
+subjects:
+  - kind: ServiceAccount
+    name: traefik
+    namespace: live-streaming
+
+---
+# CRDs — Traefik publishes IngressRoute / Middleware / TLSOption etc. as
+# CRDs. We include only the IngressRoute CRD which is the single thing our
+# ingress.yaml uses; the rest are not required for the local-dev path.
+# Source: https://github.com/traefik/traefik/blob/v3.5/docs/content/reference/dynamic-configuration/kubernetes-crd-definition-v1.yml
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: ingressroutes.traefik.io
+spec:
+  group: traefik.io
+  names:
+    kind: IngressRoute
+    listKind: IngressRouteList
+    plural: ingressroutes
+    singular: ingressroute
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: traefik
+  namespace: live-streaming
+  labels:
+    app: traefik
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: traefik
+  template:
+    metadata:
+      labels:
+        app: traefik
+    spec:
+      serviceAccountName: traefik
+      # Bind :80 and :443 on the Colima VM. macOS forwards these from
+      # localhost → VM, so `curl https://local-ivs.test/...` from the host
+      # reaches Traefik directly with no NodePort indirection.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: traefik
+          image: traefik:v3.5
+          imagePullPolicy: IfNotPresent
+          args:
+            - --log.level=INFO
+            - --accesslog=true
+            - --api.dashboard=false
+            # Entrypoints: HTTP :80 redirects to HTTPS :443.
+            - --entrypoints.web.address=:80
+            - --entrypoints.web.http.redirections.entrypoint.to=websecure
+            - --entrypoints.web.http.redirections.entrypoint.scheme=https
+            - --entrypoints.websecure.address=:443
+            # CRD provider scoped to the namespace we deploy into.
+            - --providers.kubernetescrd=true
+            - --providers.kubernetescrd.namespaces=live-streaming
+            - --providers.kubernetescrd.allowCrossNamespace=false
+            # Disable the IngressClass provider — we use IngressRoute (CRD)
+            # exclusively. Avoids accidentally racing with the legacy
+            # networking.k8s.io/v1 Ingress that used to live in this overlay.
+          ports:
+            - name: web
+              containerPort: 80
+              hostPort: 80
+              protocol: TCP
+            - name: websecure
+              containerPort: 443
+              hostPort: 443
+              protocol: TCP
+          livenessProbe:
+            tcpSocket:
+              port: 443
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: 443
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi

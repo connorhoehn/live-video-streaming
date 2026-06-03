@@ -2,6 +2,11 @@
 const express = require('express');
 const router = express.Router();
 const path = require('path');
+const log = require('../../log').child({ subsystem: 'api' });
+const { createIceServersHandler } = require('../../api/ice-servers');
+const adminAuth = require('../../auth/adminAuth');
+const bearerAuthFactory = require('../../auth/bearerAuth');
+const { LVS_OWNER_NODE_HEADER, LVS_LEASE_EXPIRES_HEADER } = require('../../utils/constants');
 
 // Import individual API route handlers
 const createProducerTransport = require('../../api/transports/createProducerTransport');
@@ -83,9 +88,110 @@ const callsRouter = require('../../api/calls/index');
 const sessionsRouter = require('../../api/sessions/index');
 const cognitoAuth = require('../../middleware/cognito-auth');
 
+/**
+ * Mount the channel-routing surface on the parent api router. Adds:
+ *   - GET /api/route/:arn         — RouteResponse for the channel's owning pod.
+ *                                   Auth: admin token OR stream key (permissive
+ *                                   read-only routing lookup mirrors the
+ *                                   permissive auth on /api/channels/:arn).
+ *   - GET /api/cluster/topology   — TopologyResponse listing every alive
+ *                                   peer with its browserUrl + iceTcpAddress
+ *                                   + ownedChannels count. Auth: admin only.
+ *
+ * Both endpoints respect `If-None-Match` against their ETag and return 304
+ * on match so dashboard pollers don't pay JSON-serialize on every tick.
+ *
+ * @param {express.Router} parentRouter
+ * @param {object} deps  - The dependencies bag mounted at /api. Requires
+ *                         `deps.channelRouter` (the ChannelRouter primitive
+ *                         constructed in app.initializeCluster()) and
+ *                         `deps.channelStore` for existence-check.
+ */
+function mountRoutingHandlers(parentRouter, deps) {
+  const channelStore = deps.channelStore;
+
+  // Permissive auth: admin token bypasses everything; otherwise stream-key
+  // OR JWT scoped to this arn. Same shape as the WHIP/WHEP fallback so a
+  // publisher can ask "where am I going?" with the same credentials that
+  // got them the WHIP URL in the first place.
+  const streamKeyAuth = channelStore
+    ? bearerAuthFactory(channelStore)({ allowStreamKey: true, allowJwt: true })
+    : null;
+  const routePermissiveAuth = async (req, res, next) => {
+    const adminToken = process.env.ADMIN_TOKEN;
+    if (adminToken) {
+      const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
+      if (m && m[1].trim() === adminToken) {
+        req.authMode = 'admin';
+        return next();
+      }
+    }
+    if (streamKeyAuth) return streamKeyAuth(req, res, next);
+    return res.status(401).json({ error: 'admin token required' });
+  };
+
+  // GET /api/route/:arn — returns the RouteResponse for the owning pod.
+  parentRouter.get('/route/:arn', routePermissiveAuth, async (req, res) => {
+    const arn = decodeURIComponent(req.params.arn);
+    const channelRouter = deps.channelRouter;
+    if (!channelRouter) {
+      return res.status(503).json({ error: 'channel router not initialized' });
+    }
+    // Existence-check via channelStore — distinguishes "channel never existed"
+    // (404) from "channel exists but has no live owner pod" (503). Without
+    // this split, every client that asks for a deleted ARN gets a confusing
+    // 503/Retry-After and keeps hammering forever.
+    if (channelStore) {
+      try {
+        const ch = await channelStore.get(arn);
+        if (!ch) return res.status(404).json({ error: 'channel not found' });
+      } catch (err) {
+        // ChannelStore not connected — fall through to the owner-lookup
+        // path; resolveRoute will 503 if no owner is available.
+      }
+    }
+    const route = channelRouter.resolveRoute(arn);
+    if (!route) {
+      return res.status(503).json({ error: 'no owner pod available' });
+    }
+    const ifNoneMatch = req.headers['if-none-match'];
+    if (ifNoneMatch && ifNoneMatch === route.etag) {
+      res.set('ETag', route.etag);
+      return res.status(304).end();
+    }
+    res.set('ETag', route.etag);
+    res.set(LVS_OWNER_NODE_HEADER, route.ownerNodeId);
+    res.set(LVS_LEASE_EXPIRES_HEADER, route.leaseExpiresAt);
+    return res.status(200).json(route);
+  });
+
+  // GET /api/cluster/topology — admin-only cluster view.
+  parentRouter.get('/cluster/topology', adminAuth, (req, res) => {
+    const channelRouter = deps.channelRouter;
+    if (!channelRouter) {
+      return res.status(503).json({ error: 'channel router not initialized' });
+    }
+    const topology = channelRouter.getTopology();
+    const ifNoneMatch = req.headers['if-none-match'];
+    if (ifNoneMatch && ifNoneMatch === topology.etag) {
+      res.set('ETag', topology.etag);
+      return res.status(304).end();
+    }
+    res.set('ETag', topology.etag);
+    return res.status(200).json(topology);
+  });
+}
+
 module.exports = (dependencies) => {
   // Mount signaling API routes
   router.use('/signaling', signalingApi(dependencies));
+
+  // Channel routing surface — /api/route/:arn + /api/cluster/topology.
+  // Mounted EARLY so the static `/route/:arn` path can't be shadowed by a
+  // later wildcard mount (admin/channels uses a routes object so :arn
+  // parsing is local — safe — but defensive ordering keeps the contract
+  // stable as new mounts are added).
+  mountRoutingHandlers(router, dependencies);
 
   // Mount channels API. The router instance is also re-mounted under
   // /sessions further down to alias the channel surface for platform-api
@@ -421,38 +527,12 @@ module.exports = (dependencies) => {
     res.json([...seen.values()]);
   });
 
-  // ICE servers config for WebRTC clients.
-  //
-  // SFU-architecture default: an empty iceServers list. The browser only ever
-  // dials the SFU's announced IP — there is no peer-to-peer hole-punching to
-  // discover. Adding a public STUN server forces the browser into srflx
-  // candidate gathering against an unreachable destination on loopback /
-  // private networks, which delays UDP host candidates past the WHEP offer
-  // deadline and starves the host-UDP pair so badly that ICE falls to TCP.
-  // Once TCP wins, a single dropped packet stalls all subsequent RTP via
-  // head-of-line blocking — exactly the "video updates every 10-15s while
-  // audio is fine" symptom we observed across the gateway frontend.
-  //
-  // STUN/TURN is opt-in via TURN_PUBLIC_URL (production NAT traversal) or
-  // STUN_PUBLIC_URL (legacy STUN-only environments). Operators of public
-  // NAT-traversing deployments MUST set TURN_PUBLIC_URL with credentials.
-  router.get('/ice-servers', (req, res) => {
-    const servers = [];
-    if (process.env.TURN_PUBLIC_URL) {
-      servers.push({
-        urls: process.env.TURN_PUBLIC_URL,
-        username: process.env.TURN_PUBLIC_USER || '',
-        credential: process.env.TURN_PUBLIC_PASS || ''
-      });
-    }
-    if (process.env.STUN_PUBLIC_URL) {
-      servers.push({ urls: process.env.STUN_PUBLIC_URL });
-    }
-    res.json({
-      iceServers: servers,
-      iceTransportPolicy: process.env.ICE_TRANSPORT_POLICY || 'all'
-    });
-  });
+  // ICE servers config for WebRTC clients. See src/api/ice-servers.js for
+  // the full env contract — short version: when LVS_TURN_URL +
+  // LVS_TURN_STATIC_SECRET are set we mint per-request time-bound TURN
+  // credentials (coturn use-auth-secret), so browsers relay media through
+  // coturn instead of dialing the mediasoup pod's announced IP directly.
+  router.get('/ice-servers', createIceServersHandler({ log }));
 
   // Endpoint discovery for multi-pod load balancing
   router.get('/endpoints', (req, res) => {

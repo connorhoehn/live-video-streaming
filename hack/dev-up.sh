@@ -15,9 +15,10 @@ case "${1:-up}" in
   up)
     echo "→ tilt up --port=${TILT_UI_PORT}"
     echo "  Tilt UI   http://localhost:${TILT_UI_PORT}"
-    echo "  Admin     http://localhost:3901/admin/        (legacy vanilla pages)"
-    echo "  React UI  http://localhost:5199/ui/           (dev — Vite HMR)"
-    echo "            http://localhost:3901/ui/           (prod-style — from SFU pod)"
+    echo "  SFU API   http://localhost:3901/api/         (kubectl port-forward, single pod)"
+    echo "  React UI  http://localhost:3901/ui/          (prod-style — from SFU pod)"
+    echo "            http://localhost:5199/ui/          (dev — Vite HMR, proxies to :3901)"
+    echo "  ICE-TCP   localhost:40001                    (kubectl port-forward, sfu-0)"
     exec tilt up --port="${TILT_UI_PORT}"
     ;;
   down)

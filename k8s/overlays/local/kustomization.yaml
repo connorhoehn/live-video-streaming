@@ -2,13 +2,22 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: live-streaming
 
-# Local / Tilt overlay — a fully distributed dev cluster.
+# Local / Tilt overlay — single-pod dev cluster behind a kubectl port-forward.
 #
-# Differences from base:
-#   - Adds dev-only tooling pods (tester, wcli) + local ingress (Traefik
-#     on local-ivs.test).
-#   - Patches the SFU StatefulSet with dcore activation env, the host-
-#     loopback ICE-TCP announce, and the managed-by=tilt label.
+# Production-shape application architecture (ChannelRouter + dcore-backed
+# ARN ownership + transparent WHIP/WHEP proxy via ForwardingRouter + the
+# /api/route + /api/cluster/topology endpoints) runs UNCHANGED. The only
+# things different from prod live in the edge layer:
+#
+#   - 1 SFU replica (pinned via sfu-local-patch.yaml). Multi-pod routing
+#     soaks run on the cloud overlay where it matters.
+#   - mediasoup announces 127.0.0.1 for ICE-TCP, exposed to the host via
+#     a single Tilt kubectl port-forward (pod/sfu-0:40001 → :40001).
+#   - LVS_TURN_URL unset → /api/ice-servers returns {iceServers: []};
+#     browser ICE goes direct over the port-forward, no TURN relay needed.
+#
+# Real edge (Traefik + coturn-as-TURN + IngressRoute) is staged at
+# k8s/cloud-edge/ for cloud overlays. See cloud-edge/README.md.
 #
 # Apply manually:
 #   kubectl apply -k k8s/overlays/local/
@@ -16,9 +25,6 @@ namespace: live-streaming
 # Or run via Tilt:
 #   ./hack/dev-up.sh
 #
-# The Tiltfile loads this overlay via k8s_yaml(kustomize('k8s/overlays/local'))
-# and layers its own `docker_build_with_restart` image build on top, so
-# src/ edits hot-sync without a Docker rebuild.
 resources:
   - ../../base
   - tester.yaml
@@ -31,4 +37,10 @@ patches:
       group: apps
       version: v1
       kind: StatefulSet
+      name: sfu
+  - path: sfu-hpa-local-patch.yaml
+    target:
+      group: autoscaling
+      version: v2
+      kind: HorizontalPodAutoscaler
       name: sfu

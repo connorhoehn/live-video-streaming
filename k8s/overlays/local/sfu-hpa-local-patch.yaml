@@ -1,0 +1,18 @@
+# Pin the SFU HPA to a single replica for local dev.
+#
+# The base HPA is min=3 max=8 (production-shape autoscaling on per-worker
+# CPU + per-pod connection count). Local Tilt sessions never need more
+# than one pod — a single kubectl port-forward to pod/sfu-0 is the entire
+# edge for the browser. Setting min=max=1 keeps the HPA resource in place
+# (so the production reconcile path is exercised) but pins replicas so
+# autoscaling can't fight Tilt's single-pod assumption.
+#
+# Strategic-merge patch — kustomize merges this on top of the base HPA.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: sfu
+  namespace: live-streaming
+spec:
+  minReplicas: 1
+  maxReplicas: 1

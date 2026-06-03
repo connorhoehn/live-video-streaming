@@ -11,8 +11,15 @@
 set -uo pipefail
 
 NS="live-streaming"
+# Local dev = single SFU pod behind a kubectl port-forward.
+#   3901  → pod/sfu-0:3001   (HTTP API, /api/*, /ui/*)
+#   40001 → pod/sfu-0:40001  (ICE-TCP for browser→pod media)
+# The cloud overlay swaps these for a real ingress + per-pod media exposure;
+# the application code doesn't change shape.
 SFU_HTTP_PORT=3901
 SFU_TCP_PORT=40001
+SFU_URL="http://localhost:${SFU_HTTP_PORT}"
+CURL_OPTS=""
 ADMIN_TOKEN="${ADMIN_TOKEN:-admin}"
 
 # --- tiny tty helpers ---------------------------------------------------------
@@ -41,43 +48,34 @@ check "tilt CLI installed"              "command -v tilt"
 
 # --- pods ---------------------------------------------------------------------
 printf "\n${B}== pods ==${N}\n"
-for pod in sfu-0 sfu-1 sfu-2; do
-  check "$pod Ready" "kubectl -n $NS get pod $pod -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}' | grep -q True"
-done
-check "redis Ready"       "kubectl -n $NS get pod -l app=redis       -o jsonpath='{.items[0].status.conditions[?(@.type==\"Ready\")].status}' | grep -q True"
+check "sfu-0 Ready" "kubectl -n $NS get pod sfu-0 -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}' | grep -q True"
+check "redis Ready" "kubectl -n $NS get pod -l app=redis -o jsonpath='{.items[0].status.conditions[?(@.type==\"Ready\")].status}' | grep -q True"
 
-# --- port-forwards + pod targeting -------------------------------------------
+# --- port-forwards -----------------------------------------------------------
 printf "\n${B}== port-forwards ==${N}\n"
-check "tcp localhost:${SFU_HTTP_PORT} open" "nc -z -w1 localhost ${SFU_HTTP_PORT}"
-check "tcp localhost:${SFU_TCP_PORT} open"  "nc -z -w1 localhost ${SFU_TCP_PORT}"
+check "tcp localhost:${SFU_HTTP_PORT} open (HTTP)"    "nc -z -w1 localhost ${SFU_HTTP_PORT}"
+check "tcp localhost:${SFU_TCP_PORT} open (ICE-TCP)"  "nc -z -w1 localhost ${SFU_TCP_PORT}"
 
-# Determine which pod HTTP resolves to
-HEALTH_NODE=$(curl -s -m 3 -H "Authorization: Bearer ${ADMIN_TOKEN}" "http://localhost:${SFU_HTTP_PORT}/api/health" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('nodeId','?'))" 2>/dev/null || echo "?")
-note "HTTP ${SFU_HTTP_PORT} → pod: $HEALTH_NODE"
-
-# The ICE-TCP pf should target the same pod (see Tiltfile sfu-port-forwards).
-# We can't ask 40001 "who are you" directly (it's a raw mediasoup TCP socket),
-# so infer from the Tilt serve_cmd logs that both forwards hit the same pod.
-if [ "$HEALTH_NODE" = "sfu-0" ]; then
-  check "HTTP and ICE-TCP target same pod (sfu-0)" "true"
-else
-  check "HTTP and ICE-TCP target same pod (sfu-0)" "false"
-  note "  expected sfu-0 (Tiltfile pins pod/sfu-0); got '$HEALTH_NODE'"
-fi
+HEALTH_NODE=$(curl -s -m 3 -H "Authorization: Bearer ${ADMIN_TOKEN}" "${SFU_URL}/api/health" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('nodeId','?'))" 2>/dev/null || echo "?")
+note "${SFU_URL}/api/health → pod: $HEALTH_NODE"
 
 # --- app endpoints ------------------------------------------------------------
 printf "\n${B}== app endpoints ==${N}\n"
-check "GET /api/health 200"            "curl -s -f -m 3 -o /dev/null -H 'Authorization: Bearer ${ADMIN_TOKEN}' http://localhost:${SFU_HTTP_PORT}/api/health"
-check "GET /api/channels 200"          "curl -s -f -m 3 -o /dev/null -H 'Authorization: Bearer ${ADMIN_TOKEN}' http://localhost:${SFU_HTTP_PORT}/api/channels"
-check "GET /api/ice-servers 200"       "curl -s -f -m 3 -o /dev/null -H 'Authorization: Bearer ${ADMIN_TOKEN}' http://localhost:${SFU_HTTP_PORT}/api/ice-servers"
+check "GET /api/health 200"            "curl -s -f -m 3 -o /dev/null -H 'Authorization: Bearer ${ADMIN_TOKEN}' ${SFU_URL}/api/health"
+check "GET /api/channels 200"          "curl -s -f -m 3 -o /dev/null -H 'Authorization: Bearer ${ADMIN_TOKEN}' ${SFU_URL}/api/channels"
+check "GET /api/ice-servers 200"       "curl -s -f -m 3 -o /dev/null -H 'Authorization: Bearer ${ADMIN_TOKEN}' ${SFU_URL}/api/ice-servers"
+check "GET /api/cluster/topology 200"  "curl -s -f -m 3 -o /dev/null -H 'Authorization: Bearer ${ADMIN_TOKEN}' ${SFU_URL}/api/cluster/topology"
 
-# --- admin UI assets (catch pod restart wiping kubectl cp'd files) -----------
-printf "\n${B}== admin UI ==${N}\n"
-check "GET /admin/ 200"                   "curl -s -f -m 3 -o /dev/null http://localhost:${SFU_HTTP_PORT}/admin/"
-check "GET /admin/studio.html 200"        "curl -s -f -m 3 -o /dev/null http://localhost:${SFU_HTTP_PORT}/admin/studio.html"
-check "GET /admin/studio/main.js 200"     "curl -s -f -m 3 -o /dev/null http://localhost:${SFU_HTTP_PORT}/admin/studio/main.js"
-check "GET /admin/dashboard/main.js 200"  "curl -s -f -m 3 -o /dev/null http://localhost:${SFU_HTTP_PORT}/admin/dashboard/main.js"
-check "GET /admin/shared/api.js 200"      "curl -s -f -m 3 -o /dev/null http://localhost:${SFU_HTTP_PORT}/admin/shared/api.js"
+# /api/ice-servers is expected to return {iceServers: []} locally (no TURN
+# configured). If the body contains TURN entries, an overlay leaked LVS_TURN_*
+# env into the local SFU — flag it so we don't trigger TURN-relay paths.
+ICE_BODY=$(curl -s -m 3 -H "Authorization: Bearer ${ADMIN_TOKEN}" "${SFU_URL}/api/ice-servers" 2>/dev/null || echo '{}')
+if echo "$ICE_BODY" | python3 -c "import sys,json; d=json.load(sys.stdin); sys.exit(1 if any('turn' in str(s.get('urls','')) for s in d.get('iceServers', [])) else 0)" 2>/dev/null; then
+  check "/api/ice-servers has NO TURN (local default)" "true"
+else
+  check "/api/ice-servers has NO TURN (local default)" "false"
+  note "  unexpected TURN entry — body: $ICE_BODY"
+fi
 
 # --- runtime image dep check -------------------------------------------------
 # Catches the "dep not in image" failure mode (the prom-client MODULE_NOT_FOUND
@@ -138,8 +136,9 @@ if [ "$FAIL" -eq 0 ]; then
 else
   printf "${R}${FAIL} failed${N}, ${G}${PASS} passed${N}.\n"
   printf "${Y}→ Most common fixes:${N}\n"
-  printf "  • 'tilt up --port=10380' not running?   hack/dev-up.sh\n"
-  printf "  • port-forwards pointing at wrong pod?  kill stray kubectl / restart tilt\n"
-  printf "  • JS module 404?                         tilt re-syncs public/ on save\n"
+  printf "  • 'tilt up --port=10380' not running?       hack/dev-up.sh\n"
+  printf "  • localhost:${SFU_HTTP_PORT} closed?              kubectl port-forward stalled — restart Tilt sfu resource\n"
+  printf "  • localhost:${SFU_TCP_PORT} closed?            ICE-TCP port-forward died — restart Tilt sfu resource\n"
+  printf "  • Multiple SFU pods listed?                 HPA not pinned — check k8s/overlays/local/sfu-hpa-local-patch.yaml\n"
   exit 1
 fi

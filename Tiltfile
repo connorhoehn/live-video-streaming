@@ -19,20 +19,25 @@ if os.getenv('TILT_FORCE', '0') != '1':
 # projects on the default 10350. Override with `tilt up --port=NNNN`.
 #
 #   Tilt UI    → http://localhost:10380
-#   Admin UI   → http://localhost:3901/admin/        (legacy vanilla pages)
-#   React UI   → http://localhost:5199/ui/           (DEV — Vite HMR, fast iteration)
-#              → http://localhost:3901/ui/           (PROD-style — served from SFU pod)
-#   SFU API    → http://localhost:3901/api/
-#   ICE-TCP    → localhost:40001 (direct to sfu-0, no TURN)
-#   Coordinator→ http://localhost:4000
+#   SFU API    → http://localhost:3901/api/         (kubectl port-forward, single pod)
+#   React UI   → http://localhost:3901/ui/          (prod-style — served from SFU pod)
+#              → http://localhost:5199/ui/          (dev — Vite HMR, proxies to :3901)
+#   ICE-TCP    → localhost:40001                    (kubectl port-forward, sfu-0)
 #   Grafana    → http://localhost:3800
 #   Prom       → http://localhost:9190
 #   Redis      → localhost:6377
 #
+# Local edge = a kubectl port-forward to the single SFU pod. The application
+# layer (ChannelRouter + dcore-backed ARN ownership + transparent WHIP/WHEP
+# proxy via ForwardingRouter) runs UNCHANGED — local is a 1-of-1 cluster of
+# the same code that handles N-pod routing in the cloud overlay. The
+# Traefik + coturn-as-TURN edge templates are staged at k8s/cloud-edge/
+# for any cloud overlay that needs them.
+#
 # React SPA (ui/) — two modes:
-#   1. Dev: `ui-dev` local_resource runs `npm run dev` at :5173. Vite proxies
-#      /api and /admin to localhost:3901 so the SPA talks to the real SFU pod.
-#      HMR works for .tsx/.ts edits — no Docker rebuild.
+#   1. Dev: `ui-dev` local_resource runs `npm run dev` at :5199. Vite proxies
+#      /api to http://localhost:3901 so the SPA talks to the SFU pod through
+#      the kubectl port-forward. HMR works for .tsx/.ts edits — no Docker rebuild.
 #   2. Prod-style: the Dockerfile's ui-build stage runs `npm run build` and
 #      copies dist/ into /app/public/ui. The SFU's express server mounts it at
 #      /ui/* (see src/app.js). This is what production runs and what `tilt up`
@@ -95,18 +100,19 @@ docker_build(
 # K8s manifests — single source of truth via kustomize.
 #
 # The `local` overlay extends `base` with:
-#   - Dev-only pods: tester, wcli + local Traefik ingress (local-ivs.test).
-#   - SFU patch: 3 replicas (full distributed exercise), SEED_NODES for
-#     cross-pod gossip, MEDIASOUP_ANNOUNCED_IP_TCP=127.0.0.1 so browser
-#     publish works via `kubectl port-forward 40001:40001`.
+#   - Dev-only pods: tester, wcli.
+#   - Traefik v3 (hostNetwork :80/:443) + IngressRoute for local-ivs.test.
+#   - coturn hostNetwork + `use-auth-secret` HMAC mode so browsers can dial
+#     turn:local-ivs.test:3478 and coturn validates SFU-minted creds.
+#   - SFU patch: 3 replicas, SEED_NODES, LVS_TURN_URL + LVS_TURN_STATIC_SECRET.
+#     No more MEDIASOUP_ANNOUNCED_IP_TCP=127.0.0.1, no per-pod port-forwards.
 #   - managed-by=tilt label so the Tiltfile guard at line 13 recognizes
 #     ownership.
 #
 # Apply standalone (no Tilt):
 #   kubectl apply -k k8s/overlays/local/
 #
-# Environment matrix lives at k8s/README.md (base + local + dcore + ec2
-# overlays).
+# Environment matrix lives at k8s/README.md (base + local + ec2 overlays).
 # ---------------------------------------------------------------------------
 k8s_yaml(kustomize('k8s/overlays/local'))
 
@@ -114,82 +120,41 @@ k8s_yaml(kustomize('k8s/overlays/local'))
 # Infra port-forwards
 # ---------------------------------------------------------------------------
 k8s_resource('redis',    port_forwards='6377:6379',  labels=['infra'])
-k8s_resource('coturn',                                labels=['infra'])   # no pf — local dev uses direct ICE-TCP
+# coturn is in the base manifest but unused locally (no TURN for local dev —
+# browser reaches mediasoup directly via the SFU port-forward). Kept in the
+# graph so the deployment runs / its readiness is observable in the Tilt UI.
+k8s_resource('coturn', labels=['infra'])
 
 # ---------------------------------------------------------------------------
-# SFU: do NOT use Tilt's built-in port_forwards for the SFU StatefulSet.
-# Tilt routes those via the Service, which round-robins across the 3 replicas —
-# and our ICE-TCP 40001 candidate is announced as 127.0.0.1:40001 on ONE pod,
-# so HTTP and TCP must target the SAME pod. We pin to pod/sfu-0 via a
-# local_resource that runs `kubectl port-forward pod/sfu-0` directly.
+# SFU: single pod (replicas=1 + HPA pinned in the local overlay) reached via
+# two kubectl port-forwards:
+#   - 3901 → pod/sfu-0:3001   (HTTP API, /api/*, /ui/*, /admin/*)
+#   - 40001 → pod/sfu-0:40001 (ICE-TCP for browser→pod media)
+# The 1:1 ICE-TCP forward is what mediasoup's MEDIASOUP_ANNOUNCED_IP_TCP=127.0.0.1
+# advertisement points the browser at. Multi-pod soaks run on the cloud overlay
+# (where a real ingress + per-pod media exposure replaces these port-forwards).
 # ---------------------------------------------------------------------------
 k8s_resource('sfu',
+    port_forwards=['3901:3001', '40001:40001'],
     resource_deps=['redis'],
     labels=['app'])
 k8s_resource('tester', resource_deps=['sfu'], labels=['app'])
 k8s_resource('wcli',   resource_deps=['sfu'], labels=['app'])
 
 # ---------------------------------------------------------------------------
-# React SPA dev-server (Vite, HMR). Independent of the cluster — open
-# http://localhost:5173/ui/ for the fast-iteration path. Vite proxies /api
-# and /admin to localhost:3901, so this depends on sfu-port-forwards being
-# up if you want API calls to work, but the dev-server itself can boot
-# without the cluster (you'll just see fetch errors until the SFU is ready).
+# React SPA dev-server (Vite, HMR). Vite proxies /api → http://localhost:3901
+# so the SPA talks to the SFU pod through the kubectl port-forward (same path
+# the prod-style /ui/ build uses, just without HMR). Independent of the
+# cluster lifecycle — the dev-server can boot before the port-forward is
+# ready; fetches will start succeeding once the SFU pod comes up.
 # ---------------------------------------------------------------------------
 local_resource(
     'ui-dev',
-    # SFU_PORT=3901 matches the kubectl port-forward to pod/sfu-0:3001 set up
-    # by `sfu-port-forwards` below. vite.config.ts defaults to 3010 for the
-    # standalone single-node dev mode (no k8s).
-    serve_cmd='cd ui && SFU_PORT=3901 npm install --no-audit --no-fund && SFU_PORT=3901 npm run dev',
+    serve_cmd='cd ui && npm install --no-audit --no-fund && npm run dev',
     serve_dir='.',
     links=['http://localhost:5199/ui/'],
     labels=['app'],
     allow_parallel=True,
-)
-
-local_resource(
-    'sfu-port-forwards',
-    # Per-pod resilient port-forwards. Each SFU gets its own host port pair
-    # so the browser can directly target any pod:
-    #
-    #   sfu-0  →  http://localhost:3901/   (ICE-TCP on  :40001 — pod binds 40001)
-    #   sfu-1  →  http://localhost:3911/   (ICE-TCP on  :40011 — pod binds 40011)
-    #   sfu-2  →  http://localhost:3921/   (ICE-TCP on  :40021 — pod binds 40021)
-    #
-    # Critical: the ICE-TCP port-forwards are 1:1 (host:pod), not
-    # stagger-to-40001. mediasoup's listenInfo doesn't support a separate
-    # `announcedPort` — the announced port ALWAYS equals the bound port.
-    # So each pod must literally bind a different internal TCP port (see
-    # src/app.js — `baseTcpPort + ordinal*10`), and each port-forward
-    # maps that same port 1:1 from host to pod. Without this, browser
-    # ICE-checks for sfu-1/sfu-2 routed through 127.0.0.1:40001 → sfu-0
-    # (the only pod actually listening there) → unrecognized ICE ufrag
-    # → connection-state=failed after 15s.
-    #
-    # Resilient: hack/port-forward-resilient.sh restarts the tunnel on
-    # disconnect with 2s backoff. `until` waits each pod ready before
-    # binding its host ports.
-    serve_cmd='''
-      for ord in 0 1 2; do
-        until kubectl -n live-streaming get pod sfu-$ord -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null | grep -q True; do
-          sleep 1
-        done
-        http_port=$((3901 + ord * 10))
-        tcp_port=$((40001 + ord * 10))
-        echo "sfu-$ord Ready  →  http://localhost:$http_port/  (ICE-TCP $tcp_port:$tcp_port)"
-        hack/port-forward-resilient.sh live-streaming pod/sfu-$ord $http_port:3001     http &
-        hack/port-forward-resilient.sh live-streaming pod/sfu-$ord $tcp_port:$tcp_port tcp  &
-      done
-      wait
-    ''',
-    resource_deps=['sfu'],
-    links=[
-      'http://localhost:3901/ui/',   # sfu-0
-      'http://localhost:3911/ui/',   # sfu-1
-      'http://localhost:3921/ui/',   # sfu-2
-    ],
-    labels=['app'],
 )
 
 # ---------------------------------------------------------------------------

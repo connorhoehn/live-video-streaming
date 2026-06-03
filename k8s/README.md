@@ -16,11 +16,36 @@ additive until the Tiltfile is migrated.
 
 ## Environment matrix
 
-| Setup             | Announced UDP IP | Announced TCP IP | coturn       | Notes                                           |
-|-------------------|------------------|------------------|--------------|-------------------------------------------------|
-| Local (Colima)    | pod IP           | 127.0.0.1        | hostNetwork  | port-forward TCP 40001 to pod/sfu-0             |
-| EC2 single-pod    | pod EIP          | pod EIP          | LoadBalancer | direct UDP for most clients                     |
-| EC2 multi-pod     | per-pod EIP      | per-pod EIP      | LoadBalancer | one EIP per StatefulSet ordinal (IRSA required) |
+The local + EC2 paths share one networking topology: a single host-reachable
+entry point for the API + UI, and coturn as a TURN relay for browser→pod
+media. No browser ever dials a mediasoup pod directly; coturn relays into
+the cluster network.
+
+| Setup             | Announced UDP IP | Announced TCP IP | coturn exposure                   | Browser entry             |
+|-------------------|------------------|------------------|-----------------------------------|---------------------------|
+| Local (Colima)    | pod IP           | pod IP           | hostNetwork (:3478 on Colima VM)  | `https://local-ivs.test`  |
+| EC2 single-pod    | pod EIP          | pod EIP          | LoadBalancer (NLB)                | `https://streaming.<dns>` |
+| EC2 multi-pod     | per-pod EIP      | per-pod EIP      | LoadBalancer (NLB)                | `https://streaming.<dns>` |
+
+### Per-environment env vars
+
+The SFU and coturn read the same set of env vars in every environment; only
+the values change. Set these via Secrets / sealed-secrets / SOPS in prod:
+
+| Env var                  | Consumer    | Local value                     | Prod value (example)            |
+|--------------------------|-------------|---------------------------------|---------------------------------|
+| `LVS_TURN_URL`           | SFU         | `turn:local-ivs.test:3478`      | `turn:turn.streaming.example:3478` |
+| `LVS_TURN_STATIC_SECRET` | SFU + coturn | `turn-shared-secret` Secret     | `turn-shared-secret` sealed Secret |
+| `LVS_TURN_TTL_SECONDS`   | SFU         | `7200`                          | `7200`                          |
+| `LVS_TURN_REALM`         | coturn      | `local-ivs.test`                | `streaming.example.com`         |
+| `ICE_TRANSPORT_POLICY`   | SFU + UI    | `all` (default)                 | `relay` for strict-NAT envs     |
+| `EXTERNAL_IP`            | coturn      | unset (pod IP works on Colima)  | NLB / EIP IPv4                  |
+
+The SFU's `GET /api/ice-servers` reads `LVS_TURN_URL` +
+`LVS_TURN_STATIC_SECRET` and mints time-bound `use-auth-secret` credentials
+per browser fetch (see `src/api/ice-servers.js`). coturn validates with the
+same secret. Rotate by bumping the Secret and `kubectl rollout restart`
+both `deployment/coturn` and `statefulset/sfu`.
 
 ## Local (Colima / Tilt)
 
@@ -35,13 +60,26 @@ kubectl apply -k k8s/overlays/local
 ```
 
 This overlay:
-- Re-enables `hostNetwork: true` on the coturn Deployment and binds it on
-  both `127.0.0.1` and the node host IP, matching the working local setup.
-- Sets `MEDIASOUP_ANNOUNCED_IP_TCP=127.0.0.1` on the SFU StatefulSet so the
-  browser's ICE-TCP candidate resolves to a reachable address once
-  `kubectl port-forward pod/sfu-0 40001:40001` is running.
-- Adds the traefik ingress on `local-ivs.test` with a cert-manager self-signed
-  CA.
+- Installs Traefik v3 as the single ingress controller, bound on
+  `hostNetwork :80 / :443` so the host reaches it via Colima's port
+  forwarding (no NodePort, no per-pod kubectl port-forward).
+- Adds a Traefik `IngressRoute` for `local-ivs.test` → `sfu` Service, TLS
+  served by the cert-manager `ca-issuer` chain in base.
+- Re-enables `hostNetwork: true` on the coturn Deployment and switches it to
+  `use-auth-secret` HMAC mode, sourcing the shared secret from the
+  `turn-shared-secret` Secret in the overlay.
+- Patches the SFU StatefulSet with `LVS_TURN_URL` +
+  `LVS_TURN_STATIC_SECRET` (same Secret) so `GET /api/ice-servers` mints
+  browser-facing time-bound credentials and the browser dials
+  `turn:local-ivs.test:3478` instead of the mediasoup pod directly.
+
+One-time host setup:
+
+```
+echo "127.0.0.1 local-ivs.test" | sudo tee -a /etc/hosts
+```
+
+`hack/doctor.sh` and the Tiltfile `etc-hosts-check` resource verify this.
 
 ## EC2 / EKS
 
@@ -98,8 +136,15 @@ no ingress is created. This is mainly useful for CI and smoke testing.
 
 ## Caveats and deferred work
 
-- coturn credentials (`REPLACED:REPLACED`) are still hardcoded. Rotate via a
-  Secret overlay before any real production use.
+- The local overlay's `turn-shared-secret` Secret ships a committed dev
+  value. Production overlays MUST replace this Secret out-of-band (sealed-
+  secrets / SOPS / external-secrets operator). coturn and the SFU consume
+  the same Secret, so rotation = bump the Secret + `kubectl rollout restart`
+  both `deployment/coturn` and `statefulset/sfu`.
+- The legacy static `REPLACED:REPLACED` mode is still supported in the base
+  ConfigMap as a fallback for environments that don't yet set
+  `LVS_TURN_STATIC_SECRET` (the entrypoint script picks the auth mode at
+  pod-start). Remove the fallback once every overlay has migrated.
 - The `dtls-cert` Secret in `base/dtls-cert.yaml` is a committed dev cert.
   In prod, override it with a sealed/sops-encrypted Secret in the overlay.
 - The EC2 per-pod EIP binding assumes one SFU pod per EC2 node (enforced by

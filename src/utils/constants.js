@@ -4,6 +4,12 @@ exports.HOST = process.env.HOST || 'localhost';
 exports.COORDINATOR_URL = process.env.COORDINATOR_URL || 'http://localhost:4000';
 exports.SIGNALING_SERVER = process.env.SIGNALING_SERVER || 'http://localhost:3000';
 
+// HTTP response header names used by the channel-router endpoints
+// (/api/route/:arn, /api/cluster/topology). Centralized so the
+// SDK/gateway and the route handlers can match on a single string.
+exports.LVS_OWNER_NODE_HEADER = 'X-LVS-Owner-Node';
+exports.LVS_LEASE_EXPIRES_HEADER = 'X-LVS-Lease-Expires';
+
 // MediaSoup configuration
 exports.createMediasoupConfig = () => {
   const portOffset = (exports.PORT - 3000) * 1000;

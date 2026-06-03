@@ -283,6 +283,28 @@ recordingRepairTotal.labels('fail').inc(0);
 recordingRepairTotal.labels('exhausted').inc(0);
 recordingSilentEmptyTotal.inc(0);
 
+// Transparent channel forwarding (hub#2159 follow-up).
+//
+// Replaces the prior 421-Misdirected path: when a WHIP/WHEP arrives on a
+// non-owning pod, the SFU proxies the request to the owner pod over HTTP
+// via ChannelRouter.proxyRequestToOwner — the browser never sees a 421,
+// only the eventual successful response from whichever pod it hit.
+// `status='success'` means the owner returned a 2xx/3xx/4xx (proxy hop
+// itself worked); `status='error'` covers 5xx upstream, transport
+// failures, timeouts, and unknown-owner refusals. Sustained high
+// `kind=whip,status=success` rate is the new "LB has no ownership
+// affinity" signal.
+const channelForwardProxiedTotal = new Counter({
+  name: 'channel_forward_proxied_total',
+  help: 'WHIP/WHEP requests transparently proxied to the channel owner pod',
+  labelNames: ['kind', 'status'],
+  registers: [register]
+});
+channelForwardProxiedTotal.labels('whip', 'success').inc(0);
+channelForwardProxiedTotal.labels('whip', 'error').inc(0);
+channelForwardProxiedTotal.labels('whep', 'success').inc(0);
+channelForwardProxiedTotal.labels('whep', 'error').inc(0);
+
 module.exports = {
   // Metric objects (exposed for tests and advanced wiring; prefer setters below).
   clusterSize,
@@ -302,6 +324,7 @@ module.exports = {
   recordingFinalizeHardCeilingTotal,
   recordingRepairTotal,
   recordingSilentEmptyTotal,
+  channelForwardProxiedTotal,
   admissionGateUtilization,
   activeSessions,
   mediasoupWorkerCpuSecondsTotal,
@@ -331,6 +354,11 @@ module.exports = {
   // 2026-06-02 silent-crash fix: ffmpeg exited (clean OR torn-down) with
   // no playable media. Operator alerts on rate > 0 / 5m.
   incRecordingSilentEmpty: () => recordingSilentEmptyTotal.inc(),
+  // Transparent proxy hop. kind: 'whip' | 'whep'. status: 'success' | 'error'.
+  // See `channelForwardProxiedTotal` declaration for the success/error
+  // semantics (success = proxy hop worked end-to-end; error = transport
+  // failure, 5xx upstream, timeout, or no known owner).
+  incChannelForwardProxied: (kind, status) => channelForwardProxiedTotal.labels(kind, status).inc(),
   setActiveSessions: (n) => activeSessions.set(n),
   // Pass the per-interval delta (seconds of CPU consumed since last sample).
   // Counter is monotonic; gauge is instantaneous fraction-of-one-core.

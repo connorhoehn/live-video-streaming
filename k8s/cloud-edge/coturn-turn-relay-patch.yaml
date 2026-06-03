@@ -1,0 +1,51 @@
+# Local (Colima) coturn overrides.
+#
+# Goal: make coturn host-reachable as `turn:local-ivs.test:3478` AND switch it
+# to `use-auth-secret` so the SFU's GET /api/ice-servers can mint time-bound
+# HMAC credentials per browser request. This is the foundation of the
+# "no-Mac-networking-hacks" architecture — browsers reach coturn through the
+# host loopback (Colima forwards :3478 to the VM), and coturn relays media
+# into the cluster network to the mediasoup pods. No more kubectl
+# port-forward per pod, no more MEDIASOUP_ANNOUNCED_IP_TCP=127.0.0.1.
+#
+# Why hostNetwork: Colima's UDP loopback path is reliable from the host to
+# the VM, but only when the receiving process binds the host port directly
+# rather than going through a Service. Binding via hostNetwork puts coturn's
+# listening sockets on the Colima VM's host network namespace, which Colima
+# forwards 1:1 from the macOS host. This avoids both kubectl port-forward
+# (TCP-only) and Service NodePort (extra hop, ephemeral ports).
+#
+# Relay-port range: turnserver.conf in the ConfigMap pins 49152-49199 (50
+# ports → ~25 concurrent sessions). All in that range are bound on hostNetwork
+# too. EC2 overlay widens this to the full 49152-65535 range over an NLB.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coturn
+  namespace: live-streaming
+spec:
+  template:
+    spec:
+      hostNetwork: true
+      # When hostNetwork is enabled coredns inside the pod resolves against
+      # the host's /etc/resolv.conf, which on Colima points back to the VM
+      # nameserver and misses cluster-internal Service names. Coturn doesn't
+      # currently need cluster DNS (no upstream Service calls), but flipping
+      # the policy keeps future env-var overrides simpler.
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: coturn
+          env:
+            # Realm = the hostname the browser dials. Must match the host the
+            # SFU advertises in /api/ice-servers, otherwise coturn rejects the
+            # allocation with 401 Stale Nonce.
+            - name: LVS_TURN_REALM
+              value: "local-ivs.test"
+            # Shared HMAC secret. Must be identical to the env the SFU pod
+            # reads (see sfu-local-patch.yaml). Sourced from a Secret so a
+            # rotation = bump the Secret + rollout-restart both deployments.
+            - name: LVS_TURN_STATIC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: turn-shared-secret
+                  key: secret

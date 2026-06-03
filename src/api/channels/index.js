@@ -59,6 +59,67 @@ function makeWhipHandler(deps) {
     // hub#1233 — fall back to module log if upstream middleware didn't run
     // (older test rigs mount the router without the app's traceContext).
     if (!req.log) req.log = log;
+
+    // ChannelRouter ownership gate (hub#2159 / SERVER-CORE handoff).
+    //
+    // WHIP is a publish — exactly one pod can own a channel's producer state
+    // at a time. Try to atomically claim ownership; if another pod already
+    // owns this ARN, transparently PROXY the request to the owner pod via
+    // ChannelRouter.proxyRequestToOwner. The browser sees ONE response —
+    // never a 421 redirect, never a Location header it has to follow. The
+    // owner pod's response (status, headers, body — including Location for
+    // subsequent PATCH/DELETE) is streamed back unchanged.
+    //
+    // Loop protection: the X-Sfu-Proxied header on the inbound request
+    // means we're already a proxy hop; in that case we do NOT re-proxy
+    // (a second hop means cluster ownership state is inconsistent and the
+    // safest action is to handle locally).
+    //
+    // Wired via deps.channelRouter (set on app.dependencies in app.js),
+    // with fallback to deps.app.getChannelRouter() for older test rigs.
+    // We tolerate both being absent so test rigs that don't construct an
+    // Application instance keep working.
+    try {
+      const channelRouter = deps.channelRouter
+        || (deps.app && typeof deps.app.getChannelRouter === 'function'
+              ? deps.app.getChannelRouter() : null);
+      const alreadyProxied = req.headers['x-sfu-proxied'] === '1';
+      if (channelRouter && typeof channelRouter.claim === 'function' && !alreadyProxied) {
+        const arnForClaim = decodeURIComponent(req.params.arn);
+        const claimResult = await channelRouter.claim(arnForClaim);
+        if (claimResult && claimResult.owned === false) {
+          const ownerNodeId = claimResult.ownerNodeId || null;
+          req.log.info(
+            { arn: arnForClaim, ownerNodeId },
+            'WHIP non-owner — proxying transparently to owner'
+          );
+          metrics.observeWhip('proxied', (Date.now() - whipStart) / 1000);
+          if (typeof channelRouter.proxyRequestToOwner === 'function') {
+            await channelRouter.proxyRequestToOwner(arnForClaim, req, res);
+          } else {
+            // ChannelRouter on this pod doesn't expose the proxy method
+            // (older build / dep injection without it). Fall back to a
+            // 503 so the FE retries — strictly better than a 421 that
+            // bypasses the "no browser sees routing" contract.
+            req.log.warn({ arn: arnForClaim, ownerNodeId },
+              'WHIP: ChannelRouter has no proxyRequestToOwner — returning 503');
+            if (!res.headersSent) {
+              res.status(503).set('Retry-After', '1')
+                .type('application/json')
+                .send(JSON.stringify({ error: 'transient routing — retry', retryAfter: 1 }));
+            }
+          }
+          whipOutcome = 'proxied';
+          return;
+        }
+      }
+    } catch (err) {
+      // Routing-layer failure must NEVER 5xx a WHIP — fall through and
+      // serve locally. Operators see this via the log + the absence of
+      // the proxy counter ticking.
+      req.log.warn({ err: err && err.message }, 'ChannelRouter.claim failed (continuing as local owner)');
+    }
+
     // hub#1242 — idempotency check BEFORE the admission gate so cache hits
     // don't consume a gate slot. A retry from a network blip between
     // `res.send(answerSdp)` and FE `setRemoteDescription()` arrives with the

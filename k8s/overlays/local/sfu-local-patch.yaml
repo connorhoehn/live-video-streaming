@@ -1,22 +1,22 @@
 # JSON Patch (RFC 6902): apply Tilt-specific dev overrides on top of the base.
 #
-# Why JSON Patch instead of strategic-merge:
-#   - strategic-merge would emit a full StatefulSet spec on every apply,
-#     which can collide with `spec: Forbidden` on immutable fields when the
-#     deployed StatefulSet diverges (e.g. after a Tilt image-tag rewrite
-#     restarted the pods without reapplying the manifest).
-#   - JSON Patch is surgical: only the specific fields named here change.
+# Local overlay = single-pod SFU behind a host port-forward. The
+# production-shape application code (ChannelRouter, ForwardingRouter,
+# proxyRequestToOwner) keeps working as a 1-of-1 cluster, and is the same
+# code path that handles N-pod ownership routing in the cloud overlay.
 #
-# This overlay turns the base into a *fully distributed dev cluster*:
-#   - 3 SFU replicas so Raft / mesh fan-out / cross-pod media all exercise.
-#   - SEED_NODES uses the headless StatefulSet DNS so cross-pod gossip
-#     converges without manual configuration.
-#   - MEDIASOUP_ANNOUNCED_IP_TCP=127.0.0.1 so the browser-publish path
-#     works via `kubectl port-forward pod/sfu-0 40001:40001` — ICE-TCP
-#     candidates point at the host loopback, the port-forward routes to
-#     sfu-0's WebRtcServer.
-#   - managed-by=tilt label so the Tiltfile guard at line 13 recognizes
-#     the deployment as its own and won't refuse to take over.
+# Why single pod for local:
+#   - kubectl port-forward `pod/sfu-0:40001 → localhost:40001` is enough to
+#     give the browser a reachable ICE-TCP candidate. Multi-pod requires
+#     per-pod ICE-TCP exposure (NodePort / TURN / per-pod forwards), which
+#     is what the cloud overlay is for.
+#   - The full multi-pod routing path is exercised by the unit / integration
+#     tests in test/, not by local browser sessions.
+#
+# Why JSON Patch instead of strategic-merge: strategic-merge emits a full
+# StatefulSet spec on every apply, which collides with `spec: Forbidden` on
+# immutable fields when the deployed StatefulSet diverges. JSON Patch is
+# surgical — only the named fields change.
 
 # ── managed-by label so Tiltfile recognizes the StatefulSet ────────────────
 - op: add
@@ -24,28 +24,30 @@
   value:
     managed-by: tilt
 
-# ── Keep 3 replicas (base default) for distributed-feature exercise ────────
-# (No-op replace — leaves base's `replicas: 3` in place. Documented here so
-# someone tweaking this overlay knows it's an *intentional* choice. To run
-# a single-pod dev cluster instead, change to `value: 1`.)
+# ── 1 replica — local dev is single-pod ───────────────────────────────────
 - op: replace
   path: /spec/replicas
-  value: 3
+  value: 1
 
-# ── SEED_NODES for cross-pod gossip via headless StatefulSet DNS ───────────
+# ── Browser-reachable URL the SFU advertises into gossip metadata.tags ────
+# ChannelRouter.resolveRoute() reads this when formatting RouteResponse.whipUrl
+# / whepUrl / wsUrl. With a single pod and a 3901→pod/sfu-0:3001 port-forward,
+# every browser sees http://localhost:3901 as the canonical entry.
 - op: add
   path: /spec/template/spec/containers/0/env/-
   value:
-    name: SEED_NODES
-    value: "sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101"
+    name: LVS_BROWSER_URL
+    value: "http://localhost:3901"
 
-# ── Browser-publishable: ICE-TCP candidate IP = host loopback ──────────────
-# Cross-pod media still uses UDP via MEDIASOUP_ANNOUNCED_IP (pod IP, from
-# downward API). Browser publishes prefer ICE-TCP because UDP rarely works
-# host→pod on colima/k3d; the TCP candidate routes via the kubectl
-# port-forward at 40001:40001.
+# ── Mediasoup announces 127.0.0.1 for ICE-TCP so browser candidates match ─
+# the host:port the kubectl port-forward exposes. The base sets
+# MEDIASOUP_ANNOUNCED_IP=$(POD_IP) for UDP, which works fine because the
+# port-forward maps localhost:40001 1:1 to pod TCP 40001. ICE-UDP is
+# unreachable from the host (kubectl port-forward doesn't relay UDP) —
+# acceptable for local; production exposes proper UDP candidates.
 - op: add
   path: /spec/template/spec/containers/0/env/-
   value:
     name: MEDIASOUP_ANNOUNCED_IP_TCP
     value: "127.0.0.1"
+

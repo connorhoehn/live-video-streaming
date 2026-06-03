@@ -40,6 +40,7 @@ export function DashboardLayout() {
           </div>
         ) : null}
         <NavLink to="/channels" className={sidebarLink}>Channels</NavLink>
+        <NavLink to="/hangout" className={sidebarLink}>Hangouts</NavLink>
         <NavLink to="/nodes" className={sidebarLink}>Nodes</NavLink>
         <NavLink to="/cluster" className={sidebarLink}>Cluster</NavLink>
         <NavLink to="/recordings" className={sidebarLink}>Recordings</NavLink>

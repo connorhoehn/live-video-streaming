@@ -12,6 +12,8 @@ import { ClusterOverview } from './routes/cluster/ClusterOverview';
 import { RecordingList } from './routes/recordings/RecordingList';
 import { MetricsOverview } from './routes/metrics/MetricsOverview';
 import { TestClient } from './routes/TestClient';
+import { HangoutLobby } from './routes/hangout/HangoutLobby';
+import { HangoutRoom } from './routes/hangout/HangoutRoom';
 import { DashboardRedirect, StudioRedirect, WatchRedirect, HlsRedirect } from './routes/redirects';
 
 export function App() {
@@ -31,6 +33,8 @@ export function App() {
           <Route path="/cluster" element={<ClusterOverview />} />
           <Route path="/recordings" element={<RecordingList />} />
           <Route path="/metrics" element={<MetricsOverview />} />
+          <Route path="/hangout" element={<HangoutLobby />} />
+          <Route path="/hangout/:arn" element={<HangoutRoom />} />
           <Route path="/test" element={<TestClient />} />
         </Route>
 

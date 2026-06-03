@@ -25,6 +25,7 @@ const SessionStore = require('./services/sessionStore');
 const DenyList = require('./services/denyList');
 const DenyListWatcher = require('./workers/denyListWatcher');
 const ChannelOwnershipRouter = require('./cluster/channel-ownership-router');
+const ChannelRouter = require('./cluster/ChannelRouter');
 const buildCoordination = require('./cluster/coordination');
 const QoeCollector = require('./services/qoeCollector');
 const WebhookDispatcher = require('./services/webhookDispatcher');
@@ -885,6 +886,43 @@ class Application {
       };
     }
 
+    // ChannelRouter — IVS-parity channel routing primitive.
+    // Wraps ResourceRouter (entity registry of who owns each ARN) with a
+    // LeasedKVLock per channel so Redis sees `channel:owner:<arn>` and
+    // operators can reason about ownership without poking the entity store.
+    // Exposes the WHIP/WHEP/WS URL formatting and cluster topology view
+    // consumed by /api/route/:arn + /api/cluster/topology.
+    //
+    // Stamp browserUrl + iceTcpAddress into the local node metadata.tags so
+    // they propagate over gossip. ClusterManager reads nodeMetadata.tags on
+    // every outbound NodeInfo, so mutating the tags map here is sufficient
+    // — peers see the values on the next gossip round. Without this, peers
+    // can't format URLs for channels owned on this pod.
+    const browserUrl = process.env.LVS_BROWSER_URL
+      || `http://${process.env.HOST || 'localhost'}:${this.config.sfuPort}`;
+    const iceTcpAddress = process.env.LVS_BROWSER_ICE_TCP
+      || `${this.config.mediasoupAnnouncedIp || 'localhost'}:${(parseInt(process.env.MEDIASOUP_RTC_TCP_PORT, 10) || 40001)}`;
+    if (clusterAdapter.clusterManager) {
+      const cm = clusterAdapter.clusterManager;
+      // nodeMetadata is private but mutable — same pattern as anywhere
+      // dcore exposes a config object by reference. Falls back to an
+      // empty tags object on first stamp.
+      if (!cm.nodeMetadata) cm.nodeMetadata = {};
+      cm.nodeMetadata.tags = {
+        ...(cm.nodeMetadata.tags || {}),
+        browserUrl,
+        iceTcpAddress,
+      };
+    }
+    this._channelRouter = new ChannelRouter({
+      cluster: clusterAdapter.cluster,
+      redisClient: this.dependencies.channelRedis && this.dependencies.channelRedis.client,
+      nodeId: this.config.nodeId,
+      browserUrl,
+      iceTcpAddress,
+    });
+    this.dependencies.channelRouter = this._channelRouter;
+
     // Build coordination façade — unified interface for all callers
     this.dependencies._clusterAdapter = clusterAdapter;
     this.dependencies.coordination = buildCoordination(this.dependencies);
@@ -1048,7 +1086,12 @@ class Application {
     sfuApp.use('/api', apiRoutes({
       ...this.dependencies,
       kernel: this.dependencies.clusterAdapter && this.dependencies.clusterAdapter.cluster,
-      nodeId: this.config.nodeId
+      nodeId: this.config.nodeId,
+      // Expose the Application so handlers can reach `getChannelRouter()`.
+      // Preferred path is `deps.channelRouter` (already on dependencies),
+      // but `deps.app.getChannelRouter()` is kept as a back-compat hook for
+      // the inlined WHIP handler in src/api/channels/index.js.
+      app: this,
     }));
 
     this.dependencies.nodeId = this.config.nodeId;
@@ -1326,6 +1369,16 @@ class Application {
       await this.dependencies.singletonManager.stop();
     }
 
+    // Release every channel ownership lease so peers re-route immediately
+    // instead of waiting for the dcore FailureDetector deadTimeout. Runs
+    // BEFORE clusterAdapter.shutdown so the entity-registry release messages
+    // can still propagate over gossip.
+    if (this._channelRouter) {
+      try { await this._channelRouter.releaseAll(); } catch (err) {
+        log.warn({ err: err.message }, 'channelRouter.releaseAll failed');
+      }
+    }
+
     // Stop distributed-core cluster (graceful leave)
     if (this.dependencies.clusterAdapter) {
       await this.dependencies.clusterAdapter.shutdown();
@@ -1361,6 +1414,16 @@ class Application {
 
   getServers() {
     return this.servers;
+  }
+
+  /**
+   * Public getter for the ChannelRouter primitive. Wired in
+   * initializeCluster() — null before initialize() resolves. Consumed by
+   * the /api/route/:arn + /api/cluster/topology handlers.
+   * @returns {ChannelRouter | null}
+   */
+  getChannelRouter() {
+    return this._channelRouter || null;
   }
 }
 

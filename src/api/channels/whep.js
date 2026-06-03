@@ -65,6 +65,20 @@ function _matchesExcluded(pid, exclude) {
   return false;
 }
 
+// True when meshPipeManager carries at least one piped producer for `arn`.
+// Used by the WHEP ownership gate: if we're NOT the owner but ARE part of
+// the mesh fan-out for the channel, serving locally is correct and
+// strictly cheaper than proxying. The pipe was set up by the publishing
+// pod via MeshPipeManager.fanOutProducer; until the pipe drops there is
+// at least one producer here we can consume from.
+function _hasMeshPipedProducerForArn(deps, arn) {
+  if (!deps || !deps.meshPipeManager || !deps.meshPipeManager.pipedProducers) return false;
+  for (const info of deps.meshPipeManager.pipedProducers.values()) {
+    if (info && info.roomId === arn) return true;
+  }
+  return false;
+}
+
 function findProducerOfKind(deps, arn, kind, participantId, opts) {
   const exclude = opts && opts.exclude;
   const room = deps.roomManager.getRoom(arn);
@@ -187,23 +201,62 @@ module.exports = (deps) => {
       return res.status(404).type('text/plain').send('channel not found');
     }
 
-    // Phase 2: If distributed-core is active, proxy to owner if channel is on another node.
-    // Bypass via `X-SFU-Direct: 1` header or `?direct=1` query — used by the
-    // local-dev multi-pod test flow so opening http://localhost:39N1/.../whep
-    // actually keeps the consumer on pod sfu-N (served from the piped
-    // producer) instead of bouncing the request to the owner. Outside
-    // local dev this should stay off — direct-mode skips ownership routing
-    // and can produce duplicate consumers across pods.
+    // ChannelRouter ownership routing (hub#2159 follow-up).
+    //
+    // WHEP is a subscribe. If this pod owns the channel → serve locally.
+    // If this pod has a mesh-piped producer for the channel (cross-pod
+    // fan-out is already active) → serve locally from the pipe. Else →
+    // transparently proxy to the owner pod. The browser sees ONE
+    // response and never learns about routing.
+    //
+    // Bypass via `X-SFU-Direct: 1` header / `?direct=1` query — local-dev
+    // multi-pod test flow forces piped serving. The X-Sfu-Proxied header
+    // means an in-cluster hop already happened — handle locally to avoid
+    // re-proxy loops.
+    //
+    // Old path (clusterAdapter.roomScope.getEntity + proxySignalingRequest)
+    // remains as a fallback for test rigs that don't construct a full
+    // ChannelRouter. The new path is preferred.
     const directMode = req.headers['x-sfu-direct'] === '1' || (req.query && req.query.direct === '1');
-    if (deps.clusterAdapter && !req.headers['x-sfu-proxied'] && !directMode) {
-      const entity = deps.clusterAdapter.roomScope.getEntity(arn);
-      if (entity && !deps.clusterAdapter.roomScope.isLocal(arn)) {
-        req.log.info({ ownerNodeId: entity.ownerNodeId }, 'WHEP proxying to owner');
-        return proxySignalingRequest(req, res, {
-          coordination: deps.coordination,
-          targetNodeId: entity.ownerNodeId,
-          path: `/api/channels/${encodeURIComponent(arn)}/whep`,
-        });
+    const alreadyProxied = req.headers['x-sfu-proxied'] === '1';
+    if (!directMode && !alreadyProxied) {
+      const channelRouter = deps.channelRouter
+        || (deps.app && typeof deps.app.getChannelRouter === 'function'
+              ? deps.app.getChannelRouter() : null);
+      if (channelRouter && typeof channelRouter.getOwnerNodeId === 'function') {
+        let ownerNodeId = null;
+        try {
+          ownerNodeId = await channelRouter.getOwnerNodeId(arn);
+        } catch (err) {
+          req.log.warn({ err: err && err.message }, 'WHEP getOwnerNodeId failed (continuing as local)');
+        }
+        const isOwner = ownerNodeId && ownerNodeId === channelRouter.nodeId;
+        const hasPipedProducer = !isOwner && _hasMeshPipedProducerForArn(deps, arn);
+        if (!isOwner && !hasPipedProducer && ownerNodeId
+            && typeof channelRouter.proxyRequestToOwner === 'function') {
+          req.log.info({ ownerNodeId }, 'WHEP non-owner — proxying transparently to owner');
+          if (gateAcquired) { deps.admissionGate.release(); gateAcquired = false; }
+          await channelRouter.proxyRequestToOwner(arn, req, res);
+          return;
+        }
+        if (hasPipedProducer) {
+          req.log.info({ ownerNodeId }, 'WHEP non-owner — serving locally from mesh-piped producer');
+        }
+        // owner === local OR no known owner OR has piped producer → fall through
+      } else if (deps.clusterAdapter && deps.clusterAdapter.roomScope) {
+        // Back-compat: older clusterAdapter-only path. Kept so the
+        // existing test rigs that construct ClusterAdapter (without
+        // ChannelRouter) still proxy.
+        const entity = deps.clusterAdapter.roomScope.getEntity(arn);
+        if (entity && !deps.clusterAdapter.roomScope.isLocal(arn)) {
+          req.log.info({ ownerNodeId: entity.ownerNodeId }, 'WHEP proxying to owner (legacy path)');
+          if (gateAcquired) { deps.admissionGate.release(); gateAcquired = false; }
+          return proxySignalingRequest(req, res, {
+            coordination: deps.coordination,
+            targetNodeId: entity.ownerNodeId,
+            path: `/api/channels/${encodeURIComponent(arn)}/whep`,
+          });
+        }
       }
     }
 
