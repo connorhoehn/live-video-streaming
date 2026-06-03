@@ -2286,9 +2286,17 @@ class RecordingManager {
     if (audioLabels.length > 0) {
       argv.push('-c:a', 'aac', '-b:a', '128k', '-ar', '48000');
     }
+    // `-f mp4` is REQUIRED: outputFile is composed.mp4.tmp-<jobId> (atomic
+    // write before the rename). The `.tmp-<jobId>` extension defeats
+    // ffmpeg's filename-based muxer inference, producing
+    //   Unable to choose an output format for '<file>'; use a standard
+    //   extension for the filename or specify the format manually.
+    // and exit code 234. Same flag the recording-leg spawn uses
+    // (lines 706-707, 1775-1776).
     argv.push(
       '-max_muxing_queue_size', '1024',
       '-movflags', '+faststart',
+      '-f', 'mp4',
       outputFile,
     );
     return { argv, cols, rows, videoCount: videoLabels.length, audioCount: audioLabels.length };

@@ -1209,12 +1209,22 @@ module.exports = (deps) => {
   // recording; if a stale pointer sends us a recording from another
   // pod, we 409 with `recordedNodeId` so the caller can re-route.
   function _composeBuildCandidates(rec, segDir) {
+    // De-dupe by file path. Recording sessions whose tracks[] grows
+    // duplicate entries — same legId pushed twice when the same
+    // (participantId, kind) pair fires producerAdded across a reconnect —
+    // would otherwise feed the same mp4 into xstack twice, doubling tile
+    // count, breaking grid math, and surfacing as "5 speakers" / 2x2 grid
+    // when there are really only 2 unique legs.
+    const seen = new Set();
     const candidates = [];
     for (const t of (rec.tracks || [])) {
       const fnMatch = (t.file || t.url || t.key || '').match(/(?:peer_leg-\d+|recording_\d+)\.mp4$/);
       if (!fnMatch) continue;
+      const file = path.join(segDir, fnMatch[0]);
+      if (seen.has(file)) continue;
+      seen.add(file);
       candidates.push({
-        file: path.join(segDir, fnMatch[0]),
+        file,
         legId: t.legId || null,
         participantId: t.participantId || null,
         integrity: t.integrity || null,
@@ -1223,7 +1233,10 @@ module.exports = (deps) => {
     for (const s of (rec.segments || [])) {
       const fnMatch = (s.url || s.key || '').match(/recording_\d+\.mp4$/);
       if (!fnMatch) continue;
-      candidates.push({ file: path.join(segDir, fnMatch[0]), legId: null, participantId: null });
+      const file = path.join(segDir, fnMatch[0]);
+      if (seen.has(file)) continue;
+      seen.add(file);
+      candidates.push({ file, legId: null, participantId: null });
     }
     return candidates;
   }
