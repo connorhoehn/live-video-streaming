@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Button } from '@connorhoehn/ui-components/shared';
+import {
+  RecordingRow,
+  VideoPlayerModal,
+  type VideoPlayerSource,
+} from '@connorhoehn/ui-components/video';
 import { api, type Recording, type RecordingSegment } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import type { UseChannelsResult } from '../../hooks/useChannels';
@@ -7,9 +12,20 @@ import type { UseChannelsResult } from '../../hooks/useChannels';
 interface RecordingWithChannel extends Recording {
   arn: string;
   channelName: string;
+  // Forward-compat with the per-peer recording rollout — RecordingManager
+  // will start populating these once the multi-leg flow lands. Optional
+  // here so existing single-segment recordings continue to render.
+  tracks?: Array<{
+    legId?: string;
+    participantId?: string;
+    file?: string;
+    url?: string;
+    sizeBytes?: number;
+  }>;
+  composedSegment?: { key?: string; url?: string; size?: number };
 }
 
-// HTTP routes added in src/api/channels/index.js (segment-serve + thumbnail).
+// HTTP routes added in src/api/channels/index.js.
 function segmentUrl(arn: string, recordingId: string, filename: string): string {
   return `/api/channels/${encodeURIComponent(arn)}/recordings/${encodeURIComponent(recordingId)}/segments/${encodeURIComponent(filename)}`;
 }
@@ -17,9 +33,8 @@ function thumbnailUrl(arn: string, recordingId: string): string {
   return `/api/channels/${encodeURIComponent(arn)}/recordings/${encodeURIComponent(recordingId)}/thumbnail.jpg`;
 }
 
-// segments[].key looks like "<arnSafe>/<recId>/recording_00000.mp4" — extract
-// just the filename so we can build the browser-reachable HTTP URL. Defensive
-// fallback to .url in case future backends populate `key` differently.
+// segments[].key looks like "<arnSafe>/<recId>/recording_NNNNN.mp4" — extract
+// just the filename so we can build the browser-reachable HTTP URL.
 function segmentFilename(s: RecordingSegment): string | null {
   for (const field of [s.url, (s as { key?: string }).key]) {
     if (!field) continue;
@@ -27,33 +42,6 @@ function segmentFilename(s: RecordingSegment): string | null {
     if (m) return m[0];
   }
   return null;
-}
-
-function fmtBytes(b: number): string {
-  if (b < 1024) return `${b} B`;
-  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
-  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-function fmtDuration(ms: number): string {
-  const total = Math.floor(ms / 1000);
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-  return `${m}:${s.toString().padStart(2, '0')}`;
-}
-
-function fmtRelative(when: string): string {
-  const ts = new Date(when).getTime();
-  if (Number.isNaN(ts)) return '–';
-  const delta = Date.now() - ts;
-  if (delta < 60_000) return 'just now';
-  if (delta < 3_600_000) return `${Math.floor(delta / 60_000)}m ago`;
-  if (delta < 86_400_000) return `${Math.floor(delta / 3_600_000)}h ago`;
-  if (delta < 7 * 86_400_000) return `${Math.floor(delta / 86_400_000)}d ago`;
-  return new Date(when).toLocaleDateString();
 }
 
 interface Props {
@@ -80,7 +68,7 @@ export function Recordings({ channels }: Props) {
         channels.channels.map(async ch => {
           const recs = await api.listRecordings(ch.arn).catch(() => [] as Recording[]);
           const channelName = ch.name || ch.arn.split('/').pop() || ch.arn;
-          return recs.map(r => ({ ...r, arn: ch.arn, channelName }));
+          return recs.map(r => ({ ...(r as Recording), arn: ch.arn, channelName } as RecordingWithChannel));
         }),
       );
       const merged = results.flat();
@@ -103,8 +91,8 @@ export function Recordings({ channels }: Props) {
   useEffect(() => { void loadAll(); }, [loadAll]);
 
   // Self-poll every 10s so the page picks up new recordings without the
-  // user reloading. Cheap (small JSON, only N channels), and short enough
-  // that a hangout's finalize lands within one cycle.
+  // user reloading. Short enough that a hangout's finalize lands within
+  // one cycle.
   useEffect(() => {
     const id = window.setInterval(() => { void loadAll({ silent: true }); }, 10000);
     return () => window.clearInterval(id);
@@ -177,18 +165,28 @@ export function Recordings({ channels }: Props) {
         />
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-          {filtered.map(r => (
-            <RecordingCard
-              key={`${r.arn}/${r.recordingId || r.id}`}
-              rec={r}
-              onPlay={() => setPlaying(r)}
-            />
-          ))}
+          {filtered.map(r => {
+            const id = r.recordingId || r.id || '';
+            return (
+              <RecordingRow
+                key={`${r.arn}/${id}`}
+                id={id}
+                startIso={r.startedAt || r.createdAt || ''}
+                endIso={r.endedAt}
+                durationSec={(r.durationMs ?? 0) / 1000}
+                participantCount={(r.tracks?.length) || undefined}
+                thumbnailUrl={thumbnailUrl(r.arn, id)}
+                label={r.channelName}
+                status="ready"
+                onClick={() => setPlaying(r)}
+              />
+            );
+          })}
         </div>
       )}
 
       {playing && (
-        <PlayerModal recording={playing} onClose={() => setPlaying(null)} />
+        <RecordingPlayer recording={playing} onClose={() => setPlaying(null)} />
       )}
     </>
   );
@@ -215,176 +213,62 @@ function CardSkeleton() {
   );
 }
 
-function RecordingCard({ rec, onPlay }: { rec: RecordingWithChannel; onPlay: () => void }) {
-  const id = rec.recordingId || rec.id || '';
-  const segs = rec.segments || [];
-  const totalSize = segs.reduce((acc, s) => acc + (s.size || 0), 0) || rec.sizeBytes || 0;
-  const segCount = segs.length;
-  const dur = rec.durationMs;
-
-  return (
-    <button
-      type="button"
-      onClick={onPlay}
-      className={cn(
-        'group flex flex-col text-left transition-all',
-        'rounded-lg border border-[var(--border)] bg-[var(--panel)] overflow-hidden',
-        'hover:border-[var(--accent)] hover:shadow-md',
-      )}
-    >
-      <div className="relative aspect-video bg-[var(--panel2)]">
-        <img
-          src={thumbnailUrl(rec.arn, id)}
-          alt=""
-          loading="lazy"
-          className="absolute inset-0 w-full h-full object-cover"
-          onError={(e) => { e.currentTarget.style.visibility = 'hidden'; }}
-        />
-        <div className="absolute inset-0 grid place-items-center bg-gradient-to-t from-black/40 via-transparent to-transparent">
-          <div
-            className={cn(
-              'h-14 w-14 rounded-full bg-white/95 grid place-items-center text-black',
-              'opacity-0 group-hover:opacity-100 transition-opacity scale-90 group-hover:scale-100',
-            )}
-            aria-hidden="true"
-          >
-            <PlayIcon />
-          </div>
-        </div>
-        {dur != null && (
-          <div className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded bg-black/70 text-white text-[11px] font-medium tabular-nums">
-            {fmtDuration(dur)}
-          </div>
-        )}
-      </div>
-      <div className="p-3 flex flex-col gap-1.5">
-        <h3 className="text-sm font-semibold truncate" title={rec.channelName}>
-          {rec.channelName}
-        </h3>
-        <div className="flex items-center justify-between text-xs text-[var(--muted)]">
-          <span title={rec.startedAt ? new Date(rec.startedAt).toLocaleString() : ''}>
-            {rec.startedAt ? fmtRelative(rec.startedAt) : '–'}
-          </span>
-          {totalSize > 0 && <span className="tabular-nums">{fmtBytes(totalSize)}</span>}
-        </div>
-        <div className="flex items-center gap-1.5 text-[10px] text-[var(--muted)]">
-          <Pill>{segCount} seg{segCount === 1 ? '' : 's'}</Pill>
-          {rec.destination && <Pill>{rec.destination}</Pill>}
-        </div>
-      </div>
-    </button>
-  );
-}
-
-function Pill({ children }: { children: React.ReactNode }) {
-  return (
-    <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-[var(--panel2)] border border-[var(--border)]">
-      {children}
-    </span>
-  );
-}
-
-function PlayerModal({ recording, onClose }: { recording: RecordingWithChannel; onClose: () => void }) {
+// Bridges our Recording shape to ui-components' VideoPlayerModal.
+function RecordingPlayer({
+  recording,
+  onClose,
+}: {
+  recording: RecordingWithChannel;
+  onClose: () => void;
+}) {
   const id = recording.recordingId || recording.id || '';
-  const segs = recording.segments || [];
-  const [activeIdx, setActiveIdx] = useState(0);
 
-  const segmentLinks = useMemo(() => segs.map((s, i) => {
-    const filename = segmentFilename(s) ?? `recording_${i.toString().padStart(5, '0')}.mp4`;
-    return {
-      url: segmentUrl(recording.arn, id, filename),
-      size: s.size,
-      index: i,
-    };
-  }), [segs, recording.arn, id]);
+  const sources = useMemo<VideoPlayerSource[]>(() => {
+    // Prefer the composed grid segment when present (post per-peer ship);
+    // fall back to individual segments otherwise.
+    if (recording.composedSegment?.url) {
+      const fn = (() => {
+        const m = /recording_\d+\.mp4$/.exec(recording.composedSegment?.url || '');
+        return m ? m[0] : 'composed.mp4';
+      })();
+      return [{
+        url: segmentUrl(recording.arn, id, fn),
+        label: 'Grid view',
+        sizeBytes: recording.composedSegment?.size,
+      }];
+    }
+    const segs = recording.segments || [];
+    return segs.map((s, i) => {
+      const filename = segmentFilename(s) ?? `recording_${i.toString().padStart(5, '0')}.mp4`;
+      return {
+        url: segmentUrl(recording.arn, id, filename),
+        label: `Segment ${i + 1}`,
+        sizeBytes: s.size,
+      };
+    });
+  }, [recording, id]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
-  const active = segmentLinks[activeIdx];
+  const subtitle = useMemo(() => {
+    const parts: string[] = [];
+    if (recording.startedAt) parts.push(new Date(recording.startedAt).toLocaleString());
+    if (recording.durationMs != null) {
+      const total = Math.floor(recording.durationMs / 1000);
+      const m = Math.floor(total / 60);
+      const s = total % 60;
+      parts.push(`${m}:${s.toString().padStart(2, '0')}`);
+    }
+    return parts.join(' · ');
+  }, [recording]);
 
   return (
-    <div
-      className="fixed inset-0 z-50 grid place-items-center bg-black/80 backdrop-blur-sm p-4"
-      role="dialog"
-      aria-modal="true"
-      onClick={onClose}
-    >
-      <div
-        className="max-w-4xl w-full bg-[var(--panel)] rounded-xl overflow-hidden flex flex-col shadow-2xl"
-        onClick={e => e.stopPropagation()}
-      >
-        <header className="flex items-center justify-between px-4 py-3 border-b border-[var(--border)]">
-          <div className="min-w-0 flex-1">
-            <h2 className="text-sm font-semibold truncate">{recording.channelName}</h2>
-            <p className="text-xs text-[var(--muted)] truncate">
-              {recording.startedAt ? new Date(recording.startedAt).toLocaleString() : ''}
-              {recording.durationMs != null && ` · ${fmtDuration(recording.durationMs)}`}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close"
-            className="h-8 w-8 grid place-items-center rounded hover:bg-[var(--panel2)] text-xl"
-          >
-            ×
-          </button>
-        </header>
-
-        {active ? (
-          <video
-            key={active.url}
-            src={active.url}
-            controls
-            autoPlay
-            className="w-full max-h-[70vh] bg-black"
-          />
-        ) : (
-          <div className="p-10 text-center text-[var(--muted)]">
-            No playable segments found.
-          </div>
-        )}
-
-        {segmentLinks.length > 1 && (
-          <footer className="px-4 py-2 border-t border-[var(--border)] flex flex-wrap gap-1 text-xs">
-            {segmentLinks.map((s, i) => (
-              <Button
-                key={s.url}
-                variant={i === activeIdx ? 'primary' : 'ghost'}
-                size="sm"
-                onClick={() => setActiveIdx(i)}
-              >
-                Seg {i + 1}
-              </Button>
-            ))}
-          </footer>
-        )}
-
-        <footer className="px-4 py-2 border-t border-[var(--border)] flex items-center gap-3 text-[11px] text-[var(--muted)]">
-          <span className="font-mono truncate">{id}</span>
-          {active && (
-            <a
-              href={active.url}
-              download
-              className="ml-auto underline hover:text-[var(--accent)]"
-            >
-              Download
-            </a>
-          )}
-        </footer>
-      </div>
-    </div>
-  );
-}
-
-function PlayIcon() {
-  return (
-    <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <path d="M8 5v14l11-7z" />
-    </svg>
+    <VideoPlayerModal
+      onClose={onClose}
+      sources={sources}
+      title={recording.channelName}
+      subtitle={subtitle}
+      footer={
+        <span className="font-mono truncate">{id}</span>
+      }
+    />
   );
 }
