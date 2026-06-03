@@ -123,6 +123,15 @@ export async function whepTeardown(resourceUrl, getAuthToken, fetchImpl) {
 /**
  * Fetch ICE servers from the LVS cluster. Returns an array suitable for
  * passing directly to `new RTCPeerConnection({ iceServers })`.
+ *
+ * Defaults to an empty list on fetch failure — the SFU-architecture
+ * correct default. The browser only ever dials the SFU's announced IP,
+ * so STUN srflx gathering is unnecessary and actively harmful on
+ * loopback / private networks (it delays UDP host candidates past the
+ * non-trickle WHEP offer deadline and pushes ICE onto TCP, where any
+ * packet loss head-of-line-blocks all subsequent RTP). Operators of
+ * NAT-traversing deployments should configure TURN via the SFU's
+ * `TURN_PUBLIC_URL` env so this endpoint returns real TURN credentials.
  */
 export async function fetchIceServers({ baseUrl, getAuthToken, fetchImpl }) {
   const fetchFn = fetchImpl || globalThis.fetch.bind(globalThis);
@@ -131,10 +140,10 @@ export async function fetchIceServers({ baseUrl, getAuthToken, fetchImpl }) {
     const res = await fetchFn(`${baseUrl}/api/ice-servers`, {
       headers: { Authorization: token ? `Bearer ${token}` : '' },
     });
-    if (!res.ok) return [{ urls: 'stun:stun.l.google.com:19302' }];
+    if (!res.ok) return [];
     const data = await res.json();
-    return data.iceServers || [{ urls: 'stun:stun.l.google.com:19302' }];
+    return Array.isArray(data.iceServers) ? data.iceServers : [];
   } catch {
-    return [{ urls: 'stun:stun.l.google.com:19302' }];
+    return [];
   }
 }

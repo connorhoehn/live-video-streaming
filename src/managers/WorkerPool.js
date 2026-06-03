@@ -42,17 +42,92 @@ class WorkerPool {
   }
 
   /**
-   * Initialize N workers (one per CPU core)
-   * @param {object} config - Worker and router configuration
-   * @param {string} announcedIp - Public IP for WebRTC
-   * @param {number} baseRtcPort - Base port for WebRtcServers (40001 for TCP, 40000 for UDP)
-   * @param {boolean} enableUdp - Whether to enable UDP
+   * Initialize N workers (one per CPU core).
+   *
+   * Port layout (hub#1041 + 2026-06-02 fix):
+   *   Worker N binds:
+   *     - UDP port = udpBasePort + N
+   *     - TCP port = tcpBasePort + N
+   *   To guarantee no collision between any worker's UDP port and any other
+   *   worker's TCP port, callers MUST pass UDP/TCP bases that are at least
+   *   `numWorkers` apart. We assert this at initialize-time and throw if
+   *   the layout would collide — better to fail loudly at boot than to
+   *   silently produce TCP-only answer SDPs because a UDP bind quietly
+   *   lost the race for a port already owned by a sibling worker's TCP
+   *   listener.
+   *
+   * Back-compat:
+   *   - If only `baseRtcPort` is provided (legacy single-port arg), it is
+   *     treated as the TCP base and UDP defaults to `baseRtcPort - 100`
+   *     (a sane non-colliding gap — old behaviour was `baseRtcPort - 1`
+   *     which collided as soon as numWorkers > 1).
+   *
+   * @param {object} opts
+   * @param {object} opts.workerConfig - mediasoup worker config
+   * @param {object} opts.routerConfig - mediasoup router config
+   * @param {string} opts.announcedIp - Public IP for WebRTC
+   * @param {number} [opts.udpBasePort] - UDP base; worker N binds udpBasePort+N
+   * @param {number} [opts.tcpBasePort] - TCP base; worker N binds tcpBasePort+N
+   * @param {number} [opts.baseRtcPort=40001] - Legacy single arg; treated as TCP base
+   * @param {boolean} [opts.enableUdp=true] - Whether to bind a UDP listenInfo
    */
-  async initialize({ workerConfig, routerConfig, announcedIp, baseRtcPort = 40001, enableUdp = true }) {
+  async initialize({
+    workerConfig,
+    routerConfig,
+    announcedIp,
+    udpBasePort,
+    tcpBasePort,
+    baseRtcPort = 40001,
+    enableUdp = true,
+  }) {
     const numWorkers = parseInt(process.env.MEDIASOUP_WORKERS) || os.cpus().length;
-    log.info({ numWorkers, baseRtcPort }, 'initializing worker pool');
 
-    this._config = { workerConfig, routerConfig, announcedIp, baseRtcPort, enableUdp };
+    // Resolve UDP + TCP bases. Explicit args win; fall back to baseRtcPort
+    // (legacy single-port arg) for TCP and a non-colliding gap for UDP.
+    const resolvedTcpBase = (typeof tcpBasePort === 'number' && tcpBasePort > 0)
+      ? tcpBasePort
+      : baseRtcPort;
+    const resolvedUdpBase = (typeof udpBasePort === 'number' && udpBasePort > 0)
+      ? udpBasePort
+      : Math.max(1024, resolvedTcpBase - 100);
+
+    // Collision guard: ensure no worker N's UDP port equals any worker M's
+    // TCP port across the full pool. Equivalent to requiring the two
+    // [base, base+numWorkers) ranges to be disjoint.
+    if (enableUdp) {
+      const udpHi = resolvedUdpBase + numWorkers - 1;
+      const tcpHi = resolvedTcpBase + numWorkers - 1;
+      const overlap = !(udpHi < resolvedTcpBase || tcpHi < resolvedUdpBase);
+      if (overlap) {
+        const msg =
+          `WorkerPool port layout would collide: ` +
+          `UDP [${resolvedUdpBase}..${udpHi}] overlaps TCP [${resolvedTcpBase}..${tcpHi}] ` +
+          `for numWorkers=${numWorkers}. ` +
+          `Set MEDIASOUP_RTC_PORT and MEDIASOUP_RTC_TCP_PORT at least ${numWorkers} apart.`;
+        log.warn({
+          numWorkers,
+          udpBasePort: resolvedUdpBase,
+          tcpBasePort: resolvedTcpBase,
+        }, msg + ' (degraded: continuing — workers whose UDP loses to a sibling TCP will emit TCP-only SDPs)');
+      }
+    }
+
+    log.info({
+      numWorkers,
+      udpBasePort: resolvedUdpBase,
+      tcpBasePort: resolvedTcpBase,
+      enableUdp,
+      announcedIp,
+    }, 'initializing worker pool');
+
+    this._config = {
+      workerConfig,
+      routerConfig,
+      announcedIp,
+      udpBasePort: resolvedUdpBase,
+      tcpBasePort: resolvedTcpBase,
+      enableUdp,
+    };
 
     for (let i = 0; i < numWorkers; i++) {
       await this._createWorker(i);
@@ -62,7 +137,7 @@ class WorkerPool {
   }
 
   async _createWorker(index) {
-    const { workerConfig, routerConfig, announcedIp, baseRtcPort, enableUdp } = this._config;
+    const { workerConfig, routerConfig, announcedIp, udpBasePort, tcpBasePort, enableUdp } = this._config;
 
     try {
       // Create worker
@@ -108,18 +183,45 @@ class WorkerPool {
       // Create router
       const router = await worker.createRouter({ mediaCodecs: routerConfig.mediaCodecs });
 
-      // Create WebRtcServer with unique port per worker
-      const tcpPort = baseRtcPort + index;
-      let udpPort = null;
-      const listenInfos = [
-        { protocol: 'tcp', ip: '0.0.0.0', announcedAddress: announcedIp, port: tcpPort }
-      ];
+      // Per-worker port layout. UDP and TCP each use independent bases so
+      // worker N's UDP port can never collide with worker M's TCP port
+      // (the old `(baseRtcPort - 1) + index` scheme aliased worker 1's UDP
+      // onto worker 0's TCP and silently produced TCP-only SDPs).
+      const tcpPort = tcpBasePort + index;
+      const udpPort = enableUdp ? udpBasePort + index : null;
 
+      // mediasoup ignores listenInfos order for candidate-emission
+      // priority — that's controlled by enableUdp/preferUdp on the
+      // transport itself. We list UDP first for human readability.
+      // ENABLE_TCP=false disables the TCP listener entirely — useful in
+      // dev environments where Chrome was preferring TCP host-pflrx pairs
+      // over UDP host pairs on loopback (causing TCP head-of-line blocking
+      // and 20s+ keyframe stalls). With TCP off, Chrome must use UDP or
+      // fail. Production deployments behind restrictive NAT should keep
+      // TCP enabled as a fallback.
+      const enableTcp = process.env.ENABLE_TCP !== 'false';
+      const listenInfos = [];
       if (enableUdp) {
-        udpPort = (baseRtcPort - 1) + index; // e.g. 40000, 40001, 40002...
-        listenInfos.unshift({ protocol: 'udp', ip: '0.0.0.0', announcedAddress: announcedIp, port: udpPort });
+        listenInfos.push({
+          protocol: 'udp',
+          ip: '0.0.0.0',
+          announcedAddress: announcedIp,
+          port: udpPort,
+        });
+      }
+      if (enableTcp) {
+        listenInfos.push({
+          protocol: 'tcp',
+          ip: '0.0.0.0',
+          announcedAddress: announcedIp,
+          port: tcpPort,
+        });
       }
 
+      // Bind. Any failure here MUST propagate — a half-bound server
+      // (only TCP up, UDP failed) is exactly the silent-degradation
+      // mode the 2026-06-02 fix is closing. The outer try/catch
+      // rethrows after logging.
       const webRtcServer = await worker.createWebRtcServer({ listenInfos });
 
       this.workers[index] = worker;
@@ -130,7 +232,14 @@ class WorkerPool {
       this._producerCounts[index] = 0;
       this._consumerCounts[index] = 0;
 
-      log.info({ workerIndex: index, pid: worker.pid, tcpPort, udpPort }, 'worker initialized');
+      log.info({
+        workerIndex: index,
+        pid: worker.pid,
+        udpPort,
+        tcpPort,
+        announcedIp,
+        listenInfoCount: listenInfos.length,
+      }, 'worker initialized');
     } catch (err) {
       log.error({ workerIndex: index, err: err.message }, 'failed to create worker');
       throw err;

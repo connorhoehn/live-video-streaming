@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.4.1 — 2026-06-03 (W3C MediaStreamTrack event bridge)
+
+Fix for stale `LvsTrack.muted` in the decoder-truth path. Before this
+release `LvsTrack._muted` was only updated from server-sent
+`producer.state-changed` envelopes, replayed `producer.added` with a
+`state.muted` field, and local `setLocalTrackMuted` calls. The W3C-
+level `MediaStreamTrack.muted` flag (which the browser flips based on
+actual decoder state — `true` when no decoded frames are flowing,
+`false` when frames resume) was never bridged. UI consumers that gate
+on `SessionTrack.muted` (e.g. ui-components `RemoteTileSlot`'s
+`cameraOn` prop) saw stale `muted: true` forever after the inbound
+decoder un-starved, leaving an Avatar on a tile whose `<video>` actually
+had live frames.
+
+Changes:
+
+- **LvsTrack now extends `TypedEmitter`.** Same emitter API the rest of
+  the SDK uses (`on` / `off` / `once` / `emit`). Existing code that
+  treated `LvsTrack` as a plain object continues to work — emitter
+  state is private (`this._listeners`).
+- **Constructor attaches W3C event listeners** to the underlying
+  MediaStreamTrack:
+  - `mute`   → sets `_muted = true`, emits `'mute'` on the LvsTrack
+  - `unmute` → sets `_muted = false`, emits `'unmute'` on the LvsTrack
+  - `ended`  → emits `'ended'` on the LvsTrack (no `_muted` change)
+- **Initial `_muted` seed** now honors both `mediaStreamTrack.muted`
+  (W3C truth) AND `mediaStreamTrack.enabled === false` (legacy seed,
+  for local tracks that were pre-muted via `setMuted`). A starved
+  remote track no longer starts as un-muted only to be corrected
+  microseconds later by an incoming `mute` event.
+- **`stop()` detaches all W3C listeners** and clears the LvsTrack's own
+  emitter listener set — no leaks on long-lived MediaStreamTrack
+  objects when participants leave.
+- Backward-compatible: existing `producer.state-changed` envelope path
+  and `setLocalTrackMuted` call path are unchanged. Server truth still
+  wins on the local-publish side; the W3C bridge only kicks in for
+  decoder-level transitions that the server can't observe.
+
+Tests: `test/track.test.js` (7 new tests) covers initial muted state,
+mute/unmute/ended event re-emission, setMuted coexistence, and
+listener cleanup.
+
 ## 0.3.0 — 2026-06-02 (Wave 6 of the lvs-react migration)
 
 - **`SessionMember` + `SessionTrack` types** added as the canonical

@@ -86,9 +86,23 @@ const createMediasoupConfig = () => {
           announcedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1'
         }
       ],
-      maxIncomingBitrate: 1500000,
-      initialAvailableOutgoingBitrate: 1000000,
+      // 2026-06-03 — bumped 1.5Mbps→5Mbps. See constants.js + app.js +
+      // TransportManager.js for the consumer-side BWE collapse this
+      // defends against. min/max OutgoingBitrate below pin the WHEP
+      // consumer fanout above mediasoup's collapsed-on-loopback estimate.
+      maxIncomingBitrate: 5000000,
+      // 2026-06-03 — see constants.js: bumped 1Mbps→2.5Mbps so fresh WHEP
+      // consumers skip mediasoup's transport-cc BWE warmup. The first ~1-3s
+      // of forwarding can otherwise sit below the publisher's produce rate,
+      // dropping keyframe packets and stranding the browser in muted state.
+      initialAvailableOutgoingBitrate: 2500000,
       minimumAvailableOutgoingBitrate: 600000,
+      // 2026-06-03 — consumer-side BWE floor/ceiling. Applied via
+      // setMinOutgoingBitrate / setMaxOutgoingBitrate in
+      // TransportManager.createConsumerTransport. Load-bearing for the
+      // loopback-TCP fanout collapse documented in TransportManager.js.
+      minOutgoingBitrate: 2000000,
+      maxOutgoingBitrate: 5000000,
       enableUdp: true,
       enableTcp: true,
       preferUdp: true

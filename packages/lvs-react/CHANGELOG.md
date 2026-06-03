@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.4.1 — 2026-06-03 (W3C track-event bridge → members refresh)
+
+Companion to `@connorhoehn/lvs-client@0.4.1`. `useLVSHangout` now
+subscribes to each LvsTrack's `mute` / `unmute` / `ended` events at the
+time the track first appears in a participant's track list, and re-runs
+`refreshParticipants()` on every fire. The result: when a remote video
+producer un-mutes in the decoder pipeline (the browser flips
+`MediaStreamTrack.muted` from true → false), the `members` state's
+`SessionTrack.muted` field updates and consumer tiles re-render and
+swap from Avatar → live `<video>` automatically.
+
+Why this exists: the React `members` array is a snapshot of the
+LvsParticipant graph. lvs-client v0.4.1 bridges W3C mute/unmute into
+`LvsTrack._muted`, but the hook still has to drive a re-render — React
+won't observe `_muted` mutating on a track held by a stable array
+reference. The new bridge listens, debounces (microtask), and re-emits.
+
+Changes:
+
+- **Per-track subscriptions** — `reconcileTrackSubs` attaches `mute` /
+  `unmute` / `ended` listeners to every LvsTrack seen during
+  `refreshParticipants`, and detaches listeners on tracks that have
+  disappeared (unpublish, replaceTrack, participant left). Stored on
+  `trackSubsRef.current` as `Map<LvsTrack, unsubscribeFn>`.
+- **Microtask coalescing** — a burst of mute/unmute events (typical
+  during a renegotiation) coalesces into a single re-render via
+  `scheduleRefresh`. Re-entrancy guarded with `refreshingRef` so a
+  synchronous emit during reconciliation can't recurse.
+- **Cleanup** — main lifecycle effect's teardown invokes every per-
+  track unsubscribe before `client.destroy()`. No dangling listeners on
+  long-lived MediaStreamTrack objects.
+
+Backward-compatible. Consumers that already read `members[i].tracks[k].muted`
+get the fix transparently. Consumers that gate UI on
+`MediaStreamTrack.muted` directly (e.g. ui-components
+`streamHasUsableVideo`) continue to work — both paths now reflect
+decoder truth.
+
 ## 0.2.0 — 2026-06-02 (Wave 6 — SessionMember / SessionTrack)
 
 Additive surface. **Drop-in compatible with v0.1 — every v0.1 field

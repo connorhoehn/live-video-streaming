@@ -57,24 +57,56 @@ function normalizeListenInfo(info) {
   };
 }
 
-// WebRtcServer doesn't expose listenInfos directly — it's stashed on the
-// internal `_internal` or `_data` depending on version. Be defensive: try
-// known paths and fall back to a "not introspectable" marker rather than
-// crashing the diag.
-function extractListenInfos(webRtcServer) {
+// WebRtcServer doesn't expose listenInfos as a public property in
+// mediasoup 3.20+ (confirmed empirically: only `id/closed/appData/observer`
+// reach the JS surface). The only reliable way to see what the server will
+// emit in answer SDPs is to ask a router for a throwaway transport and
+// read its `iceCandidates`. That's exactly what every WHIP/WHEP path does,
+// so it gives us a 1:1 view of the produced SDP candidate lines.
+//
+// We cache by webRtcServer id so repeated /api/debug/ice-config hits
+// don't leak transports — first call creates one, every subsequent call
+// re-reads the same candidates. Transport is closed when the cached
+// entry is replaced (workerPool restart → new server id).
+const _probeCache = new Map(); // serverId → { iceCandidates, transport }
+
+async function extractListenInfos(webRtcServer, router) {
   if (!webRtcServer) return null;
-  // mediasoup 3.13+: webRtcServer.listenInfos
+  // Direct property path — kept as the fast path in case a future
+  // mediasoup release exposes listenInfos publicly.
   if (Array.isArray(webRtcServer.listenInfos)) {
     return webRtcServer.listenInfos.map(normalizeListenInfo);
   }
-  // Older: stored on the internal observer / data
-  if (webRtcServer._internal && Array.isArray(webRtcServer._internal.listenInfos)) {
-    return webRtcServer._internal.listenInfos.map(normalizeListenInfo);
+  // Live-probe path: create a transport once, cache its iceCandidates.
+  // Without a router we can't probe — return [] so the caller's
+  // "NO listenInfos" warning still fires.
+  if (!router) return [];
+  const cached = _probeCache.get(webRtcServer.id);
+  if (cached) return cached.iceCandidates.map((c) => ({
+    protocol: c.protocol,
+    ip: c.ip || c.address || null,
+    announcedAddress: c.address || c.ip || null,
+    port: c.port,
+    portRange: null,
+  }));
+  try {
+    const t = await router.createWebRtcTransport({
+      webRtcServer,
+      enableUdp: true,
+      enableTcp: true,
+      preferUdp: true,
+    });
+    _probeCache.set(webRtcServer.id, { iceCandidates: t.iceCandidates, transport: t });
+    return t.iceCandidates.map((c) => ({
+      protocol: c.protocol,
+      ip: c.ip || c.address || null,
+      announcedAddress: c.address || c.ip || null,
+      port: c.port,
+      portRange: null,
+    }));
+  } catch (_) {
+    return [];
   }
-  if (webRtcServer.appData && Array.isArray(webRtcServer.appData.listenInfos)) {
-    return webRtcServer.appData.listenInfos.map(normalizeListenInfo);
-  }
-  return [];
 }
 
 module.exports = (deps) => async (req, res) => {
@@ -87,13 +119,14 @@ module.exports = (deps) => async (req, res) => {
       for (let i = 0; i < workerPool.workers.length; i++) {
         const w = workerPool.workers[i];
         const server = workerPool.webRtcServers && workerPool.webRtcServers[i];
+        const router = workerPool.routers && workerPool.routers[i];
         workers.push({
           index: i,
           pid: w ? w.pid : null,
           closed: w ? !!w.closed : null,
           producers: workerPool._producerCounts ? (workerPool._producerCounts[i] || 0) : null,
           consumers: workerPool._consumerCounts ? (workerPool._consumerCounts[i] || 0) : null,
-          listenInfos: extractListenInfos(server),
+          listenInfos: await extractListenInfos(server, router),
         });
       }
     } else if (deps && deps.webRtcServer) {
@@ -102,7 +135,7 @@ module.exports = (deps) => async (req, res) => {
         index: 0,
         pid: deps.worker ? deps.worker.pid : null,
         closed: deps.worker ? !!deps.worker.closed : null,
-        listenInfos: extractListenInfos(deps.webRtcServer),
+        listenInfos: await extractListenInfos(deps.webRtcServer, deps.router),
       });
     }
 

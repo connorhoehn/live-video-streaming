@@ -198,6 +198,10 @@ export class LvsClient extends TypedEmitter {
       token: this._token,
       getAuthToken: this._getAuthToken,
       participantId: this._participantId,
+      // Wave 6+ memberId — when present in the JWT, lets the SFU pin the
+      // producer to the cross-tab seat identity. Null on legacy tokens;
+      // the URL just omits the param and the SFU keys by participantId.
+      memberId: this._memberId,
       tracks,
       rtcConfig: this._rtcConfig,
       RTCPeerConnectionImpl: this._RTCPC,
@@ -251,6 +255,10 @@ export class LvsClient extends TypedEmitter {
       token: this._token,
       getAuthToken: this._getAuthToken,
       participantId: screenPid,
+      // Screen-share carries the same memberId — the SFU distinguishes
+      // screen vs camera by the `:screen` participantId suffix, not by
+      // a separate seat. Both producers share one memberId for the seat.
+      memberId: this._memberId,
       tracks,
       rtcConfig: this._rtcConfig,
       RTCPeerConnectionImpl: this._RTCPC,
@@ -377,7 +385,20 @@ export class LvsClient extends TypedEmitter {
       });
     }
 
-    if (rawId === this._participantId || normalizeParticipantId(rawId) === this._participantId) {
+    // Self-filter: skip producers that are OUR OWN echo. Match against
+    // both the api participantId AND the memberId (JWT `mid`) — the SFU
+    // keys producers under whichever the WHIP URL supplied
+    // (`?memberId=` wins when present, see SFU api/channels/index.js).
+    // Without the memberId arm here, the SDK creates a phantom remote
+    // participant for every local-tab producer, doubling the member
+    // count and inflating fanout consumers (skew=2).
+    const baseId = normalizeParticipantId(rawId);
+    const isSelfId = (
+      rawId === this._participantId
+      || baseId === this._participantId
+      || (this._memberId && (rawId === this._memberId || baseId === this._memberId))
+    );
+    if (isSelfId) {
       // Our own published producer surfaced back to us — capture the
       // producerId by kind so setProducerState({muted}) can PATCH it.
       if (msg.producerId && msg.kind) {
@@ -387,7 +408,7 @@ export class LvsClient extends TypedEmitter {
     }
 
     const isScreen = isScreenSuffix(rawId);
-    const baseId = normalizeParticipantId(rawId);
+    // `baseId` already computed above for the self-filter check; reuse it.
 
     let participant = this._participants.get(baseId);
     const isNew = !participant;
@@ -415,13 +436,20 @@ export class LvsClient extends TypedEmitter {
   }
 
   async _subscribeTo(wireId, participant, isScreen) {
+    // Exclude key: use memberId when present, falling back to the api
+    // participantId. The SFU keys producers under whatever the WHIP URL
+    // supplied (`?memberId=` wins per src/api/channels/index.js), so the
+    // exclude check must match against the same key — otherwise WHEP
+    // ends up subscribing to OUR OWN producer too, doubling consumers
+    // (fanout skew=2) and adding a phantom self-remote tile.
+    const excludeId = this._memberId || this._participantId;
     const subscriber = new WhepSubscriber({
       httpOrigin: this._httpOrigin,
       channelArn: this._channelArn,
       token: this._token,
       getAuthToken: this._getAuthToken,
       targetParticipantId: wireId,
-      excludeParticipantId: this._participantId,
+      excludeParticipantId: excludeId,
       kinds: this._subscribeKinds,
       rtcConfig: this._rtcConfig,
       RTCPeerConnectionImpl: this._RTCPC,
@@ -436,23 +464,35 @@ export class LvsClient extends TypedEmitter {
     };
     this._subscribers.set(wireId, entry);
 
-    subscriber._initialTracksHandled = false;
-    const pcWillBe = await subscriber.start();
-    if (!pcWillBe || !pcWillBe.addEventListener) {
-      // Mock or unusual implementation — accept and continue.
-      return;
-    }
-    pcWillBe.addEventListener('track', (ev) => {
+    // Register the track handler BEFORE awaiting start(). WhepSubscriber
+    // wires `pc.ontrack` ahead of `setRemoteDescription(answer)` so the
+    // microtask-queued track events that fire when the answer applies
+    // can't race ahead of this handler — the previous post-await
+    // `pc.addEventListener('track', …)` pattern lost every remote track
+    // event on production browsers (Chromium dispatches before the JS
+    // continuation runs), leaving `LvsParticipant.tracks` empty and the
+    // member-tile filter (m.tracks.length > 0) dropping every remote.
+    subscriber.onTrack((ev) => {
       const t = ev.track;
       const baseKind = t.kind;
       const lvsKind = (baseKind === 'video' && isScreen) ? 'screen' : baseKind;
+      // Capture the receiver-grouped stream the browser already associated
+      // with this inbound RTP. Without this, downstream React layers build
+      // their own `new MediaStream([t])` wrappers, and the browser's
+      // `addtrack` / `mute` / `unmute` events never fire on those hand-
+      // built wrappers — only on the original receiver stream. The
+      // consumer-side "is media flowing right now" UI gate
+      // (`MediaStreamTrack.muted` / `streamHasUsableVideo`) then sees
+      // `muted:true` forever and renders the Avatar fallback.
+      const inboundStream = (ev.streams && ev.streams[0]) || null;
       const track = new LvsTrack({
         mediaStreamTrack: t,
         kind: lvsKind,
         isLocal: false,
         participantId: participant.id,
         sourceParticipantId: isScreen ? participant.id : null,
-        pc: pcWillBe,
+        pc: subscriber.pc,
+        inboundStream,
       });
       // Apply any producer-state envelope the index has buffered for
       // this (participant, kind) — covers the race where producer.added
@@ -470,6 +510,7 @@ export class LvsClient extends TypedEmitter {
       participant._addTrack(track);
       this.emit('trackPublished', { participant, track });
     });
+    await subscriber.start();
 
     if (this._audioLevelHz > 0 && this._subscribeKinds !== 'video') {
       entry.audioLevelTimer = setInterval(

@@ -61,6 +61,9 @@ docker_build_with_restart(
     '.',
     dockerfile='Dockerfile',
     entrypoint=['node', 'src/server.js'],
+    # Forward the host SSH agent into the build so `npm ci` can clone the
+    # github: pin for distributed-core (see commit 0053314).
+    ssh='default',
     # NOTE: 'ui' is intentionally NOT ignored — the Dockerfile's ui-build
     # stage needs ui/package*.json + ui/src to produce dist/. We do skip
     # ui/node_modules and ui/dist so a local `npm install` or stale build
@@ -112,10 +115,6 @@ k8s_yaml(kustomize('k8s/overlays/local'))
 # ---------------------------------------------------------------------------
 k8s_resource('redis',    port_forwards='6377:6379',  labels=['infra'])
 k8s_resource('coturn',                                labels=['infra'])   # no pf — local dev uses direct ICE-TCP
-k8s_resource('coordinator',
-    port_forwards=['4000:4000', '2020:2020'],
-    resource_deps=['redis'],
-    labels=['app'])
 
 # ---------------------------------------------------------------------------
 # SFU: do NOT use Tilt's built-in port_forwards for the SFU StatefulSet.
@@ -125,7 +124,7 @@ k8s_resource('coordinator',
 # local_resource that runs `kubectl port-forward pod/sfu-0` directly.
 # ---------------------------------------------------------------------------
 k8s_resource('sfu',
-    resource_deps=['coordinator'],
+    resource_deps=['redis'],
     labels=['app'])
 k8s_resource('tester', resource_deps=['sfu'], labels=['app'])
 k8s_resource('wcli',   resource_deps=['sfu'], labels=['app'])
@@ -139,7 +138,10 @@ k8s_resource('wcli',   resource_deps=['sfu'], labels=['app'])
 # ---------------------------------------------------------------------------
 local_resource(
     'ui-dev',
-    serve_cmd='cd ui && npm install --no-audit --no-fund && npm run dev',
+    # SFU_PORT=3901 matches the kubectl port-forward to pod/sfu-0:3001 set up
+    # by `sfu-port-forwards` below. vite.config.ts defaults to 3010 for the
+    # standalone single-node dev mode (no k8s).
+    serve_cmd='cd ui && SFU_PORT=3901 npm install --no-audit --no-fund && SFU_PORT=3901 npm run dev',
     serve_dir='.',
     links=['http://localhost:5199/ui/'],
     labels=['app'],

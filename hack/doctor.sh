@@ -44,7 +44,6 @@ printf "\n${B}== pods ==${N}\n"
 for pod in sfu-0 sfu-1 sfu-2; do
   check "$pod Ready" "kubectl -n $NS get pod $pod -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}' | grep -q True"
 done
-check "coordinator Ready" "kubectl -n $NS get pod -l app=coordinator -o jsonpath='{.items[0].status.conditions[?(@.type==\"Ready\")].status}' | grep -q True"
 check "redis Ready"       "kubectl -n $NS get pod -l app=redis       -o jsonpath='{.items[0].status.conditions[?(@.type==\"Ready\")].status}' | grep -q True"
 
 # --- port-forwards + pod targeting -------------------------------------------
@@ -116,10 +115,10 @@ fi
 # --- vite (optional — not always running in every dev session) ---------------
 # These checks are non-fatal: ⚠ means "not running, but that's fine".
 printf "\n${B}== vite (optional) ==${N}\n"
-if nc -z -w1 localhost 5173 >/dev/null 2>&1; then
-  printf "  ${G}✓${N} Vite dev server (localhost:5173 open)\n"
+if nc -z -w1 localhost 5199 >/dev/null 2>&1; then
+  printf "  ${G}✓${N} Vite dev server (localhost:5199 open)\n"
   PASS=$((PASS+1))
-  CODE=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:5173/ui/ 2>/dev/null || echo 000)
+  CODE=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:5199/ui/ 2>/dev/null || echo 000)
   if [ "$CODE" = "200" ]; then
     printf "  ${G}✓${N} Vite /ui/ responds (HTTP 200)\n"
     PASS=$((PASS+1))
@@ -127,7 +126,7 @@ if nc -z -w1 localhost 5173 >/dev/null 2>&1; then
     printf "  ${Y}⚠${N} Vite /ui/ returned HTTP %s — dev server is up but /ui/ is unhappy\n" "$CODE"
   fi
 else
-  printf "  ${Y}⚠${N} Vite dev server not running on :5173 (cd ui && npm run dev) — non-fatal\n"
+  printf "  ${Y}⚠${N} Vite dev server not running on :5199 (cd ui && npm run dev) — non-fatal\n"
   printf "  ${Y}⚠${N} Vite /ui/ skipped — dev server not running\n"
 fi
 

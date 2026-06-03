@@ -200,9 +200,19 @@ class Application {
             announcedIp: this.config.mediasoupAnnouncedIp
           }
         ],
-        maxIncomingBitrate: 1500000,
-        initialAvailableOutgoingBitrate: 1000000,
+        // 2026-06-03 — see TransportManager.js header comments for the
+        // consumer-side BWE collapse this set of knobs defends against.
+        // Producer max bumped 1.5Mbps→5Mbps so the SFU's receive-half
+        // doesn't cap a publisher's burst (simulcast + screen-share). The
+        // min/max OUTGOING pair pins the WHEP consumer transport to a
+        // hard floor of 2Mbps regardless of mediasoup's transport-cc
+        // estimator output — without this floor, loopback-TCP fanout
+        // collapses to ~10kbps and only sparse keyframes reach subscribers.
+        maxIncomingBitrate: 5000000,
+        initialAvailableOutgoingBitrate: 2500000,
         minimumAvailableOutgoingBitrate: 600000,
+        minOutgoingBitrate: 2000000,
+        maxOutgoingBitrate: 5000000,
         enableUdp: process.env.ENABLE_UDP !== 'false',
         enableTcp: true,
         preferUdp: process.env.ENABLE_UDP !== 'false'
@@ -240,10 +250,14 @@ class Application {
     // to 127.0.0.1 so the browser-publish path can route through
     // `kubectl port-forward` while cross-pod media stays on UDP/pod-IP.
     const baseTcpPort = parseInt(process.env.MEDIASOUP_RTC_TCP_PORT) || 40001;
+    const baseUdpPort = parseInt(process.env.MEDIASOUP_RTC_PORT) || 40000;
     const podOrdinalMatch = String(this.config.nodeId || '').match(/-(\d+)$/);
     const podOrdinal = podOrdinalMatch ? parseInt(podOrdinalMatch[1], 10) : 0;
     const perPodTcpPort = process.env.MEDIASOUP_RTC_TCP_PORT_PER_POD !== 'false';
+    // Per-pod shift applies symmetrically to both UDP and TCP bases so
+    // pod ordinal N gets a fully-disjoint port range from ordinal N-1.
     const podBaseTcpPort = perPodTcpPort ? baseTcpPort + podOrdinal * 10 : baseTcpPort;
+    const podBaseUdpPort = perPodTcpPort ? baseUdpPort + podOrdinal * 10 : baseUdpPort;
     const tcpAnnouncedIp = process.env.MEDIASOUP_ANNOUNCED_IP_TCP || this.config.mediasoupAnnouncedIp;
 
     this.dependencies.workerPool = new WorkerPool();
@@ -256,7 +270,13 @@ class Application {
       workerConfig: mediasoupConfig.worker,
       routerConfig: mediasoupConfig.router,
       announcedIp: tcpAnnouncedIp,
-      baseRtcPort: podBaseTcpPort,
+      // 2026-06-02 fix: pass UDP + TCP bases explicitly so worker N's
+      // ports come from `udpBase+N` / `tcpBase+N` independently. The old
+      // `baseRtcPort` arg derived UDP as `baseRtcPort-1+N`, which aliased
+      // worker 1's UDP onto worker 0's TCP and silently dropped UDP
+      // candidates from emitted SDPs.
+      udpBasePort: podBaseUdpPort,
+      tcpBasePort: podBaseTcpPort,
       enableUdp: process.env.ENABLE_UDP !== 'false',
     });
 
@@ -281,23 +301,53 @@ class Application {
     // Boot-time ICE config dump. Surfaces announcedAddress / port / UDP-vs-TCP
     // for every worker so a misconfig is visible in the first 100 lines of
     // pod logs (instead of needing curl /api/debug/ice-config after the fact).
+    //
+    // mediasoup 3.20+ does NOT expose webRtcServer.listenInfos to JS, so the
+    // ONLY reliable introspection is a throwaway WebRtcTransport whose
+    // `iceCandidates` mirror what every WHIP/WHEP answer SDP will carry.
+    // Doing this once per worker at boot proves the UDP+TCP layout is sane
+    // BEFORE any user-facing handshake — if UDP failed to bind (the exact
+    // failure mode the WorkerPool 2026-06-02 port-layout fix addresses) the
+    // probe candidates would be TCP-only and operators see it immediately
+    // in the first 100 log lines instead of debugging a Chrome
+    // webrtc-internals dump after the fact.
     try {
-      const primaryServer = primary.webRtcServer;
-      const listenInfos = (primaryServer && primaryServer.listenInfos)
-        || (primaryServer && primaryServer._internal && primaryServer._internal.listenInfos)
-        || [];
-      const summary = listenInfos.map((i) => ({
-        protocol: i.protocol,
-        announcedAddress: i.announcedAddress || i.announcedIp,
-        port: i.port,
-      }));
+      const probeSummaries = [];
+      for (let i = 0; i < this.dependencies.workerPool.workers.length; i++) {
+        const wt = this.dependencies.workerPool.getWorker(i);
+        try {
+          const probe = await wt.router.createWebRtcTransport({
+            webRtcServer: wt.webRtcServer,
+            enableUdp: process.env.ENABLE_UDP !== 'false',
+            enableTcp: true,
+            preferUdp: process.env.ENABLE_UDP !== 'false',
+          });
+          probeSummaries.push({
+            worker: i,
+            pid: wt.worker.pid,
+            iceCandidates: probe.iceCandidates.map((c) => ({
+              protocol: c.protocol,
+              address: c.address || c.ip,
+              port: c.port,
+              type: c.type,
+              tcpType: c.tcpType,
+            })),
+          });
+          // Close the probe transport — we only needed its iceCandidates
+          // array. Leaving it open would hold a slot toward
+          // MAX_TRANSPORTS_PER_POD for the life of the process.
+          try { probe.close(); } catch (_) {}
+        } catch (e) {
+          probeSummaries.push({ worker: i, pid: wt.worker.pid, error: e && e.message });
+        }
+      }
       log.info({
         nodeId: this.config.nodeId,
         ENABLE_UDP: process.env.ENABLE_UDP,
         MEDIASOUP_ANNOUNCED_IP: process.env.MEDIASOUP_ANNOUNCED_IP,
         MEDIASOUP_ANNOUNCED_IP_TCP: process.env.MEDIASOUP_ANNOUNCED_IP_TCP,
-        listenInfos: summary,
-      }, 'ICE config (worker[0]) — see /api/debug/ice-config for full state');
+        workers: probeSummaries,
+      }, 'ICE config probe — see /api/debug/ice-config for full state');
     } catch (e) {
       log.warn({ err: e && e.message }, 'failed to dump boot-time ICE config');
     }

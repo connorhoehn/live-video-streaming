@@ -14,10 +14,35 @@ export class FakeMediaStreamTrack {
     this.id = id;
     this.enabled = true;
     this.stopped = false;
+    // W3C `muted` flag — decoder-truth, not the same as `enabled`. Tests
+    // dispatch 'mute' / 'unmute' events to flip this independently.
+    this.muted = false;
+    this.readyState = 'live';
+    this._w3cListeners = new Map();
   }
-  stop() { this.stopped = true; }
-  addEventListener() {}
-  removeEventListener() {}
+  stop() {
+    this.stopped = true;
+    this.readyState = 'ended';
+    this._dispatch('ended');
+  }
+  addEventListener(type, handler) {
+    if (typeof handler !== 'function') return;
+    let set = this._w3cListeners.get(type);
+    if (!set) { set = new Set(); this._w3cListeners.set(type, set); }
+    set.add(handler);
+  }
+  removeEventListener(type, handler) {
+    const set = this._w3cListeners.get(type);
+    if (set) set.delete(handler);
+  }
+  /** Test hook — dispatch a W3C-style event to listeners. */
+  _dispatch(type) {
+    const set = this._w3cListeners.get(type);
+    if (!set) return;
+    for (const h of [...set]) {
+      try { h({ type, target: this }); } catch { /* swallow */ }
+    }
+  }
 }
 
 export class FakeRTCSender {
@@ -87,10 +112,18 @@ export class FakeRTCPeerConnection {
     if (set) set.delete(handler);
   }
 
-  /** Test hook: emit a 'track' event with the given inbound track. */
-  _emitTrack(track) {
+  /** Test hook: emit a 'track' event with the given inbound track and
+   *  (optionally) the receiver-grouped streams. The real
+   *  `RTCTrackEvent` always carries a `streams` array (length 0+);
+   *  consumers that need the original receiver stream read `ev.streams[0]`,
+   *  which is what `LvsTrack.inboundStream` is populated from. */
+  _emitTrack(track, streams) {
+    const ev = { track, streams: Array.isArray(streams) ? streams : [] };
+    if (typeof this.ontrack === 'function') {
+      try { this.ontrack(ev); } catch (_e) { /* */ }
+    }
     const set = this._listeners.get('track');
-    if (set) for (const h of set) h({ track });
+    if (set) for (const h of set) h(ev);
   }
 
   /** Test hook: seed stats entries returned by getStats(). */

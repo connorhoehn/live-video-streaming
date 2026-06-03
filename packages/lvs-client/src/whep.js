@@ -30,7 +30,16 @@ export class WhepSubscriber {
     this._targetParticipantId = opts.targetParticipantId;
     this._excludeParticipantId = opts.excludeParticipantId || null;
     this._kinds = opts.kinds || 'audio-video';
-    this._rtcConfig = opts.rtcConfig || { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+    // SFU-architecture default: no STUN. The browser only ever dials the
+    // SFU's announced IP, so there is no peer-to-peer hole-punching to
+    // discover. A public STUN server forces srflx gathering against a
+    // remote destination that's unreachable on loopback / private
+    // networks; the late-arriving UDP host candidates get excluded from
+    // the non-trickle WHEP offer and ICE falls to TCP, where any packet
+    // loss head-of-line-blocks all subsequent RTP. Consumers behind real
+    // NAT must pass `rtcConfig` explicitly (typically fetched from the
+    // SFU's `/api/ice-servers` endpoint, which honors TURN_PUBLIC_URL).
+    this._rtcConfig = opts.rtcConfig || { iceServers: [] };
     const RTCPC = opts.RTCPeerConnectionImpl
       || (typeof RTCPeerConnection !== 'undefined' ? RTCPeerConnection : null);
     if (!RTCPC) {
@@ -41,6 +50,35 @@ export class WhepSubscriber {
     this.pc = null;
     this.resourceUrl = null;
     this.state = 'idle';
+    // Track event plumbing. `pc.ontrack` MUST be registered BEFORE
+    // `setRemoteDescription(answer)` resolves — the browser dispatches
+    // `track` events as queued microtasks the moment the SDP answer is
+    // applied, so a listener attached after `await subscriber.start()`
+    // returns systematically loses them (the previous failure mode this
+    // class shipped with). We accept the handler via `onTrack(handler)`
+    // and buffer any events that fire before the handler lands so legacy
+    // callsites that haven't migrated yet still work.
+    this._onTrackHandler = null;
+    this._bufferedTracks = [];
+  }
+
+  /**
+   * Register a handler invoked for each inbound `track` event on this
+   * subscriber's RTCPeerConnection. Call BEFORE `start()` for the
+   * canonical no-race usage. If called after `start()`, any track
+   * events that fired in the meantime are flushed synchronously to the
+   * new handler before future events.
+   * @param {(ev: RTCTrackEvent) => void} handler
+   */
+  onTrack(handler) {
+    if (typeof handler !== 'function') return;
+    this._onTrackHandler = handler;
+    if (this._bufferedTracks.length === 0) return;
+    const drained = this._bufferedTracks;
+    this._bufferedTracks = [];
+    for (const ev of drained) {
+      try { handler(ev); } catch (_e) { /* swallow — match pc.ontrack semantics */ }
+    }
   }
 
   async start() {
@@ -49,6 +87,17 @@ export class WhepSubscriber {
     const pc = new this._RTCPC(this._rtcConfig);
     this.pc = pc;
     this.state = 'connecting';
+
+    // Attach the track listener BEFORE any SDP operation so events
+    // raised by `setRemoteDescription(answer)` below can't outrun us.
+    pc.ontrack = (ev) => {
+      const handler = this._onTrackHandler;
+      if (handler) {
+        try { handler(ev); } catch (_e) { /* swallow — best-effort delivery */ }
+      } else {
+        this._bufferedTracks.push(ev);
+      }
+    };
 
     const wantAudio = this._kinds === 'audio' || this._kinds === 'audio-video';
     const wantVideo = this._kinds === 'video' || this._kinds === 'audio-video';

@@ -421,7 +421,21 @@ module.exports = (dependencies) => {
     res.json([...seen.values()]);
   });
 
-  // ICE servers config for WebRTC clients
+  // ICE servers config for WebRTC clients.
+  //
+  // SFU-architecture default: an empty iceServers list. The browser only ever
+  // dials the SFU's announced IP — there is no peer-to-peer hole-punching to
+  // discover. Adding a public STUN server forces the browser into srflx
+  // candidate gathering against an unreachable destination on loopback /
+  // private networks, which delays UDP host candidates past the WHEP offer
+  // deadline and starves the host-UDP pair so badly that ICE falls to TCP.
+  // Once TCP wins, a single dropped packet stalls all subsequent RTP via
+  // head-of-line blocking — exactly the "video updates every 10-15s while
+  // audio is fine" symptom we observed across the gateway frontend.
+  //
+  // STUN/TURN is opt-in via TURN_PUBLIC_URL (production NAT traversal) or
+  // STUN_PUBLIC_URL (legacy STUN-only environments). Operators of public
+  // NAT-traversing deployments MUST set TURN_PUBLIC_URL with credentials.
   router.get('/ice-servers', (req, res) => {
     const servers = [];
     if (process.env.TURN_PUBLIC_URL) {
@@ -431,8 +445,11 @@ module.exports = (dependencies) => {
         credential: process.env.TURN_PUBLIC_PASS || ''
       });
     }
+    if (process.env.STUN_PUBLIC_URL) {
+      servers.push({ urls: process.env.STUN_PUBLIC_URL });
+    }
     res.json({
-      iceServers: servers.length ? servers : [{ urls: 'stun:stun.l.google.com:19302' }],
+      iceServers: servers,
       iceTransportPolicy: process.env.ICE_TRANSPORT_POLICY || 'all'
     });
   });

@@ -160,9 +160,27 @@ class TransportManager extends EventEmitter {
     // one is set.
     const nested = config.webRtcTransport || {};
     this.config = {
-      maxIncomingBitrate: config.maxIncomingBitrate || nested.maxIncomingBitrate || 1500000,
-      initialAvailableOutgoingBitrate: config.initialAvailableOutgoingBitrate || nested.initialAvailableOutgoingBitrate || 1000000,
+      // 2026-06-03 — bumped 1.5Mbps→5Mbps on the producer (incoming) side so
+      // the SFU's receive-half doesn't cap a 1.2Mbps publisher when a
+      // simulcast layer or screen-share burst pushes the instantaneous rate
+      // above 1.5Mbps. Apples-to-apples with the consumer max we set below.
+      maxIncomingBitrate: config.maxIncomingBitrate || nested.maxIncomingBitrate || 5000000,
+      // 2026-06-03 — fallback bumped 1Mbps→2.5Mbps to skip BWE warmup on
+      // fresh WHEP consumers (see constants.js + ConfigManager.js for the
+      // full rationale). Callers that pin a value via config override win.
+      initialAvailableOutgoingBitrate: config.initialAvailableOutgoingBitrate || nested.initialAvailableOutgoingBitrate || 2500000,
       minimumAvailableOutgoingBitrate: config.minimumAvailableOutgoingBitrate || nested.minimumAvailableOutgoingBitrate || 600000,
+      // 2026-06-03 — CONSUMER-side BWE floor + ceiling. The load-bearing fix
+      // for the loopback-TCP BWE collapse: mediasoup's transport-cc estimator
+      // mis-reads loopback TCP bursty-arrival as severe jitter, collapses to
+      // ~10kbps, and throttles WHEP fanout to ~1.5KB/s — only 2 keyframes
+      // make it to the subscriber in 30s, delta frames queue indefinitely.
+      // setMinOutgoingBitrate pins a hard floor regardless of estimator
+      // output so we always forward at least N bps. setMaxOutgoingBitrate
+      // caps the ceiling so a misconfigured publisher can't blow past it.
+      // Applied to consumer transports in createConsumerTransport().
+      minOutgoingBitrate: config.minOutgoingBitrate || nested.minOutgoingBitrate || 2000000,
+      maxOutgoingBitrate: config.maxOutgoingBitrate || nested.maxOutgoingBitrate || 5000000,
       listenIps: config.listenIps || nested.listenIps || [
         { ip: '0.0.0.0', announcedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1' },
       ],
@@ -344,12 +362,43 @@ class TransportManager extends EventEmitter {
       if (this.iceServers) transportOptions.iceServers = this.iceServers;
       const transport = await this.router.createWebRtcTransport(transportOptions);
 
-      // Set max incoming bitrate
+      // Set max incoming bitrate (defensive — consumer transports don't
+      // receive media, but mediasoup applies this to RTCP-FB feedback
+      // shaping all the same. Cheap to set; matches producer-side behavior.)
       if (this.config.maxIncomingBitrate) {
         try {
           await transport.setMaxIncomingBitrate(this.config.maxIncomingBitrate);
         } catch (error) {
           log.warn({ err: error, transportId: transport.id }, 'failed to set maxIncomingBitrate');
+        }
+      }
+
+      // 2026-06-03 — pin a CONSUMER-side BWE floor + ceiling. This is the
+      // load-bearing fix for the loopback-TCP BWE collapse documented in
+      // the config field comments. transport-cc on loopback TCP mis-reads
+      // bursty TCP-coalesced arrivals as severe network jitter and crashes
+      // the outgoing bitrate estimate to ~10kbps, throttling fanout below
+      // the publisher's encode rate so only sparse keyframes make it
+      // through and delta frames queue forever. setMinOutgoingBitrate sets
+      // a hard floor that mediasoup respects regardless of estimator
+      // output; setMaxOutgoingBitrate caps the ceiling. Together they make
+      // the consumer transport forward at line rate on loopback while
+      // still letting the estimator do its job in the float-range between
+      // the two on real networks.
+      if (this.config.minOutgoingBitrate) {
+        try {
+          await transport.setMinOutgoingBitrate(this.config.minOutgoingBitrate);
+        } catch (error) {
+          // Mediasoup 3.13+ required; older workers lack the method. Log +
+          // continue so the transport still comes up.
+          log.warn({ err: error.message, transportId: transport.id }, 'failed to set minOutgoingBitrate (mediasoup <3.13?)');
+        }
+      }
+      if (this.config.maxOutgoingBitrate) {
+        try {
+          await transport.setMaxOutgoingBitrate(this.config.maxOutgoingBitrate);
+        } catch (error) {
+          log.warn({ err: error.message, transportId: transport.id }, 'failed to set maxOutgoingBitrate (mediasoup <3.13?)');
         }
       }
 

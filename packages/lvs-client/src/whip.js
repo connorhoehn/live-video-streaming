@@ -31,8 +31,18 @@ export class WhipPublisher {
     this._token = opts.token;
     this._getAuthToken = typeof opts.getAuthToken === 'function' ? opts.getAuthToken : null;
     this._participantId = opts.participantId;
+    // Optional Wave 5+ memberId (JWT `mid` claim). When set, the WHIP URL
+    // carries it so the SFU can register the producer under a stable
+    // cross-tab identity. Falls back to participantId routing when absent.
+    this._memberId = typeof opts.memberId === 'string' && opts.memberId ? opts.memberId : null;
     this._initialTracks = [...opts.tracks];
-    this._rtcConfig = opts.rtcConfig || { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+    // SFU-architecture default: no STUN. See whep.js for full rationale —
+    // public STUN starves the UDP host pair on loopback / private networks
+    // and forces ICE to fall to TCP, where any packet loss head-of-line-
+    // blocks all subsequent RTP. Pass `rtcConfig` explicitly when running
+    // behind real NAT; the SFU's `/api/ice-servers` is the recommended
+    // source (honors TURN_PUBLIC_URL).
+    this._rtcConfig = opts.rtcConfig || { iceServers: [] };
     const RTCPC = opts.RTCPeerConnectionImpl
       || (typeof RTCPeerConnection !== 'undefined' ? RTCPeerConnection : null);
     if (!RTCPC) {
@@ -140,7 +150,26 @@ export class WhipPublisher {
   }
 
   _endpointUrl() {
-    return `${this._httpOrigin}/api/channels/${encodeURIComponent(this._channelArn)}/whip`;
+    // Must carry `participantId` (and `memberId` when known) so the SFU's
+    // WHIP handler keys the producer under the API-level identity rather
+    // than falling back to a synthetic `whip-${Date.now()}`. The fallback
+    // fragments the ID namespace across the loop (producer.added events
+    // advertise the synthetic id; the client's self-filter, exclude
+    // semantics, and member-merge all key off the API participantId) and
+    // breaks remote-tile rendering for any consumer that joins after the
+    // first publisher. See SFU src/api/channels/index.js for the
+    // `req.query.memberId || req.query.participantId || whip-${ts}`
+    // fallback chain that this query string satisfies.
+    const base = `${this._httpOrigin}/api/channels/${encodeURIComponent(this._channelArn)}/whip`;
+    const params = new URLSearchParams();
+    if (this._participantId) {
+      params.set('participantId', this._participantId);
+    }
+    if (this._memberId) {
+      params.set('memberId', this._memberId);
+    }
+    const qs = params.toString();
+    return qs ? `${base}?${qs}` : base;
   }
 
   async _resolveToken() {

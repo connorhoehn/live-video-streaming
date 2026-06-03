@@ -202,9 +202,13 @@ describe('ConfigManager', () => {
     it('should set expected bitrate limits', () => {
       const { createMediasoupConfig } = require('../../src/managers/ConfigManager');
       const config = createMediasoupConfig();
-      assert.strictEqual(config.webRtcTransport.maxIncomingBitrate, 1500000);
-      assert.strictEqual(config.webRtcTransport.initialAvailableOutgoingBitrate, 1000000);
+      // 2026-06-03 — bumped to defend against loopback-TCP BWE collapse.
+      // See src/managers/TransportManager.js header comments for details.
+      assert.strictEqual(config.webRtcTransport.maxIncomingBitrate, 5000000);
+      assert.strictEqual(config.webRtcTransport.initialAvailableOutgoingBitrate, 2500000);
       assert.strictEqual(config.webRtcTransport.minimumAvailableOutgoingBitrate, 600000);
+      assert.strictEqual(config.webRtcTransport.minOutgoingBitrate, 2000000);
+      assert.strictEqual(config.webRtcTransport.maxOutgoingBitrate, 5000000);
     });
   });
 

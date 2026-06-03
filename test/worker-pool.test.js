@@ -335,7 +335,8 @@ async function testUdpAndTcpPorts() {
     workerConfig: {},
     routerConfig: { mediaCodecs: VALID_MEDIA_CODECS },
     announcedIp: '10.0.0.1',
-    baseRtcPort: 50001,
+    udpBasePort: 50000,
+    tcpBasePort: 51000,
     enableUdp: true,
   });
 
@@ -347,12 +348,77 @@ async function testUdpAndTcpPorts() {
 
   assert.strictEqual(w0Listen.length, 2, 'should have UDP + TCP');
   assert.strictEqual(w0Listen[0].protocol, 'udp');
-  assert.strictEqual(w0Listen[0].port, 50000, 'UDP base is baseRtcPort - 1');
+  assert.strictEqual(w0Listen[0].port, 50000, 'UDP port = udpBasePort + 0');
   assert.strictEqual(w0Listen[1].protocol, 'tcp');
-  assert.strictEqual(w0Listen[1].port, 50001);
+  assert.strictEqual(w0Listen[1].port, 51000, 'TCP port = tcpBasePort + 0');
 
-  assert.strictEqual(w1Listen[0].port, 50001, 'UDP port increments');
-  assert.strictEqual(w1Listen[1].port, 50002, 'TCP port increments');
+  assert.strictEqual(w1Listen[0].port, 50001, 'UDP port = udpBasePort + 1');
+  assert.strictEqual(w1Listen[1].port, 51001, 'TCP port = tcpBasePort + 1');
+
+  // 2026-06-02 invariant: no worker's UDP port collides with any
+  // worker's TCP port across the pool.
+  const udpPorts = [w0Listen[0].port, w1Listen[0].port];
+  const tcpPorts = [w0Listen[1].port, w1Listen[1].port];
+  for (const u of udpPorts) {
+    assert.ok(!tcpPorts.includes(u), `UDP port ${u} must not collide with any TCP port`);
+  }
+
+  await pool.close();
+  console.log('  [PASS]');
+}
+
+async function testCollisionGuardThrows() {
+  console.log('  initialize() throws when UDP/TCP ranges would collide');
+  resetMocks();
+
+  process.env.MEDIASOUP_WORKERS = '2';
+  const pool = new WorkerPool();
+
+  // Old buggy layout: UDP=40000, TCP=40001, numWorkers=2 →
+  // worker 1's UDP = 40001 collides with worker 0's TCP = 40001.
+  await assert.rejects(
+    pool.initialize({
+      workerConfig: {},
+      routerConfig: { mediaCodecs: VALID_MEDIA_CODECS },
+      announcedIp: '10.0.0.1',
+      udpBasePort: 40000,
+      tcpBasePort: 40001,
+      enableUdp: true,
+    }),
+    /port layout would collide/,
+    'overlapping UDP/TCP ranges should throw'
+  );
+
+  console.log('  [PASS]');
+}
+
+async function testLegacyBaseRtcPortFallback() {
+  console.log('  initialize() back-compat: baseRtcPort alone yields non-colliding UDP');
+  resetMocks();
+
+  process.env.MEDIASOUP_WORKERS = '2';
+  const pool = new WorkerPool();
+
+  // Legacy callers passed only baseRtcPort. UDP must fall back to a
+  // gap-of-100 below TCP so the pool doesn't trip the collision guard.
+  await pool.initialize({
+    workerConfig: {},
+    routerConfig: { mediaCodecs: VALID_MEDIA_CODECS },
+    announcedIp: '10.0.0.1',
+    baseRtcPort: 50001,
+    enableUdp: true,
+  });
+
+  const w0 = pool.getWorker(0).webRtcServer.listenInfos;
+  const w1 = pool.getWorker(1).webRtcServer.listenInfos;
+
+  // UDP base = 50001 - 100 = 49901
+  assert.strictEqual(w0[0].protocol, 'udp');
+  assert.strictEqual(w0[0].port, 49901);
+  assert.strictEqual(w0[1].protocol, 'tcp');
+  assert.strictEqual(w0[1].port, 50001);
+  assert.strictEqual(w1[0].port, 49902);
+  assert.strictEqual(w1[1].port, 50002);
 
   await pool.close();
   console.log('  [PASS]');
@@ -491,6 +557,8 @@ async function main() {
     testCloseAllWorkers,
     testInitializeFailure,
     testUdpAndTcpPorts,
+    testCollisionGuardThrows,
+    testLegacyBaseRtcPortFallback,
     testDisableUdp,
     testLoadAwareSkipsHighLoadedWorker,
     testLoadAwarePodAtCapacity,

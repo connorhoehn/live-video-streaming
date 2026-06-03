@@ -30,6 +30,7 @@ import { LvsClient } from '@connorhoehn/lvs-client';
 import { useSafeLVSContext } from './LVSProvider.js';
 import { decodeArn, jwtSecondsRemaining } from './jwt.js';
 import { makeLazyRefreshGetAuthToken } from './tokenRefresh.js';
+import { fetchIceServers } from './transport.js';
 
 const DEFAULT_MEDIA = {
   video: { width: { ideal: 1280 }, height: { ideal: 720 } },
@@ -111,15 +112,70 @@ function buildParticipantView({
   firstSeenAt,
   now,
 }) {
-  const cameraStream = new MediaStream();
-  let screenStream;
-
+  // Prefer the receiver-grouped MediaStream the browser already bound to
+  // the inbound RTP for remote tracks. Hand-building `new MediaStream([t])`
+  // here drops the binding, and the browser's `addtrack` / `mute` /
+  // `unmute` events fire ONLY on the original receiver stream — so a
+  // consumer-side gate like `streamHasUsableVideo` (which checks
+  // `MediaStreamTrack.muted`) sees `muted: true` forever on the hand-
+  // built wrapper, even after media physically arrives. lvs-client v0.3.3
+  // captures `RTCTrackEvent.streams[0]` on the inbound track event and
+  // exposes it as `LvsTrack.inboundStream`. When all camera-kind remote
+  // tracks share the same inbound stream (the typical case — both audio
+  // and video arrive on one WHEP / one receiver group), use it directly.
+  // Falls back to the legacy hand-built path for local tracks (no
+  // receiver stream) and for older client builds that don't populate
+  // `inboundStream`.
+  const cameraTracks = [];
+  const screenTracks = [];
+  const inboundStreams = new Set();
   for (const track of lvsParticipant.tracks || []) {
     if (track.kind === 'screen') {
-      if (!screenStream) screenStream = new MediaStream();
-      try { screenStream.addTrack(track.mediaStreamTrack); } catch { /* already present */ }
+      screenTracks.push(track);
     } else if (track.kind === 'audio' || track.kind === 'video') {
-      try { cameraStream.addTrack(track.mediaStreamTrack); } catch { /* already present */ }
+      cameraTracks.push(track);
+      if (track.inboundStream) inboundStreams.add(track.inboundStream);
+    }
+  }
+
+  // Use the original receiver stream when (a) it exists and (b) all
+  // remote camera tracks agree on it. If they disagree (rare — would
+  // mean audio + video came from separate WHEP subscriptions), fall
+  // back to a hand-built wrapper but still include every track.
+  let cameraStream;
+  if (cameraTracks.length > 0 && inboundStreams.size === 1) {
+    cameraStream = inboundStreams.values().next().value;
+    // Defensive: if the receiver stream is missing a kind we know about
+    // (shouldn't happen for a single WHEP, but happens for split-kind
+    // subscriptions), add the missing track to it. addTrack is a no-op
+    // when the track is already present.
+    for (const t of cameraTracks) {
+      try { cameraStream.addTrack(t.mediaStreamTrack); } catch { /* already present */ }
+    }
+  } else {
+    cameraStream = new MediaStream();
+    for (const t of cameraTracks) {
+      try { cameraStream.addTrack(t.mediaStreamTrack); } catch { /* already present */ }
+    }
+  }
+
+  let screenStream;
+  if (screenTracks.length > 0) {
+    // Same preference for screen-share. Screen WHEPs are typically a
+    // separate subscription so inboundStream is distinct from camera.
+    const screenInbounds = new Set(
+      screenTracks.map((t) => t.inboundStream).filter(Boolean),
+    );
+    if (screenInbounds.size === 1) {
+      screenStream = screenInbounds.values().next().value;
+      for (const t of screenTracks) {
+        try { screenStream.addTrack(t.mediaStreamTrack); } catch { /* already present */ }
+      }
+    } else {
+      screenStream = new MediaStream();
+      for (const t of screenTracks) {
+        try { screenStream.addTrack(t.mediaStreamTrack); } catch { /* already present */ }
+      }
     }
   }
 
@@ -157,6 +213,21 @@ export function useLVSHangout(opts) {
     baseUrl: optsBaseUrl,
     getAuthToken: optsGetAuthToken,
     refreshStageToken,
+    // RTCConfiguration passed to every WHEP/WHIP RTCPeerConnection. Three
+    // resolution modes:
+    //   1. Explicit `rtcConfig` (escape hatch): used as-is, no auto-fetch.
+    //      Pass this in production behind real NAT when you want full
+    //      control over TURN credentials.
+    //   2. `autoFetchIceServers: true` (default `true`): fetches
+    //      `${baseUrl}/api/ice-servers` on mount and uses what the SFU
+    //      returns. The SFU is the authoritative source — operators
+    //      configure TURN/STUN via env (TURN_PUBLIC_URL / STUN_PUBLIC_URL)
+    //      and every client gets the same config without code changes.
+    //   3. Neither: lvs-client falls back to its safe `{ iceServers: [] }`
+    //      default — correct for SFU-only architectures (the browser
+    //      never hole-punches a peer; it only dials the SFU directly).
+    rtcConfig: optsRtcConfig,
+    autoFetchIceServers = true,
   } = opts;
 
   const ctx = useSafeLVSContext();
@@ -194,6 +265,19 @@ export function useLVSHangout(opts) {
     ?? ctx?.getAuthToken
     ?? (refreshStageToken ? lazyRefreshGetAuthToken : () => tokenRef.current || '');
 
+  // Resolved RTCConfiguration that will be threaded into LvsClient (and
+  // from there into every WHEP/WHIP RTCPeerConnection). Three paths:
+  //   1. Caller passed explicit `rtcConfig` → use as-is.
+  //   2. `autoFetchIceServers` (default true) → start as undefined; the
+  //      main lifecycle effect fetches `/api/ice-servers` from baseUrl
+  //      before constructing LvsClient and sets it via state. While
+  //      fetching, LvsClient is held back — no half-configured PCs.
+  //   3. autoFetch off + no explicit config → undefined, so LvsClient
+  //      falls back to its safe `{ iceServers: [] }` default.
+  const [fetchedRtcConfig, setFetchedRtcConfig] = useState(null);
+  const resolvedRtcConfig = optsRtcConfig
+    ?? (autoFetchIceServers ? fetchedRtcConfig : undefined);
+
   // ── state ────────────────────────────────────────────────────────────
   // `members` is the canonical SessionMember-shaped view (memberId, userId,
   // isSelf, isOwner, tracks). The legacy `participants` field was removed
@@ -223,14 +307,88 @@ export function useLVSHangout(opts) {
 
   const arn = useMemo(() => decodeArn(stageToken), [stageToken]);
 
+  // Per-track W3C event subscriptions. Map<LvsTrack, () => void> where the
+  // value is the unsubscribe thunk that removes all of our listeners on
+  // that track. Refilled on every refreshParticipants() so a track that's
+  // been replaced (replaceTrack) or removed (unpublish) is cleaned up.
+  //
+  // Why this exists: the browser fires `mute` / `unmute` / `ended` on the
+  // inbound MediaStreamTrack as decoded frames start/stop flowing. As of
+  // lvs-client v0.4.1 those events are bridged onto LvsTrack itself, but
+  // the React hook layer still needs to listen — without re-running
+  // refreshParticipants() the `members` state's SessionTrack[] stays at
+  // the cached `muted` value forever and the consumer's tile never re-
+  // renders when the producer un-mutes.
+  const trackSubsRef = useRef(new Map());
+  // Re-entrancy guard so a mute/unmute event firing synchronously during
+  // refreshParticipants() (which re-attaches listeners) doesn't recurse.
+  const refreshingRef = useRef(false);
+  // Schedule a microtask-deferred refresh so multiple synchronous track
+  // events (mute + unmute storm during a renegotiation) coalesce.
+  const refreshScheduledRef = useRef(false);
+
+  // Schedule a microtask-deferred refresh. Coalesces a burst of track-
+  // level mute/unmute events into a single state update.
+  const scheduleRefresh = useCallback(() => {
+    if (refreshScheduledRef.current) return;
+    refreshScheduledRef.current = true;
+    queueMicrotask(() => {
+      refreshScheduledRef.current = false;
+      // refreshParticipants is recreated each render — read from the
+      // closure-bound ref so we always run the latest one.
+      const fn = refreshParticipantsRef.current;
+      if (typeof fn === 'function') fn();
+    });
+  }, []);
+
+  // Reconcile the per-track event listeners against the current track
+  // population. Listeners on tracks that disappeared (unpublished / left)
+  // are removed; listeners on newly-attached tracks are added. Each track
+  // gets ONE listener per event regardless of how many refreshes happen
+  // — the unsubscribe thunk in trackSubsRef.current covers idempotency.
+  const reconcileTrackSubs = useCallback((seenTracks) => {
+    const subs = trackSubsRef.current;
+    // Detach listeners on tracks no longer in the seen set.
+    for (const [track, off] of [...subs.entries()]) {
+      if (!seenTracks.has(track)) {
+        try { off(); } catch { /* */ }
+        subs.delete(track);
+      }
+    }
+    // Attach listeners on newly-seen tracks.
+    for (const track of seenTracks) {
+      if (subs.has(track)) continue;
+      if (!track || typeof track.on !== 'function') continue;
+      const onMute = () => { if (!refreshingRef.current) scheduleRefresh(); };
+      const onUnmute = () => { if (!refreshingRef.current) scheduleRefresh(); };
+      const onEnded = () => { if (!refreshingRef.current) scheduleRefresh(); };
+      try { track.on('mute', onMute); } catch { /* */ }
+      try { track.on('unmute', onUnmute); } catch { /* */ }
+      try { track.on('ended', onEnded); } catch { /* */ }
+      subs.set(track, () => {
+        try { track.off?.('mute', onMute); } catch { /* */ }
+        try { track.off?.('unmute', onUnmute); } catch { /* */ }
+        try { track.off?.('ended', onEnded); } catch { /* */ }
+      });
+    }
+  }, [scheduleRefresh]);
+
+  // Forward declaration for scheduleRefresh's closure (refreshParticipants
+  // is defined below as a useCallback). The ref is updated in the same
+  // useEffect that wires up the LvsClient.
+  const refreshParticipantsRef = useRef(null);
+
   // Publish the current `members` list from the client. Builds the
   // canonical SessionMember view from each LvsParticipant snapshot.
   const refreshParticipants = useCallback(() => {
     const client = clientRef.current;
     if (!client) {
       setMembers([]);
+      // Clear all track subs when there's no client.
+      reconcileTrackSubs(new Set());
       return;
     }
+    refreshingRef.current = true;
     const now = Date.now();
     const localScreen = localScreenStreamRef.current;
     const builtMembers = [];
@@ -294,13 +452,64 @@ export function useLVSHangout(opts) {
         firstSeenAt,
       });
     }
+
+    // Collect every LvsTrack we just walked so reconcileTrackSubs can
+    // attach / detach W3C event listeners. This bridges the gap where
+    // the browser fires mute/unmute on the inbound MediaStreamTrack (live
+    // decoder state) but lvs-client only updates `_muted` from server
+    // envelopes — without these listeners, members[i].tracks[k].muted
+    // would stay stale and the consumer's tile wouldn't re-render when
+    // the producer un-mutes mid-call.
+    const seenTracks = new Set();
+    if (local) {
+      for (const t of local.tracks || []) seenTracks.add(t);
+    }
+    for (const remote of client.participants()) {
+      for (const t of remote.tracks || []) seenTracks.add(t);
+    }
+    reconcileTrackSubs(seenTracks);
+
     setMembers(builtMembers);
-  }, [userId]);
+    refreshingRef.current = false;
+  }, [userId, reconcileTrackSubs]);
+
+  // Keep the ref pointing at the latest refreshParticipants so the
+  // microtask-deferred scheduleRefresh always runs the current closure.
+  useEffect(() => {
+    refreshParticipantsRef.current = refreshParticipants;
+  }, [refreshParticipants]);
+
+  // ── auto-fetch ICE servers from the SFU ──────────────────────────────
+  // Runs once per (baseUrl, autoFetchIceServers, optsRtcConfig) tuple.
+  // Skips when the caller supplied `rtcConfig` explicitly (no need to
+  // talk to the SFU) or when autoFetch is disabled. Stores the resolved
+  // value in `fetchedRtcConfig` so the main lifecycle effect re-runs and
+  // constructs LvsClient with the right config.
+  useEffect(() => {
+    if (optsRtcConfig || !autoFetchIceServers || !baseUrl) {
+      setFetchedRtcConfig(null);
+      return undefined;
+    }
+    let cancelled = false;
+    (async () => {
+      const iceServers = await fetchIceServers({ baseUrl, getAuthToken });
+      if (cancelled) return;
+      setFetchedRtcConfig({ iceServers });
+    })();
+    return () => { cancelled = true; };
+  }, [baseUrl, autoFetchIceServers, optsRtcConfig, getAuthToken]);
 
   // ── main lifecycle effect ────────────────────────────────────────────
   useEffect(() => {
     if (!stageToken || !participantId || !arn) {
       setConnectionState('idle');
+      return undefined;
+    }
+    // Wait until ICE config is resolved (or known-skipped). Without this
+    // gate, LvsClient gets constructed with `rtcConfig: undefined`, falls
+    // back to lvs-client's safe default, and a later config refresh would
+    // require a full reconnect.
+    if (autoFetchIceServers && !optsRtcConfig && fetchedRtcConfig === null) {
       return undefined;
     }
 
@@ -329,6 +538,7 @@ export function useLVSHangout(opts) {
       getAuthToken,
       participantId,
       channelArn: arn,
+      rtcConfig: resolvedRtcConfig,
     });
     clientRef.current = client;
 
@@ -432,6 +642,13 @@ export function useLVSHangout(opts) {
       if (effectEpochRef.current !== epoch) return;
       leftRef.current = true;
       try { client.removeAllListeners?.(); } catch { /* */ }
+      // Tear down all per-track W3C event listeners. The tracks themselves
+      // are stopped by client.destroy() below; we just need to drop our
+      // hook-level subscriptions so they don't dangle.
+      for (const off of trackSubsRef.current.values()) {
+        try { off(); } catch { /* */ }
+      }
+      trackSubsRef.current.clear();
       try { client.leave(); } catch { /* */ }
       try { client.destroy(); } catch { /* */ }
       const localStream = localStreamRef.current;
@@ -450,7 +667,7 @@ export function useLVSHangout(opts) {
   // We intentionally exclude refreshParticipants from deps — it's
   // ref-stable enough for our purposes via useCallback above.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stageToken, participantId, arn, baseUrl]);
+  }, [stageToken, participantId, arn, baseUrl, resolvedRtcConfig]);
 
   // ── 1Hz tick for subscriberMs (gap #3) ───────────────────────────────
   useEffect(() => {

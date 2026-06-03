@@ -21,6 +21,19 @@ export type LvsConnectionState =
 
 export type LvsSubscribeKinds = 'audio' | 'video' | 'audio-video';
 
+/**
+ * Events emitted by LvsTrack itself (v0.4.1+). All three are bridged
+ * from the underlying W3C MediaStreamTrack:
+ *   - 'mute'   — decoder starvation / producer paused; sets muted=true
+ *   - 'unmute' — decoded frames resume flowing; sets muted=false
+ *   - 'ended'  — underlying MediaStreamTrack ended (readyState=='ended')
+ */
+export interface LvsTrackEvents {
+  mute: () => void;
+  unmute: () => void;
+  ended: () => void;
+}
+
 export class LvsTrack {
   readonly mediaStreamTrack: MediaStreamTrack;
   readonly kind: LvsTrackKind;
@@ -33,6 +46,14 @@ export class LvsTrack {
   setMuted(muted: boolean): void;
   getStats(): Promise<RTCStatsReport>;
   stop(): void;
+
+  // TypedEmitter surface (v0.4.1+). Inherited from `TypedEmitter` but
+  // declared explicitly here so consumer TS doesn't need to chase the
+  // class hierarchy.
+  on<E extends keyof LvsTrackEvents>(event: E, handler: LvsTrackEvents[E]): this;
+  off<E extends keyof LvsTrackEvents>(event: E, handler: LvsTrackEvents[E]): this;
+  once<E extends keyof LvsTrackEvents>(event: E, handler: LvsTrackEvents[E]): this;
+  removeAllListeners(event?: keyof LvsTrackEvents): this;
 }
 
 export class LvsParticipant {

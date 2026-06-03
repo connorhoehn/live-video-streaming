@@ -16,7 +16,7 @@ function buildClient(extra = {}) {
   FakeWebSocket.reset();
   const fetch = makeFetchMock([
     {
-      url: /\/whip$/,
+      url: /\/whip(\?|$)/,
       method: 'POST',
       status: 201,
       body: fakeAnswerSdp(['audio', 'video']),
@@ -83,7 +83,7 @@ test('LvsClient.publishCamera() POSTs WHIP and emits trackPublished for each kin
   assert.equal(tracks[0].isLocal, true);
   assert.equal(published.length, 2);
   // WHIP was called once with both tracks.
-  const whipCalls = fetch.calls.filter((c) => c.url.endsWith('/whip'));
+  const whipCalls = fetch.calls.filter((c) => /\/whip(\?|$)/.test(c.url));
   assert.equal(whipCalls.length, 1);
   assert.equal(client.localParticipant.tracks.length, 2);
   await client.leave();
@@ -94,7 +94,7 @@ test('LvsClient.publishScreenShare() opens a SEPARATE WHIP with :screen sub-pid'
   await client.connect();
   await client.publishCamera({ video: new FakeMediaStreamTrack('video') });
   await client.publishScreenShare({ video: new FakeMediaStreamTrack('video', 'screen') });
-  const whipCalls = fetch.calls.filter((c) => c.url.endsWith('/whip'));
+  const whipCalls = fetch.calls.filter((c) => /\/whip(\?|$)/.test(c.url));
   assert.equal(whipCalls.length, 2, 'one WHIP per logical producer (camera + screen)');
   // Screen-share track is exposed with kind 'screen' on the SDK surface — no :screen suffix.
   const screenTrack = client.localParticipant.tracks.find((t) => t.kind === 'screen');
@@ -165,6 +165,115 @@ test('LvsClient ignores own producer.added (loopback safety)', async () => {
   ws._deliver({ type: 'producer.added', participantId: 'alice:screen' });
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(joined, 0);
+  await client.leave();
+});
+
+test('LvsClient self-filter also matches the JWT memberId (mid claim)', async () => {
+  // Regression for the producer-keyed-by-memberId path: the SFU's WHIP
+  // handler prefers `?memberId=` over `?participantId=` (api/channels/
+  // index.js:153), so when the client sends both, `producer.added`
+  // events come back keyed by the memberId rather than the api pid.
+  // The self-filter MUST match against `_memberId` too — otherwise the
+  // local tab adds itself as a phantom remote (skew=2 + extra tile).
+  const memberId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const { client } = buildClient({
+    token: makeTestJwt({
+      participantId: 'alice',
+      channelArn: 'arn:c1',
+      mid: memberId,
+    }),
+  });
+  await client.connect();
+  let joined = 0;
+  client.on('participantJoined', () => joined++);
+  const ws = FakeWebSocket.instances[0];
+  // Both shapes are loopback: producer.added carrying the api pid
+  // (legacy WHIP URL) and producer.added carrying the memberId (post-
+  // Part-A WHIP URL with ?memberId=). Both must be dropped.
+  ws._deliver({ type: 'producer.added', participantId: 'alice' });
+  ws._deliver({ type: 'producer.added', participantId: memberId });
+  ws._deliver({ type: 'producer.added', participantId: `${memberId}:screen` });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(joined, 0, 'no participantJoined emitted for own producers, by either id');
+  assert.equal(client.participants().length, 0, 'no remote LvsParticipant entries created');
+  await client.leave();
+});
+
+test('LvsClient WHEP excludeParticipantId uses memberId when present', async () => {
+  // Companion to the self-filter test: WHEP must also exclude by
+  // memberId so the SFU doesn't fan our own producer back to us.
+  const memberId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const { client, fetch } = buildClient({
+    token: makeTestJwt({
+      participantId: 'alice',
+      channelArn: 'arn:c1',
+      mid: memberId,
+    }),
+  });
+  await client.connect();
+  const ws = FakeWebSocket.instances[0];
+  ws._deliver({ type: 'producer.added', participantId: 'bob' });
+  await new Promise((r) => setTimeout(r, 0));
+  const whepCall = fetch.calls.find((c) => /\/whep\?/.test(c.url));
+  assert.ok(whepCall, 'a WHEP must have been made for remote producer bob');
+  const url = new URL(whepCall.url);
+  assert.equal(url.searchParams.get('participantId'), 'bob');
+  assert.equal(
+    url.searchParams.get('excludeParticipantId'),
+    memberId,
+    'WHEP exclude key must be memberId (the SFU keys producers under it)',
+  );
+  await client.leave();
+});
+
+test('LvsClient WHEP track-event preserves ev.streams[0] as LvsTrack.inboundStream', async () => {
+  // Regression for the "remote tile renders Avatar instead of video"
+  // bug: lvs-client v0.3.2 used `ev.track` from the WHEP track event
+  // but dropped `ev.streams[0]`. Downstream React layers then
+  // hand-built `new MediaStream([t])` wrappers, which break the
+  // browser's RTP→stream binding — `addtrack` / `mute` / `unmute`
+  // events only fire on the receiver stream, not on hand-built ones.
+  // Result: `MediaStreamTrack.muted` stays `true` forever and the
+  // ui-components `streamHasUsableVideo` gate falls through to Avatar.
+  //
+  // Fix: capture `ev.streams[0]` on the inbound track event and pass
+  // it to LvsTrack as `inboundStream`. lvs-react's `buildParticipantView`
+  // then prefers this stream over a hand-built wrapper.
+  const { client } = buildClient();
+  await client.connect();
+  const tracks = [];
+  client.on('trackPublished', (e) => { if (!e.track.isLocal) tracks.push(e.track); });
+  const ws = FakeWebSocket.instances[0];
+  ws._deliver({ type: 'producer.added', participantId: 'bob' });
+  await new Promise((r) => setTimeout(r, 0));
+  const subPc = FakeRTCPeerConnection.instances[FakeRTCPeerConnection.instances.length - 1];
+  // Simulate the receiver-grouped stream the browser would emit.
+  const receiverStream = { id: 'rx-1', _isFakeStream: true };
+  subPc._emitTrack(new FakeMediaStreamTrack('audio'), [receiverStream]);
+  subPc._emitTrack(new FakeMediaStreamTrack('video'), [receiverStream]);
+  assert.equal(tracks.length, 2);
+  assert.equal(tracks[0].inboundStream, receiverStream,
+    'audio track must expose the same receiver-grouped MediaStream');
+  assert.equal(tracks[1].inboundStream, receiverStream,
+    'video track must expose the same receiver-grouped MediaStream');
+  await client.leave();
+});
+
+test('LvsClient WHEP without ev.streams[] still works (back-compat)', async () => {
+  // Mocks / older browsers may emit a track event with empty streams.
+  // `inboundStream` must default to null and consumers must still get
+  // a usable LvsTrack (just without the receiver-stream optimization).
+  const { client } = buildClient();
+  await client.connect();
+  const tracks = [];
+  client.on('trackPublished', (e) => { if (!e.track.isLocal) tracks.push(e.track); });
+  const ws = FakeWebSocket.instances[0];
+  ws._deliver({ type: 'producer.added', participantId: 'bob' });
+  await new Promise((r) => setTimeout(r, 0));
+  const subPc = FakeRTCPeerConnection.instances[FakeRTCPeerConnection.instances.length - 1];
+  subPc._emitTrack(new FakeMediaStreamTrack('audio')); // no streams arg
+  assert.equal(tracks.length, 1);
+  assert.equal(tracks[0].inboundStream, null);
   await client.leave();
 });
 

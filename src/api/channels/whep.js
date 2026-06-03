@@ -342,6 +342,20 @@ module.exports = (deps) => {
       });
       req.log.info({ consumerId: c.consumer.id, producerId, kind: m.type }, 'WHEP consumer created');
       consumers.push(c.consumer);
+      // 2026-06-03 — fire an IMMEDIATE keyframe request the instant the
+      // video consumer is created, before the answer is even built. mediasoup
+      // does send an internal PLI on consume(), but only once and only when
+      // its own pipeline thinks it's ready — in practice we still saw 500-
+      // 1500ms first-frame latencies (b179b063 at t=1780486654260 = 1133ms
+      // from consumer-create, despite the publisher having been producing
+      // for ~19s). Firing here gets a PLI out the door ~104ms earlier than
+      // the dtls=connected handler (which waits for the answer round-trip).
+      // Cost: 1 extra RTCP packet per fresh consumer. Safe: requestKeyFrame
+      // is a no-op on audio consumers and is internally rate-limited by
+      // mediasoup.
+      if (c.consumer.kind === 'video') {
+        try { c.consumer.requestKeyFrame(); } catch (_) {}
+      }
       // hub#1236 — first-frame SLI on the subscriber side. Records
       // consumer-create → first RTP delivered to the consumer. screen
       // is detected via the PRODUCER's participantId sub-pid (a viewer
@@ -627,9 +641,21 @@ module.exports = (deps) => {
           try { c.requestKeyFrame(); } catch (_) {}
         }
       };
-      setTimeout(requestKeyFrames, 500);
+      // 2026-06-03 — tightened initial-burst cadence from 500/1500/3000ms
+      // to 100/300/700/1500ms. Empirical: WHEP `b179b063` showed video
+      // first_media at 1133ms while audio first_media was 108ms on the
+      // SAME transport — the publisher's libvpx encoder took >500ms to
+      // honor the PLI (publisher had been producing for 19s; this is NOT
+      // a publisher-cold-start case). Tighter cadence covers the window
+      // between the dtls=connected one-shot PLI (~+100ms) and the first
+      // sustained-interval tick (+2s) where keyframes are otherwise gated
+      // entirely on the publisher's GOP. Cost: 3 extra RTCP packets per
+      // fresh consumer over 1.5s. The 1500ms entry stays as a backstop
+      // in case the encoder's PLI throttle ate the earlier ones.
+      setTimeout(requestKeyFrames, 100);
+      setTimeout(requestKeyFrames, 300);
+      setTimeout(requestKeyFrames, 700);
       setTimeout(requestKeyFrames, 1500);
-      setTimeout(requestKeyFrames, 3000);
       const intervalMs = parseInt(process.env.WHEP_SUSTAINED_PLI_INTERVAL_MS, 10) || 2000;
       tInfo._sustainedPliTimer = setInterval(requestKeyFrames, intervalMs);
       if (tInfo._sustainedPliTimer.unref) tInfo._sustainedPliTimer.unref();

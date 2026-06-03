@@ -154,9 +154,22 @@ async function synthesize({ arn, fromIso, toIso, channelStore, recordingDir }) {
     `#EXT-X-TARGETDURATION:${targetDuration}`,
     '#EXT-X-MEDIA-SEQUENCE:0'
   ];
+  // Propagate the from/to window to each segment URI so the segments
+  // endpoint re-synthesizes the SAME segment list and idx N stays stable.
+  // Without these params the segment route falls back to `from=now-1h,
+  // to=now`, which (for any non-default window — e.g. the playback-token
+  // route's window of [recording.startedAt, recording.endedAt]) yields a
+  // different segments[] ordering. Players that resolve relative URIs
+  // strip the parent query string (RFC 3986), so the playlist must embed
+  // from/to explicitly. Symptom pre-fix: GET …/dvr/segments/0 → 404
+  // "segment index out of range" / "no segments" when the recording is
+  // older than 1h or the window was non-default.
+  const fromOut = from.toISOString();
+  const toOut = to.toISOString();
+  const segQuery = `?from=${encodeURIComponent(fromOut)}&to=${encodeURIComponent(toOut)}`;
   segments.forEach((s, i) => {
     lines.push(`#EXTINF:${s.durationSec.toFixed(3)},`);
-    lines.push(`segments/${i}`);
+    lines.push(`segments/${i}${segQuery}`);
   });
   lines.push('#EXT-X-ENDLIST');
 

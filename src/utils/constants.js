@@ -66,9 +66,28 @@ exports.createMediasoupConfig = () => {
           announcedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1'
         }
       ],
-      maxIncomingBitrate: 1500000,
-      initialAvailableOutgoingBitrate: 1000000,
+      // 2026-06-03 — see app.js + TransportManager.js for the full
+      // consumer-side BWE-collapse rationale. Producer ingress bumped
+      // 1.5Mbps→5Mbps; minOutgoing/maxOutgoing pinned on the consumer
+      // transport in TransportManager.createConsumerTransport().
+      maxIncomingBitrate: 5000000,
+      // 2026-06-03 — bumped 1Mbps→2.5Mbps so a fresh WHEP consumer doesn't
+      // sit behind mediasoup's transport-cc BWE warmup. The estimator starts
+      // at this floor and only ramps when REMB/twcc evidence rolls in — for
+      // a single-publisher hangout on a clean loopback we want to ship at
+      // the publisher's true encoder bitrate (~1.2Mbps for 720p VP8) from
+      // frame zero. Without this bump, the first ~1-3s after consume can
+      // see the SFU throttle the forwarding rate below the publisher's
+      // produce rate, dropping the keyframe packets the browser needs to
+      // exit its "muted" state.
+      initialAvailableOutgoingBitrate: 2500000,
       minimumAvailableOutgoingBitrate: 600000,
+      // 2026-06-03 — hard floor + ceiling on the consumer transport's
+      // outgoing rate. Applied via setMinOutgoingBitrate /
+      // setMaxOutgoingBitrate in TransportManager.createConsumerTransport.
+      // Pins fanout above transport-cc's collapsed-on-loopback estimate.
+      minOutgoingBitrate: 2000000,
+      maxOutgoingBitrate: 5000000,
       enableUdp: true,
       enableTcp: true,
       preferUdp: true

@@ -32,7 +32,7 @@ function buildClient(extra = {}, extraResponses = []) {
   const fetch = makeFetchMock([
     ...extraResponses,
     {
-      url: /\/whip$/,
+      url: /\/whip(\?|$)/,
       method: 'POST',
       status: 201,
       body: fakeAnswerSdp(['audio', 'video']),

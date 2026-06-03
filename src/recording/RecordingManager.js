@@ -10,6 +10,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const net = require('net');
+const dgram = require('dgram');
 const { createBackend } = require('../storage');
 const log = require('../log').child({ subsystem: 'recording' });
 // P2 — recording lifecycle metrics. Required side-effect-loaded for
@@ -71,15 +72,38 @@ function _bytesFreeAt(dir) {
   return null;
 }
 
-function pickFreeUdpPort() {
+// 2026-06-02 silent-crash fix: discover a free UDP port via dgram (the prior
+// implementation used `net.createServer().listen(0)`, which probes TCP — a
+// port can be free on TCP and in-use on UDP). We additionally HOLD the
+// dgram socket open and return it alongside the port so the caller can keep
+// the port reserved until ffmpeg is ready to bind, then close right before
+// spawn. This closes a TOCTOU window where concurrent recording starts (or
+// taps / mediasoup workers cycling ephemeral ports) would race and grab the
+// port out from under ffmpeg — ffmpeg would then silently sit waiting for
+// RTP that mediasoup is sending to a port the OS now considers "no one
+// listening on", producing a 0-byte recording.
+//
+// Caller MUST call socket.close() (or use reservePortHandle.release()) when
+// done. Caller is also responsible for closing the socket if they bail out
+// before spawning ffmpeg, else the port leaks.
+function reserveFreeUdpPort() {
   return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const port = srv.address().port;
-      srv.close(() => resolve(port));
+    const sock = dgram.createSocket('udp4');
+    sock.once('error', reject);
+    sock.bind(0, '127.0.0.1', () => {
+      const port = sock.address().port;
+      resolve({
+        port,
+        release() { try { sock.close(); } catch (_) {} },
+      });
     });
-    srv.on('error', reject);
   });
+}
+
+// Back-compat shim — some sites just want the port number. Less safe (no
+// reservation), but keeps the signature for tests that mock it.
+function pickFreeUdpPort() {
+  return reserveFreeUdpPort().then(({ port, release }) => { release(); return port; });
 }
 
 // A transport whose DTLS hasn't finished is still a valid recording target —
@@ -515,6 +539,11 @@ class RecordingManager {
 
       const transports = [];
       const consumers = [];
+      // 2026-06-02 silent-crash fix: hold UDP-port reservations open until
+      // we're about to spawn ffmpeg, then release them inline with spawn.
+      // The previous probe-and-immediately-release pattern raced with
+      // concurrent recording starts + taps + mediasoup ephemeral allocation.
+      const portReservations = [];
       let videoConsumer = null, videoPort = null;
       let audioConsumer = null, audioPort = null;
 
@@ -530,7 +559,9 @@ class RecordingManager {
             rtcpMux: true,
             comedia: false
           });
-          videoPort = await pickFreeUdpPort();
+          const reservation = await reserveFreeUdpPort();
+          videoPort = reservation.port;
+          portReservations.push(reservation);
           await t.connect({ ip: '127.0.0.1', port: videoPort });
           const c = await t.consume({
             producerId: producers.video,
@@ -550,7 +581,9 @@ class RecordingManager {
             rtcpMux: true,
             comedia: false
           });
-          audioPort = await pickFreeUdpPort();
+          const reservation = await reserveFreeUdpPort();
+          audioPort = reservation.port;
+          portReservations.push(reservation);
           await t.connect({ ip: '127.0.0.1', port: audioPort });
           const c = await t.consume({
             producerId: producers.audio,
@@ -579,6 +612,13 @@ class RecordingManager {
         // partial recordings remain playable even on abnormal termination.
         const outFile = path.join(segDir, 'recording_00000.mp4');
         const ffmpegArgs = [
+          // 2026-06-02 silent-crash fix: bump from default (info — buried
+          // in a `log.debug` call) to `warning`. ffmpeg emits "bind failed"
+          // / "Connection refused" / "Conversion failed!" at warn+, and
+          // these are EXACTLY the lines we need visible when diagnosing a
+          // silent empty recording. info-level adds the per-frame chatter
+          // we don't want.
+          '-loglevel', 'warning',
           '-protocol_whitelist', 'file,udp,rtp',
           '-i', sdpPath,
           '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23',
@@ -587,6 +627,24 @@ class RecordingManager {
           '-f', 'mp4',
           outFile
         ];
+        // 2026-06-02 silent-crash fix: release the UDP-port reservations
+        // RIGHT BEFORE spawn so the window for a concurrent grabber is the
+        // ~ms between socket.close() and ffmpeg's child-process UDP bind,
+        // not the full setup duration (transport create + consume + SDP
+        // write, which is tens of ms even on idle).
+        for (const r of portReservations) r.release();
+        portReservations.length = 0;
+
+        // 2026-06-02 silent-crash fix: tee stderr to disk so future
+        // failures are debuggable AFTER the recording dir is the only
+        // artifact left. Without this the only signal on a silent crash is
+        // an in-memory stderrBuf that vanishes with the process. The file
+        // is small (ffmpeg warning-level only ~kb) and lives next to the
+        // mp4 — easy to retrieve via the same /recordings/:id route.
+        const stderrLogPath = path.join(segDir, 'ffmpeg.stderr.log');
+        let stderrFh;
+        try { stderrFh = fs.openSync(stderrLogPath, 'w'); } catch (_) { stderrFh = null; }
+
         const ffmpegProc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
         // W5 — accumulate the last ~5 stderr lines so the exit handler can
         // surface them. ffmpeg's interesting failure messages are always in
@@ -596,14 +654,20 @@ class RecordingManager {
         const stderrBuf = [];
         const STDERR_BUF_MAX = 5;
         ffmpegProc.stderr.on('data', d => {
-          const s = d.toString().trim();
-          if (!s) return;
-          for (const line of s.split('\n')) {
+          const s = d.toString();
+          if (stderrFh != null) { try { fs.writeSync(stderrFh, s); } catch (_) {} }
+          const trimmed = s.trim();
+          if (!trimmed) return;
+          for (const line of trimmed.split('\n')) {
             if (!line) continue;
             stderrBuf.push(line);
             while (stderrBuf.length > STDERR_BUF_MAX) stderrBuf.shift();
           }
-          log.debug({ arn, output: s.split('\n').pop() }, 'ffmpeg output');
+          // 2026-06-02 silent-crash fix: bump from `debug` to `info` so
+          // ffmpeg warnings appear in tilt logs by default. ffmpeg with
+          // `-loglevel warning` is itself quiet on healthy runs — only
+          // bind failures + decoder errors come through.
+          log.info({ arn, output: trimmed.split('\n').pop() }, 'ffmpeg output');
         });
 
         // K15: give ffmpeg ~200ms to bind its UDP sockets, then resume
@@ -634,20 +698,49 @@ class RecordingManager {
         };
 
         ffmpegProc.on('exit', (code, sig) => {
+          // Close the stderr log file handle so the on-disk tee is flushed
+          // and the file is readable by /recordings/:id/ffmpeg.stderr.log.
+          if (stderrFh != null) { try { fs.closeSync(stderrFh); } catch (_) {} }
           // W5 — log enough context to diagnose a bad recording from the
           // exit signal alone. stderrTail is what ffmpeg said right before
           // bailing; segmentsWritten + durationSoFarMs tell us whether ANY
           // output landed (helps distinguish "ffmpeg never wrote a byte" from
           // "ffmpeg crashed near the end after writing 5 segments").
           const durationSoFarMs = startedAt ? Date.now() - startedAt.getTime() : null;
+          // 2026-06-02 silent-crash fix: check the actual output file size
+          // on disk so we catch "ffmpeg exited 0 but wrote 301-byte stub"
+          // (the mp4-header-only failure mode where ffmpeg opened the file
+          // and wrote the moov, but never got an RTP packet to mux).
+          let outBytes = null;
+          try { outBytes = fs.statSync(outFile).size; } catch (_) {}
+          const wroteOutput = (outBytes != null && outBytes > 1024);
           const exitInfo = {
             arn, exitCode: code, signal: sig,
             segmentsWritten: session.segments.length,
             durationSoFarMs,
+            outBytes,
             stderrTail: stderrBuf.slice(),
+            stderrLogPath,
           };
-          if (code != null && code !== 0) {
+          // 2026-06-02 silent-crash fix: classify the THREE failure modes
+          // operators care about separately, and log each LOUDLY:
+          //   1. Real crash (nonzero non-255 code) — existing warn.
+          //   2. Silent empty exit (clean code, output <= 1KB) — NEW error.
+          //      This is the load-bearing failure mode that produced 85%
+          //      empty .mp4s. Drives a new metric (incRecordingSilentEmpty)
+          //      so the alert rule can fire even though exit code is 0.
+          //   3. Clean exit with output — existing info.
+          if (code != null && code !== 0 && code !== 255) {
             log.warn(exitInfo, 'ffmpeg exited with nonzero code');
+          } else if (!wroteOutput && !session._stopping) {
+            log.error(exitInfo, 'ffmpeg exited cleanly but wrote no media (silent empty recording)');
+            try { clusterMetrics.incRecordingSilentEmpty(); } catch (_) {}
+          } else if (!wroteOutput && session._stopping && durationSoFarMs != null && durationSoFarMs > 5000) {
+            // stopRecording called after >5s with nothing written — same
+            // failure mode, just torn down by the supervisor instead of
+            // self-exit. Worth the same alert.
+            log.error(exitInfo, 'ffmpeg torn down with no media after >5s (silent empty recording)');
+            try { clusterMetrics.incRecordingSilentEmpty(); } catch (_) {}
           } else {
             log.info(exitInfo, 'ffmpeg exited');
           }
@@ -687,6 +780,9 @@ class RecordingManager {
           try { this.transportManager.transports.delete(t.id); } catch (_) {}
           try { t.close(); } catch (_) {}
         }
+        // Release any still-held UDP reservations so we don't leak ports
+        // on a setup failure.
+        for (const r of portReservations) { try { r.release(); } catch (_) {} }
         throw err;
       }
       })().finally(() => {

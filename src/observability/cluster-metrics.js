@@ -240,6 +240,17 @@ const workerRestartTotal = new Counter({
   registers: [register]
 });
 
+// 2026-06-02 silent-crash fix: ffmpeg recording exited (cleanly OR via
+// SIGTERM after >5s) without writing >1KB of media. This is the
+// load-bearing failure mode that produced 85% empty .mp4s pre-fix —
+// `sfu_recording_ffmpeg_exit_total{code_class=normal}` hid it because the
+// exit code was 0. Alert rule: rate > 0 over 5m → page.
+const recordingSilentEmptyTotal = new Counter({
+  name: 'lvs_recording_silent_empty_total',
+  help: 'Recording ffmpeg exited (clean OR torn-down post-5s) without writing playable media',
+  registers: [register]
+});
+
 // Initialize unlabeled gauges/counters so /metrics shows them as 0 immediately
 // rather than waiting for the first set/inc call. Labeled metrics only appear
 // after their first labels() call, which is the prom-client convention.
@@ -270,6 +281,7 @@ recordingFinalizeHardCeilingTotal.inc(0);
 recordingRepairTotal.labels('success').inc(0);
 recordingRepairTotal.labels('fail').inc(0);
 recordingRepairTotal.labels('exhausted').inc(0);
+recordingSilentEmptyTotal.inc(0);
 
 module.exports = {
   // Metric objects (exposed for tests and advanced wiring; prefer setters below).
@@ -289,6 +301,7 @@ module.exports = {
   recordingFinalizeIntegrityTotal,
   recordingFinalizeHardCeilingTotal,
   recordingRepairTotal,
+  recordingSilentEmptyTotal,
   admissionGateUtilization,
   activeSessions,
   mediasoupWorkerCpuSecondsTotal,
@@ -315,6 +328,9 @@ module.exports = {
   incRecordingFinalizeHardCeiling: () => recordingFinalizeHardCeilingTotal.inc(),
   // result: 'success' | 'fail' | 'exhausted'
   incRecordingRepair: (result) => recordingRepairTotal.labels(result).inc(),
+  // 2026-06-02 silent-crash fix: ffmpeg exited (clean OR torn-down) with
+  // no playable media. Operator alerts on rate > 0 / 5m.
+  incRecordingSilentEmpty: () => recordingSilentEmptyTotal.inc(),
   setActiveSessions: (n) => activeSessions.set(n),
   // Pass the per-interval delta (seconds of CPU consumed since last sample).
   // Counter is monotonic; gauge is instantaneous fraction-of-one-core.

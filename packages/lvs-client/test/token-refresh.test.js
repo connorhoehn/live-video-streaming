@@ -21,7 +21,7 @@ import {
 test('WhipPublisher: getAuthToken is awaited before POST and DELETE; not opts.token', async () => {
   FakeRTCPeerConnection.reset();
   const fetch = makeFetchMock([
-    { url: /\/whip$/, method: 'POST', status: 201, body: fakeAnswerSdp(['audio']), headers: { Location: '/api/channels/c1/whip/r1' } },
+    { url: /\/whip(\?|$)/, method: 'POST', status: 201, body: fakeAnswerSdp(['audio']), headers: { Location: '/api/channels/c1/whip/r1' } },
     { url: /\/whip\/r1$/, method: 'DELETE', status: 204, body: '' },
   ]);
   const calls = [];
@@ -45,7 +45,7 @@ test('WhipPublisher: getAuthToken is awaited before POST and DELETE; not opts.to
 test('WhipPublisher: opts.token still used when getAuthToken omitted (back-compat)', async () => {
   FakeRTCPeerConnection.reset();
   const fetch = makeFetchMock([
-    { url: /\/whip$/, method: 'POST', status: 201, body: fakeAnswerSdp(['audio']), headers: { Location: '/r' } },
+    { url: /\/whip(\?|$)/, method: 'POST', status: 201, body: fakeAnswerSdp(['audio']), headers: { Location: '/r' } },
   ]);
   const pub = new WhipPublisher({
     httpOrigin: 'https://lvs.example',
@@ -63,7 +63,7 @@ test('WhipPublisher: opts.token still used when getAuthToken omitted (back-compa
 test('WhipPublisher: getAuthToken returning empty string surfaces as start() rejection', async () => {
   FakeRTCPeerConnection.reset();
   const fetch = makeFetchMock([
-    { url: /\/whip$/, method: 'POST', status: 201, body: fakeAnswerSdp(['audio']), headers: { Location: '/r' } },
+    { url: /\/whip(\?|$)/, method: 'POST', status: 201, body: fakeAnswerSdp(['audio']), headers: { Location: '/r' } },
   ]);
   const pub = new WhipPublisher({
     httpOrigin: 'https://lvs.example',
@@ -164,7 +164,7 @@ test('LvsClient: getAuthToken threads to discovery + publishers + subscribers', 
   const token = makeTestJwt({ channelArn: 'c1', participantId: 'alice', exp: Math.floor(Date.now() / 1000) + 3600 });
   let n = 0;
   const fetch = makeFetchMock([
-    { url: /\/whip$/, method: 'POST', status: 201, body: fakeAnswerSdp(['audio']), headers: { Location: '/r1' } },
+    { url: /\/whip(\?|$)/, method: 'POST', status: 201, body: fakeAnswerSdp(['audio']), headers: { Location: '/r1' } },
     { url: /\/r1$/, method: 'DELETE', status: 204, body: '' },
   ]);
 
@@ -194,7 +194,7 @@ test('LvsClient: omitting getAuthToken keeps static token contract (back-compat)
   FakeWebSocket.reset();
   const token = makeTestJwt({ channelArn: 'c1', participantId: 'alice', exp: Math.floor(Date.now() / 1000) + 3600 });
   const fetch = makeFetchMock([
-    { url: /\/whip$/, method: 'POST', status: 201, body: fakeAnswerSdp(['audio']), headers: { Location: '/r1' } },
+    { url: /\/whip(\?|$)/, method: 'POST', status: 201, body: fakeAnswerSdp(['audio']), headers: { Location: '/r1' } },
   ]);
   const client = new LvsClient({
     endpoint: 'https://lvs.example',

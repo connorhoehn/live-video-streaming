@@ -16,7 +16,7 @@ case "${1:-up}" in
     echo "→ tilt up --port=${TILT_UI_PORT}"
     echo "  Tilt UI   http://localhost:${TILT_UI_PORT}"
     echo "  Admin     http://localhost:3901/admin/        (legacy vanilla pages)"
-    echo "  React UI  http://localhost:5173/ui/           (dev — Vite HMR)"
+    echo "  React UI  http://localhost:5199/ui/           (dev — Vite HMR)"
     echo "            http://localhost:3901/ui/           (prod-style — from SFU pod)"
     exec tilt up --port="${TILT_UI_PORT}"
     ;;
