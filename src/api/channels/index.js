@@ -299,16 +299,14 @@ function makeWhipHandler(deps) {
               req.log.warn({ err: e && e.message }, 'WHIP auto-decrement failed');
             });
           }
-          // W6 — release channel ownership when this transport's producers
-          // are gone. A fresh WHIP for the same channel will re-claim. We
-          // skip cheap detection (room.participants.get(participantId)
-          // may already be gone) and always-release — claim() is idempotent
-          // / fast and a leaked claim is a much worse failure mode.
-          if (deps.coordination) {
-            deps.coordination.releaseChannel(arn).catch(() => {});
-          } else if (deps.channelOwnership) {
-            deps.channelOwnership.release(arn).catch(() => {});
-          }
+          // Ownership intentionally NOT released here. Releasing on every
+          // transport-close caused a race: the auto-reconnect path's
+          // retry WHIP would arrive before claim() finished its async
+          // rebuild, hitting "channel has no owner yet — retry" 503s and
+          // looking like a stuck-on-join bug. ChannelReaper runs on its
+          // own timer and reaps idle channels lazily, which is the
+          // right primitive for releasing ownership of truly-empty
+          // channels — without the race.
         });
       }
       const producers = [];
@@ -1030,6 +1028,23 @@ module.exports = (deps) => {
           name: channel.name, type: channel.type || 'STANDARD'
         }).catch(() => {});
       }
+      // Pre-claim ownership on the originating pod so the very first
+      // WHIP/WHEP doesn't race against the lazy claim path (which has a
+      // ~hundreds-of-ms window where claim() is in flight but
+      // getOwnerNodeId() still returns null — visible as 503
+      // "channel has no owner yet — retry"). Best-effort: a failure
+      // here just means we fall back to the lazy-claim path on first
+      // WHIP, which is the prior behavior.
+      if (deps.channelRouter && typeof deps.channelRouter.claim === 'function') {
+        deps.channelRouter.claim(channel.arn).then(
+          (r) => {
+            if (r && r.owned) {
+              log.info({ arn: channel.arn }, 'channel-create pre-claimed ownership');
+            }
+          },
+          (err) => log.warn({ arn: channel.arn, err: err && err.message }, 'channel-create pre-claim failed (lazy claim will retry)'),
+        );
+      }
       res.status(201).json(channel);
     } catch (e) {
       res.status(500).json({ error: e && e.message });
@@ -1189,6 +1204,54 @@ module.exports = (deps) => {
       const items = await recordingManager.listRecordings(arn);
       res.json(items);
     } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // GET /recordings/events — cross-channel recording lifecycle SSE.
+  //
+  // Used by the dashboard Recordings page to flip card badges in real
+  // time as compose jobs progress: 'queued' → 'started' → 'progress' →
+  // 'completed' | 'failed'. One connection per browser tab; events from
+  // every channel ARN reach this stream via streamEventsHub's wildcard
+  // subscriber set (cluster-wide if the hub has a cluster adapter wired).
+  //
+  // Wire shape: standard SSE, `data: { type, channelArn, data: {...} }`.
+  // Only events whose `type` starts with `recording.` are forwarded;
+  // producer.added / participant.left etc are filtered out so dashboard
+  // traffic stays linear in compose job count, not in producer churn.
+  r.get('/recordings/events', (req, res) => {
+    if (!deps.streamEventsHub || typeof deps.streamEventsHub.subscribeAll !== 'function') {
+      return res.status(503).type('text/plain').send('streamEventsHub unavailable');
+    }
+    res.set({
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders();
+    res.write(`: connected ${new Date().toISOString()}\n\n`);
+    // Heartbeat every 25s — keeps proxies (nginx 60s, etc) from killing
+    // an idle connection and gives the FE EventSource a liveness signal.
+    const heartbeat = setInterval(() => {
+      try { res.write(`: ping\n\n`); } catch (_) {}
+    }, 25000);
+    // Pseudo-socket adapter for the hub. The hub calls `.emit('stream-event', msg)`
+    // — translate that into an SSE frame.
+    const pseudoSock = {
+      emit(_name, msg) {
+        if (!msg || typeof msg.type !== 'string') return;
+        if (!msg.type.startsWith('recording.')) return;
+        try { res.write(`data: ${JSON.stringify(msg)}\n\n`); } catch (_) {}
+      },
+    };
+    const unsub = deps.streamEventsHub.subscribeAll(pseudoSock);
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      try { unsub(); } catch (_) {}
+    };
+    req.on('close', cleanup);
+    req.on('aborted', cleanup);
+    res.on('close', cleanup);
   });
 
   // POST /:arn/recordings/:recordingId/compose

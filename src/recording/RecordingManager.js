@@ -497,6 +497,23 @@ class RecordingManager {
     }
   }
 
+  /**
+   * Emit a recording-lifecycle event on streamEventsHub. Used for the
+   * post-finalize compose state machine — frontends subscribe via
+   * /api/recordings/events SSE and update card badges in real-time
+   * without polling. `type` is a short verb like 'compose.queued' /
+   * 'compose.started' / 'compose.progress' / 'compose.completed' /
+   * 'compose.failed' — namespaced under recording.* on the wire.
+   */
+  _emitRecordingEvent(arn, type, payload) {
+    if (!this.streamEventsHub) return;
+    try {
+      this.streamEventsHub.emit(arn, `recording.${type}`, payload || {});
+    } catch (err) {
+      log.warn({ arn, type, err: err && err.message }, 'recording lifecycle emit failed');
+    }
+  }
+
   _backendFor(cfg) {
     return createBackend({
       destination: cfg.destination || 'local',
@@ -1263,44 +1280,23 @@ class RecordingManager {
     let composeStageOutcome = 'ok';
     let composeRan = false;
 
-    let composedLocalPath = null;
     const composeEnabled = !!(s.config && s.config.composePerPeer);
-    if (composeEnabled && Array.isArray(s.perPeerOutputs) && s.perPeerOutputs.length >= 2) {
-      const inputs = s.perPeerOutputs.filter((p) => fs.existsSync(p));
-      if (inputs.length >= 2) {
-        composeRan = true;
-        const composedPath = path.join(s.segDir, 'composed.mp4');
-        try {
-          const result = await this.composePerPeerRecording(inputs, composedPath);
-          if (result.exitCode === 0 && fs.existsSync(composedPath)) {
-            composedLocalPath = composedPath;
-            // Upload via the session's existing backend.
-            const composedKey = `${arnSafe(arn)}/${s.recordingId}/composed.mp4`;
-            try {
-              const up = await s.backend.putFile(composedKey, composedPath, 'video/mp4');
-              record.composedUrl = up.url;
-              record.composedKey = composedKey;
-              record.composedSize = up.size;
-              log.info({ arn, composedKey, size: up.size, durationMs: result.durationMs }, 'composed recording uploaded');
-            } catch (upErr) {
-              log.warn({ arn, err: upErr.message }, 'composed recording upload failed — proceeding without composedUrl');
-              composeStageOutcome = 'fail';
-            }
-          } else {
-            // ffmpeg ran but didn't produce a playable file → degraded compose
-            composeStageOutcome = 'fail';
-          }
-        } catch (composeErr) {
-          log.warn({ arn, err: composeErr.message }, 'compose ffmpeg spawn threw — proceeding without composedUrl');
-          composeStageOutcome = 'fail';
-        }
-      }
+    // v3: compose runs as a fire-and-forget background job AFTER
+    // _persistRecord so finalize doesn't block on ffmpeg. The job uses
+    // the windowed pipeline (segment-and-concat with per-leg join
+    // offsets) — see _buildWindowedComposePlan. Status flows through
+    // record.composeStatus: 'queued' → 'running' → 'ok' | 'failed',
+    // observable from the recordings list.
+    const eligibleLegOutputs = Array.isArray(s.perPeerOutputs)
+      ? s.perPeerOutputs.filter((p) => fs.existsSync(p))
+      : [];
+    const willComposeInBackground = composeEnabled && eligibleLegOutputs.length >= 2;
+    if (willComposeInBackground) {
+      composeRan = true;
+      record.composeStatus = 'queued';
+    } else if (composeEnabled) {
+      record.composeStatus = 'skipped';
     }
-    // hub#1255 — close stage 2 "compose". durationMs is 0 when compose
-    // was skipped (single producer / config off); a non-zero
-    // durationMs + outcome=fail means ffmpeg ran but produced no
-    // playable composed.mp4 — runbook directs on-call to the per-peer
-    // file logs in that case.
     stageComposeMs = Date.now() - stageComposeStart;
     if (composeRan) _emitStage('compose', stageComposeMs, composeStageOutcome);
 
@@ -1326,7 +1322,6 @@ class RecordingManager {
     // tracks[] is what powers transcripts.
     if (Array.isArray(s.legSessions) && s.legSessions.length > 0) {
       const trackEntries = [];
-      const composedTrack = !!record.composedUrl;
       // v3 anchor: the recording-relative epoch all *Ms offsets are
       // measured from. session.startedAt is a Date object; capture once
       // up front so we don't re-call getTime() inside the per-leg loop.
@@ -1401,20 +1396,10 @@ class RecordingManager {
         audioActivity: null,
       };
 
-      // R3 — explicit composedSegment block so the FE / platform-api don't
-      // have to guess at the shape from composedUrl/composedKey/composedSize.
-      if (composedTrack) {
-        record.composedSegment = {
-          key: record.composedKey,
-          url: record.composedUrl,
-          size: record.composedSize,
-        };
-        record.composeStatus = 'ok';
-      } else if (composeRan) {
-        record.composeStatus = 'failed';
-      } else {
-        record.composeStatus = 'skipped';
-      }
+      // v3: composedSegment is populated by the background compose job
+      // (kicked off after _persistRecord). composeStatus was set above
+      // ('queued' when eligible, 'skipped' otherwise). The FE polls or
+      // refreshes the list to see status transition to 'ok'/'failed'.
     }
 
     // hub#1255 — stage 3 "manifest": integrity probe + _persistRecord +
@@ -1432,9 +1417,12 @@ class RecordingManager {
     // probedDurationMs is preferred over wall-clock when present — it
     // reflects the last-known-good fragment boundary, not the time we
     // spent waiting on SIGKILL.
+    // v3: composed.mp4 is built by the async background job, not synchronously
+    // here — so it's not part of the finalize-time integrity probe. The
+    // per-leg files (entries) are still probed, and the compose job
+    // independently probes its own output post-render.
     const integrityTargets = [];
     for (const f of entries) integrityTargets.push(path.join(s.segDir, f));
-    if (composedLocalPath) integrityTargets.push(composedLocalPath);
 
     let probeResult = { grade: 'unknown', results: [], probedDurationMs: undefined };
     try { probeResult = await probeAll(integrityTargets); }
@@ -1463,6 +1451,55 @@ class RecordingManager {
 
     await this._persistRecord(arn, record);
 
+    // v3: kick off the windowed compose pipeline in the background. The
+    // recording is already persisted with composeStatus='queued'; the
+    // job runs ffmpeg async and calls updateComposedSegment when done,
+    // flipping composeStatus to 'ok' / 'failed' + writing composedSegment.
+    // Fire-and-forget — finalize returns immediately so the FE can show
+    // the new recording without waiting on ffmpeg.
+    if (willComposeInBackground && Array.isArray(record.tracks) && record.tracks.length >= 2) {
+      // Emit recording.compose.queued so the FE can render a
+      // "Composing…" badge immediately, before the ffmpeg job actually
+      // starts. The event is also the first signal the recordings list
+      // gets that a new row exists — the SSE subscriber may not have
+      // seen the recording.completed flow yet.
+      this._emitRecordingEvent(arn, 'compose.queued', {
+        recordingId: record.recordingId,
+        legCount: record.tracks.length,
+        durationMs: record.durationMs,
+        recordingStartedAt: record.startedAt,
+      });
+      const composeCandidates = record.tracks
+        .filter((t) => t.file)
+        .map((t) => ({
+          legId: t.legId,
+          file: t.file,
+          participantId: t.participantId,
+          integrity: null,
+        }));
+      const composeBackend = s.backend;
+      const composeRecordingDurationMs = (record.timeline && record.timeline.durationMs) || record.durationMs;
+      setImmediate(() => {
+        this.enqueueComposeJob({
+          arn,
+          recordingId: record.recordingId,
+          segDir: s.segDir,
+          candidates: composeCandidates,
+          tracks: record.tracks,
+          recordingDurationMs: composeRecordingDurationMs,
+          force: false,
+          minLegDurationMs: 500,
+          backend: composeBackend,
+        }).then(
+          (kicked) => log.info({ arn, recordingId: record.recordingId, jobId: kicked.composeJobId,
+                                  status: kicked.status, dedup: kicked.dedup },
+                                'auto-compose enqueued'),
+          (err) => log.warn({ arn, recordingId: record.recordingId, err: err.message },
+                             'auto-compose enqueue failed'),
+        );
+      });
+    }
+
     // hub#1275 — degraded recordings get one or more background ffmpeg
     // re-mux attempts. Pick the user-visible playback target: composedUrl
     // when compose ran, else the first uploaded segment. The repair worker
@@ -1471,13 +1508,13 @@ class RecordingManager {
     if (integrity === 'degraded' && this.recordingRepair) {
       let repairLocal = null;
       let repairKey = null;
-      if (composedLocalPath && record.composedKey) {
-        repairLocal = composedLocalPath;
-        repairKey = record.composedKey;
-      } else if (entries[0] && s.segments[0]) {
+      if (entries[0] && s.segments[0]) {
         repairLocal = path.join(s.segDir, entries[0]);
         repairKey = s.segments[0].key;
       }
+      // composed.mp4 isn't a repair target anymore — it's regenerated
+      // from per-leg sources by the compose job, so a broken composed
+      // is fixed by recomposing, not by re-muxing the broken artifact.
       if (repairLocal && repairKey) {
         try {
           await this.recordingRepair.enqueue({
@@ -3052,6 +3089,7 @@ class RecordingManager {
     const composedFinal = path.join(segDir, 'composed.mp4');
     const composedTmp = path.join(segDir, `composed.mp4.tmp-${jobId || crypto.randomBytes(4).toString('hex')}`);
     const composedPrev = path.join(segDir, 'composed.prev.mp4');
+    this._emitRecordingEvent(arn, 'compose.started', { recordingId, jobId });
 
     // 1. Triage inputs.
     const triage = await this.selectComposeInputs(candidates, { minLegDurationMs, probeFn });
@@ -3184,6 +3222,12 @@ class RecordingManager {
         };
         log.warn({ arn, recordingId, jobId, stage: err.stage, msg: err.message }, 'compose windowed pre-pass failed');
         if (metricsMod) metricsMod.incComposeTotal('failed');
+        this._emitRecordingEvent(arn, 'compose.failed', {
+          recordingId, jobId,
+          wallMs: Date.now() - startedAt,
+          stage: err.stage || 'prepass',
+          reason: err.message,
+        });
         try { built.cleanup(); } catch (_) {}
         const e = new Error(err.message);
         e.code = 'ComposeFailed';
@@ -3225,6 +3269,8 @@ class RecordingManager {
             const elapsedMs = ((hours * 3600) + (mins * 60) + secs) * 1000;
             const pct = Math.min(99, Math.round((elapsedMs / expectedMaxMs) * 100));
             if (pct > progressPct) {
+              const prevBucket = Math.floor(progressPct / 10);
+              const nextBucket = Math.floor(pct / 10);
               progressPct = pct;
               // Best-effort progress write; don't await inside the stderr handler.
               if (jobId) {
@@ -3233,6 +3279,13 @@ class RecordingManager {
                   progressPct,
                   stderrTail: stderrTail.join('\n'),
                 }).catch(() => {});
+              }
+              // Throttled event emit: only once per 10% bucket so the
+              // FE gets enough granularity for a progress bar without
+              // 100 messages per recording. Keeps SSE traffic linear in
+              // recording count, not in ffmpeg frame count.
+              if (nextBucket > prevBucket) {
+                this._emitRecordingEvent(arn, 'compose.progress', { recordingId, jobId, progressPct });
               }
             }
           }
@@ -3278,6 +3331,11 @@ class RecordingManager {
         metricsMod.incComposeTotal('failed');
         metricsMod.observeComposeDuration(kept.length, wallMs / 1000);
       }
+      this._emitRecordingEvent(arn, 'compose.failed', {
+        recordingId, jobId, wallMs,
+        exitCode: result.exitCode,
+        reason: result.spawnError || `ffmpeg exit=${result.exitCode}`,
+      });
       const err = new Error(result.spawnError || `ffmpeg exit=${result.exitCode}`);
       err.code = 'ComposeFailed';
       err.report = report;
@@ -3348,6 +3406,12 @@ class RecordingManager {
       metricsMod.incComposeTotal(composeStatus);
       metricsMod.observeComposeDuration(kept.length, wallMs / 1000);
     }
+    this._emitRecordingEvent(arn, 'compose.completed', {
+      recordingId, jobId, wallMs,
+      composeStatus,
+      composedSegment,
+      outputProbedDurationMs,
+    });
     log.info({ arn, recordingId, jobId, wallMs, composeStatus, outputBytes, outputProbedDurationMs }, 'compose ok');
 
     return {

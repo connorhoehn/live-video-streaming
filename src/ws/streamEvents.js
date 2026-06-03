@@ -19,6 +19,11 @@ class StreamEventsHub {
   constructor() {
     // arn -> Set<socket>
     this.subs = new Map();
+    // Wildcard subscribers — receive every emit() regardless of arn.
+    // Used by cross-channel observers like the /api/recordings/events
+    // SSE endpoint (the dashboard recordings list needs events for all
+    // channels at once, not one subscription per channel).
+    this.wildcardSubs = new Set();
     this._clusterAdapter = null;
     this._nodeId = null;
     this._clusterSubId = null;
@@ -80,6 +85,18 @@ class StreamEventsHub {
       set.delete(socket);
       if (set.size === 0) this.subs.delete(arn);
     }
+    this.wildcardSubs.delete(socket);
+  }
+
+  /**
+   * Register a wildcard subscriber that receives every emit(). The
+   * subscriber must expose an `emit(name, msg)` method (same contract as
+   * a per-arn socket). Returns an unsubscribe function.
+   */
+  subscribeAll(socket) {
+    if (!socket) return () => {};
+    this.wildcardSubs.add(socket);
+    return () => this.wildcardSubs.delete(socket);
   }
 
   emit(arn, eventType, payload) {
@@ -105,9 +122,18 @@ class StreamEventsHub {
 
   _fanOutLocal(arn, msg) {
     const set = this.subs.get(arn);
-    if (!set || set.size === 0) return;
-    for (const sock of set) {
-      try { sock.emit('stream-event', msg); } catch (_) {}
+    if (set && set.size > 0) {
+      for (const sock of set) {
+        try { sock.emit('stream-event', msg); } catch (_) {}
+      }
+    }
+    // Wildcard fan-out: every emit reaches dashboards subscribed via
+    // subscribeAll regardless of arn. Failure of any single wildcard
+    // sub never blocks the per-arn fan-out path.
+    if (this.wildcardSubs.size > 0) {
+      for (const sock of this.wildcardSubs) {
+        try { sock.emit('stream-event', msg); } catch (_) {}
+      }
     }
   }
 

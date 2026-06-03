@@ -17,6 +17,7 @@ import {
 import { cn } from '../../lib/cn';
 import { useUI } from '../../components/UIProvider';
 import type { UseChannelsResult } from '../../hooks/useChannels';
+import { useRecordingEvents, type RecordingEvent } from '../../hooks/useRecordingEvents';
 
 // ---------- shared shapes ----------
 
@@ -29,6 +30,10 @@ export interface RecordingWithChannel extends Recording {
   tracks?: RecordingTrack[];
   composedSegment?: ComposedSegment;
   composeStatus?: 'queued' | 'running' | 'ok' | 'failed';
+  // Live progress from the SSE event stream (server emits every 10%
+  // bucket while ffmpeg runs). Not persisted in the recording record —
+  // patched on by useRecordingEvents while the compose job is live.
+  liveComposeProgressPct?: number;
 }
 
 // ---------- shared helpers ----------
@@ -71,8 +76,13 @@ export function nonEmptyTrackCount(rec: { tracks?: RecordingTrack[] }): number {
  * Compute which of three card states applies, so the badge + filter chip
  * agree without duplicating logic.
  */
-export function recordingCardState(rec: RecordingWithChannel): 'grid' | 'speakers' | 'needs-compose' | 'none' {
+export function recordingCardState(rec: RecordingWithChannel): 'grid' | 'speakers' | 'needs-compose' | 'composing' | 'none' {
   if (rec.composedSegment?.url || rec.composedSegment?.key) return 'grid';
+  // composeStatus 'queued' / 'running' means a background ffmpeg job is
+  // already in flight — don't tell the operator they need to click
+  // "Compose required" when the SFU is already doing it. The badge
+  // flips to 'grid' on SSE compose.completed.
+  if (rec.composeStatus === 'queued' || rec.composeStatus === 'running') return 'composing';
   const n = nonEmptyTrackCount(rec);
   if (n >= 2) return 'needs-compose';
   if (n >= 1) return 'speakers';
@@ -128,13 +138,73 @@ export function Recordings({ channels }: Props) {
 
   useEffect(() => { void loadAll(); }, [loadAll]);
 
-  // Self-poll every 10s so the page picks up new recordings without the
-  // user reloading. Short enough that a hangout's finalize lands within
-  // one cycle.
+  // Self-poll every 10s as a fallback so the page picks up new
+  // recordings even if the SSE stream drops. The SSE handler below
+  // covers compose lifecycle transitions in real time; this interval
+  // catches the rare case where a recording is created on a different
+  // pod and the SSE event hadn't been registered yet, or the channel
+  // list itself changed.
   useEffect(() => {
     const id = window.setInterval(() => { void loadAll({ silent: true }); }, 10000);
     return () => window.clearInterval(id);
   }, [loadAll]);
+
+  // Real-time recording lifecycle. Backend emits compose.queued /
+  // compose.started / compose.progress / compose.completed /
+  // compose.failed on streamEventsHub; the SSE endpoint fans them to
+  // every dashboard tab. We patch the matching recording in `items`
+  // without a full reload — the badge flips to "Composing… N%" then
+  // "Grid" the moment the SFU finishes ffmpeg.
+  const onRecordingEvent = useCallback((evt: RecordingEvent) => {
+    const arn = evt.channelArn;
+    const recordingId = evt.data?.recordingId as string | undefined;
+    if (!arn || !recordingId) return;
+    const patch = (mut: Partial<RecordingWithChannel>) => {
+      setItems(prev => {
+        let touched = false;
+        const next = prev.map(r => {
+          if (r.arn !== arn) return r;
+          const rid = r.recordingId || r.id;
+          if (rid !== recordingId) return r;
+          touched = true;
+          return { ...r, ...mut };
+        });
+        // First signal for a brand-new recording arriving before the
+        // 10s poll catches it: kick a silent reload so the row appears.
+        if (!touched) void loadAll({ silent: true });
+        return next;
+      });
+    };
+    switch (evt.type) {
+      case 'recording.compose.queued':
+        patch({ composeStatus: 'queued', liveComposeProgressPct: 0 });
+        break;
+      case 'recording.compose.started':
+        patch({ composeStatus: 'running', liveComposeProgressPct: 0 });
+        break;
+      case 'recording.compose.progress':
+        if (typeof evt.data?.progressPct === 'number') {
+          patch({ composeStatus: 'running', liveComposeProgressPct: evt.data.progressPct });
+        }
+        break;
+      case 'recording.compose.completed':
+        patch({
+          composeStatus: 'ok',
+          composedSegment: evt.data?.composedSegment as ComposedSegment | undefined,
+          liveComposeProgressPct: 100,
+        });
+        // Reload to pick up any other server-side fields that landed
+        // (probedDurationMs, etc) — cheap and confined to the patched row.
+        void loadAll({ silent: true });
+        break;
+      case 'recording.compose.failed':
+        patch({ composeStatus: 'failed' });
+        break;
+      default:
+        break;
+    }
+  }, [loadAll]);
+  useRecordingEvents(onRecordingEvent);
 
   const needsComposeCount = useMemo(
     () => items.filter(r => recordingCardState(r) === 'needs-compose').length,
@@ -267,14 +337,38 @@ export function Recordings({ channels }: Props) {
 // ---------- card + badge ----------
 
 interface BadgeProps {
-  variant: 'grid' | 'speakers' | 'needs-compose';
+  variant: 'grid' | 'speakers' | 'needs-compose' | 'composing';
   count?: number;
+  progressPct?: number;
 }
 
 /** Right-side pill that hints at what's inside before the modal opens.
  *  We render this OVER the thumbnail (absolute) so it never reflows the
  *  card height when the state flips. */
-function CardBadge({ variant, count }: BadgeProps) {
+function CardBadge({ variant, count, progressPct }: BadgeProps) {
+  if (variant === 'composing') {
+    const label = typeof progressPct === 'number' && progressPct > 0
+      ? `Composing… ${progressPct}%`
+      : 'Composing…';
+    return (
+      <span
+        data-testid="card-badge"
+        data-variant="composing"
+        className={cn(
+          'absolute top-1 right-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded',
+          'text-[10px] font-medium',
+          'bg-[var(--color-surface)]/85 text-[var(--color-text-primary)]',
+          'border border-[var(--color-state-info,_#3b82f6)]/70',
+        )}
+        title="Background compose in progress"
+      >
+        <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden className="animate-spin">
+          <circle cx="5" cy="5" r="3.5" fill="none" stroke="currentColor" strokeWidth="1.25" strokeDasharray="5 4" />
+        </svg>
+        {label}
+      </span>
+    );
+  }
   if (variant === 'grid') {
     return (
       <span
@@ -370,6 +464,7 @@ function RecordingCard({
           <CardBadge
             variant={state}
             count={state === 'speakers' ? legCount : undefined}
+            progressPct={state === 'composing' ? rec.liveComposeProgressPct : undefined}
           />
         </div>
       )}
