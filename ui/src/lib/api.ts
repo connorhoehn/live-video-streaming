@@ -211,7 +211,8 @@ export interface DebugState {
 export const api = {
   listChannels:   ()             => call<Channel[]>('/api/channels'),
   getChannel:     (arn: string)  => call<Channel>(`/api/channels/${encodeURIComponent(arn)}`),
-  createChannel:  (name?: string) => call<Channel>('/api/channels', { method: 'POST', body: { name } }),
+  createChannel:  (name?: string, opts?: Pick<Channel, 'recordingConfiguration' | 'thumbnailConfig' | 'webhookUrl'>) =>
+                    call<Channel>('/api/channels', { method: 'POST', body: { name, ...opts } }),
   deleteChannel:  (arn: string)  => call<unknown>(`/api/channels/${encodeURIComponent(arn)}`, { method: 'DELETE' }),
   rotateKey:      (arn: string)  => call<Channel>(`/api/channels/${encodeURIComponent(arn)}/keys/rotate`, { method: 'POST' }),
   listEndpoints:  ()             => call<Endpoint[]>('/api/endpoints'),

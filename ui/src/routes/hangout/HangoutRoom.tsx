@@ -41,6 +41,7 @@ export function HangoutRoom() {
   );
 
   const [channelName, setChannelName] = useState<string>('');
+  const [recordingEnabled, setRecordingEnabled] = useState<boolean>(false);
 
   useEffect(() => {
     if (!arn) return;
@@ -50,6 +51,7 @@ export function HangoutRoom() {
         if (cancelled) return;
         const ch = list.find(c => c.arn === arn);
         setChannelName(ch?.name || arn.split('/').pop() || arn);
+        setRecordingEnabled(!!ch?.recordingConfiguration?.enabled);
       })
       .catch(() => { /* no-op — header just falls back to arn */ });
     return () => { cancelled = true; };
@@ -57,7 +59,7 @@ export function HangoutRoom() {
 
   const { state, captureAndStart, stop, togglePause, setAudio } = useStudioPublisher({
     selectedArn: arn,
-    recEnabled: false,
+    recEnabled: recordingEnabled,
     videoRef: localVideoRef,
     localParticipantId,
   });
@@ -160,10 +162,12 @@ export function HangoutRoom() {
         channelName={channelName || arn}
         phase={phase}
         remoteCount={remoteParticipants.length}
+        isLocalPublishing={state.publishing}
+        recordingEnabled={recordingEnabled}
+        recordingActive={recordingEnabled && state.publishing}
         onLeave={() => void leave()}
         debugOpen={debugOpen}
         onToggleDebug={() => setDebugOpen(v => !v)}
-        ghostCount={debug.ghostProducerIds.length}
       />
 
       <div className="relative flex-1 min-h-0 p-4">
@@ -212,29 +216,39 @@ function RoomHeader({
   channelName,
   phase,
   remoteCount,
+  isLocalPublishing,
+  recordingEnabled,
+  recordingActive,
   onLeave,
   debugOpen,
   onToggleDebug,
-  ghostCount,
 }: {
   channelName: string;
   phase: HangoutPhase;
   remoteCount: number;
+  isLocalPublishing: boolean;
+  recordingEnabled: boolean;
+  recordingActive: boolean;
   onLeave: () => void;
   debugOpen: boolean;
   onToggleDebug: () => void;
-  ghostCount: number;
 }) {
+  // People in the room = remote subscribers + 1 (us) if we're publishing.
+  // Before we publish, we don't claim a seat in the count — we're just an
+  // observer who hasn't joined yet.
+  const peopleCount = remoteCount + (isLocalPublishing ? 1 : 0);
+  const peopleLabel = peopleCount === 0
+    ? 'Waiting for others to join…'
+    : `${peopleCount} ${peopleCount === 1 ? 'person' : 'people'} in the room`;
+
   return (
     <header className="flex items-center justify-between px-6 py-4 border-b border-[var(--border)] bg-[var(--panel)]">
       <div className="min-w-0 flex-1">
         <h1 className="text-lg font-semibold truncate">{channelName}</h1>
-        <p className="text-xs text-[var(--fg-muted)] mt-0.5">
-          {remoteCount === 0
-            ? 'Waiting for others to join…'
-            : `${remoteCount} other${remoteCount === 1 ? '' : 's'} in this room`}
-          {ghostCount > 0 && (
-            <span className="ml-2 text-red-400">· {ghostCount} ghost{ghostCount === 1 ? '' : 's'}</span>
+        <p className="text-xs text-[var(--fg-muted)] mt-0.5 flex items-center gap-2">
+          <span>{peopleLabel}</span>
+          {recordingEnabled && (
+            <RecordingPill active={recordingActive} />
           )}
         </p>
       </div>
@@ -257,6 +271,28 @@ function RoomHeader({
         <Button variant="ghost" size="sm" onClick={onLeave}>Leave</Button>
       </div>
     </header>
+  );
+}
+
+function RecordingPill({ active }: { active: boolean }) {
+  return (
+    <span
+      title={active
+        ? 'Recording — saved to /recordings when the call ends'
+        : 'Recording armed — will start when someone joins'}
+      className={cn(
+        'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide',
+        active
+          ? 'bg-red-500/15 text-red-300'
+          : 'bg-[var(--panel-2)] text-[var(--fg-muted)]',
+      )}
+    >
+      <span className={cn(
+        'h-1.5 w-1.5 rounded-full',
+        active ? 'bg-red-400 animate-pulse' : 'bg-[var(--fg-muted)]',
+      )} />
+      Rec
+    </span>
   );
 }
 

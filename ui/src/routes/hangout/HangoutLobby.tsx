@@ -34,7 +34,14 @@ export function HangoutLobby() {
     const name = newName.trim() || `Room ${new Date().toLocaleTimeString()}`;
     setCreating(true);
     try {
-      const ch = await api.createChannel(name);
+      // Recording on by default for hangouts — the SFU's RecordingManager
+      // auto-starts on WHIP publish (src/api/channels/index.js:440) when
+      // the channel has enabled=true. Output goes to RecordingManager's
+      // outputDir; see /recordings to review.
+      const ch = await api.createChannel(name, {
+        recordingConfiguration: { enabled: true, destination: 'local' },
+        thumbnailConfig:        { enabled: true, intervalSeconds: 10 },
+      });
       notify(`Created “${ch.name}”`, 'success');
       navigate(`/hangout/${encodeURIComponent(ch.arn)}`);
     } catch (e: unknown) {
