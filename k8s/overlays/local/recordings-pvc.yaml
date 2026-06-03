@@ -1,0 +1,30 @@
+# PersistentVolumeClaim for /tmp/recordings on the local single-pod SFU.
+#
+# The base manifest mounts /tmp/recordings from an emptyDir, which is fine
+# for cloud (where prod recordings get uploaded to S3 / GCS / Azure via
+# RecordingManager's destination=remote pipeline and the local copy is
+# scratch). For local Tilt sessions the destination is `local`, so the
+# emptyDir IS the durable storage — and emptyDir is bound to the pod
+# lifecycle. Every `kubectl apply -k` that rolls the pod (image rebuild,
+# manifest patch, Tilt's restart_helper occasionally recreating the pod)
+# wipes the captures.
+#
+# Promoting to a PVC backed by k3s's local-path-provisioner (the default
+# StorageClass in Colima) gives recordings the same persistence as Redis +
+# Prometheus + Grafana, which all use PVCs in this same overlay style.
+#
+# Single-pod scope: ReadWriteOnce is sufficient. Multi-pod prod overlays
+# either (a) upload each pod's recordings to a shared object store via the
+# destination=remote pipeline, or (b) mount a ReadWriteMany volume (EFS /
+# NFS) — they DO NOT reuse this PVC.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sfu-recordings
+  namespace: live-streaming
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi

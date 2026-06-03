@@ -30,6 +30,7 @@ resources:
   - tester.yaml
   - wcli.yaml
   - ingress.yaml
+  - recordings-pvc.yaml
 
 patches:
   - path: sfu-local-patch.yaml

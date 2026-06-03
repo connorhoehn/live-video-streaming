@@ -1092,6 +1092,64 @@ module.exports = (deps) => {
     }
   });
 
+  // GET /:arn/recordings/:recordingId/segments/:filename — stream a recorded
+  // MP4 segment. Range-aware so the browser can seek. Public read (recording
+  // metadata already exposes the segment list to anyone who can hit
+  // /:arn/recordings); if you need stricter ACLs, add an auth check here
+  // matching whatever gates /:arn/recordings.
+  //
+  // Filename must match recording_NNNNN.mp4 exactly — guards against path
+  // traversal (e.g. ../../../etc/passwd).
+  r.get('/:arn/recordings/:recordingId/segments/:filename', async (req, res) => {
+    if (!req.log) req.log = log;
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      const recordingId = req.params.recordingId;
+      const filename = req.params.filename;
+      req.log = req.log.child({ arn, recordingId, filename });
+
+      if (!/^recording_\d{5}\.mp4$/.test(filename)) {
+        return res.status(400).type('text/plain').send('invalid segment filename');
+      }
+      const dir = recordingDir || (recordingManager && recordingManager.outputDir);
+      if (!dir) return res.status(503).type('text/plain').send('recording-dir not configured');
+      const arnSafe = arn.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const p = path.join(dir, arnSafe, recordingId, filename);
+      if (!fs.existsSync(p)) return res.status(404).type('text/plain').send('segment not found');
+
+      const stat = fs.statSync(p);
+      const total = stat.size;
+      const range = req.headers.range;
+
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+
+      if (range) {
+        // Parse `bytes=START-END` — END is optional.
+        const m = /^bytes=(\d+)-(\d*)$/.exec(range);
+        if (!m) return res.status(416).type('text/plain').send('invalid range');
+        const start = parseInt(m[1], 10);
+        const end = m[2] ? parseInt(m[2], 10) : total - 1;
+        if (start >= total || end >= total || start > end) {
+          res.setHeader('Content-Range', `bytes */${total}`);
+          return res.status(416).type('text/plain').send('range not satisfiable');
+        }
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        fs.createReadStream(p, { start, end }).pipe(res);
+      } else {
+        res.setHeader('Content-Length', String(total));
+        fs.createReadStream(p).pipe(res);
+      }
+    } catch (e) {
+      req.log.error({ err: e.message }, 'recording segment serve failed');
+      res.status(500).type('text/plain').send('internal error');
+    }
+  });
+
   // PUT /:arn/thumbnail-config  Bearer streamKey or admin token, body { enabled, intervalSeconds }
   r.put('/:arn/thumbnail-config', async (req, res) => {
     try {

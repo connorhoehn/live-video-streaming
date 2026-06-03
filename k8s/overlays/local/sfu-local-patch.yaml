@@ -60,3 +60,14 @@
     name: MEDIASOUP_ANNOUNCED_IP_TCP
     value: "127.0.0.1"
 
+# ── Promote /tmp/recordings from emptyDir → PVC so captures survive pod ──
+# rolls (Tilt restart_helper / kubectl apply -k / image rebuilds). Base
+# manifest declares `recordings` as volumes[2]; we replace the body
+# in place. PVC `sfu-recordings` is defined in recordings-pvc.yaml.
+- op: replace
+  path: /spec/template/spec/volumes/2
+  value:
+    name: recordings
+    persistentVolumeClaim:
+      claimName: sfu-recordings
+
