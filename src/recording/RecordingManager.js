@@ -1986,6 +1986,52 @@ class RecordingManager {
       session._unwireProducerLifecycle = () => {};
       return;
     }
+    // Pair-debounce state. WHIP publishers create `audio` and `video`
+    // producers in quick succession (typically within a single
+    // mediasoup-client transport's offer/answer round-trip). RoomManager
+    // emits producerAdded for each one separately, so without this gate
+    // we'd spawn TWO legs per mid-call participant — one video-only,
+    // one audio-only. The video leg's mp4 has no audio stream;
+    // selectComposeInputs synthesizes anullsrc to fill, producing a
+    // silent grid. Bug observed on the demo's first multi-participant
+    // recording: `peer_leg-002.mp4` ffprobed as video-only despite the
+    // participant publishing both kinds.
+    //
+    // Hold the first kind's producerAdded for PAIR_WINDOW_MS. If the
+    // matching kind arrives in time, spawn a single AV leg. Otherwise
+    // fall through to a single-kind leg (audio-only or video-only is
+    // still better than dropping the publisher entirely).
+    const PAIR_WINDOW_MS = 1500;
+    const pendingByParticipant = new Map();
+    // participantId -> { firstKind, firstProducerId, timer }
+
+    const spawnAvLeg = async ({ participantId, videoProducerId, audioProducerId }) => {
+      const leg = {
+        legId: `leg-${String(session.legSessions.length + 1).padStart(3, '0')}`,
+        participantId: participantId || null,
+        videoProducerId,
+        audioProducerId,
+      };
+      try {
+        const ls = await this._spawnLegFfmpeg({
+          arn: session.arn,
+          recordingId: session.recordingId,
+          leg,
+          segDir: session.segDir,
+        });
+        session.legSessions.push(ls);
+        session.perPeerOutputs.push(ls.outFile);
+        log.info({ arn: session.arn, recordingId: session.recordingId, legId: leg.legId,
+                   participantId, videoProducerId, audioProducerId,
+                   kind: videoProducerId && audioProducerId ? 'av' :
+                         videoProducerId ? 'video' : 'audio' },
+                 'leg added (producer joined)');
+        try { metrics.recordRecordingStarted((session.config && session.config.destination) || 'local'); } catch (_) {}
+      } catch (err) {
+        log.warn({ arn: session.arn, participantId, err: err.message }, 'dynamic leg spawn failed');
+      }
+    };
+
     const onAdded = async (evt) => {
       if (!evt || evt.roomId !== session.arn) return;
       if (session._stopping) return;
@@ -2022,67 +2068,61 @@ class RecordingManager {
           return;
         }
       }
-      // Try to attach to an existing audio-only leg if this is a video
-      // joining for an already-recording audio-only participant. Otherwise
-      // spawn a brand-new leg.
       const kind = evt.kind;
-      if (kind === 'video') {
-        // Pair with any unpaired audio for the same participantId.
-        const audioPeer = session.legSessions.find(
-          (ls) => ls.leg.participantId === evt.participantId
-               && !ls.leg.videoProducerId
-               && ls.leg.audioProducerId,
-        );
-        // We can't retroactively mux a new video onto an existing ffmpeg
-        // process — spawning a fresh leg is the only safe move. The audio
-        // peer is left as its own audio-only leg; transcription still
-        // attributes correctly because participantId is preserved.
-        const leg = {
-          legId: `leg-${String(session.legSessions.length + 1).padStart(3, '0')}`,
-          participantId: evt.participantId || null,
-          videoProducerId: evt.producerId,
-          audioProducerId: audioPeer ? null : null, // audio stays on its own leg
-        };
-        try {
-          const ls = await this._spawnLegFfmpeg({
-            arn: session.arn,
-            recordingId: session.recordingId,
-            leg,
-            segDir: session.segDir,
+      if (kind !== 'video' && kind !== 'audio') return;
+
+      const pid = evt.participantId || null;
+      const pending = pid && pendingByParticipant.get(pid);
+
+      // First-kind: hold for PAIR_WINDOW_MS waiting for the matching kind.
+      if (!pending) {
+        if (!pid) {
+          // No participantId — can't pair, spawn single-kind leg immediately.
+          await spawnAvLeg({
+            participantId: pid,
+            videoProducerId: kind === 'video' ? evt.producerId : null,
+            audioProducerId: kind === 'audio' ? evt.producerId : null,
           });
-          session.legSessions.push(ls);
-          session.perPeerOutputs.push(ls.outFile);
-          log.info({ arn: session.arn, recordingId: session.recordingId, legId: leg.legId,
-                     participantId: leg.participantId, videoProducerId: leg.videoProducerId },
-                   'leg added (producer joined)');
-          try { metrics.recordRecordingStarted((session.config && session.config.destination) || 'local'); } catch (_) {}
-        } catch (err) {
-          log.warn({ arn: session.arn, err: err.message }, 'dynamic leg spawn failed');
+          return;
         }
-      } else if (kind === 'audio') {
-        // Audio-only — spawn an audio-only leg.
-        const leg = {
-          legId: `leg-${String(session.legSessions.length + 1).padStart(3, '0')}`,
-          participantId: evt.participantId || null,
-          videoProducerId: null,
-          audioProducerId: evt.producerId,
-        };
-        try {
-          const ls = await this._spawnLegFfmpeg({
-            arn: session.arn,
-            recordingId: session.recordingId,
-            leg,
-            segDir: session.segDir,
+        const timer = setTimeout(() => {
+          const entry = pendingByParticipant.get(pid);
+          if (!entry) return;
+          pendingByParticipant.delete(pid);
+          // Window expired — spawn what we have as a single-kind leg.
+          log.warn({ arn: session.arn, recordingId: session.recordingId,
+                     participantId: pid, firstKind: entry.firstKind,
+                     timeoutMs: PAIR_WINDOW_MS },
+                   'pair window expired — spawning single-kind leg');
+          void spawnAvLeg({
+            participantId: pid,
+            videoProducerId: entry.firstKind === 'video' ? entry.firstProducerId : null,
+            audioProducerId: entry.firstKind === 'audio' ? entry.firstProducerId : null,
           });
-          session.legSessions.push(ls);
-          session.perPeerOutputs.push(ls.outFile);
-          log.info({ arn: session.arn, recordingId: session.recordingId, legId: leg.legId,
-                     participantId: leg.participantId, audioProducerId: leg.audioProducerId },
-                   'leg added (audio-only producer joined)');
-        } catch (err) {
-          log.warn({ arn: session.arn, err: err.message }, 'dynamic audio-only leg spawn failed');
-        }
+        }, PAIR_WINDOW_MS);
+        pendingByParticipant.set(pid, {
+          firstKind: kind,
+          firstProducerId: evt.producerId,
+          timer,
+        });
+        return;
       }
+
+      // Second-kind arrived in time — clear timer and spawn one AV leg.
+      if (pending.firstKind === kind) {
+        // Same kind twice within the window — duplicate; ignore. (Should be
+        // rare; sameProducer + sameSeat guards above usually catch it.)
+        log.warn({ arn: session.arn, participantId: pid, kind },
+                 'second producerAdded same kind within pair window — ignoring');
+        return;
+      }
+      clearTimeout(pending.timer);
+      pendingByParticipant.delete(pid);
+      await spawnAvLeg({
+        participantId: pid,
+        videoProducerId: kind === 'video' ? evt.producerId : pending.firstProducerId,
+        audioProducerId: kind === 'audio' ? evt.producerId : pending.firstProducerId,
+      });
     };
     const onRemoved = (evt) => {
       if (!evt || evt.roomId !== session.arn) return;
@@ -2108,6 +2148,14 @@ class RecordingManager {
     session._unwireProducerLifecycle = () => {
       try { this.roomManager.off('producerAdded', onAdded); } catch (_) {}
       try { this.roomManager.off('producerRemoved', onRemoved); } catch (_) {}
+      // Flush pending pair-debounce timers — if the session is stopping
+      // anyway, force-spawn whatever we have rather than waiting (the
+      // PAIR_WINDOW_MS timeout would fire AFTER stopRecording closes the
+      // session and `session._stopping` would block the spawn).
+      for (const [, entry] of pendingByParticipant) {
+        try { clearTimeout(entry.timer); } catch (_) {}
+      }
+      pendingByParticipant.clear();
     };
   }
 
