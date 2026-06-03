@@ -91,6 +91,66 @@ export function HangoutRoom() {
 
   const phase = useHangoutPhase(state);
 
+  // Room duration timer — starts the first time we reach 'joined' and
+  // keeps ticking even through reconnects. Reset only if the user leaves
+  // and re-enters via the lobby (new mount).
+  const [joinedAt, setJoinedAt] = useState<number | null>(null);
+  useEffect(() => {
+    if (phase === 'joined' && joinedAt === null) setJoinedAt(Date.now());
+  }, [phase, joinedAt]);
+  const [, forceTick] = useState(0);
+  useEffect(() => {
+    if (joinedAt === null) return;
+    const id = window.setInterval(() => forceTick(t => (t + 1) % 1_000_000), 1000);
+    return () => window.clearInterval(id);
+  }, [joinedAt]);
+  const elapsedLabel = useMemo(() => {
+    if (joinedAt === null) return null;
+    const sec = Math.floor((Date.now() - joinedAt) / 1000);
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+    return `${m}:${s.toString().padStart(2, '0')}`;
+  }, [joinedAt]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Auto-reconnect on ICE/PC failure. useStudioPublisher doesn't retry
+  // internally (it's shared with the Studio route where a deliberate stop
+  // is expected to end the broadcast), so HangoutRoom drives the retry
+  // loop. Triggers when phase enters 'reconnecting' or 'failed' AND we'd
+  // been live before — equivalent to the manual page reload that works
+  // today. Exponential backoff (2s, 4s, 8s, 16s, cap), then give up so we
+  // don't churn the SFU forever after a permanent network loss.
+  const reconnectAttemptsRef = useRef(0);
+  const reconnectTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!arn) return;
+    const clear = () => {
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+    };
+    if (phase === 'joined' || phase === 'idle') {
+      reconnectAttemptsRef.current = 0;
+      clear();
+      return;
+    }
+    if (phase !== 'reconnecting' && phase !== 'failed') return;
+    if (reconnectTimerRef.current !== null) return;
+    if (reconnectAttemptsRef.current >= 4) return;  // 2+4+8+16 = 30s before we stop trying
+
+    const delayMs = Math.min(2000 * (1 << reconnectAttemptsRef.current), 16000);
+    reconnectAttemptsRef.current += 1;
+    reconnectTimerRef.current = window.setTimeout(async () => {
+      reconnectTimerRef.current = null;
+      try { await stop({ silent: true }); } catch { /* ignore */ }
+      try { await captureAndStart(); } catch { /* useStudioPublisher surfaces its own error toast */ }
+    }, delayMs);
+
+    return clear;
+  }, [arn, phase, captureAndStart, stop]);
+
   const [debugOpen, setDebugOpen] = useState(false);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -179,6 +239,7 @@ export function HangoutRoom() {
         isLocalPublishing={state.publishing}
         recordingEnabled={recordingEnabled}
         recordingActive={recordingEnabled && state.publishing}
+        elapsedLabel={elapsedLabel}
         onLeave={() => void leave()}
         debugOpen={debugOpen}
         onToggleDebug={() => setDebugOpen(v => !v)}
@@ -233,6 +294,7 @@ function RoomHeader({
   isLocalPublishing,
   recordingEnabled,
   recordingActive,
+  elapsedLabel,
   onLeave,
   debugOpen,
   onToggleDebug,
@@ -243,6 +305,7 @@ function RoomHeader({
   isLocalPublishing: boolean;
   recordingEnabled: boolean;
   recordingActive: boolean;
+  elapsedLabel: string | null;
   onLeave: () => void;
   debugOpen: boolean;
   onToggleDebug: () => void;
@@ -268,10 +331,19 @@ function RoomHeader({
     <header className="flex items-center justify-between px-6 py-4 border-b border-[var(--border)] bg-[var(--panel)]">
       <div className="min-w-0 flex-1">
         <h1 className="text-lg font-semibold truncate">{channelName}</h1>
-        <p className="text-xs text-[var(--fg-muted)] mt-0.5 flex items-center gap-2">
+        <p className="text-xs text-[var(--fg-muted)] mt-0.5 flex items-center gap-2 flex-wrap">
           <span>{peopleLabel}</span>
           {recordingEnabled && (
             <RecordingPill active={recordingActive} />
+          )}
+          {elapsedLabel && (
+            <span
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium tabular-nums bg-[var(--panel-2)] text-[var(--fg-muted)] border border-[var(--border)]"
+              title="Time since you joined this room"
+            >
+              <ClockIcon />
+              {elapsedLabel}
+            </span>
           )}
         </p>
       </div>
@@ -478,6 +550,15 @@ function ControlButton({
     >
       {icon}
     </button>
+  );
+}
+
+function ClockIcon() {
+  return (
+    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="10" />
+      <polyline points="12 6 12 12 16 14" />
+    </svg>
   );
 }
 
