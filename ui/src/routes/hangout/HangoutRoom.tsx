@@ -76,10 +76,12 @@ export function HangoutRoom() {
     return () => window.clearInterval(id);
   }, []);
 
-  const remoteParticipants = useChannelParticipants(
-    state.publishing ? arn : '',
-    localParticipantId,
-  );
+  // Subscribe to remotes as soon as we land on the route — not after the
+  // user clicks Join. This way the second tab sees the first tab's video
+  // immediately (preview mode) and clicking Join just adds our own publish
+  // on top. Filtering by localParticipantId still excludes our own producer
+  // from the remote roster once we DO publish.
+  const remoteParticipants = useChannelParticipants(arn, localParticipantId);
 
   const speakerSources = useMemo(
     () => remoteParticipants.map(p => ({ id: p.id, stream: p.stream })),
@@ -137,9 +139,13 @@ export function HangoutRoom() {
   // (instead of HangoutLayout's localParticipant prop which demotes the
   // local user to a small PiP overlay at N≤2). For a hangout this is the
   // expected layout — you're a tile like anyone else, not a corner card.
+  //
+  // Local tile only appears once we're actually publishing; before that
+  // the grid is preview-only (remote participants visible, you aren't
+  // claiming a seat yet).
   const allTiles = useMemo<HangoutLayoutParticipant[]>(
-    () => [localTile, ...remoteTiles],
-    [localTile, remoteTiles],
+    () => state.publishing ? [localTile, ...remoteTiles] : remoteTiles,
+    [localTile, remoteTiles, state.publishing],
   );
 
   const leave = useCallback(async () => {
@@ -238,12 +244,21 @@ function RoomHeader({
   onToggleDebug: () => void;
 }) {
   // People in the room = remote subscribers + 1 (us) if we're publishing.
-  // Before we publish, we don't claim a seat in the count — we're just an
-  // observer who hasn't joined yet.
+  // Before we publish we're an observer — say so explicitly when there's
+  // someone already in the call so it's obvious we just need to click Join.
   const peopleCount = remoteCount + (isLocalPublishing ? 1 : 0);
-  const peopleLabel = peopleCount === 0
-    ? 'Waiting for others to join…'
-    : `${peopleCount} ${peopleCount === 1 ? 'person' : 'people'} in the room`;
+  let peopleLabel: string;
+  if (isLocalPublishing) {
+    peopleLabel = peopleCount === 1
+      ? '1 person in the room (just you)'
+      : `${peopleCount} people in the room`;
+  } else if (remoteCount > 0) {
+    peopleLabel = remoteCount === 1
+      ? '1 person is already here — click Join to participate'
+      : `${remoteCount} people are already here — click Join to participate`;
+  } else {
+    peopleLabel = 'Waiting for others to join…';
+  }
 
   return (
     <header className="flex items-center justify-between px-6 py-4 border-b border-[var(--border)] bg-[var(--panel)]">
