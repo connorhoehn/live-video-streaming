@@ -1108,7 +1108,10 @@ module.exports = (deps) => {
       const filename = req.params.filename;
       req.log = req.log.child({ arn, recordingId, filename });
 
-      if (!/^recording_\d{5}\.mp4$/.test(filename)) {
+      // recording_NNNNN.mp4 = legacy single-producer segments + composed grid.
+      // peer_leg-NNN.mp4   = per-peer recording legs (one file per participant).
+      // Both patterns are validated to prevent path traversal.
+      if (!/^(recording_\d{5}|peer_leg-\d{3}|composed)\.mp4$/.test(filename)) {
         return res.status(400).type('text/plain').send('invalid segment filename');
       }
       const dir = recordingDir || (recordingManager && recordingManager.outputDir);

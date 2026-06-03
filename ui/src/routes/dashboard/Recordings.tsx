@@ -9,19 +9,25 @@ import { api, type Recording, type RecordingSegment } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import type { UseChannelsResult } from '../../hooks/useChannels';
 
+interface RecordingTrack {
+  legId?: string;
+  participantId?: string;
+  file?: string;
+  key?: string;
+  url?: string;
+  sizeBytes?: number;
+  size?: number;
+  kind?: string;
+  durationMs?: number;
+}
+
 interface RecordingWithChannel extends Recording {
   arn: string;
   channelName: string;
-  // Forward-compat with the per-peer recording rollout — RecordingManager
-  // will start populating these once the multi-leg flow lands. Optional
-  // here so existing single-segment recordings continue to render.
-  tracks?: Array<{
-    legId?: string;
-    participantId?: string;
-    file?: string;
-    url?: string;
-    sizeBytes?: number;
-  }>;
+  // Per-peer recording payload. tracks[] is always populated when
+  // composePerPeer:true; composedSegment appears only when N>=2 legs
+  // succeeded the xstack grid stage.
+  tracks?: RecordingTrack[];
   composedSegment?: { key?: string; url?: string; size?: number };
 }
 
@@ -33,15 +39,20 @@ function thumbnailUrl(arn: string, recordingId: string): string {
   return `/api/channels/${encodeURIComponent(arn)}/recordings/${encodeURIComponent(recordingId)}/thumbnail.jpg`;
 }
 
-// segments[].key looks like "<arnSafe>/<recId>/recording_NNNNN.mp4" — extract
-// just the filename so we can build the browser-reachable HTTP URL.
+// segments[].key / tracks[].file look like "<arnSafe>/<recId>/<filename>.mp4".
+// Extract just the filename so we can build the browser-reachable HTTP URL
+// the server's segment-serve route accepts (recording_NNNNN.mp4,
+// peer_leg-NNN.mp4, composed.mp4 — see src/api/channels/index.js).
+function extractMp4Filename(field: string | undefined): string | null {
+  if (!field) return null;
+  const m = /(?:recording_\d+|peer_leg-\d+|composed)\.mp4$/.exec(field);
+  return m ? m[0] : null;
+}
 function segmentFilename(s: RecordingSegment): string | null {
-  for (const field of [s.url, (s as { key?: string }).key]) {
-    if (!field) continue;
-    const m = /recording_\d+\.mp4$/.exec(field);
-    if (m) return m[0];
-  }
-  return null;
+  return (
+    extractMp4Filename(s.url)
+    ?? extractMp4Filename((s as { key?: string }).key)
+  );
 }
 
 interface Props {
@@ -224,13 +235,14 @@ function RecordingPlayer({
   const id = recording.recordingId || recording.id || '';
 
   const sources = useMemo<VideoPlayerSource[]>(() => {
-    // Prefer the composed grid segment when present (post per-peer ship);
-    // fall back to individual segments otherwise.
-    if (recording.composedSegment?.url) {
-      const fn = (() => {
-        const m = /recording_\d+\.mp4$/.exec(recording.composedSegment?.url || '');
-        return m ? m[0] : 'composed.mp4';
-      })();
+    // Precedence:
+    //   1) composedSegment — the xstack grid mp4 from per-peer compose (N>=2)
+    //   2) segments[] — legacy single-producer pipeline
+    //   3) tracks[] — per-peer raw legs (N=1 composePerPeer case OR the
+    //      transcription-ready outputs preserved alongside the grid)
+    const composedUrl = recording.composedSegment?.url;
+    if (composedUrl) {
+      const fn = extractMp4Filename(composedUrl) ?? 'composed.mp4';
       return [{
         url: segmentUrl(recording.arn, id, fn),
         label: 'Grid view',
@@ -238,14 +250,33 @@ function RecordingPlayer({
       }];
     }
     const segs = recording.segments || [];
-    return segs.map((s, i) => {
-      const filename = segmentFilename(s) ?? `recording_${i.toString().padStart(5, '0')}.mp4`;
-      return {
-        url: segmentUrl(recording.arn, id, filename),
-        label: `Segment ${i + 1}`,
-        sizeBytes: s.size,
-      };
-    });
+    if (segs.length > 0) {
+      return segs.map((s, i) => {
+        const filename = segmentFilename(s) ?? `recording_${i.toString().padStart(5, '0')}.mp4`;
+        return {
+          url: segmentUrl(recording.arn, id, filename),
+          label: `Segment ${i + 1}`,
+          sizeBytes: s.size,
+        };
+      });
+    }
+    const tracks = recording.tracks || [];
+    return tracks
+      .map((t, i): VideoPlayerSource | null => {
+        const filename =
+          extractMp4Filename(t.file)
+          ?? extractMp4Filename(t.url)
+          ?? extractMp4Filename(t.key);
+        if (!filename) return null;
+        return {
+          url: segmentUrl(recording.arn, id, filename),
+          label: t.participantId
+            ? `Speaker ${t.participantId.slice(0, 6)}`
+            : `Leg ${i + 1}`,
+          sizeBytes: t.sizeBytes ?? t.size,
+        };
+      })
+      .filter((s): s is VideoPlayerSource => s !== null);
   }, [recording, id]);
 
   const subtitle = useMemo(() => {
