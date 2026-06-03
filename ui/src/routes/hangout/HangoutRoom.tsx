@@ -93,15 +93,18 @@ export function HangoutRoom() {
 
   // Room duration timer — starts the first time we reach 'joined' and
   // keeps ticking even through reconnects. Reset only if the user leaves
-  // and re-enters via the lobby (new mount).
+  // and re-enters via the lobby (new mount). `tickCount` is the per-second
+  // re-render driver — useMemo MUST list it as a dep or the elapsedLabel
+  // pins to "0:00" forever (Date.now() inside the memo is evaluated only
+  // when deps change, and joinedAt is stable for the whole session).
   const [joinedAt, setJoinedAt] = useState<number | null>(null);
   useEffect(() => {
     if (phase === 'joined' && joinedAt === null) setJoinedAt(Date.now());
   }, [phase, joinedAt]);
-  const [, forceTick] = useState(0);
+  const [tickCount, setTickCount] = useState(0);
   useEffect(() => {
     if (joinedAt === null) return;
-    const id = window.setInterval(() => forceTick(t => (t + 1) % 1_000_000), 1000);
+    const id = window.setInterval(() => setTickCount(t => (t + 1) % 1_000_000), 1000);
     return () => window.clearInterval(id);
   }, [joinedAt]);
   const elapsedLabel = useMemo(() => {
@@ -112,7 +115,7 @@ export function HangoutRoom() {
     const s = sec % 60;
     if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
     return `${m}:${s.toString().padStart(2, '0')}`;
-  }, [joinedAt]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [joinedAt, tickCount]);
 
   // Auto-reconnect on ICE/PC failure. useStudioPublisher doesn't retry
   // internally (it's shared with the Studio route where a deliberate stop
