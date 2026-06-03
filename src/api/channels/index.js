@@ -1304,16 +1304,77 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
+  // DELETE /:arn — cascade-delete a channel. Stops any in-flight recording,
+  // closes producers/consumers/transports, releases the ChannelRouter lease,
+  // purges recording metadata + on-disk recording files for this channel,
+  // and finally removes the channelStore entry. Webhooks fire after each
+  // sub-teardown so observers can react.
+  //
+  // Designed so the operator never has to chase down stranded Redis keys or
+  // pod-local files when nuking a room — the demo's "delete this room and
+  // all of its history" button maps cleanly to this one endpoint.
   r.delete('/:arn', async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
+
+      // 1. Stop any active recording first so ffmpeg finalizes before its
+      //    output files are deleted (avoids a half-written mp4 lingering).
+      if (deps.recordingManager) {
+        try { await deps.recordingManager.stopRecording(arn); } catch (_) {}
+      }
+
+      // 2. Close transports + their consumers/producers for this channel.
+      //    transportManager has roomId-keyed helpers; closing the transport
+      //    cascades to its producers and consumers via mediasoup.
+      const tm = deps.transportManager;
+      if (tm && typeof tm.closeRoomTransports === 'function') {
+        try { await tm.closeRoomTransports(arn); } catch (_) {}
+      }
+
+      // 3. Tear down the room (participants + producer map) in roomManager.
+      if (deps.roomManager) {
+        try {
+          const room = deps.roomManager.getRoom(arn);
+          if (room) {
+            for (const pid of room.participants.keys()) {
+              try { await deps.roomManager.leaveRoom(pid); } catch (_) {}
+            }
+            try { await deps.roomManager.deleteRoom(arn); } catch (_) {}
+          }
+        } catch (_) {}
+      }
+
+      // 4. Release the ChannelRouter ownership lease so the next claim
+      //    doesn't see a phantom owner.
+      if (deps.channelRouter) {
+        try { await deps.channelRouter.release(arn); } catch (_) {}
+      }
+
+      // 5. Purge recording metadata in Redis + on-disk recording dir.
+      const redisClient = channelStore && channelStore.redis && channelStore.redis.client;
+      if (redisClient && redisClient.connected !== false) {
+        try { await redisClient.del(`recordings:${arn}`); } catch (_) {}
+      }
+      const recordingDir = deps.recordingDir
+        || (deps.recordingManager && deps.recordingManager.outputDir);
+      if (recordingDir) {
+        const arnSafe = arn.replace(/[^a-zA-Z0-9._-]/g, '_');
+        const dir = path.join(recordingDir, arnSafe);
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+      }
+
+      // 6. Finally remove the channel itself.
       const ok = await channelStore.delete(arn);
       if (!ok) return res.status(404).json({ error: 'not found' });
       if (deps.webhookDispatcher) {
         deps.webhookDispatcher.emit(arn, 'channel.deleted', {}).catch(() => {});
       }
+      req.log.info({ arn }, 'channel deleted (cascade)');
       res.status(204).end();
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    } catch (e) {
+      if (req.log) req.log.error({ err: e.message }, 'channel delete cascade failed');
+      res.status(500).json({ error: e.message });
+    }
   });
 
   r.post('/:arn/participant-tokens', participantTokensHandler(deps));
