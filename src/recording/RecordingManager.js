@@ -2099,7 +2099,18 @@ class RecordingManager {
     // matching kind arrives in time, spawn a single AV leg. Otherwise
     // fall through to a single-kind leg (audio-only or video-only is
     // still better than dropping the publisher entirely).
-    const PAIR_WINDOW_MS = 1500;
+    //
+    // Window sized for slow ICE: on a saturated local-dev kubectl
+    // port-forward (5+ concurrent peers competing for TCP backlog) the
+    // browser may publish video, then take 2–3s before its audio
+    // producer's ICE finishes and emits producerAdded. The earlier
+    // 1.5s window timed out, spawned a video-only leg, and by then the
+    // held video producer had already been closed by the failing
+    // reconnect — resulting in "dynamic leg spawn failed: Producer not
+    // found". 5s comfortably covers that path while staying small
+    // enough that genuinely single-kind publishers (audio-only,
+    // screen-share-only) still get their leg promptly.
+    const PAIR_WINDOW_MS = 5000;
     const pendingByParticipant = new Map();
     // participantId -> { firstKind, firstProducerId, timer }
 
@@ -2234,6 +2245,31 @@ class RecordingManager {
     const onRemoved = (evt) => {
       if (!evt || evt.roomId !== session.arn) return;
       if (session._stopping) return;
+      // First, check whether the dying producer is being held in the
+      // pair-debounce window. If so, drop it — without this, the
+      // PAIR_WINDOW_MS timer fires after the producer is already dead
+      // and `_spawnLegFfmpeg` throws "Producer not found". Observed in
+      // the wild when tab 5+ of a hangout fails ICE: the browser
+      // publishes video, mediasoup emits producerAdded, we hold it,
+      // then the failing peer connection tears the producer down
+      // before the audio side arrives.
+      if (evt.participantId) {
+        const pending = pendingByParticipant.get(evt.participantId);
+        if (pending && pending.firstProducerId === evt.producerId) {
+          try { clearTimeout(pending.timer); } catch (_) {}
+          pendingByParticipant.delete(evt.participantId);
+          log.info({ arn: session.arn, recordingId: session.recordingId,
+                     participantId: evt.participantId,
+                     firstKind: pending.firstKind,
+                     producerId: evt.producerId },
+                   'held producer closed before AV pair completed — dropping pending entry');
+          // No leg was ever created for this participant yet, so no
+          // SIGINT / no `left` event in participantEvents — the
+          // _onAdded path will get a fresh start when the participant
+          // reconnects with a new producer ID.
+          return;
+        }
+      }
       const leg = session.legSessions.find(
         (ls) => ls.leg.videoProducerId === evt.producerId
              || ls.leg.audioProducerId === evt.producerId,
