@@ -126,16 +126,25 @@ k8s_resource('redis',    port_forwards='6377:6379',  labels=['infra'])
 k8s_resource('coturn', labels=['infra'])
 
 # ---------------------------------------------------------------------------
-# SFU: single pod (replicas=1 + HPA pinned in the local overlay) reached via
-# two kubectl port-forwards:
-#   - 3901 → pod/sfu-0:3001   (HTTP API, /api/*, /ui/*, /admin/*)
-#   - 40001 → pod/sfu-0:40001 (ICE-TCP for browser→pod media)
-# The 1:1 ICE-TCP forward is what mediasoup's MEDIASOUP_ANNOUNCED_IP_TCP=127.0.0.1
-# advertisement points the browser at. Multi-pod soaks run on the cloud overlay
-# (where a real ingress + per-pod media exposure replaces these port-forwards).
+# SFU: single pod (replicas=1 + HPA pinned in the local overlay). Port-forwards:
+#   - 3901   → pod/sfu-0:3001   (HTTP API, /api/*, /ui/*, /admin/*)
+#   - 40001..40006 → pod/sfu-0:40001..40006 (ICE-TCP per mediasoup worker)
+#
+# Mediasoup spreads transports across N workers; each worker binds its own
+# TCP listener at MEDIASOUP_RTC_TCP_PORT + workerIndex. With 6 workers
+# (default = os.cpus().length in WorkerPool) the bind set is 40001..40006.
+# Forwarding only 40001 worked for WHIP (publisher → worker 0) but silently
+# broke WHEP fan-out — second-tab consumers landed on worker 1+, the browser
+# tried to reach 127.0.0.1:40002..40006 which had no listener on the host,
+# ICE never converged, remote tile rendered black even though MediaStream
+# had attached tracks.
+#
+# Cloud overlay swaps this for proper per-pod NodePort/LB exposure.
 # ---------------------------------------------------------------------------
 k8s_resource('sfu',
-    port_forwards=['3901:3001', '40001:40001'],
+    port_forwards=['3901:3001',
+                   '40001:40001', '40002:40002', '40003:40003',
+                   '40004:40004', '40005:40005', '40006:40006'],
     resource_deps=['redis'],
     labels=['app'])
 k8s_resource('tester', resource_deps=['sfu'], labels=['app'])

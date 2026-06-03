@@ -469,7 +469,14 @@ class RoomManager extends EventEmitter {
     });
     
     log.info({ roomId, participantId, producerId, kind: metadata.kind, producerCount: participant.producers.size }, 'producer registered to participant');
-    
+
+    // Emit the same event shape addProducer() does (line 268). This is the
+    // path the WHIP handler uses; without the emit, listeners like
+    // RecordingManager._wireProducerLifecycle never see a mid-call join
+    // and the recording stays single-leg even when multiple participants
+    // publish.
+    this.emit('producerAdded', { roomId, participantId, producerId, ...metadata });
+
     return true;
   }
   
