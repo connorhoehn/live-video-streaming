@@ -54,7 +54,12 @@ const RedisLeaseStore = require('./RedisLeaseStore');
 
 const DEFAULT_LEASE_TTL_MS = 30000;
 const RESOURCE_PREFIX = 'channels:';
-const LEASE_KEY_PREFIX = 'channel:owner:';
+// Namespace the lease key prefix away from `channel:*` because
+// `src/services/channelStore.js:145` does `KEYS 'channel:*'` and the
+// previous `channel:owner:*` prefix matched both patterns, causing the
+// channel-list endpoint to try HGETALL on string-typed lease keys
+// (WRONGTYPE error on the channels list).
+const LEASE_KEY_PREFIX = 'lvs:lock:channel-owner:';
 
 /**
  * @typedef {object} RouteResponse
