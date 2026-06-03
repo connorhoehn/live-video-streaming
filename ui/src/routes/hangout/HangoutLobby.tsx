@@ -34,12 +34,17 @@ export function HangoutLobby() {
     const name = newName.trim() || `Room ${new Date().toLocaleTimeString()}`;
     setCreating(true);
     try {
-      // Recording on by default for hangouts — the SFU's RecordingManager
-      // auto-starts on WHIP publish (src/api/channels/index.js:440) when
-      // the channel has enabled=true. Output goes to RecordingManager's
-      // outputDir; see /recordings to review.
+      // Recording on by default for hangouts. composePerPeer=true switches
+      // RecordingManager into multi-leg mode: one ffmpeg per participant,
+      // composed into a Google-Meet-style grid at finalize via xstack,
+      // plus per-peer audio tracks preserved in record.tracks[] for
+      // future transcription pipelines (Whisper / Deepgram diarization).
       const ch = await api.createChannel(name, {
-        recordingConfiguration: { enabled: true, destination: 'local' },
+        recordingConfiguration: {
+          enabled: true,
+          destination: 'local',
+          composePerPeer: true,
+        } as never, // server schema accepts extra fields; type bump pending
         thumbnailConfig:        { enabled: true, intervalSeconds: 10 },
       });
       notify(`Created “${ch.name}”`, 'success');

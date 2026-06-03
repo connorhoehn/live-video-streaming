@@ -10,7 +10,12 @@ const crypto = require('crypto');
 // Backend-specific config lives under matching keys (s3/gcs/azure); each is an
 // opaque passthrough object handed to the storage backend factory.
 const DEFAULT_RECORDING_CONFIG = { enabled: true, destination: 'local' };
-const ALLOWED_RECORDING_KEYS = ['enabled', 'destination', 's3', 'gcs', 'azure'];
+// `composePerPeer` opts the channel into RecordingManager's multi-leg
+// recording: one ffmpeg per participant, xstack-composed grid mp4 +
+// per-peer audio tracks at finalize. See src/recording/RecordingManager.js
+// `_startPerPeerRecording`. Off by default for back-compat with the
+// single-producer pipeline.
+const ALLOWED_RECORDING_KEYS = ['enabled', 'destination', 's3', 'gcs', 'azure', 'composePerPeer'];
 const DEFAULT_THUMBNAIL_CONFIG = { enabled: true, intervalSeconds: 10 };
 
 function decodeRecordingConfig(raw) {

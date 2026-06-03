@@ -377,6 +377,14 @@ class RecordingManager {
 
   isRunning(arn) {
     const s = this.activeRecordings.get(arn);
+    if (!s) return false;
+    // R3 — multi-leg session is "running" iff at least one leg ffmpeg is
+    // still alive. A session can transiently have zero live legs if every
+    // peer disconnected at once before stopRecording fires — finalize will
+    // tear it down on the next tick.
+    if (Array.isArray(s.legSessions) && s.legSessions.length > 0) {
+      return s.legSessions.some((leg) => leg.proc && !leg.proc.killed && leg.proc.exitCode == null);
+    }
     return !!(s && s.ffmpegProc && !s.ffmpegProc.killed);
   }
 
@@ -403,6 +411,29 @@ class RecordingManager {
     const out = [];
     const now = Date.now();
     for (const [arn, s] of this.activeRecordings.entries()) {
+      const startedAtMs = s && s.startedAt
+        ? (s.startedAt instanceof Date ? s.startedAt.getTime() : new Date(s.startedAt).getTime())
+        : null;
+      // R3 — multi-leg: enumerate each leg's ffmpeg proc so the health probe
+      // surfaces one stuck leg even if siblings are healthy.
+      if (Array.isArray(s.legSessions) && s.legSessions.length > 0) {
+        for (const leg of s.legSessions) {
+          const p = leg.proc;
+          if (!p) continue;
+          if (p.killed) continue;
+          if (p.exitCode != null) continue;
+          out.push({
+            arn,
+            legId: leg.leg.legId,
+            participantId: leg.leg.participantId,
+            pid: p.pid,
+            killed: !!p.killed,
+            exitCode: p.exitCode,
+            age_ms: startedAtMs != null ? now - startedAtMs : null,
+          });
+        }
+        continue;
+      }
       const p = s && s.ffmpegProc;
       if (!p) continue;
       if (p.killed) continue;
@@ -412,7 +443,7 @@ class RecordingManager {
         pid: p.pid,
         killed: !!p.killed,
         exitCode: p.exitCode,
-        age_ms: s.startedAt ? now - new Date(s.startedAt).getTime() : null,
+        age_ms: startedAtMs != null ? now - startedAtMs : null,
       });
     }
     return out;
@@ -482,6 +513,16 @@ class RecordingManager {
           enabled: !!cfg.enabled,
         }, 'recording start skipped — config disabled or missing');
         return null;
+      }
+
+      // R3 — per-peer multi-leg recording. When composePerPeer is on, every
+      // (video, audio) producer pair is recorded to its own mp4 leg; the
+      // finalize step xstack-composes them into a single grid mp4 AND keeps
+      // the per-peer files as `tracks[]` for transcription attribution.
+      // Legacy single-producer path stays intact for channels that don't opt
+      // in — see findProducersForChannel below.
+      if (cfg.composePerPeer) {
+        return await this._startPerPeerRecording(arn, ch, cfg);
       }
 
       const producers = findProducersForChannel(this, arn);
@@ -938,7 +979,56 @@ class RecordingManager {
     // before we run the integrity probe; we'll downgrade the recording's
     // integrity to `degraded` (minimum) and bump the abandon counter.
     s._finalizeHardCeilingHit = false;
-    if (s.ffmpegProc && !s.ffmpegProc.killed) {
+    // R3 — multi-leg shutdown. SIGINT each leg ffmpeg in parallel; ffmpeg
+    // responds to SIGINT by writing the trailing moov + clean exit (we
+    // already use fragmented MP4 so partials remain playable, but a clean
+    // close still avoids the integrity probe flagging the file as
+    // truncated). Wait up to 5s per leg, escalate to SIGKILL, then mark
+    // the leg as `repair: pending` so RecordingRepair can mux-fix it.
+    if (Array.isArray(s.legSessions) && s.legSessions.length > 0) {
+      // Unsubscribe from producer lifecycle FIRST so we don't try to spawn
+      // a new leg after we've started tearing the session down.
+      if (typeof s._unwireProducerLifecycle === 'function') {
+        try { s._unwireProducerLifecycle(); } catch (_) {}
+      }
+      await Promise.all(s.legSessions.map((leg) => new Promise((resolve) => {
+        const proc = leg.proc;
+        if (!proc || proc.killed || proc.exitCode != null) { resolve(); return; }
+        let done = false;
+        const finish = () => { if (!done) { done = true; resolve(); } };
+        proc.once('exit', finish);
+        try { proc.kill('SIGINT'); } catch (_) {}
+        const sigkillTimer = setTimeout(() => {
+          if (!done) {
+            log.warn({ arn, legId: leg.leg.legId }, 'leg SIGINT unresponsive after 5s — escalating to SIGKILL');
+            try { proc.kill('SIGKILL'); } catch (_) {}
+            leg.repair = 'pending';
+          }
+        }, 5000);
+        const hardCeiling = setTimeout(() => {
+          if (!done) {
+            log.error({ arn, legId: leg.leg.legId }, 'leg failed to exit within 10s — abandoning');
+            s._finalizeHardCeilingHit = true;
+            leg.repair = 'pending';
+            try { clusterMetrics.incRecordingFinalizeHardCeiling(); } catch (_) {}
+          }
+          finish();
+        }, 10000);
+        proc.once('exit', () => {
+          clearTimeout(sigkillTimer);
+          clearTimeout(hardCeiling);
+        });
+      })));
+
+      // Tear down per-leg consumers + transports.
+      for (const leg of s.legSessions) {
+        for (const c of (leg.consumers || [])) { try { c.close(); } catch (_) {} }
+        for (const t of (leg.transports || [])) {
+          try { this.transportManager.transports.delete(t.id); } catch (_) {}
+          try { t.close(); } catch (_) {}
+        }
+      }
+    } else if (s.ffmpegProc && !s.ffmpegProc.killed) {
       try { s.ffmpegProc.kill('SIGTERM'); } catch (_) {}
       await new Promise(resolve => {
         let done = false;
@@ -965,10 +1055,14 @@ class RecordingManager {
       });
     }
 
-    for (const c of s.consumers) { try { c.close(); } catch (_) {} }
-    for (const t of s.transports) {
-      try { this.transportManager.transports.delete(t.id); } catch (_) {}
-      try { t.close(); } catch (_) {}
+    // Legacy single-proc consumer/transport teardown. Skipped in multi-leg
+    // mode because legs are torn down above.
+    if (!Array.isArray(s.legSessions) || s.legSessions.length === 0) {
+      for (const c of (s.consumers || [])) { try { c.close(); } catch (_) {} }
+      for (const t of (s.transports || [])) {
+        try { this.transportManager.transports.delete(t.id); } catch (_) {}
+        try { t.close(); } catch (_) {}
+      }
     }
 
     // Drain any in-flight uploads, then upload anything we haven't yet.
@@ -1026,9 +1120,17 @@ class RecordingManager {
     // t=0. The image lands next to the segments so the storage
     // backend's normal upload path handles it.
     try {
-      const firstSeg = entries[0]; // already-sorted recording_NNNNN.mp4
-      if (firstSeg) {
-        const segPath = path.join(s.segDir, firstSeg);
+      // R3 — in multi-leg mode there are no recording_NNNNN.mp4 files; pick
+      // the first per-peer mp4 we can find so the thumbnail still renders.
+      // Composed grid is preferred but isn't available yet here (we're
+      // ahead of the compose stage).
+      let firstSeg = entries[0];
+      let segPath = firstSeg ? path.join(s.segDir, firstSeg) : null;
+      if (!segPath && Array.isArray(s.perPeerOutputs)) {
+        const peer = s.perPeerOutputs.find((p) => { try { return fs.existsSync(p) && fs.statSync(p).size > 0; } catch (_) { return false; } });
+        if (peer) segPath = peer;
+      }
+      if (segPath) {
         const thumbPath = path.join(s.segDir, 'thumbnail.jpg');
         await new Promise((resolve) => {
           // -y overwrite; -ss before -i = fast seek; -vframes 1 = single frame
@@ -1158,6 +1260,71 @@ class RecordingManager {
         size: t.size,
         kind: t.kind || 'av',
       }));
+    }
+
+    // R3 — when the recording ran in multi-leg mode, finalize each leg:
+    // upload the peer mp4 + emit a transcription-ready tracks[] entry per
+    // participant. Whisper/Deepgram can map each peer's audio file back to
+    // its participantId, so speech can be attributed without speaker-
+    // diarization. The grid composedUrl above is the FE's playback target;
+    // tracks[] is what powers transcripts.
+    if (Array.isArray(s.legSessions) && s.legSessions.length > 0) {
+      const trackEntries = [];
+      const composedTrack = !!record.composedUrl;
+      for (const leg of s.legSessions) {
+        const legOut = leg.outFile;
+        let size = 0;
+        try { if (legOut && fs.existsSync(legOut)) size = fs.statSync(legOut).size; } catch (_) {}
+        // Upload each per-peer leg to the same backend. Failure to upload
+        // a leg is non-fatal — log + record a file:// URL so the local
+        // record retains discoverability.
+        let url = null;
+        let key = null;
+        if (legOut && fs.existsSync(legOut) && s.backend && typeof s.backend.putFile === 'function') {
+          key = `${arnSafe(arn)}/${s.recordingId}/peer_${leg.leg.legId}.mp4`;
+          try {
+            const up = await s.backend.putFile(key, legOut, 'video/mp4');
+            url = up.url;
+            size = up.size || size;
+          } catch (upErr) {
+            log.warn({ arn, legId: leg.leg.legId, err: upErr.message }, 'leg upload failed — falling back to local file:// URL');
+            url = `file://${legOut}`;
+          }
+        } else if (legOut) {
+          url = `file://${legOut}`;
+        }
+        trackEntries.push({
+          legId: leg.leg.legId,
+          participantId: leg.leg.participantId,
+          videoProducerId: leg.leg.videoProducerId || null,
+          audioProducerId: leg.leg.audioProducerId || null,
+          file: legOut,
+          key,
+          url,
+          size,
+          durationMs: leg.startedAt ? Date.now() - leg.startedAt : null,
+          kind: leg.leg.videoProducerId && leg.leg.audioProducerId
+            ? 'av'
+            : (leg.leg.videoProducerId ? 'video' : 'audio'),
+          repair: leg.repair || undefined,
+        });
+      }
+      record.tracks = trackEntries;
+
+      // R3 — explicit composedSegment block so the FE / platform-api don't
+      // have to guess at the shape from composedUrl/composedKey/composedSize.
+      if (composedTrack) {
+        record.composedSegment = {
+          key: record.composedKey,
+          url: record.composedUrl,
+          size: record.composedSize,
+        };
+        record.composeStatus = 'ok';
+      } else if (composeRan) {
+        record.composeStatus = 'failed';
+      } else {
+        record.composeStatus = 'skipped';
+      }
     }
 
     // hub#1255 — stage 3 "manifest": integrity probe + _persistRecord +
@@ -1383,6 +1550,500 @@ class RecordingManager {
         resolve({ outputFile, exitCode, durationMs });
       });
     });
+  }
+
+  /**
+   * R3 — pair video producers with audio producers by participantId. Pairing
+   * is the natural unit: every (video, audio) for the same participant
+   * becomes a single leg muxed in one mp4, mirroring how a Meet tile pairs
+   * audio + video. Edge cases:
+   *   - Audio-only participant → leg with audioProducerId only, no video
+   *     (renders as a black tile + spoken audio in the grid).
+   *   - Multiple videos from the same participant (camera + screen-share)
+   *     → each video gets its own leg; the FIRST leg also carries the audio
+   *     (screen-share legs are video-only). This keeps the grid sensible
+   *     without doubling the speaker's voice.
+   *   - Mesh-piped producers (participantId = null) → one leg per video,
+   *     audio attached only if there's exactly one matching mesh audio (no
+   *     way to pair correctly otherwise).
+   *
+   * Returns: [{ legId, participantId, videoProducerId?, audioProducerId? }]
+   */
+  _pairProducersIntoLegs(videos, audios) {
+    const legs = [];
+    // Bucket audios by participantId for pairing. Audios with participantId
+    // === null go into the `unknownAudios` bucket and are matched by
+    // index against null-participant videos.
+    const audiosByParticipant = new Map();
+    const unknownAudios = [];
+    for (const a of audios) {
+      if (a.participantId == null) unknownAudios.push(a);
+      else {
+        if (!audiosByParticipant.has(a.participantId)) audiosByParticipant.set(a.participantId, []);
+        audiosByParticipant.get(a.participantId).push(a);
+      }
+    }
+    const usedAudioProducerIds = new Set();
+    const videosByParticipant = new Map();
+    for (const v of videos) {
+      if (v.participantId == null) continue;
+      if (!videosByParticipant.has(v.participantId)) videosByParticipant.set(v.participantId, []);
+      videosByParticipant.get(v.participantId).push(v);
+    }
+
+    let legCounter = 0;
+    const nextLegId = () => `leg-${String(++legCounter).padStart(3, '0')}`;
+
+    // Pass 1: video-with-known-participant → leg. First video of the
+    // participant claims the audio (if any); subsequent videos
+    // (screen-share) are video-only.
+    for (const v of videos) {
+      if (v.participantId == null) continue;
+      const peerVideos = videosByParticipant.get(v.participantId) || [];
+      const isFirstVideo = peerVideos[0] && peerVideos[0].producerId === v.producerId;
+      let audioProducerId = null;
+      if (isFirstVideo) {
+        const aList = audiosByParticipant.get(v.participantId) || [];
+        const claim = aList.find((a) => !usedAudioProducerIds.has(a.producerId));
+        if (claim) {
+          audioProducerId = claim.producerId;
+          usedAudioProducerIds.add(claim.producerId);
+        }
+      }
+      legs.push({
+        legId: nextLegId(),
+        participantId: v.participantId,
+        videoProducerId: v.producerId,
+        audioProducerId,
+      });
+    }
+
+    // Pass 2: known-participant audios that didn't pair (audio-only peer).
+    for (const [participantId, aList] of audiosByParticipant.entries()) {
+      for (const a of aList) {
+        if (usedAudioProducerIds.has(a.producerId)) continue;
+        legs.push({
+          legId: nextLegId(),
+          participantId,
+          videoProducerId: null,
+          audioProducerId: a.producerId,
+        });
+        usedAudioProducerIds.add(a.producerId);
+      }
+    }
+
+    // Pass 3: mesh-piped (null participantId) videos. One leg per video;
+    // match audio by index when there's exactly one unknown-audio per
+    // unknown-video (best effort — no participantId means we have no
+    // reliable pairing key).
+    const unknownVideos = videos.filter((v) => v.participantId == null);
+    for (let i = 0; i < unknownVideos.length; i++) {
+      const v = unknownVideos[i];
+      const a = unknownAudios[i] || null;
+      legs.push({
+        legId: nextLegId(),
+        participantId: null,
+        videoProducerId: v.producerId,
+        audioProducerId: a ? a.producerId : null,
+      });
+      if (a) usedAudioProducerIds.add(a.producerId);
+    }
+    // Pass 4: leftover mesh-piped audios with no video peer.
+    for (const a of unknownAudios) {
+      if (usedAudioProducerIds.has(a.producerId)) continue;
+      legs.push({
+        legId: nextLegId(),
+        participantId: null,
+        videoProducerId: null,
+        audioProducerId: a.producerId,
+      });
+      usedAudioProducerIds.add(a.producerId);
+    }
+    return legs;
+  }
+
+  /**
+   * R3 — spawn one ffmpeg child for a single leg (one participant's
+   * audio+video pair). Factored out of startRecording so dynamic
+   * mid-recording leg-adds reuse the same setup pipeline.
+   *
+   * Resolves with { proc, outFile, sdpPath, transports, consumers,
+   *                 videoConsumer, audioConsumer, leg, startedAt }.
+   * Throws on any setup failure; caller is responsible for tearing down
+   * partial state.
+   */
+  async _spawnLegFfmpeg({ arn, recordingId, leg, segDir }) {
+    const transports = [];
+    const consumers = [];
+    const portReservations = [];
+    let videoConsumer = null, videoPort = null;
+    let audioConsumer = null, audioPort = null;
+    try {
+      if (leg.videoProducerId) {
+        const t = await this.router.createPlainTransport({
+          listenInfo: { protocol: 'udp', ip: '127.0.0.1', announcedAddress: '127.0.0.1' },
+          rtcpMux: true,
+          comedia: false,
+        });
+        const reservation = await reserveFreeUdpPort();
+        videoPort = reservation.port;
+        portReservations.push(reservation);
+        await t.connect({ ip: '127.0.0.1', port: videoPort });
+        const c = await t.consume({
+          producerId: leg.videoProducerId,
+          rtpCapabilities: this.router.rtpCapabilities,
+          paused: true,
+        });
+        this.transportManager.transports.set(t.id, {
+          transport: t, type: 'plain-recording', createdAt: new Date(), roomId: arn,
+        });
+        transports.push(t);
+        consumers.push(c);
+        videoConsumer = c;
+      }
+      if (leg.audioProducerId) {
+        const t = await this.router.createPlainTransport({
+          listenInfo: { protocol: 'udp', ip: '127.0.0.1', announcedAddress: '127.0.0.1' },
+          rtcpMux: true,
+          comedia: false,
+        });
+        const reservation = await reserveFreeUdpPort();
+        audioPort = reservation.port;
+        portReservations.push(reservation);
+        await t.connect({ ip: '127.0.0.1', port: audioPort });
+        const c = await t.consume({
+          producerId: leg.audioProducerId,
+          rtpCapabilities: this.router.rtpCapabilities,
+          paused: true,
+        });
+        this.transportManager.transports.set(t.id, {
+          transport: t, type: 'plain-recording', createdAt: new Date(), roomId: arn,
+        });
+        transports.push(t);
+        consumers.push(c);
+        audioConsumer = c;
+      }
+      const sdp = buildSdp({ videoConsumer, videoPort, audioConsumer, audioPort });
+      const sdpPath = path.join(segDir, `peer_${leg.legId}.sdp`);
+      fs.writeFileSync(sdpPath, sdp);
+      const outFile = path.join(segDir, `peer_${leg.legId}.mp4`);
+      const ffmpegArgs = [
+        '-loglevel', 'warning',
+        '-protocol_whitelist', 'file,udp,rtp',
+        '-i', sdpPath,
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23',
+        '-c:a', 'aac',
+        '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
+        '-f', 'mp4',
+        outFile,
+      ];
+      // Release the UDP-port reservations RIGHT BEFORE spawn (same
+      // silent-crash window as the legacy path).
+      for (const r of portReservations) r.release();
+      portReservations.length = 0;
+      const stderrLogPath = path.join(segDir, `peer_${leg.legId}.stderr.log`);
+      let stderrFh;
+      try { stderrFh = fs.openSync(stderrLogPath, 'w'); } catch (_) { stderrFh = null; }
+      const proc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const stderrBuf = [];
+      proc.stderr.on('data', (d) => {
+        const str = d.toString();
+        if (stderrFh != null) { try { fs.writeSync(stderrFh, str); } catch (_) {} }
+        const trimmed = str.trim();
+        if (!trimmed) return;
+        for (const line of trimmed.split('\n')) {
+          if (!line) continue;
+          stderrBuf.push(line);
+          while (stderrBuf.length > 5) stderrBuf.shift();
+        }
+      });
+      proc.on('exit', () => {
+        if (stderrFh != null) { try { fs.closeSync(stderrFh); } catch (_) {} }
+      });
+      // K15 — give ffmpeg ~200ms to bind UDP sockets, then resume RTP and
+      // poke for a keyframe. Mirrors the legacy path so the multi-leg
+      // pipeline doesn't regress the silent-empty-recording fix.
+      setTimeout(async () => {
+        try { if (videoConsumer && typeof videoConsumer.resume === 'function') await videoConsumer.resume(); } catch (_) {}
+        try { if (audioConsumer && typeof audioConsumer.resume === 'function') await audioConsumer.resume(); } catch (_) {}
+        try { if (videoConsumer && typeof videoConsumer.requestKeyFrame === 'function') videoConsumer.requestKeyFrame(); } catch (_) {}
+      }, 200);
+      if (videoConsumer && typeof videoConsumer.requestKeyFrame === 'function') {
+        setTimeout(() => { try { videoConsumer.requestKeyFrame(); } catch (_) {} }, 700);
+        setTimeout(() => { try { videoConsumer.requestKeyFrame(); } catch (_) {} }, 1500);
+      }
+      return {
+        leg,
+        proc,
+        outFile,
+        sdpPath,
+        transports,
+        consumers,
+        videoConsumer,
+        audioConsumer,
+        startedAt: Date.now(),
+        stderrBuf,
+        stderrLogPath,
+        repair: null,
+      };
+    } catch (err) {
+      for (const c of consumers) { try { c.close(); } catch (_) {} }
+      for (const t of transports) {
+        try { this.transportManager.transports.delete(t.id); } catch (_) {}
+        try { t.close(); } catch (_) {}
+      }
+      for (const r of portReservations) { try { r.release(); } catch (_) {} }
+      throw err;
+    }
+  }
+
+  /**
+   * R3 — start a multi-leg per-peer recording. One ffmpeg per (video,
+   * audio) leg, all writing into the same segDir; finalize composes them
+   * via xstack + uploads tracks[] for transcription. Honors the same
+   * NO_PRODUCERS / INSUFFICIENT_DISK preconditions as the legacy path.
+   */
+  async _startPerPeerRecording(arn, ch, cfg) {
+    const { videos, audios } = findAllProducersForChannel(this, arn);
+    if (videos.length === 0 && audios.length === 0) {
+      // Mirror legacy log shape so existing W5 dashboards keep working.
+      let roomParticipantCount = 0;
+      const kinds = new Set();
+      const room = this.roomManager && this.roomManager.getRoom(arn);
+      if (room) {
+        roomParticipantCount = room.participants.size;
+        for (const part of room.participants.values()) {
+          for (const p of part.producers.values()) kinds.add(p.kind);
+        }
+      }
+      log.warn({ arn, roomParticipantCount, producerKinds: [...kinds] },
+        'recording start — NO_PRODUCERS');
+      const err = new Error('no producers in channel');
+      err.code = 'NO_PRODUCERS';
+      throw err;
+    }
+    // Disk pre-check (same gate as legacy).
+    const freeBytes = _bytesFreeAt(this.outputDir);
+    if (freeBytes != null && freeBytes < RECORDING_MIN_FREE_BYTES) {
+      const err = new Error(`insufficient disk space: ${freeBytes}B free, need ${RECORDING_MIN_FREE_BYTES}B`);
+      err.code = 'INSUFFICIENT_DISK';
+      log.error({ arn, freeBytes, minRequired: RECORDING_MIN_FREE_BYTES, outputDir: this.outputDir },
+        'recording refused — insufficient disk');
+      throw err;
+    }
+
+    const legs = this._pairProducersIntoLegs(videos, audios);
+    if (legs.length === 0) {
+      const err = new Error('no producers in channel');
+      err.code = 'NO_PRODUCERS';
+      throw err;
+    }
+
+    const dir = this.channelDir(arn);
+    fs.mkdirSync(dir, { recursive: true });
+    const startedAt = new Date();
+    const ts = startedAt.toISOString().replace(/[:.]/g, '-');
+    const recordingId = `${ts}-${crypto.randomBytes(4).toString('hex')}`;
+    const segDir = path.join(dir, recordingId);
+    fs.mkdirSync(segDir, { recursive: true });
+
+    let backend;
+    try { backend = this._backendFor(cfg); }
+    catch (err) { log.error({ arn, err: err.message }, 'backend init failed'); throw err; }
+
+    // Spawn each leg. If any leg setup throws, tear down everything we've
+    // started so we don't leak transports/ports.
+    const legSessions = [];
+    try {
+      for (const leg of legs) {
+        const legSession = await this._spawnLegFfmpeg({ arn, recordingId, leg, segDir });
+        legSessions.push(legSession);
+        log.info({ arn, recordingId, legId: leg.legId, participantId: leg.participantId,
+                   videoProducerId: leg.videoProducerId, audioProducerId: leg.audioProducerId },
+                 'leg started');
+      }
+    } catch (err) {
+      for (const ls of legSessions) {
+        try { ls.proc.kill('SIGKILL'); } catch (_) {}
+        for (const c of ls.consumers) { try { c.close(); } catch (_) {} }
+        for (const t of ls.transports) {
+          try { this.transportManager.transports.delete(t.id); } catch (_) {}
+          try { t.close(); } catch (_) {}
+        }
+      }
+      throw err;
+    }
+
+    const session = {
+      arn,
+      recordingId,
+      segDir,
+      sdpPath: null, // single-file legacy field — multi-leg uses per-leg sdps
+      startedAt,
+      config: cfg,
+      backend,
+      legSessions,
+      perPeerOutputs: legSessions.map((ls) => ls.outFile),
+      // Legacy compat fields so the existing finalize tail keeps working
+      // without N branch points: empty segments, empty in-flight set.
+      segments: [],
+      uploadInFlight: new Map(),
+      consumers: [],
+      transports: [],
+      ffmpegProc: null,
+      _stopping: false,
+    };
+    this.activeRecordings.set(arn, session);
+
+    // Wire each leg's exit handler so a leg dying mid-recording doesn't
+    // silently leave a stale leg in the session (which would otherwise
+    // get re-killed during stopRecording and noisily log SIGKILL).
+    for (const ls of legSessions) {
+      ls.proc.on('exit', (code, sig) => {
+        if (!session._stopping) {
+          log.info({ arn, recordingId, legId: ls.leg.legId, exitCode: code, signal: sig },
+                   'leg ffmpeg exited mid-recording');
+        }
+      });
+    }
+
+    try {
+      metrics.recordRecordingStarted(cfg.destination || 'local');
+      metrics.setActiveRecordings(this.activeRecordings.size);
+    } catch (_) {}
+    log.info({ arn, recordingId, segDir, legCount: legSessions.length,
+               destination: cfg.destination || 'local' }, 'per-peer recording started');
+
+    if (this.webhookDispatcher) {
+      this.webhookDispatcher.emit(arn, 'recording.started', {
+        recordingId,
+        startedAt: startedAt.toISOString(),
+        destination: cfg.destination || 'local',
+        legCount: legSessions.length,
+      }).catch(() => {});
+    }
+    this._emitStateChange(arn, {
+      isRecording: true,
+      recordingId,
+      startedAt: startedAt.toISOString(),
+    });
+
+    // R3 — dynamic leg lifecycle. New producers joining mid-recording
+    // get their own leg; closed producers get SIGINT'd but their files
+    // stay in perPeerOutputs for the compose step.
+    this._wireProducerLifecycle(session);
+
+    return session;
+  }
+
+  /**
+   * R3 — subscribe to roomManager producer add/close events for this arn
+   * so the recording dynamically grows/shrinks with the room. Closes over
+   * the session object; stores the detach fn on session._unwireProducerLifecycle
+   * so stopRecording can unsubscribe before tearing down the legs.
+   */
+  _wireProducerLifecycle(session) {
+    if (!this.roomManager || typeof this.roomManager.on !== 'function') {
+      session._unwireProducerLifecycle = () => {};
+      return;
+    }
+    const onAdded = async (evt) => {
+      if (!evt || evt.roomId !== session.arn) return;
+      if (session._stopping) return;
+      // Was this producer ALREADY part of an existing leg? (We get one
+      // event per producer; pair-mode legs only see their own kind.)
+      const already = session.legSessions.some(
+        (ls) => ls.leg.videoProducerId === evt.producerId
+             || ls.leg.audioProducerId === evt.producerId,
+      );
+      if (already) return;
+      // Try to attach to an existing audio-only leg if this is a video
+      // joining for an already-recording audio-only participant. Otherwise
+      // spawn a brand-new leg.
+      const kind = evt.kind;
+      if (kind === 'video') {
+        // Pair with any unpaired audio for the same participantId.
+        const audioPeer = session.legSessions.find(
+          (ls) => ls.leg.participantId === evt.participantId
+               && !ls.leg.videoProducerId
+               && ls.leg.audioProducerId,
+        );
+        // We can't retroactively mux a new video onto an existing ffmpeg
+        // process — spawning a fresh leg is the only safe move. The audio
+        // peer is left as its own audio-only leg; transcription still
+        // attributes correctly because participantId is preserved.
+        const leg = {
+          legId: `leg-${String(session.legSessions.length + 1).padStart(3, '0')}`,
+          participantId: evt.participantId || null,
+          videoProducerId: evt.producerId,
+          audioProducerId: audioPeer ? null : null, // audio stays on its own leg
+        };
+        try {
+          const ls = await this._spawnLegFfmpeg({
+            arn: session.arn,
+            recordingId: session.recordingId,
+            leg,
+            segDir: session.segDir,
+          });
+          session.legSessions.push(ls);
+          session.perPeerOutputs.push(ls.outFile);
+          log.info({ arn: session.arn, recordingId: session.recordingId, legId: leg.legId,
+                     participantId: leg.participantId, videoProducerId: leg.videoProducerId },
+                   'leg added (producer joined)');
+          try { metrics.recordRecordingStarted((session.config && session.config.destination) || 'local'); } catch (_) {}
+        } catch (err) {
+          log.warn({ arn: session.arn, err: err.message }, 'dynamic leg spawn failed');
+        }
+      } else if (kind === 'audio') {
+        // Audio-only — spawn an audio-only leg.
+        const leg = {
+          legId: `leg-${String(session.legSessions.length + 1).padStart(3, '0')}`,
+          participantId: evt.participantId || null,
+          videoProducerId: null,
+          audioProducerId: evt.producerId,
+        };
+        try {
+          const ls = await this._spawnLegFfmpeg({
+            arn: session.arn,
+            recordingId: session.recordingId,
+            leg,
+            segDir: session.segDir,
+          });
+          session.legSessions.push(ls);
+          session.perPeerOutputs.push(ls.outFile);
+          log.info({ arn: session.arn, recordingId: session.recordingId, legId: leg.legId,
+                     participantId: leg.participantId, audioProducerId: leg.audioProducerId },
+                   'leg added (audio-only producer joined)');
+        } catch (err) {
+          log.warn({ arn: session.arn, err: err.message }, 'dynamic audio-only leg spawn failed');
+        }
+      }
+    };
+    const onRemoved = (evt) => {
+      if (!evt || evt.roomId !== session.arn) return;
+      if (session._stopping) return;
+      const leg = session.legSessions.find(
+        (ls) => ls.leg.videoProducerId === evt.producerId
+             || ls.leg.audioProducerId === evt.producerId,
+      );
+      if (!leg) return;
+      // SIGINT — ffmpeg writes the trailing moov and exits cleanly. The
+      // peer file STAYS in perPeerOutputs so the final compose includes
+      // every participant who was ever in the call.
+      if (leg.proc && !leg.proc.killed && leg.proc.exitCode == null) {
+        try { leg.proc.kill('SIGINT'); } catch (_) {}
+        log.info({ arn: session.arn, recordingId: session.recordingId,
+                   legId: leg.leg.legId, producerId: evt.producerId },
+                 'leg finalized (producer closed)');
+      }
+      leg.finalized = true;
+    };
+    this.roomManager.on('producerAdded', onAdded);
+    this.roomManager.on('producerRemoved', onRemoved);
+    session._unwireProducerLifecycle = () => {
+      try { this.roomManager.off('producerAdded', onAdded); } catch (_) {}
+      try { this.roomManager.off('producerRemoved', onRemoved); } catch (_) {}
+    };
   }
 
   async _persistRecord(arn, record) {
