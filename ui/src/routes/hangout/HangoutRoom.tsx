@@ -140,12 +140,16 @@ export function HangoutRoom() {
   // local user to a small PiP overlay at N≤2). For a hangout this is the
   // expected layout — you're a tile like anyone else, not a corner card.
   //
-  // Local tile only appears once we're actually publishing; before that
-  // the grid is preview-only (remote participants visible, you aren't
-  // claiming a seat yet).
+  // The local tile is ALWAYS in the grid — its <video ref={localVideoRef}>
+  // must be mounted in the DOM when captureAndStart() runs so the ref is
+  // attached and srcObject can be set. Gating render on state.publishing
+  // would race: by the time React mounts the element the publisher has
+  // already tried (and failed) to bind the stream, leaving the tile black.
+  // Before publishing, the tile shows a black video + "You" label —
+  // intentional Zoom-style "join preview" idle state.
   const allTiles = useMemo<HangoutLayoutParticipant[]>(
-    () => state.publishing ? [localTile, ...remoteTiles] : remoteTiles,
-    [localTile, remoteTiles, state.publishing],
+    () => [localTile, ...remoteTiles],
+    [localTile, remoteTiles],
   );
 
   const leave = useCallback(async () => {
