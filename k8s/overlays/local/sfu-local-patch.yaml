@@ -39,6 +39,15 @@
     name: LVS_BROWSER_URL
     value: "http://localhost:3901"
 
+# ── Browser-reachable ICE-TCP — mirrors the 40001:40001 port-forward ──────
+# Surfaced via /api/cluster/topology (operators see the host-side address,
+# not the in-cluster pod IP).
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: LVS_BROWSER_ICE_TCP
+    value: "localhost:40001"
+
 # ── Mediasoup announces 127.0.0.1 for ICE-TCP so browser candidates match ─
 # the host:port the kubectl port-forward exposes. The base sets
 # MEDIASOUP_ANNOUNCED_IP=$(POD_IP) for UDP, which works fine because the
