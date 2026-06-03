@@ -261,19 +261,28 @@ function RecordingPlayer({
       });
     }
     const tracks = recording.tracks || [];
+    const seen = new Set<string>();
     return tracks
       .map((t, i): VideoPlayerSource | null => {
+        // Skip empty legs — ffmpeg failed before any RTP arrived, file is
+        // 0 bytes, the segment-serve endpoint returns 416 on any Range
+        // request. Pointless to surface as a clickable source.
+        const sz = t.sizeBytes ?? t.size;
+        if (typeof sz === 'number' && sz === 0) return null;
         const filename =
           extractMp4Filename(t.file)
           ?? extractMp4Filename(t.url)
           ?? extractMp4Filename(t.key);
         if (!filename) return null;
+        const url = segmentUrl(recording.arn, id, filename);
+        if (seen.has(url)) return null;  // dedup duplicate-leg metadata
+        seen.add(url);
         return {
-          url: segmentUrl(recording.arn, id, filename),
+          url,
           label: t.participantId
             ? `Speaker ${t.participantId.slice(0, 6)}`
             : `Leg ${i + 1}`,
-          sizeBytes: t.sizeBytes ?? t.size,
+          sizeBytes: sz,
         };
       })
       .filter((s): s is VideoPlayerSource => s !== null);
