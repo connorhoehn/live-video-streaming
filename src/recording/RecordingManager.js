@@ -1950,13 +1950,39 @@ class RecordingManager {
     const onAdded = async (evt) => {
       if (!evt || evt.roomId !== session.arn) return;
       if (session._stopping) return;
-      // Was this producer ALREADY part of an existing leg? (We get one
-      // event per producer; pair-mode legs only see their own kind.)
-      const already = session.legSessions.some(
+      // Was this producer ALREADY part of an existing leg?
+      const sameProducer = session.legSessions.some(
         (ls) => ls.leg.videoProducerId === evt.producerId
              || ls.leg.audioProducerId === evt.producerId,
       );
-      if (already) return;
+      if (sameProducer) return;
+      // Dedup by participantId+kind too: when a tab reconnects (page
+      // reload + fresh participantId from useStudioPublisher), the SFU
+      // creates a new producer ID with same kind. Without this gate the
+      // recording grows a new leg per reconnect — 3 tabs reloading once
+      // each yields 6 legs ("5 speakers" in the gallery). Same kind for
+      // same participantId is a noop here; the original leg's ffmpeg is
+      // still consuming from the prior producer (mediasoup will close
+      // its consumer when the prior producer dies, the new producer's
+      // RTP is dropped — acceptable for v1). For v2 we'd transparently
+      // replace the leg's input.
+      if (evt.participantId) {
+        const sameSeat = session.legSessions.some(
+          (ls) =>
+            ls.leg.participantId === evt.participantId
+            && (
+              (evt.kind === 'video' && ls.leg.videoProducerId)
+              || (evt.kind === 'audio' && ls.leg.audioProducerId)
+            ),
+        );
+        if (sameSeat) {
+          log.warn({ arn: session.arn, recordingId: session.recordingId,
+                     participantId: evt.participantId, kind: evt.kind,
+                     producerId: evt.producerId },
+                   'duplicate participantId+kind — skipping new leg (reconnect)');
+          return;
+        }
+      }
       // Try to attach to an existing audio-only leg if this is a video
       // joining for an already-recording audio-only participant. Otherwise
       // spawn a brand-new leg.
