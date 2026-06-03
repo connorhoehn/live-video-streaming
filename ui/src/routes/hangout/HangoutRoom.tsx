@@ -143,7 +143,11 @@ export function HangoutRoom() {
   );
 
   const leave = useCallback(async () => {
-    await stop();
+    // {silent: true} bypasses useStudioPublisher's broadcaster-style
+    // "Stop streaming? This ends the live publish for all viewers." confirm.
+    // In a hangout, Leave is per-participant — closing this tab's transport
+    // doesn't end anyone else's session.
+    await stop({ silent: true });
     navigate('/hangout');
   }, [stop, navigate]);
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Button } from '@connorhoehn/ui-components/shared';
 import { api, type Recording, type RecordingSegment } from '../../lib/api';
 import { cn } from '../../lib/cn';
@@ -64,42 +64,51 @@ export function Recordings({ channels }: Props) {
   const [items, setItems] = useState<RecordingWithChannel[]>([]);
   const [filterArn, setFilterArn] = useState('');
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [playing, setPlaying] = useState<RecordingWithChannel | null>(null);
+  const [lastFetchAt, setLastFetchAt] = useState<number | null>(null);
 
   // Fan out across every channel and merge. Recordings are cheap metadata
   // (a few KB per channel); for >100 channels we'd switch to a cluster-wide
   // /api/recordings index endpoint.
-  useEffect(() => {
-    let cancelled = false;
-    async function loadAll() {
-      setLoading(true);
-      try {
-        const results = await Promise.all(
-          channels.channels.map(async ch => {
-            const recs = await api.listRecordings(ch.arn).catch(() => [] as Recording[]);
-            const channelName = ch.name || ch.arn.split('/').pop() || ch.arn;
-            return recs.map(r => ({ ...r, arn: ch.arn, channelName }));
-          }),
-        );
-        if (cancelled) return;
-        const merged = results.flat();
-        merged.sort((a, b) => {
-          const aTs = new Date(a.startedAt || a.createdAt || 0).getTime();
-          const bTs = new Date(b.startedAt || b.createdAt || 0).getTime();
-          return bTs - aTs;
-        });
-        setItems(merged);
-        setErr(null);
-      } catch (e) {
-        if (!cancelled) setErr((e as Error).message);
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
+  const loadAll = useCallback(async ({ silent = false }: { silent?: boolean } = {}) => {
+    if (silent) setRefreshing(true);
+    else setLoading(true);
+    try {
+      const results = await Promise.all(
+        channels.channels.map(async ch => {
+          const recs = await api.listRecordings(ch.arn).catch(() => [] as Recording[]);
+          const channelName = ch.name || ch.arn.split('/').pop() || ch.arn;
+          return recs.map(r => ({ ...r, arn: ch.arn, channelName }));
+        }),
+      );
+      const merged = results.flat();
+      merged.sort((a, b) => {
+        const aTs = new Date(a.startedAt || a.createdAt || 0).getTime();
+        const bTs = new Date(b.startedAt || b.createdAt || 0).getTime();
+        return bTs - aTs;
+      });
+      setItems(merged);
+      setErr(null);
+      setLastFetchAt(Date.now());
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
     }
-    void loadAll();
-    return () => { cancelled = true; };
   }, [channels.channels]);
+
+  useEffect(() => { void loadAll(); }, [loadAll]);
+
+  // Self-poll every 10s so the page picks up new recordings without the
+  // user reloading. Cheap (small JSON, only N channels), and short enough
+  // that a hangout's finalize lands within one cycle.
+  useEffect(() => {
+    const id = window.setInterval(() => { void loadAll({ silent: true }); }, 10000);
+    return () => window.clearInterval(id);
+  }, [loadAll]);
 
   const filtered = useMemo(
     () => filterArn ? items.filter(r => r.arn === filterArn) : items,
@@ -141,6 +150,15 @@ export function Recordings({ channels }: Props) {
               );
             })}
           </select>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => { void loadAll({ silent: true }); }}
+            disabled={refreshing || loading}
+            title={lastFetchAt ? `Last fetched ${new Date(lastFetchAt).toLocaleTimeString()}` : undefined}
+          >
+            {refreshing ? 'Refreshing…' : 'Refresh'}
+          </Button>
         </div>
       </header>
 
