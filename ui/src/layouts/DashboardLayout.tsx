@@ -73,6 +73,7 @@ function MobileNav() {
   return (
     <nav className="flex gap-1 overflow-x-auto">
       <NavLink to="/channels" className={({ isActive }) => cn('text-xs px-2 py-1 rounded no-underline', isActive ? 'text-[var(--text)] bg-[var(--panel2)]' : 'text-[var(--muted)]')}>Ch</NavLink>
+      <NavLink to="/hangout" className={({ isActive }) => cn('text-xs px-2 py-1 rounded no-underline', isActive ? 'text-[var(--text)] bg-[var(--panel2)]' : 'text-[var(--muted)]')}>Hangouts</NavLink>
       <NavLink to="/nodes" className={({ isActive }) => cn('text-xs px-2 py-1 rounded no-underline', isActive ? 'text-[var(--text)] bg-[var(--panel2)]' : 'text-[var(--muted)]')}>Nodes</NavLink>
       <NavLink to="/cluster" className={({ isActive }) => cn('text-xs px-2 py-1 rounded no-underline', isActive ? 'text-[var(--text)] bg-[var(--panel2)]' : 'text-[var(--muted)]')}>Cluster</NavLink>
       <NavLink to="/recordings" className={({ isActive }) => cn('text-xs px-2 py-1 rounded no-underline', isActive ? 'text-[var(--text)] bg-[var(--panel2)]' : 'text-[var(--muted)]')}>Rec</NavLink>
