@@ -561,6 +561,296 @@ describe('updateComposedSegment — persistence', () => {
   });
 });
 
+describe('v3 windowed compose — argv builders', () => {
+  it('_composeWindowVideoArgv emits xstack for the leg count, no audio', () => {
+    const mgr = makeManager({ tmpDir: os.tmpdir(), redis: makeMockRedis() });
+    const argv = mgr._composeWindowVideoArgv({
+      legsInWindow: [
+        { file: '/a.mp4', hasVideo: true, hasAudio: false, legOffsetInFileMs: 0 },
+        { file: '/b.mp4', hasVideo: true, hasAudio: false, legOffsetInFileMs: 0 },
+        { file: '/c.mp4', hasVideo: true, hasAudio: false, legOffsetInFileMs: 0 },
+      ],
+      windowDurMs: 10000,
+      outputFile: '/out/win-001.mp4',
+    });
+    const joined = argv.join(' ');
+    assert.ok(joined.includes('xstack=inputs=3'), '3-tile xstack');
+    // 3-tile layout uses centered third tile.
+    assert.ok(joined.includes('320_360'), 'centered third tile offset (half tileW=320, tileH=360)');
+    assert.ok(joined.includes('-an'), 'video-only (no audio map)');
+    assert.ok(joined.includes('-c:v libx264'));
+    assert.ok(joined.includes('-pix_fmt yuv420p'));
+    assert.ok(joined.includes('-f mp4'));
+  });
+
+  it('_composeWindowVideoArgv uses pre-input -ss for fast seek', () => {
+    const mgr = makeManager({ tmpDir: os.tmpdir(), redis: makeMockRedis() });
+    const argv = mgr._composeWindowVideoArgv({
+      legsInWindow: [
+        { file: '/a.mp4', hasVideo: true, legOffsetInFileMs: 30000 }, // 30s into the file
+      ],
+      windowDurMs: 15000,
+      outputFile: '/out/win-002.mp4',
+    });
+    const idxSS = argv.indexOf('-ss');
+    const idxI = argv.indexOf('-i');
+    assert.ok(idxSS >= 0 && idxI > idxSS, '-ss must appear before -i for fast seek');
+    assert.strictEqual(argv[idxSS + 1], '30.000');
+  });
+
+  it('_composeWindowVideoArgv synthesizes a color tile for video-missing leg', () => {
+    const mgr = makeManager({ tmpDir: os.tmpdir(), redis: makeMockRedis() });
+    const argv = mgr._composeWindowVideoArgv({
+      legsInWindow: [
+        { file: '/a.mp4', hasVideo: true, legOffsetInFileMs: 0 },
+        { file: '/b.mp4', hasVideo: false, synthetic: 'video', legOffsetInFileMs: 0 },
+      ],
+      windowDurMs: 5000,
+      outputFile: '/out/win-003.mp4',
+    });
+    const joined = argv.join(' ');
+    assert.ok(joined.includes('color=c=0x202428'), 'placeholder color tile');
+  });
+
+  it('_composeAudioMixArgv emits adelay per leg + amix', () => {
+    const mgr = makeManager({ tmpDir: os.tmpdir(), redis: makeMockRedis() });
+    const argv = mgr._composeAudioMixArgv({
+      legs: [
+        { file: '/a.mp4', hasAudio: true, startedAtMs: 0,     endedAtMs: 60000 },
+        { file: '/b.mp4', hasAudio: true, startedAtMs: 30000, endedAtMs: 60000 },
+      ],
+      recordingDurationMs: 60000,
+      outputFile: '/out/audio.m4a',
+    });
+    const joined = argv.join(' ');
+    assert.ok(joined.includes('adelay=0|0'), 'leg-0 has zero delay');
+    assert.ok(joined.includes('adelay=30000|30000'), 'leg-1 delayed by 30000ms');
+    assert.ok(joined.includes('amix=inputs=2'), 'amix across 2 legs');
+    assert.ok(joined.includes('duration=longest'));
+    assert.ok(joined.includes('dynaudnorm'));
+    assert.ok(joined.includes('-c:a aac'));
+    // -t must clamp to recording duration (60s).
+    const tIdx = argv.indexOf('-t');
+    assert.strictEqual(argv[tIdx + 1], '60.000');
+  });
+
+  it('_composeAudioMixArgv synthesizes anullsrc for audio-missing leg', () => {
+    const mgr = makeManager({ tmpDir: os.tmpdir(), redis: makeMockRedis() });
+    const argv = mgr._composeAudioMixArgv({
+      legs: [
+        { file: '/a.mp4', hasAudio: true, synthetic: null, startedAtMs: 0, endedAtMs: 30000 },
+        { file: '/b.mp4', hasAudio: false, synthetic: 'audio', startedAtMs: 10000, endedAtMs: 30000 },
+      ],
+      recordingDurationMs: 30000,
+      outputFile: '/out/audio.m4a',
+    });
+    const joined = argv.join(' ');
+    assert.ok(joined.includes('anullsrc=r=48000:cl=stereo'), 'synthesizes silent audio for video-only leg');
+  });
+
+  it('_composeConcatMuxArgv emits concat demuxer + audio mux with -c copy', () => {
+    const mgr = makeManager({ tmpDir: os.tmpdir(), redis: makeMockRedis() });
+    const argv = mgr._composeConcatMuxArgv({
+      concatListFile: '/scratch/list.txt',
+      audioFile: '/scratch/audio.m4a',
+      outputFile: '/out/composed.mp4',
+    });
+    const joined = argv.join(' ');
+    assert.ok(joined.includes('-f concat'));
+    assert.ok(joined.includes('-safe 0'));
+    assert.ok(joined.includes('-c:v copy'), 'video stream-copied, never re-encoded');
+    assert.ok(joined.includes('-c:a copy'), 'audio stream-copied');
+    assert.ok(joined.includes('-map 0:v:0'));
+    assert.ok(joined.includes('-map 1:a:0'));
+    assert.ok(joined.includes('-movflags +faststart'));
+  });
+});
+
+describe('v3 windowed compose — plan orchestrator', () => {
+  it('3-person call with mid-call join produces 2 presence windows', () => {
+    const mgr = makeManager({ tmpDir: os.tmpdir(), redis: makeMockRedis() });
+    const segDir = '/scratch';
+    const plan = mgr._buildWindowedComposePlan({
+      kept: [
+        { legId: 'leg-001', file: '/a.mp4', hasVideo: true, hasAudio: true, durationMs: 60000 },
+        { legId: 'leg-002', file: '/b.mp4', hasVideo: true, hasAudio: true, durationMs: 30000 },
+      ],
+      tracks: [
+        { legId: 'leg-001', file: '/a.mp4', startedAtMs: 0,     endedAtMs: 60000 },
+        { legId: 'leg-002', file: '/b.mp4', startedAtMs: 30000, endedAtMs: 60000 },
+      ],
+      recordingDurationMs: 60000,
+      segDir,
+      composedTmp: '/out/composed.mp4.tmp-J',
+      jobId: 'J',
+    });
+    assert.strictEqual(plan.windowCount, 2, '0..30 (just alice) + 30..60 (both)');
+    // largest window has 2 legs → 2×1 layout (sideways).
+    assert.strictEqual(plan.maxCols, 2);
+    assert.strictEqual(plan.maxRows, 1);
+    // finalArgv is concat-mux.
+    const joined = plan.finalArgv.join(' ');
+    assert.ok(joined.includes('-f concat'));
+  });
+
+  it('cleanup() removes window scratch files + audio + list', () => {
+    const mgr = makeManager({ tmpDir: os.tmpdir(), redis: makeMockRedis() });
+    const segDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-cleanup-'));
+    try {
+      const plan = mgr._buildWindowedComposePlan({
+        kept: [
+          { legId: 'leg-001', file: '/a.mp4', hasVideo: true, hasAudio: true, durationMs: 60000 },
+        ],
+        tracks: [
+          { legId: 'leg-001', file: '/a.mp4', startedAtMs: 0, endedAtMs: 60000 },
+        ],
+        recordingDurationMs: 60000,
+        segDir,
+        composedTmp: path.join(segDir, 'composed.mp4.tmp-J2'),
+        jobId: 'J2',
+      });
+      // Touch all scratch files so cleanup can remove them.
+      const winFile = path.join(segDir, 'compose-win-001.tmp-J2.mp4');
+      const audioFile = path.join(segDir, 'compose-audio.tmp-J2.m4a');
+      const listFile = path.join(segDir, 'compose-list.tmp-J2.txt');
+      fs.writeFileSync(winFile, 'x');
+      fs.writeFileSync(audioFile, 'x');
+      fs.writeFileSync(listFile, 'x');
+      plan.cleanup();
+      assert.strictEqual(fs.existsSync(winFile), false);
+      assert.strictEqual(fs.existsSync(audioFile), false);
+      assert.strictEqual(fs.existsSync(listFile), false);
+    } finally {
+      fs.rmSync(segDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('v3 windowed compose — runComposeJob windowed branch', () => {
+  it('uses windowed pipeline when tracks + recordingDurationMs supplied; cleans scratch on success', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'compose-windowed-'));
+    try {
+      const redis = makeMockRedis();
+      const arn = 'arn:t:windowed:1';
+      const recordingId = 'rec-win-1';
+      const segDir = mkRecordingDirs(tmp, arn, recordingId);
+      const fileA = path.join(segDir, 'peer_leg-001.mp4');
+      const fileB = path.join(segDir, 'peer_leg-002.mp4');
+      fs.writeFileSync(fileA, Buffer.alloc(8192, 0x11));
+      fs.writeFileSync(fileB, Buffer.alloc(8192, 0x22));
+      await redis.client.rPush(`recordings:${arn}`, JSON.stringify({
+        recordingId, arn, endedAt: '2026-06-01T00:00:00.000Z', path: segDir,
+      }));
+      const probeFn = async () => ({
+        ok: true, durationMs: 60000, hasVideo: true, hasAudio: true,
+        codecVideo: 'h264', codecAudio: 'aac',
+      });
+
+      // Spawn mock: for any output mentioned in argv (the last positional
+      // arg ending in .mp4 / .m4a), write a small file so subsequent steps
+      // succeed. Also drop the final composed.mp4.tmp file for the rename.
+      const spawnCalls = [];
+      const spawnFn = (cmd, args) => {
+        spawnCalls.push({ cmd, args });
+        const outFile = args[args.length - 1];
+        const proc = new EventEmitter();
+        proc.stderr = new EventEmitter();
+        proc.kill = () => { proc.killed = true; };
+        proc.killed = false;
+        proc.exitCode = null;
+        setImmediate(() => {
+          // Last argv is the output path. Write a stub file so subsequent
+          // pipeline steps + the rename check succeed.
+          if (typeof outFile === 'string' && !outFile.startsWith('-')) {
+            try { fs.writeFileSync(outFile, Buffer.alloc(2048, 0xff)); } catch (_) {}
+          }
+          proc.exitCode = 0;
+          proc.emit('exit', 0, null);
+        });
+        return proc;
+      };
+
+      const mgr = makeManager({ tmpDir: tmp, redis });
+      mgr._probeComposedDurationMs = async () => 60000;
+
+      const result = await mgr.runComposeJob({
+        arn, recordingId, segDir,
+        candidates: [
+          { legId: 'leg-001', file: fileA },
+          { legId: 'leg-002', file: fileB },
+        ],
+        tracks: [
+          { legId: 'leg-001', file: fileA, startedAtMs: 0,     endedAtMs: 60000 },
+          { legId: 'leg-002', file: fileB, startedAtMs: 30000, endedAtMs: 60000 },
+        ],
+        recordingDurationMs: 60000,
+        jobId: 'jobW1',
+        probeFn,
+        spawnFn,
+      });
+
+      assert.strictEqual(result.ok, true);
+      assert.strictEqual(result.composeStatus, 'ok');
+      assert.ok(fs.existsSync(path.join(segDir, 'composed.mp4')), 'composed.mp4 written');
+      // Pre-pass should have produced ≥3 spawns: 2 windows + 1 audio + 1 final mux.
+      assert.ok(spawnCalls.length >= 4, `expected ≥4 spawns, got ${spawnCalls.length}`);
+      // Scratch files removed on success.
+      const remaining = fs.readdirSync(segDir).filter((f) => /^compose-(win|audio|list)-.*tmp/.test(f));
+      assert.strictEqual(remaining.length, 0, 'scratch cleaned up');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to static pipeline when tracks lack startedAtMs', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'compose-fallback-'));
+    try {
+      const redis = makeMockRedis();
+      const arn = 'arn:t:fb:1';
+      const recordingId = 'rec-fb-1';
+      const segDir = mkRecordingDirs(tmp, arn, recordingId);
+      const fileA = path.join(segDir, 'peer_leg-001.mp4');
+      const fileB = path.join(segDir, 'peer_leg-002.mp4');
+      fs.writeFileSync(fileA, Buffer.alloc(8192, 0x11));
+      fs.writeFileSync(fileB, Buffer.alloc(8192, 0x22));
+      await redis.client.rPush(`recordings:${arn}`, JSON.stringify({
+        recordingId, arn, endedAt: 'x', path: segDir,
+      }));
+      const probeFn = async () => ({
+        ok: true, durationMs: 5000, hasVideo: true, hasAudio: true,
+      });
+      const composedOut = path.join(segDir, 'composed.mp4.tmp-jobFB');
+      const mgr = makeManager({ tmpDir: tmp, redis });
+      mgr._probeComposedDurationMs = async () => 5000;
+      const spawnFn = makeMockSpawn({ code: 0, writeFile: composedOut });
+
+      const result = await mgr.runComposeJob({
+        arn, recordingId, segDir,
+        candidates: [
+          { legId: 'leg-001', file: fileA },
+          { legId: 'leg-002', file: fileB },
+        ],
+        tracks: [
+          { legId: 'leg-001', file: fileA }, // no startedAtMs
+          { legId: 'leg-002', file: fileB },
+        ],
+        recordingDurationMs: 5000,
+        jobId: 'jobFB',
+        probeFn,
+        spawnFn,
+      });
+
+      assert.strictEqual(result.ok, true);
+      assert.strictEqual(result.composeStatus, 'ok');
+      // No scratch files because static path was taken.
+      const scratch = fs.readdirSync(segDir).filter((f) => /^compose-(win|audio|list)-.*tmp/.test(f));
+      assert.strictEqual(scratch.length, 0);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('sweepOrphanComposeTmp — boot-time GC', () => {
   it('removes composed.mp4.tmp-* leftovers, leaves other files alone', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'compose-sweep-'));

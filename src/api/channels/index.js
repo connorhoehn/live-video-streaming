@@ -1316,10 +1316,30 @@ module.exports = (deps) => {
           req.log.warn({ err: err.message }, 'compose backend init failed — using file:// URLs');
         }
 
+        // v3 timeline forwarding — when the recording carries
+        // tracks[].startedAtMs/endedAtMs (or a top-level timeline block),
+        // pass them through so runComposeJob can use the windowed
+        // pipeline (segment-and-concat). Recordings without these fields
+        // fall back to the static everyone-from-t=0 grid.
+        let recordingDurationMs = null;
+        if (rec.timeline && typeof rec.timeline.durationMs === 'number') {
+          recordingDurationMs = rec.timeline.durationMs;
+        } else if (rec.startedAt && rec.endedAt) {
+          const start = Date.parse(rec.startedAt);
+          const end = Date.parse(rec.endedAt);
+          if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
+            recordingDurationMs = end - start;
+          }
+        }
+        const tracksForCompose = Array.isArray(rec.tracks) ? rec.tracks : null;
+
         let kicked;
         try {
           kicked = await recordingManager.enqueueComposeJob({
-            arn, recordingId, segDir, candidates, force, minLegDurationMs, backend,
+            arn, recordingId, segDir, candidates,
+            tracks: tracksForCompose,
+            recordingDurationMs,
+            force, minLegDurationMs, backend,
           });
         } catch (err) {
           if (err.code === 'ComposeQueueFull') {

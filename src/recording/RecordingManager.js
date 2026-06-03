@@ -1059,12 +1059,29 @@ class RecordingManager {
         });
       })));
 
-      // Tear down per-leg consumers + transports.
+      // Tear down per-leg consumers + transports + v3 timeline stamps.
       for (const leg of s.legSessions) {
         for (const c of (leg.consumers || [])) { try { c.close(); } catch (_) {} }
         for (const t of (leg.transports || [])) {
           try { this.transportManager.transports.delete(t.id); } catch (_) {}
           try { t.close(); } catch (_) {}
+        }
+        // v3 timeline: any leg still without an endedAt (didn't get a
+        // producerRemoved before stopRecording) gets stamped now with
+        // `recording-stopped` as the reason. Without this, presence
+        // windows treat the leg as open-ended and overlap with whatever
+        // recording.durationMs ends up being.
+        if (leg.endedAt == null) {
+          leg.endedAt = Date.now();
+          leg.endReason = 'recording-stopped';
+          if (Array.isArray(s.participantEvents)) {
+            s.participantEvents.push({
+              tsMs: Math.max(0, leg.endedAt - s.startedAt.getTime()),
+              type: 'left',
+              legId: leg.leg.legId,
+              participantId: leg.leg.participantId || null,
+            });
+          }
         }
       }
     } else if (s.ffmpegProc && !s.ffmpegProc.killed) {
@@ -1310,6 +1327,14 @@ class RecordingManager {
     if (Array.isArray(s.legSessions) && s.legSessions.length > 0) {
       const trackEntries = [];
       const composedTrack = !!record.composedUrl;
+      // v3 anchor: the recording-relative epoch all *Ms offsets are
+      // measured from. session.startedAt is a Date object; capture once
+      // up front so we don't re-call getTime() inside the per-leg loop.
+      const recordingEpochMs = s.startedAt.getTime();
+      // Finalize-time wall clock. Used as the leave-time default for any
+      // leg whose endedAt was never stamped (defensive — by here every
+      // path through the stop-tear-down should have stamped it).
+      const finalizeNowMs = Date.now();
       for (const leg of s.legSessions) {
         const legOut = leg.outFile;
         let size = 0;
@@ -1332,6 +1357,12 @@ class RecordingManager {
         } else if (legOut) {
           url = `file://${legOut}`;
         }
+        // v3: presence window for this leg as offsets from recording start.
+        // endedAt was stamped by either producerRemoved (peer left) or
+        // the stopRecording teardown (recording ended with peer still in).
+        const startedAtMs = Math.max(0, leg.startedAt - recordingEpochMs);
+        const legEndedAt = leg.endedAt || finalizeNowMs;
+        const endedAtMs = Math.max(startedAtMs, legEndedAt - recordingEpochMs);
         trackEntries.push({
           legId: leg.leg.legId,
           participantId: leg.leg.participantId,
@@ -1341,7 +1372,14 @@ class RecordingManager {
           key,
           url,
           size,
-          durationMs: leg.startedAt ? Date.now() - leg.startedAt : null,
+          startedAtMs,
+          endedAtMs,
+          endReason: leg.endReason || 'recording-stopped',
+          // Wall-clock duration this leg was actually running. Previously
+          // Date.now() - leg.startedAt — wrong for SIGINT'd legs because
+          // it included the post-exit upload time. Now derived from the
+          // stamped endedAt.
+          durationMs: endedAtMs - startedAtMs,
           kind: leg.leg.videoProducerId && leg.leg.audioProducerId
             ? 'av'
             : (leg.leg.videoProducerId ? 'video' : 'audio'),
@@ -1349,6 +1387,19 @@ class RecordingManager {
         });
       }
       record.tracks = trackEntries;
+
+      // v3 timeline block — drives dynamic-grid compose. stateEvents +
+      // audioActivity are reserved-empty for v4 (mute icons, active-speaker).
+      record.timeline = {
+        version: 1,
+        epochMs: recordingEpochMs,
+        durationMs: finalizeNowMs - recordingEpochMs,
+        participantEvents: Array.isArray(s.participantEvents)
+          ? [...s.participantEvents].sort((a, b) => a.tsMs - b.tsMs)
+          : [],
+        stateEvents: [],
+        audioActivity: null,
+      };
 
       // R3 — explicit composedSegment block so the FE / platform-api don't
       // have to guess at the shape from composedUrl/composedKey/composedSize.
@@ -1923,6 +1974,16 @@ class RecordingManager {
       backend,
       legSessions,
       perPeerOutputs: legSessions.map((ls) => ls.outFile),
+      // v3 timeline — populated during recording, drives dynamic-grid compose.
+      // participantEvents carries `joined`/`left` events with tsMs offsets
+      // from recording start; compose reads it to build presence windows.
+      // stateEvents / audioActivity are reserved for v4 (mute, active-speaker).
+      participantEvents: legSessions.map((ls) => ({
+        tsMs: 0,
+        type: 'joined',
+        legId: ls.leg.legId,
+        participantId: ls.leg.participantId || null,
+      })),
       // Legacy compat fields so the existing finalize tail keeps working
       // without N branch points: empty segments, empty in-flight set.
       segments: [],
@@ -2021,6 +2082,15 @@ class RecordingManager {
         });
         session.legSessions.push(ls);
         session.perPeerOutputs.push(ls.outFile);
+        // v3 timeline: record the join offset (ms from recording start).
+        if (Array.isArray(session.participantEvents)) {
+          session.participantEvents.push({
+            tsMs: Math.max(0, ls.startedAt - session.startedAt.getTime()),
+            type: 'joined',
+            legId: leg.legId,
+            participantId: participantId || null,
+          });
+        }
         log.info({ arn: session.arn, recordingId: session.recordingId, legId: leg.legId,
                    participantId, videoProducerId, audioProducerId,
                    kind: videoProducerId && audioProducerId ? 'av' :
@@ -2142,6 +2212,21 @@ class RecordingManager {
                  'leg finalized (producer closed)');
       }
       leg.finalized = true;
+      // v3 timeline: stamp leave offset + end reason. Idempotent — only the
+      // first kind to close stamps; the second kind's event finds endedAt
+      // already set. participantId-deduped leg sessions also stamp once.
+      if (leg.endedAt == null) {
+        leg.endedAt = Date.now();
+        leg.endReason = 'producer-closed';
+        if (Array.isArray(session.participantEvents)) {
+          session.participantEvents.push({
+            tsMs: Math.max(0, leg.endedAt - session.startedAt.getTime()),
+            type: 'left',
+            legId: leg.leg.legId,
+            participantId: leg.leg.participantId || null,
+          });
+        }
+      }
     };
     this.roomManager.on('producerAdded', onAdded);
     this.roomManager.on('producerRemoved', onRemoved);
@@ -2186,6 +2271,9 @@ class RecordingManager {
 
   // Pure: pick grid dimensions for N tiles. Same heuristic as
   // buildXStackComposeArgv so dashboards relating the two stay sane.
+  // Note: v3 segmented-compose uses layoutFor() from composeLayout.js
+  // which encodes the centered-3rd-tile case; this is kept for the
+  // static fallback path (buildRefinedComposeArgv).
   _composeGridDims(n) {
     if (n <= 1) return { cols: 1, rows: 1 };
     if (n === 2) return { cols: 2, rows: 1 };
@@ -2193,6 +2281,194 @@ class RecordingManager {
     if (n <= 6) return { cols: 3, rows: 2 };
     if (n <= 9) return { cols: 3, rows: 3 };
     return { cols: 4, rows: Math.ceil(n / 4) };
+  }
+
+  // ───────── v3 segment-and-concat builders ─────────
+  //
+  // Three small builders feed runComposeJob's windowed pipeline:
+  //   _composeWindowVideoArgv  — one window of video, no audio
+  //   _composeAudioMixArgv     — full-timeline audio with adelay/amix
+  //   _composeConcatMuxArgv    — concat-demuxer + audio mux into final mp4
+  //
+  // The windowed pipeline is selected when the recording carries a v3
+  // `timeline` block (real or synthesized via deriveTimeline). Otherwise
+  // runComposeJob falls back to buildRefinedComposeArgv (static N×N
+  // grid covering the whole recording).
+
+  /**
+   * Build argv for a single video-only window. `legsInWindow` is the
+   * subset of compose-leg specs active during the window:
+   *   { legId, file, legOffsetInFileMs, hasVideo, synthetic? }
+   *
+   * Uses `layoutFor(N)` so a 3-leg window renders 2-top + 1-bottom-centered
+   * instead of the green-4th-cell 2×2.
+   *
+   * Pre-input `-ss <legOffsetInFileSec>` per leg is fast-seek — ffmpeg
+   * decodes from the keyframe before the seek point, so the first frame
+   * of the window is exact-to-PTS even when the leg started mid-keyframe.
+   *
+   * Video-only (no -map for audio) so concat-demuxer doesn't have to deal
+   * with AAC frame-boundary alignment at window cuts.
+   */
+  _composeWindowVideoArgv({ legsInWindow, windowDurMs, outputFile, options = {} }) {
+    if (!Array.isArray(legsInWindow) || legsInWindow.length === 0) {
+      throw new Error('_composeWindowVideoArgv: legsInWindow must be non-empty');
+    }
+    const { layoutFor, xstackLayoutToken } = require('./composeLayout');
+    const tileW = options.tileW || 640;
+    const tileH = options.tileH || 360;
+    const fps = options.fps || 30;
+    const windowDurSec = Math.max(0.05, windowDurMs / 1000);
+    const n = legsInWindow.length;
+    const layout = layoutFor(n);
+    const canvasW = layout.cols * tileW;
+    const canvasH = layout.rows * tileH;
+
+    const preInput = [
+      '-y',
+      '-fflags', '+genpts+discardcorrupt',
+      '-err_detect', 'ignore_err',
+      '-threads', '2',
+    ];
+
+    const inputArgs = [];
+    const filterParts = [];
+    const videoLabels = [];
+
+    legsInWindow.forEach((leg, i) => {
+      if (leg.synthetic === 'video' || !leg.hasVideo) {
+        // No video on this leg — pad the cell with a solid color so the
+        // tile is visibly distinct from a corrupted/missing leg.
+        inputArgs.push(
+          '-f', 'lavfi',
+          '-i', `color=c=0x202428:s=${tileW}x${tileH}:r=${fps}:d=${windowDurSec.toFixed(3)}`,
+        );
+      } else {
+        const offsetSec = Math.max(0, (leg.legOffsetInFileMs || 0) / 1000);
+        // Fast-seek before -i: ffmpeg seeks the input demuxer, much
+        // cheaper than the accurate `-ss` after -i (which decodes from
+        // start). Good enough for our presence-window granularity.
+        inputArgs.push('-ss', offsetSec.toFixed(3));
+        inputArgs.push('-t', windowDurSec.toFixed(3));
+        inputArgs.push('-i', leg.file);
+      }
+      filterParts.push(
+        `[${i}:v]setpts=PTS-STARTPTS,` +
+        `scale=${tileW}:${tileH}:force_original_aspect_ratio=decrease,` +
+        `pad=${tileW}:${tileH}:(ow-iw)/2:(oh-ih)/2,` +
+        `fps=${fps},setsar=1[v${i}]`,
+      );
+      videoLabels.push(`[v${i}]`);
+    });
+
+    // Single-tile window: skip xstack, just output the lone tile.
+    if (videoLabels.length === 1) {
+      filterParts.push(`${videoLabels[0]}null[vout]`);
+    } else {
+      const layoutToken = xstackLayoutToken(layout, tileW, tileH);
+      filterParts.push(
+        `${videoLabels.join('')}xstack=inputs=${videoLabels.length}:` +
+        `layout=${layoutToken}:fill=black[vraw]`,
+      );
+      // For the 3-tile centered case, the canvas size is cols*tileW × rows*tileH
+      // but the centered tile pushes the bottom edge to canvasH. Pad explicitly
+      // so all windows have the same canvas (concat requires SPS uniformity).
+      filterParts.push(`[vraw]pad=${canvasW}:${canvasH}:0:0:color=black[vout]`);
+    }
+
+    return [
+      ...preInput,
+      ...inputArgs,
+      '-filter_complex', filterParts.join(';'),
+      '-map', '[vout]',
+      '-an',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22',
+      '-g', '60', '-pix_fmt', 'yuv420p', '-profile:v', 'main',
+      '-max_muxing_queue_size', '1024',
+      '-f', 'mp4',
+      outputFile,
+    ];
+  }
+
+  /**
+   * Build argv for the recording-wide audio mix. Each leg's audio is
+   * delayed by its `startedAtMs` so it lands at the right point in the
+   * timeline, then amix'd. Single pass, no segmentation — keeps AAC
+   * frames intact and avoids click artifacts at window boundaries.
+   *
+   * legs: [{ file, hasAudio, synthetic?, startedAtMs, endedAtMs }]
+   * recordingDurationMs: total timeline length (clamps `-t` and amix dur)
+   */
+  _composeAudioMixArgv({ legs, recordingDurationMs, outputFile }) {
+    if (!Array.isArray(legs) || legs.length === 0) {
+      throw new Error('_composeAudioMixArgv: legs must be non-empty');
+    }
+    const durSec = Math.max(0.1, recordingDurationMs / 1000);
+    const inputArgs = [];
+    const audioLabels = [];
+    const filterParts = [];
+
+    legs.forEach((leg, i) => {
+      if (leg.synthetic === 'audio' || !leg.hasAudio) {
+        inputArgs.push('-f', 'lavfi', '-i', `anullsrc=r=48000:cl=stereo:d=${durSec.toFixed(3)}`);
+      } else {
+        inputArgs.push('-i', leg.file);
+      }
+      const delayMs = Math.max(0, leg.startedAtMs | 0);
+      filterParts.push(
+        `[${i}:a]asetpts=PTS-STARTPTS,adelay=${delayMs}|${delayMs}[a${i}]`,
+      );
+      audioLabels.push(`[a${i}]`);
+    });
+
+    if (audioLabels.length === 1) {
+      filterParts.push(`${audioLabels[0]}dynaudnorm=f=200:g=5[aout]`);
+    } else {
+      filterParts.push(
+        `${audioLabels.join('')}amix=inputs=${audioLabels.length}:` +
+        `duration=longest:dropout_transition=2:normalize=0,` +
+        `dynaudnorm=f=200:g=5[aout]`,
+      );
+    }
+
+    return [
+      '-y',
+      '-fflags', '+genpts+discardcorrupt',
+      '-err_detect', 'ignore_err',
+      '-threads', '2',
+      ...inputArgs,
+      '-filter_complex', filterParts.join(';'),
+      '-map', '[aout]',
+      '-t', durSec.toFixed(3),
+      '-c:a', 'aac', '-b:a', '128k', '-ar', '48000',
+      '-f', 'mp4',
+      outputFile,
+    ];
+  }
+
+  /**
+   * Build argv for the final concat-demuxer + audio mux pass. Video
+   * concatenated with `-c copy` (no re-encode) + audio copied in from
+   * the recording-wide mix. `-map 0:v:0 -map 1:a:0` is explicit so the
+   * concat demuxer never sees the audio stream (which would otherwise
+   * confuse it with empty audio tracks per video window).
+   */
+  _composeConcatMuxArgv({ concatListFile, audioFile, outputFile }) {
+    return [
+      '-y',
+      '-f', 'concat',
+      '-safe', '0',
+      '-i', concatListFile,
+      '-i', audioFile,
+      '-map', '0:v:0',
+      '-map', '1:a:0',
+      '-c:v', 'copy',
+      '-c:a', 'copy',
+      '-movflags', '+faststart',
+      '-shortest',
+      '-f', 'mp4',
+      outputFile,
+    ];
   }
 
   /**
@@ -2569,10 +2845,192 @@ class RecordingManager {
   }
 
   /**
+   * v3 segment-and-concat orchestrator. Builds a plan: a list of window
+   * video-only ffmpeg commands + one audio-mix command + a final
+   * concat-mux command. Returned `prepass(spawnImpl)` runs the
+   * windows-and-audio commands (sequentially — they're CPU-bound, not
+   * I/O-bound, and parallelizing would just thrash the encoder). The
+   * `finalArgv` is the concat-mux argv, which runComposeJob spawns
+   * itself so its existing progress/exit-handling stays uniform.
+   *
+   * Inputs:
+   *   kept     — [{ legId, file, hasVideo, hasAudio, synthetic, durationMs }]
+   *   tracks   — record.tracks[] (carries startedAtMs/endedAtMs per legId)
+   *   recordingDurationMs — total recording duration
+   *   segDir   — where to write window-NNN.mp4 + audio.mp4 + list.txt
+   *   composedTmp — where the final concat-mux should write
+   */
+  _buildWindowedComposePlan({ kept, tracks, recordingDurationMs, segDir, composedTmp, jobId }) {
+    const { computePresenceWindows, layoutFor, projectLegs } = require('./composeLayout');
+
+    // Index kept-legs by legId for fast lookup.
+    const keptById = new Map();
+    for (const k of kept) keptById.set(k.legId, k);
+
+    // Project tracks → leg specs the presence-window walker needs.
+    // Skip tracks whose leg wasn't kept by triage.
+    const legSpecs = projectLegs(tracks, recordingDurationMs)
+      .filter((spec) => keptById.has(spec.legId));
+
+    // Anchor: every leg's startedAtMs must be the offset into THIS
+    // recording. We compute presence windows, then for each window each
+    // active leg's seek offset into its own file is
+    //   max(0, window.startMs - leg.startedAtMs)
+    const windows = computePresenceWindows(legSpecs, recordingDurationMs);
+    if (windows.length === 0) {
+      // No active windows — caller should have caught the empty-kept case.
+      // Defensive: fall back to single-window across the whole recording.
+      windows.push({
+        startMs: 0,
+        endMs: recordingDurationMs,
+        activeLegIds: kept.map((k) => k.legId),
+      });
+    }
+
+    // Cap layout dims at the largest window's tile count so callers know
+    // the canvas size up-front.
+    let maxN = 1;
+    for (const w of windows) maxN = Math.max(maxN, w.activeLegIds.length);
+    const maxLayout = layoutFor(maxN);
+
+    // Scratch paths.
+    const jobScratch = jobId || crypto.randomBytes(4).toString('hex');
+    const audioFile = path.join(segDir, `compose-audio.tmp-${jobScratch}.m4a`);
+    const concatListFile = path.join(segDir, `compose-list.tmp-${jobScratch}.txt`);
+    const windowFiles = [];
+
+    // Build per-window video-only argvs.
+    const windowArgvs = windows.map((win, idx) => {
+      const winFile = path.join(segDir, `compose-win-${String(idx + 1).padStart(3, '0')}.tmp-${jobScratch}.mp4`);
+      windowFiles.push(winFile);
+      // Map each active legId in this window → its kept-leg entry + the
+      // seek offset into the file (max 0).
+      const legsInWindow = win.activeLegIds.map((legId) => {
+        const kk = keptById.get(legId);
+        const spec = legSpecs.find((s) => s.legId === legId);
+        const legOffsetInFileMs = Math.max(0, win.startMs - (spec ? spec.startedAtMs : 0));
+        return {
+          file: kk.file,
+          hasVideo: kk.hasVideo,
+          hasAudio: false, // window passes are video-only
+          synthetic: kk.synthetic === 'video' ? 'video' : null,
+          legOffsetInFileMs,
+        };
+      });
+      return this._composeWindowVideoArgv({
+        legsInWindow,
+        windowDurMs: win.endMs - win.startMs,
+        outputFile: winFile,
+      });
+    });
+
+    // Audio-mix argv spans the whole recording. Every kept leg
+    // contributes its audio (with adelay = its startedAtMs). Synthetic
+    // audio (audio-only legs without hasAudio) becomes anullsrc.
+    const audioLegs = kept.map((k) => {
+      const spec = legSpecs.find((s) => s.legId === k.legId);
+      return {
+        file: k.file,
+        hasAudio: !!k.hasAudio,
+        synthetic: k.synthetic === 'audio' ? 'audio' : null,
+        startedAtMs: spec ? spec.startedAtMs : 0,
+        endedAtMs: spec ? spec.endedAtMs : recordingDurationMs,
+      };
+    });
+    const audioArgv = this._composeAudioMixArgv({
+      legs: audioLegs,
+      recordingDurationMs,
+      outputFile: audioFile,
+    });
+
+    const finalArgv = this._composeConcatMuxArgv({
+      concatListFile,
+      audioFile,
+      outputFile: composedTmp,
+    });
+
+    const cleanup = () => {
+      for (const f of windowFiles) { try { fs.unlinkSync(f); } catch (_) {} }
+      try { fs.unlinkSync(audioFile); } catch (_) {}
+      try { fs.unlinkSync(concatListFile); } catch (_) {}
+    };
+
+    const prepass = async (spawnImpl) => {
+      // 1. Render each window's video-only mp4.
+      for (let i = 0; i < windowArgvs.length; i++) {
+        // eslint-disable-next-line no-await-in-loop
+        await this._spawnFfmpegStep({
+          spawnImpl, argv: windowArgvs[i],
+          stage: `window-${i + 1}`,
+        });
+      }
+      // 2. Render the full-timeline audio mix.
+      await this._spawnFfmpegStep({
+        spawnImpl, argv: audioArgv, stage: 'audio-mix',
+      });
+      // 3. Write concat-demuxer list. `file '<path>'` per window in order.
+      const listBody = windowFiles
+        .map((f) => `file '${f.replace(/'/g, "'\\''")}'`)
+        .join('\n') + '\n';
+      fs.writeFileSync(concatListFile, listBody);
+    };
+
+    return {
+      prepass,
+      cleanup,
+      finalArgv,
+      windowCount: windows.length,
+      maxCols: maxLayout.cols,
+      maxRows: maxLayout.rows,
+    };
+  }
+
+  /**
+   * Spawn an ffmpeg pre-pass step and resolve on exit. On non-zero
+   * exit, throws a typed error with `stage` so runComposeJob can surface
+   * which step failed.
+   */
+  _spawnFfmpegStep({ spawnImpl, argv, stage }) {
+    return new Promise((resolve, reject) => {
+      const proc = spawnImpl('ffmpeg', argv, { stdio: ['ignore', 'ignore', 'pipe'] });
+      let stderrTail = '';
+      if (proc.stderr) {
+        proc.stderr.on('data', (chunk) => {
+          stderrTail += chunk.toString();
+          // Keep only the last ~2KB so a chatty step doesn't blow memory.
+          if (stderrTail.length > 2048) stderrTail = stderrTail.slice(-2048);
+        });
+      }
+      proc.on('error', (err) => {
+        const e = new Error(`${stage} spawn failed: ${err.message}`);
+        e.stage = stage;
+        e.exitCode = -1;
+        e.stderrTail = stderrTail;
+        reject(e);
+      });
+      proc.on('exit', (code, sig) => {
+        if (code === 0) { resolve(); return; }
+        const e = new Error(`${stage} ffmpeg exit=${code} signal=${sig}`);
+        e.stage = stage;
+        e.exitCode = code;
+        e.stderrTail = stderrTail;
+        reject(e);
+      });
+    });
+  }
+
+  /**
    * Run a compose job synchronously in this process. Caller is
    * responsible for holding the semaphore slot AND the Redis lock.
    *
    * candidates: [{ legId, file, participantId?, integrity? }]
+   * tracks (optional): record.tracks[] with v3 startedAtMs/endedAtMs.
+   *   When provided alongside recordingDurationMs, runComposeJob uses
+   *   the segment-and-concat pipeline: presence windows → per-window
+   *   xstack → audio mix → concat-mux. Without them, falls back to the
+   *   static buildRefinedComposeArgv pipeline (everyone-from-t=0 grid).
+   * recordingDurationMs (optional): total recording duration ms.
+   *
    * Returns: { ok, composedSegment?, composeStatus, report, error? }
    */
   async runComposeJob({
@@ -2580,6 +3038,8 @@ class RecordingManager {
     recordingId,
     segDir,
     candidates,
+    tracks = null,
+    recordingDurationMs = null,
     force = false,
     minLegDurationMs = 500,
     jobId,
@@ -2672,13 +3132,79 @@ class RecordingManager {
       }
     }
 
-    // 5. Build argv + spawn.
-    const { argv, cols, rows } = this.buildRefinedComposeArgv(kept, composedTmp);
-    log.info({ arn, recordingId, jobId, nKept: kept.length, cols, rows, repairedLegIds }, 'compose started');
+    // 5. Pick pipeline: windowed (v3 timeline-aware) or static fallback.
+    // Windowed requires `tracks` with startedAtMs/endedAtMs + a
+    // recordingDurationMs. When unavailable, fall back to the static
+    // grid — old recordings without v3 timeline data, or tests that
+    // hand-craft candidate lists, still compose.
+    const canUseWindowed = Array.isArray(tracks)
+      && tracks.length > 0
+      && typeof recordingDurationMs === 'number'
+      && recordingDurationMs > 0
+      && tracks.some((t) => typeof t.startedAtMs === 'number');
+
+    let argv;
+    let cols;
+    let rows;
+    let cleanupFn = () => {};
+
+    if (canUseWindowed) {
+      const built = this._buildWindowedComposePlan({
+        kept, tracks, recordingDurationMs, segDir, composedTmp, jobId,
+      });
+      argv = built.finalArgv;
+      cols = built.maxCols;
+      rows = built.maxRows;
+      log.info({ arn, recordingId, jobId, nKept: kept.length,
+                 nWindows: built.windowCount, maxCols: cols, maxRows: rows,
+                 repairedLegIds }, 'compose started (windowed)');
+      // Pre-pass: render each window's video + the audio mix. The argv
+      // returned is just the final concat-mux step.
+      try {
+        const spawnImpl = spawnFn || spawn;
+        await built.prepass(spawnImpl);
+      } catch (err) {
+        // Pre-pass failures (window-video or audio-mix) are surfaced as
+        // a ComposeFailed at the same exit point as the final mux.
+        if (backedUp) {
+          try { fs.renameSync(composedPrev, composedFinal); } catch (_) {}
+        }
+        const report = {
+          inputs: [
+            ...kept.map((k) => ({ legId: k.legId, kept: true, reason: 'ok' })),
+            ...skipped.map((s) => ({ legId: s.legId, kept: false, reason: s.reason })),
+          ],
+          gridCols: cols, gridRows: rows,
+          ffmpegExitCode: err.exitCode || -1,
+          wallMs: Date.now() - startedAt,
+          outputBytes: 0,
+          outputProbedDurationMs: null,
+          repairedLegIds,
+          windowedFailure: err.stage || 'prepass',
+        };
+        log.warn({ arn, recordingId, jobId, stage: err.stage, msg: err.message }, 'compose windowed pre-pass failed');
+        if (metricsMod) metricsMod.incComposeTotal('failed');
+        try { built.cleanup(); } catch (_) {}
+        const e = new Error(err.message);
+        e.code = 'ComposeFailed';
+        e.report = report;
+        e.stderrTail = err.stderrTail || '';
+        throw e;
+      }
+      cleanupFn = built.cleanup;
+    } else {
+      const built = this.buildRefinedComposeArgv(kept, composedTmp);
+      argv = built.argv;
+      cols = built.cols;
+      rows = built.rows;
+      log.info({ arn, recordingId, jobId, nKept: kept.length, cols, rows, repairedLegIds }, 'compose started');
+    }
 
     const stderrTail = [];
     let progressPct = 0;
-    const expectedMaxMs = Math.max(...kept.map((k) => k.durationMs || 0), 1);
+    const expectedMaxMs = canUseWindowed
+      ? recordingDurationMs
+      : Math.max(...kept.map((k) => k.durationMs || 0), 1);
     const spawnImpl = spawnFn || spawn;
 
     const result = await new Promise((resolve) => {
@@ -2733,6 +3259,7 @@ class RecordingManager {
       if (backedUp) {
         try { fs.renameSync(composedPrev, composedFinal); } catch (_) {}
       }
+      try { cleanupFn(); } catch (_) {}
       const report = {
         inputs: [
           ...kept.map((k) => ({ legId: k.legId, kept: true, reason: 'ok' })),
@@ -2767,6 +3294,8 @@ class RecordingManager {
     if (backedUp) {
       try { fs.unlinkSync(composedPrev); } catch (_) {}
     }
+    // Drop window-segment scratch files (windowed pipeline only).
+    try { cleanupFn(); } catch (_) {}
 
     // 7. Probe duration for degraded detection.
     const outputProbedDurationMs = await this._probeComposedDurationMs(composedFinal);
@@ -2836,7 +3365,7 @@ class RecordingManager {
    * compose runs in this same process (single-pod) under the
    * (arn, recordingId) lock.
    */
-  async enqueueComposeJob({ arn, recordingId, segDir, candidates, force, minLegDurationMs, backend }) {
+  async enqueueComposeJob({ arn, recordingId, segDir, candidates, tracks = null, recordingDurationMs = null, force, minLegDurationMs, backend }) {
     // Dedupe in-flight: caller may want to surface the running jobId
     // instead of starting a new one.
     const existing = await this.getInflightComposeJobId(arn, recordingId);
@@ -2896,7 +3425,8 @@ class RecordingManager {
       try {
         await this._composeJobWrite(jobId, { status: 'running', progressPct: 0 });
         const result = await this.runComposeJob({
-          arn, recordingId, segDir, candidates, force, minLegDurationMs, jobId, backend,
+          arn, recordingId, segDir, candidates, tracks, recordingDurationMs,
+          force, minLegDurationMs, jobId, backend,
         });
         await this._composeJobWrite(jobId, {
           status: result.composeStatus === 'degraded' ? 'ok' : 'ok', // both terminal-ok
