@@ -86,35 +86,11 @@ function makeWhipHandler(deps) {
       const alreadyProxied = req.headers['x-sfu-proxied'] === '1';
       if (channelRouter && typeof channelRouter.claim === 'function' && !alreadyProxied) {
         const arnForClaim = decodeURIComponent(req.params.arn);
-        // v3.1 — claim() with stale-self-lease reclaim. After a Tilt
-        // live-update / pod restart, the Redis lease persists ~30s
-        // while the new process has no in-memory record. First claim()
-        // returns owned:false + ownerNodeId:null because the lease is
-        // held but the entity-registry is empty. A blind retry won't
-        // help (the lease still belongs to "us" until TTL expires).
-        // _reclaimStaleSelfLease compare-and-DELs the lease only when
-        // its `owner` field matches OUR nodeId, then claim() succeeds
-        // on the next pass. Multi-pod safe: a real peer owner has a
-        // different nodeId in the lease value, so releaseIfOwner is a
-        // no-op for them.
-        let claimResult = await channelRouter.claim(arnForClaim);
-        if (claimResult && claimResult.owned === false && !claimResult.ownerNodeId
-            && typeof channelRouter._reclaimStaleSelfLease === 'function') {
-          const reclaimed = await channelRouter._reclaimStaleSelfLease(arnForClaim);
-          if (reclaimed) {
-            // Brief settle for the registry pubsub to propagate, then re-claim.
-            await new Promise((r) => setTimeout(r, 50));
-            claimResult = await channelRouter.claim(arnForClaim);
-          }
-        }
-        // Fallback retries for races we can't directly attribute to
-        // our own previous incarnation (different ownerId in the
-        // lease, or a genuinely-in-flight peer claim).
-        for (let i = 0; i < 3 && claimResult && claimResult.owned === false
-                       && !claimResult.ownerNodeId; i++) {
-          await new Promise((r) => setTimeout(r, 150));
-          claimResult = await channelRouter.claim(arnForClaim);
-        }
+        // claim() internally handles both the "real peer owns it" path
+        // (returns ownerNodeId so we proxy) AND the "our own previous
+        // incarnation's zombie lease" path (releaseIfOwner + retry).
+        // Single-call contract — no caller-side retry needed.
+        const claimResult = await channelRouter.claim(arnForClaim);
         if (claimResult && claimResult.owned === false) {
           const ownerNodeId = claimResult.ownerNodeId || null;
           req.log.info(

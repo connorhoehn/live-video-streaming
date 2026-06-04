@@ -175,8 +175,37 @@ class ChannelRouter {
         return { owned: false, ownerNodeId: await this.getOwnerNodeId(arn) };
       }
       if (!leaseAcquired) {
-        // Lease contention — read who currently owns it via the entity registry.
-        return { owned: false, ownerNodeId: await this.getOwnerNodeId(arn) };
+        // Lease contention — either a peer holds it, or our own previous
+        // incarnation died with the lease still in Redis (Tilt live-update
+        // / SIGKILL). Distinguish by peeking at the current owner:
+        //   - non-null ownerNodeId → real peer; back off, let WHIP proxy
+        //   - null ownerNodeId → lease held but registry empty → our own
+        //     zombie; releaseIfOwner is a compare-and-DEL that only
+        //     succeeds when the stored owner matches our nodeId+arn, so
+        //     it's a no-op for any other pod and safe to call.
+        const ownerNodeId = await this.getOwnerNodeId(arn);
+        if (ownerNodeId) {
+          return { owned: false, ownerNodeId };
+        }
+        try {
+          await this._leaseStore.releaseIfOwner(arn, `${this.nodeId}:${arn}`);
+          this.logger.info({ arn }, 'reclaimed stale self-owned lease (previous incarnation)');
+        } catch (err) {
+          this.logger.warn({ arn, err: err.message }, 'stale-lease reclaim failed');
+          return { owned: false, ownerNodeId: null };
+        }
+        // Retry lease acquisition once; lock.start() rebuilds against the
+        // now-cleared key.
+        try {
+          leaseAcquired = await lock.start();
+        } catch (err) {
+          this.logger.warn({ arn, err: err.message }, 'lease start retry failed after self-reclaim');
+          return { owned: false, ownerNodeId: null };
+        }
+        if (!leaseAcquired) {
+          // Lost a race to a peer that grabbed the freed lease in the gap.
+          return { owned: false, ownerNodeId: await this.getOwnerNodeId(arn) };
+        }
       }
     }
 
@@ -235,36 +264,6 @@ class ChannelRouter {
    * @param {string} arn
    * @returns {Promise<void>}
    */
-  /**
-   * v3.1 — reclaim a channel whose Redis lease lingers from a previous
-   * incarnation of THIS pod. After a Tilt live-update / SIGKILL crash,
-   * the lease persists ~30s while the new process has no in-memory
-   * record. claim() returns owned:false + ownerNodeId:null because the
-   * lease is held but the entity-registry is empty. The lease's
-   * `owner` field encodes `${nodeId}:${arn}` — when that nodeId
-   * matches ours, the lease is unambiguously OUR own zombie and safe
-   * to force-release. Returns true if a stale lease was reclaimed.
-   *
-   * Multi-pod safety: a real peer with a DIFFERENT nodeId would have
-   * a non-matching owner string, so releaseIfOwner's compare-and-del
-   * is a no-op for them.
-   */
-  async _reclaimStaleSelfLease(arn) {
-    if (!this._leaseStore) return false;
-    const ownerId = `${this.nodeId}:${arn}`;
-    try {
-      // releaseIfOwner is the compare-and-DEL Lua: it only removes the
-      // key when the stored `owner` matches our nodeId+arn. Safe to
-      // run unconditionally.
-      await this._leaseStore.releaseIfOwner(arn, ownerId);
-      this.logger.info({ arn, ownerId }, 'reclaimed stale self-owned lease (previous incarnation)');
-      return true;
-    } catch (err) {
-      this.logger.warn({ arn, err: err.message }, 'stale-lease reclaim failed');
-      return false;
-    }
-  }
-
   async release(arn) {
     const resourceId = this._resourceId(arn);
     const entry = this._claims.get(arn);
