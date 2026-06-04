@@ -9,7 +9,7 @@ import {
 import { api } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { useUI } from '../../components/UIProvider';
-import { useStudioPublisher } from '../../hooks/useStudioPublisher';
+import { useStudioPublisher, type PublisherState } from '../../hooks/useStudioPublisher';
 import { useChannelParticipants } from '../../hooks/useChannelParticipants';
 import { RemoteVideo, RemoteConnectingTile } from './RemoteVideo';
 import { HangoutPreJoin } from './HangoutPreJoin';
@@ -340,6 +340,7 @@ export function HangoutRoom() {
         {phase === 'joining' && (
           <JoiningOverlay
             channelName={channelName || 'the room'}
+            iceState={state.iceState}
             onRetry={() => { void (async () => {
               try { await stop({ silent: true }); } catch { /* */ }
               try { await captureAndStart(); } catch { /* */ }
@@ -681,17 +682,22 @@ function CamOffIcon() {
 /**
  * v3.1 — joining overlay with a 10s patience window. First phase:
  * normal spinner + "Joining…". After SLOW_THRESHOLD_MS the copy
- * shifts to "Taking longer than usual" with Retry / Leave actions so
- * the user is never trapped on a hung WHIP. Resets if phase exits
- * 'joining' (component unmounts) so a re-mount starts the clock
- * fresh.
+ * shifts to a more diagnostic explanation, biased toward the most
+ * common failure mode (mediasoup DTLS stalling on the kubectl-port-
+ * forward TCP fallback). Always offers Retry / Leave so the user
+ * is never trapped on a hung WHIP. The publisher's iceState gives
+ * us a hint: 'checking' = stuck waiting for first STUN response
+ * (network/firewall); 'connected' but no `phase=joined` = WHIP/
+ * DTLS path stuck; 'failed' = hard ICE failure.
  */
 function JoiningOverlay({
   channelName,
+  iceState,
   onRetry,
   onLeave,
 }: {
   channelName: string;
+  iceState: PublisherState['iceState'];
   onRetry: () => void;
   onLeave: () => void;
 }) {
@@ -702,21 +708,46 @@ function JoiningOverlay({
     return () => window.clearTimeout(t);
   }, []);
 
+  const diagnostic = useMemo(() => {
+    if (!slow) {
+      return { title: `Joining ${channelName}…`, body: 'Connecting your camera and microphone to the SFU.' };
+    }
+    if (iceState === 'failed') {
+      return {
+        title: "Couldn't reach the SFU",
+        body: "ICE failed — your browser couldn't open a media connection. This is usually a firewall, VPN, or browser-extension blocking WebRTC. Retry, or leave and try a different network.",
+      };
+    }
+    if (iceState === 'checking' || iceState === 'new') {
+      return {
+        title: 'Stuck on connectivity check',
+        body: "Your browser sent ICE candidates but the SFU isn't responding. In local dev this is almost always a kubectl-port-forward limitation — UDP isn't proxied and TCP fallback can stall. Retry, or switch the SFU to hostNetwork in k8s/overlays/local.",
+      };
+    }
+    if (iceState === 'disconnected') {
+      return {
+        title: 'Connection dropped',
+        body: 'ICE went disconnected. Network blip or backgrounded tab. Retry sends a fresh WHIP.',
+      };
+    }
+    return {
+      title: 'Taking longer than usual…',
+      body: 'The SFU accepted your WHIP but DTLS isn\'t completing. Most common cause in local dev: ICE-TCP through kubectl port-forward stalls with 2+ concurrent publishers. Retry, or leave and rejoin from the lobby.',
+    };
+  }, [slow, iceState, channelName]);
+
   return (
     <div className="absolute inset-0 grid place-items-center bg-black/55 backdrop-blur-sm z-20">
-      <div className="flex flex-col items-center gap-4 p-6 rounded-2xl bg-[var(--panel)] border border-[var(--border)] max-w-sm">
+      <div className="flex flex-col items-center gap-4 p-6 rounded-2xl bg-[var(--panel)] border border-[var(--border)] max-w-md">
         <svg width="36" height="36" viewBox="0 0 24 24" className="animate-spin text-[var(--accent)]" aria-hidden>
           <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeWidth="2" strokeOpacity="0.25" />
           <path d="M21 12a9 9 0 0 0-9-9" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
         </svg>
-        <div className="text-base font-semibold">
-          {slow ? 'Taking longer than usual…' : `Joining ${channelName}…`}
-        </div>
-        <p className="text-xs text-[var(--fg-muted)] text-center">
-          {slow
-            ? 'The SFU is slow to respond. Retry to send a fresh WHIP, or leave and rejoin from the lobby.'
-            : 'Connecting your camera and microphone to the SFU.'}
-        </p>
+        <div className="text-base font-semibold text-center">{diagnostic.title}</div>
+        <p className="text-xs text-[var(--fg-muted)] text-center">{diagnostic.body}</p>
+        {slow && iceState && (
+          <p className="text-[10px] text-[var(--fg-muted)] font-mono">iceState: {iceState}</p>
+        )}
         {slow && (
           <div className="mt-2 flex gap-2">
             <Button variant="ghost" size="sm" onClick={onLeave}>Leave</Button>

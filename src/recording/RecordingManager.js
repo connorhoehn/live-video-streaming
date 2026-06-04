@@ -1449,6 +1449,38 @@ class RecordingManager {
     }
     try { clusterMetrics.incRecordingFinalizeIntegrity(integrity); } catch (_) {}
 
+    // v3.1 — prune zero-track recordings. After Audit 3's first-RTP
+    // gate, dead publishers never get a `tracks[]` entry; if EVERY
+    // admitted leg was reaped, the recording has nothing playable and
+    // shouldn't clutter the dashboard with an unrecoverable empty card.
+    // Most common cause in local dev: kubectl-port-forward ICE-TCP
+    // can't complete DTLS reliably with 2+ concurrent peers, so the
+    // publisher's transport stays dtlsState='new', no RTP flows, all
+    // legs reap at the 8s first-RTP window. Skip persist + delete the
+    // segDir so the recording list reflects what's actually playable.
+    const hasZeroTracks = !Array.isArray(record.tracks) || record.tracks.length === 0;
+    if (hasZeroTracks) {
+      log.warn({ arn, recordingId: record.recordingId, segDir: s.segDir,
+                 durationMs: record.durationMs },
+               'recording finalize — zero playable tracks; pruning (likely all publishers failed first-RTP gate)');
+      try { fs.rmSync(s.segDir, { recursive: true, force: true }); } catch (_) {}
+      // Still emit completion telemetry so dashboards see the attempt
+      // and operators can correlate with the dead-producer counter.
+      try {
+        metrics.recordRecordingCompleted(record.destination, 'empty');
+      } catch (_) {}
+      // Emit a state-change so any FE listening for the recording
+      // doesn't sit waiting indefinitely for a card that'll never arrive.
+      this._emitStateChange(arn, {
+        isRecording: false,
+        recordingId: record.recordingId,
+        startedAt: record.startedAt,
+        pruned: true,
+        reason: 'no-tracks',
+      });
+      return null;
+    }
+
     await this._persistRecord(arn, record);
 
     // v3: kick off the windowed compose pipeline in the background. The
