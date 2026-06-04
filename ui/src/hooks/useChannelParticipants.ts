@@ -55,6 +55,15 @@ export function useChannelParticipants(
   // the subscription map.
   const subsRef = useRef<Map<string, ParticipantSubscription>>(new Map());
 
+  // Monotonic poll-tick counter. Every poll captures the value at its
+  // start; before writing state, it checks the current value matches.
+  // Stops a slow tick (blocked on N WHEP handshakes that each take
+  // seconds to time out) from overwriting a faster subsequent tick
+  // that already saw the producer list go empty — the user-facing bug
+  // was: close 5 publishers, open a fresh tab, see 5 stuck "Connecting"
+  // tiles for ~25s because old polls still resolved with stale presentIds.
+  const tickIdRef = useRef(0);
+
   useEffect(() => {
     if (!arn) {
       // Tear down all on arn clear.
@@ -109,6 +118,15 @@ export function useChannelParticipants(
 
     async function poll() {
       if (cancelled) return;
+      // Stamp THIS tick. Any setParticipants below first checks the
+      // ref is still ours — late-resolving slow polls become no-ops
+      // so they can't overwrite a faster newer tick's empty-list result.
+      const myTickId = ++tickIdRef.current;
+      const safeSetParticipants = (next: RemoteParticipant[]) => {
+        if (cancelled) return;
+        if (tickIdRef.current !== myTickId) return; // a newer tick already wrote
+        setParticipants(next);
+      };
       let producers;
       try {
         const r = await api.listChannelProducers(arn);
@@ -152,7 +170,7 @@ export function useChannelParticipants(
       };
       // Emit before we await any WHEP — so a fresh participant shows
       // up in the grid as "connecting" within the current tick.
-      if (!cancelled) setParticipants(connectingSnapshot());
+      safeSetParticipants(connectingSnapshot());
 
       // Add new participants.
       for (const id of presentIds) {
@@ -164,7 +182,7 @@ export function useChannelParticipants(
           subsRef.current.set(id, sub);
           // Re-emit so the tile flips from connecting → live as each
           // WHEP completes, instead of waiting for the whole batch.
-          if (!cancelled) setParticipants(connectingSnapshot());
+          safeSetParticipants(connectingSnapshot());
         }
       }
 
@@ -178,7 +196,7 @@ export function useChannelParticipants(
       // Final snapshot of the tick — building from scratch is cheap
       // (N≤16) and keeps the rendered list strictly in sync with the
       // live subs map.
-      if (!cancelled) setParticipants(connectingSnapshot());
+      safeSetParticipants(connectingSnapshot());
     }
 
     void poll();
