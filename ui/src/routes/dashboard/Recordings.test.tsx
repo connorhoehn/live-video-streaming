@@ -44,6 +44,9 @@ vi.mock('@connorhoehn/ui-components/shared', () => ({
   Button: ({ children, onClick, disabled, title }: { children: ReactNode; onClick?: () => void; disabled?: boolean; title?: string }) => (
     <button onClick={onClick} disabled={disabled} title={title}>{children}</button>
   ),
+  Chip: ({ children, title, icon }: { children: ReactNode; title?: string; icon?: ReactNode; [k: string]: unknown }) => (
+    <span title={title}>{icon}{children}</span>
+  ),
 }));
 
 import { Recordings, type RecordingWithChannel } from './Recordings';

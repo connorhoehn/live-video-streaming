@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Button } from '@connorhoehn/ui-components/shared';
+import { Button, Chip } from '@connorhoehn/ui-components/shared';
 import {
   RecordingRow,
   VideoPlayerModal,
@@ -351,81 +351,75 @@ function CardBadge({ variant, count, progressPct }: BadgeProps) {
       ? `Composing… ${progressPct}%`
       : 'Composing…';
     return (
-      <span
-        data-testid="card-badge"
-        data-variant="composing"
-        className={cn(
-          'absolute top-1 right-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded',
-          'text-[10px] font-medium',
-          'bg-[var(--color-surface)]/85 text-[var(--color-text-primary)]',
-          'border border-[var(--color-state-info,_#3b82f6)]/70',
-        )}
-        title="Background compose in progress"
-      >
-        <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden className="animate-spin">
-          <circle cx="5" cy="5" r="3.5" fill="none" stroke="currentColor" strokeWidth="1.25" strokeDasharray="5 4" />
-        </svg>
-        {label}
+      <span data-testid="card-badge" data-variant="composing" className="inline-block">
+        <Chip
+          tone="info"
+          size="xs"
+          title="Background compose in progress"
+          icon={
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden className="animate-spin">
+              <circle cx="5" cy="5" r="3.5" fill="none" stroke="currentColor" strokeWidth="1.25" strokeDasharray="5 4" />
+            </svg>
+          }
+        >
+          {label}
+        </Chip>
       </span>
     );
   }
   if (variant === 'grid') {
     return (
-      <span
-        data-testid="card-badge"
-        data-variant="grid"
-        className={cn(
-          'absolute top-1 right-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded',
-          'text-[10px] font-medium',
-          'bg-[var(--color-surface)]/85 text-[var(--color-text-primary)] border border-[var(--color-border)]',
-        )}
-        title="Grid composite available"
-      >
-        <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden>
-          <rect x="0.5" y="0.5" width="4" height="4" fill="currentColor" />
-          <rect x="5.5" y="0.5" width="4" height="4" fill="currentColor" />
-          <rect x="0.5" y="5.5" width="4" height="4" fill="currentColor" />
-          <rect x="5.5" y="5.5" width="4" height="4" fill="currentColor" />
-        </svg>
-        Grid
+      <span data-testid="card-badge" data-variant="grid" className="inline-block">
+        <Chip
+          tone="neutral"
+          size="xs"
+          title="Grid composite available"
+          icon={
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden>
+              <rect x="0.5" y="0.5" width="4" height="4" fill="currentColor" />
+              <rect x="5.5" y="0.5" width="4" height="4" fill="currentColor" />
+              <rect x="0.5" y="5.5" width="4" height="4" fill="currentColor" />
+              <rect x="5.5" y="5.5" width="4" height="4" fill="currentColor" />
+            </svg>
+          }
+        >
+          Grid
+        </Chip>
       </span>
     );
   }
   if (variant === 'speakers') {
     return (
-      <span
-        data-testid="card-badge"
-        data-variant="speakers"
-        className={cn(
-          'absolute top-1 right-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded',
-          'text-[10px] font-medium',
-          'bg-[var(--color-surface)]/85 text-[var(--color-text-primary)] border border-[var(--color-border)]',
-        )}
-        title={count != null ? `${count} speaker legs` : 'Per-speaker legs only'}
-      >
-        <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
-          <path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm0 2c-3.3 0-8 1.6-8 5v1h16v-1c0-3.4-4.7-5-8-5z" />
-        </svg>
-        Speakers{typeof count === 'number' ? ` (${count})` : ''}
+      <span data-testid="card-badge" data-variant="speakers" className="inline-block">
+        <Chip
+          tone="neutral"
+          size="xs"
+          title={count != null ? `${count} speaker legs` : 'Per-speaker legs only'}
+          icon={
+            <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+              <path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm0 2c-3.3 0-8 1.6-8 5v1h16v-1c0-3.4-4.7-5-8-5z" />
+            </svg>
+          }
+        >
+          Speakers{typeof count === 'number' ? ` (${count})` : ''}
+        </Chip>
       </span>
     );
   }
   return (
-    <span
-      data-testid="card-badge"
-      data-variant="needs-compose"
-      className={cn(
-        'absolute top-1 right-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded',
-        'text-[10px] font-medium',
-        'bg-[var(--color-surface)]/85 text-[var(--color-text-primary)]',
-        'border border-dashed border-[var(--color-state-warning,_#facc15)]',
-      )}
-      title="Compose required to view as a grid"
-    >
-      <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden>
-        <circle cx="5" cy="5" r="4" fill="none" stroke="currentColor" strokeWidth="1" strokeDasharray="2 1.5" />
-      </svg>
-      Compose required
+    <span data-testid="card-badge" data-variant="needs-compose" className="inline-block">
+      <Chip
+        tone="warning"
+        size="xs"
+        title="Compose required to view as a grid"
+        icon={
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden>
+            <circle cx="5" cy="5" r="4" fill="none" stroke="currentColor" strokeWidth="1" strokeDasharray="2 1.5" />
+          </svg>
+        }
+      >
+        Compose required
+      </Chip>
     </span>
   );
 }

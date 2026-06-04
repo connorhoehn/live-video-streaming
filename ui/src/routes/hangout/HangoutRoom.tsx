@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
-import { Button } from '@connorhoehn/ui-components/shared';
+import { Button, Chip, type ChipTone } from '@connorhoehn/ui-components/shared';
 import {
   HangoutLayout,
   type HangoutLayoutParticipant,
@@ -448,34 +448,28 @@ function RoomHeader({
 
 function RecordingPill({ active }: { active: boolean }) {
   return (
-    <span
+    <Chip
+      tone={active ? 'danger' : 'neutral'}
+      size="xs"
+      uppercase
+      dot={active ? 'pulse' : 'static'}
       title={active
         ? 'Recording — saved to /recordings when the call ends'
         : 'Recording armed — will start when someone joins'}
-      className={cn(
-        'inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide',
-        active
-          ? 'bg-red-500/15 text-red-300'
-          : 'bg-[var(--panel-2)] text-[var(--fg-muted)]',
-      )}
     >
-      <span className={cn(
-        'h-1.5 w-1.5 rounded-full',
-        active ? 'bg-red-400 animate-pulse' : 'bg-[var(--fg-muted)]',
-      )} />
       Rec
-    </span>
+    </Chip>
   );
 }
 
 function PhaseChip({ phase }: { phase: HangoutPhase }) {
-  const styles: Record<HangoutPhase, string> = {
-    idle:         'bg-[var(--panel-2)] text-[var(--fg-muted)]',
-    joining:      'bg-amber-500/15 text-amber-400',
-    joined:       'bg-emerald-500/15 text-emerald-400',
-    reconnecting: 'bg-amber-500/15 text-amber-400 animate-pulse',
-    ended:        'bg-[var(--panel-2)] text-[var(--fg-muted)]',
-    failed:       'bg-red-500/15 text-red-400',
+  const tones: Record<HangoutPhase, ChipTone> = {
+    idle:         'neutral',
+    joining:      'warning',
+    joined:       'success',
+    reconnecting: 'warning',
+    ended:        'neutral',
+    failed:       'danger',
   };
   const labels: Record<HangoutPhase, string> = {
     idle:         'Idle',
@@ -486,20 +480,13 @@ function PhaseChip({ phase }: { phase: HangoutPhase }) {
     failed:       'Failed',
   };
   return (
-    <span className={cn(
-      'inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium',
-      styles[phase],
-    )}>
-      <span className={cn(
-        'h-1.5 w-1.5 rounded-full',
-        phase === 'joined' && 'bg-emerald-400',
-        phase === 'joining' && 'bg-amber-400',
-        phase === 'reconnecting' && 'bg-amber-400 animate-pulse',
-        phase === 'failed' && 'bg-red-400',
-        (phase === 'idle' || phase === 'ended') && 'bg-[var(--fg-muted)]',
-      )} />
+    <Chip
+      tone={tones[phase]}
+      size="sm"
+      dot={phase === 'reconnecting' ? 'pulse' : 'static'}
+    >
       {labels[phase]}
-    </span>
+    </Chip>
   );
 }
 

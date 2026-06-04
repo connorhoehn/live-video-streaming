@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router';
-import { Button } from '@connorhoehn/ui-components/shared';
+import { Button, Chip, type ChipTone } from '@connorhoehn/ui-components/shared';
 import { cn } from '../../lib/cn';
 import { api, type Channel } from '../../lib/api';
 import { getKey, deleteKey, saveKey } from '../../lib/storage';
@@ -231,11 +231,19 @@ export function Channels({ channels, search, onSearch }: Props) {
 }
 
 function StatusBadge({ status, count }: { status: 'live' | 'idle' | 'pending' | 'error'; count: number | null }) {
-  const dot = 'inline-block w-2 h-2 rounded-full shrink-0';
-  if (status === 'live')    return <><span className={`${dot} bg-[var(--green)] shadow-[0_0_8px_var(--green)] animate-[pulse_1.6s_ease-in-out_infinite]`} />live{count != null ? <span className="text-[var(--muted)] text-xs"> ({count})</span> : null}</>;
-  if (status === 'error')   return <><span className={`${dot} bg-[var(--red)] shadow-[0_0_8px_var(--red)]`} />error</>;
-  if (status === 'pending') return <><span className={`${dot} bg-[var(--yellow)] animate-[pulseY_1.4s_ease-in-out_infinite]`} /><span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /> pending</>;
-  return <><span className={`${dot} bg-[#4a5260]`} />idle</>;
+  const tone: ChipTone =
+    status === 'live'    ? 'success' :
+    status === 'error'   ? 'danger'  :
+    status === 'pending' ? 'warning' :
+                           'neutral';
+  const label =
+    status === 'live' && count != null ? `live (${count})` :
+    status;
+  return (
+    <Chip tone={tone} size="sm" dot={status === 'live' || status === 'pending' ? 'pulse' : 'static'}>
+      {label}
+    </Chip>
+  );
 }
 
 function ThumbCell({ arn, ts }: { arn: string; ts: number }) {
