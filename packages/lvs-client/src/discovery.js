@@ -192,7 +192,6 @@ export class StageDiscovery extends TypedEmitter {
               isPiped: false,
               ...(p.state ? { state: p.state } : {}),
               ...(p.dtlsState ? { dtlsState: p.dtlsState } : {}),
-              fromSnapshot: true,
             });
           }
         }

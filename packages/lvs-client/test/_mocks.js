@@ -171,12 +171,11 @@ export class FakeWebSocket {
     this.sent.push(data);
     // v3.1 — auto-deliver `subscribed` ack in response to
     // `subscribe-channel` to match the real server contract.
-    // StageDiscovery.connect() now resolves on this ack (not onopen);
+    // StageDiscovery.connect() resolves on this ack (not onopen);
     // without it, tests that drive subscribe→event flows hang.
-    // Test overrides can suppress this with `FakeWebSocket.autoSubscribed = false`.
     try {
       const msg = typeof data === 'string' ? JSON.parse(data) : null;
-      if (msg && msg.type === 'subscribe-channel' && FakeWebSocket.autoSubscribed !== false) {
+      if (msg && msg.type === 'subscribe-channel') {
         queueMicrotask(() => this._deliver({
           type: 'subscribed',
           channelArn: msg.channelArn,

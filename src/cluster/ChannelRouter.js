@@ -31,24 +31,15 @@ const http = require('http');
  * can format URLs without an extra HTTP probe — `resolveRoute(arn)` reads
  * them straight off the membership table.
  *
- * Events (EventEmitter):
- *   - 'ownership.gained'   — `(arn)`  — we just became owner
- *   - 'ownership.lost'     — `(arn)`  — we lost the lease (Redis hiccup, etc.)
- *   - 'ownership.changed'  — `(arn, { prevOwnerNodeId, newOwnerNodeId })`
- *                            — entity registry observed a transfer between
- *                              peers (rebalance, failover, …)
- *
  * Lease lifecycle parallels SingletonManager: a `claim()` call attempts
- * `LeasedKVLock.start()`; on success we record the lock in the per-ARN map
- * and emit `'ownership.gained'`. On `onLeaseLost` we tear down the
- * router-side claim and emit `'ownership.lost'`. `release(arn)` and
- * `releaseAll()` invert the bring-up symmetrically.
+ * `LeasedKVLock.start()`; on success we record the lock in the per-ARN
+ * map. On `onLeaseLost` we tear down the router-side claim.
+ * `release(arn)` and `releaseAll()` invert the bring-up symmetrically.
  *
  * @see src/cluster/singletons.js for the matching SingletonManager pattern.
  * @see src/cluster/RedisLeaseStore.js for the LeaseStore implementation.
  */
 
-const { EventEmitter } = require('events');
 const { LeasedKVLock } = require('distributed-core/cluster/locks');
 const RedisLeaseStore = require('./RedisLeaseStore');
 
@@ -89,7 +80,7 @@ const LEASE_KEY_PREFIX = 'lvs:lock:channel-owner:';
  * @property {string} etag
  */
 
-class ChannelRouter extends EventEmitter {
+class ChannelRouter {
   /**
    * @param {object} deps
    * @param {object} deps.cluster          - dcore Cluster facade
@@ -113,7 +104,6 @@ class ChannelRouter extends EventEmitter {
    *                                         with `subsystem: 'channel-router'`.
    */
   constructor(deps = {}) {
-    super();
     if (!deps.cluster) throw new Error('ChannelRouter requires a cluster');
     if (!deps.nodeId) throw new Error('ChannelRouter requires a nodeId');
 
@@ -144,17 +134,6 @@ class ChannelRouter extends EventEmitter {
      */
     this._claims = new Map();
 
-    // Wire entity-registry observers so we can emit 'ownership.changed' when
-    // a remote pod's claim flips through. ResourceRouter emits these for
-    // both local and remote transitions; we filter on the 'channels:' prefix.
-    if (this.router && typeof this.router.on === 'function') {
-      this._onClaimed = (handle) => this._handleClaimedEvent(handle);
-      this._onTransferred = (handle, prev) => this._handleTransferredEvent(handle, prev);
-      this._onReleased = (handle) => this._handleReleasedEvent(handle);
-      this.router.on('resource:claimed', this._onClaimed);
-      this.router.on('resource:transferred', this._onTransferred);
-      this.router.on('resource:released', this._onReleased);
-    }
   }
 
   // ── public API ──────────────────────────────────────────────────────────
@@ -229,7 +208,6 @@ class ChannelRouter extends EventEmitter {
       leaseExpiresAt: now + this.ttlMs,
     });
     this.logger.info({ arn, version: handle.version }, 'ownership gained');
-    this.emit('ownership.gained', arn);
     return { owned: true, ownerNodeId: this.nodeId };
   }
 
@@ -655,48 +633,6 @@ class ChannelRouter extends EventEmitter {
     if (this.router && this.router.isLocal(resourceId)) {
       Promise.resolve(this.router.release(resourceId))
         .catch((err) => this.logger.warn({ arn, err: err.message }, 'post-leaseLost release failed'));
-    }
-    this.emit('ownership.lost', arn);
-  }
-
-  _handleClaimedEvent(handle) {
-    const rid = handle && (handle.resourceId || handle.entityId);
-    if (!rid || !rid.startsWith(RESOURCE_PREFIX)) return;
-    // Only emit 'ownership.changed' when a REMOTE pod claimed — local
-    // claim() callers get a synchronous 'ownership.gained' from claim().
-    if (handle.ownerNodeId && handle.ownerNodeId !== this.nodeId) {
-      const arn = this._arnFromResourceId(rid);
-      this.emit('ownership.changed', arn, {
-        prevOwnerNodeId: null,
-        newOwnerNodeId: handle.ownerNodeId,
-      });
-    }
-  }
-
-  _handleTransferredEvent(handle, prev) {
-    const rid = handle && (handle.resourceId || handle.entityId);
-    if (!rid || !rid.startsWith(RESOURCE_PREFIX)) return;
-    const arn = this._arnFromResourceId(rid);
-    const prevOwnerNodeId = (prev && (prev.ownerNodeId || prev.previousOwnerNodeId)) || null;
-    this.emit('ownership.changed', arn, {
-      prevOwnerNodeId,
-      newOwnerNodeId: handle.ownerNodeId || null,
-    });
-  }
-
-  _handleReleasedEvent(handle) {
-    const rid = handle && (handle.resourceId || handle.entityId);
-    if (!rid || !rid.startsWith(RESOURCE_PREFIX)) return;
-    // If a REMOTE release fires for an ARN we still think we own, ignore —
-    // the entity registry observed someone else releasing. If LOCAL release
-    // fires for an ARN we hold, emit 'ownership.lost' as a defensive signal
-    // (claim()/release() flows handle this synchronously, this catches
-    // out-of-band registry rollbacks).
-    if (handle.ownerNodeId !== this.nodeId) return;
-    const arn = this._arnFromResourceId(rid);
-    if (this._claims.has(arn)) {
-      this._claims.delete(arn);
-      this.emit('ownership.lost', arn);
     }
   }
 

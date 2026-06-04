@@ -9,7 +9,7 @@
  *   3. release → re-claim succeeds (round-trip through the lease layer).
  *   4. etag flips when ownership changes (version bump + ownerNodeId change).
  *   5. Topology view returns per-pod ownedChannel counts + tag-derived URLs.
- *   6. Event emission — 'ownership.gained' on local claim, 'ownership.lost'
+ *   6. (removed v3.1 — ownership event emitters had zero production listeners)
  *      on lease loss.
  *
  * The dcore Cluster facade is mocked with the minimum surface ChannelRouter
@@ -190,13 +190,6 @@ describe('ChannelRouter', () => {
       assert.equal(owner, 'sfu1');
     });
 
-    it('emits ownership.gained on local claim', async () => {
-      let gained = null;
-      cr.on('ownership.gained', (arn) => { gained = arn; });
-      await cr.claim('arn:test:event');
-      assert.equal(gained, 'arn:test:event');
-    });
-
     it('is idempotent for already-owned channels', async () => {
       await cr.claim('arn:test:bar');
       const second = await cr.claim('arn:test:bar');
@@ -338,42 +331,12 @@ describe('ChannelRouter', () => {
     });
   });
 
-  describe('ownership events', () => {
-    it('emits ownership.changed when a peer claims (resource:claimed event)', () => {
-      let observed = null;
-      cr.on('ownership.changed', (arn, payload) => { observed = { arn, payload }; });
-      // Synthesize the registry event ChannelRouter listens for.
-      cluster.router.emit('resource:claimed', {
-        resourceId: 'channels:arn:remote',
-        ownerNodeId: 'sfu2',
-        version: 1,
-        claimedAt: Date.now(),
-        metadata: {},
-      });
-      assert.ok(observed);
-      assert.equal(observed.arn, 'arn:remote');
-      assert.equal(observed.payload.newOwnerNodeId, 'sfu2');
-    });
-
-    it('emits ownership.changed on resource:transferred', async () => {
-      await cr.claim('arn:trans');
-      let observed = null;
-      cr.on('ownership.changed', (arn, payload) => { observed = { arn, payload }; });
-      cluster.router._setOwner('channels:arn:trans', 'sfu2');
-      assert.ok(observed);
-      assert.equal(observed.arn, 'arn:trans');
-      assert.equal(observed.payload.newOwnerNodeId, 'sfu2');
-      assert.equal(observed.payload.prevOwnerNodeId, 'sfu1');
-    });
-
-    it('emits ownership.lost when the lease times out', async () => {
+  describe('lease-lost teardown', () => {
+    it('releases the entity-registry claim when the lease times out', async () => {
       await cr.claim('arn:dying');
-      let lost = null;
-      cr.on('ownership.lost', (arn) => { lost = arn; });
       // Trigger the LeasedKVLock onLeaseLost callback directly via the
       // internal entry — the lock fires it after a renewal failure.
       cr._handleLeaseLost('arn:dying');
-      assert.equal(lost, 'arn:dying');
       // Entity-registry release should be fired (asynchronously) — wait a tick.
       await new Promise((r) => setImmediate(r));
       const owner = await cr.getOwnerNodeId('arn:dying');

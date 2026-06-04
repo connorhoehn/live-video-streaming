@@ -612,15 +612,14 @@ module.exports = (deps) => {
   // RATE_LIMIT_PROFILE env var picks the profile; production is the
   // default. Per-channel overrides via `channel.rateLimitProfile` are
   // a planned follow-up.
-  const whipColdLimit = createRouteLimiter(deps, 'whip.cold');
-  const whipWarmLimit = createRouteLimiter(deps, 'whip.warm');
-  const whepCreateLimit = createRouteLimiter(deps, 'whep.create');
-  // Legacy-shaped aliases for back-compat with other mount sites that
-  // still reference `whipRateLimit` / `whepRateLimit` as a single
-  // chain. Composed as a tuple of (cold, warm) so the runtime semantics
-  // are equivalent to the production profile's split gating.
-  const whipRateLimit = [whipColdLimit, whipWarmLimit];
-  const whepRateLimit = whepCreateLimit;
+  // WHIP gets BOTH cold + warm gates as a middleware tuple: cold's
+  // keyStrategy returns null for authenticated requests (skip), so
+  // each request hits exactly one gate. WHEP uses one warm-style gate.
+  const whipRateLimit = [
+    createRouteLimiter(deps, 'whip.cold'),
+    createRouteLimiter(deps, 'whip.warm'),
+  ];
+  const whepRateLimit = createRouteLimiter(deps, 'whep.create');
 
   // Phase 3: redirect ARN-scoped requests to the owning pod if different.
   // Applies ONLY to routes that reach live producer/recording/thumbnail state;
@@ -739,7 +738,6 @@ module.exports = (deps) => {
       const entry = transportManager.transports.get(transportId);
       if (!entry) return res.status(404).type('text/plain').send('transport not found');
       const { participantId } = entry;
-      const room = roomManager.getRoom(arn);
       if (participantId) {
         const room = roomManager.getRoom(arn);
         if (room) {
