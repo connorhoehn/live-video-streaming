@@ -1,6 +1,40 @@
 import { useEffect, useRef, useState } from 'react';
 import { cn } from '../../lib/cn';
 
+/**
+ * Tile rendered for a peer who exists in the channel but whose WHEP
+ * handshake is still in flight (or has failed and is retrying via
+ * the next poll tick). Shows a calm "Connecting Bob…" overlay
+ * instead of a black square so the user knows somebody is on the
+ * way. Matches the Meet pattern of "pop in a tile early, render the
+ * stream when ready" — never abrupt.
+ */
+export function RemoteConnectingTile({ displayName, state }: { displayName: string; state: 'connecting' | 'reconnecting' | 'failed' }) {
+  const label = state === 'reconnecting'
+    ? `Reconnecting ${displayName}…`
+    : state === 'failed'
+      ? `${displayName} disconnected`
+      : `Connecting ${displayName}…`;
+  return (
+    <div className="relative w-full h-full bg-[var(--panel-2)] grid place-items-center">
+      <div className="flex flex-col items-center gap-3">
+        <div className="h-12 w-12 rounded-full bg-[var(--panel-3)] grid place-items-center text-[var(--fg-muted)] text-base font-semibold uppercase">
+          {displayName.slice(0, 2)}
+        </div>
+        <div className="flex items-center gap-2 text-xs text-[var(--fg-muted)]">
+          {state !== 'failed' && (
+            <svg width="14" height="14" viewBox="0 0 24 24" className="animate-spin" aria-hidden>
+              <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeWidth="2" strokeOpacity="0.25" />
+              <path d="M21 12a9 9 0 0 0-9-9" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+          )}
+          {label}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function RemoteVideo({ stream, muted: mutedProp = false }: { stream: MediaStream; muted?: boolean }) {
   const ref = useRef<HTMLVideoElement>(null);
   // `effectiveMuted` is React state so the <video muted={…}> JSX prop

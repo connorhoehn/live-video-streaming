@@ -11,7 +11,8 @@ import { cn } from '../../lib/cn';
 import { useUI } from '../../components/UIProvider';
 import { useStudioPublisher } from '../../hooks/useStudioPublisher';
 import { useChannelParticipants } from '../../hooks/useChannelParticipants';
-import { RemoteVideo } from './RemoteVideo';
+import { RemoteVideo, RemoteConnectingTile } from './RemoteVideo';
+import { HangoutPreJoin } from './HangoutPreJoin';
 import { useHangoutPhase, type HangoutPhase } from './useHangoutPhase';
 import { useActiveSpeaker } from './useActiveSpeaker';
 import { useHangoutDebug } from './useHangoutDebug';
@@ -57,12 +58,32 @@ export function HangoutRoom() {
     return () => { cancelled = true; };
   }, [arn]);
 
+  // v3.1 — three-stage flow: pre-join → joining → live. `preJoinDone`
+  // gates the publishing useStudioPublisher captureAndStart call so
+  // the green room can show the camera preview without immediately
+  // publishing. The bare "Join hangout" button overlay is gone — the
+  // pre-join screen is the canonical join surface.
+  const [preJoinDone, setPreJoinDone] = useState(false);
+  const [joinIntent, setJoinIntent] = useState<{ audio: boolean; video: boolean } | null>(null);
+
   const { state, captureAndStart, stop, togglePause, setAudio } = useStudioPublisher({
     selectedArn: arn,
     recEnabled: recordingEnabled,
     videoRef: localVideoRef,
     localParticipantId,
   });
+
+  const handlePreJoinAccept = useCallback((intent: { audio: boolean; video: boolean }) => {
+    setJoinIntent(intent);
+    setPreJoinDone(true);
+    // Honor the user's pre-flight mic intent. Camera-off pre-flight is
+    // a v4 follow-up — useStudioPublisher always captures both kinds
+    // for now; the user can hit the mute/camera button after join.
+    if (!intent.audio) setAudio(false);
+    void captureAndStart();
+  }, [captureAndStart, setAudio]);
+
+  const handlePreJoinCancel = useCallback(() => navigate('/hangout'), [navigate]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -83,8 +104,13 @@ export function HangoutRoom() {
   // from the remote roster once we DO publish.
   const remoteParticipants = useChannelParticipants(arn, localParticipantId);
 
+  // Skip participants still in `connecting` state — they don't have a
+  // MediaStream yet so useActiveSpeaker can't sample audio levels from
+  // them. They re-enter the speakers array as soon as WHEP completes.
   const speakerSources = useMemo(
-    () => remoteParticipants.map(p => ({ id: p.id, stream: p.stream })),
+    () => remoteParticipants
+      .filter((p): p is typeof p & { stream: MediaStream } => p.stream !== null)
+      .map(p => ({ id: p.id, stream: p.stream })),
     [remoteParticipants],
   );
   const activeSpeakerId = useActiveSpeaker(speakerSources);
@@ -191,12 +217,35 @@ export function HangoutRoom() {
     ),
   }), [localParticipantId, displayName, state.audio]);
 
-  const remoteTiles = useMemo<HangoutLayoutParticipant[]>(() => remoteParticipants.map(rp => ({
-    id: rp.id,
-    displayName: rp.id.slice(0, 6),
-    isMuted: !rp.hasAudio,
-    videoElement: <RemoteVideo stream={rp.stream} />,
-  })), [remoteParticipants]);
+  // v3.1 — render a "Connecting Bob…" tile for participants whose
+  // WHEP handshake is still in flight, instead of a black square. The
+  // tile transitions to a live <RemoteVideo> as soon as the stream
+  // attaches. Same logic for reconnecting/failed states.
+  const remoteTiles = useMemo<HangoutLayoutParticipant[]>(() => remoteParticipants.map(rp => {
+    const displayName = rp.id.slice(0, 6);
+    if (!rp.stream || rp.state === 'connecting') {
+      return {
+        id: rp.id,
+        displayName,
+        isMuted: true,
+        videoElement: <RemoteConnectingTile displayName={displayName} state="connecting" />,
+      };
+    }
+    if (rp.state === 'reconnecting' || rp.state === 'failed') {
+      return {
+        id: rp.id,
+        displayName,
+        isMuted: true,
+        videoElement: <RemoteConnectingTile displayName={displayName} state={rp.state} />,
+      };
+    }
+    return {
+      id: rp.id,
+      displayName,
+      isMuted: !rp.hasAudio,
+      videoElement: <RemoteVideo stream={rp.stream} />,
+    };
+  }), [remoteParticipants]);
 
   // Equal-tile grid: include local as a peer in the participants array
   // (instead of HangoutLayout's localParticipant prop which demotes the
@@ -233,6 +282,23 @@ export function HangoutRoom() {
     togglePause();
   }, [togglePause]);
 
+  // v3.1 — gate: until the user clicks Join in the green room, render
+  // the pre-join. Keeps useStudioPublisher's captureAndStart out of
+  // the way so we don't burn a publisher slot just for the preview.
+  // Pre-join's own usePreJoinCamera holds the preview stream; on Join
+  // it tears down and HangoutRoom's captureAndStart re-acquires.
+  if (!preJoinDone) {
+    return (
+      <HangoutPreJoin
+        arn={arn}
+        channelName={channelName || arn}
+        onJoin={handlePreJoinAccept}
+        onCancel={handlePreJoinCancel}
+      />
+    );
+  }
+  void joinIntent; // referenced in handlePreJoinAccept; tsc happy
+
   return (
     <div className="flex flex-col h-full min-h-0 bg-[var(--bg)] text-[var(--fg)]">
       <RoomHeader
@@ -263,15 +329,21 @@ export function HangoutRoom() {
           errorMsg={state.phase === 'error' ? 'Publishing failed — check console for SFU error.' : null}
         />
 
-        {phase === 'idle' && !state.publishing && (
-          <div className="absolute inset-0 grid place-items-center bg-black/40 backdrop-blur-sm">
-            <Button
-              variant="primary"
-              size="md"
-              onClick={() => { void captureAndStart(); }}
-            >
-              Join hangout
-            </Button>
+        {/* v3.1 — full-screen Joining… overlay between click-Join and
+            phase=='joined'. Replaces the bare PhaseChip in the header
+            as the user's primary feedback during the WHIP handshake. */}
+        {phase === 'joining' && (
+          <div className="absolute inset-0 grid place-items-center bg-black/55 backdrop-blur-sm z-20">
+            <div className="flex flex-col items-center gap-4 p-6 rounded-2xl bg-[var(--panel)] border border-[var(--border)] max-w-sm">
+              <svg width="36" height="36" viewBox="0 0 24 24" className="animate-spin text-[var(--accent)]" aria-hidden>
+                <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeWidth="2" strokeOpacity="0.25" />
+                <path d="M21 12a9 9 0 0 0-9-9" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+              </svg>
+              <div className="text-base font-semibold">Joining {channelName || 'the room'}…</div>
+              <p className="text-xs text-[var(--fg-muted)] text-center">
+                Connecting your camera and microphone to the SFU.
+              </p>
+            </div>
           </div>
         )}
 

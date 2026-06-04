@@ -50,11 +50,13 @@ export function Studio({ defaultArn }: { defaultArn?: string } = {}) {
   );
 
   const hangoutParticipants = useMemo<HangoutLayoutParticipant[]>(
-    () => remoteParticipants.map(rp => ({
-      id: rp.id,
-      displayName: rp.id,
-      videoElement: <RemoteVideo stream={rp.stream} />,
-    })),
+    () => remoteParticipants
+      .filter((rp): rp is typeof rp & { stream: MediaStream } => rp.stream !== null)
+      .map(rp => ({
+        id: rp.id,
+        displayName: rp.id,
+        videoElement: <RemoteVideo stream={rp.stream} />,
+      })),
     [remoteParticipants],
   );
 

@@ -23,9 +23,17 @@ import { pickEndpoint } from '../lib/endpoints';
 
 export interface RemoteParticipant {
   id: string;
-  stream: MediaStream;
+  stream: MediaStream | null;
   hasAudio: boolean;
   hasVideo: boolean;
+  /** v3.1 — tile-level connection state. `live` means WHEP completed
+   *  and tracks are flowing. `connecting` means we've seen the
+   *  participant in /producers but the WHEP is still in flight
+   *  (likely retrying 425). `reconnecting` is a future state for
+   *  ICE-flip recovery. The HangoutRoom tile renders a "Connecting
+   *  Bob…" overlay for non-live entries instead of showing a black
+   *  square. */
+  state: 'connecting' | 'live' | 'reconnecting' | 'failed';
 }
 
 interface ParticipantSubscription {
@@ -120,12 +128,44 @@ export function useChannelParticipants(
         kindsByPart.set(p.participantId, set);
       }
 
+      // Publish a "connecting" snapshot FIRST so the UI shows a tile
+      // for the participant the moment we know they exist — even while
+      // the WHEP handshake is in flight (425 retries can take seconds
+      // under saturated dev-ICE). Without this the user sees nothing
+      // for the participant for up to 5s; with it, the tile renders
+      // "Connecting Bob…" immediately and swaps to the live stream
+      // when WHEP completes.
+      const connectingSnapshot = (): RemoteParticipant[] => {
+        const out: RemoteParticipant[] = [];
+        for (const id of presentIds) {
+          const kinds = kindsByPart.get(id) ?? new Set<string>();
+          const sub = subsRef.current.get(id);
+          out.push({
+            id,
+            stream: sub ? sub.stream : null,
+            hasAudio: kinds.has('audio'),
+            hasVideo: kinds.has('video'),
+            state: sub ? 'live' : 'connecting',
+          });
+        }
+        return out;
+      };
+      // Emit before we await any WHEP — so a fresh participant shows
+      // up in the grid as "connecting" within the current tick.
+      if (!cancelled) setParticipants(connectingSnapshot());
+
       // Add new participants.
       for (const id of presentIds) {
         if (subsRef.current.has(id)) continue;
+        // eslint-disable-next-line no-await-in-loop
         const sub = await openWhepFor(id);
         if (cancelled) { if (sub) closeSubscription(sub); return; }
-        if (sub) subsRef.current.set(id, sub);
+        if (sub) {
+          subsRef.current.set(id, sub);
+          // Re-emit so the tile flips from connecting → live as each
+          // WHEP completes, instead of waiting for the whole batch.
+          if (!cancelled) setParticipants(connectingSnapshot());
+        }
       }
 
       // Drop departed participants.
@@ -135,19 +175,10 @@ export function useChannelParticipants(
         subsRef.current.delete(id);
       }
 
-      // Publish a snapshot. Building from scratch each tick is cheap (N≤16)
-      // and keeps the rendered list strictly in sync with the live subs map.
-      const next: RemoteParticipant[] = [];
-      for (const [id, sub] of subsRef.current) {
-        const kinds = kindsByPart.get(id) ?? new Set<string>();
-        next.push({
-          id,
-          stream: sub.stream,
-          hasAudio: kinds.has('audio'),
-          hasVideo: kinds.has('video'),
-        });
-      }
-      if (!cancelled) setParticipants(next);
+      // Final snapshot of the tick — building from scratch is cheap
+      // (N≤16) and keeps the rendered list strictly in sync with the
+      // live subs map.
+      if (!cancelled) setParticipants(connectingSnapshot());
     }
 
     void poll();

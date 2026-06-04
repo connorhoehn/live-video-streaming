@@ -124,6 +124,24 @@ export interface ChannelProducer {
   participantId: string;
   label: string | null;
   isPiped: boolean;
+  /** v3.1 — DTLS state of the publisher's transport. `connected` means
+   *  consumable; `new` / `connecting` are mid-handshake. */
+  dtlsState?: 'new' | 'connecting' | 'connected' | 'closed' | 'failed';
+}
+
+/** Shape returned by `GET /api/channels/:arn/ready`. The green room
+ *  uses this to render "N people are in this call" and to know whether
+ *  to immediately enable the Join button (`ready`) or show a brief
+ *  "Connecting peers…" hint (`pending`). */
+export interface ChannelReady {
+  state: 'empty' | 'pending' | 'ready';
+  totalProducers: number;
+  readyProducers: number;
+  participants: Array<{
+    participantId: string;
+    kinds: string[];
+    ready: boolean;
+  }>;
 }
 
 export interface Tap {
@@ -296,6 +314,10 @@ export const api = {
     call<{ concurrent_viewers: number }>(`/api/channels/${encodeURIComponent(arn)}/viewers`),
   listChannelProducers: (arn: string) =>
     call<{ producers: ChannelProducer[] }>(`/api/channels/${encodeURIComponent(arn)}/producers`),
+  // v3.1 — green-room readiness. Drives the pre-join "N people are in
+  // this call" + Join-button gating. Returns 'empty' / 'pending' / 'ready'.
+  channelReady: (arn: string) =>
+    call<ChannelReady>(`/api/channels/${encodeURIComponent(arn)}/ready`),
 
   // dashboard-only
   listProducers:  ()             => call<Producer[]>('/api/producers'),
