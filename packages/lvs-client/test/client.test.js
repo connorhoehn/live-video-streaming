@@ -105,6 +105,42 @@ test('LvsClient.publishScreenShare() opens a SEPARATE WHIP with :screen sub-pid'
   await client.leave();
 });
 
+test('LvsClient.publishScreenShare() WHIP URL preserves the :screen suffix (omits memberId)', async () => {
+  // Regression for the bug where the SDK sent BOTH ?participantId=alice:screen
+  // AND ?memberId=alice on the screen WHIP. The SFU at api/channels/index.js:218
+  // resolves the room key as `req.query.memberId || req.query.participantId`,
+  // so sending both stripped the `:screen` suffix and registered the screen
+  // producer under the camera's pid. Cascade: multi-tab fan-out dedup dropped
+  // the screen producer, recording leg-pairing collapsed camera+screen onto
+  // one tile, first-media SLI lost `kind=screen`. Fix: screen WHIP sends
+  // participantId only. Camera WHIP still sends both (legacy/seat support).
+  const memberId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const { client, fetch } = buildClient({
+    token: makeTestJwt({
+      participantId: 'alice',
+      channelArn: 'arn:c1',
+      mid: memberId,
+    }),
+  });
+  await client.connect();
+  await client.publishCamera({ video: new FakeMediaStreamTrack('video') });
+  await client.publishScreenShare({ video: new FakeMediaStreamTrack('video', 'screen') });
+  const whipCalls = fetch.calls.filter((c) => /\/whip(\?|$)/.test(c.url));
+  assert.equal(whipCalls.length, 2);
+  const cameraUrl = new URL(whipCalls[0].url);
+  const screenUrl = new URL(whipCalls[1].url);
+  // Camera WHIP continues to send both for seat tracking.
+  assert.equal(cameraUrl.searchParams.get('participantId'), 'alice');
+  assert.equal(cameraUrl.searchParams.get('memberId'), memberId);
+  // Screen WHIP MUST send the :screen-suffixed participantId and MUST NOT
+  // send memberId — otherwise the SFU's `memberId || participantId`
+  // precedence rule re-keys the screen producer under the camera's pid.
+  assert.equal(screenUrl.searchParams.get('participantId'), 'alice:screen');
+  assert.equal(screenUrl.searchParams.get('memberId'), null,
+    'screen WHIP must NOT send memberId (it would strip the :screen suffix at the SFU)');
+  await client.leave();
+});
+
 test('LvsClient handles producer.added → emits participantJoined + auto-subscribes via WHEP', async () => {
   const { client, fetch } = buildClient();
   await client.connect();

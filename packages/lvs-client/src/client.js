@@ -255,10 +255,18 @@ export class LvsClient extends TypedEmitter {
       token: this._token,
       getAuthToken: this._getAuthToken,
       participantId: screenPid,
-      // Screen-share carries the same memberId — the SFU distinguishes
-      // screen vs camera by the `:screen` participantId suffix, not by
-      // a separate seat. Both producers share one memberId for the seat.
-      memberId: this._memberId,
+      // Intentionally omit `memberId` for the screen WHIP. The SFU
+      // treats memberId as an alias for participantId
+      // (`req.query.memberId || req.query.participantId` at
+      // src/api/channels/index.js:218 — comment: "the two never need to
+      // coexist on the same request — first non-empty wins"). If we
+      // sent both, the SFU would key the screen producer under
+      // `${memberId}` (the camera's pid) — stripping the `:screen`
+      // suffix — so every downstream `endsWith(':screen')` check would
+      // silently fail (multi-tab fan-out drops the screen producer at
+      // dedup, recording leg-pairing collapses, first-media SLI loses
+      // `kind=screen`). Sending participantId-only lets the SFU
+      // register `${pid}:screen` as a distinct room participant.
       tracks,
       rtcConfig: this._rtcConfig,
       RTCPeerConnectionImpl: this._RTCPC,

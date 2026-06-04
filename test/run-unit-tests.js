@@ -188,6 +188,7 @@ const NODE_TEST_FILES = [
   'managers/PeerManager.test.js',
   'dvr/DvrPlaylist.test.js',
   'api/admin/disconnect-session.test.js',
+  'whep-sustained-pli.test.js',
 ];
 
 async function runTest(file) {

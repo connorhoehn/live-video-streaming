@@ -58,6 +58,38 @@ const {
 // a WHEP from `hank` with excludeParticipantId=hank would still be handed
 // back the requester's own `hank:screen` producer — exactly the self-tracks
 // foot-gun the exclude param exists to prevent.
+/**
+ * Compute the sustained-PLI interval for a WHEP transport, scaled down
+ * by the number of video consumers it carries.
+ *
+ * Live-stream (one publisher → many subscribers) puts ONE video consumer
+ * on each WHEP transport → returns `baseIntervalMs` (default 2000ms),
+ * so PLI cadence is unchanged for 1:N broadcast.
+ *
+ * Hangout (N publishers ↔ N subscribers) puts (N-1) video consumers on
+ * each WHEP transport. Without scaling, the in-channel PLI rate goes
+ * O(N²) — at N=5 that's 4 transports × 4 consumers × 0.5/s = 8 PLI/s
+ * per arn. Mediasoup's encoder PLI-throttle is ~1 keyframe/s anyway,
+ * so the extra PLIs are wasted RTCP packets + forced bitrate spikes
+ * with no recovery benefit. Linear backoff with consumer count keeps
+ * the per-transport PLI rate bounded.
+ *
+ * Schedule:
+ *   videoConsumers ≤ 1  → baseIntervalMs (2000ms default)
+ *   videoConsumers   2  → baseIntervalMs + 1000ms (3000ms)
+ *   videoConsumers   4  → baseIntervalMs + 3000ms (5000ms)   [N=5 hangout]
+ *   videoConsumers   8  → baseIntervalMs + 7000ms (9000ms)
+ *
+ * Exported on `module.exports.computeSustainedPliInterval` for unit
+ * tests; consumers should not import this from outside the WHEP path.
+ */
+function computeSustainedPliInterval(baseIntervalMs, videoConsumerCount) {
+  if (!Number.isFinite(baseIntervalMs) || baseIntervalMs <= 0) baseIntervalMs = 2000;
+  if (!Number.isFinite(videoConsumerCount) || videoConsumerCount < 1) return baseIntervalMs;
+  if (videoConsumerCount <= 1) return baseIntervalMs;
+  return baseIntervalMs + (videoConsumerCount - 1) * 1000;
+}
+
 function _matchesExcluded(pid, exclude) {
   if (!exclude) return false;
   if (pid === exclude) return true;
@@ -788,7 +820,18 @@ module.exports = (deps) => {
       setTimeout(requestKeyFrames, 300);
       setTimeout(requestKeyFrames, 700);
       setTimeout(requestKeyFrames, 1500);
-      const intervalMs = parseInt(process.env.WHEP_SUSTAINED_PLI_INTERVAL_MS, 10) || 2000;
+      const baseIntervalMs = parseInt(process.env.WHEP_SUSTAINED_PLI_INTERVAL_MS, 10) || 2000;
+      // hangout-N scaling. Per-transport PLI rate × per-channel transport
+      // count scales O(N²) in a hangout (N subscribers × (N-1) video
+      // consumers each). At N=5 with the flat 2s cadence that's
+      // 20 PLI / 2s = 10 PLI/s in-channel — wasted RTCP packets and
+      // forced keyframe pressure, no actual recovery benefit (mediasoup's
+      // encoder throttles to ≤1 keyframe/s anyway). Back off cadence
+      // linearly with per-transport video consumer count so the
+      // in-channel PLI rate stays bounded regardless of N. Live-stream
+      // (1 publisher → many subscribers) keeps the 2s cadence — only
+      // the multi-publisher hangout topology widens the window.
+      const intervalMs = computeSustainedPliInterval(baseIntervalMs, videoConsumers.length);
       tInfo._sustainedPliTimer = setInterval(requestKeyFrames, intervalMs);
       if (tInfo._sustainedPliTimer.unref) tInfo._sustainedPliTimer.unref();
     }
@@ -851,3 +894,5 @@ module.exports = (deps) => {
   }
   }];
 };
+
+module.exports.computeSustainedPliInterval = computeSustainedPliInterval;
