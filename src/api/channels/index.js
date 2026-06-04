@@ -1784,8 +1784,13 @@ module.exports = (deps) => {
   r.get('/:arn/chat/bans', listBans(deps));
 
   // Producers list API (hub#1063) — enumerate active producers for multi-stream WHEP
-  const producersHandler = require('./producers');
-  r.get('/:arn/producers', producersHandler(deps));
+  const producersModule = require('./producers');
+  r.get('/:arn/producers', producersModule(deps));
+  // v3.1 — readiness signal. Hangout join flow gates the Join button on
+  // this so users don't drop into a half-ready room (publishers present
+  // but DTLS not done → WHEPs 425 → tiles flicker). See producers.js
+  // buildReadiness for the state machine (empty / pending / ready).
+  r.get('/:arn/ready', producersModule.readinessHandler(deps));
 
   // Channel-scoped media transport API (mediasoup-client compatible).
   r.use('/:arn', channelTransports(deps));

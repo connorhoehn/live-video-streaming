@@ -399,12 +399,34 @@ export async function whepPublish(url: string, offerSdp: string): Promise<{ answ
     Authorization: `Bearer ${getToken()}`,
   };
   if (isMultiPodLocalPort()) headers['X-SFU-Direct'] = '1';
-  const r = await fetch(url, {
-    method: 'POST',
-    headers,
-    body: offerSdp,
-    redirect: 'follow',
-  });
+  // v3.1 — retry 425 Too Early up to 3 times. The server emits 425
+  // when the target publisher's PeerConnection exists but its DTLS
+  // handshake hasn't completed (transient race, common when a late
+  // joiner subscribes to a peer whose ICE backlog is still draining).
+  // Honors Retry-After (server defaults to 1s); caps total wait at
+  // 5s so a permanently-stuck publisher doesn't tie up the join flow.
+  // 409 stays terminal — that's "channel empty" — and the caller
+  // (useChannelParticipants) re-issues on its next poll tick.
+  let r: Response;
+  let attempts = 0;
+  let totalWaitMs = 0;
+  const MAX_ATTEMPTS = 4; // 1 initial + 3 retries
+  const MAX_TOTAL_WAIT_MS = 5000;
+  // eslint-disable-next-line no-constant-condition
+  while (true) {
+    r = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: offerSdp,
+      redirect: 'follow',
+    });
+    attempts += 1;
+    if (r.status !== 425 || attempts >= MAX_ATTEMPTS || totalWaitMs >= MAX_TOTAL_WAIT_MS) break;
+    const retryAfter = parseFloat(r.headers.get('Retry-After') || '1');
+    const delayMs = Math.max(250, Math.min(2000, retryAfter * 1000));
+    totalWaitMs += delayMs;
+    await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+  }
   if (!r.ok) {
     const body = await r.text().catch(() => '');
     throw new ApiError(`${r.status} ${r.statusText}`.trim() + (body ? ` — ${body.slice(0, 200)}` : ''), r.status, url);
