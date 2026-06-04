@@ -86,19 +86,30 @@ function makeWhipHandler(deps) {
       const alreadyProxied = req.headers['x-sfu-proxied'] === '1';
       if (channelRouter && typeof channelRouter.claim === 'function' && !alreadyProxied) {
         const arnForClaim = decodeURIComponent(req.params.arn);
-        // v3.1 — retry claim() on the "lease just freed but registry
-        // not yet caught up" race. After a pod restart, the Redis
-        // lease lingers ~30s while the new pod's ResourceRouter has
-        // no in-memory record. First claim() may return owned:false
-        // with ownerNodeId:null (lease accepted but registry empty);
-        // a second claim 150ms later usually wins. Without this,
-        // every fresh WHIP after a restart fires a 503 until a
-        // human clears the lease — which is what the user saw.
-        // Multi-pod safety: if a peer truly owns the channel, the
-        // lease will be theirs and our retries fail benignly; the
-        // returned ownerNodeId is non-null and we go down the proxy
-        // path normally.
+        // v3.1 — claim() with stale-self-lease reclaim. After a Tilt
+        // live-update / pod restart, the Redis lease persists ~30s
+        // while the new process has no in-memory record. First claim()
+        // returns owned:false + ownerNodeId:null because the lease is
+        // held but the entity-registry is empty. A blind retry won't
+        // help (the lease still belongs to "us" until TTL expires).
+        // _reclaimStaleSelfLease compare-and-DELs the lease only when
+        // its `owner` field matches OUR nodeId, then claim() succeeds
+        // on the next pass. Multi-pod safe: a real peer owner has a
+        // different nodeId in the lease value, so releaseIfOwner is a
+        // no-op for them.
         let claimResult = await channelRouter.claim(arnForClaim);
+        if (claimResult && claimResult.owned === false && !claimResult.ownerNodeId
+            && typeof channelRouter._reclaimStaleSelfLease === 'function') {
+          const reclaimed = await channelRouter._reclaimStaleSelfLease(arnForClaim);
+          if (reclaimed) {
+            // Brief settle for the registry pubsub to propagate, then re-claim.
+            await new Promise((r) => setTimeout(r, 50));
+            claimResult = await channelRouter.claim(arnForClaim);
+          }
+        }
+        // Fallback retries for races we can't directly attribute to
+        // our own previous incarnation (different ownerId in the
+        // lease, or a genuinely-in-flight peer claim).
         for (let i = 0; i < 3 && claimResult && claimResult.owned === false
                        && !claimResult.ownerNodeId; i++) {
           await new Promise((r) => setTimeout(r, 150));
