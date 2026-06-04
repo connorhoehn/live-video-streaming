@@ -331,20 +331,21 @@ export function HangoutRoom() {
 
         {/* v3.1 — full-screen Joining… overlay between click-Join and
             phase=='joined'. Replaces the bare PhaseChip in the header
-            as the user's primary feedback during the WHIP handshake. */}
+            as the user's primary feedback during the WHIP handshake.
+            Includes a 10s timeout so the user is never trapped on a
+            stuck "Joining…" — after that we surface a "taking longer
+            than usual" panel with Retry/Leave actions. The publisher
+            may STILL be retrying internally; clicking Retry forces a
+            fresh captureAndStart with a clean teardown. */}
         {phase === 'joining' && (
-          <div className="absolute inset-0 grid place-items-center bg-black/55 backdrop-blur-sm z-20">
-            <div className="flex flex-col items-center gap-4 p-6 rounded-2xl bg-[var(--panel)] border border-[var(--border)] max-w-sm">
-              <svg width="36" height="36" viewBox="0 0 24 24" className="animate-spin text-[var(--accent)]" aria-hidden>
-                <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeWidth="2" strokeOpacity="0.25" />
-                <path d="M21 12a9 9 0 0 0-9-9" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-              </svg>
-              <div className="text-base font-semibold">Joining {channelName || 'the room'}…</div>
-              <p className="text-xs text-[var(--fg-muted)] text-center">
-                Connecting your camera and microphone to the SFU.
-              </p>
-            </div>
-          </div>
+          <JoiningOverlay
+            channelName={channelName || 'the room'}
+            onRetry={() => { void (async () => {
+              try { await stop({ silent: true }); } catch { /* */ }
+              try { await captureAndStart(); } catch { /* */ }
+            })(); }}
+            onLeave={() => void leave()}
+          />
         )}
 
         {debugOpen && <HangoutDebugPanel snap={debug} onClose={() => setDebugOpen(false)} />}
@@ -674,6 +675,56 @@ function CamOffIcon() {
       <path d="M2 6.5v9a2 2 0 0 0 2 2h7" />
       <path d="m22 8-6 4 6 4V8Z" />
     </svg>
+  );
+}
+
+/**
+ * v3.1 — joining overlay with a 10s patience window. First phase:
+ * normal spinner + "Joining…". After SLOW_THRESHOLD_MS the copy
+ * shifts to "Taking longer than usual" with Retry / Leave actions so
+ * the user is never trapped on a hung WHIP. Resets if phase exits
+ * 'joining' (component unmounts) so a re-mount starts the clock
+ * fresh.
+ */
+function JoiningOverlay({
+  channelName,
+  onRetry,
+  onLeave,
+}: {
+  channelName: string;
+  onRetry: () => void;
+  onLeave: () => void;
+}) {
+  const [slow, setSlow] = useState(false);
+  const SLOW_THRESHOLD_MS = 10000;
+  useEffect(() => {
+    const t = window.setTimeout(() => setSlow(true), SLOW_THRESHOLD_MS);
+    return () => window.clearTimeout(t);
+  }, []);
+
+  return (
+    <div className="absolute inset-0 grid place-items-center bg-black/55 backdrop-blur-sm z-20">
+      <div className="flex flex-col items-center gap-4 p-6 rounded-2xl bg-[var(--panel)] border border-[var(--border)] max-w-sm">
+        <svg width="36" height="36" viewBox="0 0 24 24" className="animate-spin text-[var(--accent)]" aria-hidden>
+          <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeWidth="2" strokeOpacity="0.25" />
+          <path d="M21 12a9 9 0 0 0-9-9" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+        </svg>
+        <div className="text-base font-semibold">
+          {slow ? 'Taking longer than usual…' : `Joining ${channelName}…`}
+        </div>
+        <p className="text-xs text-[var(--fg-muted)] text-center">
+          {slow
+            ? 'The SFU is slow to respond. Retry to send a fresh WHIP, or leave and rejoin from the lobby.'
+            : 'Connecting your camera and microphone to the SFU.'}
+        </p>
+        {slow && (
+          <div className="mt-2 flex gap-2">
+            <Button variant="ghost" size="sm" onClick={onLeave}>Leave</Button>
+            <Button variant="primary" size="sm" onClick={onRetry}>Retry</Button>
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
 

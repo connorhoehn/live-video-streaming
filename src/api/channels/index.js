@@ -86,7 +86,24 @@ function makeWhipHandler(deps) {
       const alreadyProxied = req.headers['x-sfu-proxied'] === '1';
       if (channelRouter && typeof channelRouter.claim === 'function' && !alreadyProxied) {
         const arnForClaim = decodeURIComponent(req.params.arn);
-        const claimResult = await channelRouter.claim(arnForClaim);
+        // v3.1 — retry claim() on the "lease just freed but registry
+        // not yet caught up" race. After a pod restart, the Redis
+        // lease lingers ~30s while the new pod's ResourceRouter has
+        // no in-memory record. First claim() may return owned:false
+        // with ownerNodeId:null (lease accepted but registry empty);
+        // a second claim 150ms later usually wins. Without this,
+        // every fresh WHIP after a restart fires a 503 until a
+        // human clears the lease — which is what the user saw.
+        // Multi-pod safety: if a peer truly owns the channel, the
+        // lease will be theirs and our retries fail benignly; the
+        // returned ownerNodeId is non-null and we go down the proxy
+        // path normally.
+        let claimResult = await channelRouter.claim(arnForClaim);
+        for (let i = 0; i < 3 && claimResult && claimResult.owned === false
+                       && !claimResult.ownerNodeId; i++) {
+          await new Promise((r) => setTimeout(r, 150));
+          claimResult = await channelRouter.claim(arnForClaim);
+        }
         if (claimResult && claimResult.owned === false) {
           const ownerNodeId = claimResult.ownerNodeId || null;
           req.log.info(
