@@ -116,20 +116,51 @@ export class WhepSubscriber {
 
     const url = this._endpointUrl();
     const token = await this._resolveToken();
-    let res;
-    try {
-      res = await this._fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/sdp',
-          'Authorization': `Bearer ${token}`,
-        },
-        body: sdp,
-      });
-    } catch (err) {
-      this.state = 'failed';
-      throw err;
-    }
+    // v3.1 (Agent 2 audit) — retry once on 425 Too Early. The server
+    // emits 425 when the target's publisher PeerConnection exists but
+    // its DTLS handshake hasn't completed yet (transient race common
+    // on tab 4+ of a multi-publisher hangout where ICE backlog
+    // serializes). 409 stays terminal ("channel empty"); other 5xx
+    // are not retried here (start() is wrapped by LvsClient's
+    // _handleProducerAdded which records failed state so the next
+    // producer.added re-attempts).
+    const fetchWithRetry = async () => {
+      let attempt;
+      try {
+        attempt = await this._fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/sdp',
+            'Authorization': `Bearer ${token}`,
+          },
+          body: sdp,
+        });
+      } catch (err) {
+        this.state = 'failed';
+        throw err;
+      }
+      if (attempt.status === 425) {
+        const retryAfter = parseFloat(attempt.headers
+          && attempt.headers.get && attempt.headers.get('Retry-After')) || 0.5;
+        const delayMs = Math.max(250, Math.min(2000, retryAfter * 1000));
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        try {
+          return await this._fetch(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/sdp',
+              'Authorization': `Bearer ${token}`,
+            },
+            body: sdp,
+          });
+        } catch (err) {
+          this.state = 'failed';
+          throw err;
+        }
+      }
+      return attempt;
+    };
+    const res = await fetchWithRetry();
     if (!res.ok) {
       this.state = 'failed';
       throw new Error(`WHEP: server returned ${res.status} ${res.statusText}`);

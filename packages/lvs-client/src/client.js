@@ -427,7 +427,15 @@ export class LvsClient extends TypedEmitter {
     }
 
     if (!this._autoSubscribe) return;
-    if (this._subscribers.has(rawId)) return;
+    // v3.1 (Agent 2 audit) — the prior `_subscribers.has(rawId) return`
+    // dedup caused permanent empty-tile bugs: a single 409/425/network
+    // glitch on the first WHEP would leave a placeholder entry in
+    // _subscribers, and every subsequent producer.added (gap-replay,
+    // re-emit) was a no-op. Now we only dedup against subscribers
+    // that are actually open or in-flight; failed-prior-attempt
+    // entries are retried.
+    const existing = this._subscribers.get(rawId);
+    if (existing && (existing.state === 'open' || existing.state === 'connecting')) return;
     try {
       await this._subscribeTo(rawId, participant, isScreen);
     } catch (err) {
@@ -461,6 +469,12 @@ export class LvsClient extends TypedEmitter {
       isScreen,
       tracks: [],
       audioLevelTimer: null,
+      // v3.1 — Agent 2 audit: the parent dedup check
+      // (_handleProducerAdded) gates on `state === 'open'|'connecting'`.
+      // Mark connecting now; flip to 'open' after `subscriber.start()`
+      // resolves; flip to 'failed' on throw so a follow-up
+      // producer.added retries instead of silently no-op'ing.
+      state: 'connecting',
     };
     this._subscribers.set(wireId, entry);
 
@@ -510,7 +524,17 @@ export class LvsClient extends TypedEmitter {
       participant._addTrack(track);
       this.emit('trackPublished', { participant, track });
     });
-    await subscriber.start();
+    try {
+      await subscriber.start();
+      entry.state = 'open';
+    } catch (err) {
+      // Mark failed so a follow-up producer.added (gap-replay or live
+      // re-emit) retries via `_handleProducerAdded`'s open|connecting
+      // gate. Previously a failure here left state:'connecting'
+      // forever, which the new dedup treats as in-flight and skips.
+      entry.state = 'failed';
+      throw err;
+    }
 
     if (this._audioLevelHz > 0 && this._subscribeKinds !== 'video') {
       entry.audioLevelTimer = setInterval(

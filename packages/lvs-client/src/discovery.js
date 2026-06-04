@@ -93,7 +93,15 @@ export class StageDiscovery extends TypedEmitter {
         } catch (err) {
           this.emit('error', err);
         }
-        if (!settled) { settled = true; resolve(); }
+        // v3.1 (Agent 2 audit) — connect() no longer resolves on
+        // onopen. It resolves on the `subscribed` ack so callers
+        // (LvsClient.connect) treat the discovery WS as a true
+        // barrier: any code that runs after `await connect()` can
+        // safely assume the atomic producer snapshot has been
+        // delivered. Previously, `connect()` resolved on onopen and
+        // publishCamera() raced the per-frame replay, causing tab 4+
+        // of a hangout to issue WHEPs against a not-yet-replayed
+        // peer list.
       };
 
       ws.onmessage = (ev) => {
@@ -109,6 +117,16 @@ export class StageDiscovery extends TypedEmitter {
         // to re-replay frames already delivered.
         if (msg && typeof msg.eventId === 'string') {
           this._lastEventId = msg.eventId;
+        }
+        // v3.1 — resolve connect() on the `subscribed` ack. Even if
+        // the server's producer snapshot is empty, the ack itself
+        // proves the WS handshake (incl. JWT verify + room lookup)
+        // completed. Per-frame producer.added still drives the
+        // existing dispatch path; the snapshot is dispatched first
+        // so callers see a complete view.
+        if (msg && msg.type === 'subscribed' && !settled) {
+          settled = true;
+          resolve(msg);
         }
         this._dispatch(msg);
       };
@@ -154,6 +172,32 @@ export class StageDiscovery extends TypedEmitter {
   _dispatch(msg) {
     if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
     switch (msg.type) {
+      case 'subscribed':
+        // v3.1 — atomic ProducerSet snapshot folded into the
+        // subscribed ack. Replay each entry as a synthetic
+        // `producer.added` so existing client code paths (LvsClient
+        // `_handleProducerAdded`) build the initial peer view without
+        // a separate code path. Older servers omit `producers`; the
+        // for-loop is then a no-op and the per-frame replay handles
+        // discovery the legacy way.
+        if (Array.isArray(msg.producers)) {
+          for (const p of msg.producers) {
+            if (!p || !p.producerId) continue;
+            this.emit('producer.added', {
+              type: 'producer.added',
+              channelArn: msg.channelArn,
+              producerId: p.producerId,
+              participantId: p.participantId,
+              kind: p.kind,
+              isPiped: false,
+              ...(p.state ? { state: p.state } : {}),
+              ...(p.dtlsState ? { dtlsState: p.dtlsState } : {}),
+              fromSnapshot: true,
+            });
+          }
+        }
+        this.emit('subscribed', msg);
+        break;
       case 'producer.added':
       case 'participant.published':
         this.emit('producer.added', msg);

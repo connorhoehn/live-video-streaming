@@ -1789,17 +1789,24 @@ class RecordingManager {
     return legs;
   }
 
-  /**
-   * R3 — spawn one ffmpeg child for a single leg (one participant's
-   * audio+video pair). Factored out of startRecording so dynamic
-   * mid-recording leg-adds reuse the same setup pipeline.
+/**
+   * v3.1 — admit a leg's consumers + transports WITHOUT spawning ffmpeg.
    *
-   * Resolves with { proc, outFile, sdpPath, transports, consumers,
-   *                 videoConsumer, audioConsumer, leg, startedAt }.
-   * Throws on any setup failure; caller is responsible for tearing down
-   * partial state.
+   * Splits the old _spawnLegFfmpeg into two halves so the producer-
+   * lifecycle path can gate ffmpeg-spawn on first-RTP-observed (not on
+   * the mediasoup-control-plane producerAdded event, which fires before
+   * any packet has actually flowed). The other half is _startLegFfmpeg;
+   * the legacy fused entrypoint `_spawnLegFfmpeg` is retained below as a
+   * thin wrapper for the static-cohort startup path and existing tests.
+   *
+   * Resolves with { transports, consumers, videoConsumer, audioConsumer,
+   *                 videoPort, audioPort, portReservations }. Caller
+   * MUST release portReservations + tear down consumers/transports on
+   * any failure between admit and start; we don't do it here because
+   * the producer-lifecycle path holds the admission while it waits for
+   * first RTP.
    */
-  async _spawnLegFfmpeg({ arn, recordingId, leg, segDir }) {
+  async _admitLegConsumers({ arn, leg }) {
     const transports = [];
     const consumers = [];
     const portReservations = [];
@@ -1850,7 +1857,45 @@ class RecordingManager {
         consumers.push(c);
         audioConsumer = c;
       }
-      const sdp = buildSdp({ videoConsumer, videoPort, audioConsumer, audioPort });
+      return { transports, consumers, videoConsumer, audioConsumer, videoPort, audioPort, portReservations };
+    } catch (err) {
+      for (const c of consumers) { try { c.close(); } catch (_) {} }
+      for (const t of transports) {
+        try { this.transportManager.transports.delete(t.id); } catch (_) {}
+        try { t.close(); } catch (_) {}
+      }
+      for (const r of portReservations) { try { r.release(); } catch (_) {} }
+      throw err;
+    }
+  }
+
+  /**
+   * v3.1 — release a pre-spawn admission. Closes consumers + transports
+   * and releases port reservations. Used by the producer-lifecycle path
+   * when a `first-RTP` watchdog times out — the producer was admitted
+   * to mediasoup but never flowed any packets, so we discard the slot
+   * rather than letting ffmpeg sit forever writing nothing.
+   */
+  _releaseLegAdmission(admission) {
+    if (!admission) return;
+    for (const c of (admission.consumers || [])) { try { c.close(); } catch (_) {} }
+    for (const t of (admission.transports || [])) {
+      try { this.transportManager.transports.delete(t.id); } catch (_) {}
+      try { t.close(); } catch (_) {}
+    }
+    for (const r of (admission.portReservations || [])) { try { r.release(); } catch (_) {} }
+  }
+
+  /**
+   * v3.1 — promote an admitted leg into a running ffmpeg child. Writes
+   * the SDP, spawns ffmpeg, resumes consumers, schedules keyframe pokes.
+   * `admission` is the return value of `_admitLegConsumers`. Returns a
+   * legSession shaped identically to the legacy `_spawnLegFfmpeg`'s
+   * resolved value.
+   */
+  _startLegFfmpeg({ arn, recordingId, leg, segDir, admission }) {
+    const { transports, consumers, videoConsumer, audioConsumer, videoPort, audioPort, portReservations } = admission;
+    const sdp = buildSdp({ videoConsumer, videoPort, audioConsumer, audioPort });
       const sdpPath = path.join(segDir, `peer_${leg.legId}.sdp`);
       fs.writeFileSync(sdpPath, sdp);
       const outFile = path.join(segDir, `peer_${leg.legId}.mp4`);
@@ -1913,13 +1958,19 @@ class RecordingManager {
         stderrLogPath,
         repair: null,
       };
+  }
+
+  /**
+   * Legacy fused entrypoint — kept for the static-cohort startup path
+   * and existing tests. Internally an admit-then-start so all paths
+   * funnel through the same primitives.
+   */
+  async _spawnLegFfmpeg({ arn, recordingId, leg, segDir }) {
+    const admission = await this._admitLegConsumers({ arn, leg });
+    try {
+      return this._startLegFfmpeg({ arn, recordingId, leg, segDir, admission });
     } catch (err) {
-      for (const c of consumers) { try { c.close(); } catch (_) {} }
-      for (const t of transports) {
-        try { this.transportManager.transports.delete(t.id); } catch (_) {}
-        try { t.close(); } catch (_) {}
-      }
-      for (const r of portReservations) { try { r.release(); } catch (_) {} }
+      this._releaseLegAdmission(admission);
       throw err;
     }
   }
@@ -2035,14 +2086,18 @@ class RecordingManager {
     // Wire each leg's exit handler so a leg dying mid-recording doesn't
     // silently leave a stale leg in the session (which would otherwise
     // get re-killed during stopRecording and noisily log SIGKILL).
-    for (const ls of legSessions) {
+    // Hoisted to a session method so promoteAdmission (mid-call legs
+    // gated on first-RTP) attaches the same handler.
+    session._wireLegExitLogger = (ls) => {
+      if (!ls || !ls.proc) return;
       ls.proc.on('exit', (code, sig) => {
         if (!session._stopping) {
           log.info({ arn, recordingId, legId: ls.leg.legId, exitCode: code, signal: sig },
                    'leg ffmpeg exited mid-recording');
         }
       });
-    }
+    };
+    for (const ls of legSessions) session._wireLegExitLogger(ls);
 
     try {
       metrics.recordRecordingStarted(cfg.destination || 'local');
@@ -2114,41 +2169,196 @@ class RecordingManager {
     const pendingByParticipant = new Map();
     // participantId -> { firstKind, firstProducerId, timer }
 
-    const spawnAvLeg = async ({ participantId, videoProducerId, audioProducerId }) => {
-      const leg = {
-        legId: `leg-${String(session.legSessions.length + 1).padStart(3, '0')}`,
-        participantId: participantId || null,
-        videoProducerId,
-        audioProducerId,
-      };
+    // v3.1 — first-RTP gate. RoomManager's `producerAdded` fires when
+    // mediasoup accepts the producer's RTP parameters; it does NOT
+    // require the publisher's ICE/DTLS to have completed nor any RTP
+    // to have arrived. The earlier path spawned ffmpeg on that signal
+    // and the result was 0-byte mp4s for every publisher whose
+    // PeerConnection failed mid-handshake (visible in `tracks[]` as
+    // phantom participants). Now we admit consumers in PAUSED state,
+    // resume + arm Consumer.enableTraceEvent(['rtp']) (the same primitive
+    // WHEP uses for session.first_media at whep.js:436-447), and only
+    // spawn ffmpeg once the first packet is observed in transit. Dead
+    // publishers reap after FIRST_RTP_TIMEOUT_MS — no mp4, no tracks[]
+    // entry, no phantom presence in the v3 timeline.
+    const FIRST_RTP_TIMEOUT_MS = 8000;
+    // legId -> { admission, leg, timer, watchKind }
+    // Distinct from pendingByParticipant — pair-debounce holds the
+    // CONTROL-PLANE event for ~5s waiting for the matching kind; this
+    // map holds the ADMITTED resources waiting for actual RTP.
+    const admittedByLegId = new Map();
+
+    const promoteAdmission = ({ legId, leg, admission, watchKind, admittedAt, firstRtpAt }) => {
+      // Producer-lifecycle race: by the time we promote we may have
+      // already started stopping. Bail clean.
+      if (session._stopping) {
+        this._releaseLegAdmission(admission);
+        admittedByLegId.delete(legId);
+        return;
+      }
+      // legId collision guard. spawnAvLeg always picks a fresh id from
+      // legSessions.length, so this should never fire; defensive.
+      if (session.legSessions.some((ls) => ls.leg.legId === legId)) {
+        this._releaseLegAdmission(admission);
+        admittedByLegId.delete(legId);
+        return;
+      }
+      let ls;
       try {
-        const ls = await this._spawnLegFfmpeg({
+        ls = this._startLegFfmpeg({
           arn: session.arn,
           recordingId: session.recordingId,
           leg,
           segDir: session.segDir,
+          admission,
         });
-        session.legSessions.push(ls);
-        session.perPeerOutputs.push(ls.outFile);
-        // v3 timeline: record the join offset (ms from recording start).
-        if (Array.isArray(session.participantEvents)) {
-          session.participantEvents.push({
-            tsMs: Math.max(0, ls.startedAt - session.startedAt.getTime()),
-            type: 'joined',
-            legId: leg.legId,
-            participantId: participantId || null,
-          });
-        }
-        log.info({ arn: session.arn, recordingId: session.recordingId, legId: leg.legId,
-                   participantId, videoProducerId, audioProducerId,
-                   kind: videoProducerId && audioProducerId ? 'av' :
-                         videoProducerId ? 'video' : 'audio' },
-                 'leg added (producer joined)');
-        try { metrics.recordRecordingStarted((session.config && session.config.destination) || 'local'); } catch (_) {}
       } catch (err) {
-        log.warn({ arn: session.arn, participantId, err: err.message }, 'dynamic leg spawn failed');
+        this._releaseLegAdmission(admission);
+        admittedByLegId.delete(legId);
+        log.warn({ arn: session.arn, legId, participantId: leg.participantId, err: err.message },
+                 'leg ffmpeg start failed after first-RTP');
+        return;
       }
+      // Carry forward both timestamps so finalize can distinguish a
+      // slow-flowing publisher from a fast one (diagnostics) and so
+      // the v3 timeline reflects actual presence not control-plane add.
+      ls.admittedAt = admittedAt;
+      ls.firstRtpAt = firstRtpAt;
+      // Override the spawn timestamp so `_finalize` computes
+      // startedAtMs from firstRtpAt (when RTP actually started flowing)
+      // rather than from ffmpeg-spawn time. This is the v3-timeline-
+      // accurate value.
+      ls.startedAt = firstRtpAt;
+      session.legSessions.push(ls);
+      session.perPeerOutputs.push(ls.outFile);
+      session._wireLegExitLogger && session._wireLegExitLogger(ls);
+      admittedByLegId.delete(legId);
+      if (Array.isArray(session.participantEvents)) {
+        session.participantEvents.push({
+          tsMs: Math.max(0, firstRtpAt - session.startedAt.getTime()),
+          type: 'joined',
+          legId,
+          participantId: leg.participantId || null,
+        });
+      }
+      log.info({ arn: session.arn, recordingId: session.recordingId, legId,
+                 participantId: leg.participantId,
+                 videoProducerId: leg.videoProducerId,
+                 audioProducerId: leg.audioProducerId,
+                 kind: leg.videoProducerId && leg.audioProducerId ? 'av' :
+                       leg.videoProducerId ? 'video' : 'audio',
+                 watchKind, admitToRtpMs: firstRtpAt - admittedAt },
+               'leg promoted on first-RTP');
+      try { metrics.recordRecordingStarted((session.config && session.config.destination) || 'local'); } catch (_) {}
     };
+
+    const armFirstRtpGate = ({ legId, leg, admission }) => {
+      const admittedAt = Date.now();
+      // Prefer to watch video — that's the kind that produces the
+      // visible-load-bearing signal. Fall back to audio for audio-only
+      // legs (screen-share-with-no-cam, audio-only participants).
+      const watchConsumer = admission.videoConsumer || admission.audioConsumer || null;
+      const watchKind = admission.videoConsumer ? 'video' : 'audio';
+      if (!watchConsumer) {
+        // No consumers admitted — defensive; should never happen
+        // because admit returns at least one consumer if the leg has
+        // a producer. Treat as already-promoted with no firstRtp signal.
+        log.warn({ arn: session.arn, legId, participantId: leg.participantId },
+                 'leg admitted with no consumers — promoting immediately');
+        promoteAdmission({ legId, leg, admission, watchKind: null,
+                           admittedAt, firstRtpAt: admittedAt });
+        return;
+      }
+      let promoted = false;
+      const promote = (reason) => {
+        if (promoted) return;
+        promoted = true;
+        try { clearTimeout(timer); } catch (_) {}
+        promoteAdmission({ legId, leg, admission, watchKind,
+                           admittedAt, firstRtpAt: Date.now() });
+        log.debug({ arn: session.arn, legId, reason }, 'first-RTP signal');
+      };
+      // Primary: `trace` event with type=rtp fires on the first RTP
+      // packet the consumer FORWARDS to the recording PlainTransport.
+      // Requires `enableTraceEvent(['rtp'])` (best-effort; older
+      // mediasoup test mocks may not implement it).
+      let traceArmed = false;
+      try {
+        if (typeof watchConsumer.enableTraceEvent === 'function') {
+          watchConsumer.enableTraceEvent(['rtp']);
+          traceArmed = true;
+        }
+      } catch (err) {
+        log.debug({ legId, err: err.message }, 'enableTraceEvent failed (will fall back to score)');
+      }
+      const onTrace = (e) => { if (e && e.type === 'rtp') promote('trace.rtp'); };
+      if (traceArmed && typeof watchConsumer.on === 'function') {
+        try { watchConsumer.on('trace', onTrace); } catch (_) {}
+      }
+      // Fallback: consumer.score event — fires when mediasoup
+      // computes a non-zero score for the consumer (RTCP-based,
+      // arrives a fraction of a second after first RTP). Catches
+      // older mediasoup versions and unit-test mocks.
+      const onScore = (s) => {
+        if (s && (s.score == null || s.score > 0)) promote('score');
+      };
+      try {
+        if (watchConsumer.observer && typeof watchConsumer.observer.on === 'function') {
+          watchConsumer.observer.on('score', onScore);
+        }
+      } catch (_) {}
+      // Resume the consumers so RTP can actually start flowing.
+      // (_startLegFfmpeg's K15 200ms resume schedule is bypassed here
+      // because ffmpeg hasn't been spawned yet; we resume directly so
+      // the trace/score events can fire.)
+      setTimeout(() => {
+        try { admission.videoConsumer && admission.videoConsumer.resume(); } catch (_) {}
+        try { admission.audioConsumer && admission.audioConsumer.resume(); } catch (_) {}
+        try { admission.videoConsumer && admission.videoConsumer.requestKeyFrame(); } catch (_) {}
+      }, 50);
+      const timer = setTimeout(() => {
+        if (promoted) return;
+        promoted = true;  // block any late trace/score from racing
+        try { this._releaseLegAdmission(admission); } catch (_) {}
+        admittedByLegId.delete(legId);
+        try { require('../observability/cluster-metrics').incRecordingDeadProducer &&
+              require('../observability/cluster-metrics').incRecordingDeadProducer('no_first_rtp'); } catch (_) {}
+        log.warn({ arn: session.arn, recordingId: session.recordingId,
+                   legId, participantId: leg.participantId,
+                   videoProducerId: leg.videoProducerId,
+                   audioProducerId: leg.audioProducerId,
+                   timeoutMs: FIRST_RTP_TIMEOUT_MS },
+                 'leg admitted but no RTP within first-RTP window — dropping');
+      }, FIRST_RTP_TIMEOUT_MS);
+      admittedByLegId.set(legId, { admission, leg, timer, watchKind });
+    };
+
+    const spawnAvLeg = async ({ participantId, videoProducerId, audioProducerId }) => {
+      const leg = {
+        legId: `leg-${String(session.legSessions.length + 1 + admittedByLegId.size).padStart(3, '0')}`,
+        participantId: participantId || null,
+        videoProducerId,
+        audioProducerId,
+      };
+      let admission;
+      try {
+        admission = await this._admitLegConsumers({ arn: session.arn, leg });
+      } catch (err) {
+        log.warn({ arn: session.arn, participantId, err: err.message }, 'dynamic leg admit failed');
+        return;
+      }
+      log.info({ arn: session.arn, recordingId: session.recordingId, legId: leg.legId,
+                 participantId, videoProducerId, audioProducerId,
+                 kind: videoProducerId && audioProducerId ? 'av' :
+                       videoProducerId ? 'video' : 'audio' },
+               'leg admitted — awaiting first RTP');
+      armFirstRtpGate({ legId: leg.legId, leg, admission });
+    };
+
+    // Expose the admission map so onRemoved + the _unwire teardown can
+    // reap legs that died before first RTP (otherwise their timers
+    // outlive the session).
+    session._admittedByLegId = admittedByLegId;
 
     const onAdded = async (evt) => {
       if (!evt || evt.roomId !== session.arn) return;
@@ -2170,7 +2380,7 @@ class RecordingManager {
       // RTP is dropped — acceptable for v1). For v2 we'd transparently
       // replace the leg's input.
       if (evt.participantId) {
-        const sameSeat = session.legSessions.some(
+        const sameSeatInPromoted = session.legSessions.some(
           (ls) =>
             ls.leg.participantId === evt.participantId
             && (
@@ -2178,10 +2388,20 @@ class RecordingManager {
               || (evt.kind === 'audio' && ls.leg.audioProducerId)
             ),
         );
-        if (sameSeat) {
+        // Also dedup against in-flight admissions waiting on first-RTP
+        // — without this, a reconnect during the first-RTP window
+        // would create a duplicate admission that races the timeout.
+        let sameSeatInAdmitted = false;
+        for (const [, entry] of admittedByLegId) {
+          if (entry.leg.participantId !== evt.participantId) continue;
+          if (evt.kind === 'video' && entry.leg.videoProducerId) { sameSeatInAdmitted = true; break; }
+          if (evt.kind === 'audio' && entry.leg.audioProducerId) { sameSeatInAdmitted = true; break; }
+        }
+        if (sameSeatInPromoted || sameSeatInAdmitted) {
           log.warn({ arn: session.arn, recordingId: session.recordingId,
                      participantId: evt.participantId, kind: evt.kind,
-                     producerId: evt.producerId },
+                     producerId: evt.producerId,
+                     where: sameSeatInPromoted ? 'promoted' : 'admitted' },
                    'duplicate participantId+kind — skipping new leg (reconnect)');
           return;
         }
@@ -2270,6 +2490,22 @@ class RecordingManager {
           return;
         }
       }
+      // v3.1 — admitted leg waiting on first RTP. Producer died before
+      // any packet flowed. Reap the admission so it doesn't sit
+      // burning a port reservation until the first-RTP timeout fires
+      // (and then try to start ffmpeg against a dead producer).
+      for (const [legId, entry] of admittedByLegId) {
+        if (entry.leg.videoProducerId !== evt.producerId
+         && entry.leg.audioProducerId !== evt.producerId) continue;
+        try { clearTimeout(entry.timer); } catch (_) {}
+        try { this._releaseLegAdmission(entry.admission); } catch (_) {}
+        admittedByLegId.delete(legId);
+        log.info({ arn: session.arn, recordingId: session.recordingId,
+                   legId, participantId: entry.leg.participantId,
+                   producerId: evt.producerId },
+                 'admitted producer closed before first RTP — reaping admission');
+        return;
+      }
       const leg = session.legSessions.find(
         (ls) => ls.leg.videoProducerId === evt.producerId
              || ls.leg.audioProducerId === evt.producerId,
@@ -2306,14 +2542,20 @@ class RecordingManager {
     session._unwireProducerLifecycle = () => {
       try { this.roomManager.off('producerAdded', onAdded); } catch (_) {}
       try { this.roomManager.off('producerRemoved', onRemoved); } catch (_) {}
-      // Flush pending pair-debounce timers — if the session is stopping
-      // anyway, force-spawn whatever we have rather than waiting (the
-      // PAIR_WINDOW_MS timeout would fire AFTER stopRecording closes the
-      // session and `session._stopping` would block the spawn).
+      // Flush pair-debounce timers.
       for (const [, entry] of pendingByParticipant) {
         try { clearTimeout(entry.timer); } catch (_) {}
       }
       pendingByParticipant.clear();
+      // Flush first-RTP admissions — the recording is stopping, so any
+      // leg still waiting on first-RTP must be torn down (consumers
+      // closed, port reservations released) rather than left dangling.
+      // No mp4 was ever created so nothing to `tracks[]`-emit.
+      for (const [, entry] of admittedByLegId) {
+        try { clearTimeout(entry.timer); } catch (_) {}
+        try { this._releaseLegAdmission(entry.admission); } catch (_) {}
+      }
+      admittedByLegId.clear();
     };
   }
 

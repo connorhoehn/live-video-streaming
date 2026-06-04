@@ -20,7 +20,7 @@ const metrics = require('../../observability/metrics');
 const clusterMetrics = require('../../observability/cluster-metrics');
 const { computeFanoutSnapshot } = require('../../observability/fanoutSnapshot');
 const { checkStreamQuota, checkViewerQuota } = require('../../middleware/quotaMiddleware');
-const { createWhipRateLimit, createWhepRateLimit } = require('../../middleware/rateLimit');
+const { createWhipRateLimit, createWhepRateLimit, createRouteLimiter } = require('../../middleware/rateLimit');
 const {
   tryClaimIdempotency,
   completeIdempotency,
@@ -576,11 +576,23 @@ module.exports = (deps) => {
   const { channelStore, recordingManager, thumbnailManager, tapManager, recordingDir, channelOwnership, nodeId } = deps;
   const r = express.Router();
 
-  // Build rate-limit middlewares once per router. The factories pick the
-  // Redis backend when `deps.redisMesh.client` is available so limits are
-  // cluster-wide; otherwise they fall back to the in-process limiter.
-  const whipRateLimit = createWhipRateLimit(deps);
-  const whepRateLimit = createWhepRateLimit(deps);
+  // v3.1 — route-level rate-limiters built from the active
+  // RateLimitProfile (production / hangout-dev / legacy-ip /
+  // internal-test). Cold + warm gates are mounted in sequence on the
+  // WHIP path: cold's keyStrategy returns null for authenticated
+  // requests, so each request passes through exactly one gate.
+  // RATE_LIMIT_PROFILE env var picks the profile; production is the
+  // default. Per-channel overrides via `channel.rateLimitProfile` are
+  // a planned follow-up.
+  const whipColdLimit = createRouteLimiter(deps, 'whip.cold');
+  const whipWarmLimit = createRouteLimiter(deps, 'whip.warm');
+  const whepCreateLimit = createRouteLimiter(deps, 'whep.create');
+  // Legacy-shaped aliases for back-compat with other mount sites that
+  // still reference `whipRateLimit` / `whepRateLimit` as a single
+  // chain. Composed as a tuple of (cold, warm) so the runtime semantics
+  // are equivalent to the production profile's split gating.
+  const whipRateLimit = [whipColdLimit, whipWarmLimit];
+  const whepRateLimit = whepCreateLimit;
 
   // Phase 3: redirect ARN-scoped requests to the owning pod if different.
   // Applies ONLY to routes that reach live producer/recording/thumbnail state;

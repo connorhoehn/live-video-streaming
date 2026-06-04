@@ -79,13 +79,43 @@ function _hasMeshPipedProducerForArn(deps, arn) {
   return false;
 }
 
+/**
+ * Find a producer matching kind + optional participantId filter. Returns:
+ *   - `{ producerId, participantId }` when a ready producer is found
+ *   - `null` with diagnostics on the second return (so the caller can
+ *     distinguish "channel empty" / "filtered out" / "not ready yet")
+ *
+ * Diagnostics shape:
+ *   { foundButNotReady: bool,  // a producer exists for the target kind
+ *                              // but its transport isn't DTLS-ready
+ *     dtlsStatesSeen: string[],// the actual dtlsState values we walked past
+ *     filteredByExclude: bool, // we skipped at least one by exclude
+ *     filteredByTarget: bool   // targetParticipantId was set, did NOT match
+ *   }
+ *
+ * Callers should use the foundButNotReady flag to emit 425 "Too Early"
+ * (the target's PeerConnection hasn't completed handshake) vs 409 "no
+ * producers" (the channel really is empty for this filter).
+ */
 function findProducerOfKind(deps, arn, kind, participantId, opts) {
   const exclude = opts && opts.exclude;
   const room = deps.roomManager.getRoom(arn);
+  const diag = {
+    foundButNotReady: false,
+    dtlsStatesSeen: [],
+    filteredByExclude: false,
+    filteredByTarget: false,
+  };
   if (room) {
     for (const [pid, part] of room.participants) {
-      if (participantId && pid !== participantId) continue;
-      if (_matchesExcluded(pid, exclude)) continue;
+      if (participantId && pid !== participantId) {
+        diag.filteredByTarget = true;
+        continue;
+      }
+      if (_matchesExcluded(pid, exclude)) {
+        diag.filteredByExclude = true;
+        continue;
+      }
       for (const p of part.producers.values()) {
         if (p.kind !== kind) continue;
         const live = deps.transportManager && deps.transportManager.getProducer(p.id);
@@ -94,10 +124,18 @@ function findProducerOfKind(deps, arn, kind, participantId, opts) {
         // Accept 'connecting' — mediasoup's consume() waits for DTLS to
         // complete before forwarding RTP, so we don't need to gate here.
         const tInfo = deps.transportManager.getTransportForProducer(p.id);
-        if (tInfo && tInfo.transport
-            && tInfo.transport.dtlsState !== 'connected'
-            && tInfo.transport.dtlsState !== 'connecting') continue;
-        return { producerId: p.id, participantId: pid };
+        const dtlsState = tInfo && tInfo.transport ? tInfo.transport.dtlsState : null;
+        if (dtlsState) diag.dtlsStatesSeen.push(dtlsState);
+        if (dtlsState && dtlsState !== 'connected' && dtlsState !== 'connecting') {
+          // Producer present for the requested target+kind but its
+          // PeerConnection is `new` (or `closed`/`failed`). The CALLER
+          // should differentiate: if `participantId` was set and we saw
+          // a `new` dtlsState here, this is a transient race not a
+          // missing producer.
+          diag.foundButNotReady = true;
+          continue;
+        }
+        return [{ producerId: p.id, participantId: pid }, diag];
       }
     }
   }
@@ -107,10 +145,10 @@ function findProducerOfKind(deps, arn, kind, participantId, opts) {
       if (info.roomId !== arn || info.kind !== kind) continue;
       if (participantId && info.participantId !== participantId) continue;
       if (_matchesExcluded(info.participantId, exclude)) continue;
-      return { producerId: id, participantId: info.participantId };
+      return [{ producerId: id, participantId: info.participantId }, diag];
     }
   }
-  return null;
+  return [null, diag];
 }
 
 module.exports = (deps) => {
@@ -354,12 +392,20 @@ module.exports = (deps) => {
         excludeParticipantId, roomMembers,
       }, 'WHEP request — room snapshot');
     }
+    // Track whether any lookup failed because the target's transport
+    // wasn't DTLS-ready (vs the channel being genuinely empty for the
+    // filter). 425 is reserved for the FIRST case so the FE knows to
+    // retry — Agent 2 audit: a single 409 = permanent empty tile
+    // because the client's _subscribers.has(rawId) gate blocks retry.
+    let anyKindNotYetReady = false;
+    const notReadyDiag = [];
     for (const m of parsed.media) {
       if (m.type !== 'audio' && m.type !== 'video') continue;
-      const found = findProducerOfKind(deps, arn, m.type, targetParticipantId, { exclude: excludeParticipantId });
+      const [found, diag] = findProducerOfKind(deps, arn, m.type, targetParticipantId, { exclude: excludeParticipantId });
       if (!found) {
         // W5 — distinguish "no producers exist" from "all producers filtered
-        // by exclude". Without this, the WHEP returns 409 with zero context.
+        // by exclude" from "producer there but DTLS not ready". The
+        // last case yields 425 (retry) instead of 409 (terminal).
         let producerKindsSeen = [];
         let excludedSelfWhenSet = false;
         if (room) {
@@ -375,7 +421,20 @@ module.exports = (deps) => {
         req.log.warn({
           kind: m.type, targetParticipantId, excludeParticipantId,
           roomParticipantCount, producerKindsSeen, excludedSelfWhenSet,
+          // v3.1 diagnostic: surface the ACTUAL dtlsState the lookup
+          // walked past + whether a target-matching producer existed
+          // but was DTLS-pending. Previously the log claimed "kinds
+          // present" but didn't say WHY they weren't usable, leading
+          // operators to chase phantom bugs.
+          dtlsStatesSeen: diag.dtlsStatesSeen,
+          foundButNotReady: diag.foundButNotReady,
+          filteredByTarget: diag.filteredByTarget,
+          filteredByExclude: diag.filteredByExclude,
         }, 'WHEP producer lookup — none available');
+        if (diag.foundButNotReady && targetParticipantId) {
+          anyKindNotYetReady = true;
+          notReadyDiag.push({ kind: m.type, dtlsStatesSeen: diag.dtlsStatesSeen });
+        }
         producerSurrogates.push(null);
         continue;
       }
@@ -468,6 +527,26 @@ module.exports = (deps) => {
     }
 
     if (consumers.length === 0) {
+      // v3.1 — split 425 (target's PeerConnection not ready yet, retry)
+      // from 409 (channel really has no producers, terminal). The FE's
+      // discovery state machine must NOT cache 425 in `_subscribers`;
+      // the next `producer.added` for the same target should re-issue
+      // the WHEP.
+      if (anyKindNotYetReady) {
+        req.log.info({ targetParticipantId, notReadyDiag },
+                     'WHEP target producer(s) not yet DTLS-ready — returning 425 Too Early');
+        // Idempotency: don't releaseIdempotency here — the operation
+        // isn't a failure, it's a retry signal. The pending claim TTL
+        // covers the retry window.
+        return res.status(425)
+          .set('Retry-After', '1')
+          .type('application/json')
+          .send(JSON.stringify({
+            error: 'target producer not yet ready — retry',
+            retryAfter: 1,
+            targetParticipantId: targetParticipantId || null,
+          }));
+      }
       req.log.warn('WHEP no producers available — returning 409');
       return res.status(409).type('text/plain').send('no producers available in channel');
     }

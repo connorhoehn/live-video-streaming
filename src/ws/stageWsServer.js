@@ -396,6 +396,55 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
         }
       }
 
+      // v3.1 (Agent 2 audit, Option C) — atomic ProducerSet snapshot
+      // folded into the `subscribed` ack. Removes the race window
+      // where a client opens the WS, starts publishing in parallel,
+      // and issues WHEPs against a not-yet-replayed peer list. With
+      // the snapshot inline, `subscribed` is a true barrier the client
+      // waits on before any WHEP.
+      //
+      // The post-ack `producer.added` replay below remains for two
+      // reasons: (1) gap-replay from a prior session uses lastEventId,
+      // (2) older lvs-client versions still drive subscription off
+      // those events. We can drop the duplicate when all consumers
+      // have moved to snapshot-based discovery.
+      const subscribedSnapshot = [];
+      if (roomManager && typeof roomManager.getRoomProducers === 'function') {
+        try {
+          const existing = roomManager.getRoomProducers(arn, selfId);
+          for (const p of existing) {
+            // Same self-filter as the legacy per-frame replay path:
+            // a publisher's own primary + ':screen' sub-pid shouldn't
+            // appear in their own snapshot.
+            if (selfId && typeof p.participantId === 'string'
+                && p.participantId.startsWith(selfId + ':')) continue;
+            let state;
+            const liveProd = transportManager
+              && typeof transportManager.getProducer === 'function'
+              && transportManager.getProducer(p.id);
+            if (liveProd && liveProd.appData && liveProd.appData.state) {
+              state = liveProd.appData.state;
+            }
+            // dtlsState is the load-bearing signal for "can this
+            // peer be consumed yet" — the FE can hold WHEP issuance
+            // for not-yet-ready peers, or issue + retry on 425.
+            const tInfo = transportManager
+              && typeof transportManager.getTransportForProducer === 'function'
+              && transportManager.getTransportForProducer(p.id);
+            const dtlsState = tInfo && tInfo.transport ? tInfo.transport.dtlsState : null;
+            subscribedSnapshot.push({
+              producerId: p.id,
+              participantId: p.participantId,
+              kind: p.kind,
+              ...(state ? { state } : {}),
+              ...(dtlsState ? { dtlsState } : {}),
+            });
+          }
+        } catch (e) {
+          connLog.warn({ err: e.message }, 'subscribed-snapshot enumeration failed (will fall back to per-frame replay)');
+        }
+      }
+
       try {
         ws.send(JSON.stringify({
           type: 'subscribed',
@@ -403,6 +452,10 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
           ...(memberId ? { memberId } : {}),
           ...(userId ? { userId } : {}),
           isOwner,
+          // v3.1 — atomic peer-list snapshot. Older clients ignore
+          // unknown fields; new clients use this to issue WHEPs
+          // without waiting for the per-frame replay stream.
+          producers: subscribedSnapshot,
         }));
       } catch (_) { /* */ }
 

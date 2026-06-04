@@ -251,6 +251,19 @@ const recordingSilentEmptyTotal = new Counter({
   registers: [register]
 });
 
+// v3.1 — leg admitted on producerAdded but never received RTP within
+// the first-RTP window (default 8s). Cause is upstream: publisher's
+// browser PeerConnection failed ICE/DTLS before flowing any packets.
+// Distinct from silent-empty (which is ffmpeg-side) because no ffmpeg
+// child was ever spawned. Labels:
+//   reason: 'no_first_rtp' | 'producer_closed_pre_rtp' (future)
+const recordingDeadProducerTotal = new Counter({
+  name: 'lvs_recording_dead_producer_total',
+  help: 'Producer admitted to recording leg but never flowed RTP — leg reaped without spawning ffmpeg',
+  labelNames: ['reason'],
+  registers: [register]
+});
+
 // Initialize unlabeled gauges/counters so /metrics shows them as 0 immediately
 // rather than waiting for the first set/inc call. Labeled metrics only appear
 // after their first labels() call, which is the prom-client convention.
@@ -324,6 +337,7 @@ module.exports = {
   recordingFinalizeHardCeilingTotal,
   recordingRepairTotal,
   recordingSilentEmptyTotal,
+  recordingDeadProducerTotal,
   channelForwardProxiedTotal,
   admissionGateUtilization,
   activeSessions,
@@ -354,6 +368,8 @@ module.exports = {
   // 2026-06-02 silent-crash fix: ffmpeg exited (clean OR torn-down) with
   // no playable media. Operator alerts on rate > 0 / 5m.
   incRecordingSilentEmpty: () => recordingSilentEmptyTotal.inc(),
+  // reason: 'no_first_rtp'
+  incRecordingDeadProducer: (reason) => recordingDeadProducerTotal.labels(reason || 'no_first_rtp').inc(),
   // Transparent proxy hop. kind: 'whip' | 'whep'. status: 'success' | 'error'.
   // See `channelForwardProxiedTotal` declaration for the success/error
   // semantics (success = proxy hop worked end-to-end; error = transport

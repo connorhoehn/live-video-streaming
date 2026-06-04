@@ -27,8 +27,14 @@ class InMemoryRateLimiter {
   constructor() {
     // Map<IP, Array<timestamp>>
     this.requests = new Map();
-    // Cleanup interval to prevent memory leak
+    // Cleanup interval to prevent memory leak. .unref() so the timer
+    // doesn't keep the Node event loop alive — important for test
+    // runners that import this module and don't explicitly destroy()
+    // the singleton.
     this.cleanupInterval = setInterval(() => this.cleanup(), 60000);
+    if (typeof this.cleanupInterval.unref === 'function') {
+      this.cleanupInterval.unref();
+    }
   }
 
   cleanup() {
@@ -170,23 +176,41 @@ function pickBackend(deps) {
  * @param {string} [options.keyPrefix] - Redis key namespace ('ratelimit:whip' / 'ratelimit:whep')
  * @returns {Function} Express middleware
  */
-function rateLimitMiddleware({ windowMs, maxRequests, message = 'Too many requests', limiter, keyPrefix = 'ratelimit' }) {
+function rateLimitMiddleware({ windowMs, maxRequests, message = 'Too many requests', limiter, keyPrefix = 'ratelimit', keyStrategy }) {
   const backend = limiter || inMemorySingleton;
   return async (req, res, next) => {
-    const ip = req.ip || req.connection.remoteAddress || 'unknown';
+    // v3.1 — keyStrategy lets the caller choose how to derive the
+    // bucket: by IP (legacy), by JWT mid (warm-path identity), by
+    // transportId (PATCH per-resource), etc. Returning null skips the
+    // gate — used by `cold-or-warm` so authenticated requests pass
+    // straight through this middleware (a sibling middleware applies
+    // the warm-path limit).
+    let bucketKey;
+    if (typeof keyStrategy === 'function') {
+      try { bucketKey = keyStrategy(req); }
+      catch (err) {
+        log.warn({ err: err.message }, 'rate-limit keyStrategy threw; defaulting to ip');
+        bucketKey = req.ip || (req.connection && req.connection.remoteAddress) || 'unknown';
+      }
+      if (bucketKey === null || bucketKey === undefined) {
+        return next();
+      }
+    } else {
+      bucketKey = req.ip || (req.connection && req.connection.remoteAddress) || 'unknown';
+    }
     let result;
     try {
-      result = await backend.check(ip, windowMs, maxRequests, keyPrefix);
+      result = await backend.check(bucketKey, windowMs, maxRequests, keyPrefix);
     } catch (err) {
       // Redis hiccup or other backend failure — log + fall back to in-memory
       // so a transient outage doesn't unbound the limiter. Same shape contract.
-      log.warn({ err: err.message, ip }, 'rate-limit backend error; falling back to in-memory');
-      result = await inMemorySingleton.check(ip, windowMs, maxRequests, keyPrefix);
+      log.warn({ err: err.message, bucketKey }, 'rate-limit backend error; falling back to in-memory');
+      result = await inMemorySingleton.check(bucketKey, windowMs, maxRequests, keyPrefix);
     }
 
     if (!result.allowed) {
       const retryAfter = Math.ceil(result.resetMs / 1000);
-      log.warn({ ip, current: result.current, limit: result.limit, retryAfter, keyPrefix }, 'rate limit exceeded');
+      log.warn({ bucketKey, current: result.current, limit: result.limit, retryAfter, keyPrefix }, 'rate limit exceeded');
       return res.status(429)
         .set('Retry-After', String(retryAfter))
         .set('X-RateLimit-Limit', String(result.limit))
@@ -239,6 +263,50 @@ function createWhepRateLimit(deps) {
   });
 }
 
+/**
+ * v3.1 — route-level limiter factory. Replaces the per-route
+ * createWhipRateLimit / createWhepRateLimit pair with a generic
+ * `createRouteLimiter(deps, routeName)` that resolves the limit from
+ * the active RateLimitProfile. Mount it like:
+ *   r.post('/:arn/whip', createRouteLimiter(deps, 'whip.cold'), createRouteLimiter(deps, 'whip.warm'), handler)
+ *
+ * Per Agent 1 audit, BOTH cold and warm gates can be mounted on the
+ * same WHIP route: the cold gate uses `cold-or-warm` keyStrategy which
+ * returns null (skip) for authenticated requests, so each request
+ * passes through exactly one of the two limits.
+ *
+ * Returns a no-op middleware when the route is configured as `null` in
+ * the profile (e.g. PATCH gates absent in legacy-ip).
+ */
+function createRouteLimiter(deps, routeName, opts) {
+  const { resolveProfile } = require('./rateLimitProfiles/profiles');
+  const { getStrategy } = require('./rateLimitProfiles/keyStrategies');
+  // Profile resolved at middleware-build time. Per-channel overrides
+  // happen via a different code path (channel-aware limiter would
+  // resolve at request-time using deps.channelStore — out of scope for
+  // initial cut; channel-level overrides land in a follow-up so this
+  // initial change is reviewable).
+  const profile = (opts && opts.profile) || resolveProfile({ envName: opts && opts.envName });
+  const routeCfg = profile.routes && profile.routes[routeName];
+  if (!routeCfg) {
+    // Route disabled in this profile (e.g. legacy-ip has null PATCH).
+    return (req, res, next) => next();
+  }
+  const keyStrategy = getStrategy(routeCfg.key);
+  if (!keyStrategy) {
+    log.warn({ routeName, key: routeCfg.key }, 'rateLimit: unknown keyStrategy; mounting no-op');
+    return (req, res, next) => next();
+  }
+  return rateLimitMiddleware({
+    windowMs: routeCfg.windowMs,
+    maxRequests: routeCfg.max,
+    message: routeCfg.message || 'Too many requests',
+    limiter: pickBackend(deps),
+    keyPrefix: `ratelimit:${routeName}`,
+    keyStrategy,
+  });
+}
+
 // Legacy module-level middlewares — in-memory only. Kept for the test suite
 // and any caller still importing the named exports. New routes should call
 // the factories above so production deployments benefit from the Redis
@@ -261,6 +329,7 @@ module.exports = {
   rateLimitMiddleware,
   createWhipRateLimit,
   createWhepRateLimit,
+  createRouteLimiter,
   whipRateLimit,
   whepRateLimit,
   // Export for testing

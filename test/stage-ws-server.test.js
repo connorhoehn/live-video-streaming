@@ -281,11 +281,16 @@ async function testLateJoinerReceivesReplayedProducers() {
     (m) => m.type === 'producer.added' && m.producerId === 'pr-existing-aud',
   );
 
-  // Self-exclusion contract: getRoomProducers called with the joiner's own id
-  // so the SDK doesn't get a frame for its own producer.
-  assert.strictEqual(calls.length, 1, 'getRoomProducers should be called once');
-  assert.strictEqual(calls[0].roomArn, arn);
-  assert.strictEqual(calls[0].selfParticipantId, 'p-alice');
+  // v3.1: getRoomProducers is now called TWICE per subscribe — once
+  // to build the atomic snapshot folded into the `subscribed` ack
+  // (Agent 2 audit), once for the legacy per-frame producer.added
+  // replay still emitted for older lvs-client versions. Both passes
+  // use the SAME self-exclusion contract.
+  assert.strictEqual(calls.length, 2, 'getRoomProducers called twice: snapshot + legacy replay');
+  for (const c of calls) {
+    assert.strictEqual(c.roomArn, arn);
+    assert.strictEqual(c.selfParticipantId, 'p-alice');
+  }
 
   // Frame shape must match _fanOutLocal (makeHubSubscriber.emit) output:
   // flat top-level fields, channelArn, occurredAt.
@@ -344,8 +349,12 @@ async function testNoReplayWhenRoomEmpty() {
   // Settle window — any spurious replay frames would land here.
   await new Promise((r) => setTimeout(r, 80));
 
-  assert.strictEqual(calls.length, 1, 'getRoomProducers still queried even when empty');
-  assert.strictEqual(calls[0].selfParticipantId, 'p-solo');
+  // v3.1: 2 calls (snapshot + legacy replay). Both must still query
+  // even on an empty room so the late joiner sees the same answer.
+  assert.strictEqual(calls.length, 2, 'getRoomProducers still queried twice even when empty');
+  for (const c of calls) {
+    assert.strictEqual(c.selfParticipantId, 'p-solo');
+  }
 
   const added = messages.filter((m) => m.type === 'producer.added');
   assert.strictEqual(added.length, 0,
