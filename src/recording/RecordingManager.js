@@ -2315,6 +2315,23 @@ class RecordingManager {
           });
           return;
         }
+        // Screen-share producers (participantId `${basePid}:screen`) are
+        // always published video-only — no audio peer will arrive to
+        // close the pair. Without this bypass every mid-call screen-share
+        // sits in pendingByParticipant for the full PAIR_WINDOW_MS (5s)
+        // before the leg is admitted + resumed, so the first ~5s of
+        // screen content is clipped from the recording head. The
+        // sameProducer / sameSeat guards above already cover the
+        // duplicate-producer reconnect path; this branch is only the
+        // genuine first-screen-frame admit.
+        if (pid.endsWith(':screen')) {
+          await spawnAvLeg({
+            participantId: pid,
+            videoProducerId: kind === 'video' ? evt.producerId : null,
+            audioProducerId: kind === 'audio' ? evt.producerId : null,
+          });
+          return;
+        }
         const timer = setTimeout(() => {
           const entry = pendingByParticipant.get(pid);
           if (!entry) return;

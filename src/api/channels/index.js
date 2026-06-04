@@ -576,6 +576,29 @@ function serveFileRange(req, res, filePath, contentType) {
   pipeWithErrorGuard({ start, end });
 }
 
+/**
+ * Decide whether a WHIP DELETE handler should release this arn's
+ * ChannelOwnership claim. Releasing too eagerly creates a split-ownership
+ * window where another pod could claim the arn while sibling transports
+ * (camera while screen tears down, or co-publishers) are still active on
+ * this pod.
+ *
+ * Returns true (= release) iff no participant in the room still owns at
+ * least one producer. `room == null` (auto-closed empty room) also
+ * returns true. The caller has already invoked `roomManager.leaveRoom`
+ * on the participant tied to the DELETE'd transport, so this room view
+ * already excludes the DELETE'd participant.
+ *
+ * Exported on module.exports for unit tests; not part of the public API.
+ */
+function shouldReleaseArnOnDelete(room) {
+  if (!room) return true;
+  for (const p of room.participants.values()) {
+    if (p && p.producers && p.producers.size > 0) return false;
+  }
+  return true;
+}
+
 module.exports = (deps) => {
   const { channelStore, recordingManager, thumbnailManager, tapManager, recordingDir, channelOwnership, nodeId } = deps;
   const r = express.Router();
@@ -730,10 +753,23 @@ module.exports = (deps) => {
       try { entry.transport.close(); } catch (_) {}
       transportManager.transports.delete(transportId);
       // Phase 3: release ownership so another pod can claim on next publish.
-      if (deps.coordination) {
-        deps.coordination.releaseChannel(arn).catch(() => {});
-      } else if (deps.channelOwnership) {
-        deps.channelOwnership.release(arn).catch(() => {});
+      //
+      // Only release when no publisher transports remain on this pod for this
+      // arn — otherwise we'd hand ownership away while sibling transports
+      // (camera while screen tears down, or co-publishers) are still active.
+      // This race was masked pre-c8a0c22 because camera+screen shared one
+      // transport (`memberId` collapsed the screen pid). Post-fix they're
+      // independent, so stopping screen-share would otherwise unclaim the
+      // arn while the camera keeps publishing — a sibling pod could then
+      // claim the same arn and split ownership, breaking new-joiner WHEPs
+      // and routed recording-status polls. See screen-share-fanout sweep
+      // 2026-06-04.
+      if (shouldReleaseArnOnDelete(roomManager.getRoom(arn))) {
+        if (deps.coordination) {
+          deps.coordination.releaseChannel(arn).catch(() => {});
+        } else if (deps.channelOwnership) {
+          deps.channelOwnership.release(arn).catch(() => {});
+        }
       }
 
       // Decrement stream counter on teardown (hub#798). Idempotent —
@@ -1803,3 +1839,4 @@ module.exports = (deps) => {
 // Exported for integration tests that exercise the WHIP handler without
 // constructing the full express router (auth + rate-limit + quota stack).
 module.exports.makeWhipHandler = makeWhipHandler;
+module.exports.shouldReleaseArnOnDelete = shouldReleaseArnOnDelete;

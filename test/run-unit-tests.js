@@ -189,6 +189,7 @@ const NODE_TEST_FILES = [
   'dvr/DvrPlaylist.test.js',
   'api/admin/disconnect-session.test.js',
   'whep-sustained-pli.test.js',
+  'whip-delete-release-guard.test.js',
 ];
 
 async function runTest(file) {
