@@ -36,6 +36,7 @@ function runTest(name, fn) {
 // duplicate-handler error.
 function makeMockPipeTransport() {
   const produced = new Set();
+  const producers = new Map();
   return {
     produce: async ({ id, kind, rtpParameters, appData }) => {
       if (produced.has(id)) {
@@ -44,13 +45,24 @@ function makeMockPipeTransport() {
         throw err;
       }
       produced.add(id);
-      return {
+      // Track the close-handler so tests can trigger producerUnpiped
+      // by calling producer.observer._fireClose().
+      let closeHandler = null;
+      const prod = {
         id,
         kind,
-        observer: { once: () => {} },
+        observer: {
+          once: (event, handler) => {
+            if (event === 'close') closeHandler = handler;
+          },
+          _fireClose: () => { if (closeHandler) closeHandler(); },
+        },
       };
+      producers.set(id, prod);
+      return prod;
     },
     _produced: produced,
+    _producers: producers,
   };
 }
 
@@ -193,6 +205,81 @@ async function testConcurrentDuplicateProduceIsSafe() {
     'concurrent duplicate produce MUST call mediasoup produce only once');
 }
 
+async function testProducerPipedEventEmitted() {
+  // BUG #7 from the 2026-06-04 screen-share follow-up sweep: cross-pod
+  // producers fanned-out mid-recording were silently absent from the
+  // recording because MeshPipeManager didn't emit any event for them.
+  // RecordingManager._wireProducerLifecycle subscribed only to
+  // RoomManager.producerAdded. Fix: emit producerPiped after the
+  // pipedProducers.set. This test locks the event contract.
+  const { mgr } = makeMgr();
+  const events = [];
+  mgr.on('producerPiped', (e) => events.push(e));
+  await mgr.handleRemoteProduce({
+    sourceNodeId: 'sfu-0', originalProducerId: 'orig-screen', id: 'piped-screen',
+    kind: 'video', rtpParameters: { codecs: [] }, paused: false,
+    roomId: 'arn:test', participantId: 'alice:screen',
+  });
+  assert.strictEqual(events.length, 1);
+  assert.strictEqual(events[0].roomId, 'arn:test');
+  assert.strictEqual(events[0].participantId, 'alice:screen');
+  assert.strictEqual(events[0].producerId, 'piped-screen');
+  assert.strictEqual(events[0].kind, 'video');
+  assert.strictEqual(events[0].sourceNodeId, 'sfu-0');
+  assert.strictEqual(events[0].originalProducerId, 'orig-screen');
+}
+
+async function testProducerUnpipedEventEmittedOnClose() {
+  // Symmetric: piped producer closes (sharer disconnects, pipe torn
+  // down) — emit producerUnpiped so RecordingManager closes the leg
+  // cleanly (SIGINT to ffmpeg, participantEvents.left stamp). Without
+  // this, ffmpeg keeps reading silenced input until the consumer
+  // auto-closes — no clean moov, no left event in the timeline.
+  const { mgr, pipeTransport } = makeMgr();
+  const events = [];
+  mgr.on('producerUnpiped', (e) => events.push(e));
+  await mgr.handleRemoteProduce({
+    sourceNodeId: 'sfu-0', originalProducerId: 'orig-v', id: 'piped-v',
+    kind: 'video', rtpParameters: { codecs: [] }, paused: false,
+    roomId: 'arn:test', participantId: 'bob',
+  });
+  // Trigger the producer's close-handler — same path as mediasoup's
+  // real observer.once('close', ...) firing when the producer dies.
+  pipeTransport._producers.get('piped-v').observer._fireClose();
+  assert.strictEqual(events.length, 1);
+  assert.strictEqual(events[0].roomId, 'arn:test');
+  assert.strictEqual(events[0].participantId, 'bob');
+  assert.strictEqual(events[0].producerId, 'piped-v');
+  assert.strictEqual(events[0].kind, 'video');
+  // pipedProducers map is also cleared (existing behavior).
+  assert.strictEqual(mgr.pipedProducers.has('piped-v'), false);
+}
+
+async function testProducerPipedNotEmittedOnIdempotentRetry() {
+  // Defense: duplicate handleRemoteProduce returns the same producer id
+  // but should NOT emit producerPiped twice — otherwise a retried
+  // RPC would double-register the leg in RecordingManager (the sameProducer
+  // guard at RecordingManager.js:2259 catches it eventually but no point
+  // doing the work).
+  const { mgr } = makeMgr();
+  const events = [];
+  mgr.on('producerPiped', (e) => events.push(e));
+  await mgr.handleRemoteProduce({
+    sourceNodeId: 'sfu-0', originalProducerId: 'o1', id: 'p1',
+    kind: 'video', rtpParameters: { codecs: [] }, paused: false,
+    roomId: 'arn:test', participantId: 'alice',
+  });
+  await mgr.handleRemoteProduce({
+    sourceNodeId: 'sfu-0', originalProducerId: 'o1', id: 'p1',
+    kind: 'video', rtpParameters: { codecs: [] }, paused: false,
+    roomId: 'arn:test', participantId: 'alice',
+  });
+  // The duplicate retry path returns the same producer without calling
+  // produce again — the producerPiped emit lives in the produce-success
+  // branch only.
+  assert.strictEqual(events.length, 1);
+}
+
 async function main() {
   console.log('\n=== MeshPipeManager.handleRemoteProduce idempotency ===');
   const cases = [
@@ -201,6 +288,9 @@ async function main() {
     ['different ids both produce normally', testDifferentIdsBothProduce],
     ['cross-source duplicate id is also idempotent (mediasoup already_exists → safe)', testDuplicateIdFromDifferentSourceIsAlsoIdempotent],
     ['concurrent duplicate produce is safe (in-flight guard)', testConcurrentDuplicateProduceIsSafe],
+    ['producerPiped event is emitted on successful produce', testProducerPipedEventEmitted],
+    ['producerUnpiped event is emitted when the piped producer closes', testProducerUnpipedEventEmittedOnClose],
+    ['producerPiped is NOT emitted on idempotent duplicate retry', testProducerPipedNotEmittedOnIdempotentRetry],
   ];
   const results = [];
   for (const [name, fn] of cases) {

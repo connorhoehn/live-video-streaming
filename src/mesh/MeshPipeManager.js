@@ -16,6 +16,7 @@
  *     repeated calls for the same producer are no-ops on already-piped
  *     remotes.
  */
+const { EventEmitter } = require('events');
 const { withOperationTimeout, OperationTimeoutError } = require('distributed-core');
 const log = require('../log').child({ subsystem: 'mesh-pipe' });
 
@@ -40,7 +41,7 @@ function makeRedisMeshShim(redisMesh) {
   };
 }
 
-class MeshPipeManager {
+class MeshPipeManager extends EventEmitter {
   constructor({
     nodeId, router, transportManager, redisMesh, coordination,
     listenIp, announcedIp,
@@ -50,6 +51,12 @@ class MeshPipeManager {
     peerMessaging,
     peerDispatcher,
   }) {
+    super();
+    // Listener cap: RecordingManager and any future cross-pod consumers
+    // (presence?) subscribe to producerPiped / producerUnpiped. A handful
+    // of listeners; the default 10 is plenty but be explicit so a future
+    // wire-up doesn't trip the warning.
+    this.setMaxListeners(32);
     this.nodeId = nodeId;
     this.router = router;
     this.transportManager = transportManager;
@@ -452,8 +459,36 @@ class MeshPipeManager {
     this.pipedProducers.set(pipedProducer.id, {
       sourceNodeId, originalProducerId, kind, roomId, participantId
     });
+    // Surface the piped producer to in-process subscribers (RecordingManager)
+    // so a mid-recording cross-pod producer doesn't silently miss the
+    // capture. Without this emit, RecordingManager's
+    // _wireProducerLifecycle only catches piped producers via its
+    // startup sweep (findAllProducersForChannel reads pipedProducers
+    // once at recording-start); anything fanned-out AFTER that sweep
+    // was invisible to the lifecycle path. See screen-share follow-up
+    // sweep 2026-06-04.
+    this.emit('producerPiped', {
+      roomId,
+      participantId,
+      producerId: pipedProducer.id,
+      kind,
+      sourceNodeId,
+      originalProducerId,
+    });
     pipedProducer.observer.once('close', () => {
       this.pipedProducers.delete(pipedProducer.id);
+      // Symmetric to producerPiped — let subscribers (RecordingManager)
+      // close the leg cleanly. Without this, ffmpeg keeps reading until
+      // the upstream consumer silences out; no SIGINT, no clean moov,
+      // no participantEvents.left timeline stamp.
+      this.emit('producerUnpiped', {
+        roomId,
+        participantId,
+        producerId: pipedProducer.id,
+        kind,
+        sourceNodeId,
+        originalProducerId,
+      });
     });
 
     return { id: pipedProducer.id };

@@ -2448,9 +2448,27 @@ class RecordingManager {
     };
     this.roomManager.on('producerAdded', onAdded);
     this.roomManager.on('producerRemoved', onRemoved);
+    // Also catch cross-pod producers fanned-out mid-recording via
+    // MeshPipeManager. The wire format of producerPiped / producerUnpiped
+    // matches RoomManager's producerAdded / producerRemoved
+    // ({ roomId, participantId, producerId, kind, ... }) so the same
+    // handlers consume both. Without this hook, producers piped to
+    // this pod AFTER recording-start are silently absent from the leg
+    // set — RecordingManager's startup sweep only reads pipedProducers
+    // once. See screen-share-fanout follow-up sweep 2026-06-04. Guarded
+    // because not every test rig wires meshPipeManager.
+    const meshPipe = this.meshPipeManager;
+    if (meshPipe && typeof meshPipe.on === 'function') {
+      meshPipe.on('producerPiped', onAdded);
+      meshPipe.on('producerUnpiped', onRemoved);
+    }
     session._unwireProducerLifecycle = () => {
       try { this.roomManager.off('producerAdded', onAdded); } catch (_) {}
       try { this.roomManager.off('producerRemoved', onRemoved); } catch (_) {}
+      if (meshPipe && typeof meshPipe.off === 'function') {
+        try { meshPipe.off('producerPiped', onAdded); } catch (_) {}
+        try { meshPipe.off('producerUnpiped', onRemoved); } catch (_) {}
+      }
       // Flush pair-debounce timers.
       for (const [, entry] of pendingByParticipant) {
         try { clearTimeout(entry.timer); } catch (_) {}

@@ -253,10 +253,13 @@ module.exports = (deps) => {
     if (!deps.admissionGate.acquire()) {
       clusterMetrics.incAdmissionGateRejected();
       req.log.warn('WHEP rejected — admission gate saturated');
+      // Jitter Retry-After so synchronized rejections don't replay as a
+      // synchronized thundering herd. Range [1, 3] seconds.
+      const retryAfter = 1 + Math.floor(Math.random() * 3);
       return res.status(503)
-        .set('Retry-After', '1')
+        .set('Retry-After', String(retryAfter))
         .type('application/json')
-        .send(JSON.stringify({ error: 'admission gate saturated', retryAfter: 1 }));
+        .send(JSON.stringify({ error: 'admission gate saturated', retryAfter }));
     }
     gateAcquired = true;
   }

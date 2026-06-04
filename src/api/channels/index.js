@@ -180,10 +180,15 @@ function makeWhipHandler(deps) {
         if (idempotency) {
           releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
         }
+        // Jitter Retry-After so synchronized rejections don't replay as
+        // a synchronized thundering herd. Range [1, 3] seconds keeps the
+        // user-visible recovery window tight while spreading the burst
+        // load across ≥2× the original window.
+        const retryAfter = 1 + Math.floor(Math.random() * 3);
         return res.status(503)
-          .set('Retry-After', '1')
+          .set('Retry-After', String(retryAfter))
           .type('application/json')
-          .send(JSON.stringify({ error: 'admission gate saturated', retryAfter: 1 }));
+          .send(JSON.stringify({ error: 'admission gate saturated', retryAfter }));
       }
       gateAcquired = true;
     }
