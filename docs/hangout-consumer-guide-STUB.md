@@ -103,14 +103,73 @@ not in this table is either docs-only or scoped to a specific gap below.
   `WrappedLVSHangoutLayout`, `MediaControlsBar`), that version becomes
   the floor.
 
+## Locked wrapper signatures (pre-ship contract — 2026-06-04)
+
+Confirmed against the websocket-gateway consumer. These signatures will
+ship verbatim with the Phase 4 composites; locked here so other
+consumers can pre-architect.
+
+### `<HangoutPreJoinShell>` (ui-components/video)
+
+Consumer-provides camera state (via `usePreJoinCamera` lifted from
+`ui/src/hooks/usePreJoinCamera.ts` until that hook migrates to
+realtime-modules) + readiness (via `/api/channels/:arn/ready` or your
+own source). `onJoin({ audio, video })` carries the user's pre-flight
+mic/cam intent for consumers that support muted-join (gateway does
+not today; that's fine — keeps the contract clean for future
+consumers).
+
+### `<WrappedLVSHangoutLayout>` (ui-components/integrations/realtime-modules)
+
+Boundary decisions:
+- **Connection-state overlays**: external. Wrapper exposes state via a
+  render-prop `overlay({ connectionState, error, participantCount,
+  remoteCount })`. Consumer renders their own reconnecting / failed /
+  empty backdrops; `<ConnectionStateOverlay>` (queued for
+  ui-components) will be the recommended default once it lands.
+- **Recording REC indicator**: consumer-rendered via `spotlightContent`
+  slot. Wrapper does NOT subscribe to recording lifecycle.
+- **Leave-call affordance**: NOT on the layout. Lives on
+  `<MediaControlsBar>` (sibling composite).
+- **stageToken renewal**: consumer-managed via `getStageToken?: () =>
+  Promise<string>` callback (mirrors SDK `getAuthToken`). Wrapper
+  invokes on initial connect + after token-rejected close. No remount
+  on key change required.
+
+```ts
+interface WrappedLVSHangoutLayoutProps {
+  stageToken: string;
+  participantId: string;
+  userId?: string;
+  localClientId?: string;
+  getStageToken?: () => Promise<string>;
+  overlay?: (state: WrappedHangoutState) => React.ReactNode;
+  spotlightContent?: React.ReactNode;
+  onParticipantClick?: (participantId: string) => void;
+  activeSpeakerStrategy?: 'audio-level' | 'producer-state' | 'off';
+  localTileLabel?: string;
+  showLocalAsTile?: boolean;
+  className?: string;
+}
+
+interface WrappedHangoutState {
+  connectionState: 'connecting' | 'connected' | 'reconnecting' | 'failed';
+  error: Error | null;
+  participantCount: number; // includes self
+  remoteCount: number;
+}
+```
+
 ## Status
 
 | Phase | What | When |
 |---|---|---|
 | ✅ Done | v3.1 wire stability (Audits 1-3, claim-fold, prune empty recordings, diagnostic JoinOverlay, Chip extension) | Shipped |
-| 🔜 Next | Phase 4 ui-components composites (`HangoutRoomHeader`, `MediaControlsBar`, `HangoutPreJoinShell`, `WrappedLVSHangoutLayout`) | ~4 days from next prioritization signal |
+| 🔜 Next | Phase 4 ui-components composites (`HangoutPreJoinShell`, `WrappedLVSHangoutLayout` prioritized; `HangoutRoomHeader`, `MediaControlsBar` follow) | ~4 days from next prioritization signal |
 | ⏸ Queued | This guide — full draft | After Phase 4 (the snippets become 5 LOC instead of 50) |
+| ⏸ Queued | `<ConnectionStateOverlay>` primitive (Audit 6) — recommended default for the wrapper's `overlay` slot | After Phase 4 |
 | ⏸ Queued | Recording SSE taxonomy unification (single `recording.state.changed` envelope with `phase`) | After Phase 4 — additive on the wire, deprecation window for the current 6 event names |
+| ⏸ Queued | `useLVSHangoutShared()` context provider — only if a consumer needs concurrent useLVSHangout subscriptions on the same channel | On-demand; gateway doesn't need it (HangoutOverlay + VideoCallPanel are alternative surfaces, not concurrent) |
 
 If you're a consumer blocked on something not covered by the references
 above, file the gap (or pull the LVS agent into your chat) — we don't
