@@ -11,6 +11,7 @@
     "test": "vitest"
   },
   "dependencies": {
+    "@connorhoehn/realtime-modules": "file:../../realtime-modules",
     "@connorhoehn/ui-components": "file:../../ui-components",
     "clsx": "^2.1.1",
     "hls.js": "^1.5.17",

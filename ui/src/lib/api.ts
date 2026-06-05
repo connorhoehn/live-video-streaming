@@ -319,6 +319,17 @@ export const api = {
   channelReady: (arn: string) =>
     call<ChannelReady>(`/api/channels/${encodeURIComponent(arn)}/ready`),
 
+  // Hangout participant join — mints a stage token (JWT with arn +
+  // participantId claims) the FE feeds to useLVSHangout. In dev the
+  // POST is unauthenticated (LVS_AUTH_BYPASS=true bypasses cognito);
+  // in production a real cognito session would be required (and the
+  // FE would not call this directly — platform-api would mint).
+  joinHangout: (arn: string, body: { userId: string; displayName?: string; role?: 'publisher' | 'subscriber' }) =>
+    call<{ token: string; participantId: string; websocketUrl?: string; expiresAt?: number; role?: string; displayName?: string }>(
+      `/api/sessions/${encodeURIComponent(arn)}/join`,
+      { method: 'POST', body },
+    ),
+
   // dashboard-only
   listProducers:  ()             => call<Producer[]>('/api/producers'),
   listTaps:       (arn: string)  => call<Tap[]>(`/api/channels/${encodeURIComponent(arn)}/taps`),
