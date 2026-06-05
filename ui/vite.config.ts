@@ -25,5 +25,16 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: true,
   },
+  // realtime-modules ships a CJS dist with no separate ESM build, and its
+  // package.json `exports` map points `./client/video` straight at the
+  // CJS file. Without explicit pre-bundling, Vite tries to load the CJS
+  // module via native ESM and fails on the `exports.useLVSHangout =`
+  // pattern. Listing the subpath in optimizeDeps.include forces esbuild
+  // to wrap it as ESM at dev-server startup.
+  optimizeDeps: {
+    include: [
+      '@connorhoehn/realtime-modules/client/video',
+    ],
+  },
   plugins: [react(), tailwindcss()],
 });
