@@ -260,6 +260,12 @@ function InCall({
     stageToken: ticket.stageToken,
     participantId: ticket.participantId,
     userId: ticket.participantId.slice(0, 8),
+    // useLVSHangout's internal useLVSPublisher requires either an
+    // <LVSProvider> ancestor OR per-hook (baseUrl + getAuthToken)
+    // overrides. We're not wrapping the route in a provider, so pass
+    // baseUrl explicitly. Same-origin means the Vite dev proxy at
+    // /api/* forwards to the SFU on localhost:3901 transparently.
+    baseUrl: window.location.origin,
     getAuthToken: async () => {
       // Stage tokens have a TTL (default 1h). When the SDK needs a fresh
       // one mid-call (refresh path), mint a new one with the same

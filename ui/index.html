@@ -3,6 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- Vite serves public/ under base=/ui/, but browsers request
+         /favicon.ico at the root by default. Explicit link silences the
+         404 and points at the SVG already in public/. -->
+    <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
     <title>Live Streaming — Ops</title>
   </head>
   <body>
