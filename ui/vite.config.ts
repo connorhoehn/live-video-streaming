@@ -25,6 +25,16 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: true,
   },
+  // file:-linked packages bring their own copy of React under their
+  // own node_modules/, so the host app and the linked package each end
+  // up loading a separate React module identity. Hooks then read from
+  // a NULL ReactCurrentDispatcher and throw "Invalid hook call" /
+  // "Cannot read properties of null (reading 'useMemo')". `dedupe`
+  // tells Vite to collapse every resolution of these packages to the
+  // host app's copy.
+  resolve: {
+    dedupe: ['react', 'react-dom', 'react/jsx-runtime'],
+  },
   // realtime-modules ships a CJS dist with no separate ESM build, and its
   // package.json `exports` map points `./client/video` straight at the
   // CJS file. Without explicit pre-bundling, Vite tries to load the CJS
