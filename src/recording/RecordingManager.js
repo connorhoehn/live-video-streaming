@@ -629,6 +629,21 @@ class RecordingManager {
           // we don't want.
           '-loglevel', 'warning',
           '-protocol_whitelist', 'file,udp,rtp',
+          // UDP-input buffer tuning. Without these ffmpeg uses tiny
+          // defaults (~64KB recv buffer, ~200ms max_delay) and starts
+          // dropping packets the moment the publisher's encoder bursts
+          // above the consume rate — observed as "max delay reached.
+          // need to consume packet" + "RTP: missed N packets" climbing
+          // into the tens of thousands by end of call, then ffmpeg
+          // exits with "Error during demuxing: Operation timed out".
+          //   buffer_size       OS UDP recv-buffer (rmem) hint
+          //   max_delay         tolerated demux gap before packet drop
+          //   reorder_queue_size  RTP jitter / reorder absorption
+          //   fflags +genpts    fill missing PTS when packets arrive late
+          '-buffer_size', '8388608',          // 8 MB
+          '-max_delay', '5000000',            // 5 s
+          '-reorder_queue_size', '1000',
+          '-fflags', '+genpts',
           '-i', sdpPath,
           '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23',
           '-c:a', 'aac',
