@@ -95,6 +95,36 @@ async function synthesize({ arn, fromIso, toIso, channelStore, recordingDir }) {
     const end = rec.endedAt ? Date.parse(rec.endedAt) : toMs; // ongoing → now
     if (start == null || !Number.isFinite(start)) continue;
     if (!overlaps(start, end, fromMs, toMs)) continue;
+
+    // S3-backed (or any non-local) record — the segment files don't exist
+    // on this pod's filesystem, so we can't `fs.statSync(rec.path)`. Walk
+    // the record's `segments[]` instead (populated at upload time with
+    // {key, url, size}) and emit URL-shaped entries. The segments route
+    // detects `seg.url` and 302-redirects to the public URL rather than
+    // range-streaming from disk. Without this branch the local statSync
+    // fails and the record falls into `continue`, producing NO_SEGMENTS
+    // for any S3-only recording even though the data is fine in the
+    // bucket.
+    const storageDest = (rec._storage && rec._storage.destination)
+      || rec.destination
+      || 'local';
+    if (storageDest !== 'local') {
+      const list = Array.isArray(rec.segments) ? rec.segments.filter(s => s && s.url) : [];
+      if (list.length === 0) continue;
+      const totalSec = Math.max(1, Math.round((end - start) / 1000));
+      const perSeg = Math.max(1, Math.round(totalSec / list.length));
+      // Stripe the segments evenly across [start, end] so they sort
+      // alongside other recordings on `startedAt`.
+      list.forEach((s, i) => {
+        segments.push({
+          url: s.url,
+          durationSec: perSeg,
+          startedAt: start + i * perSeg * 1000,
+        });
+      });
+      continue;
+    }
+
     let stat;
     try { stat = fs.statSync(rec.path); } catch (_) { continue; }
 

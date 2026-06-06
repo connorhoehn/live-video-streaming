@@ -1042,6 +1042,12 @@ module.exports = (deps) => {
       }
       const seg = result.segments[idx];
       if (!seg) return res.status(404).type('text/plain').send('segment index out of range');
+      // S3-backed segment — redirect the player to the public URL rather
+      // than range-streaming from a file this pod doesn't have. Set by
+      // DvrPlaylist when rec._storage.destination !== 'local'.
+      if (seg.url) {
+        return res.redirect(302, seg.url);
+      }
       const ext = path.extname(seg.path).toLowerCase();
       const ctype = ext === '.m4s' || ext === '.mp4' ? 'video/mp4' : 'application/octet-stream';
       serveFileRange(req, res, seg.path, ctype);
