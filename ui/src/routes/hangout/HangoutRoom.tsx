@@ -23,10 +23,12 @@ import type { ReactNode } from 'react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import {
+  AutoplayGate,
   HangoutLayout,
   HangoutPreJoinShell,
   HangoutRoomHeader,
   MediaControlsBar,
+  StreamVideo,
   type HangoutLayoutParticipant,
   type HangoutPhase as ComposeHangoutPhase,
   type PreJoinReadyState,
@@ -77,13 +79,22 @@ function projectToLayoutShape(p: HangoutParticipant): HangoutLayoutParticipant {
   const screen = p.screenStream;
   let videoElement: ReactNode;
   if (stream) {
-    videoElement = (
-      <video
-        autoPlay
-        playsInline
-        muted={isLocal}
-        ref={(el) => { if (el && el.srcObject !== stream) el.srcObject = stream; }}
-        className={`w-full h-full object-cover ${isLocal ? 'scale-x-[-1]' : ''}`}
+    // Local tile is muted (we don't want to hear our own mic playback),
+    // so autoplay is never blocked → bare <StreamVideo>. Remote tiles
+    // are unmuted (audio routed through the same element) and Chrome /
+    // Safari refuse autoplay without engagement → wrap in
+    // <AutoplayGate> so a "Tap to unmute" chip surfaces when blocked
+    // and one click resumes every paused <video> on the page.
+    videoElement = isLocal ? (
+      <StreamVideo
+        stream={stream}
+        muted
+        className={`w-full h-full object-cover scale-x-[-1]`}
+      />
+    ) : (
+      <AutoplayGate
+        stream={stream}
+        className="w-full h-full object-cover"
       />
     );
   } else {
@@ -93,14 +104,21 @@ function projectToLayoutShape(p: HangoutParticipant): HangoutLayoutParticipant {
       </div>
     );
   }
+  // Screen-share spotlight — same autoplay split: local muted, remote
+  // wraps in <AutoplayGate> for the same Chrome/Safari rejection class.
   const screenElement: ReactNode | undefined = screen ? (
-    <video
-      autoPlay
-      playsInline
-      muted={isLocal}
-      ref={(el) => { if (el && el.srcObject !== screen) el.srcObject = screen; }}
-      className="w-full h-full object-contain bg-black"
-    />
+    isLocal ? (
+      <StreamVideo
+        stream={screen}
+        muted
+        className="w-full h-full object-contain bg-black"
+      />
+    ) : (
+      <AutoplayGate
+        stream={screen}
+        className="w-full h-full object-contain bg-black"
+      />
+    )
   ) : undefined;
   return {
     id: p.participantId,
