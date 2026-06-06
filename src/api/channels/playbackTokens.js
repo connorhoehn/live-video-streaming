@@ -39,8 +39,10 @@ module.exports = (deps) => {
       // metadata; re-requiring the channel row here would 404 every
       // playback-token request for any recording older than the channel
       // TTL → 502 to the FE.
-      const authSubject = req.user || req.auth || {};
-      const isAdmin = authSubject.role === 'admin' || authSubject.allowed === 'wildcard';
+      // bearerAuth populates req.token (decoded JWT) + req.authMode
+      // ('streamKey' | 'jwt' | 'admin'). admin = ADMIN_TOKEN wildcard
+      // — see src/auth/bearerAuth.js:71-77.
+      const isAdmin = req.authMode === 'admin' || (req.token && req.token.role === 'admin');
       const channel = await deps.channelStore.get(arn);
       if (!channel && !isAdmin) {
         return res.status(404).json({ error: 'Channel not found' });
