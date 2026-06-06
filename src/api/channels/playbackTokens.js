@@ -31,9 +31,18 @@ module.exports = (deps) => {
       const arn = decodeURIComponent(req.params.arn);
       const { ttlSeconds = 3600, viewerSession } = req.body || {};
 
-      // Validate channel exists
+      // Validate channel exists. Skip the check for admin-role callers —
+      // platform-api proxies recording playback-token requests using the
+      // ADMIN_TOKEN and channels are ephemeral (reaped shortly after the
+      // live session ends). The recording artifact outlives the channel,
+      // so the admin caller has already authorized via DDB recording
+      // metadata; re-requiring the channel row here would 404 every
+      // playback-token request for any recording older than the channel
+      // TTL → 502 to the FE.
+      const authSubject = req.user || req.auth || {};
+      const isAdmin = authSubject.role === 'admin' || authSubject.allowed === 'wildcard';
       const channel = await deps.channelStore.get(arn);
-      if (!channel) {
+      if (!channel && !isAdmin) {
         return res.status(404).json({ error: 'Channel not found' });
       }
 
