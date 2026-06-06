@@ -14,27 +14,16 @@ const log = require('../log').child({ subsystem: 'tap-manager' });
 
 const fs = require('fs');
 const path = require('path');
-const net = require('net');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const http = require('http');
 const https = require('https');
 const { URL } = require('url');
 const sdpTransform = require('sdp-transform');
+const { pickFreeUdpPort } = require('../utils/freeUdpPort');
 
 const FFMPEG = process.env.FFMPEG_BIN || '/usr/local/bin/ffmpeg';
 const ANNOUNCED_IP = process.env.MESH_ANNOUNCED_IP || '127.0.0.1';
-
-function pickFreeUdpPort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const port = srv.address().port;
-      srv.close(() => resolve(port));
-    });
-    srv.on('error', reject);
-  });
-}
 
 function findProducersForChannel({ roomManager, meshPipeManager }, arn, kinds) {
   const wanted = new Set(kinds);

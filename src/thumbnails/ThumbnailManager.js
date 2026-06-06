@@ -9,6 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const log = require('../log').child({ subsystem: 'thumbnails' });
+const { pickFreeUdpPort } = require('../utils/freeUdpPort');
 
 // Accept common install locations; override with FFMPEG_BIN env var.
 const FFMPEG_BIN = process.env.FFMPEG_BIN
@@ -16,20 +17,6 @@ const FFMPEG_BIN = process.env.FFMPEG_BIN
       .find(p => { try { require('fs').accessSync(p, require('fs').constants.X_OK); return true; } catch { return false; } })
   || '/usr/local/bin/ffmpeg'; // fallback — will emit error if missing
 const WEBHOOK_MIN_INTERVAL_MS = 10000;
-
-// Use actual UDP binding to probe a free port — avoids the TCP/UDP port-space
-// race where HLS and thumbnail both TCP-probe the same port simultaneously.
-function pickFreeUdpPort() {
-  const dgram = require('dgram');
-  return new Promise((resolve, reject) => {
-    const sock = dgram.createSocket('udp4');
-    sock.bind(0, '127.0.0.1', () => {
-      const { port } = sock.address();
-      sock.close(() => resolve(port));
-    });
-    sock.on('error', reject);
-  });
-}
 
 function findVideoProducer({ roomManager, meshPipeManager }, arn) {
   const room = roomManager.getRoom(arn);

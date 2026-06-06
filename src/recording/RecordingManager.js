@@ -9,9 +9,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const net = require('net');
-const dgram = require('dgram');
 const { createBackend } = require('../storage');
+const { reserveFreeUdpPort } = require('../utils/freeUdpPort');
 const log = require('../log').child({ subsystem: 'recording' });
 // P2 — recording lifecycle metrics. Required side-effect-loaded for
 // Prometheus to expose the counters; helpers are no-ops if prom-client
@@ -70,40 +69,6 @@ function _bytesFreeAt(dir) {
     }
   } catch (_) { /* swallow: handled by null return */ }
   return null;
-}
-
-// 2026-06-02 silent-crash fix: discover a free UDP port via dgram (the prior
-// implementation used `net.createServer().listen(0)`, which probes TCP — a
-// port can be free on TCP and in-use on UDP). We additionally HOLD the
-// dgram socket open and return it alongside the port so the caller can keep
-// the port reserved until ffmpeg is ready to bind, then close right before
-// spawn. This closes a TOCTOU window where concurrent recording starts (or
-// taps / mediasoup workers cycling ephemeral ports) would race and grab the
-// port out from under ffmpeg — ffmpeg would then silently sit waiting for
-// RTP that mediasoup is sending to a port the OS now considers "no one
-// listening on", producing a 0-byte recording.
-//
-// Caller MUST call socket.close() (or use reservePortHandle.release()) when
-// done. Caller is also responsible for closing the socket if they bail out
-// before spawning ffmpeg, else the port leaks.
-function reserveFreeUdpPort() {
-  return new Promise((resolve, reject) => {
-    const sock = dgram.createSocket('udp4');
-    sock.once('error', reject);
-    sock.bind(0, '127.0.0.1', () => {
-      const port = sock.address().port;
-      resolve({
-        port,
-        release() { try { sock.close(); } catch (_) {} },
-      });
-    });
-  });
-}
-
-// Back-compat shim — some sites just want the port number. Less safe (no
-// reservation), but keeps the signature for tests that mock it.
-function pickFreeUdpPort() {
-  return reserveFreeUdpPort().then(({ port, release }) => { release(); return port; });
 }
 
 // A transport whose DTLS hasn't finished is still a valid recording target —
