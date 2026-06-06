@@ -280,6 +280,18 @@ export class LvsClient {
     muted: boolean,
   ): Promise<{ producerId: string | null; queued?: boolean } | { producerId: string; state: LvsProducerState; changed: boolean }>;
 
+  /**
+   * Swap the live MediaStreamTrack of a camera/mic kind without a full
+   * WHIP renegotiation. Returns true when both a camera publisher and a
+   * local track of that kind existed; false when the caller should fall
+   * back to a full re-publish. Releases the prior MediaStreamTrack so
+   * the camera/mic is returned to the OS.
+   */
+  replaceCameraTrack(
+    kind: 'audio' | 'video',
+    nextTrack: MediaStreamTrack,
+  ): boolean;
+
   on<E extends keyof LvsClientEvents>(event: E, handler: LvsClientEvents[E]): this;
   off<E extends keyof LvsClientEvents>(event: E, handler: LvsClientEvents[E]): this;
   once<E extends keyof LvsClientEvents>(event: E, handler: LvsClientEvents[E]): this;

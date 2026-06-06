@@ -149,6 +149,32 @@ export class LvsTrack extends TypedEmitter {
   }
 
   /**
+   * Swap the wrapped MediaStreamTrack in place. Used by
+   * LvsClient.replaceCameraTrack() when a getUserMedia track ends (camera
+   * unplugged, OS revoked permission) and the consumer reacquires a fresh
+   * track without a full re-publish. Stops the old MST so the camera/mic
+   * is released to the OS, then rebinds W3C 'mute'/'unmute'/'ended'
+   * listeners onto the new MST and reseeds `_muted` from its live state.
+   */
+  _swapMediaStreamTrack(next) {
+    this._detachW3CListeners();
+    const old = this.mediaStreamTrack;
+    if (old && typeof old.stop === 'function' && old !== next) {
+      try { old.stop(); } catch (_e) { /* */ }
+    }
+    this.mediaStreamTrack = next;
+    this._muted = next ? (next.muted === true || next.enabled === false) : false;
+    if (next && typeof next.addEventListener === 'function') {
+      this._onW3CMute = () => { this._muted = true; this.emit('mute'); };
+      this._onW3CUnmute = () => { this._muted = false; this.emit('unmute'); };
+      this._onW3CEnded = () => { this.emit('ended'); };
+      try { next.addEventListener('mute', this._onW3CMute); } catch { /* */ }
+      try { next.addEventListener('unmute', this._onW3CUnmute); } catch { /* */ }
+      try { next.addEventListener('ended', this._onW3CEnded); } catch { /* */ }
+    }
+  }
+
+  /**
    * Stop the underlying MediaStreamTrack. The track must be released this way
    * when the publisher is finished with it — the SDK does not auto-stop tracks
    * passed in via publish().

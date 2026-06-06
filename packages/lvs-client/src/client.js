@@ -291,6 +291,37 @@ export class LvsClient extends TypedEmitter {
     return wrapped;
   }
 
+  /**
+   * Replace the live MediaStreamTrack for a camera/mic kind in place.
+   * Called by consumers (e.g. useLVSHangout's `setCameraEnabled(true)`
+   * recovery path) when the previous track ended (camera unplugged, OS
+   * permission revoked) and a fresh getUserMedia track has been acquired.
+   *
+   * Swaps the WHIP sender's track via WhipPublisher.replaceTrack so the
+   * server-side producer keeps its ID — avoids a full WHIP renegotiation
+   * (which would issue a new producerId and force every WHEP subscriber
+   * to tear down + reopen). Also swaps the wrapped LvsTrack's MediaStream
+   * track so subsequent reads of `localParticipant.getTrack(kind)` see
+   * the fresh one.
+   *
+   * @param {'audio'|'video'} kind
+   * @param {MediaStreamTrack} nextTrack
+   * @returns {boolean} true if a publisher + matching local track existed
+   *   and were swapped; false otherwise (caller should fall back to a
+   *   full re-publish).
+   */
+  replaceCameraTrack(kind, nextTrack) {
+    if (!this._cameraPublisher) return false;
+    const local = this._publishedTracks.find(
+      (t) => t.kind === kind && t.sourceParticipantId == null,
+    );
+    if (!local) return false;
+    const swapped = this._cameraPublisher.replaceTrack(kind, nextTrack);
+    if (!swapped) return false;
+    local._swapMediaStreamTrack(nextTrack);
+    return true;
+  }
+
   async unpublishCamera() {
     if (!this._cameraPublisher) return;
     const tracksFromCamera = this._publishedTracks.filter(
