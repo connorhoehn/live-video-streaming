@@ -1076,7 +1076,15 @@ class Application {
   async initializeServers() {
     // Create SFU server
     const sfuApp = express();
-    sfuApp.use(cors());
+    // Expose WHIP/WHEP-relevant headers so cross-origin browsers (the
+    // websocket-gateway frontend at :15174 hits the SFU at :3901
+    // directly — no vite proxy) can read them. Without this, browsers
+    // receive but hide Location/ETag from JS, and the WHIP/WHEP client
+    // bails because !location → silent in-flight teardown → ghost
+    // participant with all-ended tracks stuck in the React tile.
+    sfuApp.use(cors({
+      exposedHeaders: ['Location', 'ETag', 'X-SFU-Node'],
+    }));
     sfuApp.use(express.json());
 
     // hub#1233 — per-request traceparent + req.log child. Reads incoming
