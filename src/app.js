@@ -1082,8 +1082,9 @@ class Application {
     // receive but hide Location/ETag from JS, and the WHIP/WHEP client
     // bails because !location → silent in-flight teardown → ghost
     // participant with all-ended tracks stuck in the React tile.
+    const { CORS_EXPOSED_HEADERS } = require('./utils/constants');
     sfuApp.use(cors({
-      exposedHeaders: ['Location', 'ETag', 'X-SFU-Node'],
+      exposedHeaders: CORS_EXPOSED_HEADERS,
     }));
     sfuApp.use(express.json());
 

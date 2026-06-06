@@ -9,6 +9,24 @@ exports.SIGNALING_SERVER = process.env.SIGNALING_SERVER || 'http://localhost:300
 // SDK/gateway and the route handlers can match on a single string.
 exports.LVS_OWNER_NODE_HEADER = 'X-LVS-Owner-Node';
 exports.LVS_LEASE_EXPIRES_HEADER = 'X-LVS-Lease-Expires';
+exports.SFU_NODE_HEADER = 'X-SFU-Node';
+exports.SFU_OWNER_HEADER = 'X-Sfu-Owner';
+
+// Cross-origin headers the SFU writes that the gateway/SDK must be able
+// to read. Mounted in app.js via `cors({ exposedHeaders })`. Missing any
+// of these silently strips the header from cross-origin JS (browsers
+// receive but hide the value) — the original ghost-participant bug was
+// Location/ETag being dropped here. New headers added below must also
+// land in this list or the corresponding client codepath dies silently.
+exports.CORS_EXPOSED_HEADERS = [
+  'Location',
+  'ETag',
+  'Retry-After',
+  exports.SFU_NODE_HEADER,
+  exports.SFU_OWNER_HEADER,
+  exports.LVS_OWNER_NODE_HEADER,
+  exports.LVS_LEASE_EXPIRES_HEADER,
+];
 
 // MediaSoup configuration
 exports.createMediasoupConfig = () => {
