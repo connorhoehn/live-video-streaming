@@ -5,21 +5,86 @@
 
 const { describe, it, beforeEach, afterEach, mock } = require('node:test');
 const assert = require('node:assert');
-const { PeerLoadGossip, defaultLoadSampler, KEY_PREFIX } = require('../../src/cluster/peerLoad');
+const { PeerLoadGossip, defaultLoadSampler, KEY_PREFIX, BUCKET_KEY, TS_ZSET_KEY } = require('../../src/cluster/peerLoad');
 
 // Mock Redis client
 function createMockRedis() {
   const store = new Map();
   const expirations = new Map();
+  // Bucket-schema state: peer-loads-bucket HASH + peer-load-ts ZSET.
+  // Both are siblings of `store` here so tests can introspect either
+  // legacy or bucket writes through the same mock surface.
+  const bucket = new Map(); // nodeId → JSON-encoded payload
+  const zset = new Map();   // member → score
 
   return {
     connected: true,
     client: {
-      hSet: mock.fn(async (key, payload) => {
-        store.set(key, { ...payload });
+      hSet: mock.fn(async (key, payloadOrField, value) => {
+        // node-redis hSet has two shapes:
+        //   hSet(key, { field: val, ... }) — bulk fields on a HASH
+        //   hSet(key, field, val)          — single field on a HASH
+        // Legacy peerLoad code uses the bulk form for `peer-load:<nodeId>`;
+        // bucket peerLoad code uses the single-field form for
+        // `peer-loads-bucket` → <nodeId> → JSON payload.
+        if (typeof payloadOrField === 'object' && payloadOrField !== null) {
+          store.set(key, { ...payloadOrField });
+        } else {
+          const existing = store.get(key) || {};
+          existing[payloadOrField] = value;
+          store.set(key, existing);
+        }
       }),
       hGetAll: mock.fn(async (key) => {
         return store.get(key) || null;
+      }),
+      hDel: mock.fn(async (key, fieldOrFields) => {
+        const h = store.get(key);
+        if (!h) return 0;
+        const fields = Array.isArray(fieldOrFields) ? fieldOrFields : [fieldOrFields];
+        let n = 0;
+        for (const f of fields) {
+          if (Object.prototype.hasOwnProperty.call(h, f)) {
+            delete h[f];
+            n++;
+          }
+        }
+        return n;
+      }),
+      zAdd: mock.fn(async (key, entry) => {
+        // node-redis zAdd accepts {score, value} or [{score, value}, ...].
+        const entries = Array.isArray(entry) ? entry : [entry];
+        if (!zset.has(key)) zset.set(key, new Map());
+        const m = zset.get(key);
+        for (const e of entries) m.set(e.value, e.score);
+      }),
+      zRem: mock.fn(async (key, memberOrMembers) => {
+        const m = zset.get(key);
+        if (!m) return 0;
+        const members = Array.isArray(memberOrMembers) ? memberOrMembers : [memberOrMembers];
+        let n = 0;
+        for (const member of members) if (m.delete(member)) n++;
+        return n;
+      }),
+      zRangeByScore: mock.fn(async (key, min, max) => {
+        const m = zset.get(key);
+        if (!m) return [];
+        const parseBound = (b) => {
+          if (b === '-inf') return { value: -Infinity, exclusive: false };
+          if (b === '+inf' || b === 'inf') return { value: Infinity, exclusive: false };
+          const s = String(b);
+          if (s.startsWith('(')) return { value: Number(s.slice(1)), exclusive: true };
+          return { value: Number(s), exclusive: false };
+        };
+        const lo = parseBound(min);
+        const hi = parseBound(max);
+        const out = [];
+        for (const [member, score] of m.entries()) {
+          if (lo.exclusive ? score <= lo.value : score < lo.value) continue;
+          if (hi.exclusive ? score >= hi.value : score > hi.value) continue;
+          out.push(member);
+        }
+        return out;
       }),
       del: mock.fn(async (key) => {
         store.delete(key);
@@ -35,6 +100,8 @@ function createMockRedis() {
     },
     _store: store,
     _expirations: expirations,
+    _bucket: bucket,
+    _zset: zset,
   };
 }
 
@@ -104,13 +171,36 @@ describe('PeerLoadGossip', () => {
       // Give time for immediate tick
       await new Promise(resolve => setTimeout(resolve, 10));
 
-      assert.strictEqual(redisMock.client.hSet.mock.calls.length, 1);
-      const [key, payload] = redisMock.client.hSet.mock.calls[0].arguments;
-      assert.strictEqual(key, `${KEY_PREFIX}node-1`);
-      assert.strictEqual(payload.egressBps, '1000');
-      assert.strictEqual(payload.channelCount, '5');
-      assert.strictEqual(payload.cpuPct, '25');
-      assert.ok(Number(payload.ts) > 0);
+      // Dual-write: one HSET on the legacy per-pod key, one on the new
+      // bucket. Both are required during rollout so the bucket is warm
+      // before operators flip PEER_LOAD_USE_BUCKET.
+      assert.strictEqual(redisMock.client.hSet.mock.calls.length, 2);
+
+      // Legacy write — bulk-field form on peer-load:<nodeId>.
+      const [legacyKey, legacyPayload] = redisMock.client.hSet.mock.calls[0].arguments;
+      assert.strictEqual(legacyKey, `${KEY_PREFIX}node-1`);
+      assert.strictEqual(legacyPayload.egressBps, '1000');
+      assert.strictEqual(legacyPayload.channelCount, '5');
+      assert.strictEqual(legacyPayload.cpuPct, '25');
+      assert.ok(Number(legacyPayload.ts) > 0);
+
+      // Bucket write — single-field form on peer-loads-bucket, value is a
+      // JSON-encoded payload matching the legacy shape.
+      const [bucketKey, bucketField, bucketJson] = redisMock.client.hSet.mock.calls[1].arguments;
+      assert.strictEqual(bucketKey, BUCKET_KEY);
+      assert.strictEqual(bucketField, 'node-1');
+      const bucketPayload = JSON.parse(bucketJson);
+      assert.strictEqual(bucketPayload.egressBps, '1000');
+      assert.strictEqual(bucketPayload.channelCount, '5');
+      assert.strictEqual(bucketPayload.cpuPct, '25');
+      assert.ok(Number(bucketPayload.ts) > 0);
+
+      // Bucket freshness ZSET should have been touched with the same ts.
+      assert.strictEqual(redisMock.client.zAdd.mock.calls.length, 1);
+      const [zsetKey, zsetEntry] = redisMock.client.zAdd.mock.calls[0].arguments;
+      assert.strictEqual(zsetKey, TS_ZSET_KEY);
+      assert.strictEqual(zsetEntry.value, 'node-1');
+      assert.ok(zsetEntry.score > 0);
     });
 
     it('publishes periodically', async () => {

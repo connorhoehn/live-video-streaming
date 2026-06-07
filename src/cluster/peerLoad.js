@@ -12,13 +12,39 @@ const log = require('../log').child({ subsystem: 'peer-load' });
  * so phase-3 wiring can plug it into `RebalancePolicy({ peerLoadProvider })`
  * without further plumbing changes.
  *
- * Schema (HASH per pod):
+ * ── Storage schema ────────────────────────────────────────────────────────
  *
- *     peer-load:<nodeId>  →  { egressBps, channelCount, cpuPct, ts }
+ * Legacy (per-pod HASH + TTL, reads via `KEYS peer-load:*`):
  *
- * Each key carries TTL = `staleAfterMs / 1000 * 3` so a dead pod's hash
- * evicts on its own. Live readers additionally filter by `now - ts <
- * staleAfterMs` to ignore stragglers.
+ *     peer-load:<nodeId>  →  HASH { egressBps, ..., ts }
+ *
+ * The legacy reader does `KEYS peer-load:*` + N×HGETALL — that's a blocking
+ * call in Redis and scales linearly with the cluster (50 pods × 5s tick =
+ * 10 ops/sec; 5000 pods = 1k ops/sec just for the snapshot).
+ *
+ * Bucket (atomic single-key HASH + freshness ZSET, opt-in via
+ * `PEER_LOAD_USE_BUCKET=true`):
+ *
+ *     peer-loads-bucket   →  HASH { <nodeId>: JSON-encoded-payload }
+ *     peer-load-ts        →  ZSET { <nodeId> score=<lastWriteMs> }
+ *
+ * Reads are O(1) network: one `HGETALL peer-loads-bucket` plus one
+ * `ZRANGEBYSCORE peer-load-ts -inf <now-staleAfterMs>` to filter stale
+ * entries. Per-pod TTL eviction is replaced by a periodic prune of the
+ * ZSET tail (`ZRANGEBYSCORE`/`ZREM`/`HDEL`), done by every writer every
+ * `PRUNE_EVERY_N_TICKS` ticks — bounded and KEYS-free.
+ *
+ * Migration posture (current commit):
+ *
+ *   - Writes ALWAYS dual-write to both schemas. That way the bucket warms
+ *     up as soon as the new code rolls out, and flipping the flag has zero
+ *     cold-start.
+ *   - Reads honour the flag: bucket when on, legacy when off (default).
+ *   - A follow-up commit removes the legacy write path once every pod has
+ *     the new code AND the read flag is flipped cluster-wide.
+ *
+ * Cardinality note: `peer-loads-bucket` is a single HASH with N fields
+ * (N = live pod count). Memory is bounded by cluster size, not by time.
  *
  * Read first: `docs/proposals/distributed-core-integration/TECH-DEBT.md`
  * §TD-20.
@@ -29,6 +55,22 @@ const log = require('../log').child({ subsystem: 'peer-load' });
 const os = require('os');
 
 const KEY_PREFIX = 'peer-load:';
+const BUCKET_KEY = 'peer-loads-bucket';
+const TS_ZSET_KEY = 'peer-load-ts';
+
+// Flag — when true, getPeerLoadMap reads from the new bucket. Writes always
+// dual-write regardless of the flag so the bucket is warm by the time
+// operators flip it.
+function bucketReadsEnabled() {
+  const v = process.env.PEER_LOAD_USE_BUCKET;
+  return v === 'true' || v === '1' || v === 'yes';
+}
+
+// Bounded prune cadence — every Nth publish tick the writer trims stale
+// entries out of the bucket + ZSET. 12 ticks × default 5s = ~60s between
+// prunes; with a 30s staleAfterMs that's two-stale-windows of headroom
+// without spamming Redis on every tick.
+const PRUNE_EVERY_N_TICKS = 12;
 
 class PeerLoadGossip {
   /**
@@ -55,6 +97,10 @@ class PeerLoadGossip {
     // tick before Redis evicts it. Reader's `ts`-based filter is the source
     // of truth for "is this entry recent enough".
     this._ttlSeconds = Math.max(1, Math.ceil((staleAfterMs / 1000) * 3));
+    // Tick counter for the bounded bucket prune. Every writer trims the
+    // bucket every PRUNE_EVERY_N_TICKS publishes — KEYS-free, bounded by
+    // cluster size.
+    this._tickCount = 0;
   }
 
   _isReady() {
@@ -98,6 +144,7 @@ class PeerLoadGossip {
   async _publish(sample) {
     if (!this._isReady()) return;
     const safe = sample && typeof sample === 'object' ? sample : {};
+    const now = Date.now();
     const payload = {
       egressBps: String(Number(safe.egressBps) || 0),
       channelCount: String(Number(safe.channelCount) || 0),
@@ -115,13 +162,91 @@ class PeerLoadGossip {
       pipedProducers: String(Number(safe.pipedProducers) || 0),
       pipeCount: String(Number(safe.pipeCount) || 0),
       activeChannels: String(Number(safe.activeChannels) || 0),
-      ts: String(Date.now())
+      ts: String(now)
     };
     const client = this.redisMesh.client;
+
+    // ── Legacy per-pod HASH write (kept during dual-write rollout) ────────
     await client.hSet(this._key, payload);
     // Best-effort TTL refresh; if `expire` fails we still have the live
     // `ts` filter on the read side.
     try { await client.expire(this._key, this._ttlSeconds); } catch (_) { /* noop */ }
+
+    // ── Bucket write (new schema, always-on dual-write) ───────────────────
+    //
+    // Single-key HSET + ZADD instead of one-key-per-pod with TTL.
+    //  - HSET peer-loads-bucket <nodeId> <JSON-encoded-payload>
+    //  - ZADD peer-load-ts <ts> <nodeId>
+    //
+    // The JSON encoding keeps the read side to a single HGETALL — no
+    // multi-field nesting at the redis-protocol level.
+    try {
+      const json = JSON.stringify(payload);
+      await client.hSet(BUCKET_KEY, this.nodeId, json);
+    } catch (err) {
+      log.warn({ err: err && err.message }, 'bucket hSet failed');
+    }
+    try {
+      // Both `score, member` and `{score, value}` are tolerated by node-redis
+      // v4/v5; the positional form matches the surface used by the legacy
+      // mock-redis in test/peer-load.test.js.
+      await client.zAdd(TS_ZSET_KEY, { score: now, value: this.nodeId });
+    } catch (err) {
+      log.warn({ err: err && err.message }, 'bucket zAdd failed');
+    }
+
+    // Periodic bounded prune. Every Nth writer-tick we trim entries whose
+    // freshness ZSET score is older than the stale window. This replaces
+    // the per-key TTL eviction that the legacy schema relied on.
+    this._tickCount = (this._tickCount + 1) | 0;
+    if (this._tickCount % PRUNE_EVERY_N_TICKS === 0) {
+      // Don't await — prune is best-effort housekeeping; we don't want
+      // a slow ZRANGEBYSCORE to delay the next sample.
+      this._pruneBucket(now).catch((err) => {
+        log.warn({ err: err && err.message }, 'bucket prune failed');
+      });
+    }
+  }
+
+  /**
+   * Bounded prune of the bucket schema.
+   *
+   * `ZRANGEBYSCORE peer-load-ts -inf <now-staleAfterMs>` returns the IDs of
+   * pods that haven't published within the stale window. We then `HDEL`
+   * those IDs out of the bucket HASH and `ZREM` them from the ZSET. No
+   * SCAN, no KEYS — just sorted-set range + targeted deletes. Bounded by
+   * the count of stale entries, not by cluster size.
+   *
+   * @param {number} now
+   */
+  async _pruneBucket(now) {
+    if (!this._isReady()) return;
+    const client = this.redisMesh.client;
+    const cutoff = now - this.staleAfterMs;
+    let stale = [];
+    try {
+      // Tolerate both classic (-inf / +inf strings) and numeric callers —
+      // node-redis v4/v5 accept either. The cutoff is exclusive on the
+      // upper bound so a pod whose ts === cutoff is still considered live.
+      const got = await client.zRangeByScore(TS_ZSET_KEY, '-inf', `(${cutoff}`);
+      if (Array.isArray(got)) stale = got;
+    } catch (err) {
+      log.warn({ err: err && err.message }, 'bucket prune zRangeByScore failed');
+      return;
+    }
+    if (!stale.length) return;
+    try {
+      // node-redis hDel accepts (key, field) or (key, [fields]); pass an
+      // array so a single round trip handles all stale entries.
+      await client.hDel(BUCKET_KEY, stale);
+    } catch (err) {
+      log.warn({ err: err && err.message, count: stale.length }, 'bucket prune hDel failed');
+    }
+    try {
+      await client.zRem(TS_ZSET_KEY, stale);
+    } catch (err) {
+      log.warn({ err: err && err.message, count: stale.length }, 'bucket prune zRem failed');
+    }
   }
 
   /**
@@ -134,10 +259,25 @@ class PeerLoadGossip {
       this.timer = null;
     }
     if (!this._isReady()) return;
+    const client = this.redisMesh.client;
+    // Legacy per-pod key cleanup.
     try {
-      await this.redisMesh.client.del(this._key);
+      await client.del(this._key);
     } catch (err) {
       log.warn({ err: err && err.message }, 'failed to delete own key on stop');
+    }
+    // Bucket cleanup — yank ourselves out of both the HASH and freshness
+    // ZSET so a graceful shutdown takes us out of cluster snapshots
+    // immediately rather than waiting for the next prune.
+    try {
+      await client.hDel(BUCKET_KEY, this.nodeId);
+    } catch (err) {
+      log.warn({ err: err && err.message }, 'bucket hDel on stop failed');
+    }
+    try {
+      await client.zRem(TS_ZSET_KEY, this.nodeId);
+    } catch (err) {
+      log.warn({ err: err && err.message }, 'bucket zRem on stop failed');
     }
   }
 
@@ -194,11 +334,37 @@ class PeerLoadGossip {
   /**
    * Snapshot of every live pod's last-known load.
    *
-   * @returns {Promise<Map<string, {egressBps:number, channelCount:number, cpuPct:number, ts:number}>>}
+   * Interface contract: returns `Map<nodeId, payload>` where `payload` is
+   * the rich `{egressBps, channelCount, sessionCount, cpuPct, localConsumers,
+   * localProducers, pipedProducers, pipeCount, activeChannels, ts}` shape.
+   * Callers (ChannelRouter, peerLoadProvider) destructure these fields by
+   * name — the contract is the same in both legacy and bucket modes.
+   *
+   * Read path selection:
+   *   - `PEER_LOAD_USE_BUCKET=true` → `_getPeerLoadMapBucket()` (one HGETALL
+   *     + one ZRANGEBYSCORE; bounded by cluster size).
+   *   - otherwise → `_getPeerLoadMapLegacy()` (KEYS scan + N HGETALL — the
+   *     blocking pattern E1 flagged).
+   *
+   * @returns {Promise<Map<string, object>>}
    */
   async getPeerLoadMap() {
+    if (!this._isReady()) return new Map();
+    if (bucketReadsEnabled()) {
+      return this._getPeerLoadMapBucket();
+    }
+    return this._getPeerLoadMapLegacy();
+  }
+
+  /**
+   * Legacy KEYS-scan-based read path.
+   *
+   * `KEYS peer-load:*` + per-pod `HGETALL` — O(N) round-trips and a
+   * blocking KEYS call. Kept as the default while operators bake the
+   * bucket schema; flip `PEER_LOAD_USE_BUCKET=true` to switch reads over.
+   */
+  async _getPeerLoadMapLegacy() {
     const out = new Map();
-    if (!this._isReady()) return out;
     const client = this.redisMesh.client;
     let keys = [];
     try {
@@ -221,22 +387,91 @@ class PeerLoadGossip {
       if (now - ts >= this.staleAfterMs) continue; // stale; let TTL clean it
       const id = key.slice(KEY_PREFIX.length);
       if (!id) continue;
-      out.set(id, {
-        egressBps: Number(h.egressBps) || 0,
-        channelCount: Number(h.channelCount) || 0,
-        sessionCount: Number(h.sessionCount) || 0,
-        cpuPct: Number(h.cpuPct) || 0,
-        // Topology-enrichment fields. Missing on old-version pods → 0.
-        localConsumers: Number(h.localConsumers) || 0,
-        localProducers: Number(h.localProducers) || 0,
-        pipedProducers: Number(h.pipedProducers) || 0,
-        pipeCount: Number(h.pipeCount) || 0,
-        activeChannels: Number(h.activeChannels) || 0,
-        ts
-      });
+      out.set(id, decodeEntry(h, ts));
     }
     return out;
   }
+
+  /**
+   * Bucket-based read path.
+   *
+   * ONE round trip for the bucket HASH (`HGETALL peer-loads-bucket`), one
+   * for the freshness ZSET (`ZRANGEBYSCORE peer-load-ts -inf
+   * <now-staleAfterMs>`). The ZSET tells us which IDs are stale; we drop
+   * those without ever touching them in the HASH.
+   *
+   * Cardinality: `peer-loads-bucket` is a single HASH with one field per
+   * live pod. Memory is bounded by cluster size, not by time — there are
+   * no per-key TTLs, and the periodic prune in `_pruneBucket` keeps the
+   * tail trimmed even when pods die without calling `stop()`.
+   */
+  async _getPeerLoadMapBucket() {
+    const out = new Map();
+    const client = this.redisMesh.client;
+    let bucket = {};
+    try {
+      bucket = (await client.hGetAll(BUCKET_KEY)) || {};
+    } catch (err) {
+      log.warn({ err: err && err.message }, 'bucket hGetAll failed');
+      return out;
+    }
+    const now = Date.now();
+    const cutoff = now - this.staleAfterMs;
+    // Build a quick "stale" set from the freshness ZSET so we can skip
+    // decoding entries we'd just throw away. `(` makes the upper bound
+    // exclusive — pods at exactly the cutoff are kept.
+    let staleIds = new Set();
+    try {
+      const got = await client.zRangeByScore(TS_ZSET_KEY, '-inf', `(${cutoff}`);
+      if (Array.isArray(got)) staleIds = new Set(got);
+    } catch (err) {
+      // ZSET miss isn't fatal — the per-entry `ts` filter below still
+      // catches stale entries. Just log and continue.
+      log.warn({ err: err && err.message }, 'bucket zRangeByScore failed');
+    }
+    for (const [id, raw] of Object.entries(bucket)) {
+      if (!id || staleIds.has(id)) continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (_) {
+        continue; // tolerate malformed entries silently
+      }
+      if (!parsed || !parsed.ts) continue;
+      const ts = Number(parsed.ts);
+      if (!Number.isFinite(ts)) continue;
+      // Defence-in-depth: even if the ZSET disagrees, drop entries whose
+      // payload timestamp is past the stale window. Keeps the contract
+      // identical to the legacy path's `now - ts >= staleAfterMs` filter.
+      if (now - ts >= this.staleAfterMs) continue;
+      out.set(id, decodeEntry(parsed, ts));
+    }
+    return out;
+  }
+}
+
+/**
+ * Shared decode for a single entry. Accepts either the raw HGETALL
+ * string-map from the legacy schema or the JSON-decoded object from the
+ * bucket schema — both expose the same field names, just with different
+ * value types. `Number(...) || 0` normalizes both.
+ *
+ * Missing fields decode as 0 — keeps mixed-version clusters honest
+ * (old-code pods may not publish the topology-enrichment fields yet).
+ */
+function decodeEntry(src, ts) {
+  return {
+    egressBps: Number(src.egressBps) || 0,
+    channelCount: Number(src.channelCount) || 0,
+    sessionCount: Number(src.sessionCount) || 0,
+    cpuPct: Number(src.cpuPct) || 0,
+    localConsumers: Number(src.localConsumers) || 0,
+    localProducers: Number(src.localProducers) || 0,
+    pipedProducers: Number(src.pipedProducers) || 0,
+    pipeCount: Number(src.pipeCount) || 0,
+    activeChannels: Number(src.activeChannels) || 0,
+    ts
+  };
 }
 
 /**
@@ -416,3 +651,5 @@ module.exports = PeerLoadGossip;
 module.exports.PeerLoadGossip = PeerLoadGossip;
 module.exports.defaultLoadSampler = defaultLoadSampler;
 module.exports.KEY_PREFIX = KEY_PREFIX;
+module.exports.BUCKET_KEY = BUCKET_KEY;
+module.exports.TS_ZSET_KEY = TS_ZSET_KEY;
