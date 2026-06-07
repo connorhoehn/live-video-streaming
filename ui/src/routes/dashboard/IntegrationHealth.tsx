@@ -23,6 +23,15 @@ const RECORDING_FINALIZE_WARN_SEC = 60;
 const RECORDING_FINALIZE_MAX_SEC = 90; // bar saturates here
 const ADMISSION_WARN = 0.70;
 const ADMISSION_CRIT = 0.90;
+// Compose-job queue depth thresholds. The RecordingManager runs a
+// semaphored compose-job worker that yields a final composed.mp4 per
+// recording. A non-zero queue depth means a recording is *waiting* to
+// be composed — a small backlog is normal post-call-end churn, but
+// sustained 5+ means the pipeline can't keep up and operators should
+// look at compose worker concurrency or backend (ffmpeg) capacity.
+const COMPOSE_QUEUE_OK = 1;
+const COMPOSE_QUEUE_WARN = 5;
+const COMPOSE_QUEUE_MAX = 10; // bar saturates here
 
 export function whipTone(v: number): Tone {
   if (!Number.isFinite(v)) return 'success';
@@ -46,6 +55,12 @@ export function admissionTone(v: number): Tone {
   if (!Number.isFinite(v)) return 'success';
   if (v < ADMISSION_WARN) return 'success';
   if (v < ADMISSION_CRIT) return 'warning';
+  return 'danger';
+}
+export function composeQueueTone(n: number): Tone {
+  if (!Number.isFinite(n)) return 'success';
+  if (n <= COMPOSE_QUEUE_OK) return 'success';
+  if (n <= COMPOSE_QUEUE_WARN) return 'warning';
   return 'danger';
 }
 
@@ -76,13 +91,22 @@ export function IntegrationHealth({ health }: IntegrationHealthProps) {
   const fanT = fanoutTone(health.fanoutSkewMax);
   const finT = finalizeTone(health.recordingFinalizeP95Sec);
   const admitT = admissionTone(health.admissionGateUtilization);
+  // composeQueueDepth is optional on the wire (added 2026-06-07) — an
+  // older pod responding to a newer admin UI omits the field, which we
+  // treat as "queue idle" rather than rendering "—" so the panel stays
+  // visually consistent across mixed-version fleets.
+  const composeDepth = Number.isFinite(health.composeQueueDepth as number)
+    ? (health.composeQueueDepth as number)
+    : 0;
+  const composeT = composeQueueTone(composeDepth);
 
   const finalizeFill = clamp01(health.recordingFinalizeP95Sec / RECORDING_FINALIZE_MAX_SEC);
+  const composeFill = clamp01(composeDepth / COMPOSE_QUEUE_MAX);
 
   return (
     <div className="mb-4" data-testid="integration-health">
       <h3 className="m-0 mb-2 text-sm font-semibold">Integration Health</h3>
-      <KPIGrid columns={4} dense data-testid="integration-health-grid">
+      <KPIGrid columns={5} dense data-testid="integration-health-grid">
         <StatCard
           data-testid="ih-whip"
           danger={whipT === 'danger'}
@@ -148,6 +172,22 @@ export function IntegrationHealth({ health }: IntegrationHealthProps) {
               size="sm"
               showLabel={false}
               ariaLabel={`Admission gate utilisation ${pct(health.admissionGateUtilization)}, warn at ${pct(ADMISSION_WARN, 0)}`}
+            />
+          }
+        />
+        <StatCard
+          data-testid="ih-compose-queue"
+          danger={composeT === 'danger'}
+          label="Compose queue depth"
+          value={composeDepth.toString()}
+          hint={
+            <ScoreBarGauge
+              value={composeFill}
+              threshold={COMPOSE_QUEUE_OK / COMPOSE_QUEUE_MAX}
+              tone={composeT}
+              size="sm"
+              showLabel={false}
+              ariaLabel={`Compose queue depth ${composeDepth}, warn at ${COMPOSE_QUEUE_WARN}`}
             />
           }
         />

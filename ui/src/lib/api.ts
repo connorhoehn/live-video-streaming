@@ -251,6 +251,7 @@ export interface IntegrationHealth {
   fanoutSkewMax: number;
   recordingFinalizeP95Sec: number;
   admissionGateUtilization: number;
+  composeQueueDepth?: number;
 }
 export interface ClusterSnapshot {
   members: ClusterSnapshotMember[];

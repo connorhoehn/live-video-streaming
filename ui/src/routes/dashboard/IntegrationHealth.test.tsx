@@ -7,6 +7,7 @@ import {
   fanoutTone,
   finalizeTone,
   admissionTone,
+  composeQueueTone,
 } from './IntegrationHealth';
 import type { IntegrationHealth as IntegrationHealthData } from '../../lib/api';
 
@@ -16,6 +17,7 @@ function healthy(over: Partial<IntegrationHealthData> = {}): IntegrationHealthDa
     fanoutSkewMax: 0.0,
     recordingFinalizeP95Sec: 5,
     admissionGateUtilization: 0.2,
+    composeQueueDepth: 0,
     ...over,
   };
 }
@@ -56,11 +58,21 @@ describe('threshold helpers', () => {
     expect(admissionTone(1.5)).toBe('danger');
   });
 
+  it('composeQueueTone bands at 1 / 5 (idle / saturated)', () => {
+    expect(composeQueueTone(0)).toBe('success');
+    expect(composeQueueTone(1)).toBe('success');
+    expect(composeQueueTone(2)).toBe('warning');
+    expect(composeQueueTone(5)).toBe('warning');
+    expect(composeQueueTone(6)).toBe('danger');
+    expect(composeQueueTone(100)).toBe('danger');
+  });
+
   it('treats non-finite numbers as success (no spurious red)', () => {
     expect(whipTone(NaN)).toBe('success');
     expect(fanoutTone(NaN)).toBe('success');
     expect(finalizeTone(NaN)).toBe('success');
     expect(admissionTone(NaN)).toBe('success');
+    expect(composeQueueTone(NaN)).toBe('success');
   });
 });
 
@@ -70,13 +82,36 @@ describe('IntegrationHealth panel', () => {
     expect(screen.getByTestId('integration-health-empty')).toBeTruthy();
   });
 
-  it('renders all four tiles with values', () => {
+  it('renders all five tiles with values', () => {
     render(<IntegrationHealth health={healthy()} />);
     expect(screen.getByTestId('integration-health-grid')).toBeTruthy();
     expect(screen.getByTestId('ih-whip').textContent).toContain('99.0%');
     expect(screen.getByTestId('ih-fanout').textContent).toContain('0.0%');
     expect(screen.getByTestId('ih-recfinalize').textContent).toContain('5.0s');
     expect(screen.getByTestId('ih-admit').textContent).toContain('20.0%');
+    expect(screen.getByTestId('ih-compose-queue').textContent).toContain('0');
+  });
+
+  it('renders compose-queue tile with backlog when queue depth is non-zero', () => {
+    render(<IntegrationHealth health={healthy({ composeQueueDepth: 3 })} />);
+    expect(screen.getByTestId('ih-compose-queue').textContent).toContain('3');
+  });
+
+  it('renders compose-queue tile as 0 when composeQueueDepth is omitted (older pod)', () => {
+    // omit composeQueueDepth — newer admin UI talking to older pod.
+    const { composeQueueDepth: _, ...legacy } = healthy();
+    void _;
+    render(<IntegrationHealth health={legacy as IntegrationHealthData} />);
+    expect(screen.getByTestId('ih-compose-queue').textContent).toContain('0');
+  });
+
+  it('applies danger styling on compose-queue tile when depth exceeds threshold', () => {
+    const { container } = render(
+      <IntegrationHealth health={healthy({ composeQueueDepth: 7 })} />,
+    );
+    const tile = container.querySelector('[data-testid="ih-compose-queue"]');
+    expect(tile).toBeTruthy();
+    expect(tile!.className).toContain('bg-[var(--color-danger-bg)]');
   });
 
   it('applies danger styling when a metric is below threshold', () => {
@@ -98,10 +133,13 @@ describe('IntegrationHealth panel', () => {
   it('exposes an aria-label on the gauge that names the threshold', () => {
     render(<IntegrationHealth health={healthy()} />);
     const meters = screen.getAllByRole('meter');
-    // 4 tiles → 4 gauges.
-    expect(meters.length).toBe(4);
+    // 5 tiles → 5 gauges.
+    expect(meters.length).toBe(5);
     const whipMeter = meters.find((m) => (m.getAttribute('aria-label') || '').startsWith('WHIP success'));
     expect(whipMeter).toBeTruthy();
     expect(whipMeter!.getAttribute('aria-label')).toContain('threshold');
+    const composeMeter = meters.find((m) => (m.getAttribute('aria-label') || '').startsWith('Compose queue'));
+    expect(composeMeter).toBeTruthy();
+    expect(composeMeter!.getAttribute('aria-label')).toContain('warn at 5');
   });
 });

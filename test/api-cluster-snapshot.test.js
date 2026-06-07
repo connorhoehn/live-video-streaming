@@ -101,7 +101,7 @@ function mockClusterMetrics({ values = {}, appMetrics = [] } = {}) {
  *    sfu_recording_finalize_seconds histogram, plus the matching _count.
  *  - podCount: scalar sfu_pod_transport_count.
  */
-function mockAppMetricRows({ whip, fanout, finalize, podCount } = {}) {
+function mockAppMetricRows({ whip, fanout, finalize, podCount, composeQueueDepth } = {}) {
   const rows = [];
   if (whip) {
     const whipVals = [];
@@ -149,6 +149,12 @@ function mockAppMetricRows({ whip, fanout, finalize, podCount } = {}) {
     rows.push({
       name: 'sfu_pod_transport_count',
       values: [{ labels: {}, value: podCount }],
+    });
+  }
+  if (typeof composeQueueDepth === 'number') {
+    rows.push({
+      name: 'lvs_compose_queue_depth',
+      values: [{ labels: {}, value: composeQueueDepth }],
     });
   }
   return rows;
@@ -300,6 +306,8 @@ async function testStableJsonShape() {
     'fanoutSkewMax (deprecated) must mirror consumerWiringSkewMax');
   assert.ok(typeof ih.recordingFinalizeP95Sec === 'number');
   assert.ok(typeof ih.admissionGateUtilization === 'number');
+  assert.ok(typeof ih.composeQueueDepth === 'number',
+    'composeQueueDepth field present + numeric (added 2026-06-07)');
 }
 
 async function testIntegrationHealthEmpty() {
@@ -318,6 +326,7 @@ async function testIntegrationHealthEmpty() {
   assert.strictEqual(ih.fanoutSkewMax, 0, 'deprecated alias mirrors new field');
   assert.strictEqual(ih.recordingFinalizeP95Sec, 0, 'no observations → 0');
   assert.strictEqual(ih.admissionGateUtilization, 0, 'no pod count → 0');
+  assert.strictEqual(ih.composeQueueDepth, 0, 'no compose-queue gauge → 0 (idle)');
 }
 
 async function testWhipSuccessRateCalculation() {
@@ -412,6 +421,51 @@ async function testAdmissionGateUtilizationRatio() {
   }
 }
 
+async function testComposeQueueDepthGauge() {
+  console.log('  composeQueueDepth pulled from lvs_compose_queue_depth gauge');
+  const rows = mockAppMetricRows({ composeQueueDepth: 3 });
+  const deps = {
+    kernel: mockKernel({ members: [{ id: 'n', status: 'ALIVE' }] }),
+    clusterMetrics: mockClusterMetrics(),
+    appMetrics: { register: { async getMetricsAsJSON() { return rows; } } },
+  };
+  const handler = snapshotHandler(deps);
+  const res = makeRes();
+  await handler(makeReq(), res);
+  assert.strictEqual(res.body.integrationHealth.composeQueueDepth, 3,
+    `expected 3, got ${res.body.integrationHealth.composeQueueDepth}`);
+}
+
+async function testComposeQueueDepthMissingGaugeIsZero() {
+  console.log('  composeQueueDepth = 0 when gauge series absent (idle pipeline)');
+  const rows = mockAppMetricRows({ podCount: 10 }); // no composeQueueDepth row
+  const deps = {
+    kernel: mockKernel({ members: [{ id: 'n', status: 'ALIVE' }] }),
+    clusterMetrics: mockClusterMetrics(),
+    appMetrics: { register: { async getMetricsAsJSON() { return rows; } } },
+  };
+  const handler = snapshotHandler(deps);
+  const res = makeRes();
+  await handler(makeReq(), res);
+  assert.strictEqual(res.body.integrationHealth.composeQueueDepth, 0);
+}
+
+async function testComposeQueueDepthNegativeIsClamped() {
+  console.log('  composeQueueDepth clamps negatives to 0 (defensive)');
+  // A buggy emitter that wrote a negative value shouldn't crash the
+  // operator panel.
+  const rows = mockAppMetricRows({ composeQueueDepth: -2 });
+  const deps = {
+    kernel: mockKernel({ members: [{ id: 'n', status: 'ALIVE' }] }),
+    clusterMetrics: mockClusterMetrics(),
+    appMetrics: { register: { async getMetricsAsJSON() { return rows; } } },
+  };
+  const handler = snapshotHandler(deps);
+  const res = makeRes();
+  await handler(makeReq(), res);
+  assert.strictEqual(res.body.integrationHealth.composeQueueDepth, 0);
+}
+
 async function testKernelMemberWithoutStatus() {
   console.log('  Kernel member without explicit status defaults to ALIVE');
   const deps = {
@@ -468,6 +522,9 @@ async function run() {
   await testMetricsUnavailableGracefulDefault();
   await testCorsHeaders();
   await testStableJsonShape();
+  await testComposeQueueDepthGauge();
+  await testComposeQueueDepthMissingGaugeIsZero();
+  await testComposeQueueDepthNegativeIsClamped();
   await testKernelMemberWithoutStatus();
   await testRedisNodeWithIdVariant();
   await testErrorResponseWhen500();

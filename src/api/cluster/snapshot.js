@@ -17,7 +17,8 @@
 //       "consumerWiringSkewMax": number in [0,1],   // max(1 - actual/expected)
 //       "fanoutSkewMax": number in [0,1],           // DEPRECATED alias of consumerWiringSkewMax, removed after 2026-08-01
 //       "recordingFinalizeP95Sec": number,          // p95 from histogram buckets
-//       "admissionGateUtilization": number in [0,Inf)  // pod_count / pod_cap
+//       "admissionGateUtilization": number in [0,Inf),  // pod_count / pod_cap
+//       "composeQueueDepth": number in [0,Inf)         // lvs_compose_queue_depth gauge (this pod, summed if multi-series)
 //     },
 //     "source": "kernel" | "redis" | "none",
 //     "ts": ISO8601
@@ -242,6 +243,24 @@ function _computeAdmissionGateUtilization(allMetrics) {
   return Math.max(0, podCount / cap);
 }
 
+/**
+ * Current compose-job queue depth on this pod. Reads the
+ * `lvs_compose_queue_depth` gauge that RecordingManager updates via
+ * `setComposeQueueDepth` on every queue push/pop. 0 = pipeline idle;
+ * 5+ = compose pipeline saturated (recordings will sit waiting before
+ * the final composed.mp4 lands).
+ *
+ * Cardinality: 1 series per pod (node_id only). Sum across pod values
+ * for a cluster-wide queue depth read.
+ */
+function _computeComposeQueueDepth(allMetrics) {
+  const gauge = allMetrics.find((m) => m.name === 'lvs_compose_queue_depth');
+  if (!gauge || !Array.isArray(gauge.values) || gauge.values.length === 0) return 0;
+  let total = 0;
+  for (const v of gauge.values) total += Number(v.value) || 0;
+  return Math.max(0, total);
+}
+
 async function readIntegrationHealth(deps) {
   const appMetrics = _resolveAppMetrics(deps);
   const all = await _allMetricsAsJSON(appMetrics);
@@ -256,6 +275,7 @@ async function readIntegrationHealth(deps) {
     fanoutSkewMax: consumerWiringSkewMax,
     recordingFinalizeP95Sec: _computeRecordingFinalizeP95(all),
     admissionGateUtilization: _computeAdmissionGateUtilization(all),
+    composeQueueDepth: _computeComposeQueueDepth(all),
   };
 }
 
