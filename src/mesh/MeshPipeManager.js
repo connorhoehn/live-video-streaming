@@ -394,6 +394,11 @@ class MeshPipeManager extends EventEmitter {
         failures: 0
       };
       this.pipes.set(remote.id, pipe);
+      // Seed activity to creation time so the idle sweep grants a fresh
+      // pipe the full PIPE_IDLE_TTL_MS grace window. Without this, the
+      // map default of 0 means a brand-new pipe is immediately a sweep
+      // candidate the moment the first sweep tick runs after TTL elapses.
+      this._pipeActivity.set(remote.id, Date.now());
       this._attachLifecycle(local, remote.id);
       log.info({ remoteId: remote.id, transportId: local.id }, 'pipe established');
       return pipe;
@@ -434,6 +439,8 @@ class MeshPipeManager extends EventEmitter {
       remotePort: null,
       failures: 0
     });
+    // Seed activity for the same reason as ensurePipe — see comment there.
+    this._pipeActivity.set(sourceNodeId, Date.now());
     this._attachLifecycle(local, sourceNodeId);
     log.info({ sourceNodeId, transportId: local.id }, 'pipe accepted');
 
@@ -463,8 +470,16 @@ class MeshPipeManager extends EventEmitter {
     // When the gate is closed (default, or roomMembership is null) we
     // preserve the historic "fan out to every peer" behavior verbatim —
     // this is the migration safety net. When the gate is open AND the
-    // arn has zero viewer pods, skip fan-out entirely; when it has some,
-    // restrict fan-out to those pods.
+    // arn has at least one viewer pod, restrict fan-out to those pods.
+    //
+    // Empty viewer set = degraded mode (fan to all): a WHIP publisher
+    // can fire before the matching WHEP subscriber has had time to
+    // populate the viewer SET. Fanning to none on empty would leave
+    // those subscribers permanently stranded (the WHEP handler has no
+    // mechanism to re-trigger producer fan-out on cache-miss). Falling
+    // back to fan-to-all costs an extra few pipes during room warmup
+    // but guarantees correctness. Once the first WHEP marks ANY pod,
+    // the filter engages on the next producer event.
     const filterEnabled = process.env.MESH_FANOUT_FILTER_ENABLED === 'true';
     if (this.roomMembership && filterEnabled) {
       let viewerPods;
@@ -475,18 +490,16 @@ class MeshPipeManager extends EventEmitter {
           'getViewerPodsForArn failed; falling back to fan-out to all peers');
         viewerPods = null;
       }
-      if (viewerPods) {
-        if (viewerPods.size === 0) {
-          log.info({ arn: roomId, producerId: producer && producer.id },
-            'no viewer pods, skipping fan-out for arn');
-          return;
-        }
+      if (viewerPods && viewerPods.size > 0) {
         const before = nodes.length;
         nodes = nodes.filter(n => viewerPods.has(n.id));
         log.debug({
           arn: roomId, totalPeers: before, filteredPeers: nodes.length,
           viewerPodCount: viewerPods.size,
         }, 'viewer-filtered fan-out applied');
+      } else if (viewerPods) {
+        log.info({ arn: roomId, producerId: producer && producer.id },
+          'viewer set empty (warmup race); falling back to fan-to-all');
       }
     }
 
