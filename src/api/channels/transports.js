@@ -155,3 +155,5 @@ module.exports = (deps) => {
 
   return r;
 };
+
+module.exports._internal = { ensureRoomParticipant };
