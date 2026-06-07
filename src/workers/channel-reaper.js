@@ -6,9 +6,9 @@
 // invocation) — this is just the scheduled version.
 //
 // Ownership signal: `channel:owner:<arn>` Redis key written by
-// channelOwnership.js with a 60s TTL on every WHIP heartbeat. Absence ⇒
-// no pod has had an active publisher in the last minute. Combined with
-// `channel.createdAt > olderThan` it's a strong "ghost" signal.
+// ChannelRouter (LeasedKVLock-backed). Absence ⇒ no pod is holding the
+// lease. Combined with `channel.createdAt > olderThan` it's a strong
+// "ghost" signal.
 //
 // Run model: registered with SingletonManager alongside RecordingGc.
 // Only the elected leader runs the tick loop; on leader change the

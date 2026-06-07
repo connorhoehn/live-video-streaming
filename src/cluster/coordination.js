@@ -67,13 +67,11 @@ function buildCoordination(deps) {
     return ownershipBackend.resolve(arn);
   }
 
-  // refreshChannel delegates to the backend if it implements refresh (legacy
-  // Redis TTL refresh). In Raft mode the backend's refresh() is a no-op.
-  // Returns { ok: true } gracefully when no backend is wired.
-  async function refreshChannel(arn) {
-    if (ownershipBackend && typeof ownershipBackend.refresh === 'function') {
-      return ownershipBackend.refresh(arn);
-    }
+  // refreshChannel is a no-op. The legacy Redis-TTL ownership path is gone;
+  // the Raft-backed ChannelOwnershipRouter holds ownership without a TTL,
+  // so there's nothing to refresh. Retained on the façade so callers don't
+  // need to branch on backend type.
+  async function refreshChannel(_arn) {
     return { ok: true };
   }
 

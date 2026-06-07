@@ -2,10 +2,9 @@
 // ownership of for longer than `olderThan`.
 //
 // Authoritative liveness signal is the `channel:owner:<arn>` Redis key
-// written by channelOwnership.js with a 60s TTL on every WHIP heartbeat.
-// Absence of that key means no pod has had an active publisher for the
-// channel in the last minute — combined with `channel.createdAt > olderThan`
-// it's a strong "ghost" signal.
+// written by ChannelRouter (LeasedKVLock-backed). Absence of that key
+// means no pod is holding the lease — combined with `channel.createdAt
+// > olderThan` it's a strong "ghost" signal.
 //
 //   GET  /api/admin/channels/prune        → list candidates (no mutation)
 //   POST /api/admin/channels/prune        → delete the candidates

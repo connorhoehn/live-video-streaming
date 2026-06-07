@@ -76,8 +76,6 @@ const UNIT_TESTS = [
   'cluster-metrics.test.js',
   'api/admin/disconnect.test.js',
   'auth-edge-cases.test.js',
-  'channelOwnership-epoch.test.js',
-  'channelOwnership.test.js',
   'cluster/kernel.test.js',
   'cluster/lifecycle.test.js',
   'hls/id3-segment-injector.test.js',

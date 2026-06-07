@@ -9,7 +9,7 @@
  *   - channel-ownership / recording-owner / cleanup methods throw when
  *     their backend isn't wired
  *   - isConnected() checks deps.channelRedis (raw Redis handle)
- *   - refreshChannel no-ops gracefully when no backend is wired
+ *   - refreshChannel is a pure no-op (legacy Redis-TTL path is gone)
  */
 
 const assert = require('assert');
@@ -59,9 +59,8 @@ async function run() {
     assert.ok(err instanceof Error);
   }
 
-  console.log('  refreshChannel – no-ops gracefully when no backend wired');
-  const noOpResult = await c1.refreshChannel('arn:x');
-  assert.deepStrictEqual(noOpResult, { ok: true });
+  console.log('  refreshChannel – always returns { ok: true } (pure no-op)');
+  assert.deepStrictEqual(await c1.refreshChannel('arn:x'), { ok: true });
 
   console.log('  Channel ownership – delegates when channelOwnership service present');
   const calls = [];
@@ -69,18 +68,17 @@ async function run() {
     claim:   (a) => { calls.push(['claim', a]);   return Promise.resolve({ ok: true }); },
     release: (a) => { calls.push(['release', a]); return Promise.resolve({ ok: true }); },
     resolve: (a) => { calls.push(['resolve', a]); return Promise.resolve({ nodeId: 'n1' }); },
-    refresh: (a) => { calls.push(['refresh', a]); return Promise.resolve({ ok: true }); }
   };
   const c3 = buildCoordination({ redisMesh: mockRedisMesh([]), channelOwnership: ownership });
   await c3.claimChannel('arn:a');
   await c3.releaseChannel('arn:b');
   await c3.routeChannel('arn:c');
-  await c3.refreshChannel('arn:d');
+  // refreshChannel is a pure no-op — backend.refresh must NOT be invoked.
+  assert.deepStrictEqual(await c3.refreshChannel('arn:d'), { ok: true });
   assert.deepStrictEqual(calls, [
     ['claim',   'arn:a'],
     ['release', 'arn:b'],
     ['resolve', 'arn:c'],
-    ['refresh', 'arn:d'],
   ]);
 
   // ── Recording owner ──────────────────────────────────────────────────────
@@ -236,13 +234,12 @@ async function run() {
   ]);
 
   // ── _channelOwnershipRouter delegation ───────────────────────────────────
-  console.log('  _channelOwnershipRouter – delegates claim/release/resolve/refresh');
+  console.log('  _channelOwnershipRouter – delegates claim/release/resolve');
   const routerCalls = [];
   const channelOwnershipRouter = {
     claim:         (a)    => { routerCalls.push(['claim', a]);        return Promise.resolve({ ok: true }); },
     release:       (a)    => { routerCalls.push(['release', a]);      return Promise.resolve({ ok: true }); },
     resolve:       (a)    => { routerCalls.push(['resolve', a]);      return Promise.resolve({ nodeId: 'r1' }); },
-    refresh:       (a)    => { routerCalls.push(['refresh', a]);      return Promise.resolve({ ok: true }); },
     currentEpoch:  (a)    => { routerCalls.push(['current', a]);      return Promise.resolve(7); },
     validateEpoch: (a, e) => { routerCalls.push(['validate', a, e]);  return Promise.resolve(true); },
   };
@@ -250,12 +247,12 @@ async function run() {
   await cRouter.claimChannel('arn:r1');
   await cRouter.releaseChannel('arn:r2');
   await cRouter.routeChannel('arn:r3');
-  await cRouter.refreshChannel('arn:r4');
+  // refreshChannel is a pure no-op — router.refresh must NOT be invoked.
+  assert.deepStrictEqual(await cRouter.refreshChannel('arn:r4'), { ok: true });
   assert.deepStrictEqual(routerCalls, [
     ['claim',   'arn:r1'],
     ['release', 'arn:r2'],
     ['resolve', 'arn:r3'],
-    ['refresh', 'arn:r4'],
   ]);
 
   console.log('  _channelOwnershipRouter – delegates currentEpoch/validateEpoch');
@@ -263,7 +260,7 @@ async function run() {
   assert.strictEqual(epoch2, 7);
   const valid2 = await cRouter.validateEpoch('arn:r5', 7);
   assert.strictEqual(valid2, true);
-  assert.deepStrictEqual(routerCalls.slice(4), [
+  assert.deepStrictEqual(routerCalls.slice(3), [
     ['current',  'arn:r5'],
     ['validate', 'arn:r5', 7],
   ]);
@@ -274,7 +271,6 @@ async function run() {
     claim:   (a) => { legacyCalls.push(a); return Promise.resolve({ ok: true }); },
     release: (a) => { legacyCalls.push(a); return Promise.resolve({ ok: true }); },
     resolve: (a) => { legacyCalls.push(a); return Promise.resolve({ nodeId: 'legacy' }); },
-    refresh: (a) => { legacyCalls.push(a); return Promise.resolve({ ok: true }); },
   };
   const cBoth = buildCoordination({
     _channelOwnershipRouter: channelOwnershipRouter,
