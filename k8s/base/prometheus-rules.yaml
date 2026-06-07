@@ -14,9 +14,10 @@
 # in the integration loop:
 #   1. SfuWhipSuccessRateLow      — "publishers aren't joining"
 #   2. SfuAdmissionGateSaturated  — "the pod is rejecting new transports"
-#   3. SfuFanoutSkew              — "some viewers see black tiles" (runbook
-#                                    already existed at
-#                                    docs/runbooks/RUNBOOK-FANOUT-SKEW.md)
+#   3. SfuConsumerWiringSkew      — "some viewers see black tiles" (runbook
+#                                    at docs/runbooks/RUNBOOK-FANOUT-SKEW.md;
+#                                    measures per-pod consumer-wiring
+#                                    completeness, NOT cluster fan-out balance)
 #
 apiVersion: v1
 kind: ConfigMap
@@ -72,24 +73,24 @@ data:
                 {{ $value | printf "%.3f" }}.
               runbook_url: "docs/runbooks/RUNBOOK-ADMISSION-GATE-SATURATED.md"
 
-          - alert: SfuFanoutSkew
+          - alert: SfuConsumerWiringSkew
             expr: |
-              (
-                sfu_session_fanout_actual_consumers
-                /
-                sfu_session_fanout_expected_consumers
-              ) < 0.95
+              sfu_session_consumer_wiring_skew < 0.95
             for: 2m
             labels:
               severity: warning
               service: sfu
             annotations:
-              summary: "Fan-out skew — some viewers missing producer (2m window)"
+              summary: "Per-pod consumer-wiring incomplete (2m window)"
               description: |
                 On pod {{ $labels.pod }}, channel {{ $labels.arn_hash }}
-                has actual / expected consumer ratio < 0.95 for 2 minutes.
-                User-visible symptom: "some viewers see black tiles while
-                others see the publisher." Current value: {{ $value | printf "%.3f" }}.
+                has per-pod consumer-wiring ratio < 0.95 for 2 minutes —
+                i.e. some viewers on this pod have NOT wired a consumer
+                transport to every locally-known producer for the arn.
+                This is a per-pod completeness signal, NOT a cluster
+                fan-out balance signal. User-visible symptom: "some
+                viewers see black tiles while others see the publisher."
+                Current value: {{ $value | printf "%.3f" }}.
               runbook_url: "docs/runbooks/RUNBOOK-FANOUT-SKEW.md"
 
           - alert: SfuHlsSegmentsNotRolling

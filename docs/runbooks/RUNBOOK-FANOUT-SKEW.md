@@ -1,10 +1,12 @@
-# RUNBOOK — SFU fan-out skew
+# RUNBOOK — SFU per-pod consumer-wiring skew
 
-**Page**: `SfuFanoutSkew` — `sfu_session_fanout_actual_consumers / sfu_session_fanout_expected_consumers < 0.95` for 2 minutes on any `(node_id, arn_hash)` pair.
+**Page**: `SfuConsumerWiringSkew` — `sfu_session_consumer_wiring_skew < 0.95` for 2 minutes on any `(node_id, arn_hash)` pair.
 
-**What it means**: On at least one pod, one or more peers in a channel are not wired as consumers for producers that should reach them. In user terms: "the publisher's camera/screen-share is not flowing to every viewer it should." This is the metric that distinguishes "WHIP returned 201" from "media is actually flowing."
+> Previously named `SfuFanoutSkew` / `sfu_session_fanout_skew`. The old metric name is retained as a deprecated alias until 2026-08-01; both names emit the same value.
 
-This metric is per-pod. Cross-pod fan-out is observed via `sfu_pipe_count` + the `MeshPipeManager` "fanned out producer" log (which carries `sourceNodeId`, `targetNodeId`, `durationMs`, `producerId`).
+**What it means**: On THIS pod, one or more peers in a channel are not wired as consumer transports for producers that should reach them locally. In user terms: "the publisher's camera/screen-share is not flowing to every viewer on this pod it should." This is the metric that distinguishes "WHIP returned 201" from "media is actually flowing."
+
+**Scope**: per-pod consumer-wiring completeness only. This is NOT a cluster fan-out balance gauge — it does not compare how producers are distributed across pods, and it does not page when a producer is missing from one pod while present on another. Cross-pod mesh fan-out is observed via `sfu_pipe_count` + the `MeshPipeManager` "fanned out producer" log (which carries `sourceNodeId`, `targetNodeId`, `durationMs`, `producerId`).
 
 ## Symptoms a user reports
 - "Some viewers see a black tile while others see the publisher."

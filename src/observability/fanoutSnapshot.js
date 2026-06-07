@@ -1,4 +1,4 @@
-// hub#1236 — fan-out snapshot for the per-arn skew gauges.
+// hub#1236 — per-pod consumer-wiring snapshot for the per-arn gauges.
 //
 // `expected` = sum over local producers of (room.participants.size - 1).
 //   In a symmetric N-publisher room, each producer should be consumed by
@@ -7,11 +7,13 @@
 // `actual` = sum of appData.consumers.size across consumer transports
 //   whose roomId === arn.
 //
-// We deliberately scope to LOCAL state: the per-pod gauge is what the
-// pod is responsible for. Cross-pod mesh fan-out is observed via
+// We deliberately scope to LOCAL state: the per-pod gauge measures
+// only what this pod is responsible for wiring — it is NOT a cluster
+// fan-out balance signal. Cross-pod mesh fan-out is observed via
 // MeshPipeManager's per-pipe "fanned out producer" log and the
 // existing sfu_pipe_count / sfu_piped_producers gauges. The two
-// surfaces compose during incident triage (see RUNBOOK-FANOUT-SKEW).
+// surfaces compose during incident triage (see
+// RUNBOOK-CONSUMER-WIRING-SKEW).
 
 function _localProducerCount(roomManager, arn) {
   if (!roomManager || typeof roomManager.getRoom !== 'function') return 0;
