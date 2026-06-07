@@ -293,6 +293,104 @@ describe('viewer-filtered fan-out', () => {
     );
   });
 
+  it(':screen sub-pid publisher routes through the parent arn viewer set (NOT a participantId-derived key)', async () => {
+    // Lock-in test for the screen-share fan-out invariant: when a
+    // publisher publishes a SECOND WHIP for `${participantId}:screen`,
+    // the fan-out filter MUST look up viewers by the channel arn — same
+    // key the camera WHIP fan-out uses. The viewer set IS per-arn (WHEP
+    // marks it via roomMembership.markPodHasViewerForArn(arn, podId);
+    // a WHEP to alice:screen marks the same arn key as a WHEP to alice).
+    //
+    // If a refactor accidentally derives the lookup key from participantId
+    // (e.g. `getViewerPodsForArn(participantId)` → 'alice:screen'), this
+    // test fails — without it, that regression would silently drop
+    // screen-share fan-out under MESH_FANOUT_FILTER_ENABLED=true because
+    // no entry would exist for the synthetic key.
+    //
+    // Motivation: research raised this as a possible risk for the
+    // MESH_FANOUT_FILTER_ENABLED default-flip. Reading the WHEP path
+    // (src/api/channels/whep.js:824) confirmed the mark side is keyed
+    // on arn alone, so the fan-out lookup matches the WHEP write. This
+    // test pins that invariant so the rollout stays safe.
+    process.env.MESH_FANOUT_FILTER_ENABLED = 'true';
+    const members = [
+      { id: 'sfu-self', host: '10.0.0.0', port: 3000 },
+      { id: 'pod-1',    host: '10.0.0.1', port: 3000 },
+      { id: 'pod-2',    host: '10.0.0.2', port: 3000 },
+    ];
+    const arn = 'arn:room:screen-share';
+    // pod-2 has a viewer for the arn (e.g. they're WHEP'd against
+    // alice's camera). pod-1 doesn't (they should be filtered out).
+    const roomMembership = makeMockRoomMembership(
+      new Map([[arn, new Set(['pod-2'])]]),
+    );
+    const { mgr, peerMessaging } = buildManager({ members, roomMembership });
+    seedPipe(mgr, 'pod-1', 't-p1');
+    seedPipe(mgr, 'pod-2', 't-p2');
+
+    // Producer arrives with a :screen sub-pid participantId, same arn.
+    await mgr.fanOutProducer({
+      producer: makeFakeProducer('prod-screen'),
+      roomId: arn,
+      participantId: 'alice:screen',
+    });
+
+    // Invariant 1: roomMembership was queried with the bare arn, NOT
+    // anything participantId-derived.
+    assert.deepStrictEqual(
+      roomMembership._calls,
+      [arn],
+      `getViewerPodsForArn must be called with the bare arn; got ${JSON.stringify(roomMembership._calls)}`,
+    );
+    // Invariant 2: fan-out reached pod-2 only — the per-arn viewer
+    // filter applied uniformly to the :screen sub-pid producer.
+    const producePeers = peerMessaging._calls.requestPeer
+      .filter((c) => c.topic === 'mesh.pipe.produce')
+      .map((c) => c.peerId)
+      .sort();
+    assert.deepStrictEqual(
+      producePeers,
+      ['pod-2'],
+      `screen-share fan-out must honour the per-arn viewer filter; got ${JSON.stringify(producePeers)}`,
+    );
+  });
+
+  it(':screen sub-pid producer falls back to fan-to-all when viewer set is empty (warmup race symmetry)', async () => {
+    // Symmetry check with the existing 'empty viewer set' warmup-race
+    // test (line 227). Same fallback must apply to the :screen sub-pid
+    // publisher — otherwise a screen-share started during room warmup
+    // (before any WHEP marked a pod) would be stranded.
+    process.env.MESH_FANOUT_FILTER_ENABLED = 'true';
+    const members = [
+      { id: 'sfu-self', host: '10.0.0.0', port: 3000 },
+      { id: 'pod-1',    host: '10.0.0.1', port: 3000 },
+      { id: 'pod-2',    host: '10.0.0.2', port: 3000 },
+    ];
+    const arn = 'arn:room:screen-warmup';
+    const roomMembership = makeMockRoomMembership(
+      new Map([[arn, new Set()]]),
+    );
+    const { mgr, peerMessaging } = buildManager({ members, roomMembership });
+    seedPipe(mgr, 'pod-1', 't-p1');
+    seedPipe(mgr, 'pod-2', 't-p2');
+
+    await mgr.fanOutProducer({
+      producer: makeFakeProducer('prod-screen-warmup'),
+      roomId: arn,
+      participantId: 'alice:screen',
+    });
+
+    const producePeers = peerMessaging._calls.requestPeer
+      .filter((c) => c.topic === 'mesh.pipe.produce')
+      .map((c) => c.peerId)
+      .sort();
+    assert.deepStrictEqual(
+      producePeers,
+      ['pod-1', 'pod-2'],
+      `screen-share publisher in warmup race must fan-to-all; got ${JSON.stringify(producePeers)}`,
+    );
+  });
+
   it('roomMembership=null + flag ON: fan-to-all (back-compat for missing dep)', async () => {
     process.env.MESH_FANOUT_FILTER_ENABLED = 'true';
     const members = [
