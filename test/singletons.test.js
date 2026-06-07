@@ -1,311 +1,745 @@
 /**
- * Test: SingletonManager (Phase 4)
+ * SingletonManager unit tests.
  *
- * Verifies leader election for singleton tasks (recording-gc, metrics-aggregator)
+ * Drives the real `src/cluster/singletons.js` (no MockElection — the prior
+ * version of this file mocked a ClusterLeaderElection class that no longer
+ * exists). Backing primitive is the real `LeasedKVLock` from
+ * distributed-core, wired against an in-memory fake `leaseStore` injected
+ * through `deps.leaseStore`. The integration test for the dcore lock
+ * itself lives in `test/cluster/leader-election-redis-regression.test.js`
+ * (Redis-backed). What this file covers is the SingletonManager wrapper:
+ * candidate filtering, claim timer setup, worker lifecycle on win/loss,
+ * the lease-lost deposed handler, the gauge wiring on both the
+ * cluster-metrics path AND the dcore clusterAdapter.metrics path, and the
+ * _buildRedisStore fallback chain.
  */
 
-const assert = require('assert');
+'use strict';
 
-// Mock worker with start/stop
-class MockWorker {
-  constructor(name) {
-    this.name = name;
-    this.running = false;
+const { describe, it, beforeEach, afterEach } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+
+// ── cluster-metrics stub: intercept `require('../observability/cluster-metrics')`
+// BEFORE loading SingletonManager so its inline `require()` inside _updateGauge
+// resolves to the spy. Each beforeEach resets the call log; afterEach restores
+// the original module. We must capture the original BEFORE the first stub
+// install in case the real module was already loaded by an earlier require.
+const clusterMetricsPath = require.resolve('../src/observability/cluster-metrics');
+let setElectionLeaderCalls = [];
+let originalClusterMetricsEntry = null;
+
+function installClusterMetricsStub() {
+  if (originalClusterMetricsEntry === null) {
+    originalClusterMetricsEntry = require.cache[clusterMetricsPath] || false;
   }
-
-  start() {
-    this.running = true;
-  }
-
-  stop() {
-    this.running = false;
-  }
-}
-
-// Mock ClusterLeaderElection
-class MockElection {
-  constructor(groupId, nodeId) {
-    this.groupId = groupId;
-    this.nodeId = nodeId;
-    this._isLeader = false;
-    this._started = false;
-    this.listeners = { elected: [], deposed: [] };
-  }
-
-  async start() {
-    this._started = true;
-    // Simulate immediate election for simplicity
-    setTimeout(() => {
-      this._isLeader = true;
-      this.listeners.elected.forEach(fn => fn());
-    }, 10);
-  }
-
-  async stop() {
-    this._started = false;
-    if (this._isLeader) {
-      this._isLeader = false;
-      this.listeners.deposed.forEach(fn => fn());
-    }
-  }
-
-  on(event, fn) {
-    if (this.listeners[event]) {
-      this.listeners[event].push(fn);
-    }
-  }
-
-  isLeader() {
-    return this._isLeader;
-  }
-
-  isStarted() {
-    return this._started;
-  }
-}
-
-async function testLeaderElection() {
-  console.log('🔍 Testing: leader election starts worker on elected');
-
-  const mockWorker = new MockWorker('recording-gc');
-  const election = new MockElection('recording-gc', 'node-1');
-
-  election.on('elected', () => {
-    console.log('  elected leader, starting worker');
-    mockWorker.start();
-  });
-
-  election.on('deposed', () => {
-    console.log('  deposed, stopping worker');
-    mockWorker.stop();
-  });
-
-  await election.start();
-
-  // Wait for election
-  await new Promise(resolve => setTimeout(resolve, 50));
-
-  assert.ok(election.isLeader(), 'should be leader');
-  assert.ok(mockWorker.running, 'worker should be running');
-
-  await election.stop();
-
-  assert.ok(!election.isLeader(), 'should not be leader');
-  assert.ok(!mockWorker.running, 'worker should be stopped');
-
-  console.log('✅ leader election lifecycle works');
-}
-
-async function testMultipleSingletons() {
-  console.log('🔍 Testing: multiple singletons can coexist');
-
-  const recordingGc = new MockWorker('recording-gc');
-  const metricsAggregator = new MockWorker('metrics-aggregator');
-
-  const election1 = new MockElection('recording-gc', 'node-1');
-  const election2 = new MockElection('metrics-aggregator', 'node-1');
-
-  election1.on('elected', () => { recordingGc.start(); });
-  election1.on('deposed', () => { recordingGc.stop(); });
-
-  election2.on('elected', () => { metricsAggregator.start(); });
-  election2.on('deposed', () => { metricsAggregator.stop(); });
-
-  await election1.start();
-  await election2.start();
-
-  await new Promise(resolve => setTimeout(resolve, 50));
-
-  assert.ok(recordingGc.running, 'recording-gc should be running');
-  assert.ok(metricsAggregator.running, 'metrics-aggregator should be running');
-
-  await election1.stop();
-  await election2.stop();
-
-  assert.ok(!recordingGc.running, 'recording-gc should be stopped');
-  assert.ok(!metricsAggregator.running, 'metrics-aggregator should be stopped');
-
-  console.log('✅ multiple singletons work');
-}
-
-async function testElectionCallbacks() {
-  console.log('🔍 Testing: election callbacks trigger worker start/stop');
-
-  const mockWorker = { running: false, start: () => { mockWorker.running = true; }, stop: () => { mockWorker.running = false; } };
-  const election = new MockElection('test-singleton', 'node-1');
-
-  election.on('elected', () => { mockWorker.start(); });
-  election.on('deposed', () => { mockWorker.stop(); });
-
-  await election.start();
-  await new Promise(resolve => setTimeout(resolve, 50));
-
-  assert.ok(mockWorker.running, 'worker should start on elected');
-
-  await election.stop();
-
-  assert.ok(!mockWorker.running, 'worker should stop on deposed');
-
-  console.log('✅ election callbacks work');
-}
-
-async function testIsLeaderMethod() {
-  console.log('🔍 Testing: isLeader() method returns correct state');
-
-  const election = new MockElection('test-singleton', 'node-1');
-
-  assert.ok(!election.isLeader(), 'should not be leader initially');
-
-  await election.start();
-  await new Promise(resolve => setTimeout(resolve, 50));
-
-  assert.ok(election.isLeader(), 'should be leader after election');
-
-  await election.stop();
-
-  assert.ok(!election.isLeader(), 'should not be leader after stop');
-
-  console.log('✅ isLeader() method works');
-}
-
-async function testElectionStarted() {
-  console.log('🔍 Testing: election tracks started state');
-
-  const election = new MockElection('test-singleton', 'node-1');
-
-  assert.ok(!election.isStarted(), 'should not be started initially');
-
-  await election.start();
-
-  assert.ok(election.isStarted(), 'should be started after start()');
-
-  await election.stop();
-
-  assert.ok(!election.isStarted(), 'should not be started after stop()');
-
-  console.log('✅ election started state tracking works');
-}
-
-async function testWorkerStopOnDepose() {
-  console.log('🔍 Testing: worker stops cleanly when leadership lost');
-
-  let stopCalled = false;
-  const mockWorker = {
-    running: false,
-    start: () => { mockWorker.running = true; },
-    stop: () => { stopCalled = true; mockWorker.running = false; }
+  require.cache[clusterMetricsPath] = {
+    id: clusterMetricsPath,
+    filename: clusterMetricsPath,
+    loaded: true,
+    exports: {
+      setElectionLeader: (group, isLeader) =>
+        setElectionLeaderCalls.push({ group, isLeader }),
+    },
+    children: [],
+    paths: [],
   };
-
-  const election = new MockElection('test-singleton', 'node-1');
-
-  election.on('elected', () => { mockWorker.start(); });
-  election.on('deposed', () => { mockWorker.stop(); });
-
-  await election.start();
-  await new Promise(resolve => setTimeout(resolve, 50));
-
-  assert.ok(mockWorker.running, 'worker should be running');
-
-  // Simulate leadership loss
-  election._isLeader = false;
-  election.listeners.deposed.forEach(fn => fn());
-
-  assert.ok(stopCalled, 'stop should be called');
-  assert.ok(!mockWorker.running, 'worker should be stopped');
-
-  console.log('✅ worker stop on depose works');
 }
 
-async function testEventListenerRegistration() {
-  console.log('🔍 Testing: election event listener registration');
-
-  const election = new MockElection('test-singleton', 'node-1');
-
-  let electedCount = 0;
-  let deposedCount = 0;
-
-  election.on('elected', () => { electedCount++; });
-  election.on('deposed', () => { deposedCount++; });
-
-  assert.equal(election.listeners.elected.length, 1, 'should have one elected listener');
-  assert.equal(election.listeners.deposed.length, 1, 'should have one deposed listener');
-
-  // Add another listener
-  election.on('elected', () => { electedCount++; });
-
-  assert.equal(election.listeners.elected.length, 2, 'should have two elected listeners');
-
-  // Trigger events
-  await election.start();
-  await new Promise(resolve => setTimeout(resolve, 50));
-
-  assert.equal(electedCount, 2, 'both elected listeners should fire');
-
-  await election.stop();
-
-  assert.equal(deposedCount, 1, 'deposed listener should fire');
-
-  console.log('✅ event listener registration works');
-}
-
-async function testMultipleWorkersLifecycle() {
-  console.log('🔍 Testing: multiple workers with independent lifecycles');
-
-  const worker1 = { running: false, start: () => { worker1.running = true; }, stop: () => { worker1.running = false; } };
-  const worker2 = { running: false, start: () => { worker2.running = true; }, stop: () => { worker2.running = false; } };
-
-  const election1 = new MockElection('worker-1', 'node-1');
-  const election2 = new MockElection('worker-2', 'node-1');
-
-  election1.on('elected', () => { worker1.start(); });
-  election1.on('deposed', () => { worker1.stop(); });
-
-  election2.on('elected', () => { worker2.start(); });
-  election2.on('deposed', () => { worker2.stop(); });
-
-  await election1.start();
-  await new Promise(resolve => setTimeout(resolve, 50));
-
-  assert.ok(worker1.running, 'worker1 should be running');
-  assert.ok(!worker2.running, 'worker2 should not be running');
-
-  await election2.start();
-  await new Promise(resolve => setTimeout(resolve, 50));
-
-  assert.ok(worker1.running, 'worker1 should still be running');
-  assert.ok(worker2.running, 'worker2 should now be running');
-
-  await election1.stop();
-
-  assert.ok(!worker1.running, 'worker1 should be stopped');
-  assert.ok(worker2.running, 'worker2 should still be running');
-
-  await election2.stop();
-
-  assert.ok(!worker2.running, 'worker2 should be stopped');
-
-  console.log('✅ multiple workers lifecycle works');
-}
-
-async function run() {
-  console.log('🧪 Singleton Manager Tests\n');
-
-  try {
-    await testLeaderElection();
-    await testMultipleSingletons();
-    await testElectionCallbacks();
-    await testIsLeaderMethod();
-    await testElectionStarted();
-    await testWorkerStopOnDepose();
-    await testEventListenerRegistration();
-    await testMultipleWorkersLifecycle();
-    console.log('\n📊 All tests passed');
-    process.exit(0);
-  } catch (err) {
-    console.error('\n❌ Test failed:', err.message);
-    console.error(err.stack);
-    process.exit(1);
+function restoreClusterMetrics() {
+  if (originalClusterMetricsEntry === false) {
+    delete require.cache[clusterMetricsPath];
+  } else if (originalClusterMetricsEntry) {
+    require.cache[clusterMetricsPath] = originalClusterMetricsEntry;
   }
 }
 
-run();
+const SingletonManager = require('../src/cluster/singletons');
+
+// ── helpers ──────────────────────────────────────────────────────────
+
+// Fake LeaseStore — node-redis-free, deterministic. Shared by all
+// SingletonManager instances inside one test so they actually contend for
+// the same lock keys. Matches the dcore LeaseStore contract:
+//   tryClaim(key, {owner, expiresAt}) → true on claim, false on contention.
+//   renewIfOwner(key, owner, newExpiresAt) → throws on lost lease.
+//   releaseIfOwner(key, owner) → best-effort delete.
+function makeFakeStore() {
+  const rows = new Map(); // key → { owner, expiresAt }
+  const ops = { tryClaim: [], renewIfOwner: [], releaseIfOwner: [] };
+  let renewBehavior = 'ok'; // 'ok' | 'throw' | 'lostOwnership'
+  return {
+    rows,
+    ops,
+    setRenewBehavior(b) { renewBehavior = b; },
+    async tryClaim(key, { owner, expiresAt }) {
+      ops.tryClaim.push({ key, owner, expiresAt });
+      const cur = rows.get(key);
+      if (!cur || cur.expiresAt < Date.now()) {
+        rows.set(key, { owner, expiresAt });
+        return true;
+      }
+      return false;
+    },
+    async renewIfOwner(key, owner, newExpiresAt) {
+      ops.renewIfOwner.push({ key, owner, newExpiresAt });
+      if (renewBehavior === 'throw') throw new Error('lease lost (forced)');
+      const cur = rows.get(key);
+      if (!cur || cur.owner !== owner || renewBehavior === 'lostOwnership') {
+        throw new Error('lease lost');
+      }
+      rows.set(key, { owner, expiresAt: newExpiresAt });
+    },
+    async releaseIfOwner(key, owner) {
+      ops.releaseIfOwner.push({ key, owner });
+      const cur = rows.get(key);
+      if (cur && cur.owner === owner) rows.delete(key);
+    },
+  };
+}
+
+function makeWorker(name) {
+  const state = {
+    name,
+    running: false,
+    startCalls: 0,
+    stopCalls: 0,
+    startBehavior: 'ok', // 'ok' | 'throw' | 'throwSync'
+    stopBehavior: 'ok',  // 'ok' | 'throw'
+  };
+  return {
+    get name() { return state.name; },
+    get running() { return state.running; },
+    get startCalls() { return state.startCalls; },
+    get stopCalls() { return state.stopCalls; },
+    setStartBehavior(b) { state.startBehavior = b; },
+    setStopBehavior(b) { state.stopBehavior = b; },
+    async start() {
+      state.startCalls++;
+      if (state.startBehavior === 'throw') throw new Error(`${name}.start failed (test)`);
+      state.running = true;
+    },
+    async stop() {
+      state.stopCalls++;
+      if (state.stopBehavior === 'throw') throw new Error(`${name}.stop failed (test)`);
+      state.running = false;
+    },
+  };
+}
+
+function makeClusterAdapter(nodeId = 'unit-pod') {
+  const gaugeCalls = [];
+  const gaugeSetters = new Map();
+  return {
+    nodeId,
+    gaugeCalls,
+    metrics: {
+      gauge(name, labels) {
+        const key = `${name}|${JSON.stringify(labels || {})}`;
+        if (!gaugeSetters.has(key)) {
+          gaugeSetters.set(key, {
+            set(value) { gaugeCalls.push({ name, labels, value }); },
+          });
+        }
+        return gaugeSetters.get(key);
+      },
+    },
+  };
+}
+
+// Wait until `predicate()` is true, polling at `intervalMs`. Used for
+// settle-after-async-side-effect assertions (claim timer fires, heartbeat
+// triggers deposed). Throws after `timeoutMs` so a stuck test fails fast
+// instead of hanging the test runner.
+async function waitFor(predicate, { timeoutMs = 500, intervalMs = 5 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+}
+
+// ── tests ────────────────────────────────────────────────────────────
+
+describe('SingletonManager — constructor defaults', () => {
+  beforeEach(() => { setElectionLeaderCalls = []; installClusterMetricsStub(); });
+  afterEach(() => { restoreClusterMetrics(); });
+
+  it('uses deps.nodeId when present', () => {
+    const mgr = new SingletonManager({ nodeId: 'sfu-7' });
+    assert.equal(mgr.nodeId, 'sfu-7');
+  });
+
+  it('falls back to clusterAdapter.nodeId when deps.nodeId missing', () => {
+    const mgr = new SingletonManager({ clusterAdapter: { nodeId: 'adapter-pod' } });
+    assert.equal(mgr.nodeId, 'adapter-pod');
+  });
+
+  it('falls back to pod-<pid> when no nodeId source available', () => {
+    const mgr = new SingletonManager({});
+    assert.match(mgr.nodeId, /^pod-\d+$/);
+  });
+
+  it('uses default ttlMs=15000 when not overridden', () => {
+    const mgr = new SingletonManager({});
+    assert.equal(mgr.ttlMs, 15000);
+  });
+
+  it('honors deps.ttlMs override', () => {
+    const mgr = new SingletonManager({ ttlMs: 250 });
+    assert.equal(mgr.ttlMs, 250);
+  });
+
+  it('starts with empty lease map and _started=false', () => {
+    const mgr = new SingletonManager({});
+    assert.equal(mgr._leases.size, 0);
+    assert.equal(mgr._started, false);
+    assert.equal(mgr.isLeader('anything'), false);
+  });
+});
+
+describe('SingletonManager — start() candidate filtering + no-leaseStore fallback', () => {
+  beforeEach(() => { setElectionLeaderCalls = []; installClusterMetricsStub(); });
+  afterEach(() => { restoreClusterMetrics(); });
+
+  it('is a no-op when no leaseStore + no channelRedis present', async () => {
+    const recordingGc = makeWorker('recording-gc');
+    const mgr = new SingletonManager({ recordingGc });
+    await mgr.start();
+    assert.equal(mgr._started, false, 'should NOT mark started when store unavailable');
+    assert.equal(recordingGc.startCalls, 0);
+  });
+
+  it('is a no-op when channelRedis present but .connected=false', async () => {
+    const recordingGc = makeWorker('recording-gc');
+    const mgr = new SingletonManager({
+      channelRedis: { client: {}, connected: false },
+      recordingGc,
+    });
+    await mgr.start();
+    assert.equal(mgr._started, false);
+    assert.equal(recordingGc.startCalls, 0);
+  });
+
+  it('is a no-op when channelRedis present but .client missing', async () => {
+    const recordingGc = makeWorker('recording-gc');
+    const mgr = new SingletonManager({
+      channelRedis: { connected: true },
+      recordingGc,
+    });
+    await mgr.start();
+    assert.equal(mgr._started, false);
+    assert.equal(recordingGc.startCalls, 0);
+  });
+
+  it('skips candidates whose worker dep is undefined', async () => {
+    const store = makeFakeStore();
+    // Provide recording-gc only. channel-reaper, cloudWatchExporter,
+    // roomMembershipSweeper all undefined (default-flag-off state).
+    const recordingGc = makeWorker('recording-gc');
+    const mgr = new SingletonManager({
+      leaseStore: store,
+      recordingGc,
+      nodeId: 'sfu-A',
+      ttlMs: 60_000,
+    });
+    await mgr.start();
+    await waitFor(() => recordingGc.running);
+    assert.equal(mgr._leases.size, 1, 'only recording-gc lease created');
+    assert.ok(mgr._leases.has('recording-gc'));
+    assert.equal(mgr._leases.has('channel-reaper'), false);
+    assert.equal(mgr._leases.has('metrics-aggregator'), false);
+    assert.equal(mgr._leases.has('room-membership-sweeper'), false);
+    await mgr.stop();
+  });
+
+  it('registers all four workers when each dep is provided', async () => {
+    const store = makeFakeStore();
+    const workers = {
+      recordingGc: makeWorker('recording-gc'),
+      channelReaper: makeWorker('channel-reaper'),
+      cloudWatchExporter: makeWorker('metrics-aggregator'),
+      roomMembershipSweeper: makeWorker('room-membership-sweeper'),
+    };
+    const mgr = new SingletonManager({
+      leaseStore: store,
+      ...workers,
+      nodeId: 'sfu-Q',
+      ttlMs: 60_000,
+    });
+    await mgr.start();
+    await waitFor(() => Object.values(workers).every((w) => w.running));
+    assert.equal(mgr._leases.size, 4);
+    for (const g of ['recording-gc', 'channel-reaper', 'metrics-aggregator', 'room-membership-sweeper']) {
+      assert.ok(mgr._leases.has(g), `expected lease for ${g}`);
+    }
+    await mgr.stop();
+  });
+
+  it('is idempotent on double-start (second call no-op)', async () => {
+    const store = makeFakeStore();
+    const recordingGc = makeWorker('recording-gc');
+    const mgr = new SingletonManager({
+      leaseStore: store, recordingGc, nodeId: 'sfu-A', ttlMs: 60_000,
+    });
+    await mgr.start();
+    await waitFor(() => recordingGc.running);
+    const sizeAfterFirst = mgr._leases.size;
+    await mgr.start();
+    assert.equal(mgr._leases.size, sizeAfterFirst, 'no new leases on re-start');
+    assert.equal(recordingGc.startCalls, 1, 'worker.start not called again');
+    await mgr.stop();
+  });
+
+  it('registers an interval-based claim timer with .unref()', async () => {
+    const store = makeFakeStore();
+    const recordingGc = makeWorker('recording-gc');
+    const mgr = new SingletonManager({
+      leaseStore: store, recordingGc, nodeId: 'sfu-A', ttlMs: 60_000,
+    });
+    await mgr.start();
+    await waitFor(() => recordingGc.running);
+    const entry = mgr._leases.get('recording-gc');
+    assert.ok(entry.claimTimer, 'claimTimer registered');
+    // node Timeout objects have `unref()` — by the time the test runs it has
+    // already been called by SingletonManager.start, so the timer shouldn't
+    // keep the event loop alive. Asserting the property exists and is a
+    // function is sufficient.
+    assert.equal(typeof entry.claimTimer.unref, 'function');
+    await mgr.stop();
+  });
+});
+
+describe('SingletonManager — claim semantics', () => {
+  beforeEach(() => { setElectionLeaderCalls = []; installClusterMetricsStub(); });
+  afterEach(() => { restoreClusterMetrics(); });
+
+  it('winner starts worker, sets gauge=1, and isLeader() returns true', async () => {
+    const store = makeFakeStore();
+    const recordingGc = makeWorker('recording-gc');
+    const adapter = makeClusterAdapter('sfu-A');
+    const mgr = new SingletonManager({
+      leaseStore: store, recordingGc, nodeId: 'sfu-A',
+      clusterAdapter: adapter, ttlMs: 60_000,
+    });
+    await mgr.start();
+    await waitFor(() => recordingGc.running);
+    assert.equal(recordingGc.startCalls, 1);
+    assert.equal(recordingGc.running, true);
+    assert.equal(mgr.isLeader('recording-gc'), true);
+    const lastCmCall = setElectionLeaderCalls
+      .filter((c) => c.group === 'recording-gc')
+      .pop();
+    assert.deepEqual(lastCmCall, { group: 'recording-gc', isLeader: true });
+    const adapterSet = adapter.gaugeCalls.filter(
+      (c) => c.name === 'lvs_singleton_leader' && c.labels.group === 'recording-gc',
+    );
+    assert.equal(adapterSet.length, 1);
+    assert.equal(adapterSet[0].value, 1);
+    await mgr.stop();
+  });
+
+  it('loser does NOT start its worker and isLeader() returns false', async () => {
+    const store = makeFakeStore();
+    const winnerWorker = makeWorker('recording-gc');
+    const loserWorker = makeWorker('recording-gc');
+    const winner = new SingletonManager({
+      leaseStore: store, recordingGc: winnerWorker, nodeId: 'sfu-W', ttlMs: 60_000,
+    });
+    const loser = new SingletonManager({
+      leaseStore: store, recordingGc: loserWorker, nodeId: 'sfu-L', ttlMs: 60_000,
+    });
+    await winner.start();
+    await waitFor(() => winnerWorker.running);
+    await loser.start();
+    // Give the loser a moment to attempt + lose.
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(loserWorker.running, false);
+    assert.equal(loserWorker.startCalls, 0);
+    assert.equal(loser.isLeader('recording-gc'), false);
+    await winner.stop();
+    await loser.stop();
+  });
+
+  it('worker.start throw releases the lease + gauge stays at 0', async () => {
+    const store = makeFakeStore();
+    const recordingGc = makeWorker('recording-gc');
+    recordingGc.setStartBehavior('throw');
+    const adapter = makeClusterAdapter('sfu-A');
+    const mgr = new SingletonManager({
+      leaseStore: store, recordingGc, nodeId: 'sfu-A',
+      clusterAdapter: adapter, ttlMs: 60_000,
+    });
+    await mgr.start();
+    await waitFor(() => recordingGc.startCalls > 0);
+    // Worker.start threw → mgr.entry.running stays false → gauge not set to 1.
+    assert.equal(recordingGc.running, false);
+    const adapterPositiveSets = adapter.gaugeCalls.filter(
+      (c) => c.name === 'lvs_singleton_leader' && c.labels.group === 'recording-gc' && c.value === 1,
+    );
+    assert.equal(adapterPositiveSets.length, 0, 'gauge must not have been set to 1');
+    const cmPositiveSets = setElectionLeaderCalls.filter(
+      (c) => c.group === 'recording-gc' && c.isLeader === true,
+    );
+    assert.equal(cmPositiveSets.length, 0);
+    // Lease was released (releaseIfOwner called).
+    assert.ok(
+      store.ops.releaseIfOwner.some((c) => c.key === 'recording-gc'),
+      'releaseIfOwner must have been called after worker.start throw',
+    );
+    await mgr.stop();
+  });
+
+  it('claim is idempotent — re-entrant _claim while already leader is a no-op', async () => {
+    const store = makeFakeStore();
+    const recordingGc = makeWorker('recording-gc');
+    const mgr = new SingletonManager({
+      leaseStore: store, recordingGc, nodeId: 'sfu-A', ttlMs: 60_000,
+    });
+    await mgr.start();
+    await waitFor(() => recordingGc.running);
+    const startCallsAfterFirst = recordingGc.startCalls;
+    // Manually re-enter _claim a few times — the lock.isLeader() short-circuit
+    // means none of these should re-call worker.start.
+    await mgr._claim('recording-gc');
+    await mgr._claim('recording-gc');
+    await mgr._claim('recording-gc');
+    assert.equal(recordingGc.startCalls, startCallsAfterFirst);
+    await mgr.stop();
+  });
+
+  it('after winner stops, a runner-up SingletonManager can claim on next tick', async () => {
+    const store = makeFakeStore();
+    const winnerWorker = makeWorker('recording-gc');
+    const loserWorker = makeWorker('recording-gc');
+    const winner = new SingletonManager({
+      leaseStore: store, recordingGc: winnerWorker, nodeId: 'sfu-W', ttlMs: 200,
+    });
+    const loser = new SingletonManager({
+      leaseStore: store, recordingGc: loserWorker, nodeId: 'sfu-L', ttlMs: 200,
+    });
+    await winner.start();
+    await waitFor(() => winnerWorker.running);
+    await loser.start();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(loserWorker.running, false, 'loser blocked initially');
+    // Winner releases. Loser's claim timer ticks at ttlMs/3 ≈ 66ms.
+    await winner.stop();
+    await waitFor(() => loserWorker.running, { timeoutMs: 800 });
+    assert.equal(loserWorker.running, true);
+    assert.equal(loser.isLeader('recording-gc'), true);
+    await loser.stop();
+  });
+
+  it('multiple groups elect independently — winning recording-gc does not affect channel-reaper', async () => {
+    const store = makeFakeStore();
+    const a = makeWorker('recording-gc');
+    const b = makeWorker('channel-reaper');
+    const cMetrics = makeWorker('metrics-aggregator');
+    const mgr = new SingletonManager({
+      leaseStore: store,
+      recordingGc: a,
+      channelReaper: b,
+      cloudWatchExporter: cMetrics,
+      nodeId: 'sfu-A',
+      ttlMs: 60_000,
+    });
+    await mgr.start();
+    await waitFor(() => a.running && b.running && cMetrics.running);
+    assert.equal(mgr.isLeader('recording-gc'), true);
+    assert.equal(mgr.isLeader('channel-reaper'), true);
+    assert.equal(mgr.isLeader('metrics-aggregator'), true);
+    assert.equal(mgr.isLeader('room-membership-sweeper'), false, 'no lease → not leader');
+    await mgr.stop();
+  });
+});
+
+describe('SingletonManager — deposed handler (_handleDeposed)', () => {
+  beforeEach(() => { setElectionLeaderCalls = []; installClusterMetricsStub(); });
+  afterEach(() => { restoreClusterMetrics(); });
+
+  it('stops the worker + sets gauge to 0 when called while running', async () => {
+    const store = makeFakeStore();
+    const recordingGc = makeWorker('recording-gc');
+    const adapter = makeClusterAdapter('sfu-A');
+    const mgr = new SingletonManager({
+      leaseStore: store, recordingGc, nodeId: 'sfu-A',
+      clusterAdapter: adapter, ttlMs: 60_000,
+    });
+    await mgr.start();
+    await waitFor(() => recordingGc.running);
+    setElectionLeaderCalls = [];
+    adapter.gaugeCalls.length = 0;
+    await mgr._handleDeposed('recording-gc');
+    assert.equal(recordingGc.running, false);
+    assert.equal(recordingGc.stopCalls, 1);
+    const cmZero = setElectionLeaderCalls.find((c) => c.group === 'recording-gc');
+    assert.deepEqual(cmZero, { group: 'recording-gc', isLeader: false });
+    const adapterZero = adapter.gaugeCalls.find(
+      (c) => c.name === 'lvs_singleton_leader' && c.labels.group === 'recording-gc',
+    );
+    assert.equal(adapterZero.value, 0);
+    await mgr.stop();
+  });
+
+  it('is a no-op when called for a group that was never running', async () => {
+    const store = makeFakeStore();
+    const recordingGc = makeWorker('recording-gc');
+    const mgr = new SingletonManager({
+      leaseStore: store, recordingGc, nodeId: 'sfu-A', ttlMs: 60_000,
+    });
+    await mgr.start();
+    await waitFor(() => recordingGc.running);
+    // Force entry.running=false to simulate a deposed event arriving twice.
+    mgr._leases.get('recording-gc').running = false;
+    const stopsBefore = recordingGc.stopCalls;
+    await mgr._handleDeposed('recording-gc');
+    assert.equal(recordingGc.stopCalls, stopsBefore, 'second deposed must not re-stop');
+    await mgr.stop();
+  });
+
+  it('is a no-op when called for an unknown groupId', async () => {
+    const mgr = new SingletonManager({ leaseStore: makeFakeStore() });
+    await mgr._handleDeposed('not-a-real-group');
+    // No throw, no crash.
+  });
+
+  it('swallows worker.stop throws (does not propagate)', async () => {
+    const store = makeFakeStore();
+    const recordingGc = makeWorker('recording-gc');
+    recordingGc.setStopBehavior('throw');
+    const mgr = new SingletonManager({
+      leaseStore: store, recordingGc, nodeId: 'sfu-A', ttlMs: 60_000,
+    });
+    await mgr.start();
+    await waitFor(() => recordingGc.running);
+    // Must not throw.
+    await mgr._handleDeposed('recording-gc');
+    assert.equal(recordingGc.stopCalls, 1);
+    // Even though worker.stop threw, the manager cleared entry.running and
+    // set the gauge to 0 — the lease has gone away from our perspective.
+    assert.equal(mgr._leases.get('recording-gc').running, false);
+    await mgr.stop();
+  });
+
+  it('triggers on real heartbeat failure (renewIfOwner throws)', async () => {
+    const store = makeFakeStore();
+    const recordingGc = makeWorker('recording-gc');
+    // Short ttl so heartbeat fires fast. Default heartbeatIntervalMs=ttlMs/3 ≈ 30ms.
+    const mgr = new SingletonManager({
+      leaseStore: store, recordingGc, nodeId: 'sfu-A', ttlMs: 90,
+    });
+    await mgr.start();
+    await waitFor(() => recordingGc.running);
+    // Flip the store into renewal-failure mode AFTER the initial claim succeeded.
+    store.setRenewBehavior('throw');
+    // Heartbeat fires at ~30ms; deposed handler runs; worker.stop called.
+    await waitFor(() => recordingGc.stopCalls > 0, { timeoutMs: 1000 });
+    assert.equal(recordingGc.running, false);
+    await mgr.stop();
+  });
+});
+
+describe('SingletonManager — stop()', () => {
+  beforeEach(() => { setElectionLeaderCalls = []; installClusterMetricsStub(); });
+  afterEach(() => { restoreClusterMetrics(); });
+
+  it('is a no-op when never started', async () => {
+    const mgr = new SingletonManager({});
+    await mgr.stop(); // must not throw
+    assert.equal(mgr._started, false);
+  });
+
+  it('clears claim timers, stops running workers, releases lock, sets gauge to 0', async () => {
+    const store = makeFakeStore();
+    const recordingGc = makeWorker('recording-gc');
+    const channelReaper = makeWorker('channel-reaper');
+    const adapter = makeClusterAdapter('sfu-A');
+    const mgr = new SingletonManager({
+      leaseStore: store, recordingGc, channelReaper,
+      nodeId: 'sfu-A', clusterAdapter: adapter, ttlMs: 60_000,
+    });
+    await mgr.start();
+    await waitFor(() => recordingGc.running && channelReaper.running);
+    setElectionLeaderCalls = [];
+    adapter.gaugeCalls.length = 0;
+    await mgr.stop();
+    assert.equal(recordingGc.running, false);
+    assert.equal(channelReaper.running, false);
+    assert.equal(recordingGc.stopCalls, 1);
+    assert.equal(channelReaper.stopCalls, 1);
+    assert.equal(mgr._started, false);
+    assert.equal(mgr._leases.size, 0);
+    // Gauge zeroed for every group.
+    const zeroedGroups = new Set(
+      setElectionLeaderCalls.filter((c) => c.isLeader === false).map((c) => c.group),
+    );
+    assert.ok(zeroedGroups.has('recording-gc'));
+    assert.ok(zeroedGroups.has('channel-reaper'));
+    const adapterZeroed = adapter.gaugeCalls
+      .filter((c) => c.name === 'lvs_singleton_leader' && c.value === 0)
+      .map((c) => c.labels.group);
+    assert.ok(adapterZeroed.includes('recording-gc'));
+    assert.ok(adapterZeroed.includes('channel-reaper'));
+    // releaseIfOwner was called.
+    const releasedKeys = new Set(store.ops.releaseIfOwner.map((c) => c.key));
+    assert.ok(releasedKeys.has('recording-gc'));
+    assert.ok(releasedKeys.has('channel-reaper'));
+  });
+
+  it('skips worker.stop for groups whose worker never ran (lost the election)', async () => {
+    const store = makeFakeStore();
+    const winnerWorker = makeWorker('recording-gc');
+    const loserWorker = makeWorker('recording-gc');
+    const winner = new SingletonManager({
+      leaseStore: store, recordingGc: winnerWorker, nodeId: 'sfu-W', ttlMs: 60_000,
+    });
+    const loser = new SingletonManager({
+      leaseStore: store, recordingGc: loserWorker, nodeId: 'sfu-L', ttlMs: 60_000,
+    });
+    await winner.start();
+    await waitFor(() => winnerWorker.running);
+    await loser.start();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(loserWorker.running, false);
+    await loser.stop();
+    assert.equal(loserWorker.stopCalls, 0, 'must not call stop on a worker that never started');
+    await winner.stop();
+  });
+
+  it('swallows worker.stop throws during shutdown', async () => {
+    const store = makeFakeStore();
+    const recordingGc = makeWorker('recording-gc');
+    recordingGc.setStopBehavior('throw');
+    const mgr = new SingletonManager({
+      leaseStore: store, recordingGc, nodeId: 'sfu-A', ttlMs: 60_000,
+    });
+    await mgr.start();
+    await waitFor(() => recordingGc.running);
+    await mgr.stop(); // must not throw
+    assert.equal(recordingGc.stopCalls, 1);
+    assert.equal(mgr._started, false);
+  });
+});
+
+describe('SingletonManager — isLeader()', () => {
+  beforeEach(() => { setElectionLeaderCalls = []; installClusterMetricsStub(); });
+  afterEach(() => { restoreClusterMetrics(); });
+
+  it('returns false for an unknown groupId before start()', () => {
+    const mgr = new SingletonManager({});
+    assert.equal(mgr.isLeader('recording-gc'), false);
+    assert.equal(mgr.isLeader('made-up-group'), false);
+  });
+
+  it('returns false for a known group while losing the election', async () => {
+    const store = makeFakeStore();
+    const winnerWorker = makeWorker('recording-gc');
+    const loserWorker = makeWorker('recording-gc');
+    const winner = new SingletonManager({
+      leaseStore: store, recordingGc: winnerWorker, nodeId: 'sfu-W', ttlMs: 60_000,
+    });
+    const loser = new SingletonManager({
+      leaseStore: store, recordingGc: loserWorker, nodeId: 'sfu-L', ttlMs: 60_000,
+    });
+    await winner.start();
+    await waitFor(() => winnerWorker.running);
+    await loser.start();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(loser.isLeader('recording-gc'), false);
+    assert.equal(winner.isLeader('recording-gc'), true);
+    await winner.stop();
+    await loser.stop();
+  });
+});
+
+describe('SingletonManager — _buildRedisStore fallback chain', () => {
+  beforeEach(() => { setElectionLeaderCalls = []; installClusterMetricsStub(); });
+  afterEach(() => { restoreClusterMetrics(); });
+
+  it('returns null when channelRedis is absent', () => {
+    const mgr = new SingletonManager({});
+    assert.equal(mgr._buildRedisStore(), null);
+  });
+
+  it('returns null when channelRedis.client is missing', () => {
+    const mgr = new SingletonManager({
+      channelRedis: { connected: true /* client missing */ },
+    });
+    assert.equal(mgr._buildRedisStore(), null);
+  });
+
+  it('returns null when channelRedis.connected is false', () => {
+    const mgr = new SingletonManager({
+      channelRedis: { client: { ping: () => Promise.resolve('PONG') }, connected: false },
+    });
+    assert.equal(mgr._buildRedisStore(), null);
+  });
+
+  it('returns a RedisLeaseStore when channelRedis is healthy', () => {
+    const mgr = new SingletonManager({
+      channelRedis: { client: { /* node-redis v4 stub */ }, connected: true },
+    });
+    const store = mgr._buildRedisStore();
+    assert.ok(store, 'must build a store');
+    // Three-method LeaseStore contract.
+    assert.equal(typeof store.tryClaim, 'function');
+    assert.equal(typeof store.renewIfOwner, 'function');
+    assert.equal(typeof store.releaseIfOwner, 'function');
+  });
+});
+
+describe('SingletonManager — gauge wiring resiliency', () => {
+  beforeEach(() => { setElectionLeaderCalls = []; installClusterMetricsStub(); });
+  afterEach(() => { restoreClusterMetrics(); });
+
+  it('does not throw when cluster-metrics import fails (try/catch around require)', async () => {
+    // Replace the cache entry's exports with one that throws on access — the
+    // singletons.js _updateGauge wraps the require in try/catch, so the
+    // claim path must still succeed.
+    require.cache[clusterMetricsPath] = {
+      id: clusterMetricsPath,
+      filename: clusterMetricsPath,
+      loaded: true,
+      exports: {
+        setElectionLeader() { throw new Error('observability broken (test)'); },
+      },
+      children: [],
+      paths: [],
+    };
+    const store = makeFakeStore();
+    const recordingGc = makeWorker('recording-gc');
+    const mgr = new SingletonManager({
+      leaseStore: store, recordingGc, nodeId: 'sfu-A', ttlMs: 60_000,
+    });
+    await mgr.start();
+    await waitFor(() => recordingGc.running);
+    assert.equal(recordingGc.running, true, 'claim must succeed even when gauge throws');
+    await mgr.stop();
+  });
+
+  it('does not throw when clusterAdapter is absent (gauge call is gated)', async () => {
+    const store = makeFakeStore();
+    const recordingGc = makeWorker('recording-gc');
+    const mgr = new SingletonManager({
+      leaseStore: store, recordingGc, nodeId: 'sfu-A', ttlMs: 60_000,
+      // no clusterAdapter — _updateGauge must skip the dcore metrics path.
+    });
+    await mgr.start();
+    await waitFor(() => recordingGc.running);
+    await mgr.stop();
+  });
+
+  it('does not throw when clusterAdapter.metrics is missing', async () => {
+    const store = makeFakeStore();
+    const recordingGc = makeWorker('recording-gc');
+    const mgr = new SingletonManager({
+      leaseStore: store, recordingGc, nodeId: 'sfu-A', ttlMs: 60_000,
+      clusterAdapter: { nodeId: 'sfu-A' /* no .metrics */ },
+    });
+    await mgr.start();
+    await waitFor(() => recordingGc.running);
+    await mgr.stop();
+  });
+});

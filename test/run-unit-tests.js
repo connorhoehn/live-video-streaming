@@ -189,6 +189,7 @@ const NODE_TEST_FILES = [
   'api/admission-gate-307.test.js',
   'api/pickoff-unit.test.js',
   'cluster/placement.test.js',
+  'singletons.test.js',
 ];
 
 async function runTest(file) {
