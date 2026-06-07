@@ -390,13 +390,19 @@ function makeWhipHandler(deps) {
             }
             // hub#1236 — fan-out snapshot: refresh after producer close so
             // the gauge reflects the shrunken room. If the room is gone,
-            // clear the series so the alert doesn't latch.
+            // clear the series so the alert doesn't latch. Same drain
+            // semantics for the per-(arn × pod × kind) gauge.
             try {
               const snap = computeFanoutSnapshot({
                 roomManager: deps.roomManager, transportManager: deps.transportManager, arn
               });
-              if (snap.participants === 0) metrics.clearFanoutCounts(arn);
-              else metrics.setFanoutCounts(arn, snap.expected, snap.actual);
+              if (snap.participants === 0) {
+                metrics.clearFanoutCounts(arn);
+                metrics.clearConsumersPerPod(arn);
+              } else {
+                metrics.setFanoutCounts(arn, snap.expected, snap.actual);
+                metrics.setConsumersPerPod(arn, snap.byKind);
+              }
             } catch (_) {}
           });
         }
@@ -453,11 +459,13 @@ function makeWhipHandler(deps) {
       // count has grown. WHEP-side refresh (after consumer-create) lands
       // the matching "actual" delta — together they give SfuFanoutSkew
       // a coherent expected/actual ratio within ~one scrape interval.
+      // Also refresh the per-(arn × pod × kind) gauge.
       try {
         const snap = computeFanoutSnapshot({
           roomManager: deps.roomManager, transportManager: deps.transportManager, arn
         });
         metrics.setFanoutCounts(arn, snap.expected, snap.actual);
+        metrics.setConsumersPerPod(arn, snap.byKind);
       } catch (_) {}
       const answerSdp = buildAnswer({ transport: tInfo, producers, parsedOffer: parsed });
       const whipHeaders = {

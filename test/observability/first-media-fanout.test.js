@@ -138,7 +138,10 @@ test('computeFanoutSnapshot returns zeros for an unknown arn', () => {
   const roomManager = { getRoom: () => null };
   const transportManager = { transports: new Map() };
   const snap = computeFanoutSnapshot({ roomManager, transportManager, arn: 'missing' });
-  assert.deepEqual(snap, { expected: 0, actual: 0, participants: 0, producers: 0 });
+  assert.deepEqual(snap, {
+    expected: 0, actual: 0, participants: 0, producers: 0,
+    byKind: { audio: 0, video: 0, screen: 0 }
+  });
 });
 
 test('computeFanoutSnapshot: single participant → expected 0 (no fan-out targets)', () => {
@@ -251,7 +254,10 @@ test('computeFanoutSnapshot defends against missing transport.appData', () => {
 
 test('computeFanoutSnapshot handles null roomManager/transportManager gracefully', () => {
   const snap = computeFanoutSnapshot({ roomManager: null, transportManager: null, arn: 'arn:x' });
-  assert.deepEqual(snap, { expected: 0, actual: 0, participants: 0, producers: 0 });
+  assert.deepEqual(snap, {
+    expected: 0, actual: 0, participants: 0, producers: 0,
+    byKind: { audio: 0, video: 0, screen: 0 }
+  });
 });
 
 // ---- hub#1255 — observeRecordingFinalize ------------------------------------
@@ -302,4 +308,129 @@ test('observeRecordingFinalize drops NaN/negative/missing durations', async () =
     .filter(v => v.metricName === 'sfu_recording_finalize_seconds_count')
     .reduce((s, v) => s + v.value, 0);
   assert.equal(afterCount, beforeCount, 'invalid durations must not increment the histogram count');
+});
+
+// ---- sfu_session_consumers_per_pod ------------------------------------------
+
+test('setConsumersPerPod emits per-(arn × kind) series for non-zero counts', async () => {
+  const arn = 'arn:test:per-pod:emit';
+  metrics.setConsumersPerPod(arn, { audio: 3, video: 5, screen: 1 });
+  const h = metrics.arnHash(arn);
+  const series = await readSeries('sfu_session_consumers_per_pod');
+  assert.ok(series, 'gauge is registered');
+  const get = (kind) => {
+    const v = series.values.find(x => x.labels.arn_hash === h && x.labels.kind === kind);
+    return v ? v.value : null;
+  };
+  assert.equal(get('audio'), 3);
+  assert.equal(get('video'), 5);
+  assert.equal(get('screen'), 1);
+});
+
+test('setConsumersPerPod removes the series when a kind drops to zero (dead-arn cleanup)', async () => {
+  const arn = 'arn:test:per-pod:drop-to-zero';
+  metrics.setConsumersPerPod(arn, { audio: 2, video: 2, screen: 1 });
+  const h = metrics.arnHash(arn);
+  let series = await readSeries('sfu_session_consumers_per_pod');
+  assert.ok(series.values.some(v => v.labels.arn_hash === h && v.labels.kind === 'screen'), 'pre-drop screen series exists');
+  metrics.setConsumersPerPod(arn, { audio: 2, video: 2, screen: 0 });
+  series = await readSeries('sfu_session_consumers_per_pod');
+  assert.ok(!series.values.some(v => v.labels.arn_hash === h && v.labels.kind === 'screen'), 'screen series is gone after dropping to 0');
+  // audio + video still live
+  assert.equal(series.values.find(v => v.labels.arn_hash === h && v.labels.kind === 'audio').value, 2);
+});
+
+test('setConsumersPerPod collapses unknown kinds to "other" and bumps sfu_metric_label_dropped_total', async () => {
+  const arn = 'arn:test:per-pod:unknown-kind';
+  const droppedBefore = await readSeries('sfu_metric_label_dropped_total');
+  const beforeCount = droppedBefore
+    ? droppedBefore.values
+        .filter(v => v.labels.metric === 'consumers_per_pod' && v.labels.label === 'kind')
+        .reduce((s, v) => s + v.value, 0)
+    : 0;
+  metrics.setConsumersPerPod(arn, { audio: 1, weird: 4, evil: 2 });
+  const h = metrics.arnHash(arn);
+  const series = await readSeries('sfu_session_consumers_per_pod');
+  const other = series.values.find(v => v.labels.arn_hash === h && v.labels.kind === 'other');
+  assert.ok(other, 'unknown kinds collapse into the "other" bucket');
+  assert.equal(other.value, 6); // 4 + 2
+  const droppedAfter = await readSeries('sfu_metric_label_dropped_total');
+  const afterCount = droppedAfter.values
+    .filter(v => v.labels.metric === 'consumers_per_pod' && v.labels.label === 'kind')
+    .reduce((s, v) => s + v.value, 0);
+  assert.equal(afterCount - beforeCount, 2, 'one dropped-label inc per offending kind');
+});
+
+test('clearConsumersPerPod removes every kind series for an arn', async () => {
+  const arn = 'arn:test:per-pod:clear';
+  metrics.setConsumersPerPod(arn, { audio: 1, video: 2, screen: 3 });
+  const h = metrics.arnHash(arn);
+  let series = await readSeries('sfu_session_consumers_per_pod');
+  assert.ok(series.values.some(v => v.labels.arn_hash === h), 'pre-clear series exists');
+  metrics.clearConsumersPerPod(arn);
+  series = await readSeries('sfu_session_consumers_per_pod');
+  assert.ok(!series.values.some(v => v.labels.arn_hash === h), 'post-clear all kinds gone');
+});
+
+test('setConsumersPerPod is no-op for falsy arn / non-object counts (defensive)', async () => {
+  // None of these should throw or pollute the series.
+  metrics.setConsumersPerPod('', { audio: 1 });
+  metrics.setConsumersPerPod(null, { audio: 1 });
+  metrics.setConsumersPerPod('arn:test:per-pod:bad-arg', null);
+  metrics.setConsumersPerPod('arn:test:per-pod:bad-arg', 'not-an-object');
+  // No assertion failure means the defensive guards held; spot-check the
+  // arn whose counts arg was bad doesn't appear in the series.
+  const h = metrics.arnHash('arn:test:per-pod:bad-arg');
+  const series = await readSeries('sfu_session_consumers_per_pod');
+  assert.ok(!series.values.some(v => v.labels.arn_hash === h), 'bad-arg arn produced no series');
+});
+
+test('computeFanoutSnapshot.byKind: separates screen from camera video via :screen sub-pid', () => {
+  // alice publishes camera (audio + video). alice:screen publishes a screen-
+  // share video. bob is a viewer with all three consumers wired.
+  const room = fakeRoom({
+    participants: {
+      alice:          { producers: new Map([['p-a-audio', { kind: 'audio' }], ['p-a-video', { kind: 'video' }]]) },
+      'alice:screen': { producers: new Map([['p-s-video', { kind: 'video' }]]) },
+      bob:            { producers: new Map() }
+    }
+  });
+  const roomManager = { getRoom: () => room };
+  // bob's WHEP transport has 3 consumers: alice's audio + video, alice:screen's video.
+  const transportManager = {
+    transports: new Map([
+      ['t-bob-sub', { roomId: 'arn:x', transport: { appData: { consumers: new Map([
+        ['c-audio',  { id: 'c-audio',  kind: 'audio', producerId: 'p-a-audio' }],
+        ['c-video',  { id: 'c-video',  kind: 'video', producerId: 'p-a-video' }],
+        ['c-screen', { id: 'c-screen', kind: 'video', producerId: 'p-s-video' }],
+      ]) } } }]
+    ])
+  };
+  const snap = computeFanoutSnapshot({ roomManager, transportManager, arn: 'arn:x' });
+  assert.equal(snap.byKind.audio, 1);
+  assert.equal(snap.byKind.video, 1);
+  assert.equal(snap.byKind.screen, 1);
+});
+
+test('computeFanoutSnapshot.byKind: consumer for unknown producer falls back to consumer.kind', () => {
+  // A consumer references a producerId that's not in the room index (race
+  // between mesh-pipe fan-in and room state). The classifier still has
+  // consumer.kind available — video without a known producer participant
+  // is treated as plain 'video' (we can't prove it's screen).
+  const room = fakeRoom({
+    participants: {
+      alice: { producers: new Map([['p-known', { kind: 'audio' }]]) }
+    }
+  });
+  const roomManager = { getRoom: () => room };
+  const transportManager = {
+    transports: new Map([
+      ['t-sub', { roomId: 'arn:x', transport: { appData: { consumers: new Map([
+        ['c-1', { id: 'c-1', kind: 'video', producerId: 'p-unknown' }],
+      ]) } } }]
+    ])
+  };
+  const snap = computeFanoutSnapshot({ roomManager, transportManager, arn: 'arn:x' });
+  assert.equal(snap.byKind.video, 1);
+  assert.equal(snap.byKind.screen, 0);
 });
