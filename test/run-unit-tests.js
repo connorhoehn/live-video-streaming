@@ -177,6 +177,7 @@ const UNIT_TESTS = [
   'api/calls-unit.test.js',
   'managers/CallManager.test.js',
   'websocket/callEvents.test.js',
+  'websocket/roomEvents.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
@@ -209,6 +210,7 @@ const NODE_TEST_FILES = [
   'api/calls-unit.test.js',
   'managers/CallManager.test.js',
   'websocket/callEvents.test.js',
+  'websocket/roomEvents.test.js',
 ];
 
 async function runTest(file) {
