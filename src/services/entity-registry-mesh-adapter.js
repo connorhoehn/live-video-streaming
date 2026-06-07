@@ -12,6 +12,12 @@
  * `cleanupExpiredData` stays a no-op — the CRDT EntityRegistry +
  * AutoReclaimPolicy + FailureDetectorBridge handle stream-state cleanup
  * automatically.
+ *
+ * The Redis adapter's per-source / per-arn SET indexes (E1 punch list,
+ * hub#1368) don't have an analogue here — `getEntitiesByPrefix` already
+ * does a hashed prefix lookup against the in-memory registry, so no extra
+ * index is needed. We do mirror the `unregisterStream` / `removeNodeStatus`
+ * surface so callers can target either backend uniformly.
  */
 
 class EntityRegistryMeshAdapter {
@@ -59,6 +65,27 @@ class EntityRegistryMeshAdapter {
   }
 
   /**
+   * Mirror of `RedisMeshState.unregisterStream` — releases the claim on the
+   * stream entity so the registry can reclaim the slot eagerly instead of
+   * waiting for AutoReclaimPolicy / FailureDetectorBridge to TTL it out.
+   */
+  async unregisterStream(roomId, participantId) {
+    try {
+      const scope = this.clusterAdapter.streamScope;
+      const entityId = `${roomId}:${participantId}`;
+      if (typeof scope.release === 'function') {
+        await scope.release(entityId);
+      } else if (typeof scope.unclaim === 'function') {
+        await scope.unclaim(entityId);
+      }
+      return true;
+    } catch (error) {
+      console.error('[EntityMesh] Failed to unregister stream:', error.message);
+      return false;
+    }
+  }
+
+  /**
    * Get active streams, optionally filtered to a room.
    */
   async getActiveStreams(roomId = null) {
@@ -92,6 +119,15 @@ class EntityRegistryMeshAdapter {
    * This is a no-op — the adapter reads live membership instead.
    */
   async updateNodeStatus(_nodeData) {
+    return true;
+  }
+
+  /**
+   * Mirror of `RedisMeshState.removeNodeStatus`. Membership is gossip-driven
+   * here so there is no shared SET to prune; this stays a no-op for
+   * surface-parity with the Redis adapter.
+   */
+  async removeNodeStatus(_nodeId) {
     return true;
   }
 

@@ -2,9 +2,21 @@
  * Redis-based Mesh State Manager
  *
  * Backs the cluster's shared-state surface in Redis:
- *   - node:<id>            — heartbeat / membership
- *   - stream:<room>:<pid>  — stream routing metadata
+ *   - node:<id>            — heartbeat / membership (HASH)
+ *   - stream:<room>:<pid>  — stream routing metadata (HASH)
  *   - peer-load:<id>       — PeerLoadGossip (TD-20)
+ *
+ * Per-source / per-arn indexes (E1 punch list, hub#1368) replace the
+ * O(N) `KEYS` scans that previously fanned out every read:
+ *   - streams-by-room:<roomId>  — SET of `stream:<roomId>:<pid>` keys
+ *   - streams-index             — SET of every stream key (used when no room filter is supplied)
+ *   - active-nodes              — SET of every node:<id> key currently registered
+ *
+ * Write paths *always* populate the indexes alongside the existing key writes
+ * so the data is in place during the rolling restart. Read paths gate on
+ * `RMS_USE_INDEXES=true` and fall back to the legacy KEYS scan when the flag
+ * is off OR the index is unexpectedly empty (so an old-code pod that wrote a
+ * key without populating the new index is still visible).
  *
  * The legacy mesh-pipe half (pipe:* keys + storePipeTransport / setPipeProducer
  * / getPipeProducersBySource / cleanupStaleNodePipes / …) was removed alongside
@@ -15,6 +27,16 @@
 
 const { createClient } = require('redis');
 const log = require('../log').child({ subsystem: 'redis-mesh' });
+
+// Index key namespaces. Exported on the class for tests / callers.
+const STREAMS_BY_ROOM_PREFIX = 'streams-by-room:';
+const STREAMS_INDEX_KEY = 'streams-index';
+const ACTIVE_NODES_KEY = 'active-nodes';
+
+function indexReadsEnabled() {
+  const v = process.env.RMS_USE_INDEXES;
+  return typeof v === 'string' && /^(1|true|yes|on)$/i.test(v);
+}
 
 class RedisMeshState {
   constructor(options = {}) {
@@ -98,7 +120,7 @@ class RedisMeshState {
   // Stream Routing
   async registerStream(streamData) {
     if (!this.connected) return false;
-    
+
     try {
       const key = `stream:${streamData.roomId}:${streamData.participantId}`;
       await this.client.hSet(key, {
@@ -112,7 +134,17 @@ class RedisMeshState {
         videoProducerId: streamData.videoProducerId || '',
         createdAt: new Date().toISOString()
       });
-      
+
+      // Populate the per-room + global stream indexes so future reads can
+      // skip the KEYS scan. Writes happen unconditionally — read paths gate
+      // on RMS_USE_INDEXES — so rolling restarts are safe.
+      try {
+        await this.client.sAdd(`${STREAMS_BY_ROOM_PREFIX}${streamData.roomId}`, key);
+        await this.client.sAdd(STREAMS_INDEX_KEY, key);
+      } catch (idxErr) {
+        log.warn({ err: idxErr.message, key }, 'failed to update stream indexes');
+      }
+
       log.info({ streamId: streamData.streamId, sourceNode: streamData.sourceNode }, 'registered stream');
       return true;
     } catch (error) {
@@ -121,14 +153,59 @@ class RedisMeshState {
     }
   }
 
+  /**
+   * Remove a stream entry and prune the matching index entries. Callers that
+   * unregister streams should prefer this over a raw `client.del` so the
+   * indexes don't accumulate dangling members.
+   */
+  async unregisterStream(roomId, participantId) {
+    if (!this.connected) return false;
+    try {
+      const key = `stream:${roomId}:${participantId}`;
+      await this.client.del(key);
+      try {
+        await this.client.sRem(`${STREAMS_BY_ROOM_PREFIX}${roomId}`, key);
+        await this.client.sRem(STREAMS_INDEX_KEY, key);
+      } catch (idxErr) {
+        log.warn({ err: idxErr.message, key }, 'failed to prune stream indexes');
+      }
+      return true;
+    } catch (error) {
+      log.error({ err: error.message }, 'failed to unregister stream');
+      return false;
+    }
+  }
+
   async getActiveStreams(roomId = null) {
     if (!this.connected) return [];
-    
+
     try {
-      const pattern = roomId ? `stream:${roomId}:*` : 'stream:*';
-      const keys = await this.client.keys(pattern);
+      let keys = null;
+
+      // Index-driven read path. Only consulted when the flag is on AND the
+      // index returns a non-empty result — otherwise fall through to the
+      // legacy KEYS scan so we survive mixed-version pod fleets where an old
+      // pod may have written a `stream:*` key without touching the index.
+      if (indexReadsEnabled()) {
+        try {
+          const indexKey = roomId ? `${STREAMS_BY_ROOM_PREFIX}${roomId}` : STREAMS_INDEX_KEY;
+          const members = await this.client.sMembers(indexKey);
+          if (members && members.length > 0) {
+            keys = members;
+          }
+        } catch (idxErr) {
+          log.warn({ err: idxErr.message, roomId }, 'index read failed, falling back to KEYS scan');
+        }
+      }
+
+      if (!keys) {
+        const pattern = roomId ? `stream:${roomId}:*` : 'stream:*';
+        keys = await this.client.keys(pattern);
+      }
+
       const streams = [];
-      
+      const staleIndexEntries = [];
+
       for (const key of keys) {
         const data = await this.client.hGetAll(key);
         if (data && data.streamId) {
@@ -143,9 +220,24 @@ class RedisMeshState {
             videoProducerId: data.videoProducerId || null,
             createdAt: data.createdAt
           });
+        } else if (indexReadsEnabled()) {
+          // Index pointed at a key that has no payload — prune it so we don't
+          // keep paying the HGETALL miss every tick.
+          staleIndexEntries.push(key);
         }
       }
-      
+
+      if (staleIndexEntries.length > 0) {
+        try {
+          await this.client.sRem(STREAMS_INDEX_KEY, staleIndexEntries);
+          if (roomId) {
+            await this.client.sRem(`${STREAMS_BY_ROOM_PREFIX}${roomId}`, staleIndexEntries);
+          }
+        } catch (idxErr) {
+          log.warn({ err: idxErr.message }, 'failed to prune stale stream-index entries');
+        }
+      }
+
       return streams;
     } catch (error) {
       log.error({ err: error.message }, 'failed to get active streams');
@@ -156,9 +248,10 @@ class RedisMeshState {
   // Node Status Management
   async updateNodeStatus(nodeData) {
     if (!this.connected) return false;
-    
+
     try {
-      await this.client.hSet(`node:${this.nodeId}`, {
+      const key = `node:${this.nodeId}`;
+      await this.client.hSet(key, {
         id: nodeData.id,
         host: nodeData.host,
         port: nodeData.port.toString(),
@@ -167,7 +260,15 @@ class RedisMeshState {
         rooms: nodeData.rooms?.toString() || '0',
         participants: nodeData.participants?.toString() || '0'
       });
-      
+
+      // Populate the active-nodes index alongside the per-node HASH so
+      // getActiveNodes() / cleanupExpiredData() can skip the KEYS scan.
+      try {
+        await this.client.sAdd(ACTIVE_NODES_KEY, key);
+      } catch (idxErr) {
+        log.warn({ err: idxErr.message, key }, 'failed to update active-nodes index');
+      }
+
       return true;
     } catch (error) {
       log.error({ err: error.message }, 'failed to update node status');
@@ -175,13 +276,50 @@ class RedisMeshState {
     }
   }
 
+  /**
+   * Remove this node from the membership set and clear its HASH. Use on
+   * graceful shutdown. Cleanup of expired peers is handled by
+   * `cleanupExpiredData`.
+   */
+  async removeNodeStatus(nodeId = this.nodeId) {
+    if (!this.connected) return false;
+    try {
+      const key = `node:${nodeId}`;
+      await this.client.del(key);
+      try {
+        await this.client.sRem(ACTIVE_NODES_KEY, key);
+      } catch (idxErr) {
+        log.warn({ err: idxErr.message, key }, 'failed to prune active-nodes index');
+      }
+      return true;
+    } catch (error) {
+      log.error({ err: error.message }, 'failed to remove node status');
+      return false;
+    }
+  }
+
   async getActiveNodes() {
     if (!this.connected) return [];
-    
+
     try {
-      const keys = await this.client.keys('node:*');
+      let keys = null;
+
+      if (indexReadsEnabled()) {
+        try {
+          const members = await this.client.sMembers(ACTIVE_NODES_KEY);
+          if (members && members.length > 0) keys = members;
+        } catch (idxErr) {
+          log.warn({ err: idxErr.message }, 'active-nodes index read failed, falling back to KEYS scan');
+        }
+      }
+
+      if (!keys) {
+        keys = await this.client.keys('node:*');
+      }
+
       const nodes = [];
-      
+      const staleIndexEntries = [];
+
       for (const key of keys) {
         const data = await this.client.hGetAll(key);
         if (data && data.id && data.status === 'active') {
@@ -199,9 +337,20 @@ class RedisMeshState {
               participants: parseInt(data.participants || '0')
             });
           }
+        } else if (indexReadsEnabled() && (!data || !data.id)) {
+          // Index referenced a key that no longer exists — prune it inline.
+          staleIndexEntries.push(key);
         }
       }
-      
+
+      if (staleIndexEntries.length > 0) {
+        try {
+          await this.client.sRem(ACTIVE_NODES_KEY, staleIndexEntries);
+        } catch (idxErr) {
+          log.warn({ err: idxErr.message }, 'failed to prune stale active-nodes index entries');
+        }
+      }
+
       return nodes;
     } catch (error) {
       log.error({ err: error.message }, 'failed to get active nodes');
@@ -212,20 +361,39 @@ class RedisMeshState {
   // Cleanup methods
   async cleanupExpiredData() {
     if (!this.connected) return;
-    
+
     try {
-      // Remove nodes not seen in last 60 seconds
-      const nodeKeys = await this.client.keys('node:*');
+      let nodeKeys = null;
+
+      // Prefer the index — this is the hot path that ran every tick.
+      if (indexReadsEnabled()) {
+        try {
+          const members = await this.client.sMembers(ACTIVE_NODES_KEY);
+          if (members && members.length > 0) nodeKeys = members;
+        } catch (idxErr) {
+          log.warn({ err: idxErr.message }, 'cleanup index read failed, falling back to KEYS scan');
+        }
+      }
+
+      if (!nodeKeys) {
+        nodeKeys = await this.client.keys('node:*');
+      }
+
       const cutoff = new Date(Date.now() - 60000);
-      
+
       for (const key of nodeKeys) {
         const data = await this.client.hGetAll(key);
-        if (data && data.lastSeen) {
-          const lastSeen = new Date(data.lastSeen);
-          if (lastSeen < cutoff) {
-            await this.client.del(key);
-            log.info({ key }, 'cleaned up expired node');
-          }
+        if (!data || !data.lastSeen) {
+          // Key vanished between sMembers/keys and HGETALL — drop the stale
+          // index pointer so we don't pay the lookup next tick.
+          try { await this.client.sRem(ACTIVE_NODES_KEY, key); } catch { /* best effort */ }
+          continue;
+        }
+        const lastSeen = new Date(data.lastSeen);
+        if (lastSeen < cutoff) {
+          await this.client.del(key);
+          try { await this.client.sRem(ACTIVE_NODES_KEY, key); } catch { /* best effort */ }
+          log.info({ key }, 'cleaned up expired node');
         }
       }
     } catch (error) {
@@ -233,5 +401,9 @@ class RedisMeshState {
     }
   }
 }
+
+RedisMeshState.STREAMS_BY_ROOM_PREFIX = STREAMS_BY_ROOM_PREFIX;
+RedisMeshState.STREAMS_INDEX_KEY = STREAMS_INDEX_KEY;
+RedisMeshState.ACTIVE_NODES_KEY = ACTIVE_NODES_KEY;
 
 module.exports = RedisMeshState;
