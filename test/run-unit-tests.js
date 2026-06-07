@@ -187,6 +187,7 @@ const NODE_TEST_FILES = [
   'whep-sustained-pli.test.js',
   'whip-delete-release-guard.test.js',
   'api/admission-gate-307.test.js',
+  'api/pickoff-unit.test.js',
   'cluster/placement.test.js',
 ];
 
