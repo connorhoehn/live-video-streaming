@@ -149,11 +149,15 @@ function seedPipe(mgr, remoteId, transportId) {
   // Synthesise a "transport" record in transportManager so fanOut can
   // call consume() on it.
   if (!mgr.transportManager.pipeTransports.has(transportId)) {
+    const closedSet = mgr.transportManager._closedTransports;
     mgr.transportManager.pipeTransports.set(transportId, {
       transport: {
         id: transportId,
         closed: false,
-        close() { this.closed = true; },
+        close() {
+          this.closed = true;
+          if (closedSet) closedSet.add(transportId);
+        },
         async consume({ producerId }) {
           return {
             id: `cons-${transportId}-${producerId}`,
@@ -249,7 +253,7 @@ describe('viewer-filtered fan-out', () => {
 
     const produceCalls = peerMessaging._calls.requestPeer
       .filter((c) => c.topic === 'mesh.pipe.produce');
-    const targets = new Set(produceCalls.map((c) => c.nodeId));
+    const targets = new Set(produceCalls.map((c) => c.peerId));
     assert.ok(
       targets.has('pod-1') && targets.has('pod-2'),
       `expected fan-to-all on empty viewer set, got targets: ${[...targets].join(',')}`
@@ -338,15 +342,15 @@ describe('pipe idle TTL sweep', () => {
   // { sweepFn, activityMap, ttlMs }.
   function resolveIdleApi(mgr) {
     const sweepFn =
-      (typeof mgr._idleSweep === 'function' && mgr._idleSweep.bind(mgr)) ||
       (typeof mgr._sweepIdlePipes === 'function' && mgr._sweepIdlePipes.bind(mgr)) ||
+      (typeof mgr._idleSweep === 'function' && mgr._idleSweep.bind(mgr)) ||
       (typeof mgr.sweepIdlePipes === 'function' && mgr.sweepIdlePipes.bind(mgr)) ||
       null;
     const activityMap = mgr._pipeActivity || mgr.pipeActivity || null;
     const ttlMs =
+      mgr._pipeIdleTtlMs ||
       mgr.PIPE_IDLE_TTL_MS ||
       mgr.constructor.PIPE_IDLE_TTL_MS ||
-      (require('../../src/mesh/MeshPipeManager').PIPE_IDLE_TTL_MS) ||
       null;
     return { sweepFn, activityMap, ttlMs };
   }
@@ -464,6 +468,11 @@ describe('late-join _scan replay', () => {
   // coding (A2 may name it trackLocalProducer / registerLocalProducer /
   // rememberProducer / etc.). Returns a function we can call to seed state.
   function resolveTrackerFn(mgr) {
+    // A2 named the tracker _trackLocalArnProducer and takes (roomId, producer, participantId).
+    // Wrap to the test's {producer, roomId, participantId} call shape.
+    if (typeof mgr._trackLocalArnProducer === 'function') {
+      return (args) => mgr._trackLocalArnProducer(args.roomId, args.producer, args.participantId);
+    }
     return (
       (typeof mgr.trackLocalProducer === 'function' && mgr.trackLocalProducer.bind(mgr)) ||
       (typeof mgr.registerLocalProducer === 'function' && mgr.registerLocalProducer.bind(mgr)) ||
@@ -472,63 +481,56 @@ describe('late-join _scan replay', () => {
     );
   }
 
-  it('new lower-id peer mid-flight: fanOutProducer replays existing local producers to it', async () => {
-    // Self is sfu-mid; pod-A is already known; pod-B (lower-id) appears at tick 2.
-    const members1 = [
-      { id: 'sfu-mid', host: '10.0.0.0', port: 3000 },
-      { id: 'pod-A',   host: '10.0.0.1', port: 3000 }, // higher than self alphabetically? pod-A > sfu-mid? 'p' > 's' is false; pod-A < sfu-mid.
-    ];
-    // String comparison: 'p' (0x70) < 's' (0x73) → 'pod-A' < 'sfu-mid' → pod-A is LOWER id.
-    // To make pod-A higher, rename:
+  it('new HIGHER-id peer mid-flight: self (lower-id) replays existing local producers to it', async () => {
+    // Lower-id-initiates rule: only the LOWER-id side fans out across the
+    // pipe. So the replay path triggers only when SELF is lower than the
+    // newly-discovered peer. Self = 'aaa-mid', late-joiner = 'zzz-B'.
     const membersTick1 = [
-      { id: 'sfu-mid', host: '10.0.0.0', port: 3000 },
-      { id: 'zzz-A',   host: '10.0.0.1', port: 3000 }, // 'zzz-A' > 'sfu-mid' — higher id
+      { id: 'aaa-mid', host: '10.0.0.0', port: 3000 },
+      { id: 'bbb-A',   host: '10.0.0.1', port: 3000 }, // already known peer, higher than self
     ];
     const membersTick2 = [
       ...membersTick1,
-      { id: 'aaa-B',   host: '10.0.0.2', port: 3000 }, // 'aaa-B' < 'sfu-mid' — LOWER id, late-joiner
+      { id: 'zzz-B',   host: '10.0.0.2', port: 3000 }, // late-joiner, even higher than self → self is lower → replay
     ];
     const coordination = makeMockCoordination(membersTick1);
     const { mgr, peerMessaging } = buildManager({
-      nodeId: 'sfu-mid',
+      nodeId: 'aaa-mid',
       members: membersTick1,
       coordination,
     });
 
-    // Seed an existing local producer for an ARN this pod owns. The
-    // exact wiring is A2's call; this is a probe.
     const tracker = resolveTrackerFn(mgr);
-    assert.ok(
-      tracker,
-      'expected a local-producer tracker on MeshPipeManager (trackLocalProducer / registerLocalProducer / rememberLocalProducer) so _scan can replay on late-join'
-    );
+    assert.ok(tracker, 'expected a local-producer tracker on MeshPipeManager');
     tracker({
       producer: makeFakeProducer('local-prod-1'),
       roomId: 'arn:room:replay',
       participantId: 'alice',
     });
 
-    // Tick 1: only the high-id peer is around. fan-out path goes through
-    // ensurePipe on the high-id peer; we don't seed pipes here because the
-    // test cares about the BEFORE/AFTER call count for pod aaa-B.
-    seedPipe(mgr, 'zzz-A', 't-zzz');
+    // Tick 1: only known peer is bbb-A. Seed pipe.
+    seedPipe(mgr, 'bbb-A', 't-bbb');
     await mgr._scan();
     const callsAfterTick1 = peerMessaging._calls.requestPeer
-      .filter((c) => c.topic === 'mesh.pipe.produce' && c.peerId === 'aaa-B').length;
-    assert.strictEqual(callsAfterTick1, 0, 'no fan-out to aaa-B yet (not in member list)');
+      .filter((c) => c.topic === 'mesh.pipe.produce' && c.peerId === 'zzz-B').length;
+    assert.strictEqual(callsAfterTick1, 0, 'no fan-out to zzz-B yet (not in member list)');
 
-    // Tick 2: lower-id late joiner appears. Seed its pipe (handshake from
-    // the late joiner would have established it; we shortcut by seeding).
+    // Tick 2: higher-id late joiner appears. Seed its pipe.
     coordination._setMembers(membersTick2);
-    seedPipe(mgr, 'aaa-B', 't-aaa');
+    seedPipe(mgr, 'zzz-B', 't-zzz');
 
     await mgr._scan();
+    // _scan fires the late-join replay via fanOutProducer().catch(...) — not
+    // awaited. Drain the microtask + setImmediate queues so the produce
+    // RPCs land before we assert.
+    await new Promise(setImmediate);
+    await new Promise(setImmediate);
 
     const calledForLateJoiner = peerMessaging._calls.requestPeer
-      .filter((c) => c.topic === 'mesh.pipe.produce' && c.peerId === 'aaa-B');
+      .filter((c) => c.topic === 'mesh.pipe.produce' && c.peerId === 'zzz-B');
     assert.ok(
       calledForLateJoiner.length >= 1,
-      `expected at least one mesh.pipe.produce RPC targeting late-joiner aaa-B; got ${calledForLateJoiner.length}`
+      `expected at least one mesh.pipe.produce RPC targeting late-joiner zzz-B; got ${calledForLateJoiner.length}`
     );
     // The replayed producer should be the local one we tracked.
     const replayedOriginal = calledForLateJoiner[0].payload.originalProducerId;
