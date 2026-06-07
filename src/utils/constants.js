@@ -28,6 +28,40 @@ exports.CORS_EXPOSED_HEADERS = [
   exports.LVS_LEASE_EXPIRES_HEADER,
 ];
 
+// Placement-aware claim (D1) — hub#1365.
+//
+// When LVS_PLACEMENT_AWARE_CLAIM is on, ChannelRouter.claim() consults the
+// peer-load gossip map BEFORE racing the Redis lease. If the composite-load
+// gap between this pod and the least-loaded peer exceeds REDIRECT_MARGIN
+// (as a fraction of self's score), the claim short-circuits with
+// `{owned:false, redirect:<bestNodeId>}` so the WHIP handler proxies the
+// SDP exchange to that peer instead of squatting locally.
+//
+// Hop cap (MAX_PLACEMENT_HOPS) prevents redirect loops if two pods
+// disagree about the placement winner — the second hop forces a local
+// claim regardless. Header (PLACEMENT_HOP_HEADER) carries the running
+// hop count between pods.
+exports.PLACEMENT_HOP_HEADER = 'X-Sfu-Placement-Hop';
+// Default 0.15 → only redirect when the peer is ≥15% less loaded than us.
+// Smaller margins thrash on near-equal pods; larger margins stop
+// rebalancing too aggressively. Tunable via env without a redeploy.
+exports.REDIRECT_MARGIN = (() => {
+  const raw = parseFloat(process.env.LVS_PLACEMENT_REDIRECT_MARGIN);
+  return Number.isFinite(raw) && raw > 0 ? raw : 0.15;
+})();
+// Cap at 1 — at most one redirect hop. If the chosen peer ALSO thinks
+// it shouldn't own the channel, fall through to its local claim path
+// rather than ping-pong; better one suboptimal placement than a
+// redirect loop bouncing the WHIP across the cluster.
+exports.MAX_PLACEMENT_HOPS = (() => {
+  const raw = parseInt(process.env.LVS_PLACEMENT_MAX_HOPS, 10);
+  return Number.isFinite(raw) && raw >= 0 ? raw : 1;
+})();
+// Reader for the flag — kept as a function so changing the env var at
+// runtime in tests Just Works without re-requiring the constants module.
+exports.isPlacementAwareClaimEnabled = () =>
+  String(process.env.LVS_PLACEMENT_AWARE_CLAIM || '').toLowerCase() === 'true';
+
 // MediaSoup configuration
 exports.createMediasoupConfig = () => {
   const portOffset = (exports.PORT - 3000) * 1000;

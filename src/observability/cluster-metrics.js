@@ -331,6 +331,39 @@ const roomMembershipDeadPodEvictedTotal = new Counter({
   registers: [register]
 });
 
+// Placement-aware claim (D1 / hub#1365).
+//
+// `channel_claim_redirected_total{reason}` — incremented when claim()
+// returns `{owned:false, redirect:<peer>}` instead of attempting the
+// Redis lease race locally. Labels:
+//   reason='placement'        — peerLoadGossip says a peer is materially
+//                               less loaded (delta > REDIRECT_MARGIN).
+//   reason='admission_pickoff'— future D2 surface: the admission gate
+//                               on this pod is saturated AND a peer has
+//                               headroom; route there instead of 503'ing.
+const channelClaimRedirectedTotal = new Counter({
+  name: 'channel_claim_redirected_total',
+  help: 'ChannelRouter.claim() short-circuited with a redirect-to-peer decision',
+  labelNames: ['reason'],
+  registers: [register]
+});
+channelClaimRedirectedTotal.labels('placement').inc(0);
+channelClaimRedirectedTotal.labels('admission_pickoff').inc(0);
+
+const channelClaimRedirectLoopAvoidedTotal = new Counter({
+  name: 'channel_claim_redirect_loop_avoided_total',
+  help: 'ChannelRouter.claim() hit the placement-hop cap and forced a local claim',
+  registers: [register]
+});
+channelClaimRedirectLoopAvoidedTotal.inc(0);
+
+const channelClaimPlacementSkew = new Gauge({
+  name: 'channel_claim_placement_skew',
+  help: 'Most-recent placement decision skew: (selfScore - chosenScore) / selfScore, in [0,1]',
+  registers: [register]
+});
+channelClaimPlacementSkew.set(0);
+
 module.exports = {
   // Metric objects (exposed for tests and advanced wiring; prefer setters below).
   clusterSize,
@@ -353,6 +386,9 @@ module.exports = {
   recordingDeadProducerTotal,
   channelForwardProxiedTotal,
   roomMembershipDeadPodEvictedTotal,
+  channelClaimRedirectedTotal,
+  channelClaimRedirectLoopAvoidedTotal,
+  channelClaimPlacementSkew,
   admissionGateUtilization,
   activeSessions,
   mediasoupWorkerCpuSecondsTotal,
@@ -394,6 +430,17 @@ module.exports = {
   // (briefly, until gossip converges) and during pod-loss incidents.
   incRoomMembershipDeadPodEvicted: (nodeId) =>
     roomMembershipDeadPodEvictedTotal.labels(nodeId || 'unknown').inc(),
+  // Placement-aware claim (D1). reason: 'placement' | 'admission_pickoff'.
+  incChannelClaimRedirected: (reason) =>
+    channelClaimRedirectedTotal.labels(reason || 'placement').inc(),
+  // Hop-cap tripped — placement step skipped for this claim.
+  incChannelClaimRedirectLoopAvoided: () => channelClaimRedirectLoopAvoidedTotal.inc(),
+  // Most-recent (selfScore - chosenScore) / selfScore. Clamp callers to [0,1].
+  setChannelClaimPlacementSkew: (skew) => {
+    const v = Number(skew);
+    if (!Number.isFinite(v)) return;
+    channelClaimPlacementSkew.set(Math.max(0, Math.min(1, v)));
+  },
   setActiveSessions: (n) => activeSessions.set(n),
   // Pass the per-interval delta (seconds of CPU consumed since last sample).
   // Counter is monotonic; gauge is instantaneous fraction-of-one-core.

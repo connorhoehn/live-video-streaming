@@ -84,22 +84,50 @@ function makeWhipHandler(deps) {
         || (deps.app && typeof deps.app.getChannelRouter === 'function'
               ? deps.app.getChannelRouter() : null);
       const alreadyProxied = req.headers['x-sfu-proxied'] === '1';
+      // hub#1365 — placement-aware claim. Read the running hop count off
+      // the X-Sfu-Placement-Hop request header so a peer that already
+      // bounced us forces a local claim (no second redirect). claim()
+      // applies the hop-cap internally; we surface the header value here
+      // and stamp the incremented value on any outgoing proxy hop we
+      // ourselves originate.
+      const { PLACEMENT_HOP_HEADER } = require('../../utils/constants');
+      const inboundHopRaw = req.headers[PLACEMENT_HOP_HEADER.toLowerCase()];
+      const hopCount = (() => {
+        const n = parseInt(inboundHopRaw, 10);
+        return Number.isFinite(n) && n > 0 ? n : 0;
+      })();
       if (channelRouter && typeof channelRouter.claim === 'function' && !alreadyProxied) {
         const arnForClaim = decodeURIComponent(req.params.arn);
         // claim() internally handles both the "real peer owns it" path
         // (returns ownerNodeId so we proxy) AND the "our own previous
         // incarnation's zombie lease" path (releaseIfOwner + retry).
         // Single-call contract — no caller-side retry needed.
-        const claimResult = await channelRouter.claim(arnForClaim);
+        //
+        // When LVS_PLACEMENT_AWARE_CLAIM is on and hopCount === 0,
+        // claim() may ALSO short-circuit with `redirect:<peerNodeId>` —
+        // we forward to that peer (NOT the entity-registry owner) and
+        // stamp the incremented hop header so the peer's own claim()
+        // skips the placement step and goes straight to local claim.
+        const claimResult = await channelRouter.claim(arnForClaim, { hopCount, req });
         if (claimResult && claimResult.owned === false) {
+          const redirectTarget = claimResult.redirect || null;
           const ownerNodeId = claimResult.ownerNodeId || null;
           req.log.info(
-            { arn: arnForClaim, ownerNodeId },
-            'WHIP non-owner — proxying transparently to owner'
+            { arn: arnForClaim, ownerNodeId, redirect: redirectTarget, hopCount },
+            redirectTarget
+              ? 'WHIP placement redirect — proxying to less-loaded peer'
+              : 'WHIP non-owner — proxying transparently to owner'
           );
           metrics.observeWhip('proxied', (Date.now() - whipStart) / 1000);
           if (typeof channelRouter.proxyRequestToOwner === 'function') {
-            await channelRouter.proxyRequestToOwner(arnForClaim, req, res);
+            const proxyOpts = {};
+            if (redirectTarget) {
+              proxyOpts.overrideTarget = redirectTarget;
+              proxyOpts.extraHeaders = {
+                [PLACEMENT_HOP_HEADER]: String(hopCount + 1),
+              };
+            }
+            await channelRouter.proxyRequestToOwner(arnForClaim, req, res, proxyOpts);
           } else {
             // ChannelRouter on this pod doesn't expose the proxy method
             // (older build / dep injection without it). Fall back to a
