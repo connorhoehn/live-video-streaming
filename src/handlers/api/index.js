@@ -69,9 +69,6 @@ const proxyHandler = require('../../api/proxy');
 const clusterSnapshot = require('../../api/cluster/snapshot');
 const clusterSingletons = require('../../api/cluster/singletons');
 
-// Import signaling API handler
-const signalingApi = require('./signaling');
-
 // Channels sub-router (WHIP, WHEP, chat, HLS, etc.)
 const channelsRouter = require('../../api/channels/index');
 const eventSubscriptionsRouter = require('../../api/event-subscriptions');
@@ -191,9 +188,6 @@ function mountRoutingHandlers(parentRouter, deps) {
 }
 
 module.exports = (dependencies) => {
-  // Mount signaling API routes
-  router.use('/signaling', signalingApi(dependencies));
-
   // Channel routing surface — /api/route/:arn + /api/cluster/topology.
   // Mounted EARLY so the static `/route/:arn` path can't be shadowed by a
   // later wildcard mount (admin/channels uses a routes object so :arn
