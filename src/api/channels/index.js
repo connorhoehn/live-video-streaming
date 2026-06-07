@@ -18,7 +18,7 @@ const bearerAuthFactory = require('../../auth/bearerAuth');
 const adminAuth = require('../../auth/adminAuth');
 const metrics = require('../../observability/metrics');
 const clusterMetrics = require('../../observability/cluster-metrics');
-const { computeFanoutSnapshot } = require('../../observability/fanoutSnapshot');
+const { computeFanoutSnapshot, computePipeOrphanTargets } = require('../../observability/fanoutSnapshot');
 const { checkStreamQuota, checkViewerQuota } = require('../../middleware/quotaMiddleware');
 const { createWhipRateLimit, createWhepRateLimit, createRouteLimiter } = require('../../middleware/rateLimit');
 const {
@@ -403,6 +403,10 @@ function makeWhipHandler(deps) {
                 metrics.setFanoutCounts(arn, snap.expected, snap.actual);
                 metrics.setConsumersPerPod(arn, snap.byKind);
               }
+              // Pod-scoped orphan sweep — see computePipeOrphanTargets.
+              metrics.setPipeOrphanTargets(
+                computePipeOrphanTargets(deps.meshPipeManager, deps.transportManager)
+              );
             } catch (_) {}
           });
         }
@@ -466,6 +470,10 @@ function makeWhipHandler(deps) {
         });
         metrics.setFanoutCounts(arn, snap.expected, snap.actual);
         metrics.setConsumersPerPod(arn, snap.byKind);
+        // Pod-scoped orphan sweep — see computePipeOrphanTargets.
+        metrics.setPipeOrphanTargets(
+          computePipeOrphanTargets(deps.meshPipeManager, deps.transportManager)
+        );
       } catch (_) {}
       const answerSdp = buildAnswer({ transport: tInfo, producers, parsedOffer: parsed });
       const whipHeaders = {

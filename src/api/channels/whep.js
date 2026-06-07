@@ -13,7 +13,7 @@ const { proxySignalingRequest } = require('../../services/signaling-proxy');
 const flags = require('../../config/flags');
 const clusterMetrics = require('../../observability/cluster-metrics');
 const metrics = require('../../observability/metrics');
-const { computeFanoutSnapshot } = require('../../observability/fanoutSnapshot');
+const { computeFanoutSnapshot, computePipeOrphanTargets } = require('../../observability/fanoutSnapshot');
 const {
   tryClaimIdempotency,
   completeIdempotency,
@@ -597,6 +597,12 @@ module.exports = (deps) => {
       });
       metrics.setFanoutCounts(arn, snap.expected, snap.actual);
       metrics.setConsumersPerPod(arn, snap.byKind);
+      // Pod-scoped: re-sweep orphan-target count from the same tick site.
+      // This is the receive-side complement of the per-arn fanout gauge —
+      // see fanoutSnapshot.computePipeOrphanTargets for the leak shape.
+      metrics.setPipeOrphanTargets(
+        computePipeOrphanTargets(deps.meshPipeManager, deps.transportManager)
+      );
     } catch (_) {}
 
     // Pass the parsed offer and producerSurrogates AS-IS (with null slots
@@ -688,6 +694,11 @@ module.exports = (deps) => {
           metrics.setFanoutCounts(arn, snap.expected, snap.actual);
           metrics.setConsumersPerPod(arn, snap.byKind);
         }
+        // Re-sweep orphan-target count on session teardown — a viewer
+        // drop may have just turned this arn into an orphan.
+        metrics.setPipeOrphanTargets(
+          computePipeOrphanTargets(deps.meshPipeManager, deps.transportManager)
+        );
       } catch (_) {}
     };
     // Expose cleanup on the entry so the DELETE handler can call it
