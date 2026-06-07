@@ -243,11 +243,19 @@ describe('PeerLoadGossip', () => {
       assert.strictEqual(map.size, 2);
       // sessionCount is the new Block 14 field; legacy entries that pre-date
       // it (i.e. don't carry the key) decode as 0 via Number(undefined) → 0.
+      // localConsumers/localProducers/pipedProducers/pipeCount/activeChannels
+      // are the topology-enrichment fields (hub#topology-enrich) — same
+      // forward-compat decode (missing key → 0).
       assert.deepStrictEqual(map.get('node-a'), {
         egressBps: 1000,
         channelCount: 5,
         sessionCount: 0,
         cpuPct: 25,
+        localConsumers: 0,
+        localProducers: 0,
+        pipedProducers: 0,
+        pipeCount: 0,
+        activeChannels: 0,
         ts: now - 1000,
       });
       assert.deepStrictEqual(map.get('node-b'), {
@@ -255,6 +263,11 @@ describe('PeerLoadGossip', () => {
         channelCount: 10,
         sessionCount: 0,
         cpuPct: 50,
+        localConsumers: 0,
+        localProducers: 0,
+        pipedProducers: 0,
+        pipeCount: 0,
+        activeChannels: 0,
         ts: now - 2000,
       });
     });

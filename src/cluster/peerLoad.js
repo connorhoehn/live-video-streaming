@@ -103,6 +103,18 @@ class PeerLoadGossip {
       channelCount: String(Number(safe.channelCount) || 0),
       sessionCount: String(Number(safe.sessionCount) || 0),
       cpuPct: String(Number(safe.cpuPct) || 0),
+      // Topology-enrichment fields (hub#topology-enrich): surfaced through
+      // /api/cluster/topology so an operator can answer "which pod is
+      // carrying the most viewers / bitrate for this channel?" from one
+      // HTTP call rather than scraping Prometheus per-pod. Optional in the
+      // sampler — defaults to 0 when the sampler doesn't compute them
+      // (old pods in a mixed-version cluster keep publishing the original
+      // 4 fields; readers tolerate missing keys).
+      localConsumers: String(Number(safe.localConsumers) || 0),
+      localProducers: String(Number(safe.localProducers) || 0),
+      pipedProducers: String(Number(safe.pipedProducers) || 0),
+      pipeCount: String(Number(safe.pipeCount) || 0),
+      activeChannels: String(Number(safe.activeChannels) || 0),
       ts: String(Date.now())
     };
     const client = this.redisMesh.client;
@@ -214,6 +226,12 @@ class PeerLoadGossip {
         channelCount: Number(h.channelCount) || 0,
         sessionCount: Number(h.sessionCount) || 0,
         cpuPct: Number(h.cpuPct) || 0,
+        // Topology-enrichment fields. Missing on old-version pods → 0.
+        localConsumers: Number(h.localConsumers) || 0,
+        localProducers: Number(h.localProducers) || 0,
+        pipedProducers: Number(h.pipedProducers) || 0,
+        pipeCount: Number(h.pipeCount) || 0,
+        activeChannels: Number(h.activeChannels) || 0,
         ts
       });
     }
@@ -324,7 +342,74 @@ function defaultLoadSampler(deps) {
     }
   } catch (_) { cpuPct = 0; }
 
-  return { egressBps, channelCount, sessionCount, cpuPct };
+  // hub#topology-enrich — additional per-pod totals surfaced through
+  // /api/cluster/topology. Each is best-effort; missing dependencies
+  // produce 0 rather than a throw so the periodic publish never breaks.
+  let localConsumers = 0;
+  let localProducers = 0;
+  let pipedProducers = 0;
+  let pipeCount = 0;
+  let activeChannels = 0;
+  try {
+    const tm = safeDeps.transportManager;
+    if (tm && tm.transports && typeof tm.transports.values === 'function') {
+      // Count consumers/producers off the transport.appData maps the same
+      // way fanout-snapshot.js does (entry.transport.appData.{consumers,
+      // producers}.size). Also pre-build a per-room consumer count so
+      // activeChannels (rooms with >0 local consumer transports) falls
+      // out of the same single pass.
+      const consumerRooms = new Set();
+      for (const entry of tm.transports.values()) {
+        if (!entry) continue;
+        const t = entry.transport;
+        if (!t || !t.appData) continue;
+        if (t.appData.consumers && typeof t.appData.consumers.size === 'number') {
+          localConsumers += t.appData.consumers.size;
+          if (entry.type === 'consumer' && entry.roomId && t.appData.consumers.size > 0) {
+            consumerRooms.add(entry.roomId);
+          }
+        }
+        if (t.appData.producers && typeof t.appData.producers.size === 'number') {
+          localProducers += t.appData.producers.size;
+        }
+      }
+      activeChannels = consumerRooms.size;
+      if (typeof tm.getPipeTransportCount === 'function') {
+        const pc = tm.getPipeTransportCount();
+        if (Number.isFinite(pc)) pipeCount = pc;
+      } else if (tm.pipeTransports && typeof tm.pipeTransports.size === 'number') {
+        pipeCount = tm.pipeTransports.size;
+      }
+    }
+    // Piped-in producers: producers owned by a remote pod that have been
+    // piped to a local router. Mesh pipe manager tracks them; absent that,
+    // fall back to scanning room.producers for entries flagged as piped.
+    // Best-effort — when neither source is present we leave the count at 0
+    // rather than fabricate a number from local-producer totals.
+    const mpm = safeDeps.meshPipeManager;
+    if (mpm) {
+      if (typeof mpm.getPipedProducerCount === 'function') {
+        const v = mpm.getPipedProducerCount();
+        if (Number.isFinite(v)) pipedProducers = v;
+      } else if (mpm.pipedProducers && typeof mpm.pipedProducers.size === 'number') {
+        pipedProducers = mpm.pipedProducers.size;
+      }
+    }
+  } catch (_) {
+    // Defensive — partial data is acceptable; the sampler must never throw.
+  }
+
+  return {
+    egressBps,
+    channelCount,
+    sessionCount,
+    cpuPct,
+    localConsumers,
+    localProducers,
+    pipedProducers,
+    pipeCount,
+    activeChannels,
+  };
 }
 
 module.exports = PeerLoadGossip;

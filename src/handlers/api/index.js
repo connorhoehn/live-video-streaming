@@ -164,12 +164,21 @@ function mountRoutingHandlers(parentRouter, deps) {
   });
 
   // GET /api/cluster/topology — admin-only cluster view.
-  parentRouter.get('/cluster/topology', adminAuth, (req, res) => {
+  // getTopology() is now async because the load-summary enrichment reads
+  // peerLoadGossip via a 5s-cached Redis fan-out; first call in a cache
+  // window pays the gossip read (typically <50ms at ~10 pods), subsequent
+  // calls within the window are sync-fast (Map lookup + JSON.stringify).
+  parentRouter.get('/cluster/topology', adminAuth, async (req, res) => {
     const channelRouter = deps.channelRouter;
     if (!channelRouter) {
       return res.status(503).json({ error: 'channel router not initialized' });
     }
-    const topology = channelRouter.getTopology();
+    let topology;
+    try {
+      topology = await channelRouter.getTopology();
+    } catch (err) {
+      return res.status(500).json({ error: 'topology build failed', detail: err.message });
+    }
     const ifNoneMatch = req.headers['if-none-match'];
     if (ifNoneMatch && ifNoneMatch === topology.etag) {
       res.set('ETag', topology.etag);

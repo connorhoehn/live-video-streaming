@@ -301,7 +301,7 @@ describe('ChannelRouter', () => {
       await cr.claim('arn:local-a');
       await cr.claim('arn:local-b');
       cluster.router._injectForeignClaim('channels:arn:peer-1', 'sfu2');
-      const topo = cr.getTopology();
+      const topo = await cr.getTopology();
       assert.ok(Array.isArray(topo.nodes));
       assert.equal(topo.nodes.length, 2);
       const sfu1 = topo.nodes.find((n) => n.nodeId === 'sfu1');
@@ -310,23 +310,35 @@ describe('ChannelRouter', () => {
       assert.equal(sfu1.iceTcpAddress, 'localhost:40031');
       assert.equal(sfu1.ownedChannels, 2);
       assert.equal(sfu1.status, 'ALIVE');
+      // Enrichment fields default to 0 when no peerLoadGossip/transport
+      // manager is wired (the bare-cluster test rig). `id` mirrors
+      // `nodeId` and `role` defaults to 'sfu'.
+      assert.equal(sfu1.id, 'sfu1');
+      assert.equal(sfu1.role, 'sfu');
+      assert.equal(sfu1.localConsumers, 0);
+      assert.equal(sfu1.egressBps, 0);
       assert.equal(sfu2.browserUrl, 'http://10.0.0.2:3001');
       assert.equal(sfu2.iceTcpAddress, '10.0.0.2:40011');
       assert.equal(sfu2.ownedChannels, 1);
+      assert.ok(Array.isArray(topo.perArn));
+      assert.equal(topo.perArn.length, 0);
       assert.ok(topo.etag.startsWith('"topo-'));
     });
 
     it('etag is stable when topology is unchanged', async () => {
       await cr.claim('arn:stable');
-      const a = cr.getTopology().etag;
-      const b = cr.getTopology().etag;
+      const a = (await cr.getTopology()).etag;
+      const b = (await cr.getTopology()).etag;
       assert.equal(a, b);
     });
 
     it('etag changes when ownedChannels count changes', async () => {
-      const before = cr.getTopology().etag;
+      const before = (await cr.getTopology()).etag;
+      // Invalidate the 5s response cache so the etag is recomputed against
+      // the new ownership view rather than served from the prior payload.
+      cr._topologyCache = null;
       await cr.claim('arn:churn');
-      const after = cr.getTopology().etag;
+      const after = (await cr.getTopology()).etag;
       assert.notEqual(before, after);
     });
   });
