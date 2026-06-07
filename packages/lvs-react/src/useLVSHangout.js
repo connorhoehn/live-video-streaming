@@ -38,6 +38,77 @@ const DEFAULT_MEDIA = {
 };
 
 /**
+ * Reconcile per-track mute/unmute/ended subscriptions against a fresh
+ * view of which tracks are still attached to a member. Pure helper —
+ * the hook holds the subs Map in a ref and passes it in.
+ *
+ *   - Listeners on tracks no longer in `seenTracks` are detached and
+ *     removed from the Map. This is the cleanup path that fires when a
+ *     participant leaves (their tracks fall out of every member view)
+ *     OR a single track unpublishes / gets replaced.
+ *   - Listeners on newly-seen tracks are attached. Idempotent — a track
+ *     already in the Map is left alone, so reconcile is safe to call
+ *     after every member-view refresh.
+ *
+ * Returning to safe state on participant.left is the key invariant that
+ * proves the SDK contract for bug class #2 (hang-up ghosts) is sound:
+ * after a participant disappears, the Map shrinks AND every detach
+ * thunk fires.
+ *
+ * @param {Map} subsMap                    trackSubsRef.current — mutated
+ *                                         in place
+ * @param {Set} seenTracks                 LvsTracks present in the current
+ *                                         member view
+ * @param {() => void} scheduleRefresh     called from mute/unmute/ended
+ *                                         to drive a re-render
+ */
+export function _reconcileTrackSubs(subsMap, seenTracks, scheduleRefresh) {
+  // Detach listeners on tracks no longer in the seen set.
+  for (const [track, off] of [...subsMap.entries()]) {
+    if (!seenTracks.has(track)) {
+      try { off(); } catch { /* */ }
+      subsMap.delete(track);
+    }
+  }
+  // Attach listeners on newly-seen tracks.
+  for (const track of seenTracks) {
+    if (subsMap.has(track)) continue;
+    if (!track || typeof track.on !== 'function') continue;
+    const onMute = () => { scheduleRefresh?.(); };
+    const onUnmute = () => { scheduleRefresh?.(); };
+    const onEnded = () => { scheduleRefresh?.(); };
+    try { track.on('mute', onMute); } catch { /* */ }
+    try { track.on('unmute', onUnmute); } catch { /* */ }
+    try { track.on('ended', onEnded); } catch { /* */ }
+    subsMap.set(track, () => {
+      try { track.off?.('mute', onMute); } catch { /* */ }
+      try { track.off?.('unmute', onUnmute); } catch { /* */ }
+      try { track.off?.('ended', onEnded); } catch { /* */ }
+    });
+  }
+}
+
+/**
+ * Prune participant-scoped state when a participant leaves. Pure helper
+ * over Maps held by the hook in refs (firstSeenAtRef, memberOwnerRef).
+ *
+ * Without this, a participant who leaves mid-call leaves their entry
+ * behind in firstSeenAtRef (causing late-arrival heuristics to misread
+ * recycled participantIds as already-seen) and memberOwnerRef (which
+ * can route owner-bound UI affordances to a ghost member). Bug class
+ * #2 (hang-up ghosts).
+ *
+ * @param {string} participantId  LvsParticipant.id of the leaver
+ * @param {Map} firstSeenAtRefMap firstSeenAtRef.current
+ * @param {Map} memberOwnerRefMap memberOwnerRef.current
+ */
+export function _pruneParticipantRefs(participantId, firstSeenAtRefMap, memberOwnerRefMap) {
+  if (!participantId) return;
+  if (firstSeenAtRefMap) firstSeenAtRefMap.delete(participantId);
+  if (memberOwnerRefMap) memberOwnerRefMap.delete(participantId);
+}
+
+/**
  * Debug seam — stops the hook's currently-published local video track.
  * Exported so e2e harnesses and unit tests can exercise the recovery
  * path that fires when `setCameraEnabled(true)` finds a non-live track
@@ -384,31 +455,15 @@ export function useLVSHangout(opts) {
   // are removed; listeners on newly-attached tracks are added. Each track
   // gets ONE listener per event regardless of how many refreshes happen
   // — the unsubscribe thunk in trackSubsRef.current covers idempotency.
+  // Delegates to the pure helper `_reconcileTrackSubs` so the lifecycle
+  // invariant (cleanup-on-participant-left) is unit-testable without
+  // React-DOM.
   const reconcileTrackSubs = useCallback((seenTracks) => {
-    const subs = trackSubsRef.current;
-    // Detach listeners on tracks no longer in the seen set.
-    for (const [track, off] of [...subs.entries()]) {
-      if (!seenTracks.has(track)) {
-        try { off(); } catch { /* */ }
-        subs.delete(track);
-      }
-    }
-    // Attach listeners on newly-seen tracks.
-    for (const track of seenTracks) {
-      if (subs.has(track)) continue;
-      if (!track || typeof track.on !== 'function') continue;
-      const onMute = () => { if (!refreshingRef.current) scheduleRefresh(); };
-      const onUnmute = () => { if (!refreshingRef.current) scheduleRefresh(); };
-      const onEnded = () => { if (!refreshingRef.current) scheduleRefresh(); };
-      try { track.on('mute', onMute); } catch { /* */ }
-      try { track.on('unmute', onUnmute); } catch { /* */ }
-      try { track.on('ended', onEnded); } catch { /* */ }
-      subs.set(track, () => {
-        try { track.off?.('mute', onMute); } catch { /* */ }
-        try { track.off?.('unmute', onUnmute); } catch { /* */ }
-        try { track.off?.('ended', onEnded); } catch { /* */ }
-      });
-    }
+    _reconcileTrackSubs(
+      trackSubsRef.current,
+      seenTracks,
+      () => { if (!refreshingRef.current) scheduleRefresh(); },
+    );
   }, [scheduleRefresh]);
 
   // Forward declaration for scheduleRefresh's closure (refreshParticipants
@@ -600,8 +655,11 @@ export function useLVSHangout(opts) {
     client.on('connectionStateChanged', onConnState);
     client.on('participantJoined', onChange);
     client.on('participantLeft', (e) => {
-      firstSeenAtRef.current.delete(e.participant.id);
-      memberOwnerRef.current.delete(e.participant.id);
+      _pruneParticipantRefs(
+        e.participant.id,
+        firstSeenAtRef.current,
+        memberOwnerRef.current,
+      );
       onChange();
     });
     client.on('trackPublished', onChange);
