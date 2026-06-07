@@ -232,3 +232,5 @@ const segment = (deps) => async (req, res) => {
 };
 
 module.exports = { playlist, segment };
+// Exposed for unit tests in test/api/channels/hls-unit.test.js — see hub#1433.
+module.exports._internal = { playlistHas, corsHeaders };

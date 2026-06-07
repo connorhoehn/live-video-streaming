@@ -172,6 +172,7 @@ const UNIT_TESTS = [
   'api/pickoff-unit.test.js',
   'api/cors-expose-headers.test.js',
   'cluster/placement.test.js',
+  'api/channels/hls-unit.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
@@ -199,6 +200,7 @@ const NODE_TEST_FILES = [
   'api/cors-expose-headers.test.js',
   'cluster/placement.test.js',
   'singletons.test.js',
+  'api/channels/hls-unit.test.js',
 ];
 
 async function runTest(file) {
