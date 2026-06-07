@@ -173,6 +173,7 @@ const UNIT_TESTS = [
   'managers/PeerManager.test.js',
   'dvr/DvrPlaylist.test.js',
   'api/admin/disconnect-session.test.js',
+  'api/debug/cluster-membership.test.js',
   // hub#1366/#1404/#1418/#1429 — node:test files. These were added only
   // to NODE_TEST_FILES in prior commits; without a UNIT_TESTS entry the
   // runner silently skipped them. Listed here so `npm test` actually
@@ -207,6 +208,7 @@ const NODE_TEST_FILES = [
   'managers/PeerManager.test.js',
   'dvr/DvrPlaylist.test.js',
   'api/admin/disconnect-session.test.js',
+  'api/debug/cluster-membership.test.js',
   'whep-sustained-pli.test.js',
   'whip-delete-release-guard.test.js',
   'api/admission-gate-307.test.js',
