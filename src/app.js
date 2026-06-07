@@ -950,7 +950,26 @@ class Application {
       transportManager: this.dependencies.transportManager,
       channelOwnership: this.dependencies.channelOwnership,
       qoeCollector: this.dependencies.qoeCollector,
+      // hub#topology-enrich — surface localConsumers/localProducers/
+      // pipedProducers/pipeCount/activeChannels through gossip so
+      // /api/cluster/topology can render the cluster-wide picture from a
+      // single HTTP call (latency-bounded by the gossip cache, not a
+      // per-peer RPC fan-out).
+      meshPipeManager: this.dependencies.meshPipeManager,
     }));
+
+    // hub#topology-enrich — wire the enrichment data sources into the
+    // ChannelRouter so `getTopology()` can build the per-pod load-summary
+    // breakdown for /api/cluster/topology. peerLoadGossip was constructed
+    // after ChannelRouter (line ordering: router → gossip), so the wiring
+    // happens here as a post-construction attach.
+    if (this._channelRouter && typeof this._channelRouter.setEnrichmentDeps === 'function') {
+      this._channelRouter.setEnrichmentDeps({
+        peerLoadGossip: this.dependencies.peerLoadGossip,
+        roomManager: this.dependencies.roomManager,
+        transportManager: this.dependencies.transportManager,
+      });
+    }
 
     // ── RebalanceManager (TD-20 phase 3) ────────────────────────────────────
     // Periodic rebalancer: walks locally-owned channels every 30s; if this

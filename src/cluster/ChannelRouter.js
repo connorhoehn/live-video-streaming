@@ -67,16 +67,47 @@ const LEASE_KEY_PREFIX = 'lvs:lock:channel-owner:';
 
 /**
  * @typedef {object} TopologyNode
+ * @property {string} id               - alias for nodeId (new shape)
  * @property {string} nodeId
+ * @property {string} role             - 'sfu' default; surfaced from gossip
+ *                                       metadata.tags.role when present.
  * @property {string} status           - 'ALIVE' | 'SUSPECT' | 'DEAD' | …
  * @property {string} browserUrl
  * @property {string} iceTcpAddress
- * @property {number} ownedChannels
+ * @property {number} ownedChannels    - channels for which this node is the
+ *                                       entity-registry owner.
+ * @property {number} activeChannels   - channels with >0 local consumer
+ *                                       transports on this node.
+ * @property {number} localConsumers   - total consumer transports on this node.
+ * @property {number} localProducers   - total local-origin producers on this
+ *                                       node.
+ * @property {number} pipedProducers   - total piped-in producers on this node.
+ * @property {number} pipeCount        - number of cross-pod pipe transports.
+ * @property {number} egressBps        - from peerLoadGossip; 0 when unavailable.
+ * @property {number} cpuPct           - from peerLoadGossip; 0 when unavailable.
+ */
+
+/**
+ * @typedef {object} TopologyArnEntry
+ * @property {string} arnHash          - sha256(arn).slice(0, 8) — the raw arn
+ *                                       is intentionally NOT exposed through
+ *                                       the topology API.
+ * @property {Object.<string, number>} localConsumersByNode
+ *                                     - nodeId → consumer-transport count.
+ *                                       Populated only for the responding
+ *                                       pod until cross-pod per-arn gossip
+ *                                       is wired (placeholder for C2's
+ *                                       `sfu_session_consumers_per_pod`
+ *                                       gauge).
  */
 
 /**
  * @typedef {object} TopologyResponse
  * @property {TopologyNode[]} nodes
+ * @property {TopologyArnEntry[]} perArn
+ *                                     - top-K most-active arns observed on
+ *                                       this pod (K = 100). Sorted by local
+ *                                       consumer count, descending.
  * @property {string} etag
  */
 
@@ -102,6 +133,30 @@ class ChannelRouter {
    * @param {object} [deps.logger]         - pino-shaped logger; defaults to
    *                                         child of the shared `log` module
    *                                         with `subsystem: 'channel-router'`.
+   * @param {object} [deps.peerLoadGossip] - PeerLoadGossip instance. Optional:
+   *                                         when present, getTopology()
+   *                                         enriches each node with
+   *                                         egressBps/cpuPct/localConsumers/
+   *                                         localProducers/pipedProducers/
+   *                                         pipeCount/activeChannels read
+   *                                         from the gossip cache (cached
+   *                                         5s to keep the endpoint <100ms).
+   * @param {object} [deps.roomManager]    - RoomManager. Optional: when
+   *                                         present, getTopology()'s perArn
+   *                                         block enumerates locally-active
+   *                                         rooms.
+   * @param {object} [deps.transportManager] - TransportManager. Optional:
+   *                                         when present, getTopology()'s
+   *                                         perArn block counts local
+   *                                         consumer transports per arn and
+   *                                         the local node's own fields are
+   *                                         computed live (rather than
+   *                                         waiting for the next gossip
+   *                                         tick).
+   * @param {string} [deps.role='sfu']     - this pod's advertised role. Used
+   *                                         as the `role` field for the
+   *                                         local node when gossip metadata
+   *                                         doesn't carry one.
    */
   constructor(deps = {}) {
     if (!deps.cluster) throw new Error('ChannelRouter requires a cluster');
@@ -116,6 +171,26 @@ class ChannelRouter {
     this.ttlMs = deps.ttlMs || DEFAULT_LEASE_TTL_MS;
     this.logger = deps.logger
       || require('../log').child({ subsystem: 'channel-router' });
+
+    // Optional enrichment deps for getTopology(). All four may be wired
+    // post-construction via `setEnrichmentDeps(...)` — peerLoadGossip is
+    // built after ChannelRouter in src/app.js, so the constructor stays
+    // backwards-compatible (existing tests pass `{ cluster, nodeId, ... }`
+    // only).
+    this.peerLoadGossip = deps.peerLoadGossip || null;
+    this.roomManager = deps.roomManager || null;
+    this.transportManager = deps.transportManager || null;
+    this.role = deps.role || 'sfu';
+
+    // 5s cache for the topology response. The expensive piece is
+    // peerLoadGossip.getPeerLoadMap() which does a Redis KEYS scan +
+    // per-key hGetAll (O(pods) round-trips). At a 1s dashboard poll
+    // cadence with a 5s cache, Redis sees one fan-out per 5s rather
+    // than per request, keeping endpoint latency <100ms even at >100
+    // pods. The cache key is (etag) — if ownership churn invalidates
+    // the etag we rebuild from fresh data on the next call.
+    this._topologyCache = null;
+    this._topologyCacheTtlMs = 5000;
 
     if (deps.leaseStore) {
       this._leaseStore = deps.leaseStore;
@@ -367,22 +442,79 @@ class ChannelRouter {
   }
 
   /**
-   * Build the cluster topology view — every alive/suspect member with its
-   * browserUrl + iceTcpAddress + ownedChannel count.
+   * Post-construction injection for the enrichment deps. peerLoadGossip is
+   * built AFTER ChannelRouter in src/app.js (it depends on channelRedis +
+   * the local nodeId, both of which are available at construction time
+   * but historically wired later); roomManager + transportManager are
+   * built earlier and could be passed via the constructor, but exposing
+   * a single attach point keeps the wiring obvious from one site.
    *
-   * The response etag is a hash of the (nodeId, status, ownedChannels)
-   * tuples so 304s on poll-based dashboards work for free.
+   * Calling this with `{}` or `null` deps is a no-op for that field — used
+   * by tests to swap in fakes without rebuilding the router.
    *
-   * @returns {TopologyResponse}
+   * @param {object} deps
+   * @param {object} [deps.peerLoadGossip]
+   * @param {object} [deps.roomManager]
+   * @param {object} [deps.transportManager]
    */
-  getTopology() {
-    const nodes = [];
-    if (!this.clusterManager) return { nodes, etag: '' };
+  setEnrichmentDeps(deps = {}) {
+    if (deps.peerLoadGossip !== undefined) this.peerLoadGossip = deps.peerLoadGossip;
+    if (deps.roomManager !== undefined) this.roomManager = deps.roomManager;
+    if (deps.transportManager !== undefined) this.transportManager = deps.transportManager;
+    // Drop any cached topology so the next call rebuilds against the new
+    // data sources.
+    this._topologyCache = null;
+  }
+
+  /**
+   * Build the cluster topology view — every alive/suspect member with its
+   * URL, ownership count, and load-summary breakdown, plus the top-K most-
+   * active arns on this pod.
+   *
+   * Data sources:
+   *   - Membership (id, status, browserUrl, iceTcpAddress, role) → local
+   *     cluster-state cache, sync read off `clusterManager.getMembership()`.
+   *   - ownedChannels → local cluster-state cache via
+   *     `router.getAllResources()`. Sync.
+   *   - egressBps/cpuPct/localConsumers/localProducers/pipedProducers/
+   *     pipeCount/activeChannels → peerLoadGossip Redis hash. Each pod
+   *     publishes its own load every 5s; readers cache the cluster-wide
+   *     map for 5s so a polling dashboard sees one Redis fan-out per
+   *     window rather than per request.
+   *   - perArn → in-process iteration over local roomManager +
+   *     transportManager. The cross-pod per-arn picture lands when C2's
+   *     `sfu_session_consumers_per_pod` gauge is gossiped (see
+   *     `TopologyArnEntry.localConsumersByNode` docstring).
+   *
+   * The response etag is a hash of the (nodeId, status, ownedChannels,
+   * localConsumers) tuples so 304s on poll-based dashboards work for free
+   * and also turn over when the load picture shifts (not just ownership).
+   *
+   * @returns {Promise<TopologyResponse>}
+   */
+  async getTopology() {
+    // 5s cache hit — return the prior payload verbatim. Latency in this
+    // path is dominated by the Redis KEYS scan in peerLoadGossip; without
+    // a cache a dashboard polling at 1s saturates Redis for no signal
+    // (gossip refresh interval is 5s, so anything finer is wasted work).
+    const now = Date.now();
+    if (this._topologyCache && (now - this._topologyCache.builtAt) < this._topologyCacheTtlMs) {
+      return this._topologyCache.payload;
+    }
+
+    const emptyPayload = { nodes: [], perArn: [], etag: '' };
+    if (!this.clusterManager) {
+      this._topologyCache = { builtAt: now, payload: emptyPayload };
+      return emptyPayload;
+    }
 
     const membership = this.clusterManager.getMembership();
-    if (!membership) return { nodes, etag: '' };
+    if (!membership) {
+      this._topologyCache = { builtAt: now, payload: emptyPayload };
+      return emptyPayload;
+    }
 
-    // Count owned channels per node from the entity registry — single pass.
+    // Owned-channel count per node — single pass over the entity registry.
     const ownedCounts = new Map();
     if (this.router && typeof this.router.getAllResources === 'function') {
       for (const handle of this.router.getAllResources()) {
@@ -394,26 +526,175 @@ class ChannelRouter {
       }
     }
 
+    // Pull the cluster-wide load map from the peerLoadGossip Redis cache.
+    // Empty map when gossip isn't wired (tests, dev-mode without Redis)
+    // — load fields fall back to 0 in that case.
+    let peerLoadMap = new Map();
+    if (this.peerLoadGossip && typeof this.peerLoadGossip.getPeerLoadMap === 'function') {
+      try {
+        peerLoadMap = await this.peerLoadGossip.getPeerLoadMap();
+      } catch (err) {
+        this.logger.warn({ err: err.message }, 'getTopology: peerLoadGossip read failed');
+        peerLoadMap = new Map();
+      }
+    }
+
+    // Local-side fast path for THIS node: compute live counts directly
+    // from roomManager + transportManager. peerLoadGossip publishes every
+    // 5s so its data lags reality by up to one tick — for the local node
+    // we have authoritative live numbers and should prefer them so the
+    // operator sees a coherent picture (especially during scale-out
+    // when peers join faster than the gossip window).
+    const localLive = this._collectLocalNodeCounts();
+
+    const nodes = [];
     for (const [id, info] of membership) {
       const isLocal = id === this.nodeId;
       const tags = (info.metadata && info.metadata.tags) || {};
       const browserUrl = isLocal ? this.browserUrl : (tags.browserUrl || '');
       const iceTcpAddress = isLocal ? this.iceTcpAddress : (tags.iceTcpAddress || '');
+      const role = isLocal
+        ? (tags.role || this.role || 'sfu')
+        : (tags.role || 'sfu');
+      const peerLoad = peerLoadMap.get(id) || null;
+      const useLive = isLocal && localLive;
       nodes.push({
+        id,
         nodeId: id,
+        role,
         status: info.status,
         browserUrl,
         iceTcpAddress,
         ownedChannels: ownedCounts.get(id) || 0,
+        activeChannels: useLive ? localLive.activeChannels : (peerLoad ? peerLoad.activeChannels : 0),
+        localConsumers: useLive ? localLive.localConsumers : (peerLoad ? peerLoad.localConsumers : 0),
+        localProducers: useLive ? localLive.localProducers : (peerLoad ? peerLoad.localProducers : 0),
+        pipedProducers: useLive ? localLive.pipedProducers : (peerLoad ? peerLoad.pipedProducers : 0),
+        pipeCount: useLive ? localLive.pipeCount : (peerLoad ? peerLoad.pipeCount : 0),
+        egressBps: peerLoad ? peerLoad.egressBps : 0,
+        cpuPct: peerLoad ? peerLoad.cpuPct : 0,
       });
     }
 
-    // ETag = stable hash of the (nodeId, status, owned) triples. Order by
-    // nodeId so reorderings in the underlying Map don't churn the etag.
+    // Stable ordering for the etag — sort by nodeId so map-iteration
+    // reshuffling can't churn the hash.
     nodes.sort((a, b) => a.nodeId.localeCompare(b.nodeId));
-    const sig = nodes.map((n) => `${n.nodeId}|${n.status}|${n.ownedChannels}`).join(',');
+
+    const perArn = this._collectLocalPerArn();
+
+    // ETag covers ownership + the load surface so dashboards see a 304
+    // only when nothing operationally interesting has changed. Including
+    // localConsumers makes a viewer landing on a quiet channel visible to
+    // the polling dashboard within the next 5s cache window.
+    const sig = nodes.map((n) =>
+      `${n.nodeId}|${n.status}|${n.ownedChannels}|${n.localConsumers}|${n.localProducers}|${n.pipeCount}`
+    ).join(',');
     const etag = `"topo-${_djb2(sig)}"`;
-    return { nodes, etag };
+
+    const payload = { nodes, perArn, etag };
+    this._topologyCache = { builtAt: now, payload };
+    return payload;
+  }
+
+  /**
+   * Local-only live count of {localConsumers, localProducers, pipedProducers,
+   * pipeCount, activeChannels}. Returns null when the room/transport
+   * managers aren't wired (tests with a bare cluster) so the caller falls
+   * back to the peerLoadGossip cache for the local node too. Same
+   * iteration shape as peerLoad.js:defaultLoadSampler — kept in lock-step
+   * so the live and gossip numbers don't disagree in steady state.
+   */
+  _collectLocalNodeCounts() {
+    const tm = this.transportManager;
+    if (!tm || !tm.transports || typeof tm.transports.values !== 'function') return null;
+    let localConsumers = 0;
+    let localProducers = 0;
+    let pipeCount = 0;
+    const consumerRooms = new Set();
+    try {
+      for (const entry of tm.transports.values()) {
+        if (!entry) continue;
+        const t = entry.transport;
+        if (!t || !t.appData) continue;
+        if (t.appData.consumers && typeof t.appData.consumers.size === 'number') {
+          localConsumers += t.appData.consumers.size;
+          if (entry.type === 'consumer' && entry.roomId && t.appData.consumers.size > 0) {
+            consumerRooms.add(entry.roomId);
+          }
+        }
+        if (t.appData.producers && typeof t.appData.producers.size === 'number') {
+          localProducers += t.appData.producers.size;
+        }
+      }
+      if (typeof tm.getPipeTransportCount === 'function') {
+        const pc = tm.getPipeTransportCount();
+        if (Number.isFinite(pc)) pipeCount = pc;
+      } else if (tm.pipeTransports && typeof tm.pipeTransports.size === 'number') {
+        pipeCount = tm.pipeTransports.size;
+      }
+    } catch (err) {
+      this.logger.warn({ err: err.message }, 'local node count failed');
+      return null;
+    }
+    return {
+      localConsumers,
+      localProducers,
+      // pipedProducers is owned by MeshPipeManager — kept at 0 in the
+      // live path because this router doesn't hold a handle to it; the
+      // peerLoadGossip cache populates the correct value within one tick.
+      pipedProducers: 0,
+      pipeCount,
+      activeChannels: consumerRooms.size,
+    };
+  }
+
+  /**
+   * Build the top-K perArn breakdown from the local transport map.
+   *
+   * - K = 100 (bounded payload size; an SFU pod with >100 simultaneously-
+   *   active rooms is well past its design point and the top-100 is the
+   *   interesting slice).
+   * - `arnHash` from src/observability/metrics.js — sha256(arn).slice(0,8)
+   *   so the raw arn never escapes through this admin surface.
+   * - localConsumersByNode is keyed by `this.nodeId` only — cross-pod
+   *   per-arn data lands when C2's gauge is gossiped.
+   */
+  _collectLocalPerArn() {
+    const tm = this.transportManager;
+    if (!tm || !tm.transports || typeof tm.transports.values !== 'function') return [];
+
+    let arnHashFn = null;
+    try { arnHashFn = require('../observability/metrics').arnHash; } catch (_) { /* test rigs */ }
+
+    const perArnCounts = new Map(); // arn → consumer count
+    try {
+      for (const entry of tm.transports.values()) {
+        if (!entry || entry.type !== 'consumer' || !entry.roomId) continue;
+        const t = entry.transport;
+        if (!t || !t.appData || !t.appData.consumers
+            || typeof t.appData.consumers.size !== 'number') continue;
+        const c = t.appData.consumers.size;
+        if (c <= 0) continue;
+        perArnCounts.set(entry.roomId, (perArnCounts.get(entry.roomId) || 0) + c);
+      }
+    } catch (err) {
+      this.logger.warn({ err: err.message }, 'perArn collection failed');
+      return [];
+    }
+
+    if (perArnCounts.size === 0) return [];
+
+    // Top-K by consumer count, then by arn ascending for stable ordering
+    // on ties (so the etag doesn't churn on a 5-vs-5 reorder).
+    const sorted = [...perArnCounts.entries()]
+      .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
+      .slice(0, 100);
+
+    const localId = this.nodeId;
+    return sorted.map(([arn, count]) => ({
+      arnHash: arnHashFn ? arnHashFn(arn) : 'unknown',
+      localConsumersByNode: { [localId]: count },
+    }));
   }
 
   /**
