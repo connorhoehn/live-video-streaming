@@ -645,6 +645,27 @@ module.exports = (deps) => {
         req.log.info('WHEP decrementing viewer count');
         deps.quotaEnforcer.decrementViewers(arn).catch(() => {});
       }
+      // Clear the per-pod viewer-presence mark BEFORE we drop the
+      // transport entry, so MeshPipeManager's next lookup correctly
+      // sees that this pod no longer hosts a viewer for the arn. The
+      // unmark is idempotent — safe to fire from both the DELETE
+      // handler and the transport.observer.close path.
+      //
+      // We do NOT gate unmark on "last viewer for arn" — the cleanup
+      // path doesn't know about peer WHEPs on the same pod for the
+      // same arn. That's fine: the mark side runs on every WHEP open,
+      // and a remaining viewer will re-mark on its next refresh tick
+      // / next session. Worst case is a single fan-out drop until the
+      // next mark, which is strictly better than a stuck-mark leak.
+      if (deps.roomMembership && deps.nodeId && tInfo._roomMembershipMarked) {
+        try {
+          deps.roomMembership.unmarkPodHasViewerForArn(arn, deps.nodeId).catch((err) => {
+            req.log.warn({ err: err && err.message }, 'WHEP roomMembership unmark failed (best-effort)');
+          });
+        } catch (err) {
+          req.log.warn({ err: err && err.message }, 'WHEP roomMembership unmark threw (best-effort)');
+        }
+      }
       if (deps.transportManager) {
         deps.transportManager.transports.delete(tInfo.id);
       }
@@ -733,6 +754,20 @@ module.exports = (deps) => {
         tInfo._viewerIncremented = true;
       } catch (err) {
         req.log.warn({ err: err && err.message }, 'WHEP viewer increment failed (continuing)');
+      }
+    }
+
+    // Record this pod as carrying >=1 viewer for the arn so the mesh
+    // fan-out path (agent A2 / MeshPipeManager) can skip pods with
+    // zero subscribers. Wrapped in try/catch — a Redis blip must NOT
+    // fail the WHEP because of a tracker write. The unmark side reads
+    // `_roomMembershipMarked` to know whether to fire.
+    if (deps.roomMembership && deps.nodeId) {
+      try {
+        await deps.roomMembership.markPodHasViewerForArn(arn, deps.nodeId);
+        tInfo._roomMembershipMarked = true;
+      } catch (err) {
+        req.log.warn({ err: err && err.message }, 'WHEP roomMembership mark failed (continuing)');
       }
     }
 
