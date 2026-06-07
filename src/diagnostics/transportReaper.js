@@ -64,4 +64,4 @@ function reap(transportManager, roomManager) {
   }
 }
 
-module.exports = { startTransportReaper, stopTransportReaper };
+module.exports = { startTransportReaper, stopTransportReaper, reap };
