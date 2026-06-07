@@ -6,7 +6,9 @@ const http = require('http');
 
 class WebServer {
   constructor(config) {
-    this.port = config.port || 2020;
+    // Use ?? not || so an explicit port=0 (ephemeral) survives — `||`
+    // would silently rebind to 2020 and collide on the operator's host.
+    this.port = config.port ?? 2020;
     this.app = express();
     this.server = null;
 
