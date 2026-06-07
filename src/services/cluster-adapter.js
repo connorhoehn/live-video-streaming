@@ -42,6 +42,28 @@ class ClusterAdapter {
     // since distributed-core v0.19.0).
     this._peerDispatcher = null;
     this._started = false;
+
+    // Memoization of getAliveNodes() — see E1 audit finding #10.
+    //
+    // The call iterates `getMembership()` Map and builds a fresh array per
+    // call. Hot callers are app.js' 5s metrics loop, the 307-redirect
+    // owner-alive check on every WHIP, /api/nodes, /api/cluster/snapshot
+    // aggregate fan-outs, RouterManager.fetchRemoteRouters, and
+    // getVisualizationData. At 50 pods that's O(k^2) per cluster heartbeat
+    // for no behavioral benefit — peer alive-ness only changes on gossip
+    // membership transitions, which we already get push-events for.
+    //
+    // Default TTL is 250ms — well below the 1s heartbeat / 6s dead-timeout
+    // gossip cadence. Cache is invalidated synchronously whenever the
+    // cluster emits member:joined / member:left / member:updated /
+    // membership:updated so the freshness floor is event-driven, not TTL-
+    // driven. The TTL exists only for the case where event subscription
+    // failed (cluster facade interface mismatch in some testing harnesses)
+    // — in that fallback path we shorten the TTL to 100ms (see
+    // _wireMembershipInvalidation).
+    this._aliveNodesCache = { value: null, ts: 0 };
+    this._aliveNodesCacheTtlMs = config.aliveNodesCacheTtlMs || 250;
+    this._aliveNodesEventsWired = false;
   }
 
   async initialize() {
@@ -156,8 +178,54 @@ class ClusterAdapter {
       }
     });
 
+    this._wireMembershipInvalidation();
+
     this._started = true;
     console.log(`[ClusterAdapter] ${this.nodeId} initialized (port ${clusterPort}, seed: [${seedNodes.join(', ')}])`);
+  }
+
+  /**
+   * Subscribe to membership transitions on the cluster manager so we can
+   * invalidate the alive-nodes cache the moment the membership map changes.
+   *
+   * Event names match distributed-core's ClusterManager EventEmitter contract
+   * (see src/cluster/ClusterManager.ts:181-193):
+   *   - member:joined       (NodeInfo)
+   *   - member:left         (nodeId)
+   *   - member:updated      (NodeInfo)  -- status flips (ALIVE/SUSPECT/DEAD)
+   *   - membership:updated  (Map<id, MembershipEntry>)
+   *
+   * If the cluster facade exposes a different interface (e.g. in unit-test
+   * harnesses that stub Cluster.create), we fall back to a shorter TTL so
+   * the cache still cuts cost without risking stale-by-seconds reads.
+   */
+  _wireMembershipInvalidation() {
+    const cm = this._cluster && this._cluster.clusterManager;
+    if (!cm || typeof cm.on !== 'function') {
+      // Subscription path unavailable — shorten TTL so the cost reduction
+      // still applies but staleness is bounded to ~100ms.
+      this._aliveNodesCacheTtlMs = Math.min(this._aliveNodesCacheTtlMs, 100);
+      return;
+    }
+
+    const invalidate = () => {
+      this._aliveNodesCache = { value: null, ts: 0 };
+    };
+
+    try {
+      cm.on('member:joined', invalidate);
+      cm.on('member:left', invalidate);
+      cm.on('member:updated', invalidate);
+      cm.on('membership:updated', invalidate);
+      this._aliveNodesEventsWired = true;
+    } catch (err) {
+      // Defensive: if any subscription throws, drop to TTL-only mode.
+      this._aliveNodesCacheTtlMs = Math.min(this._aliveNodesCacheTtlMs, 100);
+      console.warn(
+        `[ClusterAdapter] membership-event subscription failed (${err && err.message}); ` +
+        `falling back to ${this._aliveNodesCacheTtlMs}ms TTL-only cache`
+      );
+    }
   }
 
   async shutdown() {
@@ -293,6 +361,21 @@ class ClusterAdapter {
   getAliveNodes() {
     if (!this._cluster) return [];
 
+    // Memoized — see _aliveNodesCache notes in the constructor. The cache
+    // is invalidated push-style on any membership delta, with TTL acting as
+    // a belt-and-braces upper bound on staleness.
+    const now = Date.now();
+    const cache = this._aliveNodesCache;
+    if (cache.value && (now - cache.ts) < this._aliveNodesCacheTtlMs) {
+      return cache.value;
+    }
+
+    const members = this._buildAliveNodes();
+    this._aliveNodesCache = { value: members, ts: now };
+    return members;
+  }
+
+  _buildAliveNodes() {
     const httpApiPort = parseInt(process.env.PORT, 10) || 3001;
 
     const members = [];
