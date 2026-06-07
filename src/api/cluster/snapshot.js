@@ -14,7 +14,8 @@
 //     "lockHeldLocally": int,
 //     "integrationHealth": {
 //       "whipSuccessRate": number in [0,1],         // success_count / total
-//       "fanoutSkewMax": number in [0,1],           // max(1 - actual/expected)
+//       "consumerWiringSkewMax": number in [0,1],   // max(1 - actual/expected)
+//       "fanoutSkewMax": number in [0,1],           // DEPRECATED alias of consumerWiringSkewMax, removed after 2026-08-01
 //       "recordingFinalizeP95Sec": number,          // p95 from histogram buckets
 //       "admissionGateUtilization": number in [0,Inf)  // pod_count / pod_cap
 //     },
@@ -155,14 +156,15 @@ function _computeWhipSuccessRate(allMetrics) {
 }
 
 /**
- * Max observed fan-out deviation across active channels. Returns max(1 - skew)
- * where skew = actual/expected and the gauge is `sfu_session_fanout_skew`.
- * A healthy channel reports skew=1.0 (or the room is single-participant and
- * the producer side defaults to 1.0 in `setFanoutCounts`). 0 = all channels
- * healthy; 1 = at least one channel has zero actual consumers.
+ * Max observed per-pod consumer-wiring deviation across active channels.
+ * Returns max(1 - skew) where skew = actual/expected and the gauge is
+ * `sfu_session_consumer_wiring_skew`. A healthy channel reports skew=1.0
+ * (or the room is single-participant and the producer side defaults to 1.0
+ * in `setFanoutCounts`). 0 = all channels healthy; 1 = at least one channel
+ * has zero actual consumers.
  */
-function _computeFanoutSkewMax(allMetrics) {
-  const gauge = allMetrics.find((m) => m.name === 'sfu_session_fanout_skew');
+function _computeConsumerWiringSkewMax(allMetrics) {
+  const gauge = allMetrics.find((m) => m.name === 'sfu_session_consumer_wiring_skew');
   if (!gauge || !Array.isArray(gauge.values) || gauge.values.length === 0) return 0;
   let worst = 0; // max deviation from healthy
   for (const v of gauge.values) {
@@ -243,9 +245,15 @@ function _computeAdmissionGateUtilization(allMetrics) {
 async function readIntegrationHealth(deps) {
   const appMetrics = _resolveAppMetrics(deps);
   const all = await _allMetricsAsJSON(appMetrics);
+  const consumerWiringSkewMax = _computeConsumerWiringSkewMax(all);
   return {
     whipSuccessRate: _computeWhipSuccessRate(all),
-    fanoutSkewMax: _computeFanoutSkewMax(all),
+    consumerWiringSkewMax,
+    // DEPRECATED: mirrors consumerWiringSkewMax. Removed after 2026-08-01
+    // alongside the underlying `sfu_session_fanout_skew` gauge alias in
+    // src/observability/metrics.js. Retained so existing dashboard / CLI
+    // consumers keep reading a fresh value during the deprecation window.
+    fanoutSkewMax: consumerWiringSkewMax,
     recordingFinalizeP95Sec: _computeRecordingFinalizeP95(all),
     admissionGateUtilization: _computeAdmissionGateUtilization(all),
   };
