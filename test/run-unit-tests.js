@@ -123,6 +123,7 @@ const UNIT_TESTS = [
   'services/sessionStore.test.js',
   'services/denyList.test.js',
   'services/signaling-proxy.test.js',
+  'services/cluster-event-stream.test.js',
   'workers/denyListWatcher.test.js',
   'auth/memberId.test.js',
   'wave5-contract.test.js',
