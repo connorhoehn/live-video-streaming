@@ -46,6 +46,15 @@ const defaultLog = require('../log').child({ subsystem: 'room-membership' });
 
 const KEY_SET_PREFIX = 'lvs:room-viewers:';      // SET of pod IDs per arn
 const KEY_TOMB_PREFIX = 'lvs:room-viewer:';      // per-pod tombstone
+const SCAN_PATTERN = `${KEY_SET_PREFIX}*`;
+const SCAN_COUNT = 100;
+// Default cadence for the cluster-wide dead-pod sweep. Tombstone TTL
+// (ttlSec*2 = 120s by default) is the conservative upper bound; the
+// sweep is meant to shrink that window down to ~one tick after
+// FailureDetector marks a peer DEAD (~6s). 30s keeps the SREM
+// volume cheap on a million-arn deployment while still being well
+// inside the gateway's tolerance for mid-call fan-out drift.
+const DEFAULT_SWEEP_INTERVAL_MS = 30 * 1000;
 
 class RoomMembership {
   /**
@@ -59,12 +68,21 @@ class RoomMembership {
    *                                gets EX = ttlSec*2 so a single missed
    *                                refresh doesn't evict the pod.
    * @param {object} [opts.log]    Pino-style child logger.
+   * @param {object} [opts.coordination] Cluster coordination façade exposing
+   *                                `getMembers()` for the dead-pod sweep.
+   *                                Optional — the sweep is a no-op without it.
+   * @param {number} [opts.sweepIntervalMs] Cluster-sweep cadence. Defaults
+   *                                to 30s.
    */
-  constructor({ redis, nodeId, ttlSec = 60, log } = {}) {
+  constructor({ redis, nodeId, ttlSec = 60, log, coordination, sweepIntervalMs } = {}) {
     this.redis = redis || null;
     this.nodeId = nodeId || null;
     this.ttlSec = Number.isFinite(ttlSec) && ttlSec > 0 ? ttlSec : 60;
     this.log = log || defaultLog;
+    this.coordination = coordination || null;
+    this.sweepIntervalMs = Number.isFinite(sweepIntervalMs) && sweepIntervalMs > 0
+      ? sweepIntervalMs
+      : DEFAULT_SWEEP_INTERVAL_MS;
     this._closed = false;
     // Track arns this pod has self-marked so the periodic sweep can
     // refresh tombstones for long-lived WHEP sessions. Without this,
@@ -73,6 +91,7 @@ class RoomMembership {
     // the mesh layer stops fan-out to this pod mid-call.
     this._selfMarks = new Set();
     this._refreshTimer = null;
+    this._sweepTimer = null;
   }
 
   /**
@@ -106,6 +125,180 @@ class RoomMembership {
       if (!this._selfMarks.has(arn)) continue;
       await this.markPodHasViewerForArn(arn, this.nodeId, { _internal: true });
     }
+  }
+
+  /**
+   * Begin the cluster-wide dead-pod sweep. This MUST only be started on
+   * the leader pod (via SingletonManager) so we don't have N pods
+   * SCANning the same key space.
+   *
+   * Idempotent — safe to call repeatedly.
+   *
+   * @returns {void}
+   */
+  startClusterSweep() {
+    if (this._sweepTimer || this._closed) return;
+    const intervalMs = Math.max(1000, this.sweepIntervalMs);
+    this._sweepTimer = setInterval(() => {
+      this._runClusterSweep().catch((err) => {
+        this.log.warn({ err: err && err.message }, 'cluster sweep tick threw');
+      });
+    }, intervalMs);
+    if (typeof this._sweepTimer.unref === 'function') {
+      this._sweepTimer.unref();
+    }
+    this.log.info({ intervalMs }, 'cluster sweep started');
+  }
+
+  /**
+   * Stop the cluster-wide dead-pod sweep. Idempotent.
+   *
+   * @returns {void}
+   */
+  stopClusterSweep() {
+    if (this._sweepTimer) {
+      clearInterval(this._sweepTimer);
+      this._sweepTimer = null;
+      this.log.info('cluster sweep stopped');
+    }
+  }
+
+  /**
+   * Cluster-wide dead-pod sweep. Runs on the leader pod only.
+   *
+   *   1. Snapshot the ALIVE pod IDs via `coordination.getMembers()`.
+   *   2. SCAN `lvs:room-viewers:*` (cursor-paged, COUNT=100) for every
+   *      per-arn viewer SET in the cluster.
+   *   3. For each SET, `sMembers` and compute the set of pod IDs that
+   *      aren't in the ALIVE snapshot — those are evicted via SREM.
+   *
+   * Redis-unavailable, coordination-missing, or alive-snapshot-empty
+   * are all no-ops (we never SREM with an empty ALIVE set — that would
+   * wipe every viewer entry during a transient gossip blip).
+   *
+   * Returns the per-tick stats delta for diagnostics + tests.
+   *   { scanned, evicted, errors, completed }
+   */
+  async _runClusterSweep() {
+    const delta = { scanned: 0, evicted: 0, errors: 0, completed: false };
+    if (!this._ready()) return delta;
+    if (!this.coordination || typeof this.coordination.getMembers !== 'function') {
+      return delta;
+    }
+
+    let members;
+    try {
+      members = await this.coordination.getMembers();
+    } catch (err) {
+      this.log.warn({ err: err && err.message }, 'cluster sweep: getMembers failed');
+      delta.errors += 1;
+      return delta;
+    }
+    if (!Array.isArray(members) || members.length === 0) {
+      // Empty member list means gossip is uninitialized or fully
+      // partitioned. Either way, treating "everyone is dead" would be
+      // wrong — bail out, the next tick will retry.
+      return delta;
+    }
+    const aliveIds = new Set();
+    for (const m of members) {
+      if (m && typeof m.id === 'string' && m.id) aliveIds.add(m.id);
+    }
+    if (aliveIds.size === 0) return delta;
+
+    const client = this.redis.client;
+    let cursor = '0';
+    do {
+      let reply;
+      try {
+        reply = await this._scan(client, cursor);
+      } catch (err) {
+        this.log.warn({ err: err && err.message, cursor }, 'cluster sweep: SCAN failed');
+        delta.errors += 1;
+        return delta;
+      }
+      cursor = reply.cursor;
+      const keys = reply.keys || [];
+      for (const setKey of keys) {
+        delta.scanned += 1;
+        const arn = setKey.startsWith(KEY_SET_PREFIX)
+          ? setKey.slice(KEY_SET_PREFIX.length)
+          : null;
+        if (!arn) continue;
+        let podIds;
+        try {
+          podIds = await client.sMembers(setKey);
+        } catch (err) {
+          this.log.warn({ err: err && err.message, setKey }, 'cluster sweep: sMembers failed');
+          delta.errors += 1;
+          continue;
+        }
+        if (!podIds || podIds.length === 0) continue;
+
+        const stale = [];
+        for (const pod of podIds) {
+          if (!aliveIds.has(pod)) stale.push(pod);
+        }
+        if (stale.length === 0) continue;
+
+        for (const pod of stale) {
+          try {
+            await client.sRem(setKey, pod);
+            // Also clear the tombstone so a slow-to-die pod whose
+            // tombstone hasn't expired yet doesn't get re-added by a
+            // stale getViewerPodsForArn read between sweeps.
+            try { await client.del(this._tombKey(arn, pod)); } catch (_) { /* */ }
+            delta.evicted += 1;
+            this._incEvictedMetric();
+            this.log.info({ arn, podId: pod, reason: 'dead-pod-sweep' }, 'evicted dead pod from viewer SET');
+          } catch (err) {
+            this.log.warn({ err: err && err.message, arn, pod }, 'cluster sweep: sRem failed');
+            delta.errors += 1;
+          }
+        }
+      }
+    } while (cursor !== '0' && !this._closed);
+
+    delta.completed = cursor === '0';
+    return delta;
+  }
+
+  /**
+   * SCAN one cursor page. Supports node-redis v5
+   * (`scan(cursor, { MATCH, COUNT })` → `{ cursor, keys }`) and the
+   * ioredis-style positional-arg fallback used in other sweepers in
+   * this repo (recording-gc, webhookDispatcher).
+   */
+  async _scan(client, cursor) {
+    if (typeof client.scan !== 'function') {
+      throw new Error('redis client missing SCAN support');
+    }
+    let reply;
+    try {
+      reply = await client.scan(cursor, { MATCH: SCAN_PATTERN, COUNT: SCAN_COUNT });
+    } catch (err) {
+      try {
+        reply = await client.scan(cursor, 'MATCH', SCAN_PATTERN, 'COUNT', SCAN_COUNT);
+      } catch (_) {
+        throw err;
+      }
+    }
+    if (Array.isArray(reply)) {
+      return { cursor: String(reply[0]), keys: reply[1] || [] };
+    }
+    return { cursor: String(reply.cursor), keys: reply.keys || [] };
+  }
+
+  // Defensive metric increment — observability module may not be loaded
+  // (e.g. in unit tests using the fake redis). Swallow load/lookup
+  // failures so the sweep never crashes on metric wiring.
+  _incEvictedMetric() {
+    try {
+      const cm = require('../observability/cluster-metrics');
+      if (cm && typeof cm.incRoomMembershipDeadPodEvicted === 'function') {
+        cm.incRoomMembershipDeadPodEvicted(this.nodeId);
+      }
+    } catch (_) { /* */ }
   }
 
   _ready() {
@@ -237,8 +430,15 @@ class RoomMembership {
       clearInterval(this._refreshTimer);
       this._refreshTimer = null;
     }
+    if (this._sweepTimer) {
+      clearInterval(this._sweepTimer);
+      this._sweepTimer = null;
+    }
     this._selfMarks.clear();
   }
 }
 
 module.exports = RoomMembership;
+module.exports.SCAN_PATTERN = SCAN_PATTERN;
+module.exports.SCAN_COUNT = SCAN_COUNT;
+module.exports.DEFAULT_SWEEP_INTERVAL_MS = DEFAULT_SWEEP_INTERVAL_MS;

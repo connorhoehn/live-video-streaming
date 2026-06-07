@@ -318,6 +318,19 @@ channelForwardProxiedTotal.labels('whip', 'error').inc(0);
 channelForwardProxiedTotal.labels('whep', 'success').inc(0);
 channelForwardProxiedTotal.labels('whep', 'error').inc(0);
 
+// RoomMembership cluster-aware SREM sweep. Increments every time the
+// singleton-leader sweep evicts a podId that's no longer in the dcore
+// ALIVE set from a `lvs:room-viewers:<arn>` SET. Behind the
+// RM_DEAD_POD_SWEEP_ENABLED flag — counter stays flat at zero until
+// the flag flips ON. Operators alert on the *absence* of increments
+// during a known pod-loss event as a sign the sweep loop is wedged.
+const roomMembershipDeadPodEvictedTotal = new Counter({
+  name: 'sfu_room_membership_dead_pod_evicted_total',
+  help: 'RoomMembership SREMs of dead-pod entries from viewer SETs (sweep-driven)',
+  labelNames: ['node_id'],
+  registers: [register]
+});
+
 module.exports = {
   // Metric objects (exposed for tests and advanced wiring; prefer setters below).
   clusterSize,
@@ -339,6 +352,7 @@ module.exports = {
   recordingSilentEmptyTotal,
   recordingDeadProducerTotal,
   channelForwardProxiedTotal,
+  roomMembershipDeadPodEvictedTotal,
   admissionGateUtilization,
   activeSessions,
   mediasoupWorkerCpuSecondsTotal,
@@ -375,6 +389,11 @@ module.exports = {
   // semantics (success = proxy hop worked end-to-end; error = transport
   // failure, 5xx upstream, timeout, or no known owner).
   incChannelForwardProxied: (kind, status) => channelForwardProxiedTotal.labels(kind, status).inc(),
+  // RoomMembership cluster sweep evicted a dead pod from a viewer SET.
+  // Operators should see this count climb during a rolling deploy
+  // (briefly, until gossip converges) and during pod-loss incidents.
+  incRoomMembershipDeadPodEvicted: (nodeId) =>
+    roomMembershipDeadPodEvictedTotal.labels(nodeId || 'unknown').inc(),
   setActiveSessions: (n) => activeSessions.set(n),
   // Pass the per-interval delta (seconds of CPU consumed since last sample).
   // Counter is monotonic; gauge is instantaneous fraction-of-one-core.
