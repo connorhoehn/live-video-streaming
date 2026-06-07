@@ -40,6 +40,7 @@ const UNIT_TESTS = [
   'api/admin/cleanup.test.js',
   'api/admin/channels.test.js',
   'api/admin/diagnose.test.js',
+  'api/admin/keys.test.js',
   'api/admin/quotas.test.js',
   'account-limits.test.js',
   'api/channels/producers.test.js',

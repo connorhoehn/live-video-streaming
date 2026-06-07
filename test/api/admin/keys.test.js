@@ -1,0 +1,313 @@
+'use strict';
+/**
+ * Unit tests for src/api/admin/keys.js — the admin-gated RS256 keypair
+ * rotation endpoint operators hit instead of dropping a private-*.pem
+ * into /etc/jwt-keys.
+ *
+ *   POST /api/admin/keys/rotate
+ *
+ * Validates: adminAuth wiring (missing/wrong bearer, server misconfig
+ * posture), happy-path response shape, KEY_GRACE_PERIOD env coercion
+ * (default 3600, custom positive integer, NaN-fallback, 0-fallback),
+ * rotateKey() throw → 500 with error body, deprecatedKid=null pass-
+ * through, and the kids array reflecting allPublicKeys() output order.
+ *
+ * Mocks src/auth/keys so the endpoint's destructured (rotateKey,
+ * allPublicKeys) bindings are replaced per-test via require.cache
+ * injection, then re-requires src/api/admin/keys against the stub.
+ */
+
+const assert = require('assert');
+const express = require('express');
+const http = require('http');
+
+const KEYS_MODULE_PATH = require.resolve('../../../src/auth/keys');
+const ADMIN_KEYS_MODULE_PATH = require.resolve('../../../src/api/admin/keys');
+
+// ── Module mocking ────────────────────────────────────────────────────────────
+
+function loadAdminKeysWith({ rotateKey, allPublicKeys }) {
+  require.cache[KEYS_MODULE_PATH] = {
+    id: KEYS_MODULE_PATH,
+    filename: KEYS_MODULE_PATH,
+    loaded: true,
+    children: [],
+    paths: [],
+    exports: { rotateKey, allPublicKeys },
+  };
+  delete require.cache[ADMIN_KEYS_MODULE_PATH];
+  return require('../../../src/api/admin/keys');
+}
+
+function restoreModuleCache() {
+  delete require.cache[KEYS_MODULE_PATH];
+  delete require.cache[ADMIN_KEYS_MODULE_PATH];
+}
+
+// ── HTTP harness ──────────────────────────────────────────────────────────────
+
+function makeApp(adminKeysFactory) {
+  const app = express();
+  app.use(express.json());
+  app.use('/api/admin/keys', adminKeysFactory());
+  return app;
+}
+
+function req(app, { method, path, token, body = null }) {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer(app);
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      const headers = { 'content-type': 'application/json' };
+      if (token) headers.authorization = `Bearer ${token}`;
+      const payload = body ? JSON.stringify(body) : null;
+      headers['content-length'] = payload ? Buffer.byteLength(payload) : 0;
+      const r = http.request({ hostname: '127.0.0.1', port, path, method, headers }, (res) => {
+        let data = '';
+        res.on('data', c => { data += c; });
+        res.on('end', () => {
+          server.close();
+          let parsed = null;
+          try { parsed = data ? JSON.parse(data) : null; } catch { parsed = data; }
+          resolve({ status: res.statusCode, body: parsed });
+        });
+      });
+      r.on('error', reject);
+      if (payload) r.write(payload);
+      r.end();
+    });
+  });
+}
+
+// ── Stub helpers ─────────────────────────────────────────────────────────────
+
+function happyStubs({ activeKid = 'kid-new', deprecatedKid = 'kid-old', kids = ['kid-new', 'kid-old'], onRotate } = {}) {
+  return {
+    rotateKey: () => {
+      if (typeof onRotate === 'function') onRotate();
+      return { activeKid, deprecatedKid };
+    },
+    allPublicKeys: () => kids.map((kid) => ({ kid, publicKey: `pub-${kid}` })),
+  };
+}
+
+// ── Test runner ──────────────────────────────────────────────────────────────
+
+let passed = 0; let failed = 0;
+async function t(name, fn) {
+  try { await fn(); console.log(`  ok - ${name}`); passed++; }
+  catch (err) {
+    console.error(`  FAIL - ${name}: ${err.message}`);
+    if (err.stack) console.error(err.stack.split('\n').slice(1, 4).join('\n'));
+    failed++;
+  }
+}
+
+async function main() {
+  console.log('admin/keys.js — RS256 keypair rotation endpoint');
+
+  const TOKEN = 'test-admin-secret-keys-rotate';
+  const originalAdminToken = process.env.ADMIN_TOKEN;
+  const originalGracePeriod = process.env.KEY_GRACE_PERIOD;
+  process.env.ADMIN_TOKEN = TOKEN;
+  delete process.env.KEY_GRACE_PERIOD;
+
+  try {
+    // ── Auth posture ─────────────────────────────────────────────────────────
+
+    await t('POST /rotate with no Authorization header → 401', async () => {
+      const factory = loadAdminKeysWith(happyStubs());
+      const res = await req(makeApp(factory), { method: 'POST', path: '/api/admin/keys/rotate', body: {} });
+      assert.strictEqual(res.status, 401);
+      assert.match(res.body.error, /admin token required/);
+      restoreModuleCache();
+    });
+
+    await t('POST /rotate with wrong bearer → 401', async () => {
+      const factory = loadAdminKeysWith(happyStubs());
+      const res = await req(makeApp(factory), {
+        method: 'POST', path: '/api/admin/keys/rotate', token: 'wrong-token', body: {},
+      });
+      assert.strictEqual(res.status, 401);
+      restoreModuleCache();
+    });
+
+    await t('ADMIN_TOKEN unset → 500 server-misconfigured (strict posture)', async () => {
+      delete process.env.ADMIN_TOKEN;
+      const factory = loadAdminKeysWith(happyStubs());
+      const res = await req(makeApp(factory), {
+        method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
+      });
+      assert.strictEqual(res.status, 500);
+      assert.match(res.body.error, /ADMIN_TOKEN unset/);
+      process.env.ADMIN_TOKEN = TOKEN;
+      restoreModuleCache();
+    });
+
+    // ── Happy-path response shape ────────────────────────────────────────────
+
+    await t('valid token + KEY_GRACE_PERIOD unset → 200 with default 3600s grace', async () => {
+      let rotateCalled = 0;
+      const factory = loadAdminKeysWith(happyStubs({
+        activeKid: 'aaaaaaaaaaaaaaaa', deprecatedKid: 'bbbbbbbbbbbbbbbb',
+        kids: ['aaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbb'],
+        onRotate: () => { rotateCalled++; },
+      }));
+      const res = await req(makeApp(factory), {
+        method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
+      });
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(rotateCalled, 1, 'rotateKey() should be invoked exactly once');
+      assert.strictEqual(res.body.activeKid, 'aaaaaaaaaaaaaaaa');
+      assert.strictEqual(res.body.deprecatedKid, 'bbbbbbbbbbbbbbbb');
+      assert.strictEqual(res.body.gracePeriodSeconds, 3600, 'default grace must be 3600s');
+      assert.deepStrictEqual(res.body.kids, ['aaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbb']);
+      restoreModuleCache();
+    });
+
+    await t('response body only contains kid (not publicKey) from allPublicKeys()', async () => {
+      const factory = loadAdminKeysWith(happyStubs({
+        kids: ['k1', 'k2', 'k3'],
+      }));
+      const res = await req(makeApp(factory), {
+        method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
+      });
+      assert.strictEqual(res.status, 200);
+      assert.deepStrictEqual(res.body.kids, ['k1', 'k2', 'k3'],
+        'kids must be flat string array — publicKey field stripped by .map(k => k.kid)');
+      restoreModuleCache();
+    });
+
+    // ── KEY_GRACE_PERIOD env coercion ────────────────────────────────────────
+
+    await t('KEY_GRACE_PERIOD=7200 → 200 with gracePeriodSeconds 7200', async () => {
+      process.env.KEY_GRACE_PERIOD = '7200';
+      const factory = loadAdminKeysWith(happyStubs());
+      const res = await req(makeApp(factory), {
+        method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
+      });
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.body.gracePeriodSeconds, 7200);
+      delete process.env.KEY_GRACE_PERIOD;
+      restoreModuleCache();
+    });
+
+    await t('KEY_GRACE_PERIOD="not-a-number" → falls back to 3600 (parseInt NaN || 3600)', async () => {
+      process.env.KEY_GRACE_PERIOD = 'not-a-number';
+      const factory = loadAdminKeysWith(happyStubs());
+      const res = await req(makeApp(factory), {
+        method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
+      });
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.body.gracePeriodSeconds, 3600);
+      delete process.env.KEY_GRACE_PERIOD;
+      restoreModuleCache();
+    });
+
+    await t('KEY_GRACE_PERIOD="0" → falls back to 3600 (0 is falsy under || coercion)', async () => {
+      process.env.KEY_GRACE_PERIOD = '0';
+      const factory = loadAdminKeysWith(happyStubs());
+      const res = await req(makeApp(factory), {
+        method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
+      });
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.body.gracePeriodSeconds, 3600);
+      delete process.env.KEY_GRACE_PERIOD;
+      restoreModuleCache();
+    });
+
+    await t('KEY_GRACE_PERIOD="60.9" → parseInt yields 60 (decimal truncated)', async () => {
+      process.env.KEY_GRACE_PERIOD = '60.9';
+      const factory = loadAdminKeysWith(happyStubs());
+      const res = await req(makeApp(factory), {
+        method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
+      });
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.body.gracePeriodSeconds, 60);
+      delete process.env.KEY_GRACE_PERIOD;
+      restoreModuleCache();
+    });
+
+    // ── rotateKey error paths ────────────────────────────────────────────────
+
+    await t('rotateKey() throws → 500 with error body', async () => {
+      const factory = loadAdminKeysWith({
+        rotateKey: () => { throw new Error('keypair-generation-failed'); },
+        allPublicKeys: () => [],
+      });
+      const res = await req(makeApp(factory), {
+        method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
+      });
+      assert.strictEqual(res.status, 500);
+      assert.strictEqual(res.body.error, 'keypair-generation-failed');
+      restoreModuleCache();
+    });
+
+    await t('rotateKey() throws → catch swallows before allPublicKeys() is touched', async () => {
+      let allPubKeysCalled = 0;
+      const factory = loadAdminKeysWith({
+        rotateKey: () => { throw new Error('boom'); },
+        allPublicKeys: () => { allPubKeysCalled++; return []; },
+      });
+      const res = await req(makeApp(factory), {
+        method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
+      });
+      assert.strictEqual(res.status, 500);
+      assert.strictEqual(allPubKeysCalled, 0,
+        'allPublicKeys() must NOT be called when rotateKey() throws — guard against double work in the failure path');
+      restoreModuleCache();
+    });
+
+    // ── Edge cases on the rotateKey return shape ─────────────────────────────
+
+    await t('deprecatedKid=null (no prior key, first rotation) → 200 with null pass-through', async () => {
+      const factory = loadAdminKeysWith(happyStubs({
+        activeKid: 'kid-first', deprecatedKid: null, kids: ['kid-first'],
+      }));
+      const res = await req(makeApp(factory), {
+        method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
+      });
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.body.activeKid, 'kid-first');
+      assert.strictEqual(res.body.deprecatedKid, null);
+      assert.deepStrictEqual(res.body.kids, ['kid-first']);
+      restoreModuleCache();
+    });
+
+    await t('allPublicKeys() empty → 200 with kids: []', async () => {
+      const factory = loadAdminKeysWith({
+        rotateKey: () => ({ activeKid: 'kx', deprecatedKid: null }),
+        allPublicKeys: () => [],
+      });
+      const res = await req(makeApp(factory), {
+        method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
+      });
+      assert.strictEqual(res.status, 200);
+      assert.deepStrictEqual(res.body.kids, []);
+      restoreModuleCache();
+    });
+
+    await t('GET /rotate is not registered → 404', async () => {
+      const factory = loadAdminKeysWith(happyStubs());
+      const res = await req(makeApp(factory), {
+        method: 'GET', path: '/api/admin/keys/rotate', token: TOKEN,
+      });
+      // adminAuth runs first (200 token check passes), then express's router
+      // has no GET handler → falls through to default 404.
+      assert.strictEqual(res.status, 404);
+      restoreModuleCache();
+    });
+
+  } finally {
+    if (originalAdminToken === undefined) delete process.env.ADMIN_TOKEN;
+    else process.env.ADMIN_TOKEN = originalAdminToken;
+    if (originalGracePeriod === undefined) delete process.env.KEY_GRACE_PERIOD;
+    else process.env.KEY_GRACE_PERIOD = originalGracePeriod;
+    restoreModuleCache();
+  }
+
+  console.log(`\nadmin/keys.js: ${passed} passed, ${failed} failed`);
+  if (failed > 0) process.exit(1);
+}
+
+main().catch((err) => { console.error(err); process.exit(1); });
