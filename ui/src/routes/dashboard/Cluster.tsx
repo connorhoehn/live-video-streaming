@@ -6,6 +6,7 @@ import { api, type ClusterSnapshot, type ClusterSnapshotMember, type DebugState 
 import { usePolling } from '../../hooks/usePolling';
 import { useClusterEvents } from '../../hooks/useClusterEvents';
 import { ClusterEventLog } from '../../components/ClusterEventLog';
+import { IntegrationHealth } from './IntegrationHealth';
 
 const STATUS_TONE: Record<string, string> = {
   ALIVE: '#1f8a4c',
@@ -115,6 +116,8 @@ export function Cluster() {
         <Tile label="Duplicate claims" value={snapshot?.duplicateClaimTotal ?? 0} />
         <Tile label="Locks held" value={snapshot?.lockHeldLocally ?? 0} />
       </div>
+
+      <IntegrationHealth health={snapshot?.integrationHealth ?? null} />
 
       {/* Two-column layout: Nodes + Pipe Topology */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">

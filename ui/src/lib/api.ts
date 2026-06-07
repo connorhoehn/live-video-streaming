@@ -246,12 +246,19 @@ export interface ClusterSnapshotMember {
   nodeId: string;
   status: 'ALIVE' | 'SUSPECT' | 'DEAD' | string;
 }
+export interface IntegrationHealth {
+  whipSuccessRate: number;
+  fanoutSkewMax: number;
+  recordingFinalizeP95Sec: number;
+  admissionGateUtilization: number;
+}
 export interface ClusterSnapshot {
   members: ClusterSnapshotMember[];
   ownedLocally: number;
   orphanedTotal: number;
   duplicateClaimTotal: number;
   lockHeldLocally: number;
+  integrationHealth?: IntegrationHealth;
   source: 'kernel' | 'redis' | 'none';
   ts: string;
 }
