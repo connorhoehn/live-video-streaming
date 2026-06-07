@@ -42,6 +42,7 @@ const RecordingManager = require('./recording/RecordingManager');
 const RecordingUploadRetry = require('./recording/recording-upload-retry');
 const RecordingRepair = require('./recording/RecordingRepair');
 const MeshPipeManager = require('./mesh/MeshPipeManager');
+const RoomMembership = require('./cluster/RoomMembership');
 const ViewerTracker = require('./services/ViewerTracker');
 const ThumbnailManager = require('./thumbnails/ThumbnailManager');
 const TapManager = require('./taps/TapManager');
@@ -561,6 +562,15 @@ class Application {
     this.dependencies.viewerTracker = new ViewerTracker({
       redis: this.dependencies.channelRedis,
       transportManager: this.dependencies.transportManager,
+    });
+
+    // RoomMembership — per-channel "which pods hold >=1 WHEP viewer"
+    // registry. MeshPipeManager queries this to skip fan-out to pods
+    // with zero subscribers for the producer's arn. Marked by the WHEP
+    // handler on session open, unmarked on session teardown.
+    this.dependencies.roomMembership = new RoomMembership({
+      redis: this.dependencies.channelRedis,
+      nodeId: this.config.nodeId,
     });
 
     // AccountLimitsService — per-tenant quota overrides stored in
@@ -1420,6 +1430,11 @@ class Application {
     // Stop distributed-core cluster (graceful leave)
     if (this.dependencies.clusterAdapter) {
       await this.dependencies.clusterAdapter.shutdown();
+    }
+
+    // Stop RoomMembership before tearing down the redis wrapper it shares.
+    if (this.dependencies.roomMembership && this.dependencies.roomMembership.close) {
+      try { await this.dependencies.roomMembership.close(); } catch (_) {}
     }
 
     // Disconnect channel metadata Redis
