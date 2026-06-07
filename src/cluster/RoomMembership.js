@@ -66,6 +66,46 @@ class RoomMembership {
     this.ttlSec = Number.isFinite(ttlSec) && ttlSec > 0 ? ttlSec : 60;
     this.log = log || defaultLog;
     this._closed = false;
+    // Track arns this pod has self-marked so the periodic sweep can
+    // refresh tombstones for long-lived WHEP sessions. Without this,
+    // a session that outlives ttlSec*2 (the tombstone EX) gets lazy-
+    // GC'd from the viewer SET while the viewer is still live, and
+    // the mesh layer stops fan-out to this pod mid-call.
+    this._selfMarks = new Set();
+    this._refreshTimer = null;
+  }
+
+  /**
+   * Begin periodic self-mark refresh. The sweep iterates this pod's
+   * tracked self-marks every `ttlSec` ms and re-issues mark to refresh
+   * the tombstone TTL — keeping long-running WHEP sessions visible to
+   * the mesh layer past the initial 2× ttlSec window.
+   *
+   * Idempotent: calling start() twice is a no-op.
+   */
+  start() {
+    if (this._refreshTimer || this._closed) return;
+    const intervalMs = Math.max(1000, this.ttlSec * 1000);
+    this._refreshTimer = setInterval(() => {
+      this._refreshSelfMarks().catch(() => { /* swallowed at call site */ });
+    }, intervalMs);
+    if (typeof this._refreshTimer.unref === 'function') {
+      this._refreshTimer.unref();
+    }
+  }
+
+  async _refreshSelfMarks() {
+    if (!this._ready() || !this.nodeId) return;
+    // Snapshot to a list so we don't iterate a Set that may mutate via
+    // unmark calls during the await chain. Stale entries (removed after
+    // snapshot) refresh a tombstone for a doomed entry — harmless, the
+    // next teardown unmark or natural TTL expiry resolves it.
+    const arns = Array.from(this._selfMarks);
+    for (const arn of arns) {
+      // Don't re-add to _selfMarks if it was unmarked since snapshot.
+      if (!this._selfMarks.has(arn)) continue;
+      await this.markPodHasViewerForArn(arn, this.nodeId, { _internal: true });
+    }
   }
 
   _ready() {
@@ -93,8 +133,9 @@ class RoomMembership {
    * @param {string} podId
    * @returns {Promise<void>}
    */
-  async markPodHasViewerForArn(arn, podId) {
+  async markPodHasViewerForArn(arn, podId, _opts) {
     if (!arn || !podId) return;
+    if (podId === this.nodeId) this._selfMarks.add(arn);
     if (!this._ready()) return;
     try {
       const client = this.redis.client;
@@ -117,6 +158,7 @@ class RoomMembership {
    */
   async unmarkPodHasViewerForArn(arn, podId) {
     if (!arn || !podId) return;
+    if (podId === this.nodeId) this._selfMarks.delete(arn);
     if (!this._ready()) return;
     try {
       const client = this.redis.client;
@@ -191,6 +233,11 @@ class RoomMembership {
    */
   async close() {
     this._closed = true;
+    if (this._refreshTimer) {
+      clearInterval(this._refreshTimer);
+      this._refreshTimer = null;
+    }
+    this._selfMarks.clear();
   }
 }
 

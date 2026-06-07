@@ -572,6 +572,10 @@ class Application {
       redis: this.dependencies.channelRedis,
       nodeId: this.config.nodeId,
     });
+    // Start the periodic self-mark refresh so long-running WHEP
+    // sessions don't get lazy-GC'd from the viewer SET past the
+    // initial 2× ttlSec tombstone window.
+    this.dependencies.roomMembership.start();
 
     // AccountLimitsService — per-tenant quota overrides stored in
     // Redis hashes at `quota:account:<id>`. Read/written via /api/admin/quotas
