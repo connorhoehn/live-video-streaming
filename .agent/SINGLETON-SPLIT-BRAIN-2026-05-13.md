@@ -1,5 +1,24 @@
 # Singleton Leader Election — Split-Brain in CRDT Mode (2026-05-13)
 
+> **HISTORICAL — closed. The fix landed via a different path than the
+> recommendation below.** SingletonManager now elects via dcore
+> `LeasedKVLock` over a Redis-backed `LeaseStore` — see
+> `src/cluster/singletons.js` (constructor comment cites this doc).
+> The same primitive backs `ChannelRouter` per-channel claims, so
+> singleton election and channel ownership share one consistency
+> oracle (Redis-via-LeasedKVLock). Path B (Redis SETNX backstop) was
+> NOT adopted; the LeasedKVLock primitive is strictly better — TTL +
+> heartbeat + onLeaseLost are built in, no Redlock-lite handcrafting.
+> `dcore_election_leader{group}=1` should now hold on exactly one
+> pod per group. RECORDING_GC_ENABLED now defaults true, so this
+> election is load-bearing. The original analysis below is preserved
+> as the root-cause record; do not re-propose Path A/B/C — the
+> migration shipped.
+
+---
+
+## Original 2026-05-13 analysis (preserved)
+
 Surfaced live during the 2026-05-13 Block 9 verification on the 3-pod
 colima cluster. After fixing the metric-wiring bugs in commits
 `440e48f` + `0e8cd52`, the `dcore_election_leader{group}` gauge

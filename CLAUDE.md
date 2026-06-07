@@ -50,21 +50,36 @@ a hub task with explicit operator sign-off.
 
 ## Subsystem state — post-parity reality
 
-Phase F/G primitives that exist in tree (some only partially
-exercised — see hub for sharpening tasks):
+Phase F/G primitives that exist in tree:
 
-- `src/taps/TapManager.js` — Tap subsystem present; Redis persistence
-  + HTTP API not yet wired (ROADMAP F3).
+- `src/taps/TapManager.js` — Tap subsystem with Redis persistence +
+  HTTP API shipped (ROADMAP F3). Production Whisper/Deepgram sinks
+  are H6 (hub#1184), separate scope.
 - `src/dvr/DvrPlaylist.js` — DVR playlist primitive.
 - `src/thumbnails/ThumbnailManager.js` — Thumbnail subsystem.
-- `ui/src/` — Admin UI (Cluster dashboard tab shipped, see
-  constitution item #10).
+- `ui/src/` — Admin UI (Cluster dashboard tab + Integration-health
+  panel shipped at commit `0fec34b`).
 - Recording subsystem: `GET /:arn/recording` polling endpoint
-  shipped (commit 9128778). WS-push variant is a known followup so
-  gateway can drop its poll loop.
-- Singleton workers (`RecordingGc`, `ChannelReaper`): leader-elected
-  via `SingletonManager`. SINGLETON-SPLIT-BRAIN-2026-05-13.md flags
-  these as migration candidates to dcore `LeasedKVLock`.
+  shipped (commit 9128778). **WS-push contract is also shipped on
+  the LVS side** — `recording.state.changed` and `recording.*`
+  lifecycle frames already reach stage-WS subscribers via
+  `streamEventsHub` (covered by `test/recording-state-push.test.js`).
+  Gateway HangoutOverlay just hasn't migrated off the poll yet.
+- Mesh-pipe RPC: Phase F shipped + flipped 2026-06-01.
+  `USE_DCORE_PEER_MESSAGING` flag deleted; legacy HTTP fan-out
+  routes (`/api/mesh/pipe/{handshake,produce,reset}`) removed.
+  `peerMessaging` + `peerDispatcher` are required deps of
+  `MeshPipeManager`. No flag to flip.
+- Singleton workers (`RecordingGc`, `ChannelReaper`,
+  `metrics-aggregator`, `room-membership-sweeper`): leader-elected
+  via dcore `LeasedKVLock` over `RedisLeaseStore` (see
+  `src/cluster/singletons.js`). The 2026-05-13 split-brain
+  recommended a Redis SETNX backstop (Path B); the actual fix
+  landed via LeasedKVLock instead — strictly better. The doc at
+  `.agent/SINGLETON-SPLIT-BRAIN-2026-05-13.md` is historical.
+- `RECORDING_GC_ENABLED` defaults `true` (see `src/config/flags.js`).
+  Recording-gc is now load-bearing — correctness depends on the
+  LeasedKVLock election holding.
 
 The hub is the source of truth for which of these have open
 sharpening / followup tasks — do not hardcode IDs here, they rot.
