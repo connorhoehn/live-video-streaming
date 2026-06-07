@@ -42,6 +42,12 @@ class SingletonManager {
    * @param {object} [deps.recordingGc]  Worker with start/stop methods.
    * @param {object} [deps.channelReaper] Worker with start/stop methods.
    * @param {object} [deps.cloudWatchExporter] Worker with start/stop methods.
+   * @param {object} [deps.roomMembershipSweeper] Worker with start/stop
+   *                                     methods (typically an adapter
+   *                                     calling RoomMembership.start/stop
+   *                                     ClusterSweep). Behind the
+   *                                     RM_DEAD_POD_SWEEP_ENABLED flag —
+   *                                     wired only when the flag is ON.
    * @param {object} [deps.clusterAdapter]  Accepted for back-compat; unused
    *                                        by the LeasedKVLock path. Will go
    *                                        away once all callers migrate.
@@ -69,6 +75,12 @@ class SingletonManager {
       ['recording-gc', this.deps.recordingGc],
       ['channel-reaper', this.deps.channelReaper],
       ['metrics-aggregator', this.deps.cloudWatchExporter],
+      // Cluster-aware dead-pod SREM sweep for RoomMembership. Only the
+      // singleton leader runs the full-cluster SCAN — other pods are
+      // no-ops. Wired by app.js only when RM_DEAD_POD_SWEEP_ENABLED is
+      // ON; otherwise the dep stays undefined and this candidate is
+      // skipped below.
+      ['room-membership-sweeper', this.deps.roomMembershipSweeper],
     ];
 
     for (const [groupId, worker] of candidates) {

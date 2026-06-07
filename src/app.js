@@ -1089,6 +1089,32 @@ class Application {
     });
     this.dependencies.recordingGc = recordingGc;
     this.dependencies.channelReaper = channelReaper;
+
+    // Cluster-aware RoomMembership SREM sweep. Flag-gated and OFF by
+    // default — the existing tombstone TTL (ttlSec*2 = 120s) is the
+    // baseline eviction path. When ON, the singleton leader runs a
+    // 30s SCAN sweep over `lvs:room-viewers:*` and SREMs any podId
+    // not in the dcore ALIVE snapshot, shrinking the eviction window
+    // from ~120s to ~30s after FailureDetector marks the peer dead.
+    let roomMembershipSweeper = null;
+    if (flags.RM_DEAD_POD_SWEEP_ENABLED && this.dependencies.roomMembership) {
+      // Hand the coordination façade to the RoomMembership instance
+      // so the sweep can read the ALIVE pod snapshot. We do this here
+      // (vs. at construction time in initializeManagers) because the
+      // façade is built much later in initializeCluster.
+      this.dependencies.roomMembership.coordination = this.dependencies.coordination;
+      const rm = this.dependencies.roomMembership;
+      // Thin worker adapter — SingletonManager expects { start, stop }.
+      // The leader pod starts the sweep timer; followers don't even
+      // construct this object (it's wired into the SingletonManager
+      // dep bag here, but only the leader-elected start() will fire).
+      roomMembershipSweeper = {
+        start() { rm.startClusterSweep(); },
+        async stop() { rm.stopClusterSweep(); },
+      };
+    }
+    this.dependencies.roomMembershipSweeper = roomMembershipSweeper;
+
     this.dependencies.singletonManager = new SingletonManager({
       // LeasedKVLock-backed election (replaces the ClusterLeaderElection
       // path). `channelRedis` carries the connected node-redis client and
@@ -1100,6 +1126,7 @@ class Application {
       clusterAdapter,
       recordingGc,
       channelReaper,
+      roomMembershipSweeper,
     });
     await this.dependencies.singletonManager.start();
 
