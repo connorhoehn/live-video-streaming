@@ -176,6 +176,7 @@ const UNIT_TESTS = [
   'api/channels/transports-unit.test.js',
   'api/calls-unit.test.js',
   'managers/CallManager.test.js',
+  'websocket/callEvents.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
@@ -207,6 +208,7 @@ const NODE_TEST_FILES = [
   'api/channels/transports-unit.test.js',
   'api/calls-unit.test.js',
   'managers/CallManager.test.js',
+  'websocket/callEvents.test.js',
 ];
 
 async function runTest(file) {
