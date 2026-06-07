@@ -318,6 +318,62 @@ channelForwardProxiedTotal.labels('whip', 'error').inc(0);
 channelForwardProxiedTotal.labels('whep', 'success').inc(0);
 channelForwardProxiedTotal.labels('whep', 'error').inc(0);
 
+// Admission-gate 307 pickoff (D2 v1, hub#1366) -----------------------------
+//
+// `sfu_admission_gate_307_total{target_node, scope}` — counter of 307s
+//   emitted from the WHIP/WHEP saturation path. `scope` is 'whip' or
+//   'whep'; `target_node` is the redirect destination nodeId.
+//
+// `sfu_admission_gate_307_failed_total{reason}` — counter of saturated
+//   requests that COULD have 307'd but fell through to 503 (degraded
+//   path). `reason` ∈ {gossip_empty, no_eligible_peer, loop_detected,
+//   max_hops, no_router, secret_missing, flag_off}. Operators alert
+//   when the success/failure ratio inverts.
+//
+// `sfu_admission_gate_redirect_chain_length` — histogram of the
+//   `X-SFU-Pickoff-Hops` value at the point the redirect ROOT (the
+//   original saturated owner) admits the request, OR the depth at
+//   which the chain terminates in 503. Bucket [0,1,2,3] mirrors
+//   MAX_PICKOFF_HOPS=2 default; tail values indicate misconfig.
+const admissionGate307Total = new Counter({
+  name: 'sfu_admission_gate_307_total',
+  help: '307 pickoff redirects emitted by the AdmissionGate saturation path',
+  labelNames: ['target_node', 'scope'],
+  registers: [register]
+});
+
+const admissionGate307FailedTotal = new Counter({
+  name: 'sfu_admission_gate_307_failed_total',
+  help: 'Saturated admission-gate requests that fell through to 503 instead of 307',
+  labelNames: ['reason'],
+  registers: [register]
+});
+
+let Histogram;
+try { Histogram = promClient.Histogram; }
+catch (_) { Histogram = null; }
+let admissionGateRedirectChainLength;
+if (Histogram) {
+  admissionGateRedirectChainLength = new Histogram({
+    name: 'sfu_admission_gate_redirect_chain_length',
+    help: 'Pickoff chain length when a 307 hop sequence resolves (terminal hop count)',
+    buckets: [0, 1, 2, 3, 4, 5],
+    registers: [register]
+  });
+} else {
+  // Stub path — prom-client unavailable; metric becomes a no-op.
+  admissionGateRedirectChainLength = { observe: () => {} };
+}
+// Initialize the common failure-reason labels so they appear at 0 from
+// boot, matching the rest of cluster-metrics.js.
+admissionGate307FailedTotal.labels('gossip_empty').inc(0);
+admissionGate307FailedTotal.labels('no_eligible_peer').inc(0);
+admissionGate307FailedTotal.labels('loop_detected').inc(0);
+admissionGate307FailedTotal.labels('max_hops').inc(0);
+admissionGate307FailedTotal.labels('no_router').inc(0);
+admissionGate307FailedTotal.labels('secret_missing').inc(0);
+admissionGate307FailedTotal.labels('flag_off').inc(0);
+
 module.exports = {
   // Metric objects (exposed for tests and advanced wiring; prefer setters below).
   clusterSize,
@@ -339,6 +395,9 @@ module.exports = {
   recordingSilentEmptyTotal,
   recordingDeadProducerTotal,
   channelForwardProxiedTotal,
+  admissionGate307Total,
+  admissionGate307FailedTotal,
+  admissionGateRedirectChainLength,
   admissionGateUtilization,
   activeSessions,
   mediasoupWorkerCpuSecondsTotal,
@@ -358,6 +417,16 @@ module.exports = {
   setAdmissionGateCapacity: (n) => admissionGateCapacity.set(n),
   setAdmissionGateUtilization: (ratio) => admissionGateUtilization.set(ratio),
   incAdmissionGateRejected: () => admissionGateRejectedTotal.inc(),
+  // Admission-gate 307 pickoff (D2 v1, hub#1366).
+  // scope: 'whip' | 'whep'.
+  incAdmissionGate307: (targetNode, scope) =>
+    admissionGate307Total.labels(targetNode || 'unknown', scope || 'unknown').inc(),
+  // reason: 'gossip_empty' | 'no_eligible_peer' | 'loop_detected'
+  //       | 'max_hops' | 'no_router' | 'secret_missing' | 'flag_off'
+  incAdmissionGate307Failed: (reason) =>
+    admissionGate307FailedTotal.labels(reason || 'unknown').inc(),
+  observeAdmissionGateRedirectChainLength: (hops) =>
+    admissionGateRedirectChainLength.observe(Number(hops) || 0),
   // result: 'success' | 'fail' | 'dropped'
   incRecordingUploadRetry: (result) => recordingUploadRetryTotal.labels(result).inc(),
   // result: 'ok' | 'degraded' | 'truncated'

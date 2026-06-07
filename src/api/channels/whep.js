@@ -22,6 +22,7 @@ const {
   hashBody,
   DEFAULT_TTL_MS: IDEMPOTENCY_TTL_MS,
 } = require('../../middleware/idempotency');
+const pickoff = require('./pickoff');
 
 /**
  * Find a producer of `kind` for the channel, optionally restricted to a
@@ -203,6 +204,29 @@ module.exports = (deps) => {
       .type('application/json')
       .send(JSON.stringify({ error: 'pod draining', retryAfter: 5 }));
   }
+
+  // Admission-gate 307 pickoff (D2 v1, hub#1366) — picker-pod branch.
+  //
+  // If hops>0 we were 307'd here by a saturated owner. Proxy to the
+  // owner with a signed pickoff token so the owner's gate.acquire()
+  // is bypassed for this admission. Falls through to the regular WHEP
+  // flow when proxy setup fails — better than 500.
+  {
+    const arn = decodeURIComponent(req.params.arn);
+    const alreadyProxied = req.headers['x-sfu-proxied'] === '1';
+    const { hops } = pickoff.parsePickoffHeaders(req);
+    if (!alreadyProxied && hops > 0) {
+      try {
+        const ok = await pickoff.proxyWithPickoffToken({
+          scope: 'whep', arn, req, res, deps,
+        });
+        if (ok) return;
+        req.log.warn({ arn, hops }, 'WHEP pickoff proxy failed — falling through to local');
+      } catch (err) {
+        req.log.warn({ err: err && err.message }, 'WHEP pickoff proxy threw — falling through');
+      }
+    }
+  }
   // hub#1242 — idempotency check BEFORE the admission gate. WHEP retries
   // from a network blip between `res.send(answerSdp)` and FE
   // `setRemoteDescription()` arrive with the same `Idempotency-Key` and
@@ -250,9 +274,21 @@ module.exports = (deps) => {
   }
   let gateAcquired = false;
   if (deps.admissionGate) {
-    if (!deps.admissionGate.acquire()) {
+    const arnForGate = decodeURIComponent(req.params.arn);
+    // Pickoff token bypass (D2 v1, hub#1366) — see WHIP path comment.
+    const bypass = pickoff.hasValidPickoffBypass(req, arnForGate);
+    if (!bypass && !deps.admissionGate.acquire()) {
       clusterMetrics.incAdmissionGateRejected();
       req.log.warn('WHEP rejected — admission gate saturated');
+      let emitted307 = false;
+      try {
+        emitted307 = await pickoff.tryEmit307Pickoff({
+          scope: 'whep', arn: arnForGate, req, res, deps,
+        });
+      } catch (err) {
+        req.log.warn({ err: err && err.message }, 'WHEP 307 pickoff threw');
+      }
+      if (emitted307) return;
       // Jitter Retry-After so synchronized rejections don't replay as a
       // synchronized thundering herd. Range [1, 3] seconds.
       const retryAfter = 1 + Math.floor(Math.random() * 3);
@@ -261,7 +297,7 @@ module.exports = (deps) => {
         .type('application/json')
         .send(JSON.stringify({ error: 'admission gate saturated', retryAfter }));
     }
-    gateAcquired = true;
+    if (!bypass) gateAcquired = true;
   }
   try {
     const arn = decodeURIComponent(req.params.arn);

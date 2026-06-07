@@ -30,6 +30,7 @@ const {
   DEFAULT_TTL_MS: IDEMPOTENCY_TTL_MS,
 } = require('../../middleware/idempotency');
 const { createWithRetry } = require('./createRetry');
+const pickoff = require('./pickoff');
 
 // WHIP POST handler — inlined so admin-token bypass + producer auto-cleanup survive pod restarts
 // without needing a separate kubectl cp for whip.js.
@@ -79,6 +80,35 @@ function makeWhipHandler(deps) {
     // with fallback to deps.app.getChannelRouter() for older test rigs.
     // We tolerate both being absent so test rigs that don't construct an
     // Application instance keep working.
+    // Admission-gate 307 pickoff (D2 v1, hub#1366) — picker-pod branch.
+    //
+    // If we received this request with `X-SFU-Pickoff-Hops > 0`, the
+    // saturated owner just 307'd us. We're NOT the owner; we're a
+    // relay. Proxy to the owner with a signed pickoff token so the
+    // owner's gate.acquire() is bypassed for this admission. Falls
+    // through to the regular ChannelRouter.claim() path when the
+    // pickoff proxy can't be set up (no router / no owner / no
+    // secret) — better than 500-ing.
+    {
+      const arn = decodeURIComponent(req.params.arn);
+      const alreadyProxied = req.headers['x-sfu-proxied'] === '1';
+      const { hops } = pickoff.parsePickoffHeaders(req);
+      if (!alreadyProxied && hops > 0) {
+        try {
+          const ok = await pickoff.proxyWithPickoffToken({
+            scope: 'whip', arn, req, res, deps,
+          });
+          if (ok) {
+            whipOutcome = 'proxied';
+            return;
+          }
+          req.log.warn({ arn, hops }, 'WHIP pickoff proxy failed — falling through to local');
+        } catch (err) {
+          req.log.warn({ err: err && err.message }, 'WHIP pickoff proxy threw — falling through');
+        }
+      }
+    }
+
     try {
       const channelRouter = deps.channelRouter
         || (deps.app && typeof deps.app.getChannelRouter === 'function'
@@ -174,8 +204,33 @@ function makeWhipHandler(deps) {
       }
     }
     if (deps.admissionGate) {
-      if (!deps.admissionGate.acquire()) {
+      const arnForGate = decodeURIComponent(req.params.arn);
+      // Pickoff token bypass (D2 v1, hub#1366): an inbound proxy hop
+      // from a picker pod carries an HMAC of (arn, requestId). When
+      // valid we skip gate.acquire() — the saturated owner admits
+      // without consuming one of its own gate slots, which is the
+      // whole point of the 307 path.
+      const bypass = pickoff.hasValidPickoffBypass(req, arnForGate);
+      if (!bypass && !deps.admissionGate.acquire()) {
         clusterMetrics.incAdmissionGateRejected();
+        // Try 307 pickoff before falling through to 503. The helper
+        // returns true iff it wrote a 307 to `res`; otherwise we use
+        // the existing 503 + jittered Retry-After path.
+        let emitted307 = false;
+        try {
+          emitted307 = await pickoff.tryEmit307Pickoff({
+            scope: 'whip', arn: arnForGate, req, res, deps,
+          });
+        } catch (err) {
+          req.log.warn({ err: err && err.message }, 'WHIP 307 pickoff threw');
+        }
+        if (emitted307) {
+          metrics.observeWhip('redirected', 0);
+          if (idempotency) {
+            releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
+          }
+          return;
+        }
         metrics.observeWhip('rejected', 0);
         if (idempotency) {
           releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
@@ -190,7 +245,8 @@ function makeWhipHandler(deps) {
           .type('application/json')
           .send(JSON.stringify({ error: 'admission gate saturated', retryAfter }));
       }
-      gateAcquired = true;
+      // Only mark gateAcquired if we actually acquired (not bypass).
+      if (!bypass) gateAcquired = true;
     }
     try {
       const arn = decodeURIComponent(req.params.arn);
