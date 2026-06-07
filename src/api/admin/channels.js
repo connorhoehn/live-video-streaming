@@ -52,9 +52,17 @@ async function findGhostChannels(deps, { olderThanSec, limit }) {
     }
 
     // Liveness check: any pod claimed ownership in the last 60s?
+    // Fail-safe: if redis is unreachable we can't confirm absence of an
+    // owner, so we KEEP the channel rather than prune blind.
     let owner = null;
+    let redisErr = null;
     try { owner = await redis.get(`channel:owner:${arn}`); }
-    catch (_) { /* treat unreachable redis as "kept" — fail safe */ }
+    catch (e) { redisErr = e; }
+
+    if (redisErr) {
+      kept.push({ arn, reason: 'redis-unavailable', error: redisErr.message });
+      continue;
+    }
 
     if (owner) {
       kept.push({ arn, reason: 'has-owner', owner });
