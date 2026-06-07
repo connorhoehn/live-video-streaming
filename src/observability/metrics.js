@@ -255,7 +255,7 @@ const sessionFirstMedia = new promClient.Histogram({
 // label so cardinality stays under ~64 at 1000-channel scale; a hot
 // channel that should be visible to 5 viewers shows up as
 // `expected=5, actual=4` until we close the gap. Drives the
-// SfuFanoutSkew alert (actual/expected < 0.95 for 2m).
+// SfuConsumerWiringSkew alert (actual/expected < 0.95 for 2m).
 const fanoutExpected = new promClient.Gauge({
   name: 'sfu_session_fanout_expected_consumers',
   help: 'Expected number of consumers per arn (= local producers × (room participants - 1)) — what we should see if fan-out is healthy',
@@ -270,9 +270,25 @@ const fanoutActual = new promClient.Gauge({
   registers: [register]
 });
 
+// Per-pod consumer-wiring completeness gauge. Renamed from
+// `sfu_session_fanout_skew` because that name misled on-call into
+// reading it as a cluster-wide fan-out balance signal — it is not.
+// It measures one thing: on THIS pod, for this arn, what fraction of
+// the consumer transports we should have wired are actually wired.
+const consumerWiringSkew = new promClient.Gauge({
+  name: 'sfu_session_consumer_wiring_skew',
+  help: 'Per-arn ratio of actual / expected consumer transports wired on this pod. 1.0 means every viewer for the arn has wired a consumer to every locally-known producer for the arn. NOT a cluster fan-out balance gauge — measures per-pod wiring completeness only.',
+  labelNames: ['node_id', 'arn_hash'],
+  registers: [register]
+});
+
+// DEPRECATED: see sfu_session_consumer_wiring_skew. Remove after 2026-08-01.
+// Retained as a parallel gauge with identical update semantics so existing
+// dashboards / alerts that reference the old name continue to read fresh
+// values during the deprecation window.
 const fanoutSkew = new promClient.Gauge({
   name: 'sfu_session_fanout_skew',
-  help: 'Ratio of actual / expected fan-out consumers per arn — 1.0 is healthy; <0.95 indicates one or more peers are not receiving the producer they should',
+  help: 'DEPRECATED alias of sfu_session_consumer_wiring_skew. Remove after 2026-08-01. Ratio of actual / expected consumer transports wired on this pod for this arn.',
   labelNames: ['node_id', 'arn_hash'],
   registers: [register]
 });
@@ -588,6 +604,10 @@ function setFanoutCounts(arn, expected, actual) {
   try {
     fanoutExpected.labels(nodeLabel(), h).set(exp);
     fanoutActual.labels(nodeLabel(), h).set(act);
+    consumerWiringSkew.labels(nodeLabel(), h).set(skew);
+    // DEPRECATED: keep the old gauge in lockstep until 2026-08-01 so
+    // dashboards / alerts that still reference sfu_session_fanout_skew
+    // continue to read fresh values.
     fanoutSkew.labels(nodeLabel(), h).set(skew);
   } catch (_) { /* defensive */ }
 }
@@ -704,7 +724,7 @@ function clearHlsSession(arn) {
 }
 
 // hub#1236 — when a room fully drains we want the gauge series to disappear
-// from /metrics so the SfuFanoutSkew alert doesn't latch on a closed
+// from /metrics so the SfuConsumerWiringSkew alert doesn't latch on a closed
 // channel. The Gauge `.remove(...)` API takes the label values.
 function clearFanoutCounts(arn) {
   if (!arn) return;
@@ -712,6 +732,8 @@ function clearFanoutCounts(arn) {
   try {
     fanoutExpected.remove(nodeLabel(), h);
     fanoutActual.remove(nodeLabel(), h);
+    consumerWiringSkew.remove(nodeLabel(), h);
+    // DEPRECATED: keep the old gauge cleaned in lockstep until 2026-08-01.
     fanoutSkew.remove(nodeLabel(), h);
   } catch (_) { /* defensive */ }
 }
@@ -727,7 +749,9 @@ module.exports = {
     streamBytes, streamJitter, streamRtt, streamFps, streamKeyframeInterval,
     pipeStreamBitrate, pipeStreamPacketsLost, activeTransports, podTransportCount,
     // hub#1236
-    fanoutExpected, fanoutActual, fanoutSkew,
+    fanoutExpected, fanoutActual, consumerWiringSkew,
+    // DEPRECATED: remove after 2026-08-01 — see sfu_session_consumer_wiring_skew.
+    fanoutSkew,
     // hub#1356
     hlsSegmentSecondsSinceRoll
   },
