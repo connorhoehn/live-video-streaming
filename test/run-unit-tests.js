@@ -186,6 +186,8 @@ const NODE_TEST_FILES = [
   'api/admin/disconnect-session.test.js',
   'whep-sustained-pli.test.js',
   'whip-delete-release-guard.test.js',
+  'api/admission-gate-307.test.js',
+  'cluster/placement.test.js',
 ];
 
 async function runTest(file) {

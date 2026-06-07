@@ -36,21 +36,29 @@ const path = require('node:path');
 
 function probeFlags() {
   // Force a clean require so env vars we set in `before` are honored.
+  // Pickoff flags shipped on `src/utils/constants.js` (not src/config/flags.js)
+  // — check both so this probe survives either layout.
   delete require.cache[require.resolve('../../src/config/flags')];
+  delete require.cache[require.resolve('../../src/utils/constants')];
   const flags = require('../../src/config/flags');
+  const constants = require('../../src/utils/constants');
+  const has = (name) =>
+    Object.prototype.hasOwnProperty.call(flags, name) ||
+    Object.prototype.hasOwnProperty.call(constants, name);
   return {
-    hasGlobalFlag: Object.prototype.hasOwnProperty.call(flags, 'LVS_ADMISSION_PICKOFF_307'),
-    hasWhipFlag: Object.prototype.hasOwnProperty.call(flags, 'LVS_ADMISSION_PICKOFF_WHIP'),
-    hasWhepFlag: Object.prototype.hasOwnProperty.call(flags, 'LVS_ADMISSION_PICKOFF_WHEP'),
-    hasMaxHops: Object.prototype.hasOwnProperty.call(flags, 'MAX_PICKOFF_HOPS'),
+    hasGlobalFlag: has('LVS_ADMISSION_PICKOFF_307'),
+    hasWhipFlag: has('LVS_ADMISSION_PICKOFF_WHIP'),
+    hasWhepFlag: has('LVS_ADMISSION_PICKOFF_WHEP'),
+    hasMaxHops: has('MAX_PICKOFF_HOPS'),
   };
 }
 
 function probePickoffModule() {
-  // 7A may ship a dedicated module (e.g. src/admission/pickoff.js,
-  // src/services/pickoff.js, src/middleware/pickoff.js). Try common
-  // locations and report which one resolves, if any.
+  // 7A landed the helper at src/api/channels/pickoff.js. Earlier scaffolding
+  // also probed src/{admission,services,middleware,cluster}/pickoff; keep
+  // those so a future relocation doesn't silently break this probe.
   const candidates = [
+    '../../src/api/channels/pickoff',
     '../../src/admission/pickoff',
     '../../src/services/pickoff',
     '../../src/middleware/pickoff',
@@ -236,6 +244,23 @@ function makeRoomManager(arn) {
   };
 }
 
+// ChannelRouter fixture for the pickoff path. tryEmit307Pickoff needs
+// `getOwnerHttpAddress(nodeId) → {host, port}` so it can build the Location
+// URL. proxyWithPickoffToken (picker-pod side) needs `getOwnerNodeId(arn)`
+// too. Defaults synthesize a peer-derived host:port so callers don't have
+// to hand-roll a router per case.
+function makeChannelRouter({ nodeId = 'self-node', peerAddrs = null } = {}) {
+  return {
+    nodeId,
+    getOwnerHttpAddress(targetNodeId) {
+      if (!targetNodeId || typeof targetNodeId !== 'string') return null;
+      if (peerAddrs && peerAddrs[targetNodeId]) return peerAddrs[targetNodeId];
+      return { host: `${targetNodeId}.cluster.local`, port: 39001 };
+    },
+    async getOwnerNodeId() { return null; },
+  };
+}
+
 // Build the dep bag the WHEP / WHIP handlers accept. 7A is expected to
 // add `peerLoadGossip` (or similar) and a flag-gated pickoff redirect.
 function makeWhepDeps({
@@ -243,6 +268,7 @@ function makeWhepDeps({
   admissionGate,
   peerLoadGossip = null,
   nodeId = 'self-node',
+  channelRouter = null,
 } = {}) {
   return {
     nodeId,
@@ -250,6 +276,7 @@ function makeWhepDeps({
     roomManager: makeRoomManager(arn),
     admissionGate,
     peerLoadGossip,
+    channelRouter: channelRouter || makeChannelRouter({ nodeId }),
   };
 }
 
@@ -258,6 +285,7 @@ function makeWhipDeps({
   admissionGate,
   peerLoadGossip = null,
   nodeId = 'self-node',
+  channelRouter = null,
 } = {}) {
   return {
     nodeId,
@@ -266,12 +294,19 @@ function makeWhipDeps({
     admissionGate,
     peerLoadGossip,
     redisMesh: { connected: false },
+    channelRouter: channelRouter || makeChannelRouter({ nodeId }),
   };
 }
 
 // ── Helper: run the WHEP POST handler with given deps + req ────────────────
+//
+// LVS_ADMISSION_PICKOFF_307 + per-route sub-flags are captured at constants
+// module-load time, so we must drop the constants + pickoff caches alongside
+// the whep cache — otherwise a later test sees the first test's env state.
 async function runWhep(deps, req, res) {
   delete require.cache[require.resolve('../../src/config/flags')];
+  delete require.cache[require.resolve('../../src/utils/constants')];
+  delete require.cache[require.resolve('../../src/api/channels/pickoff')];
   delete require.cache[require.resolve('../../src/api/channels/whep')];
   const flagsMod = require('../../src/config/flags');
   const origRequireAuth = flagsMod.WHEP_REQUIRE_AUTH;
@@ -298,39 +333,60 @@ async function runWhep(deps, req, res) {
 // WHIP runner — the WHIP handler is mounted inside the channels router as
 // a POST. We resolve it by constructing the router and asking express's
 // internal layer stack for the POST /:arn/whip handler.
+//
+// Auth bypass: the WHIP route stack includes a bearer-stream-key auth
+// middleware (closure inside makeWhipHandler). It also honors an
+// ADMIN_TOKEN env-var bypass. Setting ADMIN_TOKEN + the matching
+// Authorization header lets the test exercise the saturation/pickoff path
+// without standing up a full channel + stream-key fixture. The token is
+// scoped to the runWhip call and restored after.
 async function runWhip(deps, req, res) {
   delete require.cache[require.resolve('../../src/config/flags')];
   delete require.cache[require.resolve('../../src/api/channels/index')];
-  const factory = require('../../src/api/channels/index');
-  const router = factory(deps);
-  // The router's stack contains the WHIP route. Find it.
-  const stack = router.stack || [];
-  // Find a layer that matches POST on /:arn/whip
-  let whipLayer = null;
-  for (const layer of stack) {
-    if (!layer.route) continue;
-    if (!layer.route.path) continue;
-    const isWhip = /\/:arn\/whip$/.test(layer.route.path)
-      || layer.route.path === '/:arn/whip';
-    if (isWhip && layer.route.methods && layer.route.methods.post) {
-      whipLayer = layer;
-      break;
+  const ADMIN_TOKEN_VALUE = 'admission-gate-307-test-admin-token';
+  const origAdminToken = process.env.ADMIN_TOKEN;
+  process.env.ADMIN_TOKEN = ADMIN_TOKEN_VALUE;
+  if (!req.headers) req.headers = {};
+  if (!req.headers.authorization) {
+    req.headers.authorization = `Bearer ${ADMIN_TOKEN_VALUE}`;
+  }
+  try {
+    delete require.cache[require.resolve('../../src/utils/constants')];
+    delete require.cache[require.resolve('../../src/api/channels/pickoff')];
+    const factory = require('../../src/api/channels/index');
+    const router = factory(deps);
+    // The router's stack contains the WHIP route. Find it.
+    const stack = router.stack || [];
+    // Find a layer that matches POST on /:arn/whip
+    let whipLayer = null;
+    for (const layer of stack) {
+      if (!layer.route) continue;
+      if (!layer.route.path) continue;
+      const isWhip = /\/:arn\/whip$/.test(layer.route.path)
+        || layer.route.path === '/:arn/whip';
+      if (isWhip && layer.route.methods && layer.route.methods.post) {
+        whipLayer = layer;
+        break;
+      }
     }
-  }
-  if (!whipLayer) {
-    throw new Error('WHIP POST layer not found in channels router — surface probe failed');
-  }
-  // Walk the route's own handler stack and invoke each in turn.
-  const handlers = whipLayer.route.stack.map((s) => s.handle);
-  for (const h of handlers) {
-    if (res.body != null && res.statusCode >= 300 && res.statusCode !== 307) break;
-    if (res.statusCode === 307) break;
-    await new Promise((resolve, reject) => {
-      try {
-        const ret = h(req, res, (err) => { if (err) reject(err); else resolve(); });
-        if (ret && typeof ret.then === 'function') ret.then(resolve, reject);
-      } catch (err) { reject(err); }
-    });
+    if (!whipLayer) {
+      throw new Error('WHIP POST layer not found in channels router — surface probe failed');
+    }
+    // Walk the route's own handler stack and invoke each in turn.
+    const handlers = whipLayer.route.stack.map((s) => s.handle);
+    for (const h of handlers) {
+      if (res.body != null && res.statusCode >= 300 && res.statusCode !== 307) break;
+      if (res.statusCode === 307) break;
+      await new Promise((resolve, reject) => {
+        try {
+          const ret = h(req, res, (err) => { if (err) reject(err); else resolve(); });
+          if (ret && typeof ret.then === 'function') ret.then(resolve, reject);
+        } catch (err) { reject(err); }
+      });
+    }
+  } finally {
+    if (origAdminToken === undefined) delete process.env.ADMIN_TOKEN;
+    else process.env.ADMIN_TOKEN = origAdminToken;
   }
 }
 
@@ -711,6 +767,10 @@ describe('AdmissionGate 307 pickoff (agent 7A interface)', () => {
         'x-sfu-pickoff-trail': 'origin-node',
       },
     });
+    // hasValidPickoffBypass reads req.requestId (set by traceContext
+    // middleware in production from x-sfu-request-id / traceparent). The
+    // mock req skips that middleware, so populate the field directly.
+    req.requestId = requestId;
     const res = makeRes();
 
     await runWhep(deps, req, res);
@@ -783,6 +843,7 @@ describe('AdmissionGate 307 pickoff (agent 7A interface)', () => {
       const mod = require(pickoff.modulePath);
       const validator =
         mod.assertPickoffConfig ||
+        mod.assertPickoffConfigValid ||
         mod.validateConfig ||
         mod.assertConfig ||
         (mod.default && (mod.default.assertPickoffConfig || mod.default.validateConfig));

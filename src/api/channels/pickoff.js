@@ -155,19 +155,52 @@ function _selectRedirectTarget({
     // Trail includes the saturated owner itself so a relay doesn't
     // bounce back to us.
     const trailWithSelf = trail.includes(selfNodeId) ? trail : trail.concat([selfNodeId]);
-    const target = pickLeastLoadedPeer({
-      peerLoadMap,
-      selfNodeId,
-      trailNodeIds: trailWithSelf,
+
+    // Pre-filter on admission-gate headroom AND alive-set. pickLeastLoadedPeer
+    // only knows about cluster load (egress + sessions + CPU); the
+    // admission-gate dimension and the dead-pod skip live here, since the
+    // helper is intentionally shared with non-gate callers (D1 claim).
+    //
+    // Apply PICKOFF_MIN_HEADROOM_PCT to admission-gate utilization too:
+    // a peer at >= (100 - minHeadroomPct)% inflight is too close to saturating
+    // to be worth redirecting to. With default 25%, peers at >=75% utilization
+    // are dropped — leaves room for the redirected request without immediately
+    // re-saturating the picker.
+    const minHeadroomPct = Math.max(0,
+      Math.min(100, Number(constants.PICKOFF_MIN_HEADROOM_PCT) || 0));
+    const inflightCeilingFrac = (100 - minHeadroomPct) / 100;
+    const filteredMap = new Map();
+    for (const [nodeId, entry] of peerLoadMap.entries()) {
+      if (!nodeId || !entry) continue;
+      if (aliveNodeIds && !aliveNodeIds.has(nodeId)) continue;
+      const cap = Number(entry.admissionGateCapacity);
+      const inflight = Number(entry.admissionGateInflight);
+      if (Number.isFinite(cap) && cap > 0 && Number.isFinite(inflight)) {
+        if (inflight >= cap * inflightCeilingFrac) continue;
+      }
+      filteredMap.set(nodeId, entry);
+    }
+
+    // `exclude` is the union of self + relay trail — pickLeastLoadedPeer
+    // skips any nodeId in this Set. Using the existing `exclude` param
+    // keeps the helper's signature small and shared with D1.
+    const exclude = new Set(trailWithSelf);
+
+    const selection = pickLeastLoadedPeer({
+      peerLoadMap: filteredMap,
+      exclude,
       minHeadroomPct: constants.PICKOFF_MIN_HEADROOM_PCT,
       freshnessMs: constants.PICKOFF_GOSSIP_FRESHNESS_MS,
-      aliveNodeIds,
     });
-    if (!target) {
+    if (!selection) {
       clusterMetrics.incAdmissionGate307Failed('no_eligible_peer');
       return null;
     }
-    // Loop guard sanity check — should be impossible after the filter.
+    const target = selection.nodeId;
+    // Defensive loop guard — the exclude Set should have already rejected
+    // any trail member, so this fires only if pickLeastLoadedPeer is ever
+    // refactored to lose its exclude semantics.
+    /* istanbul ignore next — backstop for a contract regression we cannot trigger today */
     if (trail.includes(target)) {
       clusterMetrics.incAdmissionGate307Failed('loop_detected');
       return null;
@@ -261,6 +294,9 @@ async function tryEmit307Pickoff({
     res.setHeader('Location', location);
     res.setHeader(constants.PICKOFF_HOPS_HEADER, String(nextHops));
     res.setHeader(constants.PICKOFF_TRAIL_HEADER, nextTrail);
+    // X-SFU-Pickoff-From — pinpoints THIS pod as the redirector. Useful
+    // for tracing chained pickoffs in logs without parsing the full trail.
+    res.setHeader('X-SFU-Pickoff-From', selfNodeId);
     res.setHeader('Retry-After', '0');
     res.status(307)
       .type('application/json')
@@ -419,4 +455,8 @@ module.exports = {
   hasValidPickoffBypass,
   tryEmit307Pickoff,
   proxyWithPickoffToken,
+  // Re-export the boot-time config validator so callers (and tests) can
+  // reach it from the pickoff module — the underlying implementation
+  // lives on constants.js, but the natural home for discovery is here.
+  assertPickoffConfigValid: constants.assertPickoffConfigValid,
 };
