@@ -589,11 +589,14 @@ module.exports = (deps) => {
     // hub#1236 — refresh per-arn fan-out gauge now that we wired N
     // new consumers. The next /metrics scrape carries the updated
     // actual count; the WHIP path keeps the expected count in sync.
+    // Also refresh the per-(arn × pod × kind) gauge so cluster-wide
+    // sums in Prometheus show where the viewers landed.
     try {
       const snap = computeFanoutSnapshot({
         roomManager: deps.roomManager, transportManager: deps.transportManager, arn
       });
       metrics.setFanoutCounts(arn, snap.expected, snap.actual);
+      metrics.setConsumersPerPod(arn, snap.byKind);
     } catch (_) {}
 
     // Pass the parsed offer and producerSurrogates AS-IS (with null slots
@@ -650,13 +653,20 @@ module.exports = (deps) => {
       }
       // hub#1236 — refresh per-arn fan-out gauge to reflect dropped
       // consumers. If the room has fully drained, clear the series so
-      // SfuFanoutSkew doesn't latch on a closed channel.
+      // SfuFanoutSkew doesn't latch on a closed channel. The per-(arn ×
+      // pod × kind) gauge follows the same drain rule so dead arns
+      // disappear from /metrics.
       try {
         const snap = computeFanoutSnapshot({
           roomManager: deps.roomManager, transportManager: deps.transportManager, arn
         });
-        if (snap.participants === 0) metrics.clearFanoutCounts(arn);
-        else metrics.setFanoutCounts(arn, snap.expected, snap.actual);
+        if (snap.participants === 0) {
+          metrics.clearFanoutCounts(arn);
+          metrics.clearConsumersPerPod(arn);
+        } else {
+          metrics.setFanoutCounts(arn, snap.expected, snap.actual);
+          metrics.setConsumersPerPod(arn, snap.byKind);
+        }
       } catch (_) {}
     };
     // Expose cleanup on the entry so the DELETE handler can call it

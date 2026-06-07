@@ -293,6 +293,35 @@ const fanoutSkew = new promClient.Gauge({
   registers: [register]
 });
 
+// Per-(arn × pod × kind) consumer count. Lets operators see which pod is
+// carrying the most viewers for a given arn — the existing per-arn series
+// (fanoutActual) is pod-local and only reflects this pod's share, so
+// summing across pods in Prometheus (`sum by (arn_hash, kind) (...)`)
+// reveals the cluster-wide fan-out distribution.
+//
+// Cardinality: arn_hash × kind × node_id. We only emit for arns with >0
+// local consumers (dead arns are removed via clearConsumersPerPod), so
+// the in-practice ceiling is "active arns × 3 kinds" per pod — a
+// healthy 1000-channel cluster sits around ~3000 series per pod.
+const consumersPerPod = new promClient.Gauge({
+  name: 'sfu_session_consumers_per_pod',
+  help: 'Count of consumer transports on this pod for the given arn + kind. Multi-pod cluster sums give per-arn fan-out distribution.',
+  labelNames: ['node_id', 'arn_hash', 'kind'],
+  registers: [register]
+});
+
+// Counter for label values dropped due to closed-set validation. Mirrors
+// the discipline applied elsewhere (producer-state outcomes, first-media
+// kinds): if a future code path leaks an unexpected `kind`, it lands in a
+// bounded 'other' label and bumps this counter so the leak is visible
+// without exploding cardinality.
+const metricLabelDropped = new promClient.Counter({
+  name: 'sfu_metric_label_dropped_total',
+  help: 'Metric writes whose label value was outside the closed set and was collapsed to "other"',
+  labelNames: ['node_id', 'metric', 'label'],
+  registers: [register]
+});
+
 // hub#1255 — recording finalize SLI. Records wall-clock from
 // stopRecording() entry to the per-record manifest having been
 // persisted (record returned from stopRecording). Decomposes user
@@ -738,6 +767,55 @@ function clearFanoutCounts(arn) {
   } catch (_) { /* defensive */ }
 }
 
+// Per-(arn × pod × kind) consumer-count gauge.
+//
+// Closed set for `kind`: {audio, video, screen}. Anything else collapses
+// to 'other' and bumps `sfu_metric_label_dropped_total` so the leak is
+// observable without inflating cardinality. The `counts` argument is a
+// plain object: { audio?: number, video?: number, screen?: number, ... }
+// — only entries with count > 0 are emitted, and any other keys are
+// treated as 'other'.
+//
+// Cardinality guard: arns with no local consumers (every count is 0 or
+// the object is empty) MUST be cleared via `clearConsumersPerPod` so
+// dead arns drop out of /metrics. Callers that drive this from the
+// fan-out snapshot already do that on room drain.
+const _CONSUMERS_PER_POD_KINDS = new Set(['audio', 'video', 'screen']);
+function setConsumersPerPod(arn, counts) {
+  if (!arn || !counts || typeof counts !== 'object') return;
+  const h = arnHash(arn);
+  const n = nodeLabel();
+  // Aggregate any unknown kinds into a single 'other' bucket; bump the
+  // dropped-label counter exactly once per offending kind, not per call,
+  // so the counter rate cleanly correlates with the volume of bad data.
+  let otherTotal = 0;
+  for (const [kind, raw] of Object.entries(counts)) {
+    const v = Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
+    if (_CONSUMERS_PER_POD_KINDS.has(kind)) {
+      try {
+        if (v > 0) consumersPerPod.labels(n, h, kind).set(v);
+        else consumersPerPod.remove(n, h, kind);
+      } catch (_) { /* defensive */ }
+    } else {
+      otherTotal += v;
+      try { metricLabelDropped.labels(n, 'consumers_per_pod', 'kind').inc(); } catch (_) {}
+    }
+  }
+  try {
+    if (otherTotal > 0) consumersPerPod.labels(n, h, 'other').set(otherTotal);
+    else consumersPerPod.remove(n, h, 'other');
+  } catch (_) { /* defensive */ }
+}
+
+function clearConsumersPerPod(arn) {
+  if (!arn) return;
+  const h = arnHash(arn);
+  const n = nodeLabel();
+  for (const k of ['audio', 'video', 'screen', 'other']) {
+    try { consumersPerPod.remove(n, h, k); } catch (_) { /* defensive */ }
+  }
+}
+
 module.exports = {
   register,
   contentType: register.contentType,
@@ -752,11 +830,15 @@ module.exports = {
     fanoutExpected, fanoutActual, consumerWiringSkew,
     // DEPRECATED: remove after 2026-08-01 — see sfu_session_consumer_wiring_skew.
     fanoutSkew,
+    // per-(arn × pod × kind) fan-out distribution
+    consumersPerPod,
     // hub#1356
     hlsSegmentSecondsSinceRoll
   },
   counters: {
     icePairSelected, meshPipeBytes, recordingBytes,
+    // closed-set label-drop tally
+    metricLabelDropped,
     // hub#1356
     hlsSegmentWatchdog
   },
@@ -792,6 +874,9 @@ module.exports = {
   observeFirstMedia,
   setFanoutCounts,
   clearFanoutCounts,
+  // per-(arn × pod × kind) consumer-count gauge
+  setConsumersPerPod,
+  clearConsumersPerPod,
   arnHash,
   // hub#1255 — recording finalize SLI
   observeRecordingFinalize,
