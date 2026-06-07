@@ -20,6 +20,16 @@ const { EventEmitter } = require('events');
 const { withOperationTimeout, OperationTimeoutError } = require('distributed-core');
 const log = require('../log').child({ subsystem: 'mesh-pipe' });
 
+// Defensive lazy-require for metrics helper — observability is optional
+// at boot if prom-client isn't loaded. Wrap with try/catch so a missing
+// helper never breaks fan-out.
+function _metricsIncOpen(reason) {
+  try {
+    const m = require('../observability/metrics');
+    if (m && typeof m.incMeshPipeOpen === 'function') m.incMeshPipeOpen(reason);
+  } catch (_) { /* swallow */ }
+}
+
 const SCAN_INTERVAL_MS = 3000;
 const MAX_PIPE_FAILURES = 3;
 
@@ -483,12 +493,14 @@ class MeshPipeManager extends EventEmitter {
     const filterEnabled = process.env.MESH_FANOUT_FILTER_ENABLED === 'true';
     if (this.roomMembership && filterEnabled) {
       let viewerPods;
+      let membershipError = false;
       try {
         viewerPods = await this.roomMembership.getViewerPodsForArn(roomId);
       } catch (err) {
         log.warn({ arn: roomId, err: err.message },
           'getViewerPodsForArn failed; falling back to fan-out to all peers');
         viewerPods = null;
+        membershipError = true;
       }
       if (viewerPods && viewerPods.size > 0) {
         const before = nodes.length;
@@ -497,10 +509,18 @@ class MeshPipeManager extends EventEmitter {
           arn: roomId, totalPeers: before, filteredPeers: nodes.length,
           viewerPodCount: viewerPods.size,
         }, 'viewer-filtered fan-out applied');
+        _metricsIncOpen('viewer_bound');
       } else if (viewerPods) {
         log.info({ arn: roomId, producerId: producer && producer.id },
           'viewer set empty (warmup race); falling back to fan-to-all');
+        _metricsIncOpen('fallback_all');
+      } else if (membershipError) {
+        _metricsIncOpen('membership_unknown');
+      } else {
+        _metricsIncOpen('no_filter');
       }
+    } else {
+      _metricsIncOpen('no_filter');
     }
 
     for (const remote of nodes) {

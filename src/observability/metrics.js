@@ -205,6 +205,40 @@ const meshPipeBytes = new promClient.Counter({
   registers: [register]
 });
 
+// Fan-out filter observability — proves MESH_FANOUT_FILTER_ENABLED works
+// as designed in production. Without these signals, a silently-regressed
+// filter (e.g. RoomMembership leak, env flag flipped without the
+// roomMembership dep wired) would degrade to fan-to-all undetected.
+//
+// reason ∈ {viewer_bound, fallback_all, membership_unknown, no_filter}
+//   viewer_bound       — filter engaged AND viewer set non-empty (the
+//                        good path; counts produce decisions filtered to
+//                        viewer pods)
+//   fallback_all       — filter engaged AND viewer set empty (warmup
+//                        race or genuine no-viewer state; degraded mode)
+//   membership_unknown — getViewerPodsForArn threw; defensive fan-to-all
+//   no_filter          — flag off or roomMembership null (legacy path)
+const _MESH_PIPE_OPEN_REASONS = new Set([
+  'viewer_bound', 'fallback_all', 'membership_unknown', 'no_filter',
+]);
+const meshPipeOpenTotal = new promClient.Counter({
+  name: 'sfu_mesh_pipe_open_total',
+  help: 'Fan-out decisions by gate reason — measures viewer-filter effectiveness',
+  labelNames: ['node_id', 'reason'],
+  registers: [register]
+});
+
+// Cross-cut with sfu_session_consumers_per_pod: when this pod holds piped
+// producers for an arn but has zero local consumer transports for that
+// arn, the producer-side filter leaked. Sweep this gauge on the same tick
+// that publishes the consumers gauge (fanoutSnapshot).
+const pipeOrphanTargets = new promClient.Gauge({
+  name: 'sfu_pipe_orphan_targets',
+  help: 'Per-pod count of piped producers whose arn has zero local consumers (membership leak indicator)',
+  labelNames: ['node_id'],
+  registers: [register]
+});
+
 const recordingDuration = new promClient.Histogram({
   name: 'sfu_recording_duration_seconds',
   help: 'Recording session total duration',
@@ -387,6 +421,23 @@ function incMeshBytes({ direction, remote_node, bytes }) {
   if (!bytes || bytes <= 0) return;
   const dir = direction === 'in' ? 'in' : 'out';
   meshPipeBytes.labels(nodeLabel(), dir, String(remote_node || 'unknown')).inc(bytes);
+}
+
+function incMeshPipeOpen(reason) {
+  // Closed-set validation — unknown reasons go to 'other' and bump the
+  // generic label-drop counter (same discipline as setConsumersPerPod).
+  const r = _MESH_PIPE_OPEN_REASONS.has(reason) ? reason : 'other';
+  if (r === 'other') {
+    try {
+      metricLabelDropped.labels(nodeLabel(), 'mesh_pipe_open', 'reason').inc();
+    } catch (_) { /* swallow — defensive against missing counter */ }
+  }
+  meshPipeOpenTotal.labels(nodeLabel(), r).inc();
+}
+
+function setPipeOrphanTargets(count) {
+  if (typeof count !== 'number' || !isFinite(count) || count < 0) return;
+  pipeOrphanTargets.labels(nodeLabel()).set(count);
 }
 
 function observeRecording({ destination, durationSec, bytes }) {
@@ -832,6 +883,8 @@ module.exports = {
     fanoutSkew,
     // per-(arn × pod × kind) fan-out distribution
     consumersPerPod,
+    // hub#1364 — fan-out filter observability
+    pipeOrphanTargets,
     // hub#1356
     hlsSegmentSecondsSinceRoll
   },
@@ -839,6 +892,8 @@ module.exports = {
     icePairSelected, meshPipeBytes, recordingBytes,
     // closed-set label-drop tally
     metricLabelDropped,
+    // hub#1364 — fan-out filter open reasons
+    meshPipeOpenTotal,
     // hub#1356
     hlsSegmentWatchdog
   },
@@ -854,6 +909,8 @@ module.exports = {
   incIcePairSelected,
   observeWhip,
   incMeshBytes,
+  incMeshPipeOpen,
+  setPipeOrphanTargets,
   observeRecording,
   setActiveTransports,
   setPodTransportCount,
