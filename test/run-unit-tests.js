@@ -124,6 +124,7 @@ const UNIT_TESTS = [
   'services/denyList.test.js',
   'services/signaling-proxy.test.js',
   'services/cluster-event-stream.test.js',
+  'utils-free-udp-port.test.js',
   'workers/denyListWatcher.test.js',
   'auth/memberId.test.js',
   'wave5-contract.test.js',
