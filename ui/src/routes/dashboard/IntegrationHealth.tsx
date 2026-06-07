@@ -32,6 +32,14 @@ const ADMISSION_CRIT = 0.90;
 const COMPOSE_QUEUE_OK = 1;
 const COMPOSE_QUEUE_WARN = 5;
 const COMPOSE_QUEUE_MAX = 10; // bar saturates here
+// Screen-share publisher count bands. 0-5 is normal (typical hangout
+// has 0-2 concurrent screen-shares). 6-10 means unusually high
+// concurrent screen-share activity — worth a glance. 11+ is rare
+// and likely a leak / runaway WHIP (or genuinely heavy use; either
+// way operator attention warranted).
+const SCREEN_SHARE_OK = 5;
+const SCREEN_SHARE_WARN = 10;
+const SCREEN_SHARE_MAX = 20; // bar saturates here
 
 export function whipTone(v: number): Tone {
   if (!Number.isFinite(v)) return 'success';
@@ -61,6 +69,12 @@ export function composeQueueTone(n: number): Tone {
   if (!Number.isFinite(n)) return 'success';
   if (n <= COMPOSE_QUEUE_OK) return 'success';
   if (n <= COMPOSE_QUEUE_WARN) return 'warning';
+  return 'danger';
+}
+export function screenShareTone(n: number): Tone {
+  if (!Number.isFinite(n)) return 'success';
+  if (n <= SCREEN_SHARE_OK) return 'success';
+  if (n <= SCREEN_SHARE_WARN) return 'warning';
   return 'danger';
 }
 
@@ -99,14 +113,22 @@ export function IntegrationHealth({ health }: IntegrationHealthProps) {
     ? (health.composeQueueDepth as number)
     : 0;
   const composeT = composeQueueTone(composeDepth);
+  // screenSharePublishersActive is optional on the wire (added 2026-06-07
+  // alongside composeQueueDepth) — missing is treated as 0 (idle) so the
+  // panel renders consistently across mixed-version fleets.
+  const screenSharers = Number.isFinite(health.screenSharePublishersActive as number)
+    ? (health.screenSharePublishersActive as number)
+    : 0;
+  const screenT = screenShareTone(screenSharers);
 
   const finalizeFill = clamp01(health.recordingFinalizeP95Sec / RECORDING_FINALIZE_MAX_SEC);
   const composeFill = clamp01(composeDepth / COMPOSE_QUEUE_MAX);
+  const screenFill = clamp01(screenSharers / SCREEN_SHARE_MAX);
 
   return (
     <div className="mb-4" data-testid="integration-health">
       <h3 className="m-0 mb-2 text-sm font-semibold">Integration Health</h3>
-      <KPIGrid columns={5} dense data-testid="integration-health-grid">
+      <KPIGrid columns={6} dense data-testid="integration-health-grid">
         <StatCard
           data-testid="ih-whip"
           danger={whipT === 'danger'}
@@ -188,6 +210,22 @@ export function IntegrationHealth({ health }: IntegrationHealthProps) {
               size="sm"
               showLabel={false}
               ariaLabel={`Compose queue depth ${composeDepth}, warn at ${COMPOSE_QUEUE_WARN}`}
+            />
+          }
+        />
+        <StatCard
+          data-testid="ih-screen-share"
+          danger={screenT === 'danger'}
+          label="Screen-share active"
+          value={screenSharers.toString()}
+          hint={
+            <ScoreBarGauge
+              value={screenFill}
+              threshold={SCREEN_SHARE_OK / SCREEN_SHARE_MAX}
+              tone={screenT}
+              size="sm"
+              showLabel={false}
+              ariaLabel={`Screen-share publishers active ${screenSharers}, warn at ${SCREEN_SHARE_WARN}`}
             />
           }
         />

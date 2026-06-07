@@ -344,6 +344,23 @@ const consumersPerPod = new promClient.Gauge({
   registers: [register]
 });
 
+// Per-pod gauge of currently-active screen-share publishers. The WHIP
+// path increments on every screen-share WHIP open (detected via the
+// `:screen` sub-pid convention) and decrements on the producer's close
+// observer. A clamp to >=0 in the helpers guards against the rare
+// double-dec on shutdown.
+//
+// Cardinality: 1 series per pod (node_id only) — keeps the gauge
+// cheap at 1000-pod scale while still answering "is screen-share
+// active right now?" without arn cross-cut. Sum across pods in
+// Prometheus for the cluster-wide count.
+const screenSharePublishersActive = new promClient.Gauge({
+  name: 'sfu_screen_share_publishers_active',
+  help: 'Currently-active screen-share publishers on this pod. WHIP-side gauge — increments on every :screen sub-pid WHIP open, decrements on producer close. Sum across pods for the cluster-wide concurrent screen-share count.',
+  labelNames: ['node_id'],
+  registers: [register]
+});
+
 // Per-arn channel-ready gauge — flips to 1 the moment the first WHIP
 // publisher transport reaches DTLS=connected for the arn (i.e. the
 // channel is genuinely joinable from the SFU side), and flips back to
@@ -715,6 +732,36 @@ function setFanoutCounts(arn, expected, actual) {
   } catch (_) { /* defensive */ }
 }
 
+// Per-pod active-screen-share-publisher counter. The gauge tracks the
+// same number, but a module-local counter is the source of truth so
+// the clamp-to-0 invariant survives a double-dec on shutdown.
+let _screenSharePublisherCount = 0;
+
+/**
+ * Mark a new screen-share publisher as active. Call from the WHIP
+ * handler when a `:screen` sub-pid publisher arrives (after the
+ * producer is created so we don't over-count on rejected admissions).
+ */
+function incScreenSharePublishers() {
+  _screenSharePublisherCount += 1;
+  try {
+    screenSharePublishersActive.labels(nodeLabel()).set(_screenSharePublisherCount);
+  } catch (_) { /* defensive */ }
+}
+
+/**
+ * Mark a screen-share publisher as gone. Call from the producer's
+ * close observer. Clamps the counter at 0 so a duplicate close doesn't
+ * push the gauge negative (visible as -1 on a dashboard, which is
+ * worse than a silent no-op).
+ */
+function decScreenSharePublishers() {
+  _screenSharePublisherCount = Math.max(0, _screenSharePublisherCount - 1);
+  try {
+    screenSharePublishersActive.labels(nodeLabel()).set(_screenSharePublisherCount);
+  } catch (_) { /* defensive */ }
+}
+
 // Per-arn first-DTLS-connect tracking. The set lives in the metrics
 // module so the idempotency guarantee survives a caller that fires
 // multiple producer transports concurrently — only the first hits
@@ -998,6 +1045,8 @@ module.exports = {
   clearFanoutCounts,
   markChannelReady,
   clearChannelReady,
+  incScreenSharePublishers,
+  decScreenSharePublishers,
   // per-(arn × pod × kind) consumer-count gauge
   setConsumersPerPod,
   clearConsumersPerPod,

@@ -252,6 +252,7 @@ export interface IntegrationHealth {
   recordingFinalizeP95Sec: number;
   admissionGateUtilization: number;
   composeQueueDepth?: number;
+  screenSharePublishersActive?: number;
 }
 export interface ClusterSnapshot {
   members: ClusterSnapshotMember[];

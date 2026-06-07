@@ -8,6 +8,7 @@ import {
   finalizeTone,
   admissionTone,
   composeQueueTone,
+  screenShareTone,
 } from './IntegrationHealth';
 import type { IntegrationHealth as IntegrationHealthData } from '../../lib/api';
 
@@ -18,6 +19,7 @@ function healthy(over: Partial<IntegrationHealthData> = {}): IntegrationHealthDa
     recordingFinalizeP95Sec: 5,
     admissionGateUtilization: 0.2,
     composeQueueDepth: 0,
+    screenSharePublishersActive: 0,
     ...over,
   };
 }
@@ -67,12 +69,22 @@ describe('threshold helpers', () => {
     expect(composeQueueTone(100)).toBe('danger');
   });
 
+  it('screenShareTone bands at 5 / 10 (typical / heavy)', () => {
+    expect(screenShareTone(0)).toBe('success');
+    expect(screenShareTone(5)).toBe('success');
+    expect(screenShareTone(6)).toBe('warning');
+    expect(screenShareTone(10)).toBe('warning');
+    expect(screenShareTone(11)).toBe('danger');
+    expect(screenShareTone(50)).toBe('danger');
+  });
+
   it('treats non-finite numbers as success (no spurious red)', () => {
     expect(whipTone(NaN)).toBe('success');
     expect(fanoutTone(NaN)).toBe('success');
     expect(finalizeTone(NaN)).toBe('success');
     expect(admissionTone(NaN)).toBe('success');
     expect(composeQueueTone(NaN)).toBe('success');
+    expect(screenShareTone(NaN)).toBe('success');
   });
 });
 
@@ -82,7 +94,7 @@ describe('IntegrationHealth panel', () => {
     expect(screen.getByTestId('integration-health-empty')).toBeTruthy();
   });
 
-  it('renders all five tiles with values', () => {
+  it('renders all six tiles with values', () => {
     render(<IntegrationHealth health={healthy()} />);
     expect(screen.getByTestId('integration-health-grid')).toBeTruthy();
     expect(screen.getByTestId('ih-whip').textContent).toContain('99.0%');
@@ -90,6 +102,28 @@ describe('IntegrationHealth panel', () => {
     expect(screen.getByTestId('ih-recfinalize').textContent).toContain('5.0s');
     expect(screen.getByTestId('ih-admit').textContent).toContain('20.0%');
     expect(screen.getByTestId('ih-compose-queue').textContent).toContain('0');
+    expect(screen.getByTestId('ih-screen-share').textContent).toContain('0');
+  });
+
+  it('renders screen-share tile with active publisher count', () => {
+    render(<IntegrationHealth health={healthy({ screenSharePublishersActive: 3 })} />);
+    expect(screen.getByTestId('ih-screen-share').textContent).toContain('3');
+  });
+
+  it('renders screen-share tile as 0 when field is omitted (older pod)', () => {
+    const { screenSharePublishersActive: _, ...legacy } = healthy();
+    void _;
+    render(<IntegrationHealth health={legacy as IntegrationHealthData} />);
+    expect(screen.getByTestId('ih-screen-share').textContent).toContain('0');
+  });
+
+  it('applies danger styling on screen-share tile when count exceeds threshold', () => {
+    const { container } = render(
+      <IntegrationHealth health={healthy({ screenSharePublishersActive: 12 })} />,
+    );
+    const tile = container.querySelector('[data-testid="ih-screen-share"]');
+    expect(tile).toBeTruthy();
+    expect(tile!.className).toContain('bg-[var(--color-danger-bg)]');
   });
 
   it('renders compose-queue tile with backlog when queue depth is non-zero', () => {
@@ -133,13 +167,16 @@ describe('IntegrationHealth panel', () => {
   it('exposes an aria-label on the gauge that names the threshold', () => {
     render(<IntegrationHealth health={healthy()} />);
     const meters = screen.getAllByRole('meter');
-    // 5 tiles → 5 gauges.
-    expect(meters.length).toBe(5);
+    // 6 tiles → 6 gauges.
+    expect(meters.length).toBe(6);
     const whipMeter = meters.find((m) => (m.getAttribute('aria-label') || '').startsWith('WHIP success'));
     expect(whipMeter).toBeTruthy();
     expect(whipMeter!.getAttribute('aria-label')).toContain('threshold');
     const composeMeter = meters.find((m) => (m.getAttribute('aria-label') || '').startsWith('Compose queue'));
     expect(composeMeter).toBeTruthy();
     expect(composeMeter!.getAttribute('aria-label')).toContain('warn at 5');
+    const screenMeter = meters.find((m) => (m.getAttribute('aria-label') || '').startsWith('Screen-share publishers'));
+    expect(screenMeter).toBeTruthy();
+    expect(screenMeter!.getAttribute('aria-label')).toContain('warn at 10');
   });
 });

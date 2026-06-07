@@ -18,7 +18,8 @@
 //       "fanoutSkewMax": number in [0,1],           // DEPRECATED alias of consumerWiringSkewMax, removed after 2026-08-01
 //       "recordingFinalizeP95Sec": number,          // p95 from histogram buckets
 //       "admissionGateUtilization": number in [0,Inf),  // pod_count / pod_cap
-//       "composeQueueDepth": number in [0,Inf)         // lvs_compose_queue_depth gauge (this pod, summed if multi-series)
+//       "composeQueueDepth": number in [0,Inf),         // lvs_compose_queue_depth gauge (this pod, summed if multi-series)
+//       "screenSharePublishersActive": number in [0,Inf) // sfu_screen_share_publishers_active gauge (this pod)
 //     },
 //     "source": "kernel" | "redis" | "none",
 //     "ts": ISO8601
@@ -244,6 +245,22 @@ function _computeAdmissionGateUtilization(allMetrics) {
 }
 
 /**
+ * Currently-active screen-share publishers on this pod. Reads the
+ * `sfu_screen_share_publishers_active` gauge that the WHIP path
+ * updates via incScreenSharePublishers / decScreenSharePublishers on
+ * `:screen` sub-pid open/close. 0 = no screen-share activity on this
+ * pod; higher = concurrent screen-shares. Sum across pod values for
+ * a cluster-wide read.
+ */
+function _computeScreenSharePublishersActive(allMetrics) {
+  const gauge = allMetrics.find((m) => m.name === 'sfu_screen_share_publishers_active');
+  if (!gauge || !Array.isArray(gauge.values) || gauge.values.length === 0) return 0;
+  let total = 0;
+  for (const v of gauge.values) total += Number(v.value) || 0;
+  return Math.max(0, total);
+}
+
+/**
  * Current compose-job queue depth on this pod. Reads the
  * `lvs_compose_queue_depth` gauge that RecordingManager updates via
  * `setComposeQueueDepth` on every queue push/pop. 0 = pipeline idle;
@@ -276,6 +293,7 @@ async function readIntegrationHealth(deps) {
     recordingFinalizeP95Sec: _computeRecordingFinalizeP95(all),
     admissionGateUtilization: _computeAdmissionGateUtilization(all),
     composeQueueDepth: _computeComposeQueueDepth(all),
+    screenSharePublishersActive: _computeScreenSharePublishersActive(all),
   };
 }
 

@@ -101,7 +101,7 @@ function mockClusterMetrics({ values = {}, appMetrics = [] } = {}) {
  *    sfu_recording_finalize_seconds histogram, plus the matching _count.
  *  - podCount: scalar sfu_pod_transport_count.
  */
-function mockAppMetricRows({ whip, fanout, finalize, podCount, composeQueueDepth } = {}) {
+function mockAppMetricRows({ whip, fanout, finalize, podCount, composeQueueDepth, screenSharePublishersActive } = {}) {
   const rows = [];
   if (whip) {
     const whipVals = [];
@@ -155,6 +155,12 @@ function mockAppMetricRows({ whip, fanout, finalize, podCount, composeQueueDepth
     rows.push({
       name: 'lvs_compose_queue_depth',
       values: [{ labels: {}, value: composeQueueDepth }],
+    });
+  }
+  if (typeof screenSharePublishersActive === 'number') {
+    rows.push({
+      name: 'sfu_screen_share_publishers_active',
+      values: [{ labels: {}, value: screenSharePublishersActive }],
     });
   }
   return rows;
@@ -308,6 +314,8 @@ async function testStableJsonShape() {
   assert.ok(typeof ih.admissionGateUtilization === 'number');
   assert.ok(typeof ih.composeQueueDepth === 'number',
     'composeQueueDepth field present + numeric (added 2026-06-07)');
+  assert.ok(typeof ih.screenSharePublishersActive === 'number',
+    'screenSharePublishersActive field present + numeric (added 2026-06-07)');
 }
 
 async function testIntegrationHealthEmpty() {
@@ -327,6 +335,7 @@ async function testIntegrationHealthEmpty() {
   assert.strictEqual(ih.recordingFinalizeP95Sec, 0, 'no observations → 0');
   assert.strictEqual(ih.admissionGateUtilization, 0, 'no pod count → 0');
   assert.strictEqual(ih.composeQueueDepth, 0, 'no compose-queue gauge → 0 (idle)');
+  assert.strictEqual(ih.screenSharePublishersActive, 0, 'no screen-share gauge → 0 (idle)');
 }
 
 async function testWhipSuccessRateCalculation() {
@@ -466,6 +475,34 @@ async function testComposeQueueDepthNegativeIsClamped() {
   assert.strictEqual(res.body.integrationHealth.composeQueueDepth, 0);
 }
 
+async function testScreenSharePublishersActiveGauge() {
+  console.log('  screenSharePublishersActive pulled from sfu_screen_share_publishers_active gauge');
+  const rows = mockAppMetricRows({ screenSharePublishersActive: 4 });
+  const deps = {
+    kernel: mockKernel({ members: [{ id: 'n', status: 'ALIVE' }] }),
+    clusterMetrics: mockClusterMetrics(),
+    appMetrics: { register: { async getMetricsAsJSON() { return rows; } } },
+  };
+  const handler = snapshotHandler(deps);
+  const res = makeRes();
+  await handler(makeReq(), res);
+  assert.strictEqual(res.body.integrationHealth.screenSharePublishersActive, 4);
+}
+
+async function testScreenShareNegativeClampedToZero() {
+  console.log('  screenSharePublishersActive negative → clamped to 0 (defensive)');
+  const rows = mockAppMetricRows({ screenSharePublishersActive: -3 });
+  const deps = {
+    kernel: mockKernel({ members: [{ id: 'n', status: 'ALIVE' }] }),
+    clusterMetrics: mockClusterMetrics(),
+    appMetrics: { register: { async getMetricsAsJSON() { return rows; } } },
+  };
+  const handler = snapshotHandler(deps);
+  const res = makeRes();
+  await handler(makeReq(), res);
+  assert.strictEqual(res.body.integrationHealth.screenSharePublishersActive, 0);
+}
+
 async function testKernelMemberWithoutStatus() {
   console.log('  Kernel member without explicit status defaults to ALIVE');
   const deps = {
@@ -525,6 +562,8 @@ async function run() {
   await testComposeQueueDepthGauge();
   await testComposeQueueDepthMissingGaugeIsZero();
   await testComposeQueueDepthNegativeIsClamped();
+  await testScreenSharePublishersActiveGauge();
+  await testScreenShareNegativeClampedToZero();
   await testKernelMemberWithoutStatus();
   await testRedisNodeWithIdVariant();
   await testErrorResponseWhen500();
