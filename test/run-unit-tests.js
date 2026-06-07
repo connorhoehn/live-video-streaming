@@ -29,6 +29,7 @@ const UNIT_TESTS = [
   'auth/bearerAuth.test.js',
   'auth/participantTokens.test.js',
   'auth/keys.test.js',
+  'auth/adminAuth.test.js',
   'hls/timed-metadata.test.js',
   'hls/llhls-utils.test.js',
   'api-metrics.test.js',
