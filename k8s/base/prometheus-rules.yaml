@@ -19,6 +19,12 @@
 #                                    measures per-pod consumer-wiring
 #                                    completeness, NOT cluster fan-out balance)
 #
+# Mesh-filter observability (E3 audit) lives in a second group
+# `sfu-mesh-filter-health`:
+#   1. MeshFilterFallbackAll              — filter is fan-to-all-ing (critical)
+#   2. MeshFilterMembershipUnknownRate    — RoomMembership errors >5%
+#   3. PipeOrphanTargets                  — piped producer with 0 local consumers
+#
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -113,3 +119,67 @@ data:
                 should normally prevent this — if firing, ffmpeg or the
                 consumer is wedged.
               runbook_url: "docs/runbooks/RUNBOOK-HLS-SEGMENTS-NOT-ROLLING.md"
+
+      # Mesh fan-out viewer-filter (E3 audit) — observability for
+      # MESH_FANOUT_FILTER_ENABLED + RoomMembership.getViewerPodsForArn.
+      # The filter is supposed to narrow producer fan-out to only the pods
+      # that have viewers for the arn; these alerts catch silent
+      # degradations (filter falling back to fan-to-all, RoomMembership
+      # read errors, orphan targets from stale membership).
+      - name: sfu-mesh-filter-health
+        interval: 30s
+        rules:
+          - alert: MeshFilterFallbackAll
+            expr: |
+              sum(rate(sfu_mesh_pipe_open_total{reason="fallback_all"}[5m])) > 0
+            for: 0m
+            labels:
+              severity: critical
+              service: sfu
+            annotations:
+              summary: "Mesh fan-out filter is silently degrading to fan-to-all"
+              description: |
+                The viewer-filtered fan-out fell back to fan-to-all at least
+                once in the last 5 minutes. Either MESH_FANOUT_FILTER_ENABLED
+                was flipped without RoomMembership being wired, or a
+                WHIP/WHEP race left the viewer set empty repeatedly.
+                Current rate: {{ $value | printf "%.3f" }} fallbacks/sec.
+              runbook_url: "docs/runbooks/RUNBOOK-MESH-FILTER-FALLBACK.md"
+
+          - alert: MeshFilterMembershipUnknownRate
+            expr: |
+              (
+                sum(rate(sfu_mesh_pipe_open_total{reason="membership_unknown"}[5m]))
+                /
+                sum(rate(sfu_mesh_pipe_open_total[5m]))
+              ) > 0.05
+            for: 2m
+            labels:
+              severity: warning
+              service: sfu
+            annotations:
+              summary: "RoomMembership read errors exceeding 5% of fan-out decisions"
+              description: |
+                RoomMembership.getViewerPodsForArn is throwing on >5% of
+                fan-out calls. The filter falls back to fan-to-all under
+                errors, so this is safe but it indicates a Redis health
+                issue. Current value: {{ $value | printf "%.3f" }}.
+              runbook_url: "docs/runbooks/RUNBOOK-MESH-FILTER-FALLBACK.md"
+
+          - alert: PipeOrphanTargets
+            expr: |
+              max by (node_id) (sfu_pipe_orphan_targets) > 0
+            for: 90s
+            labels:
+              severity: warning
+              service: sfu
+            annotations:
+              summary: "Pod is receiving piped producers for arns with no local consumers"
+              description: |
+                Pod {{ $labels.node_id }} has at least one piped producer
+                where the corresponding arn has zero local consumer
+                transports — the viewer-filter producer-side is targeting
+                this pod incorrectly. Likely a RoomMembership leak (stale
+                tombstones, dead-pod entries not GC'd). Current count:
+                {{ $value | printf "%.0f" }}.
+              runbook_url: "docs/runbooks/RUNBOOK-PIPE-ORPHAN-TARGETS.md"
