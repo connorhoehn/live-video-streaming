@@ -164,6 +164,14 @@ const UNIT_TESTS = [
   'managers/PeerManager.test.js',
   'dvr/DvrPlaylist.test.js',
   'api/admin/disconnect-session.test.js',
+  // hub#1366/#1404/#1418/#1429 — node:test files. These were added only
+  // to NODE_TEST_FILES in prior commits; without a UNIT_TESTS entry the
+  // runner silently skipped them. Listed here so `npm test` actually
+  // invokes them.
+  'api/admission-gate-307.test.js',
+  'api/pickoff-unit.test.js',
+  'api/cors-expose-headers.test.js',
+  'cluster/placement.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
@@ -188,6 +196,7 @@ const NODE_TEST_FILES = [
   'whip-delete-release-guard.test.js',
   'api/admission-gate-307.test.js',
   'api/pickoff-unit.test.js',
+  'api/cors-expose-headers.test.js',
   'cluster/placement.test.js',
   'singletons.test.js',
 ];
