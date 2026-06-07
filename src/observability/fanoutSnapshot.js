@@ -123,6 +123,51 @@ function computeFanoutSnapshot({ roomManager, transportManager, arn }) {
   return { expected, actual, participants, producers, byKind };
 }
 
+// Orphan-target sweep — RoomMembership-leak signal.
+//
+// An "orphan target" is an arn for which this pod holds at least one piped
+// producer (i.e. this pod was the receiving side of a mesh fan-out from
+// another pod) BUT has zero local consumer transports for that arn. That
+// shape means the producer-side viewer filter said "fan out to this pod"
+// when no local viewer actually wanted the stream — usually a stuck
+// RoomMembership mark or a viewer that disconnected without unmarking.
+//
+// We walk `meshPipeManager.pipedProducers` once to collect the unique set
+// of receiving-side arns, then count local consumer transports per arn
+// via the transportManager. The result is a single integer (orphan-arn
+// count) that pairs with the per-pod sfu_pipe_orphan_targets gauge.
+//
+// All pipedProducers entries are receiving-side by construction — the map
+// is only written from handleRemoteProduce (MeshPipeManager.js). The
+// sending side never indexes here.
+function computePipeOrphanTargets(meshPipeManager, transportManager) {
+  // Defensive: missing manager → no orphans visible. Same shape as a pod
+  // that hasn't joined the mesh yet (zero piped producers).
+  if (!meshPipeManager || !meshPipeManager.pipedProducers
+      || typeof meshPipeManager.pipedProducers.values !== 'function') {
+    return 0;
+  }
+  const arns = new Set();
+  try {
+    for (const info of meshPipeManager.pipedProducers.values()) {
+      if (info && typeof info.roomId === 'string' && info.roomId.length > 0) {
+        arns.add(info.roomId);
+      }
+    }
+  } catch (_) {
+    // Restart-race: pipedProducers being mutated mid-iteration. Treat as
+    // zero — the next call lands a coherent value.
+    return 0;
+  }
+  if (arns.size === 0) return 0;
+  let orphans = 0;
+  for (const arn of arns) {
+    if (_localConsumerCount(transportManager, arn) === 0) orphans++;
+  }
+  return orphans;
+}
+
 module.exports = {
-  computeFanoutSnapshot
+  computeFanoutSnapshot,
+  computePipeOrphanTargets
 };
