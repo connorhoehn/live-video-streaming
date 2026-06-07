@@ -344,6 +344,29 @@ const consumersPerPod = new promClient.Gauge({
   registers: [register]
 });
 
+// Per-arn channel-ready gauge — flips to 1 the moment the first WHIP
+// publisher transport reaches DTLS=connected for the arn (i.e. the
+// channel is genuinely joinable from the SFU side), and flips back to
+// 0 when RoomManager closes the room. Disambiguates the 5 hangout
+// failure classes documented in
+// websocket-gateway/e2e/tests/hangout/FAILURE-MODES.md:
+//
+//   - announce-race        → channelReady=1 but gateway hasn't published
+//                            the discovery event yet
+//   - ARN mismatch         → channelReady absent on the arn the FE expects
+//   - capacity-counter drift → channelReady=1 but transports rejected
+//   - stale presence after SFU GC → channelReady was 1, now 0
+//   - join-while-empty     → channelReady=0 when the FE tries to join
+//
+// Without this, every failure surfaces as the same generic pixel-variance
+// timeout in Playwright.
+const channelReady = new promClient.Gauge({
+  name: 'sfu_channel_ready',
+  help: 'Per-arn channel-ready flag — 1 when at least one WHIP publisher has reached DTLS=connected and the channel is genuinely joinable from this pod. 0 before that and after the room closes.',
+  labelNames: ['node_id', 'arn_hash'],
+  registers: [register]
+});
+
 // Counter for label values dropped due to closed-set validation. Mirrors
 // the discipline applied elsewhere (producer-state outcomes, first-media
 // kinds): if a future code path leaks an unexpected `kind`, it lands in a
@@ -692,6 +715,48 @@ function setFanoutCounts(arn, expected, actual) {
   } catch (_) { /* defensive */ }
 }
 
+// Per-arn first-DTLS-connect tracking. The set lives in the metrics
+// module so the idempotency guarantee survives a caller that fires
+// multiple producer transports concurrently — only the first hits
+// the gauge + log. Cleared by clearChannelReady() on room close so
+// a recycled arn can announce again.
+const _channelReadyArns = new Set();
+
+/**
+ * Mark a channel as ready (first WHIP publisher reached DTLS=connected).
+ * Idempotent: returns true only on the first call per arn (per process);
+ * subsequent calls return false. Callers should emit a structured
+ * channel-ready log when the return value is true.
+ *
+ * @param {string} arn
+ * @returns {boolean} true if this was the first call for this arn
+ */
+function markChannelReady(arn) {
+  if (!arn) return false;
+  if (_channelReadyArns.has(arn)) return false;
+  _channelReadyArns.add(arn);
+  try {
+    channelReady.labels(nodeLabel(), arnHash(arn)).set(1);
+  } catch (_) { /* defensive */ }
+  return true;
+}
+
+/**
+ * Clear the channel-ready flag for an arn (room closed / channel
+ * deleted). Idempotent. After this, the next markChannelReady() for
+ * the same arn will return true again — supports arn recycling.
+ *
+ * @param {string} arn
+ */
+function clearChannelReady(arn) {
+  if (!arn) return;
+  if (!_channelReadyArns.has(arn)) return;
+  _channelReadyArns.delete(arn);
+  try {
+    channelReady.labels(nodeLabel(), arnHash(arn)).set(0);
+  } catch (_) { /* defensive */ }
+}
+
 // compose-grid (post-processing) metrics. The on-demand POST
 // /:arn/recordings/:recordingId/compose endpoint runs an async ffmpeg
 // xstack job; these series let the dashboard show queue saturation,
@@ -931,6 +996,8 @@ module.exports = {
   observeFirstMedia,
   setFanoutCounts,
   clearFanoutCounts,
+  markChannelReady,
+  clearChannelReady,
   // per-(arn × pod × kind) consumer-count gauge
   setConsumersPerPod,
   clearConsumersPerPod,

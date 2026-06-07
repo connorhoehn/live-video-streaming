@@ -99,10 +99,20 @@ function _attachAutoCleanup(transport) {
  * Attach DTLS + ICE observers to a freshly-created WebRtcTransport so we can
  * record handshake latency + selected candidate-pair type in Prometheus.
  * Idempotent: safe to call once per transport.
+ *
+ * @param {object} transport  mediasoup WebRtcTransport
+ * @param {object} [ctx]      caller context
+ * @param {string} [ctx.arn]  channel arn (for producer transports — drives
+ *                            the per-arn channel-ready signal). If omitted,
+ *                            channel-ready is not emitted for this transport.
+ * @param {string} [ctx.type] 'producer' | 'consumer' — only producer
+ *                            transports emit channel-ready.
  */
-function _attachWebRtcMetrics(transport) {
+function _attachWebRtcMetrics(transport, ctx) {
   const t0 = Date.now();
   let settled = false;
+  const arn = ctx && ctx.arn;
+  const isProducer = ctx && ctx.type === 'producer';
   const resolve = (result) => {
     if (settled) return;
     settled = true;
@@ -111,7 +121,30 @@ function _attachWebRtcMetrics(transport) {
   };
   transport.on('dtlsstatechange', (state) => {
     log.debug({ transportId: transport.id, dtlsState: state }, 'DTLS state change');
-    if (state === 'connected') resolve('success');
+    if (state === 'connected') {
+      resolve('success');
+      // hub#1352 — channel-ready signal. The first WHIP publisher to
+      // reach DTLS=connected on a given arn flips sfu_channel_ready=1
+      // and emits a structured log. Disambiguates the 5 hangout failure
+      // classes documented in
+      // websocket-gateway/e2e/tests/hangout/FAILURE-MODES.md without
+      // requiring the on-call to correlate gateway timestamps with SFU
+      // logs. The metrics module owns idempotency so multiple concurrent
+      // publishers don't double-fire.
+      if (isProducer && arn) {
+        try {
+          const wasFirst = metrics.markChannelReady(arn);
+          if (wasFirst) {
+            log.info({
+              arn,
+              transportId: transport.id,
+              dtlsHandshakeDurSec: (Date.now() - t0) / 1000,
+              event: 'channel-ready-for-join',
+            }, 'channel ready for join (first WHIP publisher DTLS-connected)');
+          }
+        } catch (_) { /* defensive — metrics must not crash transports */ }
+      }
+    }
     else if (state === 'failed') {
       log.warn({ transportId: transport.id, dtlsState: state }, 'DTLS handshake failed');
       resolve('error');
@@ -310,7 +343,7 @@ class TransportManager extends EventEmitter {
         try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
       });
       try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
-      _attachWebRtcMetrics(transport);
+      _attachWebRtcMetrics(transport, { arn: options.roomId, type: 'producer' });
       _attachAutoCleanup(transport);
 
       log.info({ transportId: transport.id, type: 'producer', roomId: options.roomId, participantId: options.participantId }, 'WebRTC transport created');
@@ -422,7 +455,7 @@ class TransportManager extends EventEmitter {
         try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
       });
       try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
-      _attachWebRtcMetrics(transport);
+      _attachWebRtcMetrics(transport, { arn: options.roomId, type: 'consumer' });
       _attachAutoCleanup(transport);
 
       log.info({ transportId: transport.id, type: 'consumer', roomId: options.roomId, participantId: options.participantId }, 'WebRTC transport created');
@@ -1180,3 +1213,4 @@ class TransportManager extends EventEmitter {
 module.exports = TransportManager;
 // Exported for direct unit testing — production callers go through the class.
 module.exports._attachAutoCleanup = _attachAutoCleanup;
+module.exports._attachWebRtcMetrics = _attachWebRtcMetrics;

@@ -489,6 +489,17 @@ class Application {
 
     this.dependencies.roomManager = new RoomManager();
 
+    // Clear the per-arn channel-ready gauge when a room closes so the
+    // signal accurately reflects "channel is currently joinable on this
+    // pod" rather than staying pinned at 1 forever. markChannelReady
+    // fires on first WHIP publisher DTLS-connect (TransportManager).
+    try {
+      const metrics = require('./observability/metrics');
+      this.dependencies.roomManager.on('roomClosed', ({ roomId }) => {
+        try { metrics.clearChannelReady(roomId); } catch (_) { /* */ }
+      });
+    } catch (_) { /* metrics is best-effort, never block boot */ }
+
     // Per-channel realtime push hub. Consumed by:
     //  - WHIP / channel transport handlers (producer.added / removed)
     //  - stageWsServer (/api/channels/:arn/ws) — fan-out to Stage SDK clients
