@@ -318,6 +318,52 @@ channelForwardProxiedTotal.labels('whip', 'error').inc(0);
 channelForwardProxiedTotal.labels('whep', 'success').inc(0);
 channelForwardProxiedTotal.labels('whep', 'error').inc(0);
 
+// Placement-aware claim (D1 / hub#1365).
+//
+// `channel_claim_redirected_total{reason}` — incremented when claim()
+// returns `{owned:false, redirect:<peer>}` instead of attempting the
+// Redis lease race locally. Labels:
+//   reason='placement'        — peerLoadGossip says a peer is materially
+//                               less loaded (delta > REDIRECT_MARGIN).
+//   reason='admission_pickoff'— future D2 surface: the admission gate
+//                               on this pod is saturated AND a peer has
+//                               headroom; route there instead of 503'ing.
+//
+// `channel_claim_redirect_loop_avoided_total` — incremented when the
+// hop cap (MAX_PLACEMENT_HOPS) trips: the inbound carried
+// X-Sfu-Placement-Hop>=cap, so we go straight to local claim() and skip
+// the placement consult. Sustained non-zero rate = the placement
+// algorithm is unstable across pods (two pods disagree on the winner
+// and ping-pong).
+//
+// `channel_claim_placement_skew` — gauge sampled on every placement
+// redirect: `(selfScore - chosenScore) / selfScore` clamped to [0, 1].
+// 0 = no skew (we're as loaded as the winner — almost never reached
+// because of REDIRECT_MARGIN). 1 = the chosen peer has zero load. Sits
+// in (REDIRECT_MARGIN, 1] in healthy operation.
+const channelClaimRedirectedTotal = new Counter({
+  name: 'channel_claim_redirected_total',
+  help: 'ChannelRouter.claim() short-circuited with a redirect-to-peer decision',
+  labelNames: ['reason'],
+  registers: [register]
+});
+channelClaimRedirectedTotal.labels('placement').inc(0);
+channelClaimRedirectedTotal.labels('admission_pickoff').inc(0);
+
+const channelClaimRedirectLoopAvoidedTotal = new Counter({
+  name: 'channel_claim_redirect_loop_avoided_total',
+  help: 'ChannelRouter.claim() hit the placement-hop cap and forced a local claim',
+  registers: [register]
+});
+channelClaimRedirectLoopAvoidedTotal.inc(0);
+
+const channelClaimPlacementSkew = new Gauge({
+  name: 'channel_claim_placement_skew',
+  help: 'Most-recent placement decision skew: (selfScore - chosenScore) / selfScore, in [0,1]',
+  registers: [register]
+});
+channelClaimPlacementSkew.set(0);
+
 module.exports = {
   // Metric objects (exposed for tests and advanced wiring; prefer setters below).
   clusterSize,
@@ -339,6 +385,9 @@ module.exports = {
   recordingSilentEmptyTotal,
   recordingDeadProducerTotal,
   channelForwardProxiedTotal,
+  channelClaimRedirectedTotal,
+  channelClaimRedirectLoopAvoidedTotal,
+  channelClaimPlacementSkew,
   admissionGateUtilization,
   activeSessions,
   mediasoupWorkerCpuSecondsTotal,
@@ -375,6 +424,17 @@ module.exports = {
   // semantics (success = proxy hop worked end-to-end; error = transport
   // failure, 5xx upstream, timeout, or no known owner).
   incChannelForwardProxied: (kind, status) => channelForwardProxiedTotal.labels(kind, status).inc(),
+  // Placement-aware claim (D1). reason: 'placement' | 'admission_pickoff'.
+  incChannelClaimRedirected: (reason) =>
+    channelClaimRedirectedTotal.labels(reason || 'placement').inc(),
+  // Hop-cap tripped — placement step skipped for this claim.
+  incChannelClaimRedirectLoopAvoided: () => channelClaimRedirectLoopAvoidedTotal.inc(),
+  // Most-recent (selfScore - chosenScore) / selfScore. Clamp callers to [0,1].
+  setChannelClaimPlacementSkew: (skew) => {
+    const v = Number(skew);
+    if (!Number.isFinite(v)) return;
+    channelClaimPlacementSkew.set(Math.max(0, Math.min(1, v)));
+  },
   setActiveSessions: (n) => activeSessions.set(n),
   // Pass the per-interval delta (seconds of CPU consumed since last sample).
   // Counter is monotonic; gauge is instantaneous fraction-of-one-core.

@@ -42,6 +42,12 @@ const http = require('http');
 
 const { LeasedKVLock } = require('distributed-core/cluster/locks');
 const RedisLeaseStore = require('./RedisLeaseStore');
+const { composeLoadScore, pickLeastLoadedPeer } = require('./placement');
+const {
+  MAX_PLACEMENT_HOPS,
+  REDIRECT_MARGIN,
+  isPlacementAwareClaimEnabled,
+} = require('../utils/constants');
 
 const DEFAULT_LEASE_TTL_MS = 30000;
 const RESOURCE_PREFIX = 'channels:';
@@ -218,10 +224,29 @@ class ChannelRouter {
    * returns immediately. If a remote pod owns it, returns `owned: false`
    * with the foreign owner's nodeId.
    *
+   * Placement-aware redirect (D1 / hub#1365): when LVS_PLACEMENT_AWARE_CLAIM
+   * is on AND `hopCount === 0`, the method consults peerLoadGossip BEFORE
+   * racing the Redis lease. If a peer is materially less loaded (delta >
+   * REDIRECT_MARGIN), we return `{ owned: false, redirect: <bestNodeId> }`
+   * so the WHIP handler proxies the SDP exchange to that peer rather than
+   * squatting locally. On `hopCount >= 1` the placement step is skipped
+   * to prevent redirect loops between disagreeing pods.
+   *
    * @param {string} arn
-   * @returns {Promise<{ owned: boolean, ownerNodeId: string | null }>}
+   * @param {object} [opts]
+   * @param {number} [opts.hopCount=0] - count of prior placement hops this
+   *                                     claim has been through. Wired by
+   *                                     the WHIP handler from the
+   *                                     `X-Sfu-Placement-Hop` request
+   *                                     header.
+   * @param {object} [opts.req]        - inbound Express request (optional).
+   *                                     Currently unused; reserved for the
+   *                                     admission_pickoff branch (D2) so
+   *                                     the helper can read req-scoped
+   *                                     admission-gate state.
+   * @returns {Promise<{ owned: boolean, ownerNodeId: string | null, redirect?: string }>}
    */
-  async claim(arn) {
+  async claim(arn, { hopCount = 0, req } = {}) {
     if (!arn || typeof arn !== 'string') {
       throw new Error('ChannelRouter.claim: arn must be a non-empty string');
     }
@@ -230,6 +255,36 @@ class ChannelRouter {
     const resourceId = this._resourceId(arn);
     if (this.router && this.router.isLocal(resourceId)) {
       return { owned: true, ownerNodeId: this.nodeId };
+    }
+
+    // Placement-aware redirect (D1). Behind a feature flag — when disabled
+    // we fall straight through to the legacy lease-race path. Defensive
+    // throughout: any failure in the placement step is treated as "abstain
+    // and claim locally," not as a 5xx — placement is an optimization, not
+    // a correctness primitive.
+    //
+    // hop-cap: incoming request with hopCount >= MAX_PLACEMENT_HOPS means
+    // we've already been bounced once; force a local claim and tick the
+    // loop-avoided counter so operators see when the algorithm is unstable.
+    if (isPlacementAwareClaimEnabled() && hopCount >= MAX_PLACEMENT_HOPS) {
+      this._incPlacementMetric('loopAvoided');
+      this.logger.info(
+        { arn, hopCount, cap: MAX_PLACEMENT_HOPS },
+        'placement: hop cap reached — forcing local claim'
+      );
+    } else if (isPlacementAwareClaimEnabled() && hopCount === 0) {
+      try {
+        const redirect = await this._maybePlacementRedirect(arn);
+        if (redirect) {
+          return redirect; // { owned:false, ownerNodeId:null, redirect:<peer> }
+        }
+      } catch (err) {
+        // Never let placement throw — fall through to legacy path.
+        this.logger.warn(
+          { arn, err: err && err.message },
+          'placement consult failed — falling through to local claim'
+        );
+      }
     }
 
     // Step 1: acquire the Redis lease. If a peer holds a live lease we lose.
@@ -757,14 +812,33 @@ class ChannelRouter {
    *     does NOT throw — any failure to reach the owner is surfaced as
    *     a 502/503/504 status on `res`.
    *
+   * Placement-aware redirect (D1) callers pass `overrideTarget` to forward
+   * the inbound to a peer chosen by the placement algorithm rather than the
+   * current entity-registry owner. `extraHeaders` is merged into the
+   * outbound request — used to stamp `X-Sfu-Placement-Hop` so the receiving
+   * pod sees the running hop count and skips its own placement consult.
+   *
    * @param {string} arn
    * @param {object} req - Express request
    * @param {object} res - Express response
+   * @param {object} [opts]
+   * @param {string} [opts.overrideTarget]   - nodeId to forward to,
+   *                                            bypassing getOwnerNodeId().
+   *                                            Used for placement redirect.
+   * @param {Object<string,string>} [opts.extraHeaders] - additional headers
+   *                                            stamped on the outbound
+   *                                            request (case-insensitive
+   *                                            wire-side; spelled as-is).
    * @returns {Promise<void>}
    */
-  async proxyRequestToOwner(arn, req, res) {
+  async proxyRequestToOwner(arn, req, res, { overrideTarget, extraHeaders } = {}) {
     const startMs = Date.now();
-    const ownerNodeId = await this.getOwnerNodeId(arn);
+    // Placement redirect bypasses the ownership lookup: the target is
+    // explicitly the peer the load-aware placement algorithm chose, not
+    // necessarily the channel's current entity-registry owner. The receiving
+    // pod's own claim() (driven by the hop-stamped header) decides whether
+    // to accept ownership or fall through to its own local claim.
+    const ownerNodeId = overrideTarget || (await this.getOwnerNodeId(arn));
     if (!ownerNodeId) {
       this.logger.warn({ arn }, 'channel-forward: no owner — returning 503');
       this._incForwardMetric('whip', 'error', req);
@@ -801,11 +875,32 @@ class ChannelRouter {
     const kind = this._kindFromReq(req);
     const originalUrl = req.originalUrl || req.url || '';
     const path = originalUrl || `/api/channels/${encodeURIComponent(arn)}/${kind}`;
-    const headers = { 'X-Sfu-Proxied': '1' };
+    // Placement-redirect proxies (overrideTarget set) intentionally do NOT
+    // stamp X-Sfu-Proxied: 1 — that header tells the receiver "skip
+    // claim() and serve locally," which is wrong for a placement
+    // redirect: the receiver IS the intended owner and needs to run
+    // claim() (with the bumped X-Sfu-Placement-Hop forcing the hop-cap
+    // short-circuit so it skips the placement consult and goes straight
+    // to the lease race). Regular owner-proxy hops keep stamping the
+    // header — the receiver already owns the channel and handles locally.
+    const headers = {};
+    if (!overrideTarget) {
+      headers['X-Sfu-Proxied'] = '1';
+    }
     if (req.headers['content-type']) headers['Content-Type'] = req.headers['content-type'];
     if (req.headers['authorization']) headers['Authorization'] = req.headers['authorization'];
     if (req.headers['idempotency-key']) headers['Idempotency-Key'] = req.headers['idempotency-key'];
     if (req.headers['if-match']) headers['If-Match'] = req.headers['if-match'];
+    // Caller-supplied headers (placement-hop stamp etc). Merged last so a
+    // caller can intentionally override a forwarded request header — e.g.
+    // bump X-Sfu-Placement-Hop without the caller re-forwarding it from
+    // req.headers.
+    if (extraHeaders && typeof extraHeaders === 'object') {
+      for (const [k, v] of Object.entries(extraHeaders)) {
+        if (v == null) continue;
+        headers[k] = String(v);
+      }
+    }
 
     const log = this.logger;
     log.info({ arn, ownerNodeId, host: addr.host, port: addr.port, path, method: req.method },
@@ -938,6 +1033,97 @@ class ChannelRouter {
         m.incChannelForwardProxied(kind, status);
       }
     } catch (_) { /* metrics unavailable — ignore */ }
+  }
+
+  // Tick a placement metric. Lazy-required for the same reason as
+  // _incForwardMetric. action: 'redirected' | 'loopAvoided' | 'skew'.
+  _incPlacementMetric(action, opts = {}) {
+    try {
+      const m = require('../observability/cluster-metrics');
+      if (!m) return;
+      if (action === 'redirected' && typeof m.incChannelClaimRedirected === 'function') {
+        m.incChannelClaimRedirected(opts.reason || 'placement');
+      } else if (action === 'loopAvoided' && typeof m.incChannelClaimRedirectLoopAvoided === 'function') {
+        m.incChannelClaimRedirectLoopAvoided();
+      } else if (action === 'skew' && typeof m.setChannelClaimPlacementSkew === 'function') {
+        m.setChannelClaimPlacementSkew(opts.skew);
+      }
+    } catch (_) { /* metrics unavailable — ignore */ }
+  }
+
+  /**
+   * Placement consult — returns a redirect result `{owned:false,
+   * redirect:<peer>}` when peerLoadGossip says a peer is materially less
+   * loaded than us, or null to fall through to the legacy lease-race path.
+   *
+   * Defensive paths (D1 §5):
+   *   - peerLoadGossip not wired → null (cold cluster / dev rig)
+   *   - empty peer map → null (single-pod cluster)
+   *   - no peer passes freshness + headroom filters → null (stale data)
+   *   - chosen peer is self → null (we ARE the best candidate)
+   *   - (selfScore - bestScore) / selfScore <= REDIRECT_MARGIN → null
+   *     (near-equal — don't thrash)
+   *   - selfScore is 0 (no published sample yet) → null (we can't
+   *     compute a delta yet; let the legacy path own it)
+   */
+  async _maybePlacementRedirect(arn) {
+    if (!this.peerLoadGossip
+        || typeof this.peerLoadGossip.getPeerLoadMap !== 'function') {
+      return null;
+    }
+    let peerLoadMap;
+    try {
+      peerLoadMap = await this.peerLoadGossip.getPeerLoadMap();
+    } catch (err) {
+      this.logger.warn({ arn, err: err && err.message }, 'placement: peer-load read failed');
+      return null;
+    }
+    if (!peerLoadMap || typeof peerLoadMap.entries !== 'function' || peerLoadMap.size === 0) {
+      return null;
+    }
+
+    // Compose this pod's score from its own published sample. Without a
+    // self sample we can't compute a delta — fall through and let the
+    // legacy path decide.
+    const selfEntry = peerLoadMap.get(this.nodeId);
+    if (!selfEntry) return null;
+    const selfScore = composeLoadScore(selfEntry);
+    if (!Number.isFinite(selfScore) || selfScore <= 0) return null;
+
+    // Pick the least-loaded eligible peer. Exclude self so we don't
+    // pick ourselves as the redirect target.
+    const choice = pickLeastLoadedPeer({
+      peerLoadMap,
+      exclude: new Set([this.nodeId]),
+    });
+    if (!choice || !choice.nodeId) return null;
+
+    // Sanity: the chosen peer MUST be in alive membership — placement
+    // can't redirect to a corpse. Treat absence as "skip placement,
+    // claim locally" rather than 5xx; the data plane stays up.
+    if (this.clusterManager && typeof this.clusterManager.getMembership === 'function') {
+      try {
+        const membership = this.clusterManager.getMembership();
+        const peer = membership && typeof membership.get === 'function'
+          ? membership.get(choice.nodeId) : null;
+        if (!peer) return null;
+        if (peer.status && peer.status !== 'ALIVE' && peer.status !== 'SUSPECT') return null;
+      } catch (_) { return null; }
+    }
+
+    const delta = (selfScore - choice.score) / selfScore;
+    if (!Number.isFinite(delta) || delta <= REDIRECT_MARGIN) return null;
+
+    // Record the placement decision metrics. Skew is the same delta we
+    // gated on, clamped to [0,1] by the metric setter.
+    this._incPlacementMetric('redirected', { reason: 'placement' });
+    this._incPlacementMetric('skew', { skew: delta });
+
+    this.logger.info(
+      { arn, redirect: choice.nodeId, selfScore, peerScore: choice.score, delta },
+      'placement: redirecting claim to less-loaded peer'
+    );
+    return { owned: false, ownerNodeId: null, redirect: choice.nodeId };
   }
 }
 
