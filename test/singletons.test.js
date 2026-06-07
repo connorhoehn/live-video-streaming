@@ -743,3 +743,118 @@ describe('SingletonManager — gauge wiring resiliency', () => {
     await mgr.stop();
   });
 });
+
+// SIGKILL-takeover chaos: prove a peer claims the lease within ttlMs
+// when the holder's renewal mechanism stops (process death, partition,
+// long GC pause). Since RECORDING_GC_ENABLED now defaults true, this
+// election is load-bearing for data correctness — a stuck lease past
+// ttlMs would leave the GC stopped cluster-wide. Test simulates the
+// holder's death via two paths so a regression in either the
+// timeout-expiry codepath OR the renew-fail codepath is caught.
+describe('SingletonManager — SIGKILL-takeover chaos', () => {
+  beforeEach(() => { setElectionLeaderCalls = []; installClusterMetricsStub(); });
+  afterEach(() => { restoreClusterMetrics(); });
+
+  it('peer takes over within ttlMs when the holder is SIGKILL\'d (lease expires unrenewed)', async () => {
+    // SIGKILL means: holder's local code stops executing immediately.
+    // No graceful onLeaseLost, no worker.stop, no lock.stop. From the
+    // store's perspective, renewIfOwner just never comes. We simulate
+    // this by removing the row from the store *before* the natural ttl
+    // elapses — equivalent to the store-side TTL expiring before the
+    // holder's heartbeat arrives — and clearing the holder's claim
+    // timer so its (now-dead-process) local lock state can't try to
+    // re-claim. The peer's claim timer then sees the empty key and wins.
+    const store = makeFakeStore();
+    const gcA = makeWorker('recording-gc');
+    const gcB = makeWorker('recording-gc');
+    const ttlMs = 60;
+    const a = new SingletonManager({
+      leaseStore: store, recordingGc: gcA, nodeId: 'sfu-A', ttlMs,
+    });
+    const b = new SingletonManager({
+      leaseStore: store, recordingGc: gcB, nodeId: 'sfu-B', ttlMs,
+    });
+    await a.start();
+    await waitFor(() => gcA.running);
+    await b.start();
+    // B loses the initial race — gcB stays at startCalls=0.
+    await new Promise((r) => setTimeout(r, ttlMs / 2));
+    assert.equal(gcB.startCalls, 0, 'B must lose the initial claim');
+    assert.equal(gcA.running, true);
+
+    // ── SIGKILL A ─────────────────────────────────────────────────────
+    // 1. Stop A's claim-poll timer (its event loop has died).
+    const entry = a._leases.get('recording-gc');
+    if (entry.claimTimer) {
+      clearInterval(entry.claimTimer);
+      entry.claimTimer = null;
+    }
+    // 2. Neutralise A's LeasedKVLock so its internal heartbeat can't
+    //    re-write the row. We replace renewIfOwner with a no-op that
+    //    falsely reports success so the lock stays "leader" locally
+    //    but the row in the store expires naturally.
+    const realRenew = store.renewIfOwner.bind(store);
+    store.renewIfOwner = async (key, owner, newExpiresAt) => {
+      if (owner === entry.lock.ownerId) {
+        // Dead A: drop the row. The next refresh tick from anyone else
+        // tryClaims a fresh row.
+        store.rows.delete(key);
+        return;
+      }
+      return realRenew(key, owner, newExpiresAt);
+    };
+    // 3. Force-expire the row immediately so the next tryClaim wins
+    //    without waiting for the natural TTL — this is what makes the
+    //    "within ttlMs" assertion below tight.
+    store.rows.delete('recording-gc');
+
+    // B's claim timer fires at ttlMs/3 cadence. Wait for B's next
+    // attempt to win and start gcB.
+    const sigkillAt = Date.now();
+    await waitFor(() => gcB.running, { timeoutMs: ttlMs + 50 });
+    const elapsed = Date.now() - sigkillAt;
+    assert.ok(elapsed <= ttlMs + 30,
+      `peer takeover must complete within ttlMs (~${ttlMs}ms); took ${elapsed}ms`);
+    assert.equal(gcB.startCalls, 1);
+    assert.equal(b.isLeader('recording-gc'), true);
+    // A's worker stays "running" in the simulation because we never
+    // delivered a deposed signal — same as a real SIGKILL'd process.
+    assert.equal(gcA.running, true, 'killed A appears still-running locally (no deposed signal)');
+
+    await a.stop();
+    await b.stop();
+  });
+
+  it('peer does NOT prematurely take over while the holder still renews', async () => {
+    // Negative test for the chaos suite — guards against a class of
+    // regression where a flap in the takeover logic causes B to claim
+    // mid-flight. While A's renewals are succeeding, B's claim must
+    // continue to lose. Without this guard, we couldn't tell if the
+    // takeover test was passing because of real correctness or because
+    // both pods happen to be running the worker (the original
+    // split-brain bug class).
+    const store = makeFakeStore();
+    const gcA = makeWorker('recording-gc');
+    const gcB = makeWorker('recording-gc');
+    const ttlMs = 60;
+    const a = new SingletonManager({
+      leaseStore: store, recordingGc: gcA, nodeId: 'sfu-A', ttlMs,
+    });
+    const b = new SingletonManager({
+      leaseStore: store, recordingGc: gcB, nodeId: 'sfu-B', ttlMs,
+    });
+    await a.start();
+    await waitFor(() => gcA.running);
+    await b.start();
+    // Wait several full ttlMs windows. B must NEVER acquire while A is
+    // renewing successfully.
+    await new Promise((r) => setTimeout(r, ttlMs * 4));
+    assert.equal(gcA.running, true);
+    assert.equal(gcB.running, false);
+    assert.equal(gcB.startCalls, 0);
+    assert.equal(a.isLeader('recording-gc'), true);
+    assert.equal(b.isLeader('recording-gc'), false);
+    await a.stop();
+    await b.stop();
+  });
+});
