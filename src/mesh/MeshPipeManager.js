@@ -23,6 +23,19 @@ const log = require('../log').child({ subsystem: 'mesh-pipe' });
 const SCAN_INTERVAL_MS = 3000;
 const MAX_PIPE_FAILURES = 3;
 
+// Idle-pipe sweep cadence + default TTL. Both are env-tunable:
+//   MESH_PIPE_IDLE_SWEEP_INTERVAL_MS  — how often we scan for cold pipes
+//   MESH_PIPE_IDLE_TTL_MS             — minimum quiet-time before a pipe
+//                                        with zero piped producers is closed
+// Default TTL is intentionally generous (5min) — a brief silent gap (mute,
+// codec re-negotiation, fan-out gap mid-call) should NOT trigger teardown,
+// only sustained "no producers + no traffic" idle. The sweep + TTL are the
+// memory-safety net for the viewer-filtered fan-out gate (CHANGE 1):
+// when a viewer pod disappears we want its dead pipes harvested before
+// they accumulate.
+const PIPE_IDLE_SWEEP_INTERVAL_MS = Number(process.env.MESH_PIPE_IDLE_SWEEP_INTERVAL_MS) || 60_000;
+const DEFAULT_PIPE_IDLE_TTL_MS = Number(process.env.MESH_PIPE_IDLE_TTL_MS) || 5 * 60_000;
+
 // Adapter for callers that haven't been migrated to the coordination façade
 // yet (constructed with `redisMesh` only). Mirrors the membership subset of
 // `src/cluster/coordination.js` so the rest of this class can be uniform.
@@ -50,6 +63,13 @@ class MeshPipeManager extends EventEmitter {
     // removed (hub#1007) — peerMessaging + peerDispatcher are required.
     peerMessaging,
     peerDispatcher,
+    // Optional. When provided AND env MESH_FANOUT_FILTER_ENABLED='true',
+    // fanOutProducer() consults `roomMembership.getViewerPodsForArn(arn)`
+    // and only fans out to pods that have at least one local viewer for
+    // the arn. Migration safety net: null roomMembership preserves the
+    // pre-existing "fan-out to every peer" behavior verbatim.
+    roomMembership,
+    pipeIdleTtlMs,
   }) {
     super();
     // Listener cap: RecordingManager and any future cross-pod consumers
@@ -80,6 +100,35 @@ class MeshPipeManager extends EventEmitter {
     this.peerMessaging = peerMessaging || null;
     this.peerDispatcher = peerDispatcher || null;
 
+    // RoomMembership injection — see constructor doc above. May be null.
+    this.roomMembership = roomMembership || null;
+
+    // Per-pipe last-activity timestamp (ms epoch). Updated on every
+    // outbound mesh.pipe.produce send AND every inbound handleRemoteProduce
+    // success — both directions count as keep-alive. Distinct from the
+    // pipe object itself so we can sweep cheaply by iterating one map
+    // without dragging in transport state.
+    this._pipeActivity = new Map();
+
+    // Idle-pipe sweep state.
+    this._pipeIdleTtlMs = Number(pipeIdleTtlMs) || DEFAULT_PIPE_IDLE_TTL_MS;
+    this._idleSweepTimer = null;
+
+    // Late-join blind-window state (CHANGE 3). `_knownPeers` snapshots
+    // peer ids seen on the previous _scan tick so we can detect first-time
+    // appearances and immediately re-fan our local in-flight producers to
+    // them — closing the (up to SCAN_INTERVAL_MS) window where a peer is
+    // alive but our publisher state hasn't reached them yet.
+    this._knownPeers = new Set();
+
+    // arn -> Map<producerId, { producer, participantId }>. Populated by
+    // fanOutProducer so the _scan late-join recovery path can re-issue
+    // fan-out for in-flight local producers without having to call back
+    // into RoomManager. Entries are removed via the producer's
+    // observer.once('close') hook so a closed producer never gets
+    // resurrected by a late-join sweep.
+    this._localArnProducers = new Map();
+
     this._scanTimer = null;
   }
 
@@ -94,6 +143,16 @@ class MeshPipeManager extends EventEmitter {
       log.error({ err: err.message }, 'scan error');
     }), SCAN_INTERVAL_MS);
     this._scan().catch(() => {});
+
+    // Idle-pipe sweep — CHANGE 2. Independent timer so the heavy network
+    // path (_scan) and the bookkeeping path (sweep) don't share a budget
+    // and one slow tick can't starve the other.
+    this._idleSweepTimer = setInterval(() => {
+      try { this._sweepIdlePipes(); }
+      catch (err) { log.error({ err: err.message }, 'idle sweep error'); }
+    }, PIPE_IDLE_SWEEP_INTERVAL_MS);
+    if (typeof this._idleSweepTimer.unref === 'function') this._idleSweepTimer.unref();
+
     // Broadcast aliveness so any peer holding a stale pipe to us drops it.
     this._broadcastReset().catch(err => {
       log.error({ err: err.message }, 'initial reset broadcast failed');
@@ -166,6 +225,16 @@ class MeshPipeManager extends EventEmitter {
       clearInterval(this._scanTimer);
       this._scanTimer = null;
     }
+    if (this._idleSweepTimer) {
+      clearInterval(this._idleSweepTimer);
+      this._idleSweepTimer = null;
+    }
+  }
+
+  // Alias — match the lifecycle vocabulary other subsystems use (e.g.
+  // TapManager.close, RecordingManager.close). Idempotent with stop().
+  close() {
+    this.stop();
   }
 
   async _scan() {
@@ -177,7 +246,30 @@ class MeshPipeManager extends EventEmitter {
     for (const remoteId of [...this.pipes.keys()]) {
       if (!activeIds.has(remoteId)) {
         this.evictPipe(remoteId, 'peer no longer active in Redis');
+        // Drop any idle bookkeeping for the gone peer — keeping it would
+        // leak into the sweep map even though the pipe is already torn down.
+        this._pipeActivity.delete(remoteId);
       }
+    }
+
+    // CHANGE 3 — late-join blind window. The fan-out trigger at WHIP
+    // time only sees peers present at that instant; any peer that joins
+    // AFTER the WHIP fan-out but BEFORE we make a second pass would
+    // silently miss in-flight producers until the publisher republished
+    // (i.e. never, in steady state — black screen on the late peer).
+    //
+    // Strategy: snapshot peers each tick. If a peer wasn't in the prior
+    // snapshot AND we have local producers fanned-out for one or more
+    // arns, immediately re-fan them. Preserves the lower-id-initiates
+    // rule (only the lower-id side acts) so two pods don't double-issue
+    // the same producer at each other.
+    const currentPeerIds = new Set();
+    for (const remote of nodes) {
+      if (remote.id !== this.nodeId) currentPeerIds.add(remote.id);
+    }
+    const newPeers = [];
+    for (const id of currentPeerIds) {
+      if (!this._knownPeers.has(id)) newPeers.push(id);
     }
 
     for (const remote of nodes) {
@@ -189,6 +281,75 @@ class MeshPipeManager extends EventEmitter {
           log.error({ remoteId: remote.id, err: err.message }, 'ensurePipe failed');
         });
       }
+    }
+
+    // Late-join recovery: re-fan local producers for any arns we publish
+    // to. Only triggers if WE are the lower-id side relative to the new
+    // peer — the higher-id side waits and the lower-id fan-out alone is
+    // enough to deliver the producer (mesh fan-out is unidirectional per
+    // producer). We don't await: fan-out errors are logged inside.
+    if (newPeers.length > 0 && this._localArnProducers.size > 0) {
+      for (const newPeerId of newPeers) {
+        if (!(this.nodeId < newPeerId)) continue;
+        for (const [arn, producerMap] of this._localArnProducers) {
+          if (producerMap.size === 0) continue;
+          log.info({
+            arn, newPeerId, producerCount: producerMap.size,
+          }, 'late-join recovery: re-fanning local producers to new peer');
+          for (const { producer, participantId } of producerMap.values()) {
+            this.fanOutProducer({ producer, roomId: arn, participantId })
+              .catch(err => log.warn({
+                arn, newPeerId, producerId: producer && producer.id, err: err.message
+              }, 'late-join fanOutProducer failed'));
+          }
+        }
+      }
+    }
+
+    this._knownPeers = currentPeerIds;
+  }
+
+  /**
+   * CHANGE 2 — Idle-pipe TTL sweep.
+   *
+   * For each pipe: count the piped producers attributed to it (by source
+   * node id). If zero AND last activity is older than `_pipeIdleTtlMs`,
+   * close it. Idle pipes accumulate in the viewer-filtered fan-out world
+   * (CHANGE 1): peer X is in our pipes map because we handshook with it
+   * at boot, but if no viewer on X has ever subscribed AND no producer
+   * has been fanned through, the transport is dead weight. The sweep is
+   * the back-pressure release.
+   *
+   * Producer count vs. last activity: BOTH conditions must hold. A
+   * recently-active pipe with zero producers in this instant is probably
+   * mid-fan-out (we just deleted the last one and are about to add a new
+   * one), so we wait for the next sweep window.
+   */
+  _sweepIdlePipes() {
+    if (this.pipes.size === 0) return;
+    const now = Date.now();
+    // Count piped producers per source pipe up front — O(pipedProducers)
+    // beats O(pipes × pipedProducers) at the inner loop.
+    const producerCountsByPipe = new Map();
+    for (const info of this.pipedProducers.values()) {
+      if (!info || !info.sourceNodeId) continue;
+      producerCountsByPipe.set(
+        info.sourceNodeId,
+        (producerCountsByPipe.get(info.sourceNodeId) || 0) + 1
+      );
+    }
+
+    for (const remoteId of [...this.pipes.keys()]) {
+      const producerCount = producerCountsByPipe.get(remoteId) || 0;
+      if (producerCount > 0) continue;
+      const lastActivity = this._pipeActivity.get(remoteId) || 0;
+      const idleMs = now - lastActivity;
+      if (idleMs <= this._pipeIdleTtlMs) continue;
+      log.info({
+        remoteId, idleMs, ttlMs: this._pipeIdleTtlMs,
+      }, 'idle-pipe sweep: closing pipe (zero producers, exceeded TTL)');
+      this.evictPipe(remoteId, `idle ${idleMs}ms > ttl ${this._pipeIdleTtlMs}ms`);
+      this._pipeActivity.delete(remoteId);
     }
   }
 
@@ -289,7 +450,46 @@ class MeshPipeManager extends EventEmitter {
    * tell each remote to call pipeTransport.produce on its end.
    */
   async fanOutProducer({ producer, roomId, participantId }) {
-    const nodes = (await this.coordination.getMembers()).filter(n => n.id !== this.nodeId);
+    // Track this producer for late-join recovery (CHANGE 3). Idempotent
+    // — re-fanning the same producer just overwrites the map entry.
+    if (producer && producer.id && roomId) {
+      this._trackLocalArnProducer(roomId, producer, participantId);
+    }
+
+    let nodes = (await this.coordination.getMembers()).filter(n => n.id !== this.nodeId);
+
+    // CHANGE 1 — Viewer-filtered fan-out. Gated behind
+    // MESH_FANOUT_FILTER_ENABLED='true' AND a roomMembership dependency.
+    // When the gate is closed (default, or roomMembership is null) we
+    // preserve the historic "fan out to every peer" behavior verbatim —
+    // this is the migration safety net. When the gate is open AND the
+    // arn has zero viewer pods, skip fan-out entirely; when it has some,
+    // restrict fan-out to those pods.
+    const filterEnabled = process.env.MESH_FANOUT_FILTER_ENABLED === 'true';
+    if (this.roomMembership && filterEnabled) {
+      let viewerPods;
+      try {
+        viewerPods = await this.roomMembership.getViewerPodsForArn(roomId);
+      } catch (err) {
+        log.warn({ arn: roomId, err: err.message },
+          'getViewerPodsForArn failed; falling back to fan-out to all peers');
+        viewerPods = null;
+      }
+      if (viewerPods) {
+        if (viewerPods.size === 0) {
+          log.info({ arn: roomId, producerId: producer && producer.id },
+            'no viewer pods, skipping fan-out for arn');
+          return;
+        }
+        const before = nodes.length;
+        nodes = nodes.filter(n => viewerPods.has(n.id));
+        log.debug({
+          arn: roomId, totalPeers: before, filteredPeers: nodes.length,
+          viewerPodCount: viewerPods.size,
+        }, 'viewer-filtered fan-out applied');
+      }
+    }
+
     for (const remote of nodes) {
       let pipe = this.pipes.get(remote.id);
       if (!pipe && this.nodeId < remote.id) {
@@ -326,6 +526,10 @@ class MeshPipeManager extends EventEmitter {
         });
 
         pipe.failures = 0;
+        // CHANGE 2 — outbound keep-alive. Every successful produce-RPC
+        // send is a vote that this pipe is healthy and in-use, so the
+        // idle sweep doesn't harvest it on the next tick.
+        this._pipeActivity.set(remote.id, Date.now());
         // hub#1236 — sourceNodeId + targetNodeId + durationMs on the
         // success line so on-call can compute per-hop pipe latency from
         // log queries without correlating two events.
@@ -371,6 +575,7 @@ class MeshPipeManager extends EventEmitter {
                   paused: pipeConsumer.producerPaused, roomId, participantId,
                 });
                 fresh.failures = 0;
+                this._pipeActivity.set(remote.id, Date.now());
                 log.info({ arn: roomId, remoteId: remote.id, producerId: producer.id, remoteProducerId: retryResult.id }, 'recovered fan-out after re-handshake');
               }
             } catch (e) {
@@ -459,6 +664,10 @@ class MeshPipeManager extends EventEmitter {
     this.pipedProducers.set(pipedProducer.id, {
       sourceNodeId, originalProducerId, kind, roomId, participantId
     });
+    // CHANGE 2 — inbound keep-alive. A peer pushing produce into us is
+    // the strongest possible signal that the pipe is alive; refresh the
+    // sweep clock so we don't reap a recently-fed pipe.
+    this._pipeActivity.set(sourceNodeId, Date.now());
     // Surface the piped producer to in-process subscribers (RecordingManager)
     // so a mid-recording cross-pod producer doesn't silently miss the
     // capture. Without this emit, RecordingManager's
@@ -585,6 +794,39 @@ class MeshPipeManager extends EventEmitter {
     this.peerMessaging
       .sendToPeer(remoteNodeId, 'mesh.pipe.reset', { sourceNodeId: this.nodeId })
       .catch((err) => log.warn({ remoteNodeId, err: err.message }, 'reset failed'));
+  }
+
+  /**
+   * Track a local producer that's been (or is about to be) fanned-out so
+   * the late-join recovery path in _scan can re-fan it to peers that
+   * appear after the original fan-out tick. The entry is removed when the
+   * producer closes naturally — without that, a closed producer would
+   * get repeatedly re-fanned and we'd crash inside transport.consume().
+   */
+  _trackLocalArnProducer(roomId, producer, participantId) {
+    if (!producer || !producer.id) return;
+    let producerMap = this._localArnProducers.get(roomId);
+    if (!producerMap) {
+      producerMap = new Map();
+      this._localArnProducers.set(roomId, producerMap);
+    }
+    if (producerMap.has(producer.id)) return; // already tracked
+    producerMap.set(producer.id, { producer, participantId });
+
+    // Auto-cleanup on producer close. Use observer.once when available
+    // (mediasoup Producer + the test mocks both expose this shape). If
+    // the producer object doesn't have an observer (some test shims),
+    // fall back to silent skip — _scan will fail-warn on the closed
+    // producer attempt and skip it, which is non-fatal.
+    const obs = producer.observer;
+    if (obs && typeof obs.once === 'function') {
+      obs.once('close', () => {
+        const m = this._localArnProducers.get(roomId);
+        if (!m) return;
+        m.delete(producer.id);
+        if (m.size === 0) this._localArnProducers.delete(roomId);
+      });
+    }
   }
 
   /**
