@@ -37,6 +37,44 @@ const DEFAULT_MEDIA = {
   audio: true,
 };
 
+/**
+ * Debug seam — stops the hook's currently-published local video track.
+ * Exported so e2e harnesses and unit tests can exercise the recovery
+ * path that fires when `setCameraEnabled(true)` finds a non-live track
+ * and falls into the replaceCameraTrack / re-publish branch.
+ *
+ * Tries the published track first (client.localParticipant.getTrack
+ * ('video').mediaStreamTrack) since it shares identity with the
+ * <video>'s srcObject track and is what Playwright assertions read.
+ * Falls back to the gUM stream-ref if the client isn't holding a
+ * published track yet (cold-start race).
+ *
+ * Returns true iff at least one live track was successfully stopped.
+ *
+ * @param {{current: any}} clientRef     ref to LvsClient instance
+ * @param {{current: MediaStream|null}} localStreamRef  ref to the gUM stream
+ * @returns {boolean}
+ */
+export function _stopLocalVideoTrack(clientRef, localStreamRef) {
+  const client = clientRef && clientRef.current;
+  const published = client?.localParticipant?.getTrack?.('video')?.mediaStreamTrack;
+  if (published && published.readyState === 'live') {
+    try { published.stop(); return true; }
+    catch { /* fall through to stream-ref path */ }
+  }
+  const stream = localStreamRef && localStreamRef.current;
+  const tracks = stream?.getVideoTracks?.();
+  if (tracks && tracks.length > 0) {
+    let stopped = false;
+    for (const t of tracks) {
+      if (t.readyState !== 'live') continue;
+      try { t.stop(); stopped = true; } catch { /* */ }
+    }
+    return stopped;
+  }
+  return false;
+}
+
 function computeMediaFlags(streams) {
   let hasAudio = false;
   let hasVideo = false;
@@ -828,6 +866,32 @@ export function useLVSHangout(opts) {
     setIsScreenSharing(false);
     setIsCameraEnabled(false);
     setConnectionState('idle');
+  }, []);
+
+  // ── debug seam for e2e harnesses ─────────────────────────────────────
+  // Exposes `window.__hangoutDebug.stopLocalVideoTrack()` so a Playwright
+  // spec can simulate the "browser stopped my track" scenario without
+  // having to walk the DOM and reach into srcObject. Stops the currently-
+  // published local video track; the next `setCameraEnabled(true)` then
+  // hits the re-acquire path at line ~763 (readyState !== 'live') and
+  // either replaceCameraTrack() or full re-publish.
+  //
+  // Unparks websocket-gateway/e2e/tests/calls/
+  // setCameraEnabled-stopped-track-recovery.spec.ts (`.fixme` at line 129).
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const stopLocalVideoTrack = () => _stopLocalVideoTrack(clientRef, localStreamRef);
+    const prior = window.__hangoutDebug;
+    window.__hangoutDebug = { ...(prior || {}), stopLocalVideoTrack };
+    return () => {
+      // Restore prior shape if it existed; otherwise clear our key so the
+      // tab doesn't retain a dangling reference to this hook instance.
+      const current = window.__hangoutDebug;
+      if (!current) return;
+      if (current.stopLocalVideoTrack !== stopLocalVideoTrack) return;
+      if (prior) window.__hangoutDebug = prior;
+      else delete window.__hangoutDebug;
+    };
   }, []);
 
   return {

@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased — debug seam: window.__hangoutDebug.stopLocalVideoTrack()
+
+`useLVSHangout` now exposes a `window.__hangoutDebug.stopLocalVideoTrack()`
+function so Playwright specs can simulate the "browser stopped my track"
+scenario without DOM-walking and reaching into `srcObject`. Stops the
+currently-published local video track if present (the published track
+shares MediaStreamTrack identity with the local `<video>`'s srcObject,
+so a pixel-variance assertion observes the stop), falling back to the
+gUM stream-ref tracks for the cold-start race where gUM resolved before
+`client.publishCamera()` wired the track into `localParticipant`.
+
+Returns `true` iff at least one live track was successfully stopped.
+SSR-safe (no-op when `typeof window === 'undefined'`). Cleanup on hook
+unmount restores any prior `window.__hangoutDebug` shape.
+
+Unparks the regression that motivated this:
+`../../websocket-gateway/e2e/tests/calls/setCameraEnabled-stopped-track-recovery.spec.ts:129`
+(`.fixme`). With the seam wired, after stopping the track and re-toggling
+the camera, `setCameraEnabled(on=true)` hits the re-acquire branch at
+`useLVSHangout.js:763` (readyState !== 'live') and either
+`replaceCameraTrack()` or full re-publish runs. The spec asserts the
+local PiP exposes a NEW MediaStreamTrack id within 5s.
+
+Pure helper `_stopLocalVideoTrack(clientRef, localStreamRef)` is exported
+for unit testing — 10/10 tests green
+(`test/stopLocalVideoTrack.test.js`).
+
 ## 0.4.1 — 2026-06-03 (W3C track-event bridge → members refresh)
 
 Companion to `@connorhoehn/lvs-client@0.4.1`. `useLVSHangout` now
