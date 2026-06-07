@@ -149,6 +149,7 @@ const UNIT_TESTS = [
   'managers/RoomManager.test.js',
   'producer-reaper.test.js',
   'transport-reaper.test.js',
+  'transport-health-log.test.js',
   'id3-segment-injector.test.js',
   'stage-ws-server.test.js',
   'cluster-adapter-bind.test.js',
