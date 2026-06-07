@@ -168,7 +168,7 @@ describe('MeshPipeManager — migration-safety: MESH_FANOUT_FILTER_ENABLED rollo
     // Even when a populated roomMembership says "only sfu-B viewing",
     // the flag-off path must still fan to B, C, AND D.
     const roomMembership = {
-      getViewerNodeIds: async (_roomId) => new Set(['sfu-B']), // would filter to B only
+      getViewerPodsForArn: async (_roomId) => new Set(['sfu-B']), // would filter to B only
       markViewer: async () => {},
     };
     const { mgr, peerMessaging } = makeMgrWithPipes({ roomMembership });
@@ -190,7 +190,7 @@ describe('MeshPipeManager — migration-safety: MESH_FANOUT_FILTER_ENABLED rollo
   it("flag explicitly 'false': fans out to every peer (kill-switch confirmed)", async () => {
     process.env.MESH_FANOUT_FILTER_ENABLED = 'false';
     const roomMembership = {
-      getViewerNodeIds: async () => new Set(['sfu-B']),
+      getViewerPodsForArn: async () => new Set(['sfu-B']),
       markViewer: async () => {},
     };
     const { mgr, peerMessaging } = makeMgrWithPipes({ roomMembership });
@@ -213,7 +213,7 @@ describe('MeshPipeManager — migration-safety: MESH_FANOUT_FILTER_ENABLED rollo
   it('flag ON + RoomMembership populated: fans only to viewer pods', async () => {
     process.env.MESH_FANOUT_FILTER_ENABLED = 'true';
     const roomMembership = {
-      getViewerNodeIds: async (roomId) => {
+      getViewerPodsForArn: async (roomId) => {
         assert.strictEqual(roomId, 'arn:room-filtered',
           'filter must query membership for the producer’s roomId');
         return new Set(['sfu-B', 'sfu-D']); // sfu-C is NOT viewing
@@ -243,15 +243,16 @@ describe('MeshPipeManager — migration-safety: MESH_FANOUT_FILTER_ENABLED rollo
   // fan out to NOBODY — empty set means literally nobody is watching, so
   // the producer's RTP would be discarded on every peer anyway.
   //
-  // CAVEAT (surfaced in the report): this is correct ONLY if the
-  // mark-on-subscribe path is guaranteed to land BEFORE the publisher's
-  // fan-out. If a WHEP race lets a subscriber land on a pod whose mark
-  // hasn't propagated yet, the producer skips that pod and the
-  // subscriber's getRtpCapabilities returns nothing. See report.
-  it('flag ON + RoomMembership empty: NO-OP fan-out (zero RPCs, log line)', async () => {
+  // RESOLVED at A2-merge time per this report's caveat: empty viewer set
+  // = fan-to-all (degraded mode). Fanning to none would strand the WHEP
+  // subscriber permanently in the WHIP-before-WHEP race window (the WHEP
+  // handler has no mechanism to re-trigger fan-out on cache miss). The
+  // filter engages on the next producer event once any WHEP marks any
+  // pod. See MeshPipeManager.js — search for "warmup race".
+  it('flag ON + RoomMembership empty: falls back to fan-to-all (degraded, race-safe)', async () => {
     process.env.MESH_FANOUT_FILTER_ENABLED = 'true';
     const roomMembership = {
-      getViewerNodeIds: async () => new Set(), // nobody viewing
+      getViewerPodsForArn: async () => new Set(), // nobody viewing yet
       markViewer: async () => {},
     };
     const { mgr, peerMessaging } = makeMgrWithPipes({ roomMembership });
@@ -262,10 +263,10 @@ describe('MeshPipeManager — migration-safety: MESH_FANOUT_FILTER_ENABLED rollo
       participantId: 'alice',
     });
 
-    const targets = produceRpcTargets(peerMessaging);
+    const targets = produceRpcTargets(peerMessaging).sort();
     assert.deepStrictEqual(
-      targets, [],
-      'empty viewer set MUST result in zero produce RPCs (no fan-out)'
+      targets, ['sfu-B', 'sfu-C', 'sfu-D'],
+      'empty viewer set MUST fall back to fan-to-all (race-safe degraded mode)'
     );
   });
 
@@ -277,7 +278,7 @@ describe('MeshPipeManager — migration-safety: MESH_FANOUT_FILTER_ENABLED rollo
   it('flag flip OFF → ON: existing pipes survive; future fan-outs filtered', async () => {
     // Phase 1: flag OFF, publish — should fan to every peer.
     const roomMembership = {
-      getViewerNodeIds: async () => new Set(['sfu-B']),
+      getViewerPodsForArn: async () => new Set(['sfu-B']),
       markViewer: async () => {},
     };
     const { mgr, peerMessaging, remoteIds } = makeMgrWithPipes({ roomMembership });
@@ -321,7 +322,7 @@ describe('MeshPipeManager — migration-safety: MESH_FANOUT_FILTER_ENABLED rollo
   it('flag flip ON → OFF: future fan-outs revert to fan-to-all', async () => {
     process.env.MESH_FANOUT_FILTER_ENABLED = 'true';
     const roomMembership = {
-      getViewerNodeIds: async () => new Set(['sfu-B']),
+      getViewerPodsForArn: async () => new Set(['sfu-B']),
       markViewer: async () => {},
     };
     const { mgr, peerMessaging } = makeMgrWithPipes({ roomMembership });
@@ -360,7 +361,7 @@ describe('MeshPipeManager — migration-safety: MESH_FANOUT_FILTER_ENABLED rollo
   it('flag ON + RoomMembership throws: falls open (fan-to-all, not fan-to-none)', async () => {
     process.env.MESH_FANOUT_FILTER_ENABLED = 'true';
     const roomMembership = {
-      getViewerNodeIds: async () => { throw new Error('redis: connection refused'); },
+      getViewerPodsForArn: async () => { throw new Error('redis: connection refused'); },
       markViewer: async () => {},
     };
     const { mgr, peerMessaging } = makeMgrWithPipes({ roomMembership });
@@ -391,7 +392,7 @@ describe('MeshPipeManager — migration-safety: MESH_FANOUT_FILTER_ENABLED rollo
     // too as a stale entry. C's pipe still exists in mgr.pipes (it died
     // mid-loop and the scan hasn't evicted yet).
     const roomMembership = {
-      getViewerNodeIds: async () => new Set(['sfu-B', 'sfu-C', 'sfu-D']),
+      getViewerPodsForArn: async () => new Set(['sfu-B', 'sfu-C', 'sfu-D']),
       markViewer: async () => {},
     };
     const { mgr, peerMessaging } = makeMgrWithPipes({
