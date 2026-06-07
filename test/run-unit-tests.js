@@ -176,6 +176,7 @@ const UNIT_TESTS = [
   'api/debug/cluster-membership.test.js',
   'api/debug/aggregate.test.js',
   'api/debug/state.test.js',
+  'exporters/CloudWatchExporter.test.js',
   // hub#1366/#1404/#1418/#1429 — node:test files. These were added only
   // to NODE_TEST_FILES in prior commits; without a UNIT_TESTS entry the
   // runner silently skipped them. Listed here so `npm test` actually
@@ -213,6 +214,7 @@ const NODE_TEST_FILES = [
   'api/debug/cluster-membership.test.js',
   'api/debug/aggregate.test.js',
   'api/debug/state.test.js',
+  'exporters/CloudWatchExporter.test.js',
   'whep-sustained-pli.test.js',
   'whip-delete-release-guard.test.js',
   'api/admission-gate-307.test.js',
