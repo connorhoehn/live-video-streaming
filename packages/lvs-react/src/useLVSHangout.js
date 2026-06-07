@@ -164,7 +164,7 @@ function computeMediaFlags(streams) {
  * userId, isSelf, isOwner) + tracks: SessionTrack[]. Both views share
  * the same underlying data — `members` is `participants` with extra fields.
  */
-function buildMemberView({
+export function buildMemberView({
   lvsParticipant,
   displayName,
   memberId,
@@ -214,7 +214,7 @@ function buildMemberView({
  * Tracks are grouped: camera (audio + video kinds) into `streams[0]`,
  * screen-share into `screenStream`.
  */
-function buildParticipantView({
+export function buildParticipantView({
   lvsParticipant,
   displayName,
   localScreenStream,
