@@ -34,7 +34,8 @@ async function pruneStaleNodes(deps, { staleAfterSec = 30 } = {}) {
     if (lastSeen && ageSec > staleAfterSec) {
       try {
         await redisMesh.client.del(`nodes:${nodeId}`);
-        if (redisMesh.cleanupStaleNodePipes) await redisMesh.cleanupStaleNodePipes(nodeId);
+        // Legacy mesh-pipe key cleanup (cleanupStaleNodePipes) was removed
+        // alongside hub#1007 — pipe state no longer lives in Redis.
         removed.push({ nodeId, ageSec: Math.round(ageSec) });
       } catch (err) {
         kept.push({ nodeId, reason: err.message });
@@ -134,7 +135,6 @@ module.exports = (deps) => {
       const staleNodes = await pruneStaleNodes({ ...deps, redisMesh: {
         client: deps.redisMesh?.client,
         async getActiveNodes() { return deps.redisMesh ? deps.redisMesh.getActiveNodes() : []; },
-        cleanupStaleNodePipes: null, // no-op in dry-run
       }}, { staleAfterSec: 30 }).catch(e => ({ error: e.message }));
       const redis = deps.channelStore && deps.channelStore.redis;
       const orphanPreview = [];

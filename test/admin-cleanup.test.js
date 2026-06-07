@@ -47,9 +47,6 @@ function mockRedisMesh({ nodes = [], throwOnGet = false, deleteKeys = [] } = {})
       if (throwOnGet) throw new Error('redis mesh unavailable');
       return nodes;
     },
-    cleanupStaleNodePipes: async (nodeId) => {
-      // Track for assertions
-    },
     client: {
       async del(key) {
         deletedKeys.push(key);
