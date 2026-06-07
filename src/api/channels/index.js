@@ -408,6 +408,19 @@ function makeWhipHandler(deps) {
       // `:screen` sub-pid for screen-share (see hub#1073), so the
       // suffix on the WHIP's participantId is the canonical signal.
       const isScreenPublisher = typeof participantId === 'string' && participantId.endsWith(':screen');
+      // Bump the per-pod active-screen-share gauge once per WHIP, not
+      // per producer (a single :screen WHIP creates one producer in
+      // the typical case; bumping per producer would double-count if
+      // a future SDP carries both audio + video on the screen WHIP).
+      // Decremented per-producer on close — clamped to 0 so the
+      // bookkeeping mismatch (1 inc + N decs) won't push the gauge
+      // negative. Net effect: the gauge counts active WHIPs, with the
+      // last-producer-close marking the WHIP gone.
+      let screenIncRecorded = false;
+      if (isScreenPublisher) {
+        try { metrics.incScreenSharePublishers(); screenIncRecorded = true; }
+        catch (_) { /* */ }
+      }
       for (const plan of mediaPlans) {
         const p = await deps.transportManager.createProducer(tInfo.id, {
           kind: plan.kind,
@@ -470,7 +483,16 @@ function makeWhipHandler(deps) {
             const r2 = deps.roomManager.getRoom(arn);
             if (r2) {
               const pt = r2.participants.get(participantId);
-              if (pt && pt.producers.size === 0) deps.roomManager.leaveRoom(participantId).catch(() => {});
+              if (pt && pt.producers.size === 0) {
+                deps.roomManager.leaveRoom(participantId).catch(() => {});
+                // The last producer for the :screen sub-pid participant
+                // closed → the WHIP is fully gone. Decrement the per-pod
+                // active-screen-share gauge to match the inc above.
+                if (isScreenPublisher && screenIncRecorded) {
+                  screenIncRecorded = false; // idempotent: subsequent producer closes from this WHIP don't double-dec
+                  try { metrics.decScreenSharePublishers(); } catch (_) { /* */ }
+                }
+              }
             }
             // hub#1236 — fan-out snapshot: refresh after producer close so
             // the gauge reflects the shrunken room. If the room is gone,
@@ -841,7 +863,10 @@ module.exports = (deps) => {
       req.log = req.log.child({ arn, transportId });
       const { transportManager, roomManager } = deps;
       const entry = transportManager.transports.get(transportId);
-      if (!entry) return res.status(404).type('text/plain').send('transport not found');
+      // Idempotent DELETE: transport may have been reaped by observer.close
+      // (DTLS drop) before the client's explicit teardown landed. 204 keeps
+      // clients from logging cleanup-after-cleanup as a 4xx error.
+      if (!entry) { req.log.info({}, 'WHIP DELETE already-gone'); return res.status(204).end(); }
       const { participantId } = entry;
       if (participantId) {
         const room = roomManager.getRoom(arn);
@@ -914,7 +939,7 @@ module.exports = (deps) => {
   // screen-share pid "xxx:screen" via a second WHIP. Reap that too in the same
   // call so the FE only needs one round-trip.
   //
-  // Idempotent: a second call after a successful reap returns 404 (NOT 500).
+  // Idempotent: a second call after a successful reap returns 204 (NOT 500).
   r.delete('/:arn/participants/:participantId', async (req, res) => {
     let outcome = 'error';
     if (!req.log) req.log = log;
@@ -932,7 +957,7 @@ module.exports = (deps) => {
       const room = roomManager && roomManager.getRoom(arn);
       if (!room) {
         outcome = 'not_found';
-        return res.status(404).json({ error: 'room not found' });
+        return res.status(204).end();
       }
 
       // Candidate pids: primary + optional screen-share sibling. Only include
@@ -943,10 +968,10 @@ module.exports = (deps) => {
       const screenPid = `${participantId}:screen`;
       if (room.participants.has(screenPid)) candidates.push(screenPid);
 
-      // If the primary pid is also absent, treat as 404 (idempotent re-reap).
+      // If the primary pid is also absent, treat as 204 (idempotent re-reap).
       if (!room.participants.has(participantId) && !room.participants.has(screenPid)) {
         outcome = 'not_found';
-        return res.status(404).json({ error: 'participant not found' });
+        return res.status(204).end();
       }
 
       let reaped = 0;
@@ -971,7 +996,7 @@ module.exports = (deps) => {
 
       if (reaped === 0) {
         outcome = 'not_found';
-        return res.status(404).json({ error: 'participant not found' });
+        return res.status(204).end();
       }
 
       outcome = 'reaped';
@@ -1028,7 +1053,12 @@ module.exports = (deps) => {
       req.log = req.log.child({ arn, transportId });
       const { transportManager } = deps;
       const entry = transportManager.transports.get(transportId);
-      if (!entry) return res.status(404).type('text/plain').send('transport not found');
+      // Idempotent DELETE: transport may have been reaped server-side (DTLS
+      // drop → observer.close) before the client's teardown landed. 204 keeps
+      // browsers from logging cleanup-after-cleanup as a 4xx error.
+      if (!entry) { req.log.info({}, 'WHEP DELETE already-gone'); return res.status(204).end(); }
+      // Security guard: refuse to close a publisher transport via a WHEP
+      // resource URL. Keep as 404 — semantically "no WHEP consumer here".
       if (entry.type !== 'consumer') return res.status(404).type('text/plain').send('transport not found');
       // Run the WHEP POST-installed cleanup (idempotent — won't double-
       // decrement viewers if the transport's observer already fired).

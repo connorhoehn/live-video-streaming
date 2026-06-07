@@ -403,7 +403,7 @@ async function testDeleteRemovesEntryAndClosesTransport() {
   assert.strictEqual(spy.fired, true, 'DELETE must call transport.close()');
 }
 
-async function testDeleteOnUnknownTransportReturns404() {
+async function testDeleteOnUnknownTransportReturns204() {
   const deps = buildDeleteDeps({ channels: [{ arn: PUBLIC_CHANNEL_ARN, streamKey: 'k' }] });
   // Note: do NOT seed an entry.
   const app = buildChannelsApp(deps);
@@ -411,8 +411,10 @@ async function testDeleteOnUnknownTransportReturns404() {
   const r = await request(app, 'DELETE',
     `/api/channels/${encodeURIComponent(PUBLIC_CHANNEL_ARN)}/whep/transport-nope`);
 
-  assert.strictEqual(r.status, 404, 'unknown transportId must 404');
-  assert.ok(/transport not found/.test(r.body), `404 body should mention 'transport not found', got: ${r.body}`);
+  // Idempotent DELETE — already-gone returns 204, so clients can't distinguish
+  // "never existed" from "already reaped by observer.close" and don't log a
+  // 4xx for routine cleanup-after-cleanup.
+  assert.strictEqual(r.status, 204, 'unknown transportId must 204 (idempotent)');
 }
 
 async function testDeleteRejectsWhipTransport() {
@@ -448,7 +450,7 @@ async function testDeleteIdempotentOnSecondCall() {
 
   const second = await request(app, 'DELETE',
     `/api/channels/${encodeURIComponent(PUBLIC_CHANNEL_ARN)}/whep/${tid}`);
-  assert.strictEqual(second.status, 404, 'second DELETE on same id returns 404 (entry already gone)');
+  assert.strictEqual(second.status, 204, 'second DELETE on same id returns 204 (idempotent — entry already gone)');
 }
 
 // ── Main ─────────────────────────────────────────────────────────────────────
@@ -465,9 +467,9 @@ async function main() {
   // Part B — DELETE
   results.push(await runTest('DELETE on consumer transport returns 204', testDeleteWhepReturns204));
   results.push(await runTest('DELETE removes entry from registry AND calls transport.close()', testDeleteRemovesEntryAndClosesTransport));
-  results.push(await runTest('DELETE on unknown transportId returns 404 with text body', testDeleteOnUnknownTransportReturns404));
+  results.push(await runTest('DELETE on unknown transportId returns 204 (idempotent)', testDeleteOnUnknownTransportReturns204));
   results.push(await runTest('DELETE refuses to tear down a WHIP (producer) transport (404, no close)', testDeleteRejectsWhipTransport));
-  results.push(await runTest('DELETE idempotent: first 204, second 404', testDeleteIdempotentOnSecondCall));
+  results.push(await runTest('DELETE idempotent: first 204, second 204', testDeleteIdempotentOnSecondCall));
 
   const passed = results.filter(Boolean).length;
   const total = results.length;

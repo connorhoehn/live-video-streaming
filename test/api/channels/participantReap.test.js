@@ -7,9 +7,9 @@
  *   1. 401 when Authorization header is missing
  *   2. 403 when the bearer token is neither admin nor a valid streamKey
  *   3. 204 + leaveRoom() called with the participantId on success
- *   4. 404 when the room is unknown on this pod
- *   5. 404 when the participant is unknown in the room
- *   6. Second reap (idempotent) returns 404, NOT 500
+ *   4. 204 when the room is unknown on this pod (idempotent, was 404)
+ *   5. 204 when the participant is unknown in the room (idempotent, was 404)
+ *   6. Second reap (idempotent) returns 204, NOT 500
  *   7. Screen-share sibling pid (`xxx:screen`) is also reaped when present
  *   8. metrics.observeParticipantReap is called with the right outcome
  *   9. Producers on the participant are proactively close()'d
@@ -186,7 +186,7 @@ async function testReapSuccess204() {
   } finally { restore(); }
 }
 
-async function testNoRoomIs404() {
+async function testNoRoomIs204() {
   const observed = [];
   const { factory, restore } = loadRouterWithMetricsHook((o) => observed.push(o));
   try {
@@ -198,12 +198,12 @@ async function testNoRoomIs404() {
       params: { arn: 'arn:test', participantId: 'alice' },
       headers: adminAuth(),
     }), res);
-    assert.strictEqual(res.statusCode, 404);
+    assert.strictEqual(res.statusCode, 204);
     assert.deepStrictEqual(observed, ['not_found']);
   } finally { restore(); }
 }
 
-async function testUnknownParticipantIs404() {
+async function testUnknownParticipantIs204() {
   const observed = [];
   const { factory, restore } = loadRouterWithMetricsHook((o) => observed.push(o));
   try {
@@ -216,12 +216,12 @@ async function testUnknownParticipantIs404() {
       params: { arn: 'arn:test', participantId: 'ghost' },
       headers: adminAuth(),
     }), res);
-    assert.strictEqual(res.statusCode, 404);
+    assert.strictEqual(res.statusCode, 204);
     assert.deepStrictEqual(observed, ['not_found']);
   } finally { restore(); }
 }
 
-async function testSecondReapIsIdempotent404() {
+async function testSecondReapIsIdempotent204() {
   const observed = [];
   const { factory, restore } = loadRouterWithMetricsHook((o) => observed.push(o));
   try {
@@ -236,13 +236,13 @@ async function testSecondReapIsIdempotent404() {
       headers: adminAuth(),
     }), res);
     assert.strictEqual(res.statusCode, 204);
-    // Second call → 404 (NOT 500)
+    // Second call → 204 (idempotent — NOT 500, NOT 404)
     res = makeRes();
     await handler(makeReq({
       params: { arn: 'arn:test', participantId: 'alice' },
       headers: adminAuth(),
     }), res);
-    assert.strictEqual(res.statusCode, 404);
+    assert.strictEqual(res.statusCode, 204);
     assert.deepStrictEqual(observed, ['reaped', 'not_found']);
   } finally { restore(); }
 }
@@ -301,9 +301,9 @@ async function main() {
   results.push(await runTest('401 when missing Authorization header', testMissingAuthIs401));
   results.push(await runTest('403 when token is neither admin nor streamKey', testInvalidTokenIs403));
   results.push(await runTest('204 on successful reap; producers closed; leaveRoom called', testReapSuccess204));
-  results.push(await runTest('404 when room is unknown on this pod', testNoRoomIs404));
-  results.push(await runTest('404 when participant is unknown in room', testUnknownParticipantIs404));
-  results.push(await runTest('idempotent: second reap returns 404 (not 500)', testSecondReapIsIdempotent404));
+  results.push(await runTest('204 when room is unknown on this pod (idempotent)', testNoRoomIs204));
+  results.push(await runTest('204 when participant is unknown in room (idempotent)', testUnknownParticipantIs204));
+  results.push(await runTest('idempotent: second reap returns 204 (not 404, not 500)', testSecondReapIsIdempotent204));
   results.push(await runTest('screen-share sibling pid is also reaped when present', testScreenSharingSiblingAlsoReaped));
   results.push(await runTest('absent screen-share sibling does not affect primary reap', testScreenSharingSiblingAbsentIsBenign));
 
