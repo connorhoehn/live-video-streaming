@@ -90,7 +90,7 @@ test('setFanoutCounts emits expected/actual/skew triple with arn_hash label', as
   const h = metrics.arnHash(arn);
   const exp = await readSeries('sfu_session_fanout_expected_consumers');
   const act = await readSeries('sfu_session_fanout_actual_consumers');
-  const skew = await readSeries('sfu_session_fanout_skew');
+  const skew = await readSeries('sfu_session_consumer_wiring_skew');
   const findValue = (s) => s.values.find(v => v.labels.arn_hash === h);
   assert.equal(findValue(exp).value, 10);
   assert.equal(findValue(act).value, 8);
@@ -101,7 +101,7 @@ test('setFanoutCounts defaults skew to 1.0 when expected is 0 (quiet room)', asy
   const arn = 'arn:test:fanout:quiet';
   metrics.setFanoutCounts(arn, 0, 0);
   const h = metrics.arnHash(arn);
-  const skew = await readSeries('sfu_session_fanout_skew');
+  const skew = await readSeries('sfu_session_consumer_wiring_skew');
   const v = skew.values.find(x => x.labels.arn_hash === h);
   assert.equal(v.value, 1.0);
 });

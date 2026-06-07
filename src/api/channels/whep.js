@@ -680,9 +680,9 @@ module.exports = (deps) => {
       }
       // hub#1236 — refresh per-arn fan-out gauge to reflect dropped
       // consumers. If the room has fully drained, clear the series so
-      // SfuFanoutSkew doesn't latch on a closed channel. The per-(arn ×
-      // pod × kind) gauge follows the same drain rule so dead arns
-      // disappear from /metrics.
+      // SfuConsumerWiringSkew doesn't latch on a closed channel. The
+      // per-(arn × pod × kind) gauge follows the same drain rule so dead
+      // arns disappear from /metrics.
       try {
         const snap = computeFanoutSnapshot({
           roomManager: deps.roomManager, transportManager: deps.transportManager, arn

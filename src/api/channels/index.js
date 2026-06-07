@@ -461,9 +461,10 @@ function makeWhipHandler(deps) {
       }
       // hub#1236 — refresh per-arn fan-out gauge now that the producer
       // count has grown. WHEP-side refresh (after consumer-create) lands
-      // the matching "actual" delta — together they give SfuFanoutSkew
-      // a coherent expected/actual ratio within ~one scrape interval.
-      // Also refresh the per-(arn × pod × kind) gauge.
+      // the matching "actual" delta — together they give
+      // SfuConsumerWiringSkew a coherent expected/actual ratio within
+      // ~one scrape interval. Also refresh the per-(arn × pod × kind)
+      // gauge.
       try {
         const snap = computeFanoutSnapshot({
           roomManager: deps.roomManager, transportManager: deps.transportManager, arn

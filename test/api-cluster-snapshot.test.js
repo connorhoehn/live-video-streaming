@@ -123,7 +123,7 @@ function mockAppMetricRows({ whip, fanout, finalize, podCount } = {}) {
   }
   if (Array.isArray(fanout)) {
     rows.push({
-      name: 'sfu_session_fanout_skew',
+      name: 'sfu_session_consumer_wiring_skew',
       values: fanout.map((skew, i) => ({
         labels: { arn_hash: `arn-${i}` },
         value: skew,
@@ -293,7 +293,11 @@ async function testStableJsonShape() {
   const ih = res.body.integrationHealth;
   assert.ok(ih && typeof ih === 'object', 'integrationHealth must be object');
   assert.ok(typeof ih.whipSuccessRate === 'number');
+  assert.ok(typeof ih.consumerWiringSkewMax === 'number');
+  // DEPRECATED alias retained until 2026-08-01; must mirror the new field.
   assert.ok(typeof ih.fanoutSkewMax === 'number');
+  assert.strictEqual(ih.fanoutSkewMax, ih.consumerWiringSkewMax,
+    'fanoutSkewMax (deprecated) must mirror consumerWiringSkewMax');
   assert.ok(typeof ih.recordingFinalizeP95Sec === 'number');
   assert.ok(typeof ih.admissionGateUtilization === 'number');
 }
@@ -310,7 +314,8 @@ async function testIntegrationHealthEmpty() {
   await handler(makeReq(), res);
   const ih = res.body.integrationHealth;
   assert.strictEqual(ih.whipSuccessRate, 1.0, 'no traffic → healthy (1.0)');
-  assert.strictEqual(ih.fanoutSkewMax, 0, 'no series → 0 deviation');
+  assert.strictEqual(ih.consumerWiringSkewMax, 0, 'no series → 0 deviation');
+  assert.strictEqual(ih.fanoutSkewMax, 0, 'deprecated alias mirrors new field');
   assert.strictEqual(ih.recordingFinalizeP95Sec, 0, 'no observations → 0');
   assert.strictEqual(ih.admissionGateUtilization, 0, 'no pod count → 0');
 }
@@ -331,7 +336,7 @@ async function testWhipSuccessRateCalculation() {
 }
 
 async function testFanoutSkewMaxReportsWorstChannel() {
-  console.log('  fanoutSkewMax returns the worst-channel deviation');
+  console.log('  consumerWiringSkewMax returns the worst-channel deviation');
   // 4 active channels — three healthy (skew=1.0) and one at 0.6 (40% deviation).
   const rows = mockAppMetricRows({ fanout: [1.0, 1.0, 1.0, 0.6] });
   const deps = {
@@ -342,8 +347,12 @@ async function testFanoutSkewMaxReportsWorstChannel() {
   const handler = snapshotHandler(deps);
   const res = makeRes();
   await handler(makeReq(), res);
-  assert.ok(Math.abs(res.body.integrationHealth.fanoutSkewMax - 0.4) < 1e-9,
-    `expected 0.4 (= 1 - 0.6), got ${res.body.integrationHealth.fanoutSkewMax}`);
+  assert.ok(Math.abs(res.body.integrationHealth.consumerWiringSkewMax - 0.4) < 1e-9,
+    `expected 0.4 (= 1 - 0.6), got ${res.body.integrationHealth.consumerWiringSkewMax}`);
+  // DEPRECATED alias retained until 2026-08-01.
+  assert.strictEqual(res.body.integrationHealth.fanoutSkewMax,
+    res.body.integrationHealth.consumerWiringSkewMax,
+    'fanoutSkewMax (deprecated) must mirror consumerWiringSkewMax');
 }
 
 async function testRecordingFinalizeP95Interpolation() {
