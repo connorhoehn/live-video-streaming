@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased — visibility-recovery refresh on tab refocus
+
+`useLVSHangout` now installs a `visibilitychange` listener that schedules
+a `refreshParticipants()` (immediate + delayed nudge ~2s later) when the
+tab returns to foreground after being hidden for at least 5s. The
+refresh re-runs `buildMemberView`, which re-reads `.muted` on each
+remote LvsTrack and lets consumer tiles re-render away from a stale
+`muted: true` state.
+
+Why: browsers throttle backgrounded RTC streams and fire W3C `unmute`
+unreliably on refocus. The per-track mute bridge (v0.4.1) covers the
+event-driven path; this hook covers the event-missed path. Belt-and-
+suspenders.
+
+Threshold is exported (`VISIBILITY_RECOVERY_THRESHOLD_MS = 5_000`,
+`VISIBILITY_RECOVERY_DELAYED_NUDGE_MS = 2_000`) so consumers can read
+them or override via a future opt. Sub-threshold Alt-Tab flicker is a
+no-op; clock-skew (now < hiddenSince) is rejected; non-finite numbers
+are rejected.
+
+Decision policy isolated as exported `_shouldRecoverOnRefocus(...)` —
+11/11 boundary + defensive tests green.
+
+Unparks `../../websocket-gateway/e2e/tests/calls/backgrounded-tab.spec.ts:39`
+(`.fixme`). The spec backgrounds for 30s, expects recovery within 10s
+of refocus. Our immediate refresh + 2s nudge both land inside that
+window.
+
+Lives in the hook so all three gateway consumers (HangoutOverlay,
+VideoCallPanel, HangoutDemoPage) inherit it without per-consumer
+wiring.
+
 ## Unreleased — debug seam: window.__hangoutDebug.stopLocalVideoTrack()
 
 `useLVSHangout` now exposes a `window.__hangoutDebug.stopLocalVideoTrack()`

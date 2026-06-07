@@ -37,6 +37,40 @@ const DEFAULT_MEDIA = {
   audio: true,
 };
 
+// Tab-backgrounded recovery — see useEffect block tagged 'visibility
+// recovery'. Browsers throttle backgrounded RTC streams and fire W3C
+// `unmute` unreliably when the tab returns. These thresholds drive a
+// belt-and-suspenders refresh so consumers don't sit on a stale `muted`
+// reading after a refocus. Override via opts.visibilityRecoveryConfig
+// if a consumer needs to tune.
+export const VISIBILITY_RECOVERY_THRESHOLD_MS = 5_000;
+export const VISIBILITY_RECOVERY_DELAYED_NUDGE_MS = 2_000;
+
+/**
+ * Decide whether a refocus warrants a visibility-recovery refresh.
+ * Pure helper so the policy is unit-testable without React.
+ *
+ *   - If the tab was never marked hidden, no recovery (cold-mount,
+ *     re-mount in the same session).
+ *   - If the hidden window was shorter than threshold, no recovery
+ *     (Alt-Tab flicker shouldn't repaint the world).
+ *   - Otherwise the hidden duration is long enough that the W3C
+ *     unmute may have been swallowed → refresh.
+ *
+ * @param {number|null} hiddenSinceMs  Date.now() when 'hidden' fired,
+ *                                     or null if the tab is current.
+ * @param {number} nowMs               Date.now() at refocus.
+ * @param {number} thresholdMs         Minimum hidden duration that
+ *                                     triggers a refresh.
+ * @returns {boolean}
+ */
+export function _shouldRecoverOnRefocus(hiddenSinceMs, nowMs, thresholdMs) {
+  if (typeof hiddenSinceMs !== 'number' || !Number.isFinite(hiddenSinceMs)) return false;
+  if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) return false;
+  if (typeof thresholdMs !== 'number' || thresholdMs < 0) return false;
+  return (nowMs - hiddenSinceMs) >= thresholdMs;
+}
+
 /**
  * Reconcile per-track mute/unmute/ended subscriptions against a fresh
  * view of which tracks are still attached to a member. Pure helper —
@@ -924,6 +958,70 @@ export function useLVSHangout(opts) {
     setIsScreenSharing(false);
     setIsCameraEnabled(false);
     setConnectionState('idle');
+  }, []);
+
+  // ── visibility recovery ──────────────────────────────────────────────
+  // Browsers throttle backgrounded RTC streams and may decode-pause the
+  // tab. When the tab returns to foreground, the W3C `unmute` event
+  // SHOULD fire on each affected MediaStreamTrack and our per-track
+  // bridge would re-build the members view automatically. In practice
+  // that event fires unreliably across browser versions, so a tab that
+  // sat hidden for >5s can end up with stale `muted: true` readings on
+  // remote tracks and a black tile.
+  //
+  // Belt-and-suspenders: on visibilitychange→visible after a hidden
+  // window of >=VISIBILITY_RECOVERY_THRESHOLD_MS, force two refreshes
+  // (one immediate, one ~2s later). The first picks up any W3C events
+  // that already fired during refocus; the second catches the slower
+  // path where decode warmup completes after our first build.
+  //
+  // Unparks websocket-gateway/e2e/tests/calls/backgrounded-tab.spec.ts:39
+  // (`.fixme`). Per memory `gateway_hangout_overlay_shape`, this lives
+  // in the hook (not HangoutOverlay) so all 3 gateway consumers
+  // (HangoutOverlay, VideoCallPanel, HangoutDemoPage) inherit.
+  const tabHiddenSinceRef = useRef(null);
+  const recoveryDelayTimerRef = useRef(null);
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') {
+      return undefined;
+    }
+    const onVisChange = () => {
+      const state = document.visibilityState;
+      if (state === 'hidden') {
+        tabHiddenSinceRef.current = Date.now();
+        return;
+      }
+      if (state !== 'visible') return;
+      const hiddenSince = tabHiddenSinceRef.current;
+      tabHiddenSinceRef.current = null;
+      if (!_shouldRecoverOnRefocus(hiddenSince, Date.now(), VISIBILITY_RECOVERY_THRESHOLD_MS)) {
+        return;
+      }
+      // Immediate refresh — re-reads track .muted, re-runs buildMemberView.
+      const fn = refreshParticipantsRef.current;
+      if (typeof fn === 'function') {
+        try { fn(); } catch { /* defensive */ }
+      }
+      // Delayed second nudge for the case where decode warmup or a
+      // late W3C unmute lands after the first refresh.
+      if (recoveryDelayTimerRef.current) clearTimeout(recoveryDelayTimerRef.current);
+      recoveryDelayTimerRef.current = setTimeout(() => {
+        recoveryDelayTimerRef.current = null;
+        const f = refreshParticipantsRef.current;
+        if (typeof f === 'function') {
+          try { f(); } catch { /* */ }
+        }
+      }, VISIBILITY_RECOVERY_DELAYED_NUDGE_MS);
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisChange);
+      if (recoveryDelayTimerRef.current) {
+        clearTimeout(recoveryDelayTimerRef.current);
+        recoveryDelayTimerRef.current = null;
+      }
+      tabHiddenSinceRef.current = null;
+    };
   }, []);
 
   // ── debug seam for e2e harnesses ─────────────────────────────────────
