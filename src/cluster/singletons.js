@@ -141,6 +141,68 @@ class SingletonManager {
     return !!(entry && entry.lock.isLeader());
   }
 
+  /**
+   * Per-group snapshot for the operator admin endpoint. Returns an array
+   * of `{ group, myOwnerId, isLocalLeader, workerRunning, currentOwner,
+   * leaseExpiresAt }` records — one per group this pod is participating
+   * in.
+   *
+   *   - `myOwnerId` is this pod's lease identity (`${nodeId}:${group}`).
+   *     Constant for the pod's lifetime; doesn't change with leadership.
+   *   - `isLocalLeader` is the local LeasedKVLock's view: does THIS pod
+   *     believe it holds the lease right now?
+   *   - `workerRunning` reflects whether the underlying worker is
+   *     actually started (true after a successful claim that started
+   *     the worker; false on deposed or before initial claim).
+   *   - `currentOwner` + `leaseExpiresAt` come from the Redis
+   *     `singleton:<group>` key. NULL when Redis isn't reachable, the
+   *     key is missing, or parse fails — the endpoint surfaces that
+   *     gracefully so the operator sees "isLocalLeader=true but Redis
+   *     unreachable" vs "isLocalLeader=false, Redis says sfu-2 holds it".
+   *     Lets the operator distinguish a split-brain risk from a healthy
+   *     election in one glance, without redis-cli.
+   *
+   * Defensive: never throws. A failed Redis lookup falls through to
+   * `currentOwner: null`. Concurrent group lookups are parallelized
+   * via Promise.all.
+   */
+  async snapshot() {
+    const groupIds = [...this._leases.keys()];
+    const cr = this.deps.channelRedis;
+    const redisReady = !!(cr && cr.client && cr.connected);
+    const items = await Promise.all(groupIds.map(async (groupId) => {
+      const entry = this._leases.get(groupId);
+      const item = {
+        group: groupId,
+        myOwnerId: entry.lock.ownerId,
+        isLocalLeader: !!entry.lock.isLeader(),
+        workerRunning: !!entry.running,
+        currentOwner: null,
+        leaseExpiresAt: null,
+      };
+      if (!redisReady) return item;
+      try {
+        const raw = await cr.client.get(`singleton:${groupId}`);
+        if (!raw) return item;
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.owner === 'string') {
+          item.currentOwner = parsed.owner;
+        }
+        if (parsed && Number.isFinite(parsed.expiresAt)) {
+          item.leaseExpiresAt = new Date(parsed.expiresAt).toISOString();
+        }
+      } catch (_) {
+        // Best-effort — leave currentOwner/leaseExpiresAt as null.
+      }
+      return item;
+    }));
+    return {
+      nodeId: this.nodeId,
+      ttlMs: this.ttlMs,
+      groups: items,
+    };
+  }
+
   // ── internals ────────────────────────────────────────────────────────
 
   _buildRedisStore() {

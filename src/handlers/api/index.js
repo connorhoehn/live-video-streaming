@@ -67,6 +67,7 @@ const debugIceConfig = require('../../api/debug/ice-config');
 // Proxy + cluster snapshot (dashboard observability)
 const proxyHandler = require('../../api/proxy');
 const clusterSnapshot = require('../../api/cluster/snapshot');
+const clusterSingletons = require('../../api/cluster/singletons');
 
 // Import signaling API handler
 const signalingApi = require('./signaling');
@@ -657,6 +658,10 @@ module.exports = (dependencies) => {
 
   // Cluster snapshot (dashboard Cluster tab)
   router.get('/cluster/snapshot', clusterSnapshot(dependencies));
+
+  // Per-pod view of LeasedKVLock holders for each SingletonManager
+  // group. Lets an operator verify "exactly one pod" without redis-cli.
+  router.get('/cluster/singletons', clusterSingletons(dependencies));
 
   // Proxy — lets browser reach peer SFU pods through this node.
   // Use express.raw for the body so the proxy gets the unparsed bytes
