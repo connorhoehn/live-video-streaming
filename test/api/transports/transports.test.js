@@ -1,14 +1,16 @@
 'use strict';
 /**
  * Unit tests for src/api/transports/{connectTransport,createConsumerTransport,
- * createProducerTransport,consume,produce}.js
+ * createProducerTransport,consume}.js
+ *
+ * NOTE: The pre-WHIP /api/transports/produce route was removed alongside
+ * hub#1007 cleanup — producer creation now flows through WHIP exclusively.
  */
 
 const assert = require('assert');
 const connectHandler      = require('../../../src/api/transports/connectTransport');
 const createConsumerH     = require('../../../src/api/transports/createConsumerTransport');
 const createProducerH     = require('../../../src/api/transports/createProducerTransport');
-const produceHandler      = require('../../../src/api/transports/produce');
 const consumeHandler      = require('../../../src/api/transports/consume');
 
 // ── Test doubles ──────────────────────────────────────────────────────────────
@@ -211,45 +213,6 @@ async function main() {
     const h = consumeHandler({ transportManager: tm, roomManager: makeRoomManager(), router: { canConsume: () => true } });
     const res = makeRes();
     await h({ body: { transportId: 'transport-1', producerId: 'prod-1', rtpCapabilities: {} } }, res);
-    assert.strictEqual(res.statusCode, 500);
-  });
-
-  // ── produce ────────────────────────────────────────────────────────────────
-
-  console.log('produce.js');
-
-  await test('400 when kind or rtpParameters missing', async () => {
-    const h = produceHandler({ transportManager: makeTransportManager(), roomManager: makeRoomManager() });
-    const res = makeRes();
-    await h({ body: { transportId: 'transport-1' } }, res);
-    assert.strictEqual(res.statusCode, 400);
-  });
-
-  await test('200 returns producer id on success (no room)', async () => {
-    const tm = { ...makeTransportManager(), createProducer: async () => ({ id: 'new-prod-1' }) };
-    const h = produceHandler({ transportManager: tm, roomManager: makeRoomManager() });
-    const res = makeRes();
-    await h({ body: { transportId: 'transport-1', kind: 'audio', rtpParameters: {} } }, res);
-    assert.strictEqual(res.statusCode, 200);
-    assert.strictEqual(res.body.id, 'new-prod-1');
-  });
-
-  await test('200 adds producer to room when roomId+participantId provided', async () => {
-    let addCalled = false;
-    const tm = { ...makeTransportManager(), createProducer: async () => ({ id: 'new-prod-2' }) };
-    const rm = { ...makeRoomManager(), addProducerToParticipant: async () => { addCalled = true; } };
-    const h = produceHandler({ transportManager: tm, roomManager: rm });
-    const res = makeRes();
-    await h({ body: { transportId: 'transport-1', kind: 'video', rtpParameters: {}, roomId: 'room-1', participantId: 'p1' } }, res);
-    assert.strictEqual(res.statusCode, 200);
-    assert.strictEqual(addCalled, true);
-  });
-
-  await test('500 when createProducer throws', async () => {
-    const tm = { ...makeTransportManager(), createProducer: async () => { throw new Error('producer err'); } };
-    const h = produceHandler({ transportManager: tm, roomManager: makeRoomManager() });
-    const res = makeRes();
-    await h({ body: { transportId: 'transport-1', kind: 'audio', rtpParameters: {} } }, res);
     assert.strictEqual(res.statusCode, 500);
   });
 

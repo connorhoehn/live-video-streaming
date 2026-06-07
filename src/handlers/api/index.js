@@ -12,15 +12,13 @@ const { LVS_OWNER_NODE_HEADER, LVS_LEASE_EXPIRES_HEADER } = require('../../utils
 const createProducerTransport = require('../../api/transports/createProducerTransport');
 const createConsumerTransport = require('../../api/transports/createConsumerTransport');
 const connectTransport = require('../../api/transports/connectTransport');
-const produce = require('../../api/transports/produce');
 const consume = require('../../api/transports/consume');
 
-const createPipeTransport = require('../../api/pipe-transports/create');
-const connectPipeTransport = require('../../api/pipe-transports/connect');
-const producePipe = require('../../api/pipe-transports/produce');
-const consumePipe = require('../../api/pipe-transports/consume');
-const pipeProducePipe = require('../../api/pipe-transports/pipe-produce');
-const cleanupPipe = require('../../api/pipe-transports/cleanup');
+// Legacy /api/pipe-transports/* routes and /api/transports/produce were
+// pre-WHIP debug-era surfaces (mesh fan-out done by HTTP). Removed (hub#1007 +
+// followup cleanup). Cross-pod fan-out now rides MeshPipeManager + dcore
+// PeerMessaging exclusively; WHIP/WHEP own the producer/consumer surfaces.
+
 const cleanupAdmin = require('../../api/admin/cleanup');
 const quotasAdmin = require('../../api/admin/quotas');
 const keysAdmin = require('../../api/admin/keys');
@@ -415,16 +413,10 @@ module.exports = (dependencies) => {
   router.post('/transports/producer', createProducerTransport(dependencies));
   router.post('/transports/consumer', createConsumerTransport(dependencies));
   router.post('/transports/connect', connectTransport(dependencies));
-  router.post('/transports/produce', produce(dependencies));
   router.post('/transports/consume', consume(dependencies));
 
-  // Pipe transport endpoints (static paths before parameterized paths to avoid :transportId capturing "create"/"cleanup")
-  router.post('/pipe-transports/create', createPipeTransport(dependencies.transportManager, dependencies.routerManager));
-  router.post('/pipe-transports/cleanup', cleanupPipe(dependencies));
-  router.post('/pipe-transports/:transportId/connect', connectPipeTransport(dependencies.transportManager));
-  router.post('/pipe-transports/:transportId/produce', producePipe(dependencies.transportManager));
-  router.post('/pipe-transports/:transportId/consume', consumePipe(dependencies));
-  router.post('/pipe-transports/:transportId/pipe-produce', pipeProducePipe(dependencies));
+  // (Legacy /api/transports/produce and /api/pipe-transports/* routes removed
+  //  with the mesh-pipe HTTP fan-out path — see import block above.)
 
   // Room management endpoints (DEPRECATED - hub#1044)
   router.get('/rooms', deprecationWarning('/rooms', '/api/channels'), (req, res) => {
