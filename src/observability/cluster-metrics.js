@@ -332,15 +332,6 @@ const roomMembershipDeadPodEvictedTotal = new Counter({
 });
 
 // Placement-aware claim (D1 / hub#1365).
-//
-// `channel_claim_redirected_total{reason}` — incremented when claim()
-// returns `{owned:false, redirect:<peer>}` instead of attempting the
-// Redis lease race locally. Labels:
-//   reason='placement'        — peerLoadGossip says a peer is materially
-//                               less loaded (delta > REDIRECT_MARGIN).
-//   reason='admission_pickoff'— future D2 surface: the admission gate
-//                               on this pod is saturated AND a peer has
-//                               headroom; route there instead of 503'ing.
 const channelClaimRedirectedTotal = new Counter({
   name: 'channel_claim_redirected_total',
   help: 'ChannelRouter.claim() short-circuited with a redirect-to-peer decision',
@@ -363,6 +354,43 @@ const channelClaimPlacementSkew = new Gauge({
   registers: [register]
 });
 channelClaimPlacementSkew.set(0);
+
+// Admission-gate 307 pickoff (D2 v1, hub#1366) -----------------------------
+const admissionGate307Total = new Counter({
+  name: 'sfu_admission_gate_307_total',
+  help: '307 pickoff redirects emitted by the AdmissionGate saturation path',
+  labelNames: ['target_node', 'scope'],
+  registers: [register]
+});
+
+const admissionGate307FailedTotal = new Counter({
+  name: 'sfu_admission_gate_307_failed_total',
+  help: 'Saturated admission-gate requests that fell through to 503 instead of 307',
+  labelNames: ['reason'],
+  registers: [register]
+});
+
+let Histogram;
+try { Histogram = promClient.Histogram; }
+catch (_) { Histogram = null; }
+let admissionGateRedirectChainLength;
+if (Histogram) {
+  admissionGateRedirectChainLength = new Histogram({
+    name: 'sfu_admission_gate_redirect_chain_length',
+    help: 'Pickoff chain length when a 307 hop sequence resolves (terminal hop count)',
+    buckets: [0, 1, 2, 3, 4, 5],
+    registers: [register]
+  });
+} else {
+  admissionGateRedirectChainLength = { observe: () => {} };
+}
+admissionGate307FailedTotal.labels('gossip_empty').inc(0);
+admissionGate307FailedTotal.labels('no_eligible_peer').inc(0);
+admissionGate307FailedTotal.labels('loop_detected').inc(0);
+admissionGate307FailedTotal.labels('max_hops').inc(0);
+admissionGate307FailedTotal.labels('no_router').inc(0);
+admissionGate307FailedTotal.labels('secret_missing').inc(0);
+admissionGate307FailedTotal.labels('flag_off').inc(0);
 
 module.exports = {
   // Metric objects (exposed for tests and advanced wiring; prefer setters below).
@@ -389,6 +417,9 @@ module.exports = {
   channelClaimRedirectedTotal,
   channelClaimRedirectLoopAvoidedTotal,
   channelClaimPlacementSkew,
+  admissionGate307Total,
+  admissionGate307FailedTotal,
+  admissionGateRedirectChainLength,
   admissionGateUtilization,
   activeSessions,
   mediasoupWorkerCpuSecondsTotal,
@@ -408,6 +439,16 @@ module.exports = {
   setAdmissionGateCapacity: (n) => admissionGateCapacity.set(n),
   setAdmissionGateUtilization: (ratio) => admissionGateUtilization.set(ratio),
   incAdmissionGateRejected: () => admissionGateRejectedTotal.inc(),
+  // Admission-gate 307 pickoff (D2 v1, hub#1366).
+  // scope: 'whip' | 'whep'.
+  incAdmissionGate307: (targetNode, scope) =>
+    admissionGate307Total.labels(targetNode || 'unknown', scope || 'unknown').inc(),
+  // reason: 'gossip_empty' | 'no_eligible_peer' | 'loop_detected'
+  //       | 'max_hops' | 'no_router' | 'secret_missing' | 'flag_off'
+  incAdmissionGate307Failed: (reason) =>
+    admissionGate307FailedTotal.labels(reason || 'unknown').inc(),
+  observeAdmissionGateRedirectChainLength: (hops) =>
+    admissionGateRedirectChainLength.observe(Number(hops) || 0),
   // result: 'success' | 'fail' | 'dropped'
   incRecordingUploadRetry: (result) => recordingUploadRetryTotal.labels(result).inc(),
   // result: 'ok' | 'degraded' | 'truncated'

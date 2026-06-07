@@ -1,6 +1,6 @@
 {
   "name": "distributed-core",
-  "version": "0.37.2",
+  "version": "0.40.0",
   "description": "TypeScript library of distributed-systems primitives — clusters, messaging, consensus, observability.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -54,6 +54,16 @@
       "require": "./dist/cluster/index.js",
       "default": "./dist/cluster/index.js"
     },
+    "./cluster/locks": {
+      "types": "./dist/cluster/locks/index.d.ts",
+      "require": "./dist/cluster/locks/index.js",
+      "default": "./dist/cluster/locks/index.js"
+    },
+    "./messaging/peer": {
+      "types": "./dist/messaging/peer/index.d.ts",
+      "require": "./dist/messaging/peer/index.js",
+      "default": "./dist/messaging/peer/index.js"
+    },
     "./crdt": {
       "types": "./dist/crdt/index.d.ts",
       "import": "./dist/esm/crdt/index.js",
@@ -83,12 +93,6 @@
       "import": "./dist/esm/frontdoor/index.js",
       "require": "./dist/frontdoor/index.js",
       "default": "./dist/frontdoor/index.js"
-    },
-    "./testing": {
-      "types": "./dist/testing/index.d.ts",
-      "import": "./dist/esm/testing/index.js",
-      "require": "./dist/testing/index.js",
-      "default": "./dist/testing/index.js"
     },
     "./transport": {
       "types": "./dist/transport/index.d.ts",
@@ -120,11 +124,7 @@
       "require": "./dist/control-plane/index.js",
       "default": "./dist/control-plane/index.js"
     },
-    "./package.json": "./package.json",
-    "./dist/*": {
-      "types": "./dist/*.d.ts",
-      "default": "./dist/*.js"
-    }
+    "./package.json": "./package.json"
   },
   "scripts": {
     "prepare": "test -f dist/index.js || npm run build",
@@ -145,8 +145,9 @@
     "verify:dist": "node scripts/verify-dist-completeness.mjs",
     "barrel:check": "node scripts/check-root-barrel-adoption.mjs",
     "barrel:check:strict": "node scripts/check-root-barrel-adoption.mjs --strict",
+    "barrel:check:warn": "node scripts/check-root-barrel-adoption.mjs || true",
     "barrel:report": "node scripts/check-root-barrel-adoption.mjs --report",
-    "prepublishOnly": "npm run clean && npm run build && npm run verify:dist && npm test",
+    "prepublishOnly": "npm run barrel:check:strict && npm run clean && npm run build && npm run verify:dist && npm test",
     "bench": "npx ts-node benchmarks/run-all.ts",
     "bench:one": "npx ts-node",
     "docs": "typedoc",

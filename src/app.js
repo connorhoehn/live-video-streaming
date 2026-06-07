@@ -114,6 +114,18 @@ class Application {
     try {
       log.info({ nodeId: this.config.nodeId }, 'initializing application [distributed-core]');
 
+      // Admission-gate 307 pickoff (D2 v1, hub#1366): when
+      // LVS_ADMISSION_PICKOFF_307=true, LVS_PICKOFF_SECRET must be set
+      // on every pod or the gate-bypass HMAC can't be verified. Fail
+      // fast at boot rather than silently degrading every saturated
+      // request to a 503.
+      try {
+        require('./utils/constants').assertPickoffConfigValid();
+      } catch (err) {
+        log.fatal({ err: err.message }, 'pickoff config invalid — aborting boot');
+        throw err;
+      }
+
       // Initialize MediaSoup
       await this.initializeMediaSoup();
 
