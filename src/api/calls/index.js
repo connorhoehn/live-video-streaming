@@ -204,3 +204,5 @@ module.exports = (dependencies) => {
 
   return router;
 };
+
+module.exports._internal = { serializeCall };

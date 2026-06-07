@@ -174,6 +174,7 @@ const UNIT_TESTS = [
   'cluster/placement.test.js',
   'api/channels/hls-unit.test.js',
   'api/channels/transports-unit.test.js',
+  'api/calls-unit.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
@@ -203,6 +204,7 @@ const NODE_TEST_FILES = [
   'singletons.test.js',
   'api/channels/hls-unit.test.js',
   'api/channels/transports-unit.test.js',
+  'api/calls-unit.test.js',
 ];
 
 async function runTest(file) {
