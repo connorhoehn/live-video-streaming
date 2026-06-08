@@ -257,6 +257,27 @@ class RecordingManager {
     // the spawn callback (stderr progress updates) so we don't read-
     // modify-write every line.
     this._composeJobs = new Map();
+
+    // ADR-001 cross-cutting #2 — when the mediasoup router closes (worker
+    // crash, intentional shutdown), all in-flight DirectTransports get
+    // torn down at the C++ layer but Node-side legSessions stay live,
+    // their consumers fire 'producerclose' or just go silent, and ffmpeg
+    // times out waiting for RTP that will never arrive. Surface the
+    // routerClosed signal here so each active recording can finalize
+    // cleanly (SIGTERM → flush → upload tail) rather than dying on
+    // ffmpeg's max-delay timer.
+    if (this.router && this.router.observer && typeof this.router.observer.on === 'function') {
+      this.router.observer.once('close', () => {
+        log.warn({ activeRecordings: this.activeRecordings.size }, 'mediasoup router closed — finalizing active recordings');
+        for (const arn of Array.from(this.activeRecordings.keys())) {
+          // Fire-and-forget — stopRecording is async but we want them
+          // all kicked off in parallel. Each handles its own errors.
+          this.stopRecording(arn).catch((err) => {
+            log.error({ arn, err: err && err.message }, 'stopRecording during routerClosed cascade failed');
+          });
+        }
+      });
+    }
   }
 
   // compose-grid: try to grab a semaphore slot. Returns true on success.
@@ -435,6 +456,19 @@ class RecordingManager {
     try {
       if (this.isRunning(arn)) return this.activeRecordings.get(arn);
       if (this.pending.has(arn)) return this.pending.get(arn);
+
+      // ADR-001 cross-cutting #3 — per-pod leg cap. Caps the per-pod
+      // concurrent recording count so a thundering-herd start (e.g.
+      // 50 hangouts simultaneously) can't exhaust mediasoup transports,
+      // disk, or ffmpeg processes. Set LVS_MAX_RECORDING_LEGS in prod
+      // overlays based on pod CPU/RAM allocation. 0 / unset = no cap.
+      const legCap = parseInt(process.env.LVS_MAX_RECORDING_LEGS, 10);
+      if (Number.isFinite(legCap) && legCap > 0 && this.activeRecordings.size >= legCap) {
+        const err = new Error(`recording leg cap reached: ${this.activeRecordings.size}/${legCap}`);
+        err.code = 'RECORDING_CAP_EXCEEDED';
+        log.warn({ arn, active: this.activeRecordings.size, cap: legCap }, 'recording refused — per-pod leg cap');
+        throw err;
+      }
 
       const promise = (async () => {
       const ch = await this.channelStore.get(arn);

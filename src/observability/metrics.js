@@ -530,6 +530,56 @@ const segmentUploadDuration = new promClient.Histogram({
   registers: [register],
 });
 
+// ADR-001 cross-cutting #9 — observability for the new
+// DirectTransport-based capture path. Two new series:
+//
+//   sfu_recording_rtp_gap_ms — distribution of gap durations between
+//     consecutive RTP packets per leg. Alerts on mid-recording RTP loss
+//     before it becomes a consumer complaint. Buckets sized for typical
+//     audio (~20ms) up to "something really stalled" (~10s).
+//
+//   sfu_recording_reorder_drops_total — packets dropped by the
+//     RtpReorderBuffer's overflow protection or as too-late. Indicates
+//     either upstream packet loss bursts or reorder-window misconfig.
+const recordingRtpGap = new promClient.Histogram({
+  name: 'sfu_recording_rtp_gap_ms',
+  help: 'Milliseconds since the previous RTP packet on a recording leg (mid-recording loss signal)',
+  labelNames: ['node_id', 'kind'],
+  buckets: [10, 25, 50, 100, 250, 500, 1000, 2500, 10000],
+  registers: [register],
+});
+
+const recordingReorderDrops = new promClient.Counter({
+  name: 'sfu_recording_reorder_drops_total',
+  help: 'RTP packets dropped by the recording reorder buffer (late, duplicate, overflow, malformed)',
+  labelNames: ['node_id', 'kind', 'reason'],
+  registers: [register],
+});
+
+/**
+ * ADR-001 — single observer fired from DirectConsumerToFfmpeg.onEvent.
+ * Routes the bridge's lifecycle events to the right metrics so neither
+ * the bridge nor RecordingManager need to know prom-client.
+ *
+ * @param {'rtp'|'send'|'gap'|'pause'|'resume'|'drop'|'send-error'} event
+ * @param {object} detail  may carry { kind, reason, gapMs, ... }
+ */
+function observeRecordingBridge(event, detail) {
+  const kind = (detail && detail.kind) || 'unknown';
+  if (event === 'gap') {
+    try { recordingRtpGap.labels(nodeLabel(), kind).observe(Number(detail && detail.gapMs) || 0); } catch (_) {}
+    return;
+  }
+  if (event === 'drop') {
+    const reason = (detail && detail.reason) || 'unknown';
+    try { recordingReorderDrops.labels(nodeLabel(), kind, reason).inc(); } catch (_) {}
+    return;
+  }
+  // Other events (rtp/send/pause/resume/send-error) are logged at the
+  // call site but don't have their own counters yet — they'll get one
+  // in Wave 2.4 if dashboards need them.
+}
+
 const webhookDelivery = new promClient.Counter({
   name: 'sfu_webhook_delivery_total',
   help: 'Outbound webhook delivery attempts by event and outcome',
@@ -1033,6 +1083,7 @@ module.exports = {
   recordFfmpegExit,
   setActiveRecordings,
   observeSegmentUpload,
+  observeRecordingBridge,  // ADR-001 — RtpReorderBuffer + bridge lifecycle metrics
   recordWebhookDelivery,
   observeParticipantReap,
   // Producer-state primitive (commit f2105ee).
