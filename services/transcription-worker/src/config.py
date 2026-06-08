@@ -86,8 +86,14 @@ def load() -> Config:
         mq_url=_env("MQ_URL", "http://mq-message-queue:3000"),
         mq_wait_seconds=_env_int("MQ_WAIT_SECONDS", 20),
         mq_visibility_timeout=_env_int("MQ_VISIBILITY_TIMEOUT", 3600),
-        jobs_queue=_env("MQ_JOBS_QUEUE", "transcription-jobs"),
-        summaries_queue=_env("MQ_SUMMARIES_QUEUE", "transcription-summaries"),
+        # Queue names match event-catalog's auto-derivation from the
+        # declared event names:
+        #   transcription:job.queued      → transcription-job-queued
+        #   transcription:transcript.ready → transcription-transcript-ready
+        # The `queue:` field on catalog.declare() is informational only;
+        # the durable transport routes by name-derived queue.
+        jobs_queue=_env("MQ_JOBS_QUEUE", "transcription-job-queued"),
+        summaries_queue=_env("MQ_SUMMARIES_QUEUE", "transcription-transcript-ready"),
         destination=_env("RECORDING_DESTINATION", "local"),
         recording_dir=_env("RECORDING_DIR", "/recordings"),
         s3_bucket=_env("S3_BUCKET", ""),

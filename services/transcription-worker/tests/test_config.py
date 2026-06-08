@@ -18,8 +18,8 @@ def test_defaults_when_env_unset():
     assert cfg.mq_url == "http://mq-message-queue:3000"
     assert cfg.mq_wait_seconds == 20
     assert cfg.mq_visibility_timeout == 3600
-    assert cfg.jobs_queue == "transcription-jobs"
-    assert cfg.summaries_queue == "transcription-summaries"
+    assert cfg.jobs_queue == "transcription-job-queued"
+    assert cfg.summaries_queue == "transcription-transcript-ready"
     assert cfg.destination == "local"
     assert cfg.recording_dir == "/recordings"
     assert cfg.whisper_model == "distil-large-v3"
