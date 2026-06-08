@@ -1322,8 +1322,9 @@ module.exports = (deps) => {
 
       // recording_NNNNN.mp4 = legacy single-producer segments + composed grid.
       // peer_leg-NNN.mp4   = per-peer recording legs (one file per participant).
+      // transcript.json    = merged transcript written by transcription-worker.
       // Both patterns are validated to prevent path traversal.
-      if (!/^(recording_\d{5}|peer_leg-\d{3}|composed)\.mp4$/.test(filename)) {
+      if (!/^(recording_\d{5}|peer_leg-\d{3}|composed)\.mp4$|^transcript\.json$/.test(filename)) {
         return res.status(400).type('text/plain').send('invalid segment filename');
       }
       const dir = recordingDir || (recordingManager && recordingManager.outputDir);
@@ -1336,7 +1337,11 @@ module.exports = (deps) => {
       const total = stat.size;
       const range = req.headers.range;
 
-      res.setHeader('Content-Type', 'video/mp4');
+      // Content-Type by extension. mp4 is the bulk case; transcript.json
+      // is the transcription-worker output served back to platform-api +
+      // the FE for the transcript panel.
+      const contentType = filename.endsWith('.json') ? 'application/json' : 'video/mp4';
+      res.setHeader('Content-Type', contentType);
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Cache-Control', 'public, max-age=3600');
       res.setHeader('Access-Control-Allow-Origin', '*');

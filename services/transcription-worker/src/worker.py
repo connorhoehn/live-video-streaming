@@ -162,9 +162,18 @@ def _process_message(
         # (platform-api consumer) listens on transcription-summaries
         # and will fetch the transcript, call the LLM, and write
         # summary.md alongside.
-        mq.send(
-            cfg.summaries_queue,
-            {
+        #
+        # IMPORTANT: event-catalog wraps publishes in
+        #   { eventName, payload, metadata }
+        # before MQ-publishing. catalog.subscribe handlers destructure
+        # `envelope.payload`. The worker doesn't use event-catalog (it's
+        # in Python) so it must construct this envelope shape by hand —
+        # otherwise the subscribe handler sees envelope.payload === undefined
+        # and crashes on the first destructure.
+        from ulid import ULID
+        envelope = {
+            "eventName": "transcription:transcript.ready",
+            "payload": {
                 "recordingId": recording_id,
                 "callId": call_id,
                 "transcriptKey": key,
@@ -173,7 +182,13 @@ def _process_message(
                 "speakerCount": doc.speakerCount,
                 "languages": doc.languages,
             },
-        )
+            "metadata": {
+                "id": str(ULID()),
+                "producer": "transcription-worker",
+                "timestamp": int(time.time() * 1000),
+            },
+        }
+        mq.send(cfg.summaries_queue, envelope)
 
         # Success — release the MQ visibility hold.
         mq.delete(cfg.jobs_queue, msg.receipt_handle)
