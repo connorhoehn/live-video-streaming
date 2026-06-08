@@ -1,0 +1,292 @@
+"""transcription-worker entry point.
+
+Long-poll loop on `transcription-jobs`. For each message:
+  1. Parse payload: {recordingId, callId, channelArn, tracks[]}.
+  2. For every audio-bearing track (skips screen-share video-only legs):
+     a. Fetch the mp4 via the storage backend.
+     b. ffmpeg-demux audio → temp WAV.
+     c. faster-whisper.transcribe(wav) → segments + meta.
+  3. merge.merge() — combine all legs into a TranscriptDoc with speaker
+     attribution and global timeline alignment.
+  4. Write transcript.json to the storage backend at:
+        <arnSafe>/<recordingId>/transcript.json
+  5. MQ-publish `transcription:transcript.ready` so platform-api's
+     summary consumer kicks off LLM markdown generation.
+  6. Delete the message (success) — releases the MQ visibility hold.
+
+Failure path: any exception → log + DO NOT delete the message. MQ
+re-delivers after visibility_timeout, with redrive to the DLQ after 3
+attempts. The worker process keeps running; only the bad message is
+retried.
+
+Cleanup is best-effort: temp WAV files in /tmp are unlinked in a
+finally block. Pod restart wipes the rest.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import sys
+import time
+from typing import Any
+
+from . import config, log
+from .audio import AudioError, extract_wav, probe_has_audio
+from .merge import merge
+from .mq_client import MQClient, Message
+from .storage import LocalBackend, S3Backend, StorageError, build as build_storage
+from .transcribe import Segment, Transcriber
+
+
+logger = log.get(__name__)
+shutdown_requested = False
+
+
+def _install_signal_handlers() -> None:
+    def handler(signum: int, _frame: Any) -> None:
+        global shutdown_requested
+        logger.info("shutdown_signal_received", signum=signum)
+        shutdown_requested = True
+    signal.signal(signal.SIGTERM, handler)
+    signal.signal(signal.SIGINT, handler)
+
+
+def _arn_safe(arn: str) -> str:
+    """Mirror LVS's `arnSafe()` (RecordingManager.js:195-197) so the
+    transcript.json lands in the same recording dir as the per-peer mp4s."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", arn)
+
+
+def _process_message(
+    msg: Message,
+    cfg: config.Config,
+    storage: LocalBackend | S3Backend,
+    transcriber: Transcriber,
+    mq: MQClient,
+) -> None:
+    body = msg.body
+    recording_id = body.get("recordingId", "")
+    call_id = body.get("callId", "")
+    channel_arn = body.get("channelArn", "")
+    tracks = body.get("tracks", []) or []
+    if not recording_id or not tracks:
+        # Malformed — log + DLQ via the receive-count threshold. No
+        # point retrying; the payload won't change between attempts.
+        logger.warn(
+            "malformed_message",
+            message_id=msg.message_id,
+            has_recording_id=bool(recording_id),
+            track_count=len(tracks),
+        )
+        # Delete so it doesn't loop forever — operator can grep the log
+        # for malformed_message + correlate with the MQ admin UI.
+        mq.delete(cfg.jobs_queue, msg.receipt_handle)
+        return
+
+    started = time.time()
+    logger.info(
+        "transcription_start",
+        message_id=msg.message_id,
+        recording_id=recording_id,
+        call_id=call_id,
+        channel_arn=channel_arn,
+        track_count=len(tracks),
+        receive_count=msg.receive_count,
+    )
+
+    legs: list[dict[str, Any]] = []
+    temp_paths: list[str] = []
+    try:
+        for track in tracks:
+            url = track.get("url", "")
+            leg_id = track.get("legId", "?")
+            kind = track.get("kind", "")
+            if not url:
+                logger.warn("track_missing_url", leg_id=leg_id)
+                continue
+            # Skip screen-share legs — they're video-only. Probe before
+            # spending a full Whisper run.
+            if kind == "video":
+                logger.info("skip_video_only_leg", leg_id=leg_id)
+                continue
+
+            mp4_bytes = storage.fetch(url)
+            if not probe_has_audio(mp4_bytes):
+                logger.info("leg_has_no_audio_stream", leg_id=leg_id)
+                continue
+
+            wav_path = extract_wav(mp4_bytes)
+            temp_paths.append(wav_path)
+
+            segments, meta = transcriber.transcribe(wav_path)
+            logger.info(
+                "leg_transcribed",
+                leg_id=leg_id,
+                participant_id=track.get("participantId"),
+                segment_count=len(segments),
+                duration=meta.get("duration"),
+                language=meta.get("language"),
+            )
+            legs.append({"track": track, "segments": segments, "meta": meta})
+
+        if not legs:
+            # All tracks were video-only or missing audio. Treat as a
+            # benign "nothing to transcribe" and still publish the
+            # ready event so the recording's status flips to ready
+            # with an empty transcript (downstream can decide what to
+            # show — usually a "no audio captured" badge).
+            logger.warn("no_audible_legs", recording_id=recording_id)
+
+        doc = merge(
+            recording_id=recording_id,
+            call_id=call_id,
+            channel_arn=channel_arn,
+            legs=legs,
+        )
+
+        # Storage key mirrors the LVS recording dir layout so the
+        # transcript ends up next to the per-peer mp4s. The platform-api
+        # GET /api/recordings/:id/transcript endpoint can then serve it
+        # via the same blob backend without an extra index.
+        key = f"{_arn_safe(channel_arn)}/{recording_id}/transcript.json"
+        transcript_url = storage.put(
+            key,
+            json.dumps(doc.to_dict(), separators=(",", ":")),
+            content_type="application/json",
+        )
+
+        # Publish transcript.ready downstream. The summary worker
+        # (platform-api consumer) listens on transcription-summaries
+        # and will fetch the transcript, call the LLM, and write
+        # summary.md alongside.
+        mq.send(
+            cfg.summaries_queue,
+            {
+                "recordingId": recording_id,
+                "callId": call_id,
+                "transcriptKey": key,
+                "transcriptUrl": transcript_url,
+                "durationMs": doc.durationMs,
+                "speakerCount": doc.speakerCount,
+                "languages": doc.languages,
+            },
+        )
+
+        # Success — release the MQ visibility hold.
+        mq.delete(cfg.jobs_queue, msg.receipt_handle)
+
+        elapsed = time.time() - started
+        logger.info(
+            "transcription_done",
+            recording_id=recording_id,
+            transcript_key=key,
+            speaker_count=doc.speakerCount,
+            segment_count=len(doc.segments),
+            duration_ms=doc.durationMs,
+            wall_time_s=round(elapsed, 1),
+        )
+
+    except (StorageError, AudioError) as e:
+        # Recoverable infra error — don't delete the message; MQ will
+        # redeliver after visibility timeout. After 3 attempts the
+        # redrive policy moves it to the DLQ.
+        logger.error(
+            "transcription_failed_recoverable",
+            recording_id=recording_id,
+            error=str(e),
+            receive_count=msg.receive_count,
+            exc_info=True,
+        )
+    except Exception as e:  # noqa: BLE001 — last-resort safety net
+        logger.error(
+            "transcription_failed_unexpected",
+            recording_id=recording_id,
+            error=str(e),
+            receive_count=msg.receive_count,
+            exc_info=True,
+        )
+    finally:
+        # Always sweep temp WAVs — they can be hundreds of MB per leg.
+        for p in temp_paths:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+def main() -> int:
+    log.configure(os.environ.get("LOG_LEVEL", "INFO"))
+    cfg = config.load()
+    logger.info(
+        "worker_starting",
+        mq_url=cfg.mq_url,
+        jobs_queue=cfg.jobs_queue,
+        summaries_queue=cfg.summaries_queue,
+        destination=cfg.destination,
+        recording_dir=cfg.recording_dir if cfg.destination == "local" else None,
+        s3_bucket=cfg.s3_bucket if cfg.destination == "s3" else None,
+        whisper_model=cfg.whisper_model,
+        whisper_compute_type=cfg.whisper_compute_type,
+    )
+
+    _install_signal_handlers()
+
+    storage = build_storage(cfg)
+    transcriber = Transcriber(
+        model_size=cfg.whisper_model,
+        compute_type=cfg.whisper_compute_type,
+        cache_dir=cfg.whisper_cache_dir,
+        beam_size=cfg.whisper_beam_size,
+        language=cfg.whisper_language,
+    )
+    mq = MQClient(cfg.mq_url)
+
+    # Pre-load the model so the first message doesn't pay 20-30s cold
+    # start while holding the MQ visibility lease. The pre-cache in the
+    # Dockerfile populated /models; this just maps it into RAM.
+    logger.info("preloading_whisper_model", model=cfg.whisper_model)
+    transcriber._ensure_loaded()  # noqa: SLF001 — intentional warmup
+    logger.info("ready")
+
+    processed = 0
+    try:
+        while not shutdown_requested:
+            try:
+                messages = mq.receive(
+                    cfg.jobs_queue,
+                    wait_seconds=cfg.mq_wait_seconds,
+                    visibility_timeout=cfg.mq_visibility_timeout,
+                    max_messages=1,
+                )
+            except Exception as e:  # noqa: BLE001 — keep loop alive on transient errors
+                logger.warn("mq_receive_failed_retrying", error=str(e))
+                time.sleep(2)
+                continue
+            for msg in messages:
+                _process_message(msg, cfg, storage, transcriber, mq)
+                processed += 1
+                if (
+                    cfg.max_messages_before_exit
+                    and processed >= cfg.max_messages_before_exit
+                ):
+                    logger.info("max_messages_reached_exiting", processed=processed)
+                    return 0
+    finally:
+        try:
+            storage.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            mq.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    logger.info("worker_stopped", processed=processed)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

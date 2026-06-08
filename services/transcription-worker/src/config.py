@@ -1,0 +1,102 @@
+"""Runtime config — env-var driven so the same image runs in dev (local
+hostPath + dev MQ) and prod (S3 + prod MQ) without code changes."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Config:
+    # ----- MQ ---------------------------------------------------------------
+    # Base URL for the message-queue HTTP service. Default matches the
+    # in-cluster Service DNS name used by Tilt + helm.
+    mq_url: str
+    # Long-poll wait (seconds). SQS-semantics: server holds the GET open up
+    # to this long, returning as soon as a message lands. 20s is the
+    # maximum supported by the MQ service.
+    mq_wait_seconds: int
+    # Visibility timeout. Generous so a 30-min recording on slow CPU can
+    # finish before the message becomes visible to another worker.
+    mq_visibility_timeout: int
+    # Inbound queue name (jobs to process).
+    jobs_queue: str
+    # Outbound queue name (publish transcript.ready events here).
+    summaries_queue: str
+
+    # ----- Storage ----------------------------------------------------------
+    # Where recordings live. 'local' → mounted hostPath at recording_dir.
+    # 's3' → bucket+endpoint via boto3.
+    destination: str
+    # Local hostPath when destination=='local'. Same path LVS uses so we
+    # can read per-peer mp4s directly off the shared volume AND write
+    # transcript.json alongside them.
+    recording_dir: str
+    # S3 config — only used when destination=='s3'.
+    s3_bucket: str
+    s3_endpoint: str | None
+    s3_region: str
+    s3_prefix: str
+
+    # ----- LVS access -------------------------------------------------------
+    # Base URL used to download per-peer mp4s when the track URL is
+    # relative (e.g. '/api/channels/<arn>/recordings/<id>/segments/<file>').
+    # Falls back to local-path read when destination=='local'.
+    lvs_base_url: str
+    # Admin token for the LVS segments endpoint. Required when LVS auth
+    # is enabled.
+    lvs_admin_token: str
+
+    # ----- Whisper ----------------------------------------------------------
+    # Model size. large-v3-turbo is the recommended default (near large
+    # accuracy at ~2x faster). base/small/medium also supported.
+    whisper_model: str
+    # Compute type. int8 is the sweet spot for CPU. fp16 / fp32 are
+    # available for GPU paths.
+    whisper_compute_type: str
+    # Beam width. 5 is the openai/whisper default. Lower = faster + slightly
+    # worse accuracy. For meeting transcription 5 is the right floor.
+    whisper_beam_size: int
+    # Override language. Empty → auto-detect.
+    whisper_language: str
+    # Path to the pre-cached model cache. Matches the Dockerfile's HF_HOME.
+    whisper_cache_dir: str
+
+    # ----- Worker behavior --------------------------------------------------
+    # Drain N messages then exit (for clean restarts under Tilt's edit
+    # loop). 0 = run forever.
+    max_messages_before_exit: int
+
+
+def _env(key: str, default: str = "") -> str:
+    return os.environ.get(key, default)
+
+
+def _env_int(key: str, default: int) -> int:
+    raw = os.environ.get(key)
+    return int(raw) if raw else default
+
+
+def load() -> Config:
+    return Config(
+        mq_url=_env("MQ_URL", "http://mq-message-queue:3000"),
+        mq_wait_seconds=_env_int("MQ_WAIT_SECONDS", 20),
+        mq_visibility_timeout=_env_int("MQ_VISIBILITY_TIMEOUT", 3600),
+        jobs_queue=_env("MQ_JOBS_QUEUE", "transcription-jobs"),
+        summaries_queue=_env("MQ_SUMMARIES_QUEUE", "transcription-summaries"),
+        destination=_env("RECORDING_DESTINATION", "local"),
+        recording_dir=_env("RECORDING_DIR", "/recordings"),
+        s3_bucket=_env("S3_BUCKET", ""),
+        s3_endpoint=_env("S3_ENDPOINT") or None,
+        s3_region=_env("S3_REGION", "us-east-1"),
+        s3_prefix=_env("S3_PREFIX", ""),
+        lvs_base_url=_env("LVS_BASE_URL", "http://host.docker.internal:3901"),
+        lvs_admin_token=_env("LVS_ADMIN_TOKEN", ""),
+        whisper_model=_env("WHISPER_MODEL", "large-v3-turbo"),
+        whisper_compute_type=_env("WHISPER_COMPUTE_TYPE", "int8"),
+        whisper_beam_size=_env_int("WHISPER_BEAM_SIZE", 5),
+        whisper_language=_env("WHISPER_LANGUAGE", ""),
+        whisper_cache_dir=_env("HF_HOME", "/models"),
+        max_messages_before_exit=_env_int("MAX_MESSAGES_BEFORE_EXIT", 0),
+    )
