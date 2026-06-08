@@ -4,7 +4,7 @@
 # transcript.json to blob storage, and publishes
 # `transcription:transcript.ready` for the summary consumer.
 #
-# CPU-only (large-v3-turbo with INT8 quantization fits ~2.5GB RAM and runs
+# CPU-only (distil-large-v3 with INT8 quantization fits ~1.5GB RAM and runs
 # 3-5x real-time on 4-8 vCPU on Apple Silicon via colima). GPU path is a
 # straight env+image swap when it eventually lands.
 
@@ -56,7 +56,7 @@ COPY src/ ./src/
 # Setting HF_HOME to /models keeps the cache outside the Python prefix —
 # easier to mount as a persistent volume in prod.
 ENV HF_HOME=/models \
-    WHISPER_MODEL=large-v3-turbo \
+    WHISPER_MODEL=distil-large-v3 \
     WHISPER_COMPUTE_TYPE=int8 \
     PYTHONUNBUFFERED=1
 

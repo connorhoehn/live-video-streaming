@@ -244,6 +244,21 @@ def main() -> int:
     )
     mq = MQClient(cfg.mq_url)
 
+    # Bootstrap the MQ queues idempotently — the message-queue service
+    # doesn't auto-create on receive, so a fresh cluster would otherwise
+    # 404 the worker into a tight retry loop. Both queues are created
+    # here even though the worker only consumes one; the summary queue
+    # being absent would break the worker's send() at finalize time.
+    for queue_name, visibility in [
+        (cfg.jobs_queue, cfg.mq_visibility_timeout),
+        (cfg.summaries_queue, 300),  # summary worker is fast — 5min plenty
+    ]:
+        try:
+            mq.ensure_queue(queue_name, visibility_timeout_seconds=visibility)
+            logger.info("queue_ready", queue=queue_name, visibility_timeout=visibility)
+        except Exception as e:  # noqa: BLE001
+            logger.warn("queue_ensure_failed_continuing", queue=queue_name, error=str(e))
+
     # Pre-load the model so the first message doesn't pay 20-30s cold
     # start while holding the MQ visibility lease. The pre-cache in the
     # Dockerfile populated /models; this just maps it into RAM.

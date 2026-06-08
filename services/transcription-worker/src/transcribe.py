@@ -1,6 +1,6 @@
 """faster-whisper wrapper. One model instance per worker process;
 loaded lazily on first call and reused across messages so cold-load
-(~20s for large-v3-turbo) is paid once.
+(~20s for distil-large-v3) is paid once.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ class Transcriber:
 
     def __init__(
         self,
-        model_size: str = "large-v3-turbo",
+        model_size: str = "distil-large-v3",
         compute_type: str = "int8",
         cache_dir: str = "/models",
         beam_size: int = 5,

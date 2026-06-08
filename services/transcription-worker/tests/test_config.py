@@ -22,7 +22,7 @@ def test_defaults_when_env_unset():
     assert cfg.summaries_queue == "transcription-summaries"
     assert cfg.destination == "local"
     assert cfg.recording_dir == "/recordings"
-    assert cfg.whisper_model == "large-v3-turbo"
+    assert cfg.whisper_model == "distil-large-v3"
     assert cfg.whisper_compute_type == "int8"
     assert cfg.whisper_beam_size == 5
     assert cfg.whisper_language == ""

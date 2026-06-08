@@ -49,7 +49,7 @@ to attribute. Either:
 | `S3_BUCKET`, `S3_ENDPOINT`, `S3_REGION`, `S3_PREFIX` | — | When `s3` |
 | `LVS_BASE_URL` | `http://host.docker.internal:3901` | For fetching mp4s by HTTP URL |
 | `LVS_ADMIN_TOKEN` | empty | Bearer for LVS segments endpoint (when set) |
-| `WHISPER_MODEL` | `large-v3-turbo` | tiny/base/small/medium/large-v3/large-v3-turbo |
+| `WHISPER_MODEL` | `distil-large-v3` | tiny/base/small/medium/large-v3/distil-large-v3 |
 | `WHISPER_COMPUTE_TYPE` | `int8` | int8 for CPU, fp16/fp32 for GPU paths |
 | `WHISPER_BEAM_SIZE` | `5` | Lower = faster, slightly less accurate |
 | `WHISPER_LANGUAGE` | empty | Empty = auto-detect |

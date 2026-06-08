@@ -49,8 +49,11 @@ class Config:
     lvs_admin_token: str
 
     # ----- Whisper ----------------------------------------------------------
-    # Model size. large-v3-turbo is the recommended default (near large
-    # accuracy at ~2x faster). base/small/medium also supported.
+    # Model size. distil-large-v3 is the default — ~6x faster than
+    # large-v3 with near-equivalent English accuracy. faster-whisper
+    # 1.0.3 doesn't support 'large-v3-turbo' (would require bumping).
+    # Supported sizes (faster-whisper 1.0.3): tiny/base/small/medium,
+    # large-v1/v2/v3, distil-medium.en/small.en/large-v2/large-v3.
     whisper_model: str
     # Compute type. int8 is the sweet spot for CPU. fp16 / fp32 are
     # available for GPU paths.
@@ -93,7 +96,7 @@ def load() -> Config:
         s3_prefix=_env("S3_PREFIX", ""),
         lvs_base_url=_env("LVS_BASE_URL", "http://host.docker.internal:3901"),
         lvs_admin_token=_env("LVS_ADMIN_TOKEN", ""),
-        whisper_model=_env("WHISPER_MODEL", "large-v3-turbo"),
+        whisper_model=_env("WHISPER_MODEL", "distil-large-v3"),
         whisper_compute_type=_env("WHISPER_COMPUTE_TYPE", "int8"),
         whisper_beam_size=_env_int("WHISPER_BEAM_SIZE", 5),
         whisper_language=_env("WHISPER_LANGUAGE", ""),

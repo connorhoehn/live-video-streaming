@@ -28,11 +28,12 @@ def _client_with(handler):
 
 def test_receive_parses_messages():
     def handler(req: httpx.Request) -> httpx.Response:
-        assert req.method == "POST"
-        assert req.url.path == "/queues/jobs/receive"
-        body = json.loads(req.content)
-        assert body["max_number_of_messages"] == 1
-        assert body["wait_time_seconds"] == 20
+        # MQ uses GET with query params (SQS-style), NOT POST body.
+        assert req.method == "GET"
+        assert req.url.path == "/api/v1/queues/jobs/messages"
+        params = dict(req.url.params)
+        assert params["max_messages"] == "1"
+        assert params["wait_time_seconds"] == "20"
         return httpx.Response(
             200,
             json={
@@ -40,8 +41,9 @@ def test_receive_parses_messages():
                     {
                         "receipt_handle": "rh-1",
                         "message_id": "01ABCD",
-                        "message_body": json.dumps({"recordingId": "r1"}),
-                        "receive_count": 1,
+                        # Field name is `body`, not `message_body`.
+                        "body": json.dumps({"recordingId": "r1"}),
+                        "attributes": {"ApproximateReceiveCount": "1"},
                     }
                 ]
             },
@@ -52,6 +54,7 @@ def test_receive_parses_messages():
     assert len(msgs) == 1
     assert msgs[0].receipt_handle == "rh-1"
     assert msgs[0].body == {"recordingId": "r1"}
+    assert msgs[0].receive_count == 1
 
 
 def test_receive_empty_returns_empty_list():
@@ -64,8 +67,8 @@ def test_receive_empty_returns_empty_list():
 
 
 def test_receive_malformed_body_keeps_raw():
-    """Malformed JSON in message_body must NOT crash the worker. Pass
-    it through as a {_raw, _parse_error} dict so the worker can DLQ
+    """Malformed JSON in body must NOT crash the worker. Pass it
+    through as a {_raw, _parse_error} dict so the worker can DLQ
     via repeated failures rather than tearing down the loop."""
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -76,8 +79,8 @@ def test_receive_malformed_body_keeps_raw():
                     {
                         "receipt_handle": "rh-1",
                         "message_id": "01",
-                        "message_body": "{not valid json",
-                        "receive_count": 2,
+                        "body": "{not valid json",
+                        "attributes": {"ApproximateReceiveCount": "2"},
                     }
                 ]
             },
@@ -87,6 +90,7 @@ def test_receive_malformed_body_keeps_raw():
     msgs = c.receive("jobs")
     assert msgs[0].body.get("_parse_error") is True
     assert msgs[0].body.get("_raw") == "{not valid json"
+    assert msgs[0].receive_count == 2
 
 
 def test_delete_calls_correct_url():
@@ -100,7 +104,7 @@ def test_delete_calls_correct_url():
     c = _client_with(handler)
     c.delete("jobs", "rh-1")
     assert seen["method"] == "DELETE"
-    assert seen["path"] == "/queues/jobs/messages/rh-1"
+    assert seen["path"] == "/api/v1/queues/jobs/messages/rh-1"
 
 
 def test_send_serializes_body_as_json_string():
