@@ -13,6 +13,7 @@ const fs = require('fs');
 // Unit tests that can run standalone with mocks
 const UNIT_TESTS = [
   'recording-locks.test.js',
+  'recording-profile.test.js',
   'singletons.test.js',
   'flags.test.js',
   'coordination.test.js',

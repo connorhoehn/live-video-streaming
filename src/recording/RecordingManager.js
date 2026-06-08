@@ -18,6 +18,14 @@ const { reserveFreeUdpPort } = require('../utils/freeUdpPort');
 // to ffmpeg via dgram.send() to a port ffmpeg binds. Eliminates the
 // port-handoff race that produced silent-empty recordings.
 const { DirectConsumerToUdp } = require('./DirectConsumerToUdp');
+// Wave 3 / ADR-002 — channel recording profile registry. Replaces
+// direct reads of cfg.composePerPeer / cfg.transcribe with a single
+// resolution that handles both new profile-bearing rows and legacy
+// flag-tuple rows (back-compat synthesis).
+const {
+  resolveRecordingProfile,
+  RECORDING_PROFILE_REGISTRY_VERSION,
+} = require('@connorhoehn/event-catalog');
 const log = require('../log').child({ subsystem: 'recording' });
 // P2 — recording lifecycle metrics. Required side-effect-loaded for
 // Prometheus to expose the counters; helpers are no-ops if prom-client
@@ -489,13 +497,12 @@ class RecordingManager {
         return null;
       }
 
-      // R3 — per-peer multi-leg recording. When composePerPeer is on, every
-      // (video, audio) producer pair is recorded to its own mp4 leg; the
-      // finalize step xstack-composes them into a single grid mp4 AND keeps
-      // the per-peer files as `tracks[]` for transcription attribution.
-      // Legacy single-producer path stays intact for channels that don't opt
-      // in — see findProducersForChannel below.
-      if (cfg.composePerPeer) {
+      // R3 — per-peer multi-leg recording. Wave 3: resolveRecordingProfile
+      // expands the channel's recordingProfile (or legacy composePerPeer
+      // flag) into a materialized config. `resolved.composePerPeer` is the
+      // source of truth — direct flag reads were removed.
+      const resolvedProfile = resolveRecordingProfile(cfg);
+      if (resolvedProfile.composePerPeer) {
         return await this._startPerPeerRecording(arn, ch, cfg);
       }
 
@@ -1222,7 +1229,8 @@ class RecordingManager {
     let composeStageOutcome = 'ok';
     let composeRan = false;
 
-    const composeEnabled = !!(s.config && s.config.composePerPeer);
+    const sessionProfile = resolveRecordingProfile(s.config);
+    const composeEnabled = sessionProfile.composePerPeer;
     // v3: compose runs as a fire-and-forget background job AFTER
     // _persistRecord so finalize doesn't block on ffmpeg. The job uses
     // the windowed pipeline (segment-and-concat with per-leg join
@@ -1521,6 +1529,7 @@ class RecordingManager {
     } catch (_) {}
 
     if (this.webhookDispatcher) {
+      const webhookProfile = resolveRecordingProfile(s.config);
       this.webhookDispatcher.emit(arn, 'recording.completed', {
         recordingId: record.recordingId,
         segments: record.segments,
@@ -1534,11 +1543,20 @@ class RecordingManager {
         // single-producer / compose disabled / compose failed.
         composedUrl: record.composedUrl,
         tracks: record.tracks,
-        // Transcription opt-in flag — echoed from the channel's
-        // recordingConfiguration so platform-api's lvsWebhooks gates the
-        // transcription:job.queued publish without re-reading channel
-        // config. False / absent → no transcription job enqueued.
-        transcribe: !!(s.config && s.config.transcribe),
+        // Wave 3 / ADR-002 — canonical recording-shape identifier.
+        // Platform-api lvsWebhooks reads this to decide whether to
+        // enqueue a transcription job (etc.) without re-reading
+        // channel config. profileVersion is the registry version at
+        // recording-start so in-flight rows finalize under the
+        // semantics they began with even after the registry advances.
+        recordingProfile: webhookProfile.profile,
+        profileVersion: RECORDING_PROFILE_REGISTRY_VERSION,
+        // Denormalized legacy fields — kept alongside recordingProfile
+        // for one release window so older lvsWebhooks consumers (that
+        // read `transcribe` directly) keep working during the cutover.
+        // Remove after platform-api fully migrates.
+        composePerPeer: webhookProfile.composePerPeer === true,
+        transcribe: webhookProfile.transcribe === true,
       }).then(
         () => { try { metrics.recordWebhookDelivery('recording.completed', 'ok'); } catch (_) {} },
         () => { try { metrics.recordWebhookDelivery('recording.completed', 'fail'); } catch (_) {} },

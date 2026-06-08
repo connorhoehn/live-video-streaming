@@ -5,37 +5,67 @@
 //
 // recordingConfiguration / thumbnailConfig are stored as JSON strings; decoded on read.
 const crypto = require('crypto');
+const {
+  isRecordingProfile,
+  resolveRecordingProfile,
+  RECORDING_PROFILE_REGISTRY_VERSION,
+} = require('@connorhoehn/event-catalog');
 
 // destination: 'local' | 's3' | 'gcs' | 'azure'
 // Backend-specific config lives under matching keys (s3/gcs/azure); each is an
 // opaque passthrough object handed to the storage backend factory.
 const DEFAULT_RECORDING_CONFIG = { enabled: true, destination: 'local' };
-// `composePerPeer` opts the channel into RecordingManager's multi-leg
-// recording: one ffmpeg per participant, xstack-composed grid mp4 +
-// per-peer audio tracks at finalize. See src/recording/RecordingManager.js
-// `_startPerPeerRecording`. Off by default for back-compat with the
-// single-producer pipeline.
-// `transcribe` opts the recording into post-processing transcription
-// (platform-api receives recording.completed → publishes durable
-// transcription:job.queued → transcription-worker container fetches per-peer
-// mp4s via tracks[] URL + runs faster-whisper). Echoed back on the
-// recording.completed webhook payload so platform-api gates the publish
-// without needing to look up channel config again.
-const ALLOWED_RECORDING_KEYS = ['enabled', 'destination', 's3', 'gcs', 'azure', 'composePerPeer', 'transcribe'];
+// `recordingProfile` is the canonical recording-shape identifier (Wave 3 /
+// ADR-002). Registry lives in @connorhoehn/event-catalog and resolves the
+// profile to {composePerPeer, transcribe, retentionDays, destination, maxLegs}.
+// Legacy `composePerPeer` + `transcribe` fields are still accepted on the
+// read path; resolveRecordingProfile() synthesizes a profile from them so
+// pre-Wave-3 Redis rows remain interpretable without backfill.
+const ALLOWED_RECORDING_KEYS = [
+  'enabled', 'destination', 's3', 'gcs', 'azure',
+  'recordingProfile', 'overrides',
+  // legacy — accepted on write for one release window, then strip
+  'composePerPeer', 'transcribe',
+];
 const DEFAULT_THUMBNAIL_CONFIG = { enabled: true, intervalSeconds: 10 };
 
+// Materialize the resolved profile view on top of a stored config. Always
+// runs — even for the empty-config case — so consumers can read
+// `cfg.resolved.{composePerPeer,transcribe,…}` without conditional code.
+function attachResolvedProfile(cfg) {
+  // Validate profile id; unknown strings fall through to legacy
+  // synthesis at resolve time (see resolveRecordingProfile).
+  if (cfg.recordingProfile !== undefined && !isRecordingProfile(cfg.recordingProfile)) {
+    delete cfg.recordingProfile;
+  }
+  const resolved = resolveRecordingProfile(cfg);
+  cfg.resolved = resolved;
+  if (!cfg.recordingProfile) cfg.recordingProfile = resolved.profile;
+  return cfg;
+}
+
 function decodeRecordingConfig(raw) {
-  if (!raw) return { ...DEFAULT_RECORDING_CONFIG };
+  if (!raw) return attachResolvedProfile({ ...DEFAULT_RECORDING_CONFIG });
   try {
     const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
     const out = { ...DEFAULT_RECORDING_CONFIG };
     for (const k of ALLOWED_RECORDING_KEYS) {
       if (parsed[k] !== undefined) out[k] = parsed[k];
     }
-    return out;
+    return attachResolvedProfile(out);
   } catch (_) {
-    return { ...DEFAULT_RECORDING_CONFIG };
+    return attachResolvedProfile({ ...DEFAULT_RECORDING_CONFIG });
   }
+}
+
+// Strip the resolved-view field before serializing back to Redis. The
+// `resolved` value is a read-time convenience for consumers; persisting
+// it would freeze the registry expansion into storage and defeat the
+// point of resolveRecordingProfile.
+function serializeRecordingConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object') return cfg;
+  const { resolved: _resolved, ...rest } = cfg;
+  return rest;
 }
 
 function decodeThumbnailConfig(raw) {
@@ -92,7 +122,7 @@ class ChannelStore {
       ingestEndpoint: `${this.ingestEndpoint}/api/channels/${encodeURIComponent(arn)}/whip`,
       playbackUrl: `${this.playbackBase}/api/channels/${encodeURIComponent(arn)}/whep`,
       webhookUrl: webhookUrl || '',
-      recordingConfiguration: JSON.stringify(recCfg),
+      recordingConfiguration: JSON.stringify(serializeRecordingConfig(recCfg)),
       thumbnailConfig: JSON.stringify(thumbCfg),
       authorized: authorized ? 'true' : 'false',
       type: channelType
@@ -115,7 +145,7 @@ class ChannelStore {
     const ch = await this.get(arn);
     if (!ch) return null;
     const recCfg = decodeRecordingConfig(config);
-    await this.client.hSet(`channel:${arn}`, { recordingConfiguration: JSON.stringify(recCfg) });
+    await this.client.hSet(`channel:${arn}`, { recordingConfiguration: JSON.stringify(serializeRecordingConfig(recCfg)) });
     return { ...ch, recordingConfiguration: recCfg };
   }
 
