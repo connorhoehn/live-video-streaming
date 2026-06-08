@@ -1484,6 +1484,11 @@ class RecordingManager {
         // single-producer / compose disabled / compose failed.
         composedUrl: record.composedUrl,
         tracks: record.tracks,
+        // Transcription opt-in flag — echoed from the channel's
+        // recordingConfiguration so platform-api's lvsWebhooks gates the
+        // transcription:job.queued publish without re-reading channel
+        // config. False / absent → no transcription job enqueued.
+        transcribe: !!(s.config && s.config.transcribe),
       }).then(
         () => { try { metrics.recordWebhookDelivery('recording.completed', 'ok'); } catch (_) {} },
         () => { try { metrics.recordWebhookDelivery('recording.completed', 'fail'); } catch (_) {} },

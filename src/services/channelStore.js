@@ -15,7 +15,13 @@ const DEFAULT_RECORDING_CONFIG = { enabled: true, destination: 'local' };
 // per-peer audio tracks at finalize. See src/recording/RecordingManager.js
 // `_startPerPeerRecording`. Off by default for back-compat with the
 // single-producer pipeline.
-const ALLOWED_RECORDING_KEYS = ['enabled', 'destination', 's3', 'gcs', 'azure', 'composePerPeer'];
+// `transcribe` opts the recording into post-processing transcription
+// (platform-api receives recording.completed → publishes durable
+// transcription:job.queued → transcription-worker container fetches per-peer
+// mp4s via tracks[] URL + runs faster-whisper). Echoed back on the
+// recording.completed webhook payload so platform-api gates the publish
+// without needing to look up channel config again.
+const ALLOWED_RECORDING_KEYS = ['enabled', 'destination', 's3', 'gcs', 'azure', 'composePerPeer', 'transcribe'];
 const DEFAULT_THUMBNAIL_CONFIG = { enabled: true, intervalSeconds: 10 };
 
 function decodeRecordingConfig(raw) {
