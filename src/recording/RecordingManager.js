@@ -8,9 +8,16 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const dgram = require('dgram');
 const { spawn } = require('child_process');
 const { createBackend } = require('../storage');
 const { reserveFreeUdpPort } = require('../utils/freeUdpPort');
+// ADR-001 Wave 2 — DirectTransport-based capture replaces the legacy
+// PlainTransport+UDP+ffmpeg-bind dance. Node receives RTP via
+// consumer.on('rtp') (no UDP between mediasoup and Node) and forwards
+// to ffmpeg via dgram.send() to a port ffmpeg binds. Eliminates the
+// port-handoff race that produced silent-empty recordings.
+const { DirectConsumerToUdp } = require('./DirectConsumerToUdp');
 const log = require('../log').child({ subsystem: 'recording' });
 // P2 — recording lifecycle metrics. Required side-effect-loaded for
 // Prometheus to expose the counters; helpers are no-ops if prom-client
@@ -968,8 +975,17 @@ class RecordingManager {
         });
       })));
 
-      // Tear down per-leg consumers + transports + v3 timeline stamps.
+      // Tear down per-leg bridges + consumers + transports + v3 timeline
+      // stamps. ADR-001 — bridges own the consumer.on('rtp') listeners
+      // + the sendSocket; stop() detaches + flushes the reorder buffer
+      // tail before close.
       for (const leg of s.legSessions) {
+        for (const b of (leg.bridges || [])) {
+          try { await b.stop(); } catch (_) {}
+        }
+        if (leg.sendSocket) {
+          try { leg.sendSocket.close(); } catch (_) {}
+        }
         for (const c of (leg.consumers || [])) { try { c.close(); } catch (_) {} }
         for (const t of (leg.transports || [])) {
           try { this.transportManager.transports.delete(t.id); } catch (_) {}
@@ -1687,61 +1703,85 @@ class RecordingManager {
     const transports = [];
     const consumers = [];
     const portReservations = [];
-    let videoConsumer = null, videoPort = null;
-    let audioConsumer = null, audioPort = null;
+    const bridges = [];
+    let videoConsumer = null, videoPort = null, videoBridge = null;
+    let audioConsumer = null, audioPort = null, audioBridge = null;
+    // ADR-001 — single sender socket per leg, shared between video +
+    // audio bridges. Source port is irrelevant; ffmpeg only reads the
+    // destination port from the SDP.
+    const sendSocket = dgram.createSocket('udp4');
+    await new Promise((res, rej) => {
+      sendSocket.once('error', rej);
+      sendSocket.bind(0, '127.0.0.1', res);
+    });
     try {
       if (leg.videoProducerId) {
-        const t = await this.router.createPlainTransport({
-          listenInfo: { protocol: 'udp', ip: '127.0.0.1', announcedAddress: '127.0.0.1' },
-          rtcpMux: true,
-          comedia: false,
-        });
+        // ADR-001 — DirectTransport replaces PlainTransport. No UDP
+        // socket on the SFU side; RTP is delivered to Node via
+        // consumer.on('rtp') as a Buffer. Eliminates the
+        // mediasoup-worker→ffmpeg loopback that was the source of the
+        // silent-empty-recording class of bug.
+        const t = await this.router.createDirectTransport();
         const reservation = await reserveFreeUdpPort();
         videoPort = reservation.port;
         portReservations.push(reservation);
-        await t.connect({ ip: '127.0.0.1', port: videoPort });
         const c = await t.consume({
           producerId: leg.videoProducerId,
           rtpCapabilities: this.router.rtpCapabilities,
           paused: true,
         });
         this.transportManager.transports.set(t.id, {
-          transport: t, type: 'plain-recording', createdAt: new Date(), roomId: arn,
+          transport: t, type: 'direct-recording', createdAt: new Date(), roomId: arn,
         });
         transports.push(t);
         consumers.push(c);
         videoConsumer = c;
+        videoBridge = new DirectConsumerToUdp({
+          consumer: c, destPort: videoPort, sendSocket,
+          onEvent: (ev, detail) => {
+            try { metrics.observeRecordingBridge && metrics.observeRecordingBridge(ev, { arn, legId: leg.legId, kind: 'video', ...detail }); } catch (_) {}
+          },
+        });
+        bridges.push(videoBridge);
       }
       if (leg.audioProducerId) {
-        const t = await this.router.createPlainTransport({
-          listenInfo: { protocol: 'udp', ip: '127.0.0.1', announcedAddress: '127.0.0.1' },
-          rtcpMux: true,
-          comedia: false,
-        });
+        const t = await this.router.createDirectTransport();
         const reservation = await reserveFreeUdpPort();
         audioPort = reservation.port;
         portReservations.push(reservation);
-        await t.connect({ ip: '127.0.0.1', port: audioPort });
         const c = await t.consume({
           producerId: leg.audioProducerId,
           rtpCapabilities: this.router.rtpCapabilities,
           paused: true,
         });
         this.transportManager.transports.set(t.id, {
-          transport: t, type: 'plain-recording', createdAt: new Date(), roomId: arn,
+          transport: t, type: 'direct-recording', createdAt: new Date(), roomId: arn,
         });
         transports.push(t);
         consumers.push(c);
         audioConsumer = c;
+        audioBridge = new DirectConsumerToUdp({
+          consumer: c, destPort: audioPort, sendSocket,
+          onEvent: (ev, detail) => {
+            try { metrics.observeRecordingBridge && metrics.observeRecordingBridge(ev, { arn, legId: leg.legId, kind: 'audio', ...detail }); } catch (_) {}
+          },
+        });
+        bridges.push(audioBridge);
       }
-      return { transports, consumers, videoConsumer, audioConsumer, videoPort, audioPort, portReservations };
+      return {
+        transports, consumers, videoConsumer, audioConsumer,
+        videoPort, audioPort, portReservations,
+        bridges, videoBridge, audioBridge, sendSocket,
+      };
     } catch (err) {
+      for (const b of bridges) { try { b.stop(); } catch (_) {} }
       for (const c of consumers) { try { c.close(); } catch (_) {} }
       for (const t of transports) {
         try { this.transportManager.transports.delete(t.id); } catch (_) {}
         try { t.close(); } catch (_) {}
       }
       for (const r of portReservations) { try { r.release(); } catch (_) {} }
+      try { sendSocket.close(); } catch (_) {}
       throw err;
     }
   }
@@ -1755,12 +1795,21 @@ class RecordingManager {
    */
   _releaseLegAdmission(admission) {
     if (!admission) return;
+    // Stop bridges first so they detach the consumer.on('rtp') listener
+    // and flush any reorder-buffered packets before the consumer closes
+    // out from under them.
+    for (const b of (admission.bridges || [])) {
+      try { b.stop().catch(() => {}); } catch (_) {}
+    }
     for (const c of (admission.consumers || [])) { try { c.close(); } catch (_) {} }
     for (const t of (admission.transports || [])) {
       try { this.transportManager.transports.delete(t.id); } catch (_) {}
       try { t.close(); } catch (_) {}
     }
     for (const r of (admission.portReservations || [])) { try { r.release(); } catch (_) {} }
+    if (admission.sendSocket) {
+      try { admission.sendSocket.close(); } catch (_) {}
+    }
   }
 
   /**
@@ -1771,70 +1820,76 @@ class RecordingManager {
    * resolved value.
    */
   _startLegFfmpeg({ arn, recordingId, leg, segDir, admission }) {
-    const { transports, consumers, videoConsumer, audioConsumer, videoPort, audioPort, portReservations } = admission;
+    const {
+      transports, consumers, videoConsumer, audioConsumer,
+      videoPort, audioPort, portReservations,
+      bridges, sendSocket,
+    } = admission;
     const sdp = buildSdp({ videoConsumer, videoPort, audioConsumer, audioPort });
-      const sdpPath = path.join(segDir, `peer_${leg.legId}.sdp`);
-      fs.writeFileSync(sdpPath, sdp);
-      const outFile = path.join(segDir, `peer_${leg.legId}.mp4`);
-      const ffmpegArgs = [
-        '-loglevel', 'warning',
-        '-protocol_whitelist', 'file,udp,rtp',
-        '-i', sdpPath,
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23',
-        '-c:a', 'aac',
-        '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
-        '-f', 'mp4',
-        outFile,
-      ];
-      // Release the UDP-port reservations RIGHT BEFORE spawn (same
-      // silent-crash window as the legacy path).
-      for (const r of portReservations) r.release();
-      portReservations.length = 0;
-      const stderrLogPath = path.join(segDir, `peer_${leg.legId}.stderr.log`);
-      let stderrFh;
-      try { stderrFh = fs.openSync(stderrLogPath, 'w'); } catch (_) { stderrFh = null; }
-      const proc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
-      const stderrBuf = [];
-      proc.stderr.on('data', (d) => {
-        const str = d.toString();
-        if (stderrFh != null) { try { fs.writeSync(stderrFh, str); } catch (_) {} }
-        const trimmed = str.trim();
-        if (!trimmed) return;
-        for (const line of trimmed.split('\n')) {
-          if (!line) continue;
-          stderrBuf.push(line);
-          while (stderrBuf.length > 5) stderrBuf.shift();
-        }
-      });
-      proc.on('exit', () => {
-        if (stderrFh != null) { try { fs.closeSync(stderrFh); } catch (_) {} }
-      });
-      // K15 — give ffmpeg ~200ms to bind UDP sockets, then resume RTP and
-      // poke for a keyframe. Mirrors the legacy path so the multi-leg
-      // pipeline doesn't regress the silent-empty-recording fix.
-      setTimeout(async () => {
-        try { if (videoConsumer && typeof videoConsumer.resume === 'function') await videoConsumer.resume(); } catch (_) {}
-        try { if (audioConsumer && typeof audioConsumer.resume === 'function') await audioConsumer.resume(); } catch (_) {}
-        try { if (videoConsumer && typeof videoConsumer.requestKeyFrame === 'function') videoConsumer.requestKeyFrame(); } catch (_) {}
-      }, 200);
-      if (videoConsumer && typeof videoConsumer.requestKeyFrame === 'function') {
-        setTimeout(() => { try { videoConsumer.requestKeyFrame(); } catch (_) {} }, 700);
-        setTimeout(() => { try { videoConsumer.requestKeyFrame(); } catch (_) {} }, 1500);
+    const sdpPath = path.join(segDir, `peer_${leg.legId}.sdp`);
+    fs.writeFileSync(sdpPath, sdp);
+    const outFile = path.join(segDir, `peer_${leg.legId}.mp4`);
+    const ffmpegArgs = [
+      '-loglevel', 'warning',
+      '-protocol_whitelist', 'file,udp,rtp',
+      '-i', sdpPath,
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23',
+      '-c:a', 'aac',
+      '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
+      '-f', 'mp4',
+      outFile,
+    ];
+    // ADR-001 — release the placeholder UDP socket so ffmpeg can bind
+    // the port as its RTP receiver. Bridges (already running per
+    // armFirstRtpGate) are forwarding via dgram.send to this port;
+    // until ffmpeg binds (~50ms typical), packets are dropped at the
+    // kernel. Acceptable — Node controls both sender + receiver
+    // timing, so we know packets land once the 200ms window elapses.
+    for (const r of portReservations) r.release();
+    portReservations.length = 0;
+    const stderrLogPath = path.join(segDir, `peer_${leg.legId}.stderr.log`);
+    let stderrFh;
+    try { stderrFh = fs.openSync(stderrLogPath, 'w'); } catch (_) { stderrFh = null; }
+    const proc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const stderrBuf = [];
+    proc.stderr.on('data', (d) => {
+      const str = d.toString();
+      if (stderrFh != null) { try { fs.writeSync(stderrFh, str); } catch (_) {} }
+      const trimmed = str.trim();
+      if (!trimmed) return;
+      for (const line of trimmed.split('\n')) {
+        if (!line) continue;
+        stderrBuf.push(line);
+        while (stderrBuf.length > 5) stderrBuf.shift();
       }
-      return {
-        leg,
-        proc,
-        outFile,
-        sdpPath,
-        transports,
-        consumers,
-        videoConsumer,
-        audioConsumer,
-        startedAt: Date.now(),
-        stderrBuf,
-        stderrLogPath,
-        repair: null,
-      };
+    });
+    proc.on('exit', () => {
+      if (stderrFh != null) { try { fs.closeSync(stderrFh); } catch (_) {} }
+    });
+    // Keyframe re-pokes — bridges + consumers are already running from
+    // armFirstRtpGate. These retries cover slow producers that flowed
+    // one keyframe at admission then went quiet on video for a few
+    // seconds (e.g. screen-share initial render delay).
+    if (videoConsumer && typeof videoConsumer.requestKeyFrame === 'function') {
+      setTimeout(() => { try { videoConsumer.requestKeyFrame(); } catch (_) {} }, 700);
+      setTimeout(() => { try { videoConsumer.requestKeyFrame(); } catch (_) {} }, 1500);
+    }
+    return {
+      leg,
+      proc,
+      outFile,
+      sdpPath,
+      transports,
+      consumers,
+      bridges,           // ADR-001 — owned by the legSession; stop() at teardown
+      sendSocket,        // ADR-001 — owned by the legSession; close() at teardown
+      videoConsumer,
+      audioConsumer,
+      startedAt: Date.now(),
+      stderrBuf,
+      stderrLogPath,
+      repair: null,
+    };
   }
 
   /**
@@ -1920,6 +1975,8 @@ class RecordingManager {
     } catch (err) {
       for (const ls of legSessions) {
         try { ls.proc.kill('SIGKILL'); } catch (_) {}
+        for (const b of (ls.bridges || [])) { try { b.stop(); } catch (_) {} }
+        if (ls.sendSocket) { try { ls.sendSocket.close(); } catch (_) {} }
         for (const c of ls.consumers) { try { c.close(); } catch (_) {} }
         for (const t of ls.transports) {
           try { this.transportManager.transports.delete(t.id); } catch (_) {}
@@ -2131,12 +2188,14 @@ class RecordingManager {
 
     const armFirstRtpGate = ({ legId, leg, admission }) => {
       const admittedAt = Date.now();
-      // Prefer to watch video — that's the kind that produces the
-      // visible-load-bearing signal. Fall back to audio for audio-only
-      // legs (screen-share-with-no-cam, audio-only participants).
-      const watchConsumer = admission.videoConsumer || admission.audioConsumer || null;
-      const watchKind = admission.videoConsumer ? 'video' : 'audio';
-      if (!watchConsumer) {
+      // ADR-001 — the first-RTP signal is now bridge.stats().pushed,
+      // not consumer.enableTraceEvent. The bridge is the canonical
+      // packet-counter; polling its stats is disk-truth (a packet
+      // actually arrived from mediasoup) rather than a mediasoup-side
+      // trace event which can miss for older worker versions.
+      const watchBridge = admission.videoBridge || admission.audioBridge || null;
+      const watchKind = admission.videoBridge ? 'video' : 'audio';
+      if (!watchBridge) {
         // No consumers admitted — defensive; should never happen
         // because admit returns at least one consumer if the leg has
         // a producer. Treat as already-promoted with no firstRtp signal.
@@ -2151,51 +2210,36 @@ class RecordingManager {
         if (promoted) return;
         promoted = true;
         try { clearTimeout(timer); } catch (_) {}
+        try { clearInterval(poller); } catch (_) {}
         promoteAdmission({ legId, leg, admission, watchKind,
                            admittedAt, firstRtpAt: Date.now() });
         log.debug({ arn: session.arn, legId, reason }, 'first-RTP signal');
       };
-      // Primary: `trace` event with type=rtp fires on the first RTP
-      // packet the consumer FORWARDS to the recording PlainTransport.
-      // Requires `enableTraceEvent(['rtp'])` (best-effort; older
-      // mediasoup test mocks may not implement it).
-      let traceArmed = false;
-      try {
-        if (typeof watchConsumer.enableTraceEvent === 'function') {
-          watchConsumer.enableTraceEvent(['rtp']);
-          traceArmed = true;
-        }
-      } catch (err) {
-        log.debug({ legId, err: err.message }, 'enableTraceEvent failed (will fall back to score)');
-      }
-      const onTrace = (e) => { if (e && e.type === 'rtp') promote('trace.rtp'); };
-      if (traceArmed && typeof watchConsumer.on === 'function') {
-        try { watchConsumer.on('trace', onTrace); } catch (_) {}
-      }
-      // Fallback: consumer.score event — fires when mediasoup
-      // computes a non-zero score for the consumer (RTCP-based,
-      // arrives a fraction of a second after first RTP). Catches
-      // older mediasoup versions and unit-test mocks.
-      const onScore = (s) => {
-        if (s && (s.score == null || s.score > 0)) promote('score');
-      };
-      try {
-        if (watchConsumer.observer && typeof watchConsumer.observer.on === 'function') {
-          watchConsumer.observer.on('score', onScore);
-        }
-      } catch (_) {}
-      // Resume the consumers so RTP can actually start flowing.
-      // (_startLegFfmpeg's K15 200ms resume schedule is bypassed here
-      // because ffmpeg hasn't been spawned yet; we resume directly so
-      // the trace/score events can fire.)
+      // Start the bridges so consumer.on('rtp') handlers are wired.
+      // Bridges send to ffmpeg's eventual port; until ffmpeg binds in
+      // _startLegFfmpeg, packets land at a dead port and the kernel
+      // drops them — fine, we only care about counting that they
+      // arrived from mediasoup.
+      if (admission.videoBridge) admission.videoBridge.start();
+      if (admission.audioBridge) admission.audioBridge.start();
+      // Resume the consumers so RTP actually starts flowing.
       setTimeout(() => {
         try { admission.videoConsumer && admission.videoConsumer.resume(); } catch (_) {}
         try { admission.audioConsumer && admission.audioConsumer.resume(); } catch (_) {}
         try { admission.videoConsumer && admission.videoConsumer.requestKeyFrame(); } catch (_) {}
       }, 50);
+      // Poll bridge stats every 50ms looking for the first packet.
+      // Cheap — at 50pps audio this triggers within one tick of first
+      // RTP arrival, faster than the old trace-event path.
+      const poller = setInterval(() => {
+        try {
+          if (watchBridge.stats().pushed > 0) promote('rtp-bridge-stats');
+        } catch (_) {}
+      }, 50);
       const timer = setTimeout(() => {
         if (promoted) return;
-        promoted = true;  // block any late trace/score from racing
+        promoted = true;  // block any late poll from racing
+        try { clearInterval(poller); } catch (_) {}
         try { this._releaseLegAdmission(admission); } catch (_) {}
         admittedByLegId.delete(legId);
         try { require('../observability/cluster-metrics').incRecordingDeadProducer &&
