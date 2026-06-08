@@ -1,0 +1,11 @@
+# Python venv + caches
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Worker scratch / model cache (only present in containerized runs)
+models/

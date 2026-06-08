@@ -6,9 +6,14 @@ loaded lazily on first call and reused across messages so cold-load
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
-from faster_whisper import WhisperModel  # type: ignore[import-untyped]
+# faster_whisper is heavy (pulls torch transitively) and is only needed
+# when Transcriber._ensure_loaded() is actually called. Import lazily so
+# unit tests that only need the Segment dataclass don't need the runtime
+# install. Production worker pays the import on first message.
+if TYPE_CHECKING:
+    from faster_whisper import WhisperModel  # type: ignore[import-untyped]
 
 
 @dataclass(frozen=True)
@@ -40,10 +45,11 @@ class Transcriber:
         self._cache_dir = cache_dir
         self._beam_size = beam_size
         self._language = language or None
-        self._model: WhisperModel | None = None
+        self._model: "WhisperModel | None" = None
 
-    def _ensure_loaded(self) -> WhisperModel:
+    def _ensure_loaded(self) -> "WhisperModel":
         if self._model is None:
+            from faster_whisper import WhisperModel  # type: ignore[import-untyped]
             self._model = WhisperModel(
                 self._model_size,
                 device="cpu",
