@@ -392,6 +392,41 @@ admissionGate307FailedTotal.labels('no_router').inc(0);
 admissionGate307FailedTotal.labels('secret_missing').inc(0);
 admissionGate307FailedTotal.labels('flag_off').inc(0);
 
+// ── ADR-003 Phase 2 — placement strategy pipeline metrics ───────────────
+// Three must-ship metrics per the Phase-2 review (agent 6):
+//   - sfu_placement_decision_total{outcome}: counter of pipeline outcomes
+//   - sfu_placement_decision_latency_seconds{outcome}: end-to-end pipeline
+//     wall-clock per claim (histogram)
+//   - sfu_room_affinity_registry_size{node_id}: gauge of locally-held
+//     room-affinity leases (leak detector + capacity signal)
+const placementDecisionTotal = new Counter({
+  name: 'sfu_placement_decision_total',
+  help: 'Placement strategy pipeline decisions, labelled by winning outcome.',
+  labelNames: ['outcome'],
+  registers: [register],
+});
+let placementDecisionLatencySeconds;
+if (Histogram) {
+  placementDecisionLatencySeconds = new Histogram({
+    name: 'sfu_placement_decision_latency_seconds',
+    help: 'Wall-clock duration of runPlacementPipeline per claim.',
+    labelNames: ['outcome'],
+    buckets: [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5],
+    registers: [register],
+  });
+} else {
+  placementDecisionLatencySeconds = { observe: () => {}, labels: () => ({ observe: () => {} }) };
+}
+const roomAffinityRegistrySize = new Gauge({
+  name: 'sfu_room_affinity_registry_size',
+  help: 'Number of room-affinity leases currently held by this pod.',
+  registers: [register],
+});
+// Pre-seed the outcome labels so dashboards always have a series.
+for (const outcome of ['room_affine', 'load_only', 'overflow_buddy', 'default', 'strategy_error']) {
+  placementDecisionTotal.labels(outcome).inc(0);
+}
+
 module.exports = {
   // Metric objects (exposed for tests and advanced wiring; prefer setters below).
   clusterSize,
@@ -417,6 +452,9 @@ module.exports = {
   channelClaimRedirectedTotal,
   channelClaimRedirectLoopAvoidedTotal,
   channelClaimPlacementSkew,
+  placementDecisionTotal,
+  placementDecisionLatencySeconds,
+  roomAffinityRegistrySize,
   admissionGate307Total,
   admissionGate307FailedTotal,
   admissionGateRedirectChainLength,
@@ -449,6 +487,17 @@ module.exports = {
     admissionGate307FailedTotal.labels(reason || 'unknown').inc(),
   observeAdmissionGateRedirectChainLength: (hops) =>
     admissionGateRedirectChainLength.observe(Number(hops) || 0),
+  // ADR-003 Phase 2 — placement pipeline observation. outcome is the
+  // reason returned by the winning strategy (or 'default' when the
+  // pipeline exhausts without a redirect, or 'strategy_error' on a
+  // per-strategy throw/timeout). durationMs is the full pipeline
+  // wall-clock, not per-strategy.
+  observePlacementDecision: ({ outcome, durationMs }) => {
+    const safeOutcome = typeof outcome === 'string' && outcome.length > 0 ? outcome : 'default';
+    try { placementDecisionTotal.labels(safeOutcome).inc(); } catch (_) {}
+    try { placementDecisionLatencySeconds.labels(safeOutcome).observe((Number(durationMs) || 0) / 1000); } catch (_) {}
+  },
+  setRoomAffinityRegistrySize: (n) => roomAffinityRegistrySize.set(Number(n) || 0),
   // result: 'success' | 'fail' | 'dropped'
   incRecordingUploadRetry: (result) => recordingUploadRetryTotal.labels(result).inc(),
   // result: 'ok' | 'degraded' | 'truncated'

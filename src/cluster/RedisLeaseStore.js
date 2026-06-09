@@ -131,6 +131,31 @@ class RedisLeaseStore {
       // releaseIfOwner is best-effort per the LeaseStore contract.
     }
   }
+
+  /**
+   * Read the current lease value without acquiring or modifying it.
+   *
+   * Added for ADR-003 Phase 2 room-affinity placement — the strategy
+   * needs to know which pod currently owns the room (channel arn)
+   * without racing for it. Returns null when the key doesn't exist
+   * or its value can't be parsed; returns { owner, expiresAt } when
+   * present.
+   *
+   * Does NOT validate expiry against current time — the caller can
+   * decide whether to treat an expired-but-unswept value as stale or
+   * still authoritative.
+   */
+  async read(key) {
+    const raw = await this._client.get(this._key(key));
+    if (raw == null) return null;
+    try {
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (!parsed || typeof parsed !== 'object') return null;
+      return { owner: parsed.owner, expiresAt: Number(parsed.expiresAt) || 0 };
+    } catch (_) {
+      return null;
+    }
+  }
 }
 
 module.exports = RedisLeaseStore;

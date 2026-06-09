@@ -36,3 +36,19 @@ spec:
             # fan-out for any room with no cross-pod viewers.
             - name: MESH_FANOUT_FILTER_ENABLED
               value: "true"
+            # ADR-003 Phase 2 — placement strategy pipeline. Empty = legacy
+            # path (single load-aware redirect). Set to a comma list of
+            # strategy ids to enable. Default-ON ('room-affine,load-aware')
+            # requires LVS_PLACEMENT_AWARE_CLAIM also on (existing flag).
+            # Audit agent 7: env-var kill switch, no Redis flag — restart
+            # is the recovery primitive.
+            - name: LVS_PLACEMENT_AWARE_CLAIM
+              value: "true"
+            - name: LVS_PLACEMENT_PIPELINE
+              value: "room-affine,load-aware"
+            # Affinity bonus: score units subtracted from `selfScore`
+            # per current room-mate (capped at 8 mates). Audit agent 4:
+            # 7500 ≈ 1.5× CHANNEL_WEIGHT — meaningful pull but yields to
+            # genuine CPU/bandwidth pressure via REDIRECT_MARGIN.
+            - name: LVS_AFFINITY_BONUS
+              value: "7500"

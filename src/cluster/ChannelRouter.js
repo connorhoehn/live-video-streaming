@@ -43,6 +43,8 @@ const http = require('http');
 const { LeasedKVLock } = require('distributed-core/cluster/locks');
 const RedisLeaseStore = require('./RedisLeaseStore');
 const { composeLoadScore, pickLeastLoadedPeer } = require('./placement');
+const buildPlacementRegistry = require('./strategies/registry');
+const { ownerString: roomOwnerString } = require('./strategies/room-affine');
 const {
   MAX_PLACEMENT_HOPS,
   REDIRECT_MARGIN,
@@ -57,6 +59,11 @@ const RESOURCE_PREFIX = 'channels:';
 // channel-list endpoint to try HGETALL on string-typed lease keys
 // (WRONGTYPE error on the channels list).
 const LEASE_KEY_PREFIX = 'lvs:lock:channel-owner:';
+// ADR-003 Phase 2 — room-affinity lease prefix. Same Redis client,
+// different namespace from the channel-owner lease. See ADR-003 Redis
+// schema and src/cluster/strategies/room-affine.js for the owner-string
+// encoding (`<nodeId>|<roomId>`).
+const ROOM_LEASE_KEY_PREFIX = 'lvs:lock:room-owner:';
 
 /**
  * @typedef {object} RouteResponse
@@ -215,6 +222,56 @@ class ChannelRouter {
      */
     this._claims = new Map();
 
+    // ── ADR-003 Phase 2 — room-affinity lease + strategy pipeline ─────
+    // Second RedisLeaseStore instance uses the SAME redis client with a
+    // different key prefix (per Phase-2 audit agent 2). Either passed
+    // explicitly via deps.roomLeaseStore (tests), or auto-constructed
+    // from deps.redisClient. When null, room-affine strategy is dropped
+    // from the pipeline and the registry runs load-aware only.
+    if (deps.roomLeaseStore) {
+      this._roomLeaseStore = deps.roomLeaseStore;
+    } else if (deps.redisClient) {
+      this._roomLeaseStore = new RedisLeaseStore({
+        client: deps.redisClient,
+        keyPrefix: ROOM_LEASE_KEY_PREFIX,
+      });
+    } else {
+      this._roomLeaseStore = null;
+    }
+
+    /**
+     * arn → { lock, claimedAt } — the room-affinity lease this pod
+     * holds. Distinct from `_claims` which tracks the channel-owner
+     * lease; the two coexist for the same arn during steady state but
+     * are released independently (Phase-2 audit agent 4 / 10).
+     * @type {Map<string, { lock: object, claimedAt: number }>}
+     */
+    this._roomClaims = new Map();
+
+    // Strategy registry. Built once at construction; pipeline shape
+    // resolved from LVS_PLACEMENT_PIPELINE (empty/unset → default
+    // [room-affine, load-aware] when room-affine has its store, else
+    // just [load-aware]). When the resolved pipeline is empty, the
+    // registry's `enabled` flag is false and _maybePlacementRedirect
+    // short-circuits to legacy behaviour.
+    this._placementRegistry = buildPlacementRegistry({
+      roomLeaseStore: this._roomLeaseStore,
+      affinityBonus: deps.affinityBonus != null
+        ? deps.affinityBonus
+        : (parseInt(process.env.LVS_AFFINITY_BONUS, 10) || 0),
+      redirectMargin: REDIRECT_MARGIN,
+      logger: this.logger,
+      metricsHooks: deps.placementMetricsHooks || {
+        onDecision: ({ outcome, durationMs, arn }) => {
+          try {
+            const cm = require('../observability/cluster-metrics');
+            if (typeof cm.observePlacementDecision === 'function') {
+              cm.observePlacementDecision({ nodeId: this.nodeId, outcome, durationMs });
+            }
+          } catch (_) { /* metrics best-effort */ }
+        },
+      },
+    });
   }
 
   // ── public API ──────────────────────────────────────────────────────────
@@ -367,6 +424,13 @@ class ChannelRouter {
       leaseExpiresAt: now + this.ttlMs,
     });
     this.logger.info({ arn, version: handle.version }, 'ownership gained');
+
+    // ADR-003 Phase 2 — also acquire the room-affinity lease so future
+    // peers for this arn are directed here. Best-effort; failures here
+    // don't roll back the channel claim. Fire-and-forget so the WHIP
+    // response isn't delayed on the second Redis round-trip.
+    void this._acquireRoomLease(arn);
+
     return { owned: true, ownerNodeId: this.nodeId };
   }
 
@@ -409,6 +473,11 @@ class ChannelRouter {
       try { await entry.lock.stop(); }
       catch (err) { this.logger.warn({ arn, err: err.message }, 'lease stop failed'); }
     }
+    // ADR-003 Phase 2 — also release the room-affinity lease. Run last
+    // so the channel-owner release happens first (matches the order in
+    // releaseAll's parallel sweep).
+    await this._releaseRoomLease(arn);
+
     this.logger.info({ arn }, 'ownership released');
   }
 
@@ -420,11 +489,30 @@ class ChannelRouter {
    * @returns {Promise<void>}
    */
   async releaseAll() {
-    const arns = [...this._claims.keys()];
-    // Run releases in parallel; each is independent.
-    const results = await Promise.allSettled(arns.map((arn) => this.release(arn)));
-    const failed = results.filter((r) => r.status === 'rejected').length;
-    this.logger.info({ released: arns.length - failed, failed }, 'releaseAll complete');
+    // Phase 2 — sweep BOTH channel claims and any orphan room-claims
+    // that don't have a corresponding channel claim. `release(arn)`
+    // releases both, so the second sweep is only for the rare case
+    // where a room lease was acquired without a still-active channel
+    // claim (e.g. mid-lease-loss recovery). Run in parallel; each is
+    // independent.
+    const channelArns = [...this._claims.keys()];
+    const orphanRoomArns = [...this._roomClaims.keys()].filter((a) => !this._claims.has(a));
+
+    const [chResults, roomResults] = await Promise.all([
+      Promise.allSettled(channelArns.map((arn) => this.release(arn))),
+      Promise.allSettled(orphanRoomArns.map((arn) => this._releaseRoomLease(arn))),
+    ]);
+    const chFailed = chResults.filter((r) => r.status === 'rejected').length;
+    const roomFailed = roomResults.filter((r) => r.status === 'rejected').length;
+    this.logger.info(
+      {
+        releasedChannels: channelArns.length - chFailed,
+        releasedRooms: orphanRoomArns.length - roomFailed,
+        failedChannels: chFailed,
+        failedRooms: roomFailed,
+      },
+      'releaseAll complete',
+    );
   }
 
   /**
@@ -1067,63 +1155,139 @@ class ChannelRouter {
    *     compute a delta yet; let the legacy path own it)
    */
   async _maybePlacementRedirect(arn) {
-    if (!this.peerLoadGossip
-        || typeof this.peerLoadGossip.getPeerLoadMap !== 'function') {
-      return null;
-    }
-    let peerLoadMap;
-    try {
-      peerLoadMap = await this.peerLoadGossip.getPeerLoadMap();
-    } catch (err) {
-      this.logger.warn({ arn, err: err && err.message }, 'placement: peer-load read failed');
-      return null;
-    }
-    if (!peerLoadMap || typeof peerLoadMap.entries !== 'function' || peerLoadMap.size === 0) {
-      return null;
-    }
+    // Phase 2 (ADR-003) — the inline single-strategy load-comparison was
+    // moved into src/cluster/strategies/load-aware.js. This wrapper now
+    // builds the ctx and runs the strategy pipeline. When the pipeline
+    // is empty (no env or `LVS_PLACEMENT_PIPELINE=''`), enabled=false
+    // and we short-circuit to legacy behaviour (null = no redirect).
+    if (!this._placementRegistry || !this._placementRegistry.enabled) return null;
 
-    // Compose this pod's score from its own published sample. Without a
-    // self sample we can't compute a delta — fall through and let the
-    // legacy path decide.
-    const selfEntry = peerLoadMap.get(this.nodeId);
-    if (!selfEntry) return null;
-    const selfScore = composeLoadScore(selfEntry);
-    if (!Number.isFinite(selfScore) || selfScore <= 0) return null;
-
-    // Pick the least-loaded eligible peer. Exclude self so we don't
-    // pick ourselves as the redirect target.
-    const choice = pickLeastLoadedPeer({
-      peerLoadMap,
-      exclude: new Set([this.nodeId]),
-    });
-    if (!choice || !choice.nodeId) return null;
-
-    // Sanity: the chosen peer MUST be in alive membership — placement
-    // can't redirect to a corpse. Treat absence as "skip placement,
-    // claim locally" rather than 5xx; the data plane stays up.
-    if (this.clusterManager && typeof this.clusterManager.getMembership === 'function') {
+    let peerLoadMap = null;
+    if (this.peerLoadGossip && typeof this.peerLoadGossip.getPeerLoadMap === 'function') {
       try {
-        const membership = this.clusterManager.getMembership();
-        const peer = membership && typeof membership.get === 'function'
-          ? membership.get(choice.nodeId) : null;
-        if (!peer) return null;
-        if (peer.status && peer.status !== 'ALIVE' && peer.status !== 'SUSPECT') return null;
-      } catch (_) { return null; }
+        peerLoadMap = await this.peerLoadGossip.getPeerLoadMap();
+      } catch (err) {
+        this.logger.warn({ arn, err: err && err.message }, 'placement: peer-load read failed');
+      }
+    }
+    let membership = null;
+    if (this.clusterManager && typeof this.clusterManager.getMembership === 'function') {
+      try { membership = this.clusterManager.getMembership(); } catch (_) {}
+    }
+    // roomMateCount: best-effort count of participants for this arn on
+    // this pod. Drives the load-aware affinity bonus so existing rooms
+    // resist being asked to give up traffic when a less-loaded peer
+    // exists. Zero for the room's first WHIP (no participants yet).
+    let roomMateCount = 0;
+    if (this.roomManager && typeof this.roomManager.getRoom === 'function') {
+      try {
+        const room = this.roomManager.getRoom(arn);
+        if (room && room.participants && typeof room.participants.size === 'number') {
+          roomMateCount = room.participants.size;
+        }
+      } catch (_) {}
     }
 
-    const delta = (selfScore - choice.score) / selfScore;
-    if (!Number.isFinite(delta) || delta <= REDIRECT_MARGIN) return null;
+    const ctx = {
+      arn,
+      peerLoadMap,
+      membership,
+      selfNodeId: this.nodeId,
+      roomMateCount,
+      channelMeta: null,
+    };
 
-    // Record the placement decision metrics. Skew is the same delta we
-    // gated on, clamped to [0,1] by the metric setter.
-    this._incPlacementMetric('redirected', { reason: 'placement' });
-    this._incPlacementMetric('skew', { skew: delta });
+    let result;
+    try {
+      result = await this._placementRegistry.runPlacementPipeline(ctx);
+    } catch (err) {
+      this.logger.warn({ arn, err: err && err.message }, 'placement pipeline threw — abstaining');
+      return null;
+    }
 
-    this.logger.info(
-      { arn, redirect: choice.nodeId, selfScore, peerScore: choice.score, delta },
-      'placement: redirecting claim to less-loaded peer'
-    );
-    return { owned: false, ownerNodeId: null, redirect: choice.nodeId };
+    if (result && result.redirect != null && result.redirect !== this.nodeId) {
+      this._incPlacementMetric('redirected', { reason: result.reason || 'placement' });
+      this.logger.info(
+        { arn, redirect: result.redirect, reason: result.reason, trace: result.strategyTrace },
+        'placement: redirecting via strategy pipeline'
+      );
+      return { owned: false, ownerNodeId: null, redirect: result.redirect };
+    }
+    return null;
+  }
+
+  /**
+   * Acquire the room-affinity lease for `arn` after a successful local
+   * claim. Best-effort: lease-start failures are logged but never fail
+   * the channel claim. The room lease is the read-side index used by
+   * the room-affine strategy to redirect future peers — its absence
+   * just means later peers fall through to load-aware and may land on
+   * any pod, producing extra cross-pod fan-out. The channel-owner
+   * lease still serves traffic correctly.
+   *
+   * @param {string} arn
+   * @returns {Promise<void>}
+   */
+  async _acquireRoomLease(arn) {
+    if (!this._roomLeaseStore) return;
+    if (this._roomClaims.has(arn)) return; // already held
+    const ownerStr = roomOwnerString(this.nodeId, arn);
+    const lock = new LeasedKVLock({
+      store: this._roomLeaseStore,
+      lockKey: arn,
+      ttlMs: this.ttlMs,
+      ownerId: ownerStr,
+      onLeaseLost: () => this._handleRoomLeaseLost(arn),
+    });
+    try {
+      const acquired = await lock.start();
+      if (acquired) {
+        this._roomClaims.set(arn, { lock, claimedAt: Date.now() });
+        this.logger.debug({ arn }, 'room-affinity lease acquired');
+      } else {
+        // Another pod owns the room-affinity entry (re-home in flight,
+        // or our channel-claim won a stale lease race). Don't keep the
+        // half-built lock — drop it cleanly.
+        try { await lock.stop(); } catch (_) {}
+      }
+    } catch (err) {
+      this.logger.warn({ arn, err: err && err.message }, 'room-affinity lease start failed');
+      try { await lock.stop(); } catch (_) {}
+    }
+  }
+
+  /**
+   * NARROW handler for room-lease loss (Phase-2 audit agent 10). Drops
+   * the local _roomClaims entry and logs. Does NOT close the local
+   * mediasoup router and does NOT release the channel-owner lease —
+   * the channel can keep serving traffic; we just relinquish the right
+   * to be the affinity target for new peers of this room.
+   *
+   * @param {string} arn
+   * @returns {void}
+   */
+  _handleRoomLeaseLost(arn) {
+    const entry = this._roomClaims.get(arn);
+    if (!entry) return;
+    this._roomClaims.delete(arn);
+    this.logger.warn({ arn }, 'room-affinity lease lost — relinquishing affinity ownership');
+  }
+
+  /**
+   * Release the room-affinity lease for `arn`. Called from `release()`
+   * and `releaseAll()`. No-op when not held.
+   *
+   * @param {string} arn
+   * @returns {Promise<void>}
+   */
+  async _releaseRoomLease(arn) {
+    const entry = this._roomClaims.get(arn);
+    if (!entry) return;
+    this._roomClaims.delete(arn);
+    if (entry.lock) {
+      try { await entry.lock.stop(); }
+      catch (err) { this.logger.warn({ arn, err: err.message }, 'room-affinity lease stop failed'); }
+    }
   }
 }
 

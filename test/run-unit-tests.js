@@ -14,6 +14,8 @@ const fs = require('fs');
 const UNIT_TESTS = [
   'recording-locks.test.js',
   'recording-profile.test.js',
+  'cluster/strategies-registry.test.js',
+  'cluster/strategy-room-affine.test.js',
   'singletons.test.js',
   'flags.test.js',
   'coordination.test.js',
