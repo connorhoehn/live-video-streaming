@@ -1,7 +1,6 @@
 // test/cluster/strategies-registry.test.js
 //
 // Unit tests for the placement strategy pipeline runner.
-//   - env parsing (LVS_PLACEMENT_PIPELINE shape)
 //   - early-exit on first non-null redirect
 //   - skip-and-continue on strategy throw / timeout
 //   - metricsHooks.onDecision is called with correct outcome
@@ -15,7 +14,7 @@ const path = require('path');
 const registryPath = path.resolve(__dirname, '..', '..', 'src', 'cluster', 'strategies', 'registry.js');
 delete require.cache[require.resolve(registryPath)];
 const buildRegistry = require(registryPath);
-const { parsePipelineEnv, DEFAULT_PIPELINE, PER_STRATEGY_TIMEOUT_MS } = buildRegistry;
+const { DEFAULT_PIPELINE, PER_STRATEGY_TIMEOUT_MS } = buildRegistry;
 
 function quietLogger() {
   return { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
@@ -24,26 +23,6 @@ function quietLogger() {
 async function run() {
   const tests = [];
   const t = (name, fn) => tests.push({ name, fn });
-
-  t('parsePipelineEnv: unset → null', () => {
-    assert.strictEqual(parsePipelineEnv(undefined), null);
-    assert.strictEqual(parsePipelineEnv(null), null);
-  });
-
-  t('parsePipelineEnv: empty string → [] (explicit disable)', () => {
-    assert.deepStrictEqual(parsePipelineEnv(''), []);
-    assert.deepStrictEqual(parsePipelineEnv('   '), []);
-  });
-
-  t('parsePipelineEnv: comma list with whitespace', () => {
-    assert.deepStrictEqual(parsePipelineEnv('room-affine, load-aware'),
-      ['room-affine', 'load-aware']);
-    assert.deepStrictEqual(parsePipelineEnv(' a , b , c '), ['a', 'b', 'c']);
-  });
-
-  t('parsePipelineEnv: filters empty fragments', () => {
-    assert.deepStrictEqual(parsePipelineEnv('a,,b,'), ['a', 'b']);
-  });
 
   t('default pipeline includes room-affine + load-aware', () => {
     assert.deepStrictEqual(DEFAULT_PIPELINE, ['room-affine', 'load-aware']);

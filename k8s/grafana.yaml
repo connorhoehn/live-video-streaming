@@ -214,6 +214,152 @@ data:
       "version": 1,
       "weekStart": ""
     }
+  sfu-routing-health.json: |
+    {
+      "annotations": {"list": []},
+      "editable": true,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 0,
+      "id": null,
+      "liveNow": false,
+      "panels": [
+        {
+          "type": "timeseries",
+          "title": "Placement decisions per minute (by outcome)",
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+          "id": 1,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
+          "options": {"legend": {"displayMode": "table", "placement": "right"}, "tooltip": {"mode": "multi"}},
+          "targets": [
+            {"expr": "sum by (outcome) (rate(sfu_placement_decision_total[1m]))", "legendFormat": "{{outcome}}", "refId": "A"}
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Placement-pipeline latency p50/p95/p99 (s)",
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+          "id": 2,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+          "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+          "targets": [
+            {"expr": "histogram_quantile(0.5, sum by (le) (rate(sfu_placement_decision_latency_seconds_bucket[5m])))", "legendFormat": "p50", "refId": "A"},
+            {"expr": "histogram_quantile(0.95, sum by (le) (rate(sfu_placement_decision_latency_seconds_bucket[5m])))", "legendFormat": "p95", "refId": "B"},
+            {"expr": "histogram_quantile(0.99, sum by (le) (rate(sfu_placement_decision_latency_seconds_bucket[5m])))", "legendFormat": "p99", "refId": "C"}
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Cross-pod proxy hops (channel_forward_proxied_total)",
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+          "id": 3,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
+          "options": {"legend": {"displayMode": "table", "placement": "right"}, "tooltip": {"mode": "multi"}},
+          "targets": [
+            {"expr": "sum by (kind, status) (rate(channel_forward_proxied_total[1m]))", "legendFormat": "{{kind}} {{status}}", "refId": "A"}
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "WHEP 307 redirects per pod (sfu_admission_gate_307_total)",
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+          "id": 4,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
+          "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+          "targets": [
+            {"expr": "sum by (target_node, scope) (rate(sfu_admission_gate_307_total[1m]))", "legendFormat": "{{scope}} -> {{target_node}}", "refId": "A"},
+            {"expr": "sum by (reason) (rate(sfu_admission_gate_307_failed_total[1m]))", "legendFormat": "failed: {{reason}}", "refId": "B"}
+          ]
+        },
+        {
+          "type": "stat",
+          "title": "Anti-stampede saves (channel_claim_redirect_loop_avoided_total)",
+          "gridPos": {"h": 4, "w": 6, "x": 0, "y": 16},
+          "id": 5,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {"defaults": {"unit": "short", "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "yellow", "value": 1}, {"color": "red", "value": 10}]}}, "overrides": []},
+          "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "background"},
+          "targets": [
+            {"expr": "sum(increase(channel_claim_redirect_loop_avoided_total[5m]))", "refId": "A"}
+          ]
+        },
+        {
+          "type": "stat",
+          "title": "Claim redirected by reason (5m sum)",
+          "gridPos": {"h": 4, "w": 6, "x": 6, "y": 16},
+          "id": 6,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+          "options": {"reduceOptions": {"calcs": ["lastNotNull"]}},
+          "targets": [
+            {"expr": "sum by (reason) (increase(channel_claim_redirected_total[5m]))", "legendFormat": "{{reason}}", "refId": "A"}
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Placement skew (selfScore - chosenScore) / selfScore",
+          "gridPos": {"h": 6, "w": 12, "x": 12, "y": 16},
+          "id": 7,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0, "max": 1}, "overrides": []},
+          "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single"}},
+          "targets": [
+            {"expr": "channel_claim_placement_skew", "legendFormat": "{{node_id}}", "refId": "A"}
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Room-affinity registry size per node",
+          "gridPos": {"h": 6, "w": 12, "x": 0, "y": 22},
+          "id": 8,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+          "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+          "targets": [
+            {"expr": "sfu_room_affinity_registry_size", "legendFormat": "{{node_id}}", "refId": "A"}
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Browser egress (sfu_egress_bytes_total) — bps per pod x kind",
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 28},
+          "id": 9,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {"defaults": {"unit": "bps"}, "overrides": []},
+          "options": {"legend": {"displayMode": "table", "placement": "right"}, "tooltip": {"mode": "multi"}},
+          "targets": [
+            {"expr": "sum by (node_id, kind) (rate(sfu_egress_bytes_total[1m])) * 8", "legendFormat": "{{node_id}} {{kind}}", "refId": "A"},
+            {"expr": "sum(rate(sfu_egress_bytes_total[1m])) * 8", "legendFormat": "fleet total", "refId": "B"}
+          ]
+        },
+        {
+          "type": "stat",
+          "title": "Projected DataTransfer-Out cost (USD/month at $0.09/GB)",
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 28},
+          "id": 10,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {"defaults": {"unit": "currencyUSD", "decimals": 0}, "overrides": []},
+          "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value"},
+          "targets": [
+            {"expr": "(sum(rate(sfu_egress_bytes_total[5m])) / 1e9) * 0.09 * 3600 * 24 * 30", "refId": "A"}
+          ]
+        }
+      ],
+      "refresh": "10s",
+      "schemaVersion": 39,
+      "tags": ["sfu", "routing", "live-streaming"],
+      "templating": {"list": []},
+      "time": {"from": "now-1h", "to": "now"},
+      "timepicker": {},
+      "timezone": "",
+      "title": "SFU Routing Health",
+      "uid": "sfu-routing-health",
+      "version": 1,
+      "weekStart": ""
+    }
 ---
 apiVersion: apps/v1
 kind: Deployment

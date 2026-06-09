@@ -292,6 +292,14 @@ class Application {
       udpBasePort: podBaseUdpPort,
       tcpBasePort: podBaseTcpPort,
       enableUdp: process.env.ENABLE_UDP !== 'false',
+      // ADR-003 dual-announce — second pair of ICE candidates announcing
+      // an external IP (e.g. EIP) on a separate port pair. Browsers and
+      // in-cluster clients each pick the candidate they can route to.
+      // All three env vars must be set for dual-announce to engage; any
+      // missing → single-IP behavior (backwards-compatible).
+      externalAnnouncedIp: process.env.MEDIASOUP_EXTERNAL_ANNOUNCED_IP || null,
+      externalUdpBasePort: parseInt(process.env.MEDIASOUP_EXTERNAL_UDP_PORT, 10) || undefined,
+      externalTcpBasePort: parseInt(process.env.MEDIASOUP_EXTERNAL_TCP_PORT, 10) || undefined,
     });
 
     // Backward-compat exposure of `router` / `webRtcServer` / `worker` to
@@ -562,8 +570,7 @@ class Application {
     // registry. MeshPipeManager queries this to skip fan-out to pods
     // with zero subscribers for the producer's arn. Constructed BEFORE
     // MeshPipeManager because the mesh queries it on every fanOutProducer
-    // call; without injection the filter (MESH_FANOUT_FILTER_ENABLED)
-    // silently degrades to no_filter even when the flag is on.
+    // call; without injection the filter silently degrades to no_filter.
     // Marked by the WHEP handler on session open, unmarked on teardown.
     this.dependencies.roomMembership = new RoomMembership({
       redis: this.dependencies.channelRedis,
@@ -603,10 +610,6 @@ class Application {
       redis: this.dependencies.channelRedis,
       transportManager: this.dependencies.transportManager,
     });
-
-    // (RoomMembership construction moved above MeshPipeManager — see
-    // the order-of-init fix that ensures the mesh filter actually engages
-    // when MESH_FANOUT_FILTER_ENABLED=true.)
 
     // AccountLimitsService — per-tenant quota overrides stored in
     // Redis hashes at `quota:account:<id>`. Read/written via /api/admin/quotas

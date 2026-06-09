@@ -91,6 +91,14 @@ class SingletonManager {
         lockKey: groupId,
         ttlMs: this.ttlMs,
         ownerId: owner,
+        // Override LeasedKVLock's default heartbeatIntervalMs which floors at
+        // max(1000, ttlMs/3). With short test ttlMs (e.g. 60ms) the floor
+        // would suppress every renew inside the test window, manifesting as
+        // a "split-brain" / "takeover-fairness" regression. Pinning the
+        // heartbeat to ttlMs/3 (no floor) keeps both the production case
+        // (ttlMs=10000 → heartbeat=3333ms) and the test case (ttlMs=60 →
+        // heartbeat=20ms) correct. See agent investigation 2026-06-09.
+        heartbeatIntervalMs: Math.max(1, Math.floor(this.ttlMs / 3)),
         onLeaseLost: () => {
           log.warn({ group: groupId }, 'lease lost — stopping worker');
           this._handleDeposed(groupId).catch((err) =>

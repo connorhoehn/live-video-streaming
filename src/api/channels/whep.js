@@ -357,7 +357,6 @@ module.exports = (deps) => {
         //   - we already piped the producer locally (pipe is cheaper
         //     than a second WebRTC ICE round-trip for the subscriber)
         if (!isOwner && !hasPipedProducer && ownerNodeId
-            && process.env.LVS_WHEP_AFFINITY_REDIRECT_ENABLED === 'true'
             && typeof channelRouter.resolveRoute === 'function') {
           try {
             const route = await channelRouter.resolveRoute(arn);

@@ -73,11 +73,11 @@ class MeshPipeManager extends EventEmitter {
     // removed (hub#1007) — peerMessaging + peerDispatcher are required.
     peerMessaging,
     peerDispatcher,
-    // Optional. When provided AND env MESH_FANOUT_FILTER_ENABLED='true',
-    // fanOutProducer() consults `roomMembership.getViewerPodsForArn(arn)`
-    // and only fans out to pods that have at least one local viewer for
-    // the arn. Migration safety net: null roomMembership preserves the
-    // pre-existing "fan-out to every peer" behavior verbatim.
+    // Optional. When provided, fanOutProducer() consults
+    // `roomMembership.getViewerPodsForArn(arn)` and only fans out to pods
+    // that have at least one local viewer for the arn. Null roomMembership
+    // preserves the legacy "fan-out to every peer" behavior verbatim — used
+    // by legacy single-node test rigs.
     roomMembership,
     pipeIdleTtlMs,
   }) {
@@ -480,23 +480,21 @@ class MeshPipeManager extends EventEmitter {
 
     let nodes = (await this.coordination.getMembers()).filter(n => n.id !== this.nodeId);
 
-    // CHANGE 1 — Viewer-filtered fan-out. Gated behind
-    // MESH_FANOUT_FILTER_ENABLED='true' AND a roomMembership dependency.
-    // When the gate is closed (default, or roomMembership is null) we
-    // preserve the historic "fan out to every peer" behavior verbatim —
-    // this is the migration safety net. When the gate is open AND the
-    // arn has at least one viewer pod, restrict fan-out to those pods.
+    // Viewer-filtered fan-out. When `roomMembership` is wired AND the arn
+    // has at least one viewer pod, restrict fan-out to those pods. Empty
+    // viewer set = degraded mode (fan to all): a WHIP publisher can fire
+    // before the matching WHEP subscriber has had time to populate the
+    // viewer SET. Fanning to none on empty would leave those subscribers
+    // permanently stranded (the WHEP handler has no mechanism to re-trigger
+    // producer fan-out on cache-miss). Falling back to fan-to-all costs an
+    // extra few pipes during room warmup but guarantees correctness. Once
+    // the first WHEP marks ANY pod, the filter engages on the next event.
     //
-    // Empty viewer set = degraded mode (fan to all): a WHIP publisher
-    // can fire before the matching WHEP subscriber has had time to
-    // populate the viewer SET. Fanning to none on empty would leave
-    // those subscribers permanently stranded (the WHEP handler has no
-    // mechanism to re-trigger producer fan-out on cache-miss). Falling
-    // back to fan-to-all costs an extra few pipes during room warmup
-    // but guarantees correctness. Once the first WHEP marks ANY pod,
-    // the filter engages on the next producer event.
-    const filterEnabled = process.env.MESH_FANOUT_FILTER_ENABLED === 'true';
-    if (this.roomMembership && filterEnabled) {
+    // Filter is always on when roomMembership is present — the
+    // MESH_FANOUT_FILTER_ENABLED env flag was deleted 2026-06-09. The
+    // `no_filter` metric outcome remains for pods constructed without a
+    // RoomMembership dep (legacy single-node test rigs).
+    if (this.roomMembership) {
       let viewerPods;
       let membershipError = false;
       try {

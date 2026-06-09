@@ -1,0 +1,266 @@
+/**
+ * TranscriptionJobEnqueuer unit tests (Bug 1 + Bug 3).
+ *
+ * Covers:
+ *  - happy-path enqueue lands on the live queue with the catalog-bound key.
+ *  - moveToDLQ pushes to the DLQ list + increments the sfu_transcription_dlq_total
+ *    counter with the supplied reason.
+ *  - retry(): increments attempts up to max, then routes to DLQ as max_attempts.
+ *  - circuit breaker: threshold rate_limited hits within windowMs trips the
+ *    breaker, subsequent enqueues short-circuit to DLQ (reason=breaker_open),
+ *    cooldown moves it to half_open, next success closes it.
+ *  - validation errors short-circuit straight to DLQ (reason=validation_error).
+ */
+
+'use strict';
+
+const assert = require('assert');
+const path = require('path');
+
+const TranscriptionJobEnqueuer = require('../src/recording/TranscriptionJobEnqueuer');
+const metrics = require('../src/observability/metrics');
+
+// ── helpers ─────────────────────────────────────────────────────────────
+
+async function runTest(name, fn) {
+  try {
+    await fn();
+    console.log(`PASS  ${name}`);
+    return true;
+  } catch (err) {
+    console.error(`FAIL  ${name}: ${err && err.message}`);
+    if (err && err.stack) console.error(err.stack);
+    return false;
+  }
+}
+
+// Mock node-redis v4 surface — just isOpen + rPush, which is all the
+// enqueuer touches. Lists keyed by name.
+function mockRedis({ failingRPush = false } = {}) {
+  const lists = {};
+  return {
+    isOpen: true,
+    _lists: lists,
+    async rPush(key, value) {
+      if (failingRPush) throw new Error('redis push exploded');
+      if (!lists[key]) lists[key] = [];
+      lists[key].push(value);
+      return lists[key].length;
+    },
+  };
+}
+
+// Snapshot the labeled counter value off the registry.
+function readDlqCounter(reason) {
+  // prom-client Counter stores label-bucketed values in .hashMap
+  const m = metrics; // helper functions, not direct metric — read via register
+  // Use the registry directly for a clean read.
+  const promReg = metrics.register;
+  const metric = promReg.getSingleMetric('sfu_transcription_dlq_total');
+  if (!metric) return 0;
+  const data = metric.hashMap || {};
+  for (const k of Object.keys(data)) {
+    const v = data[k];
+    if (v && v.labels && v.labels.reason === reason) {
+      return typeof v.value === 'number' ? v.value : 0;
+    }
+  }
+  return 0;
+}
+
+function readBreakerGauge() {
+  const promReg = metrics.register;
+  const metric = promReg.getSingleMetric('sfu_transcription_breaker_state');
+  if (!metric) return 0;
+  const data = metric.hashMap || {};
+  const keys = Object.keys(data);
+  if (keys.length === 0) return 0;
+  // Single per-pod gauge — return any (the last write wins).
+  const v = data[keys[keys.length - 1]];
+  return typeof v.value === 'number' ? v.value : 0;
+}
+
+const VALID_PAYLOAD = {
+  recordingId: 'rec-1',
+  channelArn: 'arn:test:transcribe',
+  tracks: [{ legId: 'leg-a', url: 's3://bucket/a.mp4' }],
+};
+
+// ── tests ───────────────────────────────────────────────────────────────
+
+async function testHappyPathEnqueue() {
+  const redis = mockRedis();
+  const q = new TranscriptionJobEnqueuer({ redis });
+  const result = await q.enqueue(VALID_PAYLOAD);
+
+  assert.strictEqual(result.ok, true, 'enqueue should succeed');
+  assert.ok(result.entryId, 'returns entryId');
+  assert.strictEqual(result.queue, 'transcription-job-queued');
+  const list = redis._lists['transcription-job-queued'];
+  assert.strictEqual(list.length, 1, 'one entry on live queue');
+  const stored = JSON.parse(list[0]);
+  assert.strictEqual(stored.recordingId, 'rec-1');
+  assert.strictEqual(stored._meta.attempt, 0);
+  assert.strictEqual(stored._meta.maxAttempts, 3);
+}
+
+async function testValidationErrorRoutesToDlq() {
+  const redis = mockRedis();
+  const q = new TranscriptionJobEnqueuer({ redis });
+  const before = readDlqCounter('validation_error');
+  const result = await q.enqueue({ recordingId: 'r', tracks: [] }); // missing channelArn
+
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.dlq, true);
+  assert.strictEqual(result.reason, 'validation_error');
+  assert.strictEqual((redis._lists['transcription-job-queued'] || []).length, 0,
+    'live queue must be empty on validation error');
+  const dlq = redis._lists['transcription-job-queued:dlq'] || [];
+  assert.strictEqual(dlq.length, 1, 'one DLQ entry');
+  const stored = JSON.parse(dlq[0]);
+  assert.strictEqual(stored._meta.dlqReason, 'validation_error');
+  assert.strictEqual(readDlqCounter('validation_error') - before, 1,
+    'validation_error counter incremented once');
+}
+
+async function testMoveToDlqIncrementsCounter() {
+  const redis = mockRedis();
+  const q = new TranscriptionJobEnqueuer({ redis });
+  const before = readDlqCounter('max_attempts');
+  await q.moveToDLQ({ recordingId: 'r2', _meta: { entryId: 'e1', attempt: 3 } },
+    'max_attempts', 'gave up');
+  const dlq = redis._lists['transcription-job-queued:dlq'] || [];
+  assert.strictEqual(dlq.length, 1);
+  const stored = JSON.parse(dlq[0]);
+  assert.strictEqual(stored._meta.dlqReason, 'max_attempts');
+  assert.strictEqual(stored._meta.dlqError, 'gave up');
+  assert.strictEqual(readDlqCounter('max_attempts') - before, 1);
+}
+
+async function testRetryRoutesToDlqAtMaxAttempts() {
+  const redis = mockRedis();
+  const q = new TranscriptionJobEnqueuer({ redis, maxAttempts: 3 });
+  const beforeMax = readDlqCounter('max_attempts');
+
+  // attempt=0 -> retry once -> attempt=1, requeued
+  const r1 = await q.retry({ recordingId: 'r3', channelArn: 'arn:x',
+    _meta: { entryId: 'e1', attempt: 0 } }, 'err');
+  assert.strictEqual(r1.ok, true, 'first retry requeues, not DLQ');
+  assert.strictEqual(r1.attempt, 1);
+  // attempt=1 -> retry -> attempt=2, requeued
+  const r2 = await q.retry({ recordingId: 'r3', channelArn: 'arn:x',
+    _meta: { entryId: 'e1', attempt: 1 } }, 'err');
+  assert.strictEqual(r2.ok, true, 'second retry requeues');
+  assert.strictEqual(r2.attempt, 2);
+  // attempt=2 -> would-be-3 hits max -> DLQ
+  const r3 = await q.retry({ recordingId: 'r3', channelArn: 'arn:x',
+    _meta: { entryId: 'e1', attempt: 2 } }, 'err');
+  assert.strictEqual(r3.persisted, true, 'third retry routes to DLQ');
+  assert.strictEqual(readDlqCounter('max_attempts') - beforeMax, 1);
+}
+
+async function testBreakerTripsAndShortCircuits() {
+  const redis = mockRedis();
+  // Tiny threshold + short windows to keep the test deterministic.
+  const q = new TranscriptionJobEnqueuer({
+    redis,
+    breakerThreshold: 3,
+    breakerWindowMs: 60_000,
+    breakerCooldownMs: 50,
+  });
+
+  assert.strictEqual(q.breakerState().state, 'closed', 'starts closed');
+  assert.strictEqual(readBreakerGauge(), 0, 'gauge=0 when closed');
+
+  // Three rate-limit hits in the window trip the breaker.
+  q.recordRateLimit();
+  q.recordRateLimit();
+  q.recordRateLimit();
+  assert.strictEqual(q.breakerState().state, 'open', 'breaker tripped open');
+  assert.strictEqual(readBreakerGauge(), 1, 'gauge=1 when open');
+
+  const beforeBreaker = readDlqCounter('breaker_open');
+  const result = await q.enqueue(VALID_PAYLOAD);
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.dlq, true);
+  assert.strictEqual(result.reason, 'breaker_open');
+  assert.strictEqual(readDlqCounter('breaker_open') - beforeBreaker, 1,
+    'breaker_open counter incremented');
+  assert.strictEqual((redis._lists['transcription-job-queued'] || []).length, 0,
+    'live queue empty while breaker open');
+
+  // Wait past cooldown → half_open on next breakerState() call.
+  await new Promise(r => setTimeout(r, 80));
+  const state = q.breakerState();
+  assert.strictEqual(state.state, 'half_open', 'transitions to half_open after cooldown');
+  assert.strictEqual(readBreakerGauge(), 2, 'gauge=2 when half_open');
+
+  // Successful enqueue closes the breaker.
+  const after = await q.enqueue(VALID_PAYLOAD);
+  assert.strictEqual(after.ok, true, 'enqueue succeeds in half_open');
+  assert.strictEqual(q.breaker.state, 'closed', 'breaker closed after success');
+  assert.strictEqual(readBreakerGauge(), 0, 'gauge=0 after close');
+}
+
+async function testRateLimitedReasonAlsoTripsBreaker() {
+  // Verifies the implicit side-effect: moveToDLQ(reason='rate_limited') feeds
+  // the breaker (so the consumer reporting rate-limit failures is sufficient
+  // — no separate recordRateLimit() call is needed).
+  const redis = mockRedis();
+  const q = new TranscriptionJobEnqueuer({
+    redis,
+    breakerThreshold: 2,
+    breakerWindowMs: 60_000,
+    breakerCooldownMs: 60_000,
+  });
+  const before = readDlqCounter('rate_limited');
+
+  await q.moveToDLQ({ _meta: { entryId: 'a' }, recordingId: 'r1' }, 'rate_limited', '429');
+  assert.strictEqual(q.breaker.state, 'closed', 'one hit doesn\'t trip');
+  await q.moveToDLQ({ _meta: { entryId: 'b' }, recordingId: 'r2' }, 'rate_limited', '429');
+  assert.strictEqual(q.breaker.state, 'open', 'second hit trips the breaker');
+  assert.strictEqual(readDlqCounter('rate_limited') - before, 2);
+}
+
+async function testRedisErrorRoutesToDlq() {
+  const redis = mockRedis({ failingRPush: true });
+  const q = new TranscriptionJobEnqueuer({ redis });
+  const before = readDlqCounter('redis_error');
+  const result = await q.enqueue(VALID_PAYLOAD);
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.reason, 'redis_error');
+  // Note: with failingRPush=true, both the live enqueue AND the DLQ push fail;
+  // the counter still increments via moveToDLQ regardless of persistence.
+  assert.ok(readDlqCounter('redis_error') - before >= 1,
+    'redis_error counter incremented at least once');
+}
+
+async function testRedisDisconnectedRoutesToDlq() {
+  const redis = { isOpen: false };
+  const q = new TranscriptionJobEnqueuer({ redis });
+  const result = await q.enqueue(VALID_PAYLOAD);
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.reason, 'redis_error');
+}
+
+// ── runner ──────────────────────────────────────────────────────────────
+
+(async () => {
+  const results = [];
+  results.push(await runTest('happy-path enqueue', testHappyPathEnqueue));
+  results.push(await runTest('validation error routes to DLQ', testValidationErrorRoutesToDlq));
+  results.push(await runTest('moveToDLQ increments counter', testMoveToDlqIncrementsCounter));
+  results.push(await runTest('retry routes to DLQ at maxAttempts', testRetryRoutesToDlqAtMaxAttempts));
+  results.push(await runTest('breaker trips, half-opens, closes', testBreakerTripsAndShortCircuits));
+  results.push(await runTest('rate_limited DLQ entries trip the breaker', testRateLimitedReasonAlsoTripsBreaker));
+  results.push(await runTest('redis push error routes to DLQ', testRedisErrorRoutesToDlq));
+  results.push(await runTest('redis disconnected routes to DLQ', testRedisDisconnectedRoutesToDlq));
+
+  const failed = results.filter(r => !r).length;
+  if (failed > 0) {
+    console.error(`\n${failed} test(s) failed`);
+    process.exit(1);
+  }
+  console.log('\nAll transcription-enqueuer tests passed.');
+  process.exit(0);
+})();

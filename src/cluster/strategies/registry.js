@@ -1,9 +1,9 @@
 // registry.js — placement strategy pipeline runner.
 //
-// One pod, one immutable pipeline. The pipeline is constructed at app
-// boot from `LVS_PLACEMENT_PIPELINE` (comma-separated strategy ids) and
-// the constructed deps (roomLeaseStore, affinityBonus). The pipeline is
-// then read-only — no `register()` runtime mutation API per Phase-2
+// One pod, one immutable pipeline. The pipeline is the baked-in default
+// ['room-affine', 'load-aware']; callers may override via `deps.pipeline`
+// (used in tests + future per-tenant policy). The pipeline is read-only
+// after construction — no `register()` runtime mutation API per Phase-2
 // review agent 1 anti-pattern #1.
 //
 // Pipeline semantics:
@@ -33,13 +33,6 @@ const buildRoomAffine = require('./room-affine');
 const DEFAULT_PIPELINE = ['room-affine', 'load-aware'];
 const PER_STRATEGY_TIMEOUT_MS = 50;
 
-function parsePipelineEnv(envValue) {
-  if (envValue == null) return null; // env unset → caller picks default
-  const trimmed = String(envValue).trim();
-  if (trimmed === '') return []; // empty string → explicitly DISABLED
-  return trimmed.split(',').map((s) => s.trim()).filter(Boolean);
-}
-
 function runWithTimeout(fn, ms) {
   return Promise.race([
     fn(),
@@ -53,7 +46,7 @@ function runWithTimeout(fn, ms) {
  * Construct the placement pipeline. Returns a runner closure.
  *
  * @param {object} deps
- * @param {string[]|null} deps.pipeline   - explicit strategy ids; null → read from env
+ * @param {string[]|null} deps.pipeline   - explicit strategy ids; null → use DEFAULT_PIPELINE
  * @param {object|null}   deps.roomLeaseStore - required if 'room-affine' is in the pipeline
  * @param {number}        deps.affinityBonus  - score units to subtract per roommate (load-aware)
  * @param {number}        deps.redirectMargin - load-aware min-delta gate
@@ -73,9 +66,7 @@ function buildRegistry({
     ? metricsHooks.onDecision
     : () => {};
 
-  // Resolve the pipeline. Explicit > env > built-in default.
-  const envParsed = parsePipelineEnv(process.env.LVS_PLACEMENT_PIPELINE);
-  const requested = pipeline != null ? pipeline : (envParsed != null ? envParsed : DEFAULT_PIPELINE);
+  const requested = pipeline != null ? pipeline : DEFAULT_PIPELINE;
 
   const builtStrategies = [];
   for (const id of requested) {
@@ -140,6 +131,5 @@ function buildRegistry({
 }
 
 module.exports = buildRegistry;
-module.exports.parsePipelineEnv = parsePipelineEnv;
 module.exports.DEFAULT_PIPELINE = DEFAULT_PIPELINE;
 module.exports.PER_STRATEGY_TIMEOUT_MS = PER_STRATEGY_TIMEOUT_MS;

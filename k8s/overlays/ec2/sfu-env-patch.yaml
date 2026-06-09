@@ -27,39 +27,23 @@ spec:
             # (formula in src/app.js loadConfig).
             - name: SEED_NODES
               value: "sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101"
-            # ADR-003 Phase 1 — viewer-filtered mesh fan-out. Producers
-            # only pipe to remote pods that actually have viewers for the
-            # ARN (roomMembership.getViewerPodsForArn). Default off because
-            # late-join races could starve consumers; the codepath has a
-            # `fallback_all` safety net when membership is unknown, so
-            # enabling it is safe. Cuts the O(N) wasted piped-producer
-            # fan-out for any room with no cross-pod viewers.
-            - name: MESH_FANOUT_FILTER_ENABLED
-              value: "true"
-            # ADR-003 Phase 2 — placement strategy pipeline. Empty = legacy
-            # path (single load-aware redirect). Set to a comma list of
-            # strategy ids to enable. Default-ON ('room-affine,load-aware')
-            # requires LVS_PLACEMENT_AWARE_CLAIM also on (existing flag).
-            # Audit agent 7: env-var kill switch, no Redis flag — restart
-            # is the recovery primitive.
-            - name: LVS_PLACEMENT_AWARE_CLAIM
-              value: "true"
-            - name: LVS_PLACEMENT_PIPELINE
-              value: "room-affine,load-aware"
-            # Affinity bonus: score units subtracted from `selfScore`
-            # per current room-mate (capped at 8 mates). Audit agent 4:
-            # 7500 ≈ 1.5× CHANNEL_WEIGHT — meaningful pull but yields to
-            # genuine CPU/bandwidth pressure via REDIRECT_MARGIN.
-            - name: LVS_AFFINITY_BONUS
-              value: "7500"
-            # ADR-003 Phase 3 — WHEP subscribers 307-redirected to the
-            # room-owner pod when the owner has a browser-reachable URL.
-            # Eliminates cross-pod consumer transports for the steady-
-            # state cell-of-one topology.
-            - name: LVS_WHEP_AFFINITY_REDIRECT_ENABLED
-              value: "true"
-            # Anti-stampede max concurrent claims to a single peer per
-            # 10s window. Above this, placement abstains and the local
-            # pod claims (which serializes via the lease race).
-            - name: LVS_MAX_INFLIGHT_CLAIMS
-              value: "8"
+            # ADR-003 routing flags (MESH_FANOUT_FILTER_ENABLED,
+            # LVS_PLACEMENT_AWARE_CLAIM, LVS_PLACEMENT_PIPELINE,
+            # LVS_WHEP_AFFINITY_REDIRECT_ENABLED, LVS_AFFINITY_BONUS,
+            # LVS_MAX_INFLIGHT_CLAIMS, LVS_PLACEMENT_MAX_HOPS,
+            # LVS_PLACEMENT_REDIRECT_MARGIN) baked into the code 2026-06-09.
+            # No env override needed — tune in src/utils/constants.js and
+            # src/cluster/ChannelRouter.js.
+            #
+            # ADR-003 dual-announce ICE — port bases for the EIP-
+            # announce listener pair. Workers offset off these bases.
+            # Currently 40030/40040 land inside the SG window
+            # (40011-40050 UDP+TCP opened earlier this session). Keep
+            # well clear of the internal MEDIASOUP_RTC_PORT (40010)
+            # and MEDIASOUP_RTC_TCP_PORT (40011) bases so the two
+            # listener sets don't collide for any plausible worker
+            # count.
+            - name: MEDIASOUP_EXTERNAL_UDP_PORT
+              value: "40030"
+            - name: MEDIASOUP_EXTERNAL_TCP_PORT
+              value: "40040"

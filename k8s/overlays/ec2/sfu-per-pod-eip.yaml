@@ -78,22 +78,21 @@ spec:
               readOnly: true
       containers:
         - name: sfu
-          # ICE-fix interim: leave MEDIASOUP_ANNOUNCED_IP at the base
-          # value (status.podIP) so in-cluster wcli / pod-to-pod traffic
-          # can reach the SFU directly without depending on VPC hairpin
-          # NAT to the public EIP. External browser ingress would still
-          # require the EIP — that's the dual-announce work tracked
-          # separately. For SFU-only mesh validation against synthetic
-          # in-cluster load this is sufficient.
-          #
-          # The EIP binding from sfu-eips ConfigMap is still allocated
-          # (the bind-eip init container associates it) so external
-          # routing infra (NLB, future ingress) sees a stable IP per
-          # ordinal — only the ICE candidate path uses the pod IP.
+          # ADR-003 dual-announce ICE: WorkerPool emits TWO sets of ICE
+          # candidates per worker — one announcing the POD IP on
+          # MEDIASOUP_RTC_PORT[+i] (reachable from in-cluster wcli / LAN
+          # clients without VPC hairpin NAT), one announcing the EIP on
+          # MEDIASOUP_EXTERNAL_*_PORT[+i] (reachable from external
+          # browsers over the public internet). Each browser/client's
+          # ICE picks whichever candidate it can route to. The EIP path
+          # is the production browser-ingress path; the pod-IP path is
+          # the in-cluster validation path. Both coexist on the same
+          # SFU pod without conflict.
           command: ["/bin/sh", "-c"]
           args:
             - |
-              echo "[entrypoint] $NODE_ID announcing pod-IP $MEDIASOUP_ANNOUNCED_IP (EIP from /eip-addrs/$NODE_ID = $(cat /eip-addrs/$NODE_ID) is bound but not used as ICE candidate)"
+              export MEDIASOUP_EXTERNAL_ANNOUNCED_IP="$(cat /eip-addrs/$NODE_ID)"
+              echo "[entrypoint] $NODE_ID dual-announce: pod-IP=$MEDIASOUP_ANNOUNCED_IP (internal), EIP=$MEDIASOUP_EXTERNAL_ANNOUNCED_IP (external)"
               exec node src/server.js
           volumeMounts:
             - name: sfu-eip-addrs

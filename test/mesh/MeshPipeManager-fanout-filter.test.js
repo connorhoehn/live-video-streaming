@@ -1,7 +1,7 @@
 /**
  * MeshPipeManager — A2's three behaviors:
  *
- *   1. Viewer-filtered fan-out (MESH_FANOUT_FILTER_ENABLED + roomMembership)
+ *   1. Viewer-filtered fan-out (RoomMembership-driven, always on)
  *      Producers only get piped to pods whose viewers actually need them.
  *
  *   2. Pipe idle TTL sweep (PIPE_IDLE_TTL_MS)
@@ -178,15 +178,7 @@ function makeFakeProducer(id) {
 // ─── 1. Viewer-filtered fan-out ─────────────────────────────────────────────
 
 describe('viewer-filtered fan-out', () => {
-  let savedFlag;
-  beforeEach(() => { savedFlag = process.env.MESH_FANOUT_FILTER_ENABLED; });
-  afterEach(() => {
-    if (savedFlag === undefined) delete process.env.MESH_FANOUT_FILTER_ENABLED;
-    else process.env.MESH_FANOUT_FILTER_ENABLED = savedFlag;
-  });
-
-  it('flag ON + viewerPods={pod-2, pod-4}: fan-out only targets those pods', async () => {
-    process.env.MESH_FANOUT_FILTER_ENABLED = 'true';
+  it('viewerPods={pod-2, pod-4}: fan-out only targets those pods', async () => {
     const members = [
       { id: 'sfu-self', host: '10.0.0.0', port: 3000 },
       { id: 'pod-1',    host: '10.0.0.1', port: 3000 },
@@ -224,13 +216,12 @@ describe('viewer-filtered fan-out', () => {
     );
   });
 
-  it('flag ON + viewerPods empty: fan-to-all (warmup race safety, see MeshPipeManager.js)', async () => {
+  it('viewerPods empty: fan-to-all (warmup race safety, see MeshPipeManager.js)', async () => {
     // Empty viewer set = degraded mode. A WHIP publisher can fire before
     // the matching WHEP subscriber's RoomMembership mark propagates;
     // fanning to none would strand the subscriber permanently. Fall back
     // to fan-to-all instead. The filter engages on the next producer
     // event once the first WHEP has marked any pod.
-    process.env.MESH_FANOUT_FILTER_ENABLED = 'true';
     const members = [
       { id: 'sfu-self', host: '10.0.0.0', port: 3000 },
       { id: 'pod-1',    host: '10.0.0.1', port: 3000 },
@@ -260,39 +251,6 @@ describe('viewer-filtered fan-out', () => {
     );
   });
 
-  it('flag OFF + viewerPods empty: fan-to-all (legacy behaviour preserved)', async () => {
-    process.env.MESH_FANOUT_FILTER_ENABLED = 'false';
-    const members = [
-      { id: 'sfu-self', host: '10.0.0.0', port: 3000 },
-      { id: 'pod-1',    host: '10.0.0.1', port: 3000 },
-      { id: 'pod-2',    host: '10.0.0.2', port: 3000 },
-    ];
-    const arn = 'arn:room:legacy';
-    const roomMembership = makeMockRoomMembership(
-      new Map([[arn, new Set()]])
-    );
-    const { mgr, peerMessaging } = buildManager({ members, roomMembership });
-
-    seedPipe(mgr, 'pod-1', 't-p1');
-    seedPipe(mgr, 'pod-2', 't-p2');
-
-    await mgr.fanOutProducer({
-      producer: makeFakeProducer('prod-3'),
-      roomId: arn,
-      participantId: 'alice',
-    });
-
-    const producePeers = peerMessaging._calls.requestPeer
-      .filter((c) => c.topic === 'mesh.pipe.produce')
-      .map((c) => c.peerId)
-      .sort();
-    assert.deepStrictEqual(
-      producePeers,
-      ['pod-1', 'pod-2'],
-      `legacy fan-to-all: expected both peers, got ${JSON.stringify(producePeers)}`
-    );
-  });
-
   it(':screen sub-pid publisher routes through the parent arn viewer set (NOT a participantId-derived key)', async () => {
     // Lock-in test for the screen-share fan-out invariant: when a
     // publisher publishes a SECOND WHIP for `${participantId}:screen`,
@@ -304,15 +262,12 @@ describe('viewer-filtered fan-out', () => {
     // If a refactor accidentally derives the lookup key from participantId
     // (e.g. `getViewerPodsForArn(participantId)` → 'alice:screen'), this
     // test fails — without it, that regression would silently drop
-    // screen-share fan-out under MESH_FANOUT_FILTER_ENABLED=true because
+    // screen-share fan-out under the viewer-filter because
     // no entry would exist for the synthetic key.
     //
-    // Motivation: research raised this as a possible risk for the
-    // MESH_FANOUT_FILTER_ENABLED default-flip. Reading the WHEP path
-    // (src/api/channels/whep.js:824) confirmed the mark side is keyed
-    // on arn alone, so the fan-out lookup matches the WHEP write. This
-    // test pins that invariant so the rollout stays safe.
-    process.env.MESH_FANOUT_FILTER_ENABLED = 'true';
+    // Motivation: research raised this as a possible risk. Reading the
+    // WHEP path (src/api/channels/whep.js) confirmed the mark side is
+    // keyed on arn alone, so the fan-out lookup matches the WHEP write.
     const members = [
       { id: 'sfu-self', host: '10.0.0.0', port: 3000 },
       { id: 'pod-1',    host: '10.0.0.1', port: 3000 },
@@ -357,10 +312,9 @@ describe('viewer-filtered fan-out', () => {
 
   it(':screen sub-pid producer falls back to fan-to-all when viewer set is empty (warmup race symmetry)', async () => {
     // Symmetry check with the existing 'empty viewer set' warmup-race
-    // test (line 227). Same fallback must apply to the :screen sub-pid
-    // publisher — otherwise a screen-share started during room warmup
-    // (before any WHEP marked a pod) would be stranded.
-    process.env.MESH_FANOUT_FILTER_ENABLED = 'true';
+    // test. Same fallback must apply to the :screen sub-pid publisher —
+    // otherwise a screen-share started during room warmup (before any
+    // WHEP marked a pod) would be stranded.
     const members = [
       { id: 'sfu-self', host: '10.0.0.0', port: 3000 },
       { id: 'pod-1',    host: '10.0.0.1', port: 3000 },
@@ -391,8 +345,7 @@ describe('viewer-filtered fan-out', () => {
     );
   });
 
-  it('roomMembership=null + flag ON: fan-to-all (back-compat for missing dep)', async () => {
-    process.env.MESH_FANOUT_FILTER_ENABLED = 'true';
+  it('roomMembership=null: fan-to-all (back-compat for missing dep)', async () => {
     const members = [
       { id: 'sfu-self', host: '10.0.0.0', port: 3000 },
       { id: 'pod-1',    host: '10.0.0.1', port: 3000 },

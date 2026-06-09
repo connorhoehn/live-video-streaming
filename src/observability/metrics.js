@@ -205,6 +205,19 @@ const meshPipeBytes = new promClient.Counter({
   registers: [register]
 });
 
+// Per-pod egress bytes sent to WebRTC consumers — i.e. bytes leaving the SFU
+// toward subscribers' browsers. This is the dominant AWS cost line (DataTransfer-
+// Out), ~200× compute at 10K peers per the Wave-5 cost audit. Without this
+// counter, optimizing the dominant cost was guesswork. Delta-accumulated from
+// consumer.getStats().byteCount in the QoE collector tick. Kept low-cardinality
+// (node_id + kind only) — per-peer attribution belongs in QoE traces, not prom.
+const egressBytes = new promClient.Counter({
+  name: 'sfu_egress_bytes_total',
+  help: 'Bytes sent to WebRTC consumers (browser egress, drives DataTransfer-Out cost)',
+  labelNames: ['node_id', 'kind'], // kind: audio|video|screen
+  registers: [register]
+});
+
 // Fan-out filter observability — proves MESH_FANOUT_FILTER_ENABLED works
 // as designed in production. Without these signals, a silently-regressed
 // filter (e.g. RoomMembership leak, env flag flipped without the
@@ -410,6 +423,72 @@ const recordingFinalize = new promClient.Histogram({
   registers: [register]
 });
 
+// Bug 1 + Bug 3 — transcription enqueue DLQ + circuit breaker SLIs.
+// transcriptionDlqTotal: counter of jobs moved into the DLQ, labeled by
+//   the reason the enqueue/processing path gave up on the live queue.
+//   Reasons are a closed set: max_attempts | rate_limited |
+//   validation_error | redis_error | breaker_open | unknown.
+// transcriptionBreakerState: gauge for the breaker state of the
+//   transcription enqueue pipeline (0=closed, 1=open, 2=half_open).
+//   A single per-pod gauge keeps cardinality bounded.
+const transcriptionDlqTotal = new promClient.Counter({
+  name: 'sfu_transcription_dlq_total',
+  help: 'Transcription jobs routed to the DLQ, labeled by reason',
+  labelNames: ['node_id', 'reason'],
+  registers: [register],
+});
+const transcriptionBreakerState = new promClient.Gauge({
+  name: 'sfu_transcription_breaker_state',
+  help: 'Transcription enqueue circuit-breaker state (0=closed, 1=open, 2=half_open)',
+  labelNames: ['node_id'],
+  registers: [register],
+});
+
+// Bug 2 — recording S3 multipart upload SLIs.
+// recordingUploadBytesTotal: cumulative bytes uploaded by the S3 lib-storage
+//   multipart path. Labeled by destination so a future GCS/Azure backend
+//   can write to the same counter.
+// recordingUploadSeconds: per-upload wall-clock latency histogram, labeled
+//   by destination + outcome. Buckets sized for hangout-recording (a few
+//   hundred MB) up to long-form (multi-GB).
+const recordingUploadBytesTotal = new promClient.Counter({
+  name: 'sfu_recording_upload_bytes_total',
+  help: 'Bytes uploaded by the recording uploader (multipart-aware)',
+  labelNames: ['node_id', 'destination'],
+  registers: [register],
+});
+const recordingUploadSeconds = new promClient.Histogram({
+  name: 'sfu_recording_upload_seconds',
+  help: 'Recording upload wall-clock latency (multipart Upload.done())',
+  labelNames: ['node_id', 'destination', 'outcome'],
+  buckets: [0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600],
+  registers: [register],
+});
+
+function incTranscriptionDlq(reason) {
+  const allowed = ['max_attempts', 'rate_limited', 'validation_error', 'redis_error', 'breaker_open', 'unknown'];
+  const r = allowed.includes(reason) ? reason : 'unknown';
+  try { transcriptionDlqTotal.labels(nodeLabel(), r).inc(); } catch (_) {}
+}
+function setTranscriptionBreakerState(state) {
+  // state: 'closed' | 'open' | 'half_open'
+  const map = { closed: 0, open: 1, half_open: 2 };
+  const v = Object.prototype.hasOwnProperty.call(map, state) ? map[state] : 0;
+  try { transcriptionBreakerState.labels(nodeLabel()).set(v); } catch (_) {}
+}
+function incRecordingUploadBytes(destination, bytes) {
+  if (!bytes || bytes <= 0) return;
+  const dest = ['local', 's3', 'gcs', 'azure'].includes(destination) ? destination : 'local';
+  try { recordingUploadBytesTotal.labels(nodeLabel(), dest).inc(bytes); } catch (_) {}
+}
+function observeRecordingUpload({ destination, durationSec, outcome }) {
+  const dest = ['local', 's3', 'gcs', 'azure'].includes(destination) ? destination : 'local';
+  const out = outcome === 'fail' ? 'fail' : 'ok';
+  if (typeof durationSec === 'number' && isFinite(durationSec) && durationSec >= 0) {
+    try { recordingUploadSeconds.labels(nodeLabel(), dest, out).observe(durationSec); } catch (_) {}
+  }
+}
+
 // hub#1356 — HLS segment-roll SLI. Surface for "HLS playback cut off after
 // the first few seconds" (hub#1354 class of bug). The gauge tracks
 // seconds-since-last-segment-roll per active HLS arn; the counter
@@ -461,6 +540,16 @@ function incMeshBytes({ direction, remote_node, bytes }) {
   if (!bytes || bytes <= 0) return;
   const dir = direction === 'in' ? 'in' : 'out';
   meshPipeBytes.labels(nodeLabel(), dir, String(remote_node || 'unknown')).inc(bytes);
+}
+
+// Bump cumulative browser-egress bytes for a consumer-side sample. Kind comes
+// from the mediasoup consumer.kind (audio|video) plus a 'screen' bucket the
+// caller can pass when the producer is a screen-share sub-pid.
+const _EGRESS_KINDS = new Set(['audio', 'video', 'screen']);
+function incEgressBytes({ kind, bytes }) {
+  if (!bytes || bytes <= 0) return;
+  const k = _EGRESS_KINDS.has(kind) ? kind : 'video';
+  egressBytes.labels(nodeLabel(), k).inc(bytes);
 }
 
 function incMeshPipeOpen(reason) {
@@ -1051,7 +1140,7 @@ module.exports = {
     hlsSegmentSecondsSinceRoll
   },
   counters: {
-    icePairSelected, meshPipeBytes, recordingBytes,
+    icePairSelected, meshPipeBytes, egressBytes, recordingBytes,
     // closed-set label-drop tally
     metricLabelDropped,
     // hub#1364 — fan-out filter open reasons
@@ -1071,6 +1160,7 @@ module.exports = {
   incIcePairSelected,
   observeWhip,
   incMeshBytes,
+  incEgressBytes,
   incMeshPipeOpen,
   setPipeOrphanTargets,
   observeRecording,
@@ -1115,5 +1205,11 @@ module.exports = {
   setHlsSecondsSinceRoll,
   incHlsSegmentWatchdog,
   clearHlsSession,
+  // Bug 1 + Bug 3 — transcription enqueue DLQ + breaker SLIs
+  incTranscriptionDlq,
+  setTranscriptionBreakerState,
+  // Bug 2 — recording upload SLIs (multipart-aware)
+  incRecordingUploadBytes,
+  observeRecordingUpload,
   nodeLabel
 };

@@ -79,6 +79,16 @@ class WorkerPool {
     tcpBasePort,
     baseRtcPort = 40001,
     enableUdp = true,
+    // ADR-003 dual-announce: when provided, each worker's WebRtcServer
+    // emits a SECOND set of ICE candidates announcing this address on
+    // a separate port pair. Use case: pod IP (internal candidates for
+    // in-cluster wcli + LAN clients) + EIP (public candidates for
+    // external browsers) coexist on the same SFU pod. Without this,
+    // pod-IP-only deployments break browser ingress; EIP-only deployments
+    // break in-cluster synthetic load (VPC NAT hairpin not supported).
+    externalAnnouncedIp = null,
+    externalUdpBasePort,
+    externalTcpBasePort,
   }) {
     const numWorkers = parseInt(process.env.MEDIASOUP_WORKERS) || os.cpus().length;
 
@@ -120,6 +130,26 @@ class WorkerPool {
       announcedIp,
     }, 'initializing worker pool');
 
+    // Resolve external (dual-announce) port bases when an external
+    // announce IP is configured. Defaults chosen to land far from the
+    // primary bases AND inside the typical EC2 SG ingress window
+    // (40000-40050 in the current cluster setup).
+    let resolvedExternalUdpBase = null;
+    let resolvedExternalTcpBase = null;
+    if (externalAnnouncedIp) {
+      resolvedExternalUdpBase = (typeof externalUdpBasePort === 'number' && externalUdpBasePort > 0)
+        ? externalUdpBasePort
+        : Math.max(1024, resolvedUdpBase + 20);
+      resolvedExternalTcpBase = (typeof externalTcpBasePort === 'number' && externalTcpBasePort > 0)
+        ? externalTcpBasePort
+        : Math.max(1024, resolvedTcpBase + 20);
+      log.info({
+        externalAnnouncedIp,
+        externalUdpBasePort: resolvedExternalUdpBase,
+        externalTcpBasePort: resolvedExternalTcpBase,
+      }, 'dual-announce: external ICE candidates will be emitted on separate ports');
+    }
+
     this._config = {
       workerConfig,
       routerConfig,
@@ -127,6 +157,9 @@ class WorkerPool {
       udpBasePort: resolvedUdpBase,
       tcpBasePort: resolvedTcpBase,
       enableUdp,
+      externalAnnouncedIp: externalAnnouncedIp || null,
+      externalUdpBasePort: resolvedExternalUdpBase,
+      externalTcpBasePort: resolvedExternalTcpBase,
     };
 
     for (let i = 0; i < numWorkers; i++) {
@@ -137,7 +170,10 @@ class WorkerPool {
   }
 
   async _createWorker(index) {
-    const { workerConfig, routerConfig, announcedIp, udpBasePort, tcpBasePort, enableUdp } = this._config;
+    const {
+      workerConfig, routerConfig, announcedIp, udpBasePort, tcpBasePort, enableUdp,
+      externalAnnouncedIp, externalUdpBasePort, externalTcpBasePort,
+    } = this._config;
 
     try {
       // Create worker
@@ -217,6 +253,32 @@ class WorkerPool {
           port: tcpPort,
         });
       }
+      // ADR-003 dual-announce — emit a SECOND set of ICE candidates
+      // announcing externalAnnouncedIp on a separate port. Mediasoup
+      // forwards RTP arriving on EITHER bind to the same producer; ICE
+      // picks the candidate that the browser/wcli can actually reach.
+      // Pod-IP candidates win for in-cluster clients (no NAT hairpin
+      // needed); EIP candidates win for public-internet clients.
+      const externalUdpPort = externalAnnouncedIp && externalUdpBasePort != null
+        ? externalUdpBasePort + index : null;
+      const externalTcpPort = externalAnnouncedIp && externalTcpBasePort != null
+        ? externalTcpBasePort + index : null;
+      if (externalAnnouncedIp && enableUdp && externalUdpPort != null) {
+        listenInfos.push({
+          protocol: 'udp',
+          ip: '0.0.0.0',
+          announcedAddress: externalAnnouncedIp,
+          port: externalUdpPort,
+        });
+      }
+      if (externalAnnouncedIp && enableTcp && externalTcpPort != null) {
+        listenInfos.push({
+          protocol: 'tcp',
+          ip: '0.0.0.0',
+          announcedAddress: externalAnnouncedIp,
+          port: externalTcpPort,
+        });
+      }
 
       // Bind. Any failure here MUST propagate — a half-bound server
       // (only TCP up, UDP failed) is exactly the silent-degradation
@@ -237,7 +299,10 @@ class WorkerPool {
         pid: worker.pid,
         udpPort,
         tcpPort,
+        externalUdpPort,
+        externalTcpPort,
         announcedIp,
+        externalAnnouncedIp: externalAnnouncedIp || null,
         listenInfoCount: listenInfos.length,
       }, 'worker initialized');
     } catch (err) {

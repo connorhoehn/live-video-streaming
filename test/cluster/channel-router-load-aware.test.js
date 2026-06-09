@@ -1,13 +1,11 @@
 /**
- * Unit tests for the load-aware ChannelRouter.claim() agent 6A is building.
+ * Unit tests for the load-aware ChannelRouter.claim() placement path.
  *
- * Today's contract: `claim(arn)` → `{ owned, ownerNodeId }`.
- * 6A's contract:    `claim(arn, { hopCount, req })`
- *                  → `{ owned, ownerNodeId, redirect? }`, gated behind the
- *                    `LVS_PLACEMENT_AWARE_CLAIM=true` env flag and consulting
- *                    `pickLeastLoadedPeer({ peerLoadMap, ... })` from the new
- *                    `src/cluster/placement.js` module to decide whether to
- *                    redirect to a less-loaded peer before taking the lease.
+ * Contract: `claim(arn, { hopCount, req })` → `{ owned, ownerNodeId, redirect? }`.
+ * Consults `pickLeastLoadedPeer({ peerLoadMap, ... })` from
+ * `src/cluster/placement.js` to decide whether to redirect to a less-loaded
+ * peer before taking the lease. Always on (the LVS_PLACEMENT_AWARE_CLAIM
+ * env flag was deleted 2026-06-09).
  *
  * Constants (from `src/utils/constants.js`):
  *   - REDIRECT_MARGIN       — load delta required before redirecting; uniform
@@ -19,18 +17,13 @@
  *                             hopCount across pods.
  *
  * Coverage (claim() behavior):
- *   1. Flag OFF (default) → same shape as today's claim(); no peer-load read.
- *   2. Flag ON + 2+ peers + self heaviest → `{ owned: false, redirect: <best> }`.
- *   3. Flag ON + cold cluster (empty peer-load) → fall through to local claim.
- *   4. Flag ON + uniform load (within REDIRECT_MARGIN) → no redirect.
- *   5. Flag ON + hopCount=1 → skip placement, local claim (loop-cap honored).
- *   6. Flag ON + single-pod cluster (only self in peer-load) → no redirect.
- *   7. Flag ON + peerLoadGossip read throws → defensive fallback to local
- *      claim, no throw upstream.
- *
- * If 6A's source changes are not on disk in this worktree, every spec case
- * registers a fail-clean test carrying `blocked on 6A merge` so the runner
- * exits non-zero and a reader sees exactly which contract is blocked.
+ *   1. 2+ peers + self heaviest → `{ owned: false, redirect: <best> }`.
+ *   2. Cold cluster (empty peer-load) → fall through to local claim.
+ *   3. Uniform load (within REDIRECT_MARGIN) → no redirect.
+ *   4. hopCount=1 → skip placement, local claim (loop-cap honored).
+ *   5. Single-pod cluster (only self in peer-load) → no redirect.
+ *   6. peerLoadGossip read throws → defensive fallback to local claim,
+ *      no throw upstream.
  */
 
 'use strict';
@@ -80,14 +73,13 @@ try {
   loadError = err;
 }
 
-const BLOCKED_MSG = 'blocked on 6A merge — load-aware claim() contract not yet on disk';
+const BLOCKED_MSG = 'load-aware claim() source not on disk';
 const SPEC_CASES = [
-  'flag OFF (default): claim() identical to today\'s shape — no peer-load consult',
-  'flag ON + 2+ peers + self heaviest: returns { owned: false, redirect: <best> }',
-  'flag ON + cold cluster (peer-load empty): falls through to local claim',
-  'flag ON + uniform load (within REDIRECT_MARGIN): no redirect, local claim',
-  'flag ON + hopCount=1: skips placement, goes straight to local claim',
-  'flag ON + single-pod cluster: no redirect (only self in peer-load map)',
+  '2+ peers + self heaviest: returns { owned: false, redirect: <best> }',
+  'cold cluster (peer-load empty): falls through to local claim',
+  'uniform load (within REDIRECT_MARGIN): no redirect, local claim',
+  'hopCount=1: skips placement, goes straight to local claim',
+  'single-pod cluster: no redirect (only self in peer-load map)',
   'flag ON + peer-load read throws: defensive fallback to local claim',
 ];
 
@@ -217,18 +209,6 @@ const silentLogger = {
   info: () => {}, warn: () => {}, error: () => {}, debug: () => {},
 };
 
-// ── flag plumbing ──────────────────────────────────────────────────────────
-
-const FLAG_VAR = 'LVS_PLACEMENT_AWARE_CLAIM';
-let savedFlag;
-function setFlag(value) {
-  if (value === undefined) {
-    delete process.env[FLAG_VAR];
-  } else {
-    process.env[FLAG_VAR] = value;
-  }
-}
-
 // ── tests ──────────────────────────────────────────────────────────────────
 
 describe('ChannelRouter.claim() — load-aware (placement-aware)', () => {
@@ -236,16 +216,11 @@ describe('ChannelRouter.claim() — load-aware (placement-aware)', () => {
   let leaseStore;
 
   beforeEach(() => {
-    savedFlag = process.env[FLAG_VAR];
     cluster = makeFakeCluster('sfu1', {
       sfu2: { browserUrl: 'http://10.0.0.2:3001', iceTcpAddress: '10.0.0.2:40011' },
       sfu3: { browserUrl: 'http://10.0.0.3:3001', iceTcpAddress: '10.0.0.3:40011' },
     });
     leaseStore = makeMemoryLeaseStore();
-  });
-
-  afterEach(() => {
-    setFlag(savedFlag);
   });
 
   function makeRouter({ peerLoadGossip } = {}) {
@@ -262,33 +237,8 @@ describe('ChannelRouter.claim() — load-aware (placement-aware)', () => {
   }
 
   it(SPEC_CASES[0], async () => {
-    // Flag OFF — every other parameter (peer-load shows self as heaviest)
-    // would normally trigger a redirect. With the flag off we should still
-    // take the local claim.
-    setFlag(undefined);
-    const peerLoadGossip = makePeerLoadGossip(new Map([
-      ['sfu1', { egressBps: 9_000_000, cpuPct: 90, ts: Date.now() }],
-      ['sfu2', { egressBps: 500_000, cpuPct: 5, ts: Date.now() }],
-      ['sfu3', { egressBps: 600_000, cpuPct: 8, ts: Date.now() }],
-    ]));
-    let readCount = 0;
-    const origRead = peerLoadGossip.getPeerLoadMap.bind(peerLoadGossip);
-    peerLoadGossip.getPeerLoadMap = async () => { readCount += 1; return origRead(); };
-
-    const cr = makeRouter({ peerLoadGossip });
-    const result = await cr.claim('arn:flag-off', { hopCount: 0, req: {} });
-
-    assert.equal(result.owned, true);
-    assert.equal(result.ownerNodeId, 'sfu1');
-    assert.equal(result.redirect, undefined);
-    assert.equal(readCount, 0, 'peer-load must NOT be read when flag is off');
-  });
-
-  it(SPEC_CASES[1], async () => {
-    // Flag ON; self is the heaviest pod by a wide margin. sfu3 is the
-    // lightest. Expect a redirect to sfu3 with owned=false and no lease
-    // taken locally.
-    setFlag('true');
+    // Self is the heaviest pod by a wide margin. sfu3 is the lightest.
+    // Expect a redirect to sfu3 with owned=false and no lease taken locally.
     const peerLoadGossip = makePeerLoadGossip(new Map([
       ['sfu1', { egressBps: 9_000_000, cpuPct: 85, ts: Date.now() }],
       ['sfu2', { egressBps: 3_000_000, cpuPct: 40, ts: Date.now() }],
@@ -305,11 +255,10 @@ describe('ChannelRouter.claim() — load-aware (placement-aware)', () => {
       'no lease should be taken on a redirect');
   });
 
-  it(SPEC_CASES[2], async () => {
-    // Flag ON, cold cluster — peer-load gossip returns an empty map (Redis
-    // just came up, no pod has published yet). Expect fall-through to local
+  it(SPEC_CASES[1], async () => {
+    // Cold cluster — peer-load gossip returns an empty map (Redis just
+    // came up, no pod has published yet). Expect fall-through to local
     // claim with owned=true.
-    setFlag('true');
     const peerLoadGossip = makePeerLoadGossip(new Map());
     const cr = makeRouter({ peerLoadGossip });
     const result = await cr.claim('arn:cold', { hopCount: 0, req: {} });
@@ -319,10 +268,9 @@ describe('ChannelRouter.claim() — load-aware (placement-aware)', () => {
     assert.equal(result.redirect, undefined);
   });
 
-  it(SPEC_CASES[3], async () => {
-    // Flag ON; every peer within REDIRECT_MARGIN of the others. Expect
-    // local claim — placement-aware claim must not flap on noise.
-    setFlag('true');
+  it(SPEC_CASES[2], async () => {
+    // Every peer within REDIRECT_MARGIN of the others. Expect local
+    // claim — placement-aware claim must not flap on noise.
     const { REDIRECT_MARGIN } = constants;
     // Construct loads such that the spread between min and max is strictly
     // less than REDIRECT_MARGIN. Use egressBps as the dominant axis since
@@ -342,12 +290,11 @@ describe('ChannelRouter.claim() — load-aware (placement-aware)', () => {
     assert.equal(result.redirect, undefined);
   });
 
-  it(SPEC_CASES[4], async () => {
-    // Flag ON, hopCount=1 (≥ MAX_PLACEMENT_HOPS in 6A's intended config).
-    // Even though peer-load says we are the worst pick, the loop-cap MUST
-    // pin us to a local claim so a redirect chain cannot bounce a request
-    // indefinitely.
-    setFlag('true');
+  it(SPEC_CASES[3], async () => {
+    // hopCount=1 (≥ MAX_PLACEMENT_HOPS in the canonical small-config
+    // case). Even though peer-load says we are the worst pick, the
+    // loop-cap MUST pin us to a local claim so a redirect chain cannot
+    // bounce a request indefinitely.
     const { MAX_PLACEMENT_HOPS } = constants;
     const peerLoadGossip = makePeerLoadGossip(new Map([
       ['sfu1', { egressBps: 9_000_000, cpuPct: 85, ts: Date.now() }],
@@ -372,10 +319,9 @@ describe('ChannelRouter.claim() — load-aware (placement-aware)', () => {
       'peer-load must NOT be read once hop-cap is reached');
   });
 
-  it(SPEC_CASES[5], async () => {
-    // Flag ON, single-pod cluster — only self in the peer-load map. No peer
-    // to redirect to, so must take a local claim.
-    setFlag('true');
+  it(SPEC_CASES[4], async () => {
+    // Single-pod cluster — only self in the peer-load map. No peer to
+    // redirect to, so must take a local claim.
     const peerLoadGossip = makePeerLoadGossip(new Map([
       ['sfu1', { egressBps: 9_000_000, cpuPct: 85, ts: Date.now() }],
     ]));
@@ -387,10 +333,9 @@ describe('ChannelRouter.claim() — load-aware (placement-aware)', () => {
     assert.equal(result.redirect, undefined);
   });
 
-  it(SPEC_CASES[6], async () => {
-    // Flag ON, peer-load read throws (Redis blip). Defensive fallback must
-    // produce a local claim with no upstream throw.
-    setFlag('true');
+  it(SPEC_CASES[5], async () => {
+    // Peer-load read throws (Redis blip). Defensive fallback must produce
+    // a local claim with no upstream throw.
     const peerLoadGossip = makeThrowingPeerLoadGossip();
     const cr = makeRouter({ peerLoadGossip });
 

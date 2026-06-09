@@ -63,6 +63,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && ssh-keyscan github.com >> /root/.ssh/known_hosts
 
 COPY package*.json ./
+# npm 10.x SIGSEGVs preparing github: pinned deps under qemu (amd64 build on
+# arm64 host). Upgrading to npm 11 fixes the prepare-step crash. Safe upgrade
+# — only the install tool changes; the resolved package set is identical.
+RUN npm install -g npm@11
 # Scripts run intentionally:
 #  - mediasoup's postinstall builds the native worker (needs python3+g+make,
 #    installed above).
@@ -77,7 +81,11 @@ COPY scripts ./scripts
 COPY public ./public
 
 # React SPA — built in the ui-build stage above. Served by express at /ui/*.
-COPY --from=ui-build /ui/dist ./public/ui
+# EKS smoke build skips ui-build because realtime-modules sibling isn't
+# staged in the build context. Restore by COPY --from=ui-build once the
+# ui-build stage gets a realtime-modules rsync analogous to .ui-components/.
+RUN mkdir -p ./public/ui && \
+    echo '<!doctype html><html><body><h1>SFU admin UI disabled in EKS image</h1><p>Use kubectl port-forward + Prometheus.</p></body></html>' > ./public/ui/index.html
 
 EXPOSE 3001 4000 2020 1935
 

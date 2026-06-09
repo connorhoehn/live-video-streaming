@@ -163,31 +163,7 @@ function makeRouter({
 }
 
 describe('ChannelRouter.claim() — placement-aware branch', () => {
-  const ORIG_FLAG = process.env.LVS_PLACEMENT_AWARE_CLAIM;
-
-  beforeEach(() => {
-    delete process.env.LVS_PLACEMENT_AWARE_CLAIM;
-  });
-  afterEach(() => {
-    if (ORIG_FLAG === undefined) delete process.env.LVS_PLACEMENT_AWARE_CLAIM;
-    else process.env.LVS_PLACEMENT_AWARE_CLAIM = ORIG_FLAG;
-  });
-
-  it('flag OFF → claims locally without consulting peerLoadGossip', async () => {
-    process.env.LVS_PLACEMENT_AWARE_CLAIM = 'false';
-    let consulted = false;
-    const cr = makeRouter();
-    cr.peerLoadGossip = {
-      async getPeerLoadMap() { consulted = true; return new Map(); },
-    };
-    const r = await cr.claim('arn:flag-off');
-    assert.equal(r.owned, true);
-    assert.equal(r.ownerNodeId, 'self');
-    assert.equal(consulted, false, 'placement consult must be skipped when flag is off');
-  });
-
-  it('flag ON + hop=0 + materially-less-loaded peer → returns redirect', async () => {
-    process.env.LVS_PLACEMENT_AWARE_CLAIM = 'true';
+  it('hop=0 + materially-less-loaded peer → returns redirect', async () => {
     const now = Date.now();
     const peerLoadMap = new Map([
       ['self', { egressBps: 10_000_000, sessionCount: 80, channelCount: 4, cpuPct: 60, ts: now }],
@@ -199,8 +175,7 @@ describe('ChannelRouter.claim() — placement-aware branch', () => {
     assert.equal(r.redirect, 'peer');
   });
 
-  it('flag ON + hop=1 → skips placement, ticks loop-avoided, claims locally', async () => {
-    process.env.LVS_PLACEMENT_AWARE_CLAIM = 'true';
+  it('hop=1 → skips placement, ticks loop-avoided, claims locally', async () => {
     const m = require('../../src/observability/cluster-metrics');
     const before = m.channelClaimRedirectLoopAvoidedTotal
       ? (await m.channelClaimRedirectLoopAvoidedTotal.get()).values[0].value
@@ -226,8 +201,7 @@ describe('ChannelRouter.claim() — placement-aware branch', () => {
     }
   });
 
-  it('flag ON + delta <= REDIRECT_MARGIN → no redirect, claims locally', async () => {
-    process.env.LVS_PLACEMENT_AWARE_CLAIM = 'true';
+  it('delta <= REDIRECT_MARGIN → no redirect, claims locally', async () => {
     const now = Date.now();
     // self vs peer: composite scores are within 5% — well under the
     // default 15% redirect margin. Should NOT redirect.
@@ -241,8 +215,7 @@ describe('ChannelRouter.claim() — placement-aware branch', () => {
     assert.equal(r.ownerNodeId, 'self');
   });
 
-  it('flag ON + peerLoadGossip not wired → no redirect', async () => {
-    process.env.LVS_PLACEMENT_AWARE_CLAIM = 'true';
+  it('peerLoadGossip not wired → no redirect', async () => {
     const cr = makeRouter();
     cr.peerLoadGossip = null;
     const r = await cr.claim('arn:no-gossip', { hopCount: 0 });
@@ -250,8 +223,7 @@ describe('ChannelRouter.claim() — placement-aware branch', () => {
     assert.equal(r.ownerNodeId, 'self');
   });
 
-  it('flag ON + peer absent from membership → no redirect', async () => {
-    process.env.LVS_PLACEMENT_AWARE_CLAIM = 'true';
+  it('peer absent from membership → no redirect', async () => {
     const now = Date.now();
     const peerLoadMap = new Map([
       ['self',  { egressBps: 10_000_000, sessionCount: 80, channelCount: 4, cpuPct: 60, ts: now }],
@@ -264,8 +236,7 @@ describe('ChannelRouter.claim() — placement-aware branch', () => {
     assert.equal(r.ownerNodeId, 'self');
   });
 
-  it('flag ON + no self sample → no redirect (single-pod / cold cluster)', async () => {
-    process.env.LVS_PLACEMENT_AWARE_CLAIM = 'true';
+  it('no self sample → no redirect (single-pod / cold cluster)', async () => {
     // peerLoadMap has a peer but no self sample → can't compute delta → abstain.
     const peerLoadMap = new Map([
       ['peer', { egressBps: 50_000, sessionCount: 1, channelCount: 0, cpuPct: 5, ts: Date.now() }],
@@ -276,8 +247,7 @@ describe('ChannelRouter.claim() — placement-aware branch', () => {
     assert.equal(r.ownerNodeId, 'self');
   });
 
-  it('flag ON + empty peer map → no redirect (single-pod cluster)', async () => {
-    process.env.LVS_PLACEMENT_AWARE_CLAIM = 'true';
+  it('empty peer map → no redirect (single-pod cluster)', async () => {
     const cr = makeRouter({ peerLoadMap: new Map() });
     const r = await cr.claim('arn:lonely', { hopCount: 0 });
     assert.equal(r.owned, true);

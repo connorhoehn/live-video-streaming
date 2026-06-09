@@ -28,18 +28,12 @@ exports.CORS_EXPOSED_HEADERS = [
   exports.LVS_LEASE_EXPIRES_HEADER,
 ];
 
-// Placement-aware claim (D1) — hub#1365.
+// Placement-aware claim (D1) — hub#1365. Constants baked in 2026-06-09;
+// LVS_PLACEMENT_AWARE_CLAIM / LVS_PLACEMENT_MAX_HOPS / LVS_PLACEMENT_REDIRECT_MARGIN
+// env flags deleted. Tune in code, not at deploy time.
 exports.PLACEMENT_HOP_HEADER = 'X-Sfu-Placement-Hop';
-exports.REDIRECT_MARGIN = (() => {
-  const raw = parseFloat(process.env.LVS_PLACEMENT_REDIRECT_MARGIN);
-  return Number.isFinite(raw) && raw > 0 ? raw : 0.15;
-})();
-exports.MAX_PLACEMENT_HOPS = (() => {
-  const raw = parseInt(process.env.LVS_PLACEMENT_MAX_HOPS, 10);
-  return Number.isFinite(raw) && raw >= 0 ? raw : 1;
-})();
-exports.isPlacementAwareClaimEnabled = () =>
-  String(process.env.LVS_PLACEMENT_AWARE_CLAIM || '').toLowerCase() === 'true';
+exports.REDIRECT_MARGIN = 0.15;
+exports.MAX_PLACEMENT_HOPS = 1;
 
 // Admission-gate 307 pickoff (D2 v1, hub#1366) -----------------------------
 //

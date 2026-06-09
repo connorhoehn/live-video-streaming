@@ -13,6 +13,33 @@ const fs = require('fs');
 const path = require('path');
 const { pipeline } = require('stream/promises');
 
+// Bug 2 / ADR-001 cross-cutting #7 — recordings over ~100MB MUST go through
+// @aws-sdk/lib-storage's multipart Upload. Single-call PutObject silently
+// fails or times out past that ceiling and S3 hard-caps single PUT at 5GB.
+// Multipart is mandatory for hangout/broadcast recordings.
+let LibStorageUpload = null;
+try { ({ Upload: LibStorageUpload } = require('@aws-sdk/lib-storage')); }
+catch (_) { /* loaded lazily — S3Backend will throw if invoked without it */ }
+
+// Env-tunable multipart knobs. Defaults are reasonable for a typical
+// hangout-recording (a few hundred MB at a time): 8MB parts × 4-way
+// concurrency = ~32MB in flight per upload.
+function _multipartPartSize() {
+  const fromEnv = Number(process.env.LVS_S3_UPLOAD_PART_SIZE_BYTES);
+  if (Number.isFinite(fromEnv) && fromEnv >= 5 * 1024 * 1024) return fromEnv;
+  return 8 * 1024 * 1024;
+}
+function _multipartQueueSize() {
+  const fromEnv = Number(process.env.LVS_S3_UPLOAD_QUEUE_SIZE);
+  if (Number.isFinite(fromEnv) && fromEnv > 0 && fromEnv <= 32) return fromEnv;
+  return 4;
+}
+
+// Try to surface upload metrics if observability is loaded. Optional so
+// tests that stub the storage module in isolation don't trip on circulars.
+let _metrics = null;
+try { _metrics = require('../observability/metrics'); } catch (_) {}
+
 function stripSlashes(s) {
   return String(s || '').replace(/^\/+|\/+$/g, '');
 }
@@ -117,11 +144,72 @@ class S3Backend {
     return `s3://${this.bucket}/${k}`;
   }
 
+  // Bug 2 / ADR-001 #7 — both put paths route through @aws-sdk/lib-storage's
+  // multipart Upload. SDK auto-falls-back to a single PutObject for bodies
+  // <= partSize, so small segment uploads aren't penalized with a needless
+  // CreateMultipartUpload + Complete round-trip — Upload internally picks
+  // the right transport. The progress callback throttles structured logs to
+  // ~quartile boundaries so a 2GB recording doesn't spew 250 progress lines.
+  async _multipartUpload({ Key, Body, ContentType, expectedSize }) {
+    if (!LibStorageUpload) {
+      throw new Error('@aws-sdk/lib-storage not installed — required for multipart Upload (ADR-001 #7)');
+    }
+    const partSize = _multipartPartSize();
+    const queueSize = _multipartQueueSize();
+    const upload = new LibStorageUpload({
+      client: this.client,
+      params: { Bucket: this.bucket, Key, Body, ContentType },
+      partSize,
+      queueSize,
+      // leavePartsOnError:false — the SDK aborts the multipart on error so
+      // failed uploads don't accrue orphan parts that incur S3 storage cost.
+      leavePartsOnError: false,
+    });
+    let lastLoggedPct = 0;
+    upload.on('httpUploadProgress', (p) => {
+      try {
+        const loaded = Number(p.loaded) || 0;
+        const total = Number(p.total) || expectedSize || 0;
+        if (!total) return;
+        const pct = Math.floor((loaded / total) * 100);
+        // Log every 25% boundary, plus 100% — avoids spamming the journal
+        // on a long-form upload while still giving a heartbeat.
+        if (pct >= lastLoggedPct + 25 || pct === 100) {
+          lastLoggedPct = pct - (pct % 25);
+          // eslint-disable-next-line no-console
+          console.log(JSON.stringify({
+            subsystem: 's3-backend',
+            event: 'upload_progress',
+            key: Key,
+            loadedBytes: loaded,
+            totalBytes: total,
+            pct,
+            partNumber: p.part || null,
+          }));
+        }
+      } catch (_) { /* defensive — progress reporter must never throw */ }
+    });
+    const startedAt = Date.now();
+    let outcome = 'ok';
+    try {
+      await upload.done();
+    } catch (err) {
+      outcome = 'fail';
+      throw err;
+    } finally {
+      const durationSec = (Date.now() - startedAt) / 1000;
+      if (_metrics) {
+        try { _metrics.observeRecordingUpload({ destination: 's3', durationSec, outcome }); } catch (_) {}
+        if (outcome === 'ok' && expectedSize) {
+          try { _metrics.incRecordingUploadBytes('s3', expectedSize); } catch (_) {}
+        }
+      }
+    }
+  }
+
   async putStream(key, readable, contentType) {
     const Key = this._key(key);
-    await this.client.send(new this._cmds.PutObjectCommand({
-      Bucket: this.bucket, Key, Body: readable, ContentType: contentType
-    }));
+    await this._multipartUpload({ Key, Body: readable, ContentType: contentType, expectedSize: 0 });
     // Stream upload size is unknown w/o counting; fall back to HEAD or 0.
     return { url: this._url(key), size: 0 };
   }
@@ -130,9 +218,7 @@ class S3Backend {
     const Key = this._key(key);
     const size = fs.statSync(localPath).size;
     const Body = fs.createReadStream(localPath);
-    await this.client.send(new this._cmds.PutObjectCommand({
-      Bucket: this.bucket, Key, Body, ContentType: contentType, ContentLength: size
-    }));
+    await this._multipartUpload({ Key, Body, ContentType: contentType, expectedSize: size });
     return { url: this._url(key), size };
   }
 

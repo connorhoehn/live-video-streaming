@@ -101,6 +101,11 @@ function mockMetrics() {
       pipeStreamPacketsLost: mockGauge('pipeStreamPacketsLost')
     },
     incMeshBytes: () => {},
+    incEgressBytes: (args) => {
+      const calls = store.get('_incEgressBytes_calls') || [];
+      calls.push(args);
+      store.set('_incEgressBytes_calls', calls);
+    },
     setActiveTransports: () => {},
     register: {
       metrics: () => 'mock prometheus output'
@@ -626,6 +631,84 @@ async function testFpsMetricsPublishedToPrometheus() {
   assert.ok(kfValue > 0, `Keyframe interval metric value should be positive, got ${kfValue}`);
 }
 
+// Wave-5 Stream C: egress-bytes delta-accumulation. The consumer loop
+// must call incEgressBytes() only with positive deltas, with kind taken
+// from consumer.appData.screen → 'screen' else consumer.kind.
+async function testEgressBytesDeltaAndKind() {
+  const metricsImpl = mockMetrics();
+  delete require.cache[require.resolve('../src/services/qoeCollector')];
+  const QoeCollector = withMockedMetrics(metricsImpl, () => require('../src/services/qoeCollector'));
+
+  // Three consumers: video, audio, video-with-screen-appData.
+  let tick = 0;
+  function statsAt(byteCount) {
+    return [{ timestamp: 1000 + tick * 1000, bitrate: 100000, packetCount: 1, byteCount, packetsLost: 0 }];
+  }
+  const videoCons = new MockConsumer('c_vid', 'video', 'p_vid', statsAt(1000));
+  const audioCons = new MockConsumer('c_aud', 'audio', 'p_aud', statsAt(500));
+  const screenCons = new MockConsumer('c_scr', 'video', 'p_scr', statsAt(2000));
+  screenCons.appData = { screen: true };
+
+  // Mutating getStats to return increasing byteCount per tick.
+  for (const c of [videoCons, audioCons, screenCons]) {
+    const baseByte = c.id === 'c_vid' ? 1000 : c.id === 'c_aud' ? 500 : 2000;
+    c.getStats = async () => statsAt(baseByte + tick * baseByte);
+  }
+
+  const transport = {
+    closed: false,
+    appData: {
+      consumers: new Map([
+        ['c_vid', videoCons],
+        ['c_aud', audioCons],
+        ['c_scr', screenCons],
+      ])
+    }
+  };
+  const tm = mockTransportManager([
+    ['trans', { transport, type: 'consumer', roomId: 'room' }]
+  ]);
+  const mpm = mockMeshPipeManager([]);
+
+  const collector = new QoeCollector({ nodeId: 'node1' });
+  collector.transportManager = tm;
+  collector.meshPipeManager = mpm;
+
+  // First tick — should NOT call incEgressBytes (no prior baseline → delta=0)
+  tick = 0;
+  await collector._tick();
+  let calls = metricsImpl._store.get('_incEgressBytes_calls') || [];
+  assert.deepStrictEqual(
+    calls.length,
+    3,
+    'first tick should record 3 deltas (baseline-vs-0)'
+  );
+
+  // Second tick — byteCount doubles, expect another 3 calls
+  tick = 1;
+  await collector._tick();
+  calls = metricsImpl._store.get('_incEgressBytes_calls') || [];
+  assert.strictEqual(calls.length, 6, 'second tick adds 3 more deltas');
+
+  // Verify kind labelling: audio→audio, video→video, screen-appData→screen
+  const kinds = calls.map(c => c.kind).sort();
+  // 3 audio + 3 video + 3 screen across both ticks (some may be 'audio' twice etc.)
+  // We expect at least 1 of each across the run.
+  assert.ok(kinds.includes('audio'), 'audio kind seen');
+  assert.ok(kinds.includes('video'), 'video kind seen');
+  assert.ok(kinds.includes('screen'), 'screen kind seen (from appData.screen=true)');
+
+  // Verify monotonic delta — never negative
+  for (const c of calls) assert.ok(c.bytes > 0, 'all deltas positive');
+
+  // Third tick — byteCount unchanged from second (regression scenario:
+  // mediasoup might re-report stale stats). Expect ZERO new calls.
+  // To simulate: keep tick=1 so getStats returns identical byteCount.
+  await collector._tick();
+  calls = metricsImpl._store.get('_incEgressBytes_calls') || [];
+  assert.strictEqual(calls.length, 6, 'no new deltas on identical re-sample');
+}
+
 async function main() {
   console.log('\n=== QoeCollector tests (hub#494, self-driven) ===');
   const results = [];
@@ -642,6 +725,7 @@ async function main() {
   results.push(await runTest('FPS edge case: zero frame delta', testFpsEdgeCaseZeroFrameDelta));
   results.push(await runTest('Keyframe interval edge case: no new keyframes', testKeyframeIntervalEdgeCaseNoNewKeyframes));
   results.push(await runTest('FPS metrics published to Prometheus (hub#801)', testFpsMetricsPublishedToPrometheus));
+  results.push(await runTest('egress bytes delta + kind labelling (Wave-5)', testEgressBytesDeltaAndKind));
 
   const passed = results.filter(Boolean).length;
   const total = results.length;

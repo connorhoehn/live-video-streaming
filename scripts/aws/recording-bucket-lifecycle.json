@@ -1,0 +1,31 @@
+{
+  "Rules": [
+    {
+      "ID": "tier-recordings-intelligent",
+      "Filter": {"Prefix": ""},
+      "Status": "Enabled",
+      "Transitions": [
+        {
+          "Days": 0,
+          "StorageClass": "INTELLIGENT_TIERING"
+        }
+      ]
+    },
+    {
+      "ID": "abort-stale-multipart-uploads",
+      "Filter": {"Prefix": ""},
+      "Status": "Enabled",
+      "AbortIncompleteMultipartUpload": {
+        "DaysAfterInitiation": 7
+      }
+    },
+    {
+      "ID": "expire-tmp-and-debug-uploads",
+      "Filter": {"Prefix": "tmp/"},
+      "Status": "Enabled",
+      "Expiration": {
+        "Days": 7
+      }
+    }
+  ]
+}

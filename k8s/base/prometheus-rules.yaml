@@ -183,3 +183,72 @@ data:
                 tombstones, dead-pod entries not GC'd). Current count:
                 {{ $value | printf "%.0f" }}.
               runbook_url: "docs/runbooks/RUNBOOK-PIPE-ORPHAN-TARGETS.md"
+
+      # ADR-003 placement & routing health. Catches the failure modes the
+      # Wave-4 sharpening session left exposed without alerts: redirect
+      # storms, oversized hop chains, and proxy-hop error rates that
+      # signal cluster-membership drift between LB and dcore gossip.
+      - name: sfu-routing-health
+        interval: 30s
+        rules:
+          - alert: SfuClaimRedirectLoopRising
+            expr: |
+              sum(rate(channel_claim_redirect_loop_avoided_total[5m])) > 0.1
+            for: 2m
+            labels:
+              severity: warning
+              service: sfu
+            annotations:
+              summary: "Placement pipeline is hitting the redirect-loop cap"
+              description: |
+                channel_claim_redirect_loop_avoided_total is rising at
+                >0.1 events/sec over the last 5m — placement is detecting
+                cycles and force-claiming locally to break them. Sustained
+                rate means the room-affinity vs load-aware tuning is
+                oscillating (anti-stampede saver firing too often).
+                Investigate LVS_AFFINITY_BONUS vs REDIRECT_MARGIN balance.
+                Current rate: {{ $value | printf "%.3f" }}/s.
+              runbook_url: "docs/runbooks/RUNBOOK-CLAIM-REDIRECT-LOOPS.md"
+
+          - alert: SfuProxyHopErrorRate
+            expr: |
+              (
+                sum(rate(channel_forward_proxied_total{status="error"}[5m]))
+                /
+                clamp_min(sum(rate(channel_forward_proxied_total[5m])), 1e-9)
+              ) > 0.05
+            for: 2m
+            labels:
+              severity: warning
+              service: sfu
+            annotations:
+              summary: "Cross-pod proxy hop error rate > 5%"
+              description: |
+                More than 5% of WHIP/WHEP proxy hops are failing (5m
+                window). Either the destination pod is unreachable
+                (dcore membership thinks it's alive but TCP is dead),
+                cluster coordination is unavailable, or a transport
+                timeout is firing under sustained load. Current value:
+                {{ $value | printf "%.3f" }}.
+              runbook_url: "docs/runbooks/RUNBOOK-PROXY-HOP-ERRORS.md"
+
+          - alert: SfuAdmissionRedirectChainTooLong
+            expr: |
+              histogram_quantile(
+                0.99,
+                sum by (le) (rate(sfu_admission_gate_redirect_chain_length_bucket[5m]))
+              ) > 2
+            for: 5m
+            labels:
+              severity: warning
+              service: sfu
+            annotations:
+              summary: "p99 admission-gate redirect chain > 2 hops"
+              description: |
+                p99 of the admission-gate pickoff chain length is above
+                2 hops over the last 5m — clients are getting bounced
+                between 3+ pods before landing. Indicates persistent
+                cluster-membership skew (each pod thinks a different
+                peer should own the ARN), or a slow new-room thundering
+                herd. Current p99: {{ $value | printf "%.1f" }} hops.
+              runbook_url: "docs/runbooks/RUNBOOK-ADMISSION-REDIRECT-CHAIN.md"

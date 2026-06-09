@@ -21,9 +21,10 @@
   "dependencies": {
     "@aws-sdk/client-cloudwatch": "^3.600.0",
     "@aws-sdk/client-s3": "^3.600.0",
+    "@aws-sdk/lib-storage": "^3.1064.0",
     "@connorhoehn/event-catalog": "github:connorhoehnslalom/event-catalog#f59f78df4b5d93e638f5145998e2225a946ffa09",
     "cors": "^2.8.5",
-    "distributed-core": "github:connorhoehn/distributed-core#d4c64c6574e2396e52edef2235e703eb4bd3000b",
+    "distributed-core": "github:connorhoehn/distributed-core#e73be06984d5bfdbb2a79d67342f957a399ff18a",
     "eventemitter3": "^5.0.0",
     "express": "^4.18.2",
     "jose": "^6.2.3",

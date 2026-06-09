@@ -135,6 +135,8 @@ const UNIT_TESTS = [
   'self-healing.test.js',
   'worker-restart.test.js',
   'storage-local.test.js',
+  'storage-s3-multipart.test.js',
+  'transcription-enqueuer.test.js',
   'StreamEventsHub.test.js',
   'tap-manager.test.js',
   'thumbnail-manager.test.js',

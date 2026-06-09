@@ -48,8 +48,17 @@ const { ownerString: roomOwnerString } = require('./strategies/room-affine');
 const {
   MAX_PLACEMENT_HOPS,
   REDIRECT_MARGIN,
-  isPlacementAwareClaimEnabled,
 } = require('../utils/constants');
+
+// Anti-stampede claim-window: cap concurrent placement redirects to a
+// single target per 10s window. Above this, the local pod claims (which
+// serializes via the lease race). See _checkClaimWindow.
+const MAX_INFLIGHT_CLAIMS = 8;
+
+// Score units to subtract from `selfScore` per current room-mate
+// (capped at 8 mates). ~1.5× CHANNEL_WEIGHT — meaningful pull but
+// yields to genuine CPU/bandwidth pressure via REDIRECT_MARGIN.
+const AFFINITY_BONUS = 7500;
 
 const DEFAULT_LEASE_TTL_MS = 30000;
 const RESOURCE_PREFIX = 'channels:';
@@ -253,17 +262,12 @@ class ChannelRouter {
      */
     this._roomClaims = new Map();
 
-    // Strategy registry. Built once at construction; pipeline shape
-    // resolved from LVS_PLACEMENT_PIPELINE (empty/unset → default
-    // [room-affine, load-aware] when room-affine has its store, else
-    // just [load-aware]). When the resolved pipeline is empty, the
-    // registry's `enabled` flag is false and _maybePlacementRedirect
-    // short-circuits to legacy behaviour.
+    // Strategy registry. Built once at construction with the baked-in
+    // default pipeline ['room-affine', 'load-aware']. Pipeline is
+    // read-only after construction (no register() runtime mutation).
     this._placementRegistry = buildPlacementRegistry({
       roomLeaseStore: this._roomLeaseStore,
-      affinityBonus: deps.affinityBonus != null
-        ? deps.affinityBonus
-        : (parseInt(process.env.LVS_AFFINITY_BONUS, 10) || 0),
+      affinityBonus: deps.affinityBonus != null ? deps.affinityBonus : AFFINITY_BONUS,
       redirectMargin: REDIRECT_MARGIN,
       logger: this.logger,
       metricsHooks: deps.placementMetricsHooks || {
@@ -319,22 +323,20 @@ class ChannelRouter {
       return { owned: true, ownerNodeId: this.nodeId };
     }
 
-    // Placement-aware redirect (D1). Behind a feature flag — when disabled
-    // we fall straight through to the legacy lease-race path. Defensive
-    // throughout: any failure in the placement step is treated as "abstain
-    // and claim locally," not as a 5xx — placement is an optimization, not
-    // a correctness primitive.
+    // Placement-aware redirect (D1). Defensive throughout: any failure in
+    // the placement step is treated as "abstain and claim locally," not as
+    // a 5xx — placement is an optimization, not a correctness primitive.
     //
     // hop-cap: incoming request with hopCount >= MAX_PLACEMENT_HOPS means
     // we've already been bounced once; force a local claim and tick the
     // loop-avoided counter so operators see when the algorithm is unstable.
-    if (isPlacementAwareClaimEnabled() && hopCount >= MAX_PLACEMENT_HOPS) {
+    if (hopCount >= MAX_PLACEMENT_HOPS) {
       this._incPlacementMetric('loopAvoided');
       this.logger.info(
         { arn, hopCount, cap: MAX_PLACEMENT_HOPS },
         'placement: hop cap reached — forcing local claim'
       );
-    } else if (isPlacementAwareClaimEnabled() && hopCount === 0) {
+    } else if (hopCount === 0) {
       try {
         const redirect = await this._maybePlacementRedirect(arn);
         if (redirect) {
@@ -1254,7 +1256,6 @@ class ChannelRouter {
    */
   async _checkClaimWindow(targetNodeId) {
     if (!this._redisClient || !targetNodeId) return true;
-    const MAX_INFLIGHT_CLAIMS = parseInt(process.env.LVS_MAX_INFLIGHT_CLAIMS, 10) || 8;
     const WINDOW_SEC = 10;
     const key = `placement-claim-window:${targetNodeId}`;
     try {

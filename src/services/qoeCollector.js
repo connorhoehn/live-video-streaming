@@ -39,6 +39,10 @@ class QoeCollector {
     // Same idea for outbound — tracks bytes sent per pipe transport toward
     // a specific remote node.
     this._pipeOutBytesSeen = new Map(); // pipeTransportId -> { remoteNode, bytes }
+    // Delta-accumulator for sfu_egress_bytes_total. Tracks last-seen
+    // consumer.getStats().byteCount per consumer so the monotonic egress
+    // counter only ever observes positive deltas (no reset on session churn).
+    this._consumerBytesSeen = new Map(); // consumerId -> bytes
     // Track framesEncoded/keyFramesEncoded to compute FPS and keyframe interval (hub#801)
     this._previousFrames = new Map(); // streamId -> { framesEncoded, keyFramesEncoded, timestamp }
   }
@@ -127,6 +131,16 @@ class QoeCollector {
               seen.add(consumer.id);
               totalConsumers++;
               totalBitrate += sample.bitrate || 0;
+              const prevBytes = this._consumerBytesSeen.get(consumer.id) || 0;
+              const curBytes = sample.byteCount || 0;
+              const delta = Math.max(0, curBytes - prevBytes);
+              if (delta > 0) {
+                const kind = consumer.appData && consumer.appData.screen
+                  ? 'screen'
+                  : consumer.kind;
+                metrics.incEgressBytes({ kind, bytes: delta });
+              }
+              this._consumerBytesSeen.set(consumer.id, curBytes);
             }
           }
         }
@@ -218,6 +232,7 @@ class QoeCollector {
         if (!seen.has(id)) {
           this._removeStreamLabels(id);
           this.streamStats.delete(id);
+          this._consumerBytesSeen.delete(id);
         }
       }
       for (const id of [...this.pipeStats.keys()]) {
