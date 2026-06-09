@@ -1,0 +1,76 @@
+{
+  "name": "hangout-6peer-cross-pod",
+  "description": "6-peer hangout, 2 peers per pod across 3 pods. Each peer publishes 1 stream and subscribes to the 5 others — exercises full N(N-1) consumer fanout AND cross-pod mesh-pipe. This is the O(N²) baseline / regression target.",
+  "namespace": "live-streaming",
+  "sfuLabelSelector": "app=sfu",
+  "wcliPodSelector": "app=wcli",
+  "adminTokenSecret": "admin-token",
+  "durationSec": 45,
+  "sampleIntervalSec": 5,
+  "publishers": [
+    { "id": "pub-A0", "ownerOrdinal": 0 },
+    { "id": "pub-A1", "ownerOrdinal": 0 },
+    { "id": "pub-B0", "ownerOrdinal": 1 },
+    { "id": "pub-B1", "ownerOrdinal": 1 },
+    { "id": "pub-C0", "ownerOrdinal": 2 },
+    { "id": "pub-C1", "ownerOrdinal": 2 }
+  ],
+  "subscribers": [
+    { "id": "A0-sees-A1", "ownerOrdinal": 0, "subscribesTo": "pub-A1" },
+    { "id": "A0-sees-B0", "ownerOrdinal": 0, "subscribesTo": "pub-B0" },
+    { "id": "A0-sees-B1", "ownerOrdinal": 0, "subscribesTo": "pub-B1" },
+    { "id": "A0-sees-C0", "ownerOrdinal": 0, "subscribesTo": "pub-C0" },
+    { "id": "A0-sees-C1", "ownerOrdinal": 0, "subscribesTo": "pub-C1" },
+
+    { "id": "A1-sees-A0", "ownerOrdinal": 0, "subscribesTo": "pub-A0" },
+    { "id": "A1-sees-B0", "ownerOrdinal": 0, "subscribesTo": "pub-B0" },
+    { "id": "A1-sees-B1", "ownerOrdinal": 0, "subscribesTo": "pub-B1" },
+    { "id": "A1-sees-C0", "ownerOrdinal": 0, "subscribesTo": "pub-C0" },
+    { "id": "A1-sees-C1", "ownerOrdinal": 0, "subscribesTo": "pub-C1" },
+
+    { "id": "B0-sees-A0", "ownerOrdinal": 1, "subscribesTo": "pub-A0" },
+    { "id": "B0-sees-A1", "ownerOrdinal": 1, "subscribesTo": "pub-A1" },
+    { "id": "B0-sees-B1", "ownerOrdinal": 1, "subscribesTo": "pub-B1" },
+    { "id": "B0-sees-C0", "ownerOrdinal": 1, "subscribesTo": "pub-C0" },
+    { "id": "B0-sees-C1", "ownerOrdinal": 1, "subscribesTo": "pub-C1" },
+
+    { "id": "B1-sees-A0", "ownerOrdinal": 1, "subscribesTo": "pub-A0" },
+    { "id": "B1-sees-A1", "ownerOrdinal": 1, "subscribesTo": "pub-A1" },
+    { "id": "B1-sees-B0", "ownerOrdinal": 1, "subscribesTo": "pub-B0" },
+    { "id": "B1-sees-C0", "ownerOrdinal": 1, "subscribesTo": "pub-C0" },
+    { "id": "B1-sees-C1", "ownerOrdinal": 1, "subscribesTo": "pub-C1" },
+
+    { "id": "C0-sees-A0", "ownerOrdinal": 2, "subscribesTo": "pub-A0" },
+    { "id": "C0-sees-A1", "ownerOrdinal": 2, "subscribesTo": "pub-A1" },
+    { "id": "C0-sees-B0", "ownerOrdinal": 2, "subscribesTo": "pub-B0" },
+    { "id": "C0-sees-B1", "ownerOrdinal": 2, "subscribesTo": "pub-B1" },
+    { "id": "C0-sees-C1", "ownerOrdinal": 2, "subscribesTo": "pub-C1" },
+
+    { "id": "C1-sees-A0", "ownerOrdinal": 2, "subscribesTo": "pub-A0" },
+    { "id": "C1-sees-A1", "ownerOrdinal": 2, "subscribesTo": "pub-A1" },
+    { "id": "C1-sees-B0", "ownerOrdinal": 2, "subscribesTo": "pub-B0" },
+    { "id": "C1-sees-B1", "ownerOrdinal": 2, "subscribesTo": "pub-B1" },
+    { "id": "C1-sees-C0", "ownerOrdinal": 2, "subscribesTo": "pub-C0" }
+  ],
+  "assertions": {
+    "minMembersAlive": 3,
+    "no5xxInDriver": true,
+    "minSubscribePacketsPerKind": 200,
+    "maxPlacementDecisionLatencyMs": 200
+  },
+  "metrics": [
+    "sfu_mesh_pipe_open_total",
+    "sfu_mesh_pipe_bytes_total",
+    "sfu_active_transports",
+    "sfu_pipe_count",
+    "sfu_piped_producers",
+    "sfu_pipe_orphan_targets",
+    "channel_claim_redirected_total"
+  ],
+  "notes": [
+    "Baseline expectation (current full-mesh): 6 channels owned across 3 pods, 6 producers, 30 cross-pod consumer subscriptions (each peer subscribes to 5 others = 6*5 = 30).",
+    "Without filter: every producer pipes to every other pod → 6 * 2 = 12 piped producers, 3 pipe-pairs.",
+    "After Phase 1 (MESH_FANOUT_FILTER_ENABLED=true): piped count should match actual cross-pod consumer demand.",
+    "After Phase 2 (room-affinity): subsequent room joins should land on the room's owner pod (when capacity allows) so cross-pod consumer count → 0 for small rooms."
+  ]
+}

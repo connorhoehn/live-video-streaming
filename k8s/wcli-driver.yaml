@@ -1,0 +1,49 @@
+# In-cluster wcli driver pod for fanout-bench + validate-* harnesses.
+#
+# Lives in live-streaming namespace alongside the SFU so `sfu-0.sfu`,
+# `sfu-1.sfu`, ... headless-service DNS resolves directly without
+# cross-namespace plumbing.
+#
+# Single replica; the harness multiplexes goroutines/processes inside
+# this one pod (per Agent 8 review — single wcli pod is sufficient for
+# 6-30 synthetic peers; spread across pods only when chasing 100+).
+#
+# Image is built by the kubernetes buildx driver from Dockerfile.wcli
+# (Go + Pion + ffmpeg). Bumped via SHA when wcli source changes.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wcli
+  namespace: live-streaming
+  labels:
+    app: wcli
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: wcli
+  template:
+    metadata:
+      labels:
+        app: wcli
+    spec:
+      containers:
+        - name: wcli
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/lvs-wcli:latest
+          imagePullPolicy: Always
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+          # Generous tmpfs for the synthetic IVF + any short-lived per-peer
+          # recordings the harness might shove through ffmpeg.
+          volumeMounts:
+            - name: workspace
+              mountPath: /tmp
+      volumes:
+        - name: workspace
+          emptyDir:
+            sizeLimit: 1Gi

@@ -1,0 +1,35 @@
+{
+  "name": "hangout-smoke",
+  "description": "Minimal cross-pod smoke — 3 publishers on 3 different pods, each consumed by 1 cross-pod subscriber. Validates the WHIP/WHEP path + mesh-pipe formation without driving real load.",
+  "namespace": "live-streaming",
+  "sfuLabelSelector": "app=sfu",
+  "wcliPodSelector": "app=wcli",
+  "adminTokenSecret": "admin-token",
+  "durationSec": 15,
+  "sampleIntervalSec": 3,
+  "publishers": [
+    { "id": "pub-0", "ownerOrdinal": 0 },
+    { "id": "pub-1", "ownerOrdinal": 1 },
+    { "id": "pub-2", "ownerOrdinal": 2 }
+  ],
+  "subscribers": [
+    { "id": "sub-0-from-1", "ownerOrdinal": 1, "subscribesTo": "pub-0" },
+    { "id": "sub-1-from-2", "ownerOrdinal": 2, "subscribesTo": "pub-1" },
+    { "id": "sub-2-from-0", "ownerOrdinal": 0, "subscribesTo": "pub-2" }
+  ],
+  "assertions": {
+    "minMembersAlive": 3,
+    "no5xxInDriver": true,
+    "minSubscribePacketsPerKind": 50,
+    "maxPlacementDecisionLatencyMs": 200
+  },
+  "metrics": [
+    "sfu_mesh_pipe_open_total",
+    "sfu_mesh_pipe_bytes_total",
+    "sfu_active_transports",
+    "sfu_pipe_count",
+    "sfu_piped_producers",
+    "sfu_pipe_orphan_targets",
+    "channel_claim_redirected_total"
+  ]
+}
