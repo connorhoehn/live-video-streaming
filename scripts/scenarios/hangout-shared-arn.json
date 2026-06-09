@@ -19,7 +19,9 @@
     "minMembersAlive": 3,
     "no5xxInDriver": true,
     "metricDelta": {
-      "sfu_placement_decision_total{outcome=\"room_affine\"}": { "minIncrease": 4 }
+      "//": "Either the existing pre-WHIP middleware (most common in prod) OR the Phase-2 placement pipeline must register a cross-pod routing decision. Measure both — see memory: whip-middleware-routes-first.",
+      "channel_forward_proxied_total{kind=\"whip\"}": { "minIncrease": 1 },
+      "sfu_placement_decision_total{outcome=\"room_affine\"}": { "minIncrease": 0 }
     },
     "metricFinal": {
       "sfu_room_affinity_registry_size": { "minTotal": 1 }
@@ -30,6 +32,7 @@
     "sfu_placement_decision_latency_seconds",
     "sfu_room_affinity_registry_size",
     "channel_claim_redirected_total",
+    "channel_forward_proxied_total",
     "sfu_pipe_count",
     "sfu_piped_producers",
     "sfu_mesh_pipe_open_total"

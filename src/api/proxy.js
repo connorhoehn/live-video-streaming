@@ -11,14 +11,33 @@
 // knows not to loop.
 const http = require('http');
 
+// Bump the proxy-hop counter. Lazy-required so test rigs without prom-client
+// don't crash this handler. kind is derived from the path tail: WHIP/WHEP
+// for the SFU API hops, 'other' for anything else (dashboard probes etc).
+function _incProxyHop(kind, status) {
+  try {
+    const m = require('../observability/cluster-metrics');
+    if (m && typeof m.incChannelForwardProxied === 'function') {
+      m.incChannelForwardProxied(kind || 'other', status || 'success');
+    }
+  } catch (_) {}
+}
+function _kindFromPath(p) {
+  if (/\/whep(\/|$|\?)/.test(p)) return 'whep';
+  if (/\/whip(\/|$|\?)/.test(p)) return 'whip';
+  return 'other';
+}
+
 module.exports = ({ coordination }) => async (req, res) => {
+  const proxyKind = _kindFromPath(req.originalUrl || req.url || '');
   try {
     if (!coordination || !coordination.isConnected()) {
+      _incProxyHop(proxyKind, 'error');
       return res.status(503).json({ error: 'cluster coordination unavailable' });
     }
     const { nodeId } = req.params;
     const node = await coordination.getMember(nodeId);
-    if (!node) return res.status(404).json({ error: `unknown node ${nodeId}` });
+    if (!node) { _incProxyHop(proxyKind, 'error'); return res.status(404).json({ error: `unknown node ${nodeId}` }); }
 
     // K13: derive the upstream path from req.originalUrl (raw, still URL-
     // encoded) rather than `req.params[0]` which Express decodes — that
@@ -60,15 +79,19 @@ module.exports = ({ coordination }) => async (req, res) => {
           if (k === 'connection' || k === 'transfer-encoding') continue;
           res.setHeader(k, v);
         }
+        const status = (up.statusCode >= 200 && up.statusCode < 400) ? 'success' : 'error';
+        _incProxyHop(proxyKind, status);
         up.pipe(res);
       }
     );
     upstream.on('timeout', () => {
       upstream.destroy();
+      _incProxyHop(proxyKind, 'error');
       if (!res.headersSent) res.status(504).json({ error: 'upstream timeout' });
     });
     upstream.on('error', (e) => {
       if (res.headersSent) return;
+      _incProxyHop(proxyKind, 'error');
       // K10: if the upstream is unreachable (the common case during the
       // 6.5s window between pod-kill and AutoReclaim re-routing channel
       // ownership), tell the client "try again in 2 seconds" instead of
