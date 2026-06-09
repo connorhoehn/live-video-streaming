@@ -19,7 +19,18 @@ namespace: live-streaming
 resources:
   - ../../base
   - ingress.yaml
-  - sfu-eip-serviceaccount.yaml
+  # sfu-eip-serviceaccount.yaml deliberately omitted — the SA is created
+  # by eksctl with the real IRSA role ARN. Re-applying the file in this
+  # overlay would clobber the annotation with the ACCOUNT_ID placeholder.
+  # If you're bringing up a fresh cluster without eksctl, pre-create the
+  # SA: kubectl create sa sfu-eip -n live-streaming && kubectl annotate sa
+  # sfu-eip -n live-streaming eks.amazonaws.com/role-arn=arn:aws:iam::<ACCT>:role/sfu-eip-binder
+  # - sfu-eip-serviceaccount.yaml
+
+images:
+  - name: live-streaming/sfu
+    newName: 123456789012.dkr.ecr.us-east-1.amazonaws.com/lvs-sfu
+    newTag: "db05306-phase1"
 
 patches:
   - path: coturn-loadbalancer-patch.yaml

@@ -558,6 +558,22 @@ class Application {
       webhookDispatcher: this.dependencies.webhookDispatcher,
     });
 
+    // RoomMembership — per-channel "which pods hold >=1 WHEP viewer"
+    // registry. MeshPipeManager queries this to skip fan-out to pods
+    // with zero subscribers for the producer's arn. Constructed BEFORE
+    // MeshPipeManager because the mesh queries it on every fanOutProducer
+    // call; without injection the filter (MESH_FANOUT_FILTER_ENABLED)
+    // silently degrades to no_filter even when the flag is on.
+    // Marked by the WHEP handler on session open, unmarked on teardown.
+    this.dependencies.roomMembership = new RoomMembership({
+      redis: this.dependencies.channelRedis,
+      nodeId: this.config.nodeId,
+    });
+    // Start the periodic self-mark refresh so long-running WHEP
+    // sessions don't get lazy-GC'd from the viewer SET past the
+    // initial 2× ttlSec tombstone window.
+    this.dependencies.roomMembership.start();
+
     // MeshPipeManager — cross-node producer fan-out for multi-pod streaming
     this.dependencies.meshPipeManager = new MeshPipeManager({
       nodeId: this.config.nodeId,
@@ -566,6 +582,7 @@ class Application {
       redisMesh: this.dependencies.channelRedis,
       coordination: this.dependencies.coordination || null,
       announcedIp: process.env.MESH_ANNOUNCED_IP || this.config.mediasoupAnnouncedIp,
+      roomMembership: this.dependencies.roomMembership,
     });
 
     // TapManager — fan-out producers to external sinks (RTP / webhook-PCM / WHIP)
@@ -587,18 +604,9 @@ class Application {
       transportManager: this.dependencies.transportManager,
     });
 
-    // RoomMembership — per-channel "which pods hold >=1 WHEP viewer"
-    // registry. MeshPipeManager queries this to skip fan-out to pods
-    // with zero subscribers for the producer's arn. Marked by the WHEP
-    // handler on session open, unmarked on session teardown.
-    this.dependencies.roomMembership = new RoomMembership({
-      redis: this.dependencies.channelRedis,
-      nodeId: this.config.nodeId,
-    });
-    // Start the periodic self-mark refresh so long-running WHEP
-    // sessions don't get lazy-GC'd from the viewer SET past the
-    // initial 2× ttlSec tombstone window.
-    this.dependencies.roomMembership.start();
+    // (RoomMembership construction moved above MeshPipeManager — see
+    // the order-of-init fix that ensures the mesh filter actually engages
+    // when MESH_FANOUT_FILTER_ENABLED=true.)
 
     // AccountLimitsService — per-tenant quota overrides stored in
     // Redis hashes at `quota:account:<id>`. Read/written via /api/admin/quotas

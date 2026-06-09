@@ -18,3 +18,21 @@ spec:
           env:
             - name: ICE_TRANSPORT_POLICY
               value: "all"
+            # Multi-pod cluster discovery via headless StatefulSet DNS.
+            # Each SFU pod's distributed-core seeds from every replica's
+            # stable hostname (sfu-0.sfu / sfu-1.sfu / sfu-2.sfu inside the
+            # live-streaming namespace; resolves via the headless Service).
+            # All 3 pods get the same seed list — they harmlessly seed from
+            # themselves alongside the others. PORT=3001 → clusterPort 4101
+            # (formula in src/app.js loadConfig).
+            - name: SEED_NODES
+              value: "sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101"
+            # ADR-003 Phase 1 — viewer-filtered mesh fan-out. Producers
+            # only pipe to remote pods that actually have viewers for the
+            # ARN (roomMembership.getViewerPodsForArn). Default off because
+            # late-join races could starve consumers; the codepath has a
+            # `fallback_all` safety net when membership is unknown, so
+            # enabling it is safe. Cuts the O(N) wasted piped-producer
+            # fan-out for any room with no cross-pod viewers.
+            - name: MESH_FANOUT_FILTER_ENABLED
+              value: "true"
