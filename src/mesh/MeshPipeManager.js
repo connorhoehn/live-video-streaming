@@ -282,16 +282,21 @@ class MeshPipeManager extends EventEmitter {
       if (!this._knownPeers.has(id)) newPeers.push(id);
     }
 
-    for (const remote of nodes) {
-      if (remote.id === this.nodeId) continue;
-      if (this.pipes.has(remote.id)) continue;
-      // Lower-id side initiates; higher-id side waits passively for handshake.
-      if (this.nodeId < remote.id) {
-        this.ensurePipe(remote).catch(err => {
-          log.error({ remoteId: remote.id, err: err.message }, 'ensurePipe failed');
-        });
-      }
-    }
+    // ADR-003 Phase 1b — pipe creation is now DEMAND-LAZY. Boot-time
+    // full-mesh pairing is removed. `fanOutProducer()`'s inline
+    // `ensurePipe()` (line ~530) is the sole pipe-creation path: pipes
+    // open only when a producer actually needs to be fanned to a remote.
+    // The idle-pipe sweep (`_sweepIdlePipes`, 5-min TTL) reaps pipes
+    // that fall idle. Combined with the viewer-filtered fan-out (Phase
+    // 1), this means a 10-pod cluster carrying zero cross-pod rooms
+    // opens zero pipe transports — vs the previous P*(P-1)/2 = 45
+    // persistent pairs at boot.
+    //
+    // Late-join recovery below STILL runs: when a new peer joins, if
+    // we hold local producers, the re-fan call into fanOutProducer will
+    // trigger ensurePipe to the new peer if viewer filtering selects
+    // them. No regression for the late-join black-screen class the
+    // original eager scan was protecting against.
 
     // Late-join recovery: re-fan local producers for any arns we publish
     // to. Only triggers if WE are the lower-id side relative to the new

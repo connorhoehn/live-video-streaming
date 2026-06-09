@@ -37,9 +37,17 @@
 const { composeLoadScore, pickLeastLoadedPeer } = require('../placement');
 
 const DEFAULT_REDIRECT_MARGIN = 0.15;
+// Absolute floor on the score delta that justifies a redirect. Without
+// this, on a near-empty cluster (e.g. 1 channel on self vs. 0 on peer)
+// the relative delta is 1.0 — well above REDIRECT_MARGIN — but the
+// absolute difference is tiny (one channel's worth of overhead).
+// Redirecting on that triggers fan-out churn for no real load benefit.
+// 10000 ≈ 2 channels' worth of CHANNEL_WEIGHT.
+const DEFAULT_MIN_ABS_DELTA = 10000;
 
 function buildLoadAware({
   redirectMargin = DEFAULT_REDIRECT_MARGIN,
+  minAbsDelta = DEFAULT_MIN_ABS_DELTA,
   affinityBonus = 0,
   logger = null,
 } = {}) {
@@ -47,9 +55,9 @@ function buildLoadAware({
 
   return {
     id: 'load-aware',
-    description: 'Pick the least-loaded eligible peer pod; respects REDIRECT_MARGIN.',
+    description: 'Pick the least-loaded eligible peer pod; respects REDIRECT_MARGIN and minAbsDelta.',
     async pick(ctx) {
-      const { arn, peerLoadMap, membership, selfNodeId, roomMateCount = 0 } = ctx;
+      const { arn, peerLoadMap, membership, selfNodeId, roomMateCount = 0, ownsRoomLocally = false } = ctx;
       if (!peerLoadMap || typeof peerLoadMap.entries !== 'function' || peerLoadMap.size === 0) {
         return { redirect: null, reason: 'no-peer-load-map', candidatesConsidered: null, scores: null };
       }
@@ -63,8 +71,18 @@ function buildLoadAware({
         return { redirect: null, reason: 'no-self-score', candidatesConsidered: null, scores: null };
       }
       // Apply affinity bonus to self (NOT candidates) per audit #4.
-      // Floor at 0 so a high-roommate count on an idle pod doesn't go negative.
-      const adjustedSelf = Math.max(0, baseSelf - affinityBonus * Math.min(roomMateCount, 8));
+      // Floor at 0 so a high-roommate count on an idle pod doesn't go
+      // negative.
+      //
+      // `ownsRoomLocally` is an additive "ghost roommate" for the case
+      // where a pod just acquired the room lease but no WHIP has yet
+      // landed (so roomMateCount=0). Without this, the first WHIP for a
+      // fresh channel sees adjustedSelf=baseSelf, the empty cluster
+      // peers all score 0, and load-aware redirects — losing the room
+      // to a less-loaded peer immediately. Counting room ownership as
+      // 1 roommate keeps the channel sticky to its initial pod.
+      const effectiveMates = Math.min(8, roomMateCount + (ownsRoomLocally ? 1 : 0));
+      const adjustedSelf = Math.max(0, baseSelf - affinityBonus * effectiveMates);
 
       const choice = pickLeastLoadedPeer({
         peerLoadMap,
@@ -83,15 +101,21 @@ function buildLoadAware({
         }
       }
 
-      const delta = (adjustedSelf - choice.score) / Math.max(adjustedSelf, 1);
-      if (!Number.isFinite(delta) || delta <= redirectMargin) {
-        log.debug({ arn, adjustedSelf, baseSelf, peerScore: choice.score, delta, roomMateCount },
+      const absDelta = adjustedSelf - choice.score;
+      const delta = absDelta / Math.max(adjustedSelf, 1);
+      // BOTH gates must fire: relative delta exceeds REDIRECT_MARGIN AND
+      // absolute delta exceeds MIN_ABS_DELTA. The absolute gate protects
+      // small/empty clusters where the relative delta is dominated by
+      // noise (1 vs 0 channel = 100% relative delta, 5000 absolute —
+      // way too small to justify churn).
+      if (!Number.isFinite(delta) || delta <= redirectMargin || absDelta < minAbsDelta) {
+        log.debug({ arn, adjustedSelf, baseSelf, peerScore: choice.score, delta, absDelta, effectiveMates },
           'load-aware: candidate not enough less-loaded; abstain');
         return { redirect: null, reason: 'below-margin', candidatesConsidered: [choice.nodeId],
           scores: { [selfNodeId]: adjustedSelf, [choice.nodeId]: choice.score } };
       }
 
-      log.info({ arn, redirect: choice.nodeId, adjustedSelf, baseSelf, peerScore: choice.score, delta, roomMateCount },
+      log.info({ arn, redirect: choice.nodeId, adjustedSelf, baseSelf, peerScore: choice.score, delta, absDelta, effectiveMates },
         'load-aware: redirecting claim to less-loaded peer');
       return {
         redirect: choice.nodeId,

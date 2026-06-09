@@ -242,11 +242,21 @@ async function run(opts) {
     return match.name;
   }
 
-  // 5. Create channels on each publisher's owner pod. Channel ARN is what
-  //    pins ownership; the WHIP claim happens on the first publish.
+  // 5. Create channels. By default one channel per publisher. When a
+  //    publisher specifies `sharedChannelWith: 'pub-X'`, it reuses
+  //    pub-X's channel ARN — this is how scenarios force multi-WHIP-to-
+  //    one-arn cases that exercise room-affinity placement.
   const channels = {};
   const arnsToCleanup = [];
   for (const pub of scenario.publishers) {
+    if (pub.sharedChannelWith) {
+      const ref = channels[pub.sharedChannelWith];
+      if (!ref) throw new Error(`publisher ${pub.id}: sharedChannelWith references unknown publisher ${pub.sharedChannelWith}`);
+      channels[pub.id] = { ...ref, ownerPodOverride: podForOrdinal(pub.ownerOrdinal) };
+      sample({ kind: 'channel.shared', pub: pub.id, sharedWith: pub.sharedChannelWith, arn: ref.arn });
+      console.log(`[bench] channel ${pub.id} ⇢ shares ${pub.sharedChannelWith} (${ref.arn})`);
+      continue;
+    }
     const pod = podForOrdinal(pub.ownerOrdinal);
     const ch = createChannel(ns, wcliPod, pod, adminToken, `fanout-${scenario.name}-${pub.id}-${crypto.randomBytes(2).toString('hex')}`);
     channels[pub.id] = { ...ch, ownerPod: pod };
@@ -255,13 +265,27 @@ async function run(opts) {
     console.log(`[bench] channel ${pub.id} → ${pod} (${ch.arn})`);
   }
 
-  // 6. Spawn publishers.
+  // 5b. Capture a "before" snapshot so metricDelta assertions can compute
+  //     observed change rather than absolute value. Counters survive
+  //     pod-lifetime, so a fresh-cluster scenario sees baseline ≈ 0; a
+  //     mid-life scenario sees real baselines and deltas are meaningful.
+  const baselineSnapshot = { ts: nowMs(), pods: {} };
+  for (const pod of sfuPods) {
+    const text = fetchMetrics(ns, wcliPod, pod.name);
+    baselineSnapshot.pods[pod.name] = parsePromText(text, scenario.metrics);
+  }
+  sample({ kind: 'metrics.baseline', ...baselineSnapshot });
+
+  // 6. Spawn publishers. Publisher's WHIP URL targets the pod indicated
+  //    by ownerOrdinal — even for shared channels, where the WHIP may
+  //    land on a pod that doesn't own the channel-owner lease (this is
+  //    the room-affinity 307 path under test).
   const liveProcs = [];
   const startedAt = nowMs();
   for (const pub of scenario.publishers) {
-    const pod = podForOrdinal(pub.ownerOrdinal);
+    const targetPod = podForOrdinal(pub.ownerOrdinal);
     const ch = channels[pub.id];
-    const whipUrl = `http://${pod}.sfu:3001/api/channels/${urlEncodeArn(ch.arn)}/whip`;
+    const whipUrl = `http://${targetPod}.sfu:3001/api/channels/${urlEncodeArn(ch.arn)}/whip`;
     const cmd = `wcli publish --url '${whipUrl}' --stream-key '${ch.streamKey}' --file ${SAMPLE_IVF_PATH}`;
     const proc = spawnInPod(ns, wcliPod, cmd, `publisher:${pub.id}`);
     liveProcs.push(proc);
@@ -350,9 +374,10 @@ async function run(opts) {
     sample({ kind: 'channel.deleted', arn, status: code });
   }
 
-  // 12. Evaluate assertions.
+  // 12. Evaluate assertions. baselineSnapshot was captured pre-publishers
+  //     so metricDelta / minMetricTotal can compute observed change.
   const finalSample = samples[samples.length - 1] || { pods: {} };
-  const verdicts = evaluateAssertions(scenario, finalSample, subscriberStats, liveProcs);
+  const verdicts = evaluateAssertions(scenario, finalSample, subscriberStats, liveProcs, baselineSnapshot);
 
   const out = {
     scenario: scenario.name,
@@ -362,6 +387,7 @@ async function run(opts) {
     wcliPod,
     channels,
     sampleCount: samples.length,
+    baselineSnapshot,
     finalSnapshot: finalSample,
     subscriberStats,
     verdicts,
@@ -384,7 +410,46 @@ function parseSubscribeStdout(text) {
   return stats;
 }
 
-function evaluateAssertions(scenario, finalSample, subscriberStats, liveProcs) {
+// Sum the values of a single metric label-set across every pod's snapshot.
+// `metricKey` is the literal label-form prom-client emits, e.g.
+// `sfu_placement_decision_total{outcome="room_affine"}` (note: prom-client
+// also stamps `node_id` as a default label, so we must match against the
+// LABELS object, not literal key string).
+function sumLabeledMetricAcrossPods(snapshot, metricName, requiredLabels) {
+  if (!snapshot || !snapshot.pods) return 0;
+  let total = 0;
+  for (const pod of Object.values(snapshot.pods)) {
+    for (const v of Object.values(pod)) {
+      if (v.metric !== metricName) continue;
+      let match = true;
+      for (const [k, want] of Object.entries(requiredLabels || {})) {
+        if (v.labels[k] !== want) { match = false; break; }
+      }
+      if (match) total += Number(v.value) || 0;
+    }
+  }
+  return total;
+}
+
+// Parse a `metric{label="value",label2="v2"}` selector string. Returns
+// { metric, labels }.
+function parseSelector(sel) {
+  const m = sel.match(/^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{([^}]*)\})?$/);
+  if (!m) return { metric: sel, labels: {} };
+  const labels = {};
+  if (m[3]) {
+    for (const pair of m[3].split(',')) {
+      const eq = pair.indexOf('=');
+      if (eq === -1) continue;
+      const k = pair.slice(0, eq).trim();
+      const v = pair.slice(eq + 1).trim().replace(/^"|"$/g, '');
+      labels[k] = v;
+    }
+  }
+  return { metric: m[1], labels };
+}
+
+function evaluateAssertions(scenario, finalSample, subscriberStats, liveProcs, baselineSnapshot) {
   const a = scenario.assertions || {};
   const verdicts = [];
 
@@ -412,6 +477,72 @@ function evaluateAssertions(scenario, finalSample, subscriberStats, liveProcs) {
       expected: '0',
       offenders,
     });
+  }
+
+  // metricDelta — observed change in a metric label-set across all pods,
+  // between baselineSnapshot (captured pre-publishers) and finalSample.
+  // Use this when you want to know "did this counter INCREASE by at least N
+  // because of what the scenario did," rather than "what's the total."
+  // Shape: { 'sfu_X{outcome="room_affine"}': { minIncrease, maxIncrease } }
+  if (a.metricDelta && baselineSnapshot) {
+    for (const [sel, bounds] of Object.entries(a.metricDelta)) {
+      const { metric, labels } = parseSelector(sel);
+      const before = sumLabeledMetricAcrossPods(baselineSnapshot, metric, labels);
+      const after = sumLabeledMetricAcrossPods(finalSample, metric, labels);
+      const delta = after - before;
+      if (bounds.minIncrease != null) {
+        verdicts.push({
+          name: `metricDelta(${sel}).minIncrease`,
+          pass: delta >= bounds.minIncrease,
+          observed: delta,
+          expected: `>= ${bounds.minIncrease}`,
+        });
+      }
+      if (bounds.maxIncrease != null) {
+        verdicts.push({
+          name: `metricDelta(${sel}).maxIncrease`,
+          pass: delta <= bounds.maxIncrease,
+          observed: delta,
+          expected: `<= ${bounds.maxIncrease}`,
+        });
+      }
+    }
+  }
+
+  // metricFinal — absolute value (sum or max across pods) at the end.
+  // Shape: { 'sfu_X{label="v"}': { minTotal, maxAcrossPods } }
+  if (a.metricFinal) {
+    for (const [sel, bounds] of Object.entries(a.metricFinal)) {
+      const { metric, labels } = parseSelector(sel);
+      if (bounds.minTotal != null) {
+        const total = sumLabeledMetricAcrossPods(finalSample, metric, labels);
+        verdicts.push({
+          name: `metricFinal(${sel}).minTotal`,
+          pass: total >= bounds.minTotal,
+          observed: total,
+          expected: `>= ${bounds.minTotal}`,
+        });
+      }
+      if (bounds.maxAcrossPods != null) {
+        let maxV = 0;
+        for (const pod of Object.values(finalSample.pods || {})) {
+          for (const v of Object.values(pod)) {
+            if (v.metric !== metric) continue;
+            let match = true;
+            for (const [k, want] of Object.entries(labels)) {
+              if (v.labels[k] !== want) { match = false; break; }
+            }
+            if (match) maxV = Math.max(maxV, Number(v.value) || 0);
+          }
+        }
+        verdicts.push({
+          name: `metricFinal(${sel}).maxAcrossPods`,
+          pass: maxV <= bounds.maxAcrossPods,
+          observed: maxV,
+          expected: `<= ${bounds.maxAcrossPods}`,
+        });
+      }
+    }
   }
 
   if (a.minSubscribePacketsPerKind) {

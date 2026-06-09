@@ -216,6 +216,11 @@ class ChannelRouter {
       this._leaseStore = null;
     }
 
+    // Raw redis client — kept aside for the anti-stampede INCR counter
+    // (which RedisLeaseStore doesn't directly expose). Null in tests
+    // that don't pass deps.redisClient.
+    this._redisClient = deps.redisClient || null;
+
     /**
      * arn → { lock, claimedAt, leaseExpiresAt }
      * @type {Map<string, { lock: object, claimedAt: number, leaseExpiresAt: number }>}
@@ -1194,6 +1199,11 @@ class ChannelRouter {
       membership,
       selfNodeId: this.nodeId,
       roomMateCount,
+      // load-aware uses this as a "ghost roommate" so a pod that just
+      // acquired the room lease (but hasn't yet seen any WHIP) resists
+      // being asked to give it up to a slightly-less-loaded peer. The
+      // _roomClaims Map IS the room-affinity ownership registry.
+      ownsRoomLocally: this._roomClaims.has(arn),
       channelMeta: null,
     };
 
@@ -1206,6 +1216,23 @@ class ChannelRouter {
     }
 
     if (result && result.redirect != null && result.redirect !== this.nodeId) {
+      // Anti-stampede gate (ADR-003, audit agent 5). Without this, 100
+      // concurrent WHIPs for new channels all read the same stale peer-
+      // load snapshot and stampede to the perceived least-loaded pod.
+      // Per-target Redis INCR with a 10s window caps in-flight claims
+      // at MAX_INFLIGHT_CLAIMS; when exceeded we abstain and let the
+      // local pod handle the claim itself (which serializes via the
+      // lease race). Best-effort: any Redis error falls through and
+      // allows the redirect, preserving liveness.
+      const stampedeAllowed = await this._checkClaimWindow(result.redirect);
+      if (!stampedeAllowed) {
+        this.logger.warn(
+          { arn, suppressedRedirect: result.redirect, reason: result.reason },
+          'placement: anti-stampede counter saturated — claiming locally'
+        );
+        this._incPlacementMetric('redirected', { reason: 'stampede_suppressed' });
+        return null;
+      }
       this._incPlacementMetric('redirected', { reason: result.reason || 'placement' });
       this.logger.info(
         { arn, redirect: result.redirect, reason: result.reason, trace: result.strategyTrace },
@@ -1214,6 +1241,35 @@ class ChannelRouter {
       return { owned: false, ownerNodeId: null, redirect: result.redirect };
     }
     return null;
+  }
+
+  /**
+   * Anti-stampede check (ADR-003 Phase 2 closeout). Atomically INCR a
+   * per-target counter with a 10s TTL; reject the redirect if the
+   * counter exceeds MAX_INFLIGHT_CLAIMS. Returns true (allow) on Redis
+   * error so liveness is preserved when the counter can't be read.
+   *
+   * @param {string} targetNodeId
+   * @returns {Promise<boolean>} true to allow the redirect
+   */
+  async _checkClaimWindow(targetNodeId) {
+    if (!this._redisClient || !targetNodeId) return true;
+    const MAX_INFLIGHT_CLAIMS = parseInt(process.env.LVS_MAX_INFLIGHT_CLAIMS, 10) || 8;
+    const WINDOW_SEC = 10;
+    const key = `placement-claim-window:${targetNodeId}`;
+    try {
+      const count = await this._redisClient.incr(key);
+      // EXPIRE on every INCR — Redis treats EXPIRE on existing keys as
+      // a sliding-window reset which is what we want for stampede
+      // detection. Use `EX` semantics; node-redis v4 takes seconds.
+      await this._redisClient.expire(key, WINDOW_SEC);
+      return Number(count) <= MAX_INFLIGHT_CLAIMS;
+    } catch (err) {
+      // Fail-open: prefer doing the redirect over blocking the user.
+      this.logger.debug({ targetNodeId, err: err && err.message },
+        'anti-stampede counter check failed — allowing redirect');
+      return true;
+    }
   }
 
   /**
@@ -1229,8 +1285,14 @@ class ChannelRouter {
    * @returns {Promise<void>}
    */
   async _acquireRoomLease(arn) {
-    if (!this._roomLeaseStore) return;
-    if (this._roomClaims.has(arn)) return; // already held
+    if (!this._roomLeaseStore) {
+      this.logger.info({ arn, reason: 'no-room-lease-store' }, 'room-affinity lease skipped');
+      return;
+    }
+    if (this._roomClaims.has(arn)) {
+      this.logger.info({ arn, reason: 'already-held' }, 'room-affinity lease skipped');
+      return;
+    }
     const ownerStr = roomOwnerString(this.nodeId, arn);
     const lock = new LeasedKVLock({
       store: this._roomLeaseStore,
@@ -1243,17 +1305,33 @@ class ChannelRouter {
       const acquired = await lock.start();
       if (acquired) {
         this._roomClaims.set(arn, { lock, claimedAt: Date.now() });
-        this.logger.debug({ arn }, 'room-affinity lease acquired');
+        this._updateRoomAffinityRegistrySize();
+        this.logger.info({ arn, ownerStr }, 'room-affinity lease acquired');
       } else {
         // Another pod owns the room-affinity entry (re-home in flight,
         // or our channel-claim won a stale lease race). Don't keep the
         // half-built lock — drop it cleanly.
+        this.logger.info({ arn, ownerStr }, 'room-affinity lease not acquired (peer owns it)');
         try { await lock.stop(); } catch (_) {}
       }
     } catch (err) {
-      this.logger.warn({ arn, err: err && err.message }, 'room-affinity lease start failed');
+      this.logger.warn({ arn, err: err && err.message, stack: err && err.stack }, 'room-affinity lease start failed');
       try { await lock.stop(); } catch (_) {}
     }
+  }
+
+  /**
+   * Push the local _roomClaims.size to the Prometheus gauge. Called after
+   * any mutation so the SLI dashboard reflects current state without
+   * polling. Best-effort — metrics-import failure is non-fatal.
+   */
+  _updateRoomAffinityRegistrySize() {
+    try {
+      const cm = require('../observability/cluster-metrics');
+      if (typeof cm.setRoomAffinityRegistrySize === 'function') {
+        cm.setRoomAffinityRegistrySize(this._roomClaims.size);
+      }
+    } catch (_) {}
   }
 
   /**
@@ -1270,6 +1348,7 @@ class ChannelRouter {
     const entry = this._roomClaims.get(arn);
     if (!entry) return;
     this._roomClaims.delete(arn);
+    this._updateRoomAffinityRegistrySize();
     this.logger.warn({ arn }, 'room-affinity lease lost — relinquishing affinity ownership');
   }
 
@@ -1284,6 +1363,7 @@ class ChannelRouter {
     const entry = this._roomClaims.get(arn);
     if (!entry) return;
     this._roomClaims.delete(arn);
+    this._updateRoomAffinityRegistrySize();
     if (entry.lock) {
       try { await entry.lock.stop(); }
       catch (err) { this.logger.warn({ arn, err: err.message }, 'room-affinity lease stop failed'); }

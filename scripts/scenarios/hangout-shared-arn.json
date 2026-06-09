@@ -1,0 +1,43 @@
+{
+  "name": "hangout-shared-arn",
+  "description": "Exercises room-affinity placement: ONE channel ARN, FIVE WHIP publishers, each pinned to a different SFU pod via ownerOrdinal. The first WHIP creates the channel and acquires the room-owner lease on its pod. The next four WHIPs hit different pods and MUST be 307-redirected back to the owner via room-affine placement strategy. Asserts the placement metric flips to `room_affine` for at least 4 of the 5 claims.",
+  "namespace": "live-streaming",
+  "sfuLabelSelector": "app=sfu",
+  "wcliPodSelector": "app=wcli",
+  "adminTokenSecret": "admin-token",
+  "durationSec": 30,
+  "sampleIntervalSec": 5,
+  "publishers": [
+    { "id": "pub-A0", "ownerOrdinal": 0 },
+    { "id": "pub-B0", "ownerOrdinal": 1, "sharedChannelWith": "pub-A0" },
+    { "id": "pub-B1", "ownerOrdinal": 1, "sharedChannelWith": "pub-A0" },
+    { "id": "pub-C0", "ownerOrdinal": 2, "sharedChannelWith": "pub-A0" },
+    { "id": "pub-C1", "ownerOrdinal": 2, "sharedChannelWith": "pub-A0" }
+  ],
+  "subscribers": [],
+  "assertions": {
+    "minMembersAlive": 3,
+    "no5xxInDriver": true,
+    "metricDelta": {
+      "sfu_placement_decision_total{outcome=\"room_affine\"}": { "minIncrease": 4 }
+    },
+    "metricFinal": {
+      "sfu_room_affinity_registry_size": { "minTotal": 1 }
+    }
+  },
+  "metrics": [
+    "sfu_placement_decision_total",
+    "sfu_placement_decision_latency_seconds",
+    "sfu_room_affinity_registry_size",
+    "channel_claim_redirected_total",
+    "sfu_pipe_count",
+    "sfu_piped_producers",
+    "sfu_mesh_pipe_open_total"
+  ],
+  "notes": [
+    "Publishers 2-5 share pub-A0's channel ARN via `sharedChannelWith`. The harness still spawns separate wcli publish processes for each — the WHIP URL points to the pod indicated by ownerOrdinal, NOT the owner pod, forcing the cross-pod scenario.",
+    "Expected: room-affine sees pod-0 (where the first WHIP landed) as room-owner; redirects pubs B0/B1/C0/C1 there. Metric delta should be >= 4 for outcome=room_affine.",
+    "Pre-Phase-2 (control): all 5 WHIPs would race the channel-owner lease individually; pubs 2-5 would get a 307 via the existing channel-owner path (reason=placement in legacy metric), not room_affine.",
+    "Subscribers omitted — this scenario is about placement decisions, not media throughput."
+  ]
+}

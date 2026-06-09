@@ -52,3 +52,14 @@ spec:
             # genuine CPU/bandwidth pressure via REDIRECT_MARGIN.
             - name: LVS_AFFINITY_BONUS
               value: "7500"
+            # ADR-003 Phase 3 — WHEP subscribers 307-redirected to the
+            # room-owner pod when the owner has a browser-reachable URL.
+            # Eliminates cross-pod consumer transports for the steady-
+            # state cell-of-one topology.
+            - name: LVS_WHEP_AFFINITY_REDIRECT_ENABLED
+              value: "true"
+            # Anti-stampede max concurrent claims to a single peer per
+            # 10s window. Above this, placement abstains and the local
+            # pod claims (which serializes via the lease race).
+            - name: LVS_MAX_INFLIGHT_CLAIMS
+              value: "8"

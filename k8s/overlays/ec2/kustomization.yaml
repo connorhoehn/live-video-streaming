@@ -30,7 +30,7 @@ resources:
 images:
   - name: live-streaming/sfu
     newName: 123456789012.dkr.ecr.us-east-1.amazonaws.com/lvs-sfu
-    newTag: "phase2-pre"
+    newTag: "phase2c"
 
 patches:
   - path: coturn-loadbalancer-patch.yaml
