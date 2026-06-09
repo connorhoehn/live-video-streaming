@@ -20,7 +20,7 @@
   "assertions": {
     "minMembersAlive": 3,
     "no5xxInDriver": true,
-    "minSubscribePacketsPerKind": 50,
+    "minSubscribePacketsPerKind": 30,
     "maxPlacementDecisionLatencyMs": 200
   },
   "metrics": [

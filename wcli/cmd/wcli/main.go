@@ -156,6 +156,7 @@ func subscribe(args []string) {
 	fs := flag.NewFlagSet("subscribe", flag.ExitOnError)
 	url := fs.String("url", "", "WHEP endpoint URL")
 	dur := fs.Duration("duration", 10*time.Second, "how long to receive")
+	kinds := fs.String("kinds", "video,audio", "comma-separated transceiver kinds to add (video, audio, or both). Use 'video' alone when subscribing to a video-only producer — including an audio transceiver against a producer with no audio source causes the SFU to answer with an empty audio m-line which Pion rejects with `set remote desc: payload type not found`.")
 	fs.Parse(args)
 	if *url == "" {
 		fmt.Fprintln(os.Stderr, "subscribe: --url required")
@@ -169,10 +170,28 @@ func subscribe(args []string) {
 	pc, err := api.NewPeerConnection(webrtc.Configuration{})
 	must(err, "new peer connection")
 
-	_, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
-	must(err, "add video transceiver")
-	_, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
-	must(err, "add audio transceiver")
+	wantVideo, wantAudio := false, false
+	for _, k := range []string{"video", "audio"} {
+		if bytes.Contains([]byte(","+*kinds+","), []byte(","+k+",")) {
+			if k == "video" {
+				wantVideo = true
+			} else {
+				wantAudio = true
+			}
+		}
+	}
+	if !wantVideo && !wantAudio {
+		fmt.Fprintln(os.Stderr, "subscribe: --kinds must include at least one of video,audio")
+		os.Exit(2)
+	}
+	if wantVideo {
+		_, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+		must(err, "add video transceiver")
+	}
+	if wantAudio {
+		_, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+		must(err, "add audio transceiver")
+	}
 
 	var bytesByKind = map[string]*int64{
 		"audio": new(int64),

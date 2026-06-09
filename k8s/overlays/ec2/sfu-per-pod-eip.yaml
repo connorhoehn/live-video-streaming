@@ -78,21 +78,23 @@ spec:
               readOnly: true
       containers:
         - name: sfu
-          env:
-            # Override the base MEDIASOUP_ANNOUNCED_IP (pod IP) with the
-            # per-pod EIP read from the sfu-eip-addrs ConfigMap.
-            - name: MEDIASOUP_ANNOUNCED_IP
-              valueFrom:
-                configMapKeyRef:
-                  name: sfu-eip-addrs
-                  # Key lookup is dynamic at runtime via env substitution in
-                  # the app (see src/sfu/index.ts env parsing) — if your build
-                  # does NOT support ${POD_NAME}-keyed lookup, replace this
-                  # stanza with a small entrypoint wrapper that exports
-                  # MEDIASOUP_ANNOUNCED_IP from /eip-addrs/$POD_NAME.
-                  key: sfu-0
-          # No MEDIASOUP_ANNOUNCED_IP_TCP override here: if TCP fallback is
-          # needed, set it to the same per-pod EIP via a further env entry.
+          # ICE-fix interim: leave MEDIASOUP_ANNOUNCED_IP at the base
+          # value (status.podIP) so in-cluster wcli / pod-to-pod traffic
+          # can reach the SFU directly without depending on VPC hairpin
+          # NAT to the public EIP. External browser ingress would still
+          # require the EIP — that's the dual-announce work tracked
+          # separately. For SFU-only mesh validation against synthetic
+          # in-cluster load this is sufficient.
+          #
+          # The EIP binding from sfu-eips ConfigMap is still allocated
+          # (the bind-eip init container associates it) so external
+          # routing infra (NLB, future ingress) sees a stable IP per
+          # ordinal — only the ICE candidate path uses the pod IP.
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              echo "[entrypoint] $NODE_ID announcing pod-IP $MEDIASOUP_ANNOUNCED_IP (EIP from /eip-addrs/$NODE_ID = $(cat /eip-addrs/$NODE_ID) is bound but not used as ICE candidate)"
+              exec node src/server.js
           volumeMounts:
             - name: sfu-eip-addrs
               mountPath: /eip-addrs

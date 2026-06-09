@@ -187,9 +187,11 @@ function ensureSampleIvf(ns, wcliPod) {
   const check = `test -f ${SAMPLE_IVF_PATH} && echo present || echo missing`;
   const status = execInPod(ns, wcliPod, check).trim();
   if (status === 'present') return SAMPLE_IVF_PATH;
-  // Generate ~10s of VP8 at 320x240@15fps — small enough to loop cheaply,
-  // long enough that startup races don't matter.
-  const gen = `ffmpeg -hide_banner -loglevel error -f lavfi -i 'testsrc=size=320x240:rate=15:duration=10' -c:v libvpx -b:v 200k -f ivf ${SAMPLE_IVF_PATH}`;
+  // Generate 60s of VP8 at 320x240@15fps. Long enough that even multi-
+  // minute scenarios with subscriber-startup ramp still see continuous
+  // RTP — wcli publish is single-pass over the IVF, so we'd rather pad
+  // than re-encode every run. 60s × 200kbps ≈ 1.5MB on tmpfs.
+  const gen = `ffmpeg -hide_banner -loglevel error -f lavfi -i 'testsrc=size=320x240:rate=15:duration=60' -c:v libvpx -b:v 200k -f ivf ${SAMPLE_IVF_PATH}`;
   execInPod(ns, wcliPod, gen);
   return SAMPLE_IVF_PATH;
 }
@@ -275,7 +277,10 @@ async function run(opts) {
     const ch = channels[sub.subscribesTo];
     if (!ch) throw new Error(`subscriber ${sub.id} references unknown publisher ${sub.subscribesTo}`);
     const whepUrl = `http://${pod}.sfu:3001/api/channels/${urlEncodeArn(ch.arn)}/whep`;
-    const cmd = `wcli subscribe --url '${whepUrl}' --duration ${scenario.durationSec}s`;
+    // --kinds video: wcli publish is video-only, so an audio transceiver
+    // in the offer would make the SFU answer with an empty audio m-line
+    // (Pion rejects it as `payload type not found`).
+    const cmd = `wcli subscribe --url '${whepUrl}' --duration ${scenario.durationSec}s --kinds video`;
     const proc = spawnInPod(ns, wcliPod, cmd, `subscriber:${sub.id}`);
     liveProcs.push(proc);
   }
@@ -410,9 +415,15 @@ function evaluateAssertions(scenario, finalSample, subscriberStats, liveProcs) {
   }
 
   if (a.minSubscribePacketsPerKind) {
+    // Only count kinds the producer actually had — wcli stamps a row per
+    // requested transceiver (audio,video) even when one has 0 packets
+    // because the producer didn't publish that kind. Min over only the
+    // non-zero kinds is the "did any media at all flow" gate; if the
+    // subscriber wanted N kinds and zero flowed, that's still caught by
+    // the empty-counts branch.
     const below = Object.entries(subscriberStats).filter(([, kinds]) => {
-      const counts = Object.values(kinds).map((k) => k.packets);
-      return counts.length === 0 || Math.min(...counts) < a.minSubscribePacketsPerKind;
+      const liveCounts = Object.values(kinds).map((k) => k.packets).filter((n) => n > 0);
+      return liveCounts.length === 0 || Math.min(...liveCounts) < a.minSubscribePacketsPerKind;
     });
     verdicts.push({
       name: 'minSubscribePacketsPerKind',
