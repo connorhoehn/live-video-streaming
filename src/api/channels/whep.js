@@ -426,7 +426,16 @@ module.exports = (deps) => {
       return res.status(415).type('text/plain').send('expected application/sdp body');
     }
 
-    const { parsed, dtlsParameters } = parseOffer(sdp);
+    // Wave 6 fuzzing finding: WHIP path now returns 400 on parser throw;
+    // WHEP must do the same so adversarial WHEP bodies don't hit the
+    // generic 500 handler either.
+    let parsed, dtlsParameters;
+    try {
+      ({ parsed, dtlsParameters } = parseOffer(sdp));
+    } catch (err) {
+      req.log.warn({ err: err && err.message }, 'WHEP parseOffer rejected — 400');
+      return res.status(400).type('text/plain').send('malformed SDP offer');
+    }
 
     // The WHEP requester's OWN participant identity (used to track the
     // consumer transport in the room). This is distinct from the OPTIONAL

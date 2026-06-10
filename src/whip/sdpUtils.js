@@ -127,16 +127,38 @@ function buildRtpParameters(media, mid) {
     if (!ssrcMap.has(s.id)) ssrcMap.set(s.id, {});
     if (s.attribute === 'cname') ssrcMap.get(s.id).cname = s.value;
   }
+  // Validate an SSRC fits the RFC-3550 32-bit unsigned range. Adversarial
+  // SDPs can carry numeric overflow into bigint territory which silently
+  // corrupts downstream rtpParameters (Wave 6 fuzz finding `bad-ssrc-410`).
+  const _isValidSsrc = (n) =>
+    Number.isFinite(n) && Number.isInteger(n) && n >= 0 && n <= 0xFFFFFFFF;
+
   let primarySsrc = null;
   let rtxSsrc = null;
   for (const g of media.ssrcGroups || []) {
-    if (g.semantics === 'FID') {
-      const [a, b] = g.ssrcs.split(' ').map(Number);
-      primarySsrc = a; rtxSsrc = b; break;
-    }
+    if (g.semantics !== 'FID') continue;
+    // Defensive parse — Wave 6 fuzz finding `crash-98/202/...` showed
+    // adversarial offers produce non-string `g.ssrcs` (number, undefined,
+    // array). String.split throws uncaught on those and crashes the
+    // WHIP handler. Skip the FID group gracefully when malformed.
+    if (typeof g.ssrcs !== 'string') continue;
+    const parts = g.ssrcs.split(/\s+/).map(Number);
+    const [a, b] = parts;
+    if (!_isValidSsrc(a) || !_isValidSsrc(b)) continue;
+    primarySsrc = a; rtxSsrc = b; break;
   }
   if (!primarySsrc) {
-    primarySsrc = [...ssrcMap.keys()][0];
+    for (const k of ssrcMap.keys()) {
+      if (_isValidSsrc(k)) { primarySsrc = k; break; }
+    }
+  }
+  // Wave 6 fuzz finding `bad-ssrc-*`: adversarial offers can carry SSRCs
+  // outside the RFC-3550 uint32 range (e.g. `99999999999999999`) which
+  // silently corrupt downstream rtpParameters. Reject explicitly on
+  // invalid-non-null; allow null through (legacy offers + tests that
+  // have no SSRC at all still work — mediasoup tolerates that case).
+  if (primarySsrc != null && !_isValidSsrc(primarySsrc)) {
+    throw new Error(`invalid ssrc (out of uint32 range): ${primarySsrc}`);
   }
   const cname = (ssrcMap.get(primarySsrc) || {}).cname || `cname-${primarySsrc}`;
 

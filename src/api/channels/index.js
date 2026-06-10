@@ -299,7 +299,19 @@ function makeWhipHandler(deps) {
       } else if (deps.channelOwnership) {
         deps.channelOwnership.claim(arn).catch(() => {});
       }
-      const { parsed, dtlsParameters, mediaPlans } = parseOffer(sdp);
+      // Wave 6 fuzzing finding: adversarial SDPs throw from parseOffer.
+      // Wrap explicitly so the WHIP responds 400 (client error: malformed
+      // body) instead of letting it bubble to the generic 500 handler.
+      // Parser-throw is the contract for unparseable input; 400 is the
+      // correct response code.
+      let parsed, dtlsParameters, mediaPlans;
+      try {
+        ({ parsed, dtlsParameters, mediaPlans } = parseOffer(sdp));
+      } catch (err) {
+        req.log.warn({ err: err && err.message }, 'WHIP parseOffer rejected — 400');
+        metrics.observeWhip('fail', (Date.now() - whipStart) / 1000);
+        return res.status(400).type('text/plain').send('malformed SDP offer');
+      }
       // Wave 5: accept `?memberId=` as an alias for `?participantId=`.
       // Either resolves to the same identity in roomManager; new clients
       // pass memberId, legacy clients pass participantId. The two never
