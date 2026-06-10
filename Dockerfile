@@ -67,12 +67,23 @@ COPY package*.json ./
 # arm64 host). Upgrading to npm 11 fixes the prepare-step crash. Safe upgrade
 # — only the install tool changes; the resolved package set is identical.
 RUN npm install -g npm@11
+# npm normalizes `github:` deps to `git+ssh://git@github.com/...` in the
+# lockfile. The dcore + event-catalog deps are private repos so the
+# buildkit pod needs HTTPS + a PAT. Rewrite SSH→HTTPS at the git layer
+# and use a build-time secret with a GitHub PAT (pass via
+# --secret id=gh-token,env=GH_TOKEN). Local devs still get SSH because
+# their git config wins there.
+RUN git config --global --add url."https://github.com/".insteadOf "ssh://git@github.com/" \
+ && git config --global --add url."https://github.com/".insteadOf "git@github.com:"
 # Scripts run intentionally:
 #  - mediasoup's postinstall builds the native worker (needs python3+g+make,
 #    installed above).
 #  - distributed-core's `prepare` is guarded by `test -f dist/index.js` and
 #    short-circuits because the tag commits a built dist/, so no tsc needed.
-RUN --mount=type=ssh npm ci --omit=dev --no-audit --no-fund
+RUN --mount=type=secret,id=gh-token \
+    git config --global credential.helper '!f() { echo "username=x-access-token"; echo "password=$(cat /run/secrets/gh-token)"; }; f' \
+ && npm ci --omit=dev --no-audit --no-fund \
+ && git config --global --unset credential.helper
 
 COPY config.json ./
 COPY src ./src
