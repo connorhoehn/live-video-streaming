@@ -386,17 +386,29 @@ class RoomMembership {
       // Lazy GC: a tombstone EXPIREd means the pod missed two consecutive
       // refresh windows (TTL is ttlSec*2, refresh cadence is ttlSec).
       // Drop the SET membership so the next caller doesn't see the ghost.
-      for (const pod of members) {
-        let exists = 0;
-        try {
-          exists = await client.exists(this._tombKey(arn, pod));
-        } catch (err) {
-          // Treat probe failure as "still alive" — better to over-fan than
-          // to silently strand a pod due to a per-key Redis error.
-          this.log.warn({ err: err && err.message, arn, pod }, 'tombstone probe failed; assuming alive');
-          alive.add(pod);
-          continue;
-        }
+      //
+      // Pipelined EXISTS — 1 round-trip instead of N sequential. At
+      // P=1000 pods this turns a per-producer-event 1s blocker into
+      // single-digit ms.
+      let existsResults;
+      try {
+        const pipe = client.multi();
+        for (const pod of members) pipe.exists(this._tombKey(arn, pod));
+        existsResults = await pipe.exec();
+      } catch (err) {
+        // Pipeline-level failure (connection drop, etc). Treat all as
+        // alive — better to over-fan than to strand pods on a Redis blip.
+        this.log.warn({ err: err && err.message, arn, count: members.length },
+          'tombstone pipeline EXISTS failed; assuming all alive');
+        for (const pod of members) alive.add(pod);
+        return alive;
+      }
+      for (let i = 0; i < members.length; i++) {
+        const pod = members[i];
+        // node-redis v4 multi().exec() returns the raw reply array;
+        // EXISTS returns 0/1 (number) per entry.
+        const reply = existsResults[i];
+        const exists = typeof reply === 'number' ? reply : Number(reply) || 0;
         if (exists) alive.add(pod);
         else stale.push(pod);
       }

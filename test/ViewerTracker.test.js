@@ -49,6 +49,43 @@ class MockRedis {
     return Array.from(this.store.keys()).filter(key => regex.test(key));
   }
 
+  // node-redis v4 scanIterator (yielded by getAllViewerCounts).
+  scanIterator({ MATCH } = {}) {
+    const store = this.store;
+    const regex = MATCH
+      ? new RegExp('^' + MATCH.replace('*', '.*') + '$')
+      : /.*/;
+    const keys = Array.from(store.keys()).filter(k => regex.test(k));
+    return (async function* () { for (const k of keys) yield k; })();
+  }
+
+  async mGet(keys) {
+    return keys.map(k => this.store.get(k) || null);
+  }
+
+  multi() {
+    const ops = [];
+    const self = this;
+    const builder = {
+      expire(key, ttl) {
+        ops.push(async () => {
+          if (self.store.has(key)) {
+            self.expirations.set(key, Date.now() + ttl * 1000);
+            return 1;
+          }
+          return 0;
+        });
+        return builder;
+      },
+      async exec() {
+        const out = [];
+        for (const fn of ops) out.push(await fn());
+        return out;
+      }
+    };
+    return builder;
+  }
+
   // Test helper: simulate TTL expiry
   simulateExpiry(key) {
     this.store.delete(key);

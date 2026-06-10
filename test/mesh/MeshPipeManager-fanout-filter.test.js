@@ -175,6 +175,103 @@ function makeFakeProducer(id) {
   return { id, kind: 'video' };
 }
 
+// ─── 0. Parallel fan-out via Promise.allSettled ────────────────────────────
+
+describe('parallel fan-out', () => {
+  it('issues mesh.pipe.produce to all peers concurrently (wall-clock ~= slowest, not sum)', async () => {
+    // Inject a per-peer artificial delay into the peerMessaging mock and
+    // assert that fanOutProducer's total wall-clock is bounded by the
+    // SLOWEST peer's delay, not the SUM. Sequential code would have been
+    // 10 × 50ms = 500ms; parallel code should be ~50ms.
+    const members = [{ id: 'sfu-self' }];
+    const peers = [];
+    for (let i = 1; i <= 10; i++) {
+      const id = `pod-${i}`;
+      peers.push({ id });
+      members.push({ id });
+    }
+    const PER_PEER_DELAY_MS = 50;
+    const peerMessaging = {
+      _calls: { requestPeer: [], sendToPeer: [] },
+      requestPeer: async (peerId, topic, payload) => {
+        peerMessaging._calls.requestPeer.push({ peerId, topic, payload });
+        await new Promise((r) => setTimeout(r, PER_PEER_DELAY_MS));
+        if (topic === 'mesh.pipe.handshake') return { ip: '10.0.0.2', port: 41000 };
+        if (topic === 'mesh.pipe.produce') return { id: `piped-${payload.originalProducerId}-${peerId}` };
+        return null;
+      },
+      sendToPeer: async () => {},
+    };
+    const { mgr } = buildManager({ members, peerMessaging });
+    for (const p of peers) seedPipe(mgr, p.id, `t-${p.id}`);
+
+    const started = Date.now();
+    await mgr.fanOutProducer({
+      producer: makeFakeProducer('prod-par'),
+      roomId: 'arn:parallel',
+      participantId: 'alice',
+    });
+    const elapsed = Date.now() - started;
+
+    const produceCount = peerMessaging._calls.requestPeer
+      .filter((c) => c.topic === 'mesh.pipe.produce').length;
+    assert.strictEqual(produceCount, peers.length, 'all 10 peers received produce RPC');
+    assert.ok(
+      elapsed < PER_PEER_DELAY_MS * 3,
+      `fan-out wall-clock ${elapsed}ms must be parallel (< 3x delay), not sequential ~${PER_PEER_DELAY_MS * peers.length}ms`
+    );
+  });
+
+  it('single-peer failure does not block fan-out to other peers', async () => {
+    const members = [
+      { id: 'sfu-self' },
+      { id: 'pod-1' },
+      { id: 'pod-2' }, // pod-2 will throw
+      { id: 'pod-3' },
+      { id: 'pod-4' },
+      { id: 'pod-5' },
+    ];
+    const peerMessaging = {
+      _calls: { requestPeer: [], sendToPeer: [] },
+      requestPeer: async (peerId, topic, payload) => {
+        peerMessaging._calls.requestPeer.push({ peerId, topic, payload });
+        if (peerId === 'pod-2' && topic === 'mesh.pipe.produce') {
+          throw new Error('synthetic per-peer failure');
+        }
+        if (topic === 'mesh.pipe.handshake') return { ip: '10.0.0.2', port: 41000 };
+        if (topic === 'mesh.pipe.produce') return { id: `piped-${payload.originalProducerId}-${peerId}` };
+        return null;
+      },
+      sendToPeer: async () => {},
+    };
+    const { mgr } = buildManager({ members, peerMessaging });
+    for (const id of ['pod-1', 'pod-2', 'pod-3', 'pod-4', 'pod-5']) {
+      seedPipe(mgr, id, `t-${id}`);
+    }
+
+    await mgr.fanOutProducer({
+      producer: makeFakeProducer('prod-isolated-failure'),
+      roomId: 'arn:isolation',
+      participantId: 'alice',
+    });
+
+    const successfulProducePeers = peerMessaging._calls.requestPeer
+      .filter((c) => c.topic === 'mesh.pipe.produce')
+      .map((c) => c.peerId)
+      .sort();
+    // Pod-2 produce was attempted but threw — the OTHER 4 must still have
+    // received their produce RPC. (Pod-2 also appears in the call list
+    // because we recorded the attempt before throwing.)
+    assert.ok(
+      successfulProducePeers.includes('pod-1') &&
+      successfulProducePeers.includes('pod-3') &&
+      successfulProducePeers.includes('pod-4') &&
+      successfulProducePeers.includes('pod-5'),
+      `pods 1/3/4/5 must each receive produce RPC despite pod-2 failure; got ${JSON.stringify(successfulProducePeers)}`
+    );
+  });
+});
+
 // ─── 1. Viewer-filtered fan-out ─────────────────────────────────────────────
 
 describe('viewer-filtered fan-out', () => {

@@ -526,97 +526,117 @@ class MeshPipeManager extends EventEmitter {
       _metricsIncOpen('no_filter');
     }
 
-    for (const remote of nodes) {
-      let pipe = this.pipes.get(remote.id);
-      if (!pipe && this.nodeId < remote.id) {
-        try {
-          await this.ensurePipe(remote);
-          pipe = this.pipes.get(remote.id);
-        } catch (err) {
-          log.warn({ remoteId: remote.id, err: err.message }, 'inline ensurePipe failed');
-        }
-      }
-      if (!pipe) {
-        log.warn({ arn: roomId, remoteId: remote.id, producerId: producer.id }, 'no pipe yet, skipping fan-out');
-        continue;
-      }
-      const fanOutStart = Date.now();
+    // Per-peer fan-out runs in parallel via Promise.allSettled — at N=1000
+    // pods the prior sequential `for...await` was ~5.5s per producer event
+    // (every WHIP publisher blocking ~5s before viewers saw the producer).
+    // Each peer's fan-out is independent (per-peer pipe state, per-peer
+    // failures counter, per-peer _pipeActivity slot); the receive side's
+    // _inflightProduces map already dedupes concurrent delivery.
+    await Promise.allSettled(
+      nodes.map(remote => this._fanOutToOne({ remote, producer, roomId, participantId }))
+    );
+  }
+
+  /**
+   * Per-peer half of fanOutProducer. Extracted so the outer loop can
+   * Promise.allSettled all peers in parallel. Catches its own errors —
+   * never throws to the caller (otherwise one bad peer would propagate up
+   * through allSettled-promise unwrapping and risk masking other peers'
+   * failure logs).
+   *
+   * @param {object} args
+   * @param {{id: string}} args.remote
+   * @param {object} args.producer
+   * @param {string} args.roomId
+   * @param {string} args.participantId
+   */
+  async _fanOutToOne({ remote, producer, roomId, participantId }) {
+    let pipe = this.pipes.get(remote.id);
+    if (!pipe && this.nodeId < remote.id) {
       try {
-        const info = this.transportManager.getPipeTransport(pipe.localTransportId);
-        if (!info) {
-          log.error({ arn: roomId, transportId: pipe.localTransportId }, 'local pipe transport missing');
-          this.evictPipe(remote.id, 'local transport missing');
-          continue;
-        }
-        const pipeConsumer = await info.transport.consume({ producerId: producer.id });
-
-        const result = await this._sendProduceRpc(remote, {
-          sourceNodeId: this.nodeId,
-          originalProducerId: producer.id,
-          id: pipeConsumer.id,
-          kind: pipeConsumer.kind,
-          rtpParameters: pipeConsumer.rtpParameters,
-          paused: pipeConsumer.producerPaused,
-          roomId,
-          participantId,
-        });
-
-        pipe.failures = 0;
-        // CHANGE 2 — outbound keep-alive. Every successful produce-RPC
-        // send is a vote that this pipe is healthy and in-use, so the
-        // idle sweep doesn't harvest it on the next tick.
-        this._pipeActivity.set(remote.id, Date.now());
-        // hub#1236 — sourceNodeId + targetNodeId + durationMs on the
-        // success line so on-call can compute per-hop pipe latency from
-        // log queries without correlating two events.
-        log.info({
-          arn: roomId,
-          producerId: producer.id,
-          sourceNodeId: this.nodeId,
-          targetNodeId: remote.id,
-          remoteId: remote.id,
-          remoteProducerId: result.id,
-          durationMs: Date.now() - fanOutStart
-        }, 'fanned out producer');
+        await this.ensurePipe(remote);
+        pipe = this.pipes.get(remote.id);
       } catch (err) {
-        pipe.failures = (pipe.failures || 0) + 1;
-        log.error({ arn: roomId, remoteId: remote.id, failures: pipe.failures, maxFailures: MAX_PIPE_FAILURES, err: err.message }, 'fan-out failed');
-        // "No pipe from <self>" means peer evicted their side; our pipe is
-        // half-broken — evict + re-handshake immediately, retry once inline.
-        const peerEvicted = /No pipe from /.test(err.message);
-        if (peerEvicted || pipe.failures >= MAX_PIPE_FAILURES) {
-          // Critical: when we know we're about to re-handshake, suppress the
-          // reset broadcast. Reset + fresh-handshake POSTs would race at the
-          // peer; if reset arrives AFTER the peer's handshake handler ran,
-          // the peer evicts the freshly-built pipe and we end up with sfu-0
-          // thinking the pipe exists but sfu-1 having no record.
-          // See: scripts/validate-cross-pod-watch.sh failure mode prior to this fix.
-          const willRehandshake = peerEvicted && this.nodeId < remote.id;
-          this.evictPipe(
-            remote.id,
-            peerEvicted ? 'peer reports no pipe' : `${pipe.failures} consecutive failures`,
-            { sendReset: !willRehandshake }
-          );
-          if (willRehandshake) {
-            try {
-              await this.ensurePipe(remote);
-              const fresh = this.pipes.get(remote.id);
-              if (fresh) {
-                const info2 = this.transportManager.getPipeTransport(fresh.localTransportId);
-                const pipeConsumer = await info2.transport.consume({ producerId: producer.id });
-                const retryResult = await this._sendProduceRpc(remote, {
-                  sourceNodeId: this.nodeId, originalProducerId: producer.id,
-                  id: pipeConsumer.id, kind: pipeConsumer.kind,
-                  rtpParameters: pipeConsumer.rtpParameters,
-                  paused: pipeConsumer.producerPaused, roomId, participantId,
-                });
-                fresh.failures = 0;
-                this._pipeActivity.set(remote.id, Date.now());
-                log.info({ arn: roomId, remoteId: remote.id, producerId: producer.id, remoteProducerId: retryResult.id }, 'recovered fan-out after re-handshake');
-              }
-            } catch (e) {
-              log.error({ arn: roomId, remoteId: remote.id, producerId: producer.id, err: e.message }, 'inline recovery failed — peer will not see this producer');
+        log.warn({ remoteId: remote.id, err: err.message }, 'inline ensurePipe failed');
+      }
+    }
+    if (!pipe) {
+      log.warn({ arn: roomId, remoteId: remote.id, producerId: producer.id }, 'no pipe yet, skipping fan-out');
+      return;
+    }
+    const fanOutStart = Date.now();
+    try {
+      const info = this.transportManager.getPipeTransport(pipe.localTransportId);
+      if (!info) {
+        log.error({ arn: roomId, transportId: pipe.localTransportId }, 'local pipe transport missing');
+        this.evictPipe(remote.id, 'local transport missing');
+        return;
+      }
+      const pipeConsumer = await info.transport.consume({ producerId: producer.id });
+
+      const result = await this._sendProduceRpc(remote, {
+        sourceNodeId: this.nodeId,
+        originalProducerId: producer.id,
+        id: pipeConsumer.id,
+        kind: pipeConsumer.kind,
+        rtpParameters: pipeConsumer.rtpParameters,
+        paused: pipeConsumer.producerPaused,
+        roomId,
+        participantId,
+      });
+
+      pipe.failures = 0;
+      // Outbound keep-alive. Every successful produce-RPC send is a vote
+      // that this pipe is healthy and in-use, so the idle sweep doesn't
+      // harvest it on the next tick.
+      this._pipeActivity.set(remote.id, Date.now());
+      log.info({
+        arn: roomId,
+        producerId: producer.id,
+        sourceNodeId: this.nodeId,
+        targetNodeId: remote.id,
+        remoteId: remote.id,
+        remoteProducerId: result.id,
+        durationMs: Date.now() - fanOutStart
+      }, 'fanned out producer');
+    } catch (err) {
+      pipe.failures = (pipe.failures || 0) + 1;
+      log.error({ arn: roomId, remoteId: remote.id, failures: pipe.failures, maxFailures: MAX_PIPE_FAILURES, err: err.message }, 'fan-out failed');
+      // "No pipe from <self>" means peer evicted their side; our pipe is
+      // half-broken — evict + re-handshake immediately, retry once inline.
+      const peerEvicted = /No pipe from /.test(err.message);
+      if (peerEvicted || pipe.failures >= MAX_PIPE_FAILURES) {
+        // Critical: when we know we're about to re-handshake, suppress the
+        // reset broadcast. Reset + fresh-handshake POSTs would race at the
+        // peer; if reset arrives AFTER the peer's handshake handler ran,
+        // the peer evicts the freshly-built pipe and we end up with sfu-0
+        // thinking the pipe exists but sfu-1 having no record.
+        // See: scripts/validate-cross-pod-watch.sh failure mode prior to this fix.
+        const willRehandshake = peerEvicted && this.nodeId < remote.id;
+        this.evictPipe(
+          remote.id,
+          peerEvicted ? 'peer reports no pipe' : `${pipe.failures} consecutive failures`,
+          { sendReset: !willRehandshake }
+        );
+        if (willRehandshake) {
+          try {
+            await this.ensurePipe(remote);
+            const fresh = this.pipes.get(remote.id);
+            if (fresh) {
+              const info2 = this.transportManager.getPipeTransport(fresh.localTransportId);
+              const pipeConsumer = await info2.transport.consume({ producerId: producer.id });
+              const retryResult = await this._sendProduceRpc(remote, {
+                sourceNodeId: this.nodeId, originalProducerId: producer.id,
+                id: pipeConsumer.id, kind: pipeConsumer.kind,
+                rtpParameters: pipeConsumer.rtpParameters,
+                paused: pipeConsumer.producerPaused, roomId, participantId,
+              });
+              fresh.failures = 0;
+              this._pipeActivity.set(remote.id, Date.now());
+              log.info({ arn: roomId, remoteId: remote.id, producerId: producer.id, remoteProducerId: retryResult.id }, 'recovered fan-out after re-handshake');
             }
+          } catch (e) {
+            log.error({ arn: roomId, remoteId: remote.id, producerId: producer.id, err: e.message }, 'inline recovery failed — peer will not see this producer');
           }
         }
       }

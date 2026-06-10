@@ -69,6 +69,73 @@ function mockRedis({ connected = true, initialData = {}, failOperations = false 
         return k === pattern;
       });
     },
+    // node-redis v4 scanIterator surface used by getAllViewerCounts.
+    scanIterator({ MATCH, COUNT } = {}) {
+      if (failOperations) {
+        return (async function* () { throw new Error('Redis unavailable'); })();
+      }
+      const matches = Object.keys(data).filter(k => {
+        if (!MATCH || MATCH === '*') return true;
+        if (MATCH.endsWith('*')) return k.startsWith(MATCH.slice(0, -1));
+        return k === MATCH;
+      });
+      return (async function* () { for (const k of matches) yield k; })();
+    },
+    // MGET — returns array of values aligned with input keys, null for missing.
+    async mGet(keys) {
+      if (failOperations) throw new Error('Redis unavailable');
+      return keys.map(k => (k in data ? data[k] : null));
+    },
+    // multi() / exec() — minimal pipeline shim that just sequences the
+    // underlying ops. EXPIRE returns 1 if key exists, else 0 (matches the
+    // expire() above). Enough for refreshTTLs to round-trip.
+    multi() {
+      const ops = [];
+      const ctx = this;
+      const builder = {
+        expire(key, ttl) {
+          ops.push(async () => {
+            if (failOperations) throw new Error('Redis unavailable');
+            if (data[key]) { ttls[key] = ttl; return 1; }
+            return 0;
+          });
+          return builder;
+        },
+        exists(key) {
+          ops.push(async () => {
+            if (failOperations) throw new Error('Redis unavailable');
+            return data[key] ? 1 : 0;
+          });
+          return builder;
+        },
+        sRem(key, members) {
+          ops.push(async () => {
+            if (failOperations) throw new Error('Redis unavailable');
+            const set = data[key];
+            if (!set || !(set instanceof Set)) return 0;
+            const list = Array.isArray(members) ? members : [members];
+            let removed = 0;
+            for (const m of list) if (set.delete(m)) removed++;
+            return removed;
+          });
+          return builder;
+        },
+        del(key) {
+          ops.push(async () => {
+            if (failOperations) throw new Error('Redis unavailable');
+            if (data[key]) { delete data[key]; delete ttls[key]; return 1; }
+            return 0;
+          });
+          return builder;
+        },
+        async exec() {
+          const out = [];
+          for (const fn of ops) out.push(await fn());
+          return out;
+        }
+      };
+      return builder;
+    },
     // Test helper to simulate TTL expiration
     _expireKey(key) {
       delete data[key];

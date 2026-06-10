@@ -6,6 +6,32 @@ const crypto = require('crypto');
 
 const sdpTransform = require('sdp-transform');
 
+// Hoisted to module scope (Wave 6 hot-path alloc audit): these were
+// previously allocated per m-line per WHIP/WHEP call (~200-300K Set/Array
+// allocs/sec at 100K req/sec). Module-scoped constants are interned once
+// at boot — net zero allocs on the hot path.
+//
+// mediasoup only accepts a known allowlist of RTP header extension URIs
+// (mediasoup/worker/include/RTC/RtpDictionaries.hpp). Chrome/Pion offer
+// extras like video-content-type, video-timing, color-space that
+// mediasoup rejects with "invalid RtpHeaderExtensionUri".
+const SUPPORTED_HDR_EXTS = new Set([
+  'urn:ietf:params:rtp-hdrext:sdes:mid',
+  'urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id',
+  'urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id',
+  'http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time',
+  'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01',
+  'http://www.ietf.org/id/draft-ietf-avtext-framemarking-07',
+  'urn:ietf:params:rtp-hdrext:framemarking',
+  'urn:3gpp:video-orientation',
+  'urn:ietf:params:rtp-hdrext:toffset',
+  'http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time',
+  'urn:ietf:params:rtp-hdrext:ssrc-audio-level'
+]);
+
+// DTLS fingerprint algorithm preference order — strongest first.
+const FP_PRIORITY = Object.freeze(['sha-512', 'sha-384', 'sha-256', 'sha-224', 'sha-1']);
+
 function pickFingerprint(parsed) {
   if (parsed.fingerprint) return parsed.fingerprint;
   for (const m of parsed.media || []) {
@@ -116,23 +142,8 @@ function buildRtpParameters(media, mid) {
   const encoding = { ssrc: primarySsrc };
   if (rtxSsrc) encoding.rtx = { ssrc: rtxSsrc };
 
-  // Header extensions — mediasoup only accepts a known allowlist; Chrome/Pion
-  // offer extras like video-content-type, video-timing, color-space that
-  // mediasoup rejects with "invalid RtpHeaderExtensionUri". Filter to the set
-  // mediasoup recognizes (mediasoup/worker/include/RTC/RtpDictionaries.hpp).
-  const SUPPORTED_HDR_EXTS = new Set([
-    'urn:ietf:params:rtp-hdrext:sdes:mid',
-    'urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id',
-    'urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id',
-    'http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time',
-    'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01',
-    'http://www.ietf.org/id/draft-ietf-avtext-framemarking-07',
-    'urn:ietf:params:rtp-hdrext:framemarking',
-    'urn:3gpp:video-orientation',
-    'urn:ietf:params:rtp-hdrext:toffset',
-    'http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time',
-    'urn:ietf:params:rtp-hdrext:ssrc-audio-level'
-  ]);
+  // Header extensions — filter offered extensions to the mediasoup-supported
+  // set. SUPPORTED_HDR_EXTS is module-hoisted; see top of file.
   const headerExtensions = (media.ext || [])
     .filter(e => SUPPORTED_HDR_EXTS.has(e.uri))
     .map(e => ({ uri: e.uri, id: e.value, encrypt: false, parameters: {} }));
@@ -236,8 +247,7 @@ function buildAnswer({ transport, producers, parsedOffer }) {
         icePwd: iceParameters.password,
         fingerprint: (() => {
           const fps = dtlsParameters.fingerprints || [];
-          const priority = ['sha-512', 'sha-384', 'sha-256', 'sha-224', 'sha-1'];
-          const chosen = priority.map(p => fps.find(f => f.algorithm === p)).find(Boolean) || fps[0];
+          const chosen = FP_PRIORITY.map(p => fps.find(f => f.algorithm === p)).find(Boolean) || fps[0];
           return { type: chosen.algorithm, hash: chosen.value };
         })(),
         setup: dtlsParameters.role === 'client' ? 'active' : 'passive',

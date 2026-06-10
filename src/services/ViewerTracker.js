@@ -109,47 +109,83 @@ class ViewerTracker {
   }
 
   /**
-   * Get viewer counts for all channels
+   * Get viewer counts for all channels.
+   *
+   * Uses SCAN + pipelined MGET instead of KEYS + N serial GETs. KEYS is
+   * O(total keyspace) and blocks Redis — at scale it becomes a sustained
+   * pod-killer. SCAN paginates with COUNT=1000 and pipelines the value
+   * lookups per page (1 RTT per page instead of N).
+   *
    * @returns {Promise<Map<string, number>>} Map of arn -> count
    */
   async getAllViewerCounts() {
+    const counts = new Map();
     try {
-      const keys = await this.redis.keys('viewers:*');
-      const counts = new Map();
-
-      for (const key of keys) {
-        const arn = key.replace('viewers:', '');
-        const count = await this.redis.get(key);
-        counts.set(arn, parseInt(count, 10) || 0);
+      // node-redis v4: scanIterator yields keys lazily.
+      const iter = this.redis.scanIterator({ MATCH: 'viewers:*', COUNT: 1000 });
+      let batch = [];
+      const flush = async () => {
+        if (!batch.length) return;
+        // node-redis MGET takes a list of keys, returns array of values.
+        const values = await this.redis.mGet(batch);
+        for (let i = 0; i < batch.length; i++) {
+          const arn = batch[i].replace('viewers:', '');
+          counts.set(arn, parseInt(values[i], 10) || 0);
+        }
+        batch = [];
+      };
+      for await (const key of iter) {
+        batch.push(key);
+        if (batch.length >= 1000) await flush();
       }
-
-      return counts;
+      await flush();
     } catch (err) {
       log.error({ err: err.message }, 'failed to get all viewer counts');
-      return new Map();
     }
+    return counts;
   }
 
   /**
-   * Refresh TTL for active viewers (called periodically)
+   * Refresh TTL for active viewers (called periodically).
+   *
+   * Pipelines all EXPIREs in a single multi() round-trip. Drops the
+   * per-viewer GET — TTLs are advisory; if a viewer has already expired
+   * in Redis the blind EXPIRE is a no-op (returns 0). At 100K viewers ×
+   * 10K arns the prior code did 1M serial round-trips every 60s; this
+   * collapses to ~1 RTT regardless of viewer count.
+   *
+   * NOTE: the previous loop also lazily-evicted stale viewers from
+   * `this.localViewers`. We preserve that by relying on EXPIRE's return
+   * value (0 = key didn't exist → drop locally; 1 = key existed → keep).
    */
   async refreshTTLs() {
+    if (this.localViewers.size === 0) return;
     try {
+      const pipe = this.redis.multi();
+      // Build a parallel index so we can correlate each EXPIRE reply to
+      // its (arn, viewerId) tuple after exec().
+      const index = [];
       for (const [arn, viewerIds] of this.localViewers.entries()) {
         for (const viewerId of viewerIds) {
-          const viewerKey = `viewer:${arn}:${viewerId}`;
-          const exists = await this.redis.get(viewerKey);
-          if (exists) {
-            await this.redis.expire(viewerKey, this.ttlSeconds);
-          } else {
-            // Viewer expired in Redis but still in local cache - remove it
-            viewerIds.delete(viewerId);
-          }
+          pipe.expire(`viewer:${arn}:${viewerId}`, this.ttlSeconds);
+          index.push({ arn, viewerId, kind: 'viewer' });
         }
-
-        // Refresh channel counter TTL
         if (viewerIds.size > 0) {
-          await this.redis.expire(`viewers:${arn}`, this.ttlSeconds);
+          pipe.expire(`viewers:${arn}`, this.ttlSeconds);
+          index.push({ arn, viewerId: null, kind: 'counter' });
+        }
+      }
+      const replies = await pipe.exec();
+      // Drop locally-cached viewers whose Redis key had already expired.
+      // node-redis v4 multi().exec() returns raw replies (0 or 1 for EXPIRE).
+      for (let i = 0; i < index.length; i++) {
+        const entry = index[i];
+        if (entry.kind !== 'viewer') continue;
+        const reply = replies[i];
+        const existed = typeof reply === 'number' ? reply : Number(reply) || 0;
+        if (!existed) {
+          const set = this.localViewers.get(entry.arn);
+          if (set) set.delete(entry.viewerId);
         }
       }
     } catch (err) {
