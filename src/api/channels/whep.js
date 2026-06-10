@@ -205,6 +205,14 @@ module.exports = (deps) => {
       .send(JSON.stringify({ error: 'pod draining', retryAfter: 5 }));
   }
 
+  // Decode the URL-encoded ARN once and stash on the request — used by
+  // pickoff, idempotency, admission gate, and the main handler. Prior
+  // code did 4× decodeURIComponent(req.params.arn) per request, allocating
+  // 4 transient strings on every WHEP. At 100K WHEPs/sec that was ~400K
+  // string allocs/sec for the same value.
+  const arn = decodeURIComponent(req.params.arn);
+  req._arn = arn;
+
   // Admission-gate 307 pickoff (D2 v1, hub#1366) — picker-pod branch.
   //
   // If hops>0 we were 307'd here by a saturated owner. Proxy to the
@@ -212,7 +220,6 @@ module.exports = (deps) => {
   // is bypassed for this admission. Falls through to the regular WHEP
   // flow when proxy setup fails — better than 500.
   {
-    const arn = decodeURIComponent(req.params.arn);
     const alreadyProxied = req.headers['x-sfu-proxied'] === '1';
     const { hops } = pickoff.parsePickoffHeaders(req);
     if (!alreadyProxied && hops > 0) {
@@ -239,7 +246,6 @@ module.exports = (deps) => {
       ? deps.channelRedis.client : null;
   if (idemRedis) {
     try {
-      const arn = decodeURIComponent(req.params.arn);
       const sdp = req.body;
       if (typeof sdp === 'string' && sdp.includes('v=0')) {
         const bodyHash = hashBody(sdp);
@@ -274,16 +280,15 @@ module.exports = (deps) => {
   }
   let gateAcquired = false;
   if (deps.admissionGate) {
-    const arnForGate = decodeURIComponent(req.params.arn);
     // Pickoff token bypass (D2 v1, hub#1366) — see WHIP path comment.
-    const bypass = pickoff.hasValidPickoffBypass(req, arnForGate);
+    const bypass = pickoff.hasValidPickoffBypass(req, arn);
     if (!bypass && !deps.admissionGate.acquire()) {
       clusterMetrics.incAdmissionGateRejected();
       req.log.warn('WHEP rejected — admission gate saturated');
       let emitted307 = false;
       try {
         emitted307 = await pickoff.tryEmit307Pickoff({
-          scope: 'whep', arn: arnForGate, req, res, deps,
+          scope: 'whep', arn, req, res, deps,
         });
       } catch (err) {
         req.log.warn({ err: err && err.message }, 'WHEP 307 pickoff threw');
@@ -300,7 +305,6 @@ module.exports = (deps) => {
     if (!bypass) gateAcquired = true;
   }
   try {
-    const arn = decodeURIComponent(req.params.arn);
     const clientIp = req.headers['x-forwarded-for'] || req.socket?.remoteAddress;
     req.log = req.log.child({ arn });
     req.log.info({ clientIp }, 'WHEP request received');
