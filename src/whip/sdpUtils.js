@@ -5,6 +5,7 @@
 const crypto = require('crypto');
 
 const sdpTransform = require('sdp-transform');
+const { parseSimulcast } = require('./simulcastParser');
 
 // Hoisted to module scope (Wave 6 hot-path alloc audit): these were
 // previously allocated per m-line per WHIP/WHEP call (~200-300K Set/Array
@@ -139,8 +140,25 @@ function buildRtpParameters(media, mid) {
   }
   const cname = (ssrcMap.get(primarySsrc) || {}).cname || `cname-${primarySsrc}`;
 
-  const encoding = { ssrc: primarySsrc };
-  if (rtxSsrc) encoding.rtx = { ssrc: rtxSsrc };
+  // Stream C / Wall 1a — parse a=rid + a=simulcast into a multi-encoding
+  // list when present. Modern Chrome/Firefox publishers signal simulcast
+  // by enumerating rids ('q'/'h'/'f' or 'l'/'m'/'h') and a send-direction
+  // simulcast group; mediasoup routes by rid. When parseSimulcast returns
+  // null we fall back to the legacy single-encoding path so non-simulcast
+  // WHIP traffic (the dominant case) is byte-for-byte unchanged.
+  let encodings;
+  const simulcastEncodings = parseSimulcast(media);
+  if (simulcastEncodings && simulcastEncodings.length > 0) {
+    encodings = simulcastEncodings;
+    // If the offer didn't enumerate per-rid ssrcs (modern Chrome's rid
+    // path) but DID carry a primary ssrc on the m-line, leave the rid
+    // encodings without ssrc — mediasoup will discover the ssrc per rid
+    // at first-RTP time via the rtp-stream-id header extension.
+  } else {
+    const encoding = { ssrc: primarySsrc };
+    if (rtxSsrc) encoding.rtx = { ssrc: rtxSsrc };
+    encodings = [encoding];
+  }
 
   // Header extensions — filter offered extensions to the mediasoup-supported
   // set. SUPPORTED_HDR_EXTS is module-hoisted; see top of file.
@@ -152,7 +170,7 @@ function buildRtpParameters(media, mid) {
     mid: String(mid),
     codecs,
     headerExtensions,
-    encodings: [encoding],
+    encodings,
     rtcp: { cname, reducedSize: true }
   };
 }

@@ -88,6 +88,7 @@ const UNIT_TESTS = [
   'hls/id3-segment-injector.test.js',
   'log.test.js',
   'whip-sdp-utils.test.js',
+  'whip/simulcastParser.test.js',
   'sdp-utils-msid-colon.test.js',
   'api/event-subscriptions.test.js',
   'stream-health-monitor.test.js',
