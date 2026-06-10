@@ -121,17 +121,21 @@ function buildRtpParameters(media, mid) {
     });
   }
 
-  // SSRCs
+  // Validate an SSRC fits the RFC-3550 32-bit unsigned range. Adversarial
+  // SDPs can carry numeric overflow into bigint territory which silently
+  // corrupts downstream rtpParameters (Wave 6 fuzz findings `bad-ssrc-*`).
+  const _isValidSsrc = (n) =>
+    Number.isFinite(n) && Number.isInteger(n) && n >= 0 && n <= 0xFFFFFFFF;
+
+  // SSRCs — drop entries with out-of-range IDs at population time rather
+  // than letting them flow into mediasoup as encodings (causes a downstream
+  // consume-time error). Task #90 follow-up to the WHIP fuzz harness.
   const ssrcMap = new Map();
   for (const s of media.ssrcs || []) {
+    if (!_isValidSsrc(s.id)) continue;
     if (!ssrcMap.has(s.id)) ssrcMap.set(s.id, {});
     if (s.attribute === 'cname') ssrcMap.get(s.id).cname = s.value;
   }
-  // Validate an SSRC fits the RFC-3550 32-bit unsigned range. Adversarial
-  // SDPs can carry numeric overflow into bigint territory which silently
-  // corrupts downstream rtpParameters (Wave 6 fuzz finding `bad-ssrc-410`).
-  const _isValidSsrc = (n) =>
-    Number.isFinite(n) && Number.isInteger(n) && n >= 0 && n <= 0xFFFFFFFF;
 
   let primarySsrc = null;
   let rtxSsrc = null;
@@ -177,8 +181,13 @@ function buildRtpParameters(media, mid) {
     // encodings without ssrc — mediasoup will discover the ssrc per rid
     // at first-RTP time via the rtp-stream-id header extension.
   } else {
-    const encoding = { ssrc: primarySsrc };
-    if (rtxSsrc) encoding.rtx = { ssrc: rtxSsrc };
+    // Wave 6 fuzz follow-up (task #90): emit `ssrc` only when valid.
+    // mediasoup expects either an explicit uint32 ssrc OR no ssrc
+    // property at all — never `null`/`undefined`. Adversarial offers
+    // that produce null SSRCs no longer flow that field downstream.
+    const encoding = {};
+    if (_isValidSsrc(primarySsrc)) encoding.ssrc = primarySsrc;
+    if (_isValidSsrc(rtxSsrc)) encoding.rtx = { ssrc: rtxSsrc };
     encodings = [encoding];
   }
 
