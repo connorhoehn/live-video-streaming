@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.2 — 2026-06-10 (publishable to GitHub Packages, A4-prep)
+
+No runtime behavior changes.
+
+- Added `publishConfig.registry: https://npm.pkg.github.com` — the
+  package can now be published to GitHub Packages. Sibling-repo
+  `file:` pins keep working unchanged.
+- Fixed the stale header comment in `src/index.js` claiming a CJS
+  `./dist/cjs/index.cjs` entry exists — the package is ESM-source-only.
+- `VERSION` export brought in line with the package version (was
+  stuck at `0.1.0`).
+- README install section now documents the GitHub Packages registry
+  alongside the local `file:` pin workflow.
+
 ## 0.4.1 — 2026-06-03 (W3C MediaStreamTrack event bridge)
 
 Fix for stale `LvsTrack.muted` in the decoder-truth path. Before this

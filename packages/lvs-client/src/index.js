@@ -15,8 +15,8 @@
  *   StageDiscovery   — channel WebSocket bridge (producer.added/removed, etc.)
  *   TypedEmitter     — small event emitter the SDK uses internally
  *
- * The package ships as ESM source; a CJS interop entry is published under
- * `./dist/cjs/index.cjs` so `require('@connorhoehn/lvs-client')` works.
+ * The package ships as ESM source only — no build step, no CJS entry.
+ * Modern Node (>=20) and bundlers consume it directly via the exports map.
  */
 
 export { LvsClient } from './client.js';
@@ -29,4 +29,4 @@ export { TypedEmitter } from './emitter.js';
 export { decodeJwtClaims } from './jwt.js';
 export { normalizeHttpOrigin, httpToWs, resolveResourceUrl, waitForIceGather } from './sdp.js';
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.4.2';

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.2 — 2026-06-10 (publishable to GitHub Packages, A4-prep)
+
+No runtime behavior changes.
+
+- Removed `private: true`; added `publishConfig.registry:
+  https://npm.pkg.github.com` — the package can now be published to
+  GitHub Packages.
+- `@connorhoehn/lvs-client` moved from a `file:../lvs-client`
+  dependency to a **peerDependency** (`^0.4.2`); the `file:` pin is
+  retained as a devDependency for in-repo tests. Consuming apps
+  provide the client SDK (gateway already pins it directly), keeping
+  a single copy in the bundle and keeping the Tilt `file:` workflow
+  registry-free.
+- README/description no longer claim the package is local-only.
+
 ## Unreleased — visibility-recovery refresh on tab refocus
 
 `useLVSHangout` now installs a `visibilitychange` listener that schedules

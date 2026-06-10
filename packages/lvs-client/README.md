@@ -10,15 +10,21 @@ without emulating IVS Stages.
 
 ## Install
 
+Published to GitHub Packages. Point the `@connorhoehn` scope at the registry
+(`.npmrc`: `@connorhoehn:registry=https://npm.pkg.github.com`), then:
+
 ```bash
-npm install github:connorhoehn/live-video-streaming#main \
-  --workspace packages/lvs-client
+npm install @connorhoehn/lvs-client
 ```
 
-Or pin to a release tag:
+Sibling repos in local dev (Tilt) may instead pin via `file:`:
 
-```bash
-npm install "github:connorhoehn/live-video-streaming#lvs-client-v0.1.0"
+```jsonc
+{
+  "dependencies": {
+    "@connorhoehn/lvs-client": "file:../live-video-streaming/packages/lvs-client"
+  }
+}
 ```
 
 The package ships as ESM source — modern Node (≥20) and bundlers consume

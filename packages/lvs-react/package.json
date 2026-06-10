@@ -1,8 +1,7 @@
 {
   "name": "@connorhoehn/lvs-react",
-  "version": "0.4.1",
-  "private": true,
-  "description": "React hooks for live-video-streaming. Drop-in replacement for @connorhoehn/realtime-modules/client/video \u2014 same public API, wraps @connorhoehn/lvs-client underneath. Consumed via `file:` pin from sibling repos (Tilt rsync friendly), not via npm.",
+  "version": "0.4.2",
+  "description": "React hooks for live-video-streaming. Drop-in replacement for @connorhoehn/realtime-modules/client/video \u2014 same public API, wraps @connorhoehn/lvs-client underneath. Published to GitHub Packages; sibling repos may also consume via `file:` pin (Tilt rsync friendly).",
   "type": "module",
   "main": "./src/index.js",
   "module": "./src/index.js",
@@ -36,10 +35,14 @@
   "engines": {
     "node": ">=20"
   },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
   "peerDependencies": {
+    "@connorhoehn/lvs-client": "^0.4.2",
     "react": ">=18"
   },
-  "dependencies": {
+  "devDependencies": {
     "@connorhoehn/lvs-client": "file:../lvs-client"
   },
   "license": "MIT",

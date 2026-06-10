@@ -28,15 +28,29 @@ import { useLVSHangout, LVSProvider, decodeArn } from '@connorhoehn/realtime-mod
 import { useLVSHangout, LVSProvider, decodeArn } from '@connorhoehn/lvs-react';
 ```
 
-## Install (local file: pin, no npm)
+## Install
 
-This project is **local-only** — nothing publishes to npm. Consumers pin via `file:` paths,
-matching the historical `web-broadcast-shim` pattern WSG already uses.
+Published to GitHub Packages. Point the `@connorhoehn` scope at the registry
+(`.npmrc`: `@connorhoehn:registry=https://npm.pkg.github.com`), then:
+
+```bash
+npm install @connorhoehn/lvs-react @connorhoehn/lvs-client
+```
+
+`@connorhoehn/lvs-client` (and `react >= 18`) are peer dependencies — the
+consuming app provides them, so only one copy of the client SDK exists in
+the bundle.
+
+### Local file: pin (Tilt sibling-repo workflow)
+
+Sibling repos in local dev may instead pin both packages via `file:` paths,
+matching the historical `web-broadcast-shim` pattern WSG already uses:
 
 ```jsonc
 // frontend/package.json (sibling repo, e.g. websocket-gateway/frontend)
 {
   "dependencies": {
+    "@connorhoehn/lvs-client": "file:../live-video-streaming/packages/lvs-client",
     "@connorhoehn/lvs-react": "file:../live-video-streaming/packages/lvs-react"
   }
 }
@@ -44,10 +58,8 @@ matching the historical `web-broadcast-shim` pattern WSG already uses.
 
 Then `npm install` from the sibling repo wires `node_modules/@connorhoehn/lvs-react/` to the
 SFU repo's source. Tilt's existing rsync of `live-video-streaming/` to sibling workspaces keeps it
-fresh across edits — no rebuild step.
-
-The lvs-react package depends on `@connorhoehn/lvs-client` via a workspace-local `file:../lvs-client`
-pin, so a single sibling-repo install resolves the whole chain.
+fresh across edits — no rebuild step. The direct `lvs-client` pin satisfies lvs-react's
+peer dependency without touching the registry.
 
 ## Status — v0.1.0
 
