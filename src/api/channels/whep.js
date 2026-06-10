@@ -333,6 +333,26 @@ module.exports = (deps) => {
       return res.status(404).type('text/plain').send('channel not found');
     }
 
+    // Wave 6 #81 fix — pre-register this pod as carrying a viewer for the
+    // arn BEFORE the SDP exchange. Prior placement (line ~855, after
+    // consumer creation) opened a race: a WHIP publisher fanning out
+    // during this ~50-200ms window saw an empty viewer set on this pod
+    // and degraded to fan-to-all. The mark is idempotent + cheap (one
+    // Redis SADD + SETEX), and the cleanup path checks
+    // `_roomMembershipMarked` on the transport so an unmark only fires
+    // after a successful mark — early-bail paths (auth fail, no producer,
+    // etc.) below still trigger a tombstone-driven cleanup but never an
+    // unmark of a key they never set.
+    let _earlyMembershipMarked = false;
+    if (deps.roomMembership && deps.nodeId) {
+      try {
+        await deps.roomMembership.markPodHasViewerForArn(arn, deps.nodeId);
+        _earlyMembershipMarked = true;
+      } catch (err) {
+        req.log.warn({ err: err && err.message }, 'WHEP early roomMembership mark failed (continuing)');
+      }
+    }
+
     // ChannelRouter ownership routing (hub#2159 follow-up).
     //
     // WHEP is a subscribe. If this pod owns the channel → serve locally.
@@ -845,18 +865,12 @@ module.exports = (deps) => {
       }
     }
 
-    // Record this pod as carrying >=1 viewer for the arn so the mesh
-    // fan-out path (agent A2 / MeshPipeManager) can skip pods with
-    // zero subscribers. Wrapped in try/catch — a Redis blip must NOT
-    // fail the WHEP because of a tracker write. The unmark side reads
-    // `_roomMembershipMarked` to know whether to fire.
-    if (deps.roomMembership && deps.nodeId) {
-      try {
-        await deps.roomMembership.markPodHasViewerForArn(arn, deps.nodeId);
-        tInfo._roomMembershipMarked = true;
-      } catch (err) {
-        req.log.warn({ err: err && err.message }, 'WHEP roomMembership mark failed (continuing)');
-      }
+    // The mark itself fired earlier (right after channelStore.get; see
+    // Wave 6 #81 fix). Here we propagate the marked-bit onto the
+    // transport so the cleanup-path unmark only fires after a successful
+    // mark, avoiding stray SREM of a key we never set.
+    if (_earlyMembershipMarked && tInfo) {
+      tInfo._roomMembershipMarked = true;
     }
 
     // Listen for transport state changes (hub#1033)
