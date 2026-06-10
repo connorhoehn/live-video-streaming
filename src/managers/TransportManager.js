@@ -247,6 +247,51 @@ class TransportManager extends EventEmitter {
     // the legacy O(N) path is still correct as a fallback.
     this._producerIndex = new Map();
     this._consumerIndex = new Map();
+    // Wave 6 Stream A6 — secondary index: arn → Set<transportId>. The
+    // fanout-snapshot per-arn helpers (_localConsumerCount,
+    // computePipeOrphanTargets) used to walk all transports per call
+    // = O(arns × transports) per WHEP open AND close. At 10K arns × 1K
+    // transports that was 10M iterations per WHEP. This Map turns those
+    // lookups into O(per-arn-transports). Dual-written at every
+    // transports.set/delete site below.
+    this._transportsByArn = new Map();
+  }
+
+  // ── Wave 6 Stream A6 secondary index helpers ──────────────────────────
+  _indexTransportByArn(arn, transportId) {
+    if (!arn || !transportId) return;
+    let set = this._transportsByArn.get(arn);
+    if (!set) { set = new Set(); this._transportsByArn.set(arn, set); }
+    set.add(transportId);
+  }
+  _unindexTransportByArn(arn, transportId) {
+    if (!arn || !transportId) return;
+    const set = this._transportsByArn.get(arn);
+    if (!set) return;
+    set.delete(transportId);
+    if (set.size === 0) this._transportsByArn.delete(arn);
+  }
+  /**
+   * O(per-arn-transports) iterator over transport entries for `arn`.
+   * Yields the same `{transport, type, createdAt, roomId, participantId}`
+   * shape as `transports.get(id)`. Empty iterator when arn unknown.
+   */
+  *transportsForArn(arn) {
+    if (!arn) return;
+    const ids = this._transportsByArn.get(arn);
+    if (!ids) return;
+    for (const id of ids) {
+      const info = this.transports.get(id);
+      if (info) yield info;
+    }
+  }
+  /**
+   * O(1) check: does this pod hold at least one transport for `arn`?
+   */
+  hasTransportForArn(arn) {
+    if (!arn) return false;
+    const set = this._transportsByArn.get(arn);
+    return !!(set && set.size > 0);
   }
 
   /**
@@ -323,12 +368,14 @@ class TransportManager extends EventEmitter {
         roomId: options.roomId,
         participantId: options.participantId
       });
+      this._indexTransportByArn(options.roomId, transport.id);
       // W6 — auto-evict the entry on transport close. _attachAutoCleanup
       // closes the transport on ICE/DTLS failure but does NOT remove the
       // Map entry — every leaked entry is a dead reference that surfaces
       // in /api/diagnostics and bloats the WebRtcServer port table.
       transport.observer.once('close', () => {
         this.transports.delete(transport.id);
+        this._unindexTransportByArn(options.roomId, transport.id);
         // Belt-and-braces sweep of the reverse indexes — producer/consumer
         // observers normally fire on transport close and self-clean, but
         // if mediasoup races them the next getProducer() would resolve to
@@ -442,10 +489,12 @@ class TransportManager extends EventEmitter {
         roomId: options.roomId,
         participantId: options.participantId
       });
+      this._indexTransportByArn(options.roomId, transport.id);
       // W6 — see createProducerTransport: auto-evict the Map entry on close
       // plus belt-and-braces reverse-index sweep.
       transport.observer.once('close', () => {
         this.transports.delete(transport.id);
+        this._unindexTransportByArn(options.roomId, transport.id);
         for (const [pid, tid] of this._producerIndex) {
           if (tid === transport.id) this._producerIndex.delete(pid);
         }
@@ -812,6 +861,7 @@ class TransportManager extends EventEmitter {
 
       if (webrtcTransport) {
         this.transports.delete(transportId);
+        this._unindexTransportByArn(transportInfo.roomId, transportId);
       } else {
         this.pipeTransports.delete(transportId);
       }

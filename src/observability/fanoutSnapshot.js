@@ -41,8 +41,21 @@ function _participantCount(roomManager, arn) {
 }
 
 function _localConsumerCount(transportManager, arn) {
-  if (!transportManager || !transportManager.transports) return 0;
+  if (!transportManager) return 0;
   let total = 0;
+  // Fast path: O(per-arn-transports) via the Wave 6 Stream A6 secondary
+  // index. Replaces the prior O(arns × transports) full Map scan.
+  if (typeof transportManager.transportsForArn === 'function') {
+    for (const entry of transportManager.transportsForArn(arn)) {
+      const t = entry && entry.transport;
+      if (t && t.appData && t.appData.consumers && typeof t.appData.consumers.size === 'number') {
+        total += t.appData.consumers.size;
+      }
+    }
+    return total;
+  }
+  // Back-compat fallback: test mocks without the secondary index.
+  if (!transportManager.transports) return 0;
   for (const entry of transportManager.transports.values()) {
     if (!entry || entry.roomId !== arn) continue;
     const t = entry.transport;
