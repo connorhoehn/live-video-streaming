@@ -104,6 +104,13 @@ class MeshPipeManager extends EventEmitter {
     this.inflight = new Map();
     // pipedProducerId -> { sourceNodeId, originalProducerId, kind, roomId, participantId }
     this.pipedProducers = new Map();
+    // Secondary index: arn (roomId) -> Set<pipedProducerId>. Lets per-WHEP
+    // hot-path callers (whep.js _hasMeshPipedProducerForArn / findProducerOfKind,
+    // RecordingManager.countProducersForChannel, ThumbnailManager) check
+    // "is there any piped producer for this arn?" in O(1) instead of
+    // scanning all pipedProducers entries (which becomes O(10K) per WHEP
+    // at scale). Maintained at the same mutation sites as pipedProducers.
+    this._pipedByArn = new Map();
     // pipedProducerId -> Promise (Phase C idempotency, see handleRemoteProduce)
     this._inflightProduces = new Map();
 
@@ -720,6 +727,13 @@ class MeshPipeManager extends EventEmitter {
     this.pipedProducers.set(pipedProducer.id, {
       sourceNodeId, originalProducerId, kind, roomId, participantId
     });
+    // Secondary-index dual-write.
+    let arnSet = this._pipedByArn.get(roomId);
+    if (!arnSet) {
+      arnSet = new Set();
+      this._pipedByArn.set(roomId, arnSet);
+    }
+    arnSet.add(pipedProducer.id);
     // CHANGE 2 — inbound keep-alive. A peer pushing produce into us is
     // the strongest possible signal that the pipe is alive; refresh the
     // sweep clock so we don't reap a recently-fed pipe.
@@ -742,6 +756,12 @@ class MeshPipeManager extends EventEmitter {
     });
     pipedProducer.observer.once('close', () => {
       this.pipedProducers.delete(pipedProducer.id);
+      // Secondary-index dual-write — remove from arn set, drop empty sets.
+      const set = this._pipedByArn.get(roomId);
+      if (set) {
+        set.delete(pipedProducer.id);
+        if (set.size === 0) this._pipedByArn.delete(roomId);
+      }
       // Symmetric to producerPiped — let subscribers (RecordingManager)
       // close the leg cleanly. Without this, ffmpeg keeps reading until
       // the upstream consumer silences out; no SIGINT, no clean moov,
@@ -800,6 +820,38 @@ class MeshPipeManager extends EventEmitter {
    *
    * Returns the count of producers closed for diagnostic logs.
    */
+  /**
+   * Fast O(1) check: does this pod have at least one piped producer for `arn`?
+   * Used on per-WHEP hot paths to decide whether to serve locally vs 307 to
+   * the owner. Backed by the `_pipedByArn` secondary index.
+   *
+   * @param {string} arn
+   * @returns {boolean}
+   */
+  hasPipedProducerForArn(arn) {
+    if (!arn) return false;
+    const set = this._pipedByArn.get(arn);
+    return !!(set && set.size > 0);
+  }
+
+  /**
+   * Iterate the piped producer info objects for an arn. O(per-arn pipes).
+   * Returns an iterator of the same `{ sourceNodeId, originalProducerId,
+   * kind, roomId, participantId }` info objects that `pipedProducers` holds.
+   *
+   * @param {string} arn
+   * @returns {Iterable<{producerId: string, info: object}>}
+   */
+  *pipedProducersForArn(arn) {
+    if (!arn) return;
+    const set = this._pipedByArn.get(arn);
+    if (!set) return;
+    for (const producerId of set) {
+      const info = this.pipedProducers.get(producerId);
+      if (info) yield { producerId, info };
+    }
+  }
+
   async teardownPipesForRoom(roomId) {
     if (!roomId) return 0;
     let closed = 0;

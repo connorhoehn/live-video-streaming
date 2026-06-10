@@ -28,8 +28,14 @@ function findVideoProducer({ roomManager, meshPipeManager }, arn) {
     }
   }
   if (meshPipeManager) {
-    for (const [id, info] of meshPipeManager.pipedProducers) {
-      if (info.roomId === arn && info.kind === 'video') return id;
+    if (typeof meshPipeManager.pipedProducersForArn === 'function') {
+      for (const { producerId: id, info } of meshPipeManager.pipedProducersForArn(arn)) {
+        if (info.kind === 'video') return id;
+      }
+    } else {
+      for (const [id, info] of meshPipeManager.pipedProducers) {
+        if (info.roomId === arn && info.kind === 'video') return id;
+      }
     }
   }
   return null;
@@ -42,8 +48,12 @@ function countProducersForChannel({ roomManager, meshPipeManager }, arn) {
     for (const part of room.participants.values()) n += part.producers.size;
   }
   if (meshPipeManager) {
-    for (const [, info] of meshPipeManager.pipedProducers) {
-      if (info.roomId === arn) n += 1;
+    if (typeof meshPipeManager.pipedProducersForArn === 'function') {
+      for (const _ of meshPipeManager.pipedProducersForArn(arn)) n += 1;
+    } else {
+      for (const [, info] of meshPipeManager.pipedProducers) {
+        if (info.roomId === arn) n += 1;
+      }
     }
   }
   return n;

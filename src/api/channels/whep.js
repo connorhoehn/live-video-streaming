@@ -105,7 +105,14 @@ function _matchesExcluded(pid, exclude) {
 // pod via MeshPipeManager.fanOutProducer; until the pipe drops there is
 // at least one producer here we can consume from.
 function _hasMeshPipedProducerForArn(deps, arn) {
-  if (!deps || !deps.meshPipeManager || !deps.meshPipeManager.pipedProducers) return false;
+  if (!deps || !deps.meshPipeManager) return false;
+  // Fast path: O(1) on the secondary arn index added in Wave 6 Stream A6.
+  if (typeof deps.meshPipeManager.hasPipedProducerForArn === 'function') {
+    return deps.meshPipeManager.hasPipedProducerForArn(arn);
+  }
+  // Back-compat fallback: older test mocks without the index expose only
+  // the raw pipedProducers Map. O(N) scan over all piped producers.
+  if (!deps.meshPipeManager.pipedProducers) return false;
   for (const info of deps.meshPipeManager.pipedProducers.values()) {
     if (info && info.roomId === arn) return true;
   }
@@ -173,12 +180,24 @@ function findProducerOfKind(deps, arn, kind, participantId, opts) {
     }
   }
   // Fallback: piped producers from other nodes (registered in meshPipeManager).
+  // Fast path: O(per-arn pipes) via the Wave 6 Stream A6 secondary arn index.
   if (deps.meshPipeManager) {
-    for (const [id, info] of deps.meshPipeManager.pipedProducers) {
-      if (info.roomId !== arn || info.kind !== kind) continue;
-      if (participantId && info.participantId !== participantId) continue;
-      if (_matchesExcluded(info.participantId, exclude)) continue;
-      return [{ producerId: id, participantId: info.participantId }, diag];
+    const mpm = deps.meshPipeManager;
+    if (typeof mpm.pipedProducersForArn === 'function') {
+      for (const { producerId: id, info } of mpm.pipedProducersForArn(arn)) {
+        if (info.kind !== kind) continue;
+        if (participantId && info.participantId !== participantId) continue;
+        if (_matchesExcluded(info.participantId, exclude)) continue;
+        return [{ producerId: id, participantId: info.participantId }, diag];
+      }
+    } else if (mpm.pipedProducers) {
+      // Back-compat fallback for older test mocks.
+      for (const [id, info] of mpm.pipedProducers) {
+        if (info.roomId !== arn || info.kind !== kind) continue;
+        if (participantId && info.participantId !== participantId) continue;
+        if (_matchesExcluded(info.participantId, exclude)) continue;
+        return [{ producerId: id, participantId: info.participantId }, diag];
+      }
     }
   }
   return [null, diag];

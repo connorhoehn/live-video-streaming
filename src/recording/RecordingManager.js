@@ -123,10 +123,18 @@ function findProducersForChannel({ roomManager, meshPipeManager, transportManage
     }
   }
   if (meshPipeManager) {
-    for (const [id, info] of meshPipeManager.pipedProducers) {
-      if (info.roomId !== arn) continue;
-      if (info.kind === 'video' && !out.video) out.video = id;
-      if (info.kind === 'audio' && !out.audio) out.audio = id;
+    if (typeof meshPipeManager.pipedProducersForArn === 'function') {
+      for (const { producerId: id, info } of meshPipeManager.pipedProducersForArn(arn)) {
+        if (info.kind === 'video' && !out.video) out.video = id;
+        if (info.kind === 'audio' && !out.audio) out.audio = id;
+      }
+    } else {
+      // Back-compat fallback for test mocks without the secondary index.
+      for (const [id, info] of meshPipeManager.pipedProducers) {
+        if (info.roomId !== arn) continue;
+        if (info.kind === 'video' && !out.video) out.video = id;
+        if (info.kind === 'audio' && !out.audio) out.audio = id;
+      }
     }
   }
   return out;
@@ -153,10 +161,17 @@ function findAllProducersForChannel({ roomManager, meshPipeManager, transportMan
     }
   }
   if (meshPipeManager) {
-    for (const [id, info] of meshPipeManager.pipedProducers) {
-      if (info.roomId !== arn) continue;
-      if (info.kind === 'video') videos.push({ producerId: id, participantId: null });
-      else if (info.kind === 'audio') audios.push({ producerId: id, participantId: null });
+    if (typeof meshPipeManager.pipedProducersForArn === 'function') {
+      for (const { producerId: id, info } of meshPipeManager.pipedProducersForArn(arn)) {
+        if (info.kind === 'video') videos.push({ producerId: id, participantId: null });
+        else if (info.kind === 'audio') audios.push({ producerId: id, participantId: null });
+      }
+    } else {
+      for (const [id, info] of meshPipeManager.pipedProducers) {
+        if (info.roomId !== arn) continue;
+        if (info.kind === 'video') videos.push({ producerId: id, participantId: null });
+        else if (info.kind === 'audio') audios.push({ producerId: id, participantId: null });
+      }
     }
   }
   return { videos, audios };
@@ -169,8 +184,13 @@ function countProducersForChannel({ roomManager, meshPipeManager }, arn) {
     for (const part of room.participants.values()) n += part.producers.size;
   }
   if (meshPipeManager) {
-    for (const [, info] of meshPipeManager.pipedProducers) {
-      if (info.roomId === arn) n += 1;
+    if (typeof meshPipeManager.pipedProducersForArn === 'function') {
+      // O(per-arn pipes) via the secondary index.
+      for (const _ of meshPipeManager.pipedProducersForArn(arn)) n += 1;
+    } else {
+      for (const [, info] of meshPipeManager.pipedProducers) {
+        if (info.roomId === arn) n += 1;
+      }
     }
   }
   return n;
