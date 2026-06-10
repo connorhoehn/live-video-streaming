@@ -880,6 +880,24 @@ class Application {
     // re-emits to its own local /ws subscribers (sourceNodeId echo-suppression
     // prevents loops).
     this.dependencies.streamEventsHub.setClusterAdapter(clusterAdapter, this.config.nodeId);
+    // Wave 6 Stream D — membership-aware unicast wiring. With both deps
+    // wired the hub can resolve per-arn pod sets via RoomMembership and
+    // unicast through PeerMessaging instead of broadcasting on the
+    // O(N) pubsub topic. Transport selection is gated by
+    // STREAM_EVENTS_TRANSPORT (defaults 'dual' — both paths active, the
+    // receive-side eventId dedup absorbs the duplicate). Inbound peer
+    // delivery routes through clusterAdapter.peerDispatcher, registered
+    // here BEFORE meshPipeManager.start() so the handler is already
+    // installed when the dispatcher starts.
+    if (this.dependencies.roomMembership) {
+      this.dependencies.streamEventsHub.setRoomMembership(this.dependencies.roomMembership);
+    }
+    if (clusterAdapter.peerMessaging) {
+      this.dependencies.streamEventsHub.setPeerMessaging(clusterAdapter.peerMessaging);
+    }
+    if (clusterAdapter.peerDispatcher) {
+      this.dependencies.streamEventsHub.registerPeerDispatcher(clusterAdapter.peerDispatcher);
+    }
 
     // DenyList — wire the clusterAdapter so add/remove events fan out to
     // every pod. DenyListWatcher then closes matching local transports

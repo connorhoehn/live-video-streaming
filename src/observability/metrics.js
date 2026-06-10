@@ -511,6 +511,19 @@ const hlsSegmentWatchdog = new promClient.Counter({
   registers: [register]
 });
 
+// Wave 6 Stream D — StreamEventsHub membership-aware unicast.
+// Counts each peer.sendToPeer('stream-events', ...) the local hub issued —
+// i.e. one increment per (event, recipient pod). Cardinality stays at one
+// series per pod (node_id only) so the cluster-wide rate is just sum() over
+// the series. Used to verify the peer transport is actually delivering
+// during the 'dual' phase before flipping the default to 'peer'.
+const streamEventsTargetedDelivered = new promClient.Counter({
+  name: 'sfu_stream_events_targeted_delivered_total',
+  help: 'StreamEventsHub events sent to a specific peer pod via PeerMessaging (one per recipient per event)',
+  labelNames: ['node_id'],
+  registers: [register]
+});
+
 // -------- Helper API --------
 
 function nodeLabel() {
@@ -1054,6 +1067,14 @@ function clearHlsSession(arn) {
   // has had N watchdog hits over its lifetime" trace.
 }
 
+// Wave 6 Stream D — invoked from StreamEventsHub._publishTargeted for each
+// peer.sendToPeer issued. node_id label only (the recipient pod is the
+// dimension that varies but adding it would blow up cardinality at scale;
+// rate aggregated per source pod is the operational signal we care about).
+function incStreamEventsTargetedDelivered() {
+  try { streamEventsTargetedDelivered.labels(nodeLabel()).inc(); } catch (_) { /* */ }
+}
+
 // hub#1236 — when a room fully drains we want the gauge series to disappear
 // from /metrics so the SfuConsumerWiringSkew alert doesn't latch on a closed
 // channel. The Gauge `.remove(...)` API takes the label values.
@@ -1211,5 +1232,7 @@ module.exports = {
   // Bug 2 — recording upload SLIs (multipart-aware)
   incRecordingUploadBytes,
   observeRecordingUpload,
+  // Wave 6 Stream D — StreamEventsHub membership-aware unicast
+  incStreamEventsTargetedDelivered,
   nodeLabel
 };

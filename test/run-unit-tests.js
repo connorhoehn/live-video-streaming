@@ -168,6 +168,7 @@ const UNIT_TESTS = [
   'cluster-adapter-peer-messaging.test.js',
   'transport-auto-cleanup.test.js',
   'streamEvents-cluster.test.js',
+  'streamEvents-targeted.test.js',
   'timed-metadata.test.js',
   'lifecycle.test.js',
   'clips/ClipManager.test.js',
