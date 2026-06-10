@@ -59,7 +59,14 @@ spec:
             - |
               export EXTERNAL_IP="$(cat /shared/external-ip)"
               echo "[coturn] EXTERNAL_IP=$EXTERNAL_IP"
-              exec /usr/local/bin/docker-entrypoint.sh turnserver
+              # Pass external-ip as CLI override since the ConfigMap'd
+              # config file doesn't interpolate env vars. Format `EIP/PRIVATE`
+              # tells coturn to advertise EIP externally while binding to
+              # the pod's private IP for relay sockets.
+              POD_IP="$(hostname -i)"
+              exec turnserver -c /etc/coturn/turnserver.conf \
+                --external-ip="${EXTERNAL_IP}/${POD_IP}" \
+                --relay-ip="${POD_IP}"
           env:
             - name: EXTERNAL_IP_FALLBACK
               # Empty — must be set by the init container above. Keeping the
