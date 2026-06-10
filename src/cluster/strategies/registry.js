@@ -31,7 +31,13 @@ const buildLoadAware = require('./load-aware');
 const buildRoomAffine = require('./room-affine');
 
 const DEFAULT_PIPELINE = ['room-affine', 'load-aware'];
-const PER_STRATEGY_TIMEOUT_MS = 50;
+// Per-strategy wall-clock cap. Initially 50ms — sized for steady-state
+// Redis read latency on the room-affine path. Bumped to 200ms 2026-06-10
+// after Wave 6 cluster test #3+#4 saw 11+ strategy_error outcomes under
+// 50-WHIP burst load (concurrent Redis reads pushed past 50ms). 200ms
+// keeps the pipeline ceiling at 3×200=600ms worst case, well under the
+// WHIP 5s timeout but with real headroom for Redis bursts.
+const PER_STRATEGY_TIMEOUT_MS = 200;
 
 function runWithTimeout(fn, ms) {
   return Promise.race([

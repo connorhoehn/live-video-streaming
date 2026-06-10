@@ -15,14 +15,64 @@ metadata:
 spec:
   template:
     spec:
+      # Init container resolves the coturn Service's public LoadBalancer
+      # hostname to an IP at pod boot, then writes it to a shared volume
+      # that the coturn container reads as EXTERNAL_IP. Replaces the
+      # previous `REPLACE_ME_WITH_COTURN_EIP` placeholder which was never
+      # substituted by kustomize — coturn was advertising the literal
+      # placeholder string in ALLOCATE responses, making relay candidates
+      # unroutable from outside the cluster (Wave 6 cluster test #1).
+      initContainers:
+        - name: resolve-lb-ip
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              # Resolve the NLB hostname to one of its public IPs. NLB names
+              # have multiple A records; pick the first. The IP is stable for
+              # the lifetime of the LB.
+              LB_HOST="$(echo "$LB_HOSTNAME")"
+              IP="$(nslookup "$LB_HOST" 2>/dev/null | awk '/^Address: /{print $2; exit}')"
+              if [ -z "$IP" ]; then
+                echo "FATAL: could not resolve $LB_HOST"
+                exit 1
+              fi
+              echo "$IP" > /shared/external-ip
+              echo "resolved $LB_HOST -> $IP"
+          env:
+            - name: LB_HOSTNAME
+              # NLB hostname allocated by the coturn Service. Stable for the
+              # lifetime of the LB; if recreated, update this value.
+              value: "k8s-livestre-coturn-f163024040-783be5d1534dcd23.elb.us-east-1.amazonaws.com"
+          volumeMounts:
+            - name: coturn-shared
+              mountPath: /shared
       containers:
         - name: coturn
+          # Override the upstream entrypoint to read EXTERNAL_IP from the
+          # shared volume the init container wrote. coturn's config template
+          # expands ${EXTERNAL_IP} at start time.
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              export EXTERNAL_IP="$(cat /shared/external-ip)"
+              echo "[coturn] EXTERNAL_IP=$EXTERNAL_IP"
+              exec /usr/local/bin/docker-entrypoint.sh turnserver
           env:
-            - name: EXTERNAL_IP
-              # Set this to the Elastic IP or NLB IPv4 assigned to the coturn
-              # Service. Kustomize overlays at deploy time can replace this
-              # via a ConfigMap or a further patch.
-              value: "REPLACE_ME_WITH_COTURN_EIP"
+            - name: EXTERNAL_IP_FALLBACK
+              # Empty — must be set by the init container above. Keeping the
+              # env key here so a kubectl describe shows where it would land
+              # if the init container ever short-circuited.
+              value: ""
+          volumeMounts:
+            - name: coturn-shared
+              mountPath: /shared
+              readOnly: true
+      volumes:
+        - name: coturn-shared
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service

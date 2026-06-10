@@ -43,11 +43,13 @@ module.exports = {
   RECORDING_GC_ENABLED:        flag('RECORDING_GC_ENABLED', true),
   WHEP_REQUIRE_AUTH:           flag('WHEP_REQUIRE_AUTH', false),
 
-  // Cluster-aware RoomMembership SREM sweep. Default OFF — initial
-  // rollout uses tombstone TTL (ttlSec*2 = 120s default) for dead-pod
-  // eviction. When ON, the singleton leader runs a 30s SCAN sweep that
-  // SREMs any podId not in the dcore ALIVE set, shrinking the eviction
-  // window to ~one tick after FailureDetector marks the peer dead. See
-  // src/cluster/RoomMembership.js _runClusterSweep for the algorithm.
-  RM_DEAD_POD_SWEEP_ENABLED:   flag('RM_DEAD_POD_SWEEP_ENABLED', false),
+  // Cluster-aware RoomMembership SREM sweep. Default flipped to ON
+  // 2026-06-10 after Wave 6 cluster test #3 observed 43 cumulative
+  // sfu_pipe_orphan_targets — stale tombstones accumulating because the
+  // 2× ttlSec window wasn't aggressive enough. Singleton leader runs a
+  // 30s SCAN sweep that SREMs any podId not in the dcore ALIVE set,
+  // shrinking the eviction window to ~one tick after FailureDetector
+  // marks the peer dead. See src/cluster/RoomMembership.js
+  // _runClusterSweep for the algorithm.
+  RM_DEAD_POD_SWEEP_ENABLED:   flag('RM_DEAD_POD_SWEEP_ENABLED', true),
 };

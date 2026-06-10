@@ -364,44 +364,14 @@ module.exports = (deps) => {
         }
         const isOwner = ownerNodeId && ownerNodeId === channelRouter.nodeId;
         const hasPipedProducer = !isOwner && _hasMeshPipedProducerForArn(deps, arn);
-        // ADR-003 Phase 3 — WHEP room-affinity 307 redirect. When the
-        // browser-visible owner pod is reachable (has a browserUrl in
-        // gossip metadata) and the affinity-redirect flag is on, prefer
-        // a 307 over transparent proxy. The browser then establishes
-        // its WebRTC connection DIRECTLY to the owner pod, eliminating
-        // the cross-pod consumer transport + cluster-internal hop that
-        // every RTP packet would otherwise traverse. For multi-peer
-        // hangouts pinned to one owner pod (Phase 2 room-affinity),
-        // this is the path that actually delivers the cell-of-one
-        // topology savings on the WHEP side. Falls back to the
-        // existing transparent proxy when:
-        //   - the owner has no advertised browserUrl (test rig / dev)
-        //   - the flag is off (default OFF for backwards compat)
-        //   - we already piped the producer locally (pipe is cheaper
-        //     than a second WebRTC ICE round-trip for the subscriber)
-        if (!isOwner && !hasPipedProducer && ownerNodeId
-            && typeof channelRouter.resolveRoute === 'function') {
-          try {
-            const route = await channelRouter.resolveRoute(arn);
-            if (route && route.whepUrl && route.ownerNodeId === ownerNodeId) {
-              req.log.info({ ownerNodeId, whepUrl: route.whepUrl },
-                'WHEP non-owner — 307 redirect to owner (room-affinity)');
-              if (gateAcquired) { deps.admissionGate.release(); gateAcquired = false; }
-              try {
-                const m = require('../../observability/cluster-metrics');
-                if (m && typeof m.incChannelClaimRedirected === 'function') {
-                  m.incChannelClaimRedirected('whep_room_affine');
-                }
-              } catch (_) {}
-              res.set('Location', route.whepUrl);
-              res.set('X-Sfu-Owner', ownerNodeId);
-              return res.status(307).type('text/plain').send('redirecting to room owner');
-            }
-          } catch (err) {
-            req.log.warn({ err: err && err.message },
-              'WHEP affinity-307 resolveRoute failed — falling back to transparent proxy');
-          }
-        }
+        // ADR-003 Phase 3 affinity-307 branch DELETED 2026-06-10. The
+        // pre-WHIP middleware at src/api/channels/index.js:800-844 routes
+        // cross-pod requests via the dcore CRDT entity registry BEFORE
+        // this handler runs (memory whip_middleware_routes_first.md).
+        // Wave 6 cluster test #7 confirmed all WHEP 307s come from the
+        // middleware (`channel_forward_proxied_total{kind=whep}`), never
+        // this code path. Transparent-proxy fallback below still serves
+        // the (unreachable in practice) middleware-bypass case.
         if (!isOwner && !hasPipedProducer && ownerNodeId
             && typeof channelRouter.proxyRequestToOwner === 'function') {
           req.log.info({ ownerNodeId }, 'WHEP non-owner — proxying transparently to owner');

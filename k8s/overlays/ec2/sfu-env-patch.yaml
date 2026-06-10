@@ -18,6 +18,12 @@ spec:
           env:
             - name: ICE_TRANSPORT_POLICY
               value: "all"
+            # Public TURN: override the cluster-internal default so
+            # /api/ice-servers returns a browser-routable address. Without
+            # this, clients receive `coturn.live-streaming.svc.cluster.local`
+            # which DNS-fails outside the cluster (Wave 6 cluster test #1).
+            - name: TURN_URL
+              value: "turn:k8s-livestre-coturn-f163024040-783be5d1534dcd23.elb.us-east-1.amazonaws.com:3478?transport=udp"
             # Multi-pod cluster discovery via headless StatefulSet DNS.
             # Each SFU pod's distributed-core seeds from every replica's
             # stable hostname (sfu-0.sfu / sfu-1.sfu / sfu-2.sfu inside the
