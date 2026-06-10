@@ -821,7 +821,20 @@ module.exports = (deps) => {
       // claims), so the worst case is two pods both accepting a WHIP for
       // ~1ms while the conflict resolves — strictly better than 6.5s of
       // guaranteed failures. See K10 research design doc 2026-05-13.
-      if (deps._clusterAdapter && typeof deps._clusterAdapter.getAliveNodes === 'function') {
+      if (deps._clusterAdapter && typeof deps._clusterAdapter.aliveIdSet === 'function') {
+        // Memoized Set<nodeId>; co-invalidated with the getAliveNodes
+        // cache on membership delta events. O(1) lookup replaces the
+        // per-request `.map(...).includes(...)` linear scan + alloc.
+        if (!deps._clusterAdapter.aliveIdSet().has(owner.nodeId)) {
+          (req.log || log).info(
+            { arn, deadOwner: owner.nodeId },
+            'redirect-skipped — owner not in alive-set, falling through to local handler'
+          );
+          return next();
+        }
+      } else if (deps._clusterAdapter && typeof deps._clusterAdapter.getAliveNodes === 'function') {
+        // Back-compat fallback when aliveIdSet isn't wired (e.g. test rigs
+        // using a stale ClusterAdapter mock).
         const aliveIds = deps._clusterAdapter.getAliveNodes().map((n) => n.id || n.nodeId);
         if (!aliveIds.includes(owner.nodeId)) {
           (req.log || log).info(

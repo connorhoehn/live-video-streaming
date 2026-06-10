@@ -62,6 +62,7 @@ class ClusterAdapter {
     // — in that fallback path we shorten the TTL to 100ms (see
     // _wireMembershipInvalidation).
     this._aliveNodesCache = { value: null, ts: 0 };
+    this._aliveIdSetCache = { value: null, ts: 0 }; // Set<nodeId>, co-cached with _aliveNodesCache
     this._aliveNodesCacheTtlMs = config.aliveNodesCacheTtlMs || 250;
     this._aliveNodesEventsWired = false;
   }
@@ -210,6 +211,7 @@ class ClusterAdapter {
 
     const invalidate = () => {
       this._aliveNodesCache = { value: null, ts: 0 };
+      this._aliveIdSetCache = { value: null, ts: 0 };
     };
 
     try {
@@ -373,6 +375,28 @@ class ClusterAdapter {
     const members = this._buildAliveNodes();
     this._aliveNodesCache = { value: members, ts: now };
     return members;
+  }
+
+  /**
+   * Memoized Set<nodeId> of alive members. Hot-path callers like the
+   * pre-WHIP middleware do `aliveIds.has(owner.nodeId)` to gate
+   * cross-pod redirects; building a Set per request was O(N) alloc.
+   * Co-invalidates with `_aliveNodesCache` on membership delta events.
+   *
+   * @returns {Set<string>}
+   */
+  aliveIdSet() {
+    if (!this._cluster) return new Set();
+    const now = Date.now();
+    const cache = this._aliveIdSetCache;
+    if (cache.value && (now - cache.ts) < this._aliveNodesCacheTtlMs) {
+      return cache.value;
+    }
+    const nodes = this.getAliveNodes(); // hits its own cache
+    const set = new Set();
+    for (const n of nodes) set.add(n.id);
+    this._aliveIdSetCache = { value: set, ts: now };
+    return set;
   }
 
   _buildAliveNodes() {
