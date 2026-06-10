@@ -30,7 +30,7 @@ resources:
 images:
   - name: live-streaming/sfu
     newName: 123456789012.dkr.ecr.us-east-1.amazonaws.com/lvs-sfu
-    newTag: "phase3-dualice"
+    newTag: "wave6-soak"
 
 patches:
   - path: coturn-loadbalancer-patch.yaml
