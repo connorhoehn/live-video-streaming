@@ -18,6 +18,13 @@ spec:
           env:
             - name: ICE_TRANSPORT_POLICY
               value: "all"
+            # Public browser URL — what ChannelRouter returns in
+            # whipUrl/whepUrl/wsUrl. Must match the LE-issued cert host
+            # in k8s/overlays/ec2/ingress.yaml. Without this, the SFU
+            # falls back to per-pod EIPs, which the browser can't
+            # HTTPS-validate (no cert for the IP).
+            - name: LVS_BROWSER_URL
+              value: "https://sfu-dev.connorhoehn.com"
             # Public TURN: override the cluster-internal default so
             # /api/ice-servers returns a browser-routable address. Without
             # this, clients receive `coturn.live-streaming.svc.cluster.local`

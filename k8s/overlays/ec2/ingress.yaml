@@ -1,10 +1,10 @@
 # Public ingress for EC2 / EKS. Exposes Admin UI + /api at
-#   https://streaming.example.com/
+#   https://sfu-dev.connorhoehn.com/
 # Prerequisites (install out-of-band in the cluster):
 #   - ingress-nginx controller
 #   - cert-manager + a LetsEncrypt ClusterIssuer named `letsencrypt-prod`
-#
-# Replace `streaming.example.com` with your real hostname before deploy.
+#   - Route53 CNAME sfu-dev.connorhoehn.com →
+#       k8s-ingressn-ingressn-e18acc1667-be964f808dfd17a2.elb.us-east-1.amazonaws.com
 ---
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
@@ -13,7 +13,7 @@ metadata:
 spec:
   acme:
     server: https://acme-v02.api.letsencrypt.org/directory
-    email: admin@example.com
+    email: connorhoehn@gmail.com
     privateKeySecretRef:
       name: letsencrypt-prod-account-key
     solvers:
@@ -35,10 +35,10 @@ spec:
   ingressClassName: nginx
   tls:
     - hosts:
-        - streaming.example.com
+        - sfu-dev.connorhoehn.com
       secretName: streaming-tls
   rules:
-    - host: streaming.example.com
+    - host: sfu-dev.connorhoehn.com
       http:
         paths:
           # Admin UI + SFU-served /api/* (channels, transports, WHIP, WHEP,
