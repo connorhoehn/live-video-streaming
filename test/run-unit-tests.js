@@ -78,6 +78,7 @@ const UNIT_TESTS = [
   'worker-pool.test.js',
   'cluster/peerLoad.test.js',
   'cluster/channel-router.test.js',
+  'cluster/channel-router-stampede.test.js',
   'channel-ownership-router.test.js',
   'chat-ws-server.test.js',
   'chat-ws.test.js',

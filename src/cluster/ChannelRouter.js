@@ -41,6 +41,7 @@ const http = require('http');
  */
 
 const { LeasedKVLock } = require('distributed-core/cluster/locks');
+const { RedisRateLimitStore } = require('distributed-core');
 const RedisLeaseStore = require('./RedisLeaseStore');
 const { composeLoadScore, pickLeastLoadedPeer } = require('./placement');
 const buildPlacementRegistry = require('./strategies/registry');
@@ -54,6 +55,31 @@ const {
 // single target per 10s window. Above this, the local pod claims (which
 // serializes via the lease race). See _checkClaimWindow.
 const MAX_INFLIGHT_CLAIMS = 8;
+
+/**
+ * Adapter: bridge node-redis v4 named-arg `eval` signature to the
+ * ioredis positional-arg signature that `RedisRateLimitStore` expects.
+ *
+ * node-redis v4:  client.eval(script, { keys, arguments })
+ * ioredis / dcore: client.eval(script, numKeys, ...args)
+ *
+ * Pattern mirrors `src/services/quotaEnforcer.js:153-163`.
+ *
+ * @param {object} nodeRedisClient  node-redis v4 client instance
+ * @returns {{ eval: Function, del: Function }}
+ */
+function makeRateLimitClient(nodeRedisClient) {
+  return {
+    eval(script, numKeys, ...args) {
+      const keys = args.slice(0, numKeys);
+      const arguments_ = args.slice(numKeys).map(String);
+      return nodeRedisClient.eval(script, { keys, arguments: arguments_ });
+    },
+    del(key) {
+      return nodeRedisClient.del(key);
+    },
+  };
+}
 
 // Score units to subtract from `selfScore` per current room-mate
 // (capped at 8 mates). ~1.5× CHANNEL_WEIGHT — meaningful pull but
@@ -225,10 +251,7 @@ class ChannelRouter {
       this._leaseStore = null;
     }
 
-    // Raw redis client — kept aside for the anti-stampede INCR counter
-    // (which RedisLeaseStore doesn't directly expose). Null in tests
-    // that don't pass deps.redisClient.
-    this._redisClient = deps.redisClient || null;
+    // (no _redisClient field — anti-stampede path uses _claimWindowStore)
 
     /**
      * arn → { lock, claimedAt, leaseExpiresAt }
@@ -251,6 +274,33 @@ class ChannelRouter {
       });
     } else {
       this._roomLeaseStore = null;
+    }
+
+    // Anti-stampede token-bucket (ADR-003 Phase 2 / hub#68 migration).
+    // Accepts an explicit `deps.claimWindowStore` so tests can inject
+    // `InMemoryRateLimitStore` without a real Redis client. In production,
+    // auto-constructed from deps.redisClient via the node-redis v4 →
+    // ioredis positional-arg adapter (makeRateLimitClient).
+    //
+    // Bucket semantics that match the old INCR+EXPIRE window:
+    //   capacity      = MAX_INFLIGHT_CLAIMS = 8
+    //   refillRate    = 8 / 10 = 0.8 tokens/s  (8 tokens per 10s window)
+    //   maxBurstSeconds = 10  (so maxTokens = min(8, 0.8*10) = 8)
+    //   keyPrefix     = 'lvs:rl:claim-window'  (new namespace; old
+    //                   'placement-claim-window:*' INCR keys expire
+    //                   naturally during rolling deploy — no collision)
+    if (deps.claimWindowStore) {
+      this._claimWindowStore = deps.claimWindowStore;
+    } else if (deps.redisClient) {
+      this._claimWindowStore = new RedisRateLimitStore({
+        client: makeRateLimitClient(deps.redisClient),
+        capacity: MAX_INFLIGHT_CLAIMS,
+        refillRate: MAX_INFLIGHT_CLAIMS / 10,
+        maxBurstSeconds: 10,
+        keyPrefix: 'lvs:rl:claim-window',
+      });
+    } else {
+      this._claimWindowStore = null;
     }
 
     /**
@@ -1246,25 +1296,20 @@ class ChannelRouter {
   }
 
   /**
-   * Anti-stampede check (ADR-003 Phase 2 closeout). Atomically INCR a
-   * per-target counter with a 10s TTL; reject the redirect if the
-   * counter exceeds MAX_INFLIGHT_CLAIMS. Returns true (allow) on Redis
-   * error so liveness is preserved when the counter can't be read.
+   * Anti-stampede check (ADR-003 Phase 2 / hub#68). Single atomic Lua
+   * EVAL via dcore RedisRateLimitStore — replaces the non-atomic
+   * INCR + EXPIRE pair. Token-bucket (8 tokens / 10s window); take(1)
+   * per redirect candidate. Returns true (allow) when no store is
+   * configured or on any Redis error, preserving fail-open liveness.
    *
    * @param {string} targetNodeId
    * @returns {Promise<boolean>} true to allow the redirect
    */
   async _checkClaimWindow(targetNodeId) {
-    if (!this._redisClient || !targetNodeId) return true;
-    const WINDOW_SEC = 10;
-    const key = `placement-claim-window:${targetNodeId}`;
+    if (!this._claimWindowStore || !targetNodeId) return true;
     try {
-      const count = await this._redisClient.incr(key);
-      // EXPIRE on every INCR — Redis treats EXPIRE on existing keys as
-      // a sliding-window reset which is what we want for stampede
-      // detection. Use `EX` semantics; node-redis v4 takes seconds.
-      await this._redisClient.expire(key, WINDOW_SEC);
-      return Number(count) <= MAX_INFLIGHT_CLAIMS;
+      const result = await this._claimWindowStore.take(targetNodeId);
+      return result.allowed;
     } catch (err) {
       // Fail-open: prefer doing the redirect over blocking the user.
       this.logger.debug({ targetNodeId, err: err && err.message },
