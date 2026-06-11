@@ -32,7 +32,14 @@ spec:
             # themselves alongside the others. PORT=3001 → clusterPort 4101
             # (formula in src/app.js loadConfig).
             - name: SEED_NODES
-              value: "sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101"
+              value: "sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101,sfu-3.sfu:4101,sfu-4.sfu:4101,sfu-5.sfu:4101"
+            # Cloud each pod has its own pod-IP, so the per-pod-ordinal RTC
+            # port shift (legacy local-dev affordance) is unnecessary AND
+            # actively collides at ordinal=3: ordinal*10 lands the internal
+            # UDP base at 40030, which already belongs to MEDIASOUP_EXTERNAL_UDP_PORT.
+            # Disable the shift; rely on per-pod IPs for isolation.
+            - name: MEDIASOUP_RTC_TCP_PORT_PER_POD
+              value: "false"
             # ADR-003 routing flags (MESH_FANOUT_FILTER_ENABLED,
             # LVS_PLACEMENT_AWARE_CLAIM, LVS_PLACEMENT_PIPELINE,
             # LVS_WHEP_AFFINITY_REDIRECT_ENABLED, LVS_AFFINITY_BONUS,
