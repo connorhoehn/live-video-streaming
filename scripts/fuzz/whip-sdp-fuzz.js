@@ -308,7 +308,7 @@ function shellEscapeSingle(s) {
 function createChannelOnCluster(adminToken) {
   // POST /api/channels via kubectl exec sfu-0 to itself.
   const body = JSON.stringify({ name: `fuzz-${Date.now()}-${randInt(1e6)}` });
-  const cmd = `kubectl exec -n live-streaming sfu-0 -- wget -q -O - ` +
+  const cmd = `kubectl ${process.env.KUBECTL_CONTEXT?"--context="+process.env.KUBECTL_CONTEXT:""} exec -n live-streaming sfu-0 -- wget -q -O - ` +
     `--header="Authorization: Bearer ${adminToken}" ` +
     `--header="Content-Type: application/json" ` +
     `--post-data='${shellEscapeSingle(body)}' ` +
@@ -325,13 +325,13 @@ function postWhipOnCluster(adminToken, arn, sdp) {
   // shell-evil chars, then wget with --post-file.
   const b64 = Buffer.from(sdp, 'utf8').toString('base64');
   const arnEnc = encodeURIComponent(arn);
-  const stage = `kubectl exec -n live-streaming sfu-0 -- sh -c 'echo ${b64} | base64 -d > /tmp/fuzz.sdp'`;
+  const stage = `kubectl ${process.env.KUBECTL_CONTEXT?"--context="+process.env.KUBECTL_CONTEXT:""} exec -n live-streaming sfu-0 -- sh -c 'echo ${b64} | base64 -d > /tmp/fuzz.sdp'`;
   execSync(stage, { timeout: 15000 });
   // wget on the pod busybox returns nonzero on 4xx/5xx, hiding the
   // status. Capture status with curl-style if available; busybox wget
   // does -S to print headers to stderr. Use a sh -c that prints the
   // HTTP status from the headers stderr.
-  const cmd = `kubectl exec -n live-streaming sfu-0 -- sh -c ` +
+  const cmd = `kubectl ${process.env.KUBECTL_CONTEXT?"--context="+process.env.KUBECTL_CONTEXT:""} exec -n live-streaming sfu-0 -- sh -c ` +
     `'wget -S -q -O /tmp/fuzz.resp ` +
     `--header="Authorization: Bearer ${adminToken}" ` +
     `--header="Content-Type: application/sdp" ` +
@@ -354,7 +354,7 @@ function postWhipOnCluster(adminToken, arn, sdp) {
 function deleteChannelOnCluster(adminToken, arn) {
   try {
     const arnEnc = encodeURIComponent(arn);
-    execSync(`kubectl exec -n live-streaming sfu-0 -- wget -q -O /dev/null ` +
+    execSync(`kubectl ${process.env.KUBECTL_CONTEXT?"--context="+process.env.KUBECTL_CONTEXT:""} exec -n live-streaming sfu-0 -- wget -q -O /dev/null ` +
       `--method=DELETE --header="Authorization: Bearer ${adminToken}" ` +
       `http://localhost:3001/api/channels/${arnEnc}`,
       { timeout: 10000, stdio: 'ignore' });

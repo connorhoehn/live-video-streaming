@@ -434,16 +434,39 @@ function makeWhipHandler(deps) {
         catch (_) { /* */ }
       }
       for (const plan of mediaPlans) {
-        const p = await deps.transportManager.createProducer(tInfo.id, {
-          kind: plan.kind,
-          rtpParameters: plan.rtpParameters,
-          // Producer-state envelope (extensible). Initial state lives on
-          // appData.state and is mutated via the PATCH endpoint. Tag the
-          // owner here so the endpoint's authz check has a direct hop
-          // instead of walking roomManager (still walks today; keeping
-          // the tag is forward-cheap and lets us tighten later).
-          appData: { participantId, kind: plan.kind, state: defaultProducerState() },
-        });
+        // Wave 6 cluster-fuzz follow-up: mediasoup `transport.produce()`
+        // throws `UnsupportedError` on unrecognized codecs (e.g. H264
+        // when only VP8 is in the router config) and `TypeError: missing
+        // codec.payloadType` when the SDP omits payloadType. These are
+        // CLIENT errors (malformed/unsupported offer), not server errors.
+        // Catch + return 406 Not Acceptable so adversarial WHIPs don't
+        // bubble to the generic 500 handler.
+        let p;
+        try {
+          p = await deps.transportManager.createProducer(tInfo.id, {
+            kind: plan.kind,
+            rtpParameters: plan.rtpParameters,
+            // Producer-state envelope (extensible). Initial state lives on
+            // appData.state and is mutated via the PATCH endpoint. Tag the
+            // owner here so the endpoint's authz check has a direct hop
+            // instead of walking roomManager (still walks today; keeping
+            // the tag is forward-cheap and lets us tighten later).
+            appData: { participantId, kind: plan.kind, state: defaultProducerState() },
+          });
+        } catch (produceErr) {
+          const msg = (produceErr && produceErr.message) || 'producer rejected';
+          const isClientError = produceErr && (
+            produceErr.name === 'UnsupportedError' ||
+            produceErr.name === 'TypeError' ||
+            /unsupported codec|missing codec\.payloadType|invalid /i.test(msg)
+          );
+          if (isClientError) {
+            req.log.warn({ err: msg, kind: plan.kind }, 'WHIP producer rejected — 406');
+            metrics.observeWhip('fail', (Date.now() - whipStart) / 1000);
+            return res.status(406).type('text/plain').send(`unsupported or malformed offer: ${msg}`);
+          }
+          throw produceErr;
+        }
         const live = deps.transportManager.getProducer(p.id);
         producers.push(live);
         await deps.roomManager.addProducerToParticipant(arn, participantId, p.id, { kind: plan.kind });
