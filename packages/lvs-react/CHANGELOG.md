@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.0 — 2026-06-10 (session-sharing API, drop-in parity)
+
+New API surface mirroring the session-sharing symbols realtime-modules
+added to `client/video` after v0.11.1 — restores 58/58 on the drop-in
+compat test (`test/compat.test.js`).
+
+- **`LVSHangoutSessionProvider`** — mounts `useLVSHangout(opts)` ONCE at
+  its boundary and shares the result via context, so multiple downstream
+  consumers reuse the same call session: one stage-WS subscription, one
+  set of WHEP PCs, one camera stream. Props:
+  `{ opts: UseLVSHangoutOptions, children? }`
+  (`LVSHangoutSessionProviderProps`). Re-key the session by passing a
+  React `key` derived from the identity tuple.
+- **`useLVSHangoutShared()`** — reads the shared `UseLVSHangoutResult`
+  from context. **Throws** when called outside the provider (matches
+  realtime-modules; no silent fallback) — a consumer needing its own
+  session should call `useLVSHangout()` directly.
+- **`LVSHangoutSessionContext`** — the raw context, exposed for advanced
+  consumers (custom providers, tests).
+
+Implemented over lvs-react's own `useLVSHangout` — no realtime-modules
+import. Minor bump: additive public API.
+
 ## 0.4.2 — 2026-06-10 (publishable to GitHub Packages, A4-prep)
 
 No runtime behavior changes.

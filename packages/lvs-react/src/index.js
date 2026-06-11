@@ -4,6 +4,11 @@
 
 export { LVSProvider, useLVSContext, useSafeLVSContext, resolveLVSConfig } from './LVSProvider.js';
 export { useLVSHangout } from './useLVSHangout.js';
+export {
+  LVSHangoutSessionContext,
+  LVSHangoutSessionProvider,
+  useLVSHangoutShared,
+} from './useLVSHangoutShared.js';
 export { useLVSPublisher } from './useLVSPublisher.js';
 export { useLVSSubscriber } from './useLVSSubscriber.js';
 export { useLVSRecordings, useLVSHlsPlayer, useLiveCaptions } from './stubs.js';

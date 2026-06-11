@@ -145,6 +145,39 @@ export interface UseLVSHangoutResult {
 export function useLVSHangout(opts: UseLVSHangoutOptions): UseLVSHangoutResult;
 
 // -----------------------------------------------------------------------------
+// useLVSHangoutShared — context-shared session
+// -----------------------------------------------------------------------------
+
+/**
+ * React context carrying the shared useLVSHangout session. Most callers
+ * should not read this directly — use {@link useLVSHangoutShared}
+ * instead. Exposed mostly for advanced consumers (custom providers,
+ * tests).
+ */
+export const LVSHangoutSessionContext: import('react').Context<UseLVSHangoutResult | null>;
+
+export interface LVSHangoutSessionProviderProps {
+  /** Options forwarded to the underlying useLVSHangout call. */
+  opts: UseLVSHangoutOptions;
+  children?: ReactNode;
+}
+
+/**
+ * Provider that mounts useLVSHangout ONCE at its boundary so multiple
+ * downstream consumers share the same session — one stage-WS
+ * subscription, one set of WHEP PCs, one camera stream.
+ */
+export function LVSHangoutSessionProvider(props: LVSHangoutSessionProviderProps): JSX.Element;
+
+/**
+ * Read the shared useLVSHangout session from context. Throws when called
+ * outside {@link LVSHangoutSessionProvider}. The returned value is the
+ * SAME object as the underlying useLVSHangout(opts) at the provider
+ * boundary — no additional stage-WS subscription per consumer.
+ */
+export function useLVSHangoutShared(): UseLVSHangoutResult;
+
+// -----------------------------------------------------------------------------
 // useLVSPublisher / useLVSSubscriber
 // -----------------------------------------------------------------------------
 
