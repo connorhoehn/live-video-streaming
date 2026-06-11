@@ -31,8 +31,11 @@ spec:
             # All 3 pods get the same seed list — they harmlessly seed from
             # themselves alongside the others. PORT=3001 → clusterPort 4101
             # (formula in src/app.js loadConfig).
+            # Keep SEED_NODES small — dcore discovers the rest via gossip.
+            # Listing a non-existent pod (e.g. sfu-5 when replicas=5) makes
+            # dcore bootstrap block on DNS resolution that never resolves.
             - name: SEED_NODES
-              value: "sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101,sfu-3.sfu:4101,sfu-4.sfu:4101,sfu-5.sfu:4101"
+              value: "sfu-0.sfu:4101,sfu-1.sfu:4101,sfu-2.sfu:4101"
             # Cloud each pod has its own pod-IP, so the per-pod-ordinal RTC
             # port shift (legacy local-dev affordance) is unnecessary AND
             # actively collides at ordinal=3: ordinal*10 lands the internal
