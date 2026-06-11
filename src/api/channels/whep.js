@@ -84,6 +84,49 @@ const pickoff = require('./pickoff');
  * Exported on `module.exports.computeSustainedPliInterval` for unit
  * tests; consumers should not import this from outside the WHEP path.
  */
+/**
+ * Wave 6 Stream C Wall 1b — parse a WHEP `Prefer-Layer` header.
+ *
+ * Accepts: `Prefer-Layer: spatial=<int>[,temporal=<int>]`. Both `spatial`
+ * and `temporal` are optional individually; either or both may be present.
+ * Whitespace tolerated. Order is not enforced.
+ *
+ * Returns:
+ *   - `null` if the header is absent, empty, or fully malformed.
+ *   - `{ spatialLayer?, temporalLayer? }` with the parsed integer fields
+ *     (`undefined` for whichever wasn't present / wasn't a valid int).
+ *
+ * Layer integers are clamped to [0, 31]. mediasoup's setPreferredLayers
+ * will reject negatives or non-integers anyway, but we filter early so a
+ * `spatial=foo` field doesn't poison the rest of the parse.
+ *
+ * Exported on `module.exports.parsePreferLayer` for unit tests.
+ */
+function parsePreferLayer(headerValue) {
+  if (typeof headerValue !== 'string') return null;
+  const raw = headerValue.trim();
+  if (!raw) return null;
+  const out = {};
+  for (const part of raw.split(',')) {
+    const kv = part.trim();
+    if (!kv) continue;
+    const eq = kv.indexOf('=');
+    if (eq <= 0) continue;
+    const key = kv.slice(0, eq).trim().toLowerCase();
+    const val = kv.slice(eq + 1).trim();
+    if (key !== 'spatial' && key !== 'temporal') continue;
+    if (val === '') continue;
+    // Strict integer match — rejects "foo", "1.5", "1px", "" etc.
+    if (!/^\d+$/.test(val)) continue;
+    const n = Number(val);
+    if (!Number.isInteger(n) || n < 0 || n > 31) continue;
+    if (key === 'spatial') out.spatialLayer = n;
+    else out.temporalLayer = n;
+  }
+  if (Object.keys(out).length === 0) return null;
+  return out;
+}
+
 function computeSustainedPliInterval(baseIntervalMs, videoConsumerCount) {
   if (!Number.isFinite(baseIntervalMs) || baseIntervalMs <= 0) baseIntervalMs = 2000;
   if (!Number.isFinite(videoConsumerCount) || videoConsumerCount < 1) return baseIntervalMs;
@@ -437,6 +480,19 @@ module.exports = (deps) => {
       return res.status(400).type('text/plain').send('malformed SDP offer');
     }
 
+    // Wave 6 Stream C Wall 1b — optional Prefer-Layer header that lets a
+    // WHEP viewer pin to a specific simulcast layer (e.g. mobile/low-bw
+    // clients can ask for spatial=0). Default (header absent / malformed)
+    // is the legacy behavior: mediasoup picks the highest layer it can.
+    // Header forms accepted:
+    //   Prefer-Layer: spatial=0
+    //   Prefer-Layer: spatial=1,temporal=2
+    //   Prefer-Layer: temporal=1
+    const preferLayer = parsePreferLayer(req.headers && req.headers['prefer-layer']);
+    if (preferLayer) {
+      req.log.info({ preferLayer }, 'WHEP Prefer-Layer header received');
+    }
+
     // The WHEP requester's OWN participant identity (used to track the
     // consumer transport in the room). This is distinct from the OPTIONAL
     // ?participantId= query param that tells us which PUBLISHER they want
@@ -585,6 +641,70 @@ module.exports = (deps) => {
       });
       req.log.info({ consumerId: c.consumer.id, producerId, kind: m.type }, 'WHEP consumer created');
       consumers.push(c.consumer);
+
+      // Wave 6 Stream C Wall 1b — per-consumer simulcast layer selection.
+      //
+      // If the WHEP request carried a Prefer-Layer header, push it down to
+      // mediasoup. Audio consumers (and non-simulcast video) throw on
+      // setPreferredLayers — swallow silently so consumers without layered
+      // routing degrade to the default (highest available layer).
+      //
+      // The layerschange listener wires the appData layers AND a Prom gauge
+      // so per-consumer layer state is observable end-to-end.
+      if (preferLayer && c.consumer.kind === 'video') {
+        try {
+          const p = c.consumer.setPreferredLayers(preferLayer);
+          if (p && typeof p.catch === 'function') {
+            p.catch((err) => {
+              req.log.debug({
+                err: err && err.message,
+                consumerId: c.consumer.id,
+                preferLayer,
+              }, 'WHEP setPreferredLayers rejected (non-simulcast consumer?) — falling back to default');
+            });
+          }
+        } catch (err) {
+          // Synchronous throw — non-simulcast consumer, mock in tests, etc.
+          // Don't fail the WHEP; the consumer just runs at the default layer.
+          req.log.debug({
+            err: err && err.message,
+            consumerId: c.consumer.id,
+            preferLayer,
+          }, 'WHEP setPreferredLayers threw (non-simulcast consumer?) — falling back to default');
+        }
+      }
+
+      // layerschange: mediasoup notifies us whenever the active spatial/
+      // temporal layer changes (either because we called setPreferredLayers
+      // or because the publisher's bitrate ladder shifted). Mirror onto
+      // appData so the QoE collector can label sfu_stream_bitrate_bps with
+      // the active layer, and into sfu_consumer_active_layer for direct
+      // observability.
+      try {
+        if (typeof c.consumer.on === 'function') {
+          // Initialize appData so the qoeCollector sees a consistent shape
+          // even before the first layerschange event fires.
+          if (!c.consumer.appData) c.consumer.appData = {};
+          c.consumer.on('layerschange', (layers) => {
+            const spatial = layers && Number.isFinite(layers.spatialLayer) ? layers.spatialLayer : null;
+            const temporal = layers && Number.isFinite(layers.temporalLayer) ? layers.temporalLayer : null;
+            if (!c.consumer.appData) c.consumer.appData = {};
+            c.consumer.appData.spatialLayer = spatial;
+            c.consumer.appData.temporalLayer = temporal;
+            try {
+              metrics.setConsumerActiveLayer({
+                consumerId: c.consumer.id,
+                kind: c.consumer.kind,
+                spatial,
+                temporal,
+              });
+            } catch (_) { /* metrics shouldn't crash the consumer lifecycle */ }
+          });
+        }
+      } catch (err) {
+        req.log.warn({ err: err && err.message, consumerId: c.consumer.id },
+                     'WHEP layerschange listener wiring failed (continuing)');
+      }
       // 2026-06-03 — fire an IMMEDIATE keyframe request the instant the
       // video consumer is created, before the answer is even built. mediasoup
       // does send an internal PLI on consume(), but only once and only when
@@ -744,6 +864,11 @@ module.exports = (deps) => {
       const consumerIds = consumers.map(c => c.id);
       req.log.info({ consumerIds, consumerCount: consumers.length }, 'WHEP session cleanup triggered — closing consumers');
       for (const c of consumers) {
+        // Wave 6 Stream C Wall 1b — drop the per-consumer active-layer
+        // gauge series so the registry doesn't grow unbounded across
+        // session churn. Idempotent + bounded — no-op for consumers
+        // that never received a layerschange event.
+        try { metrics.clearConsumerActiveLayer(c.id); } catch (_) {}
         try { c.close(); } catch (_) {}
       }
       if (deps.quotaEnforcer && tInfo._viewerIncremented) {
@@ -1045,3 +1170,4 @@ module.exports = (deps) => {
 };
 
 module.exports.computeSustainedPliInterval = computeSustainedPliInterval;
+module.exports.parsePreferLayer = parsePreferLayer;

@@ -120,12 +120,21 @@ class QoeCollector {
             for (const [, consumer] of t.appData.consumers.entries()) {
               const sample = await this._safeStats(consumer);
               if (!sample) continue;
+              // Wave 6 Stream C Wall 1b — pull the active simulcast layer
+              // off appData so the per-layer bitrate gauge can label it.
+              // null sentinels normalize to '-1' string in _publish().
+              const sLayer = consumer.appData && Number.isFinite(consumer.appData.spatialLayer)
+                ? consumer.appData.spatialLayer : null;
+              const tLayer = consumer.appData && Number.isFinite(consumer.appData.temporalLayer)
+                ? consumer.appData.temporalLayer : null;
               this.streamStats.set(consumer.id, {
                 kind: consumer.kind,
                 role: 'consumer',
                 roomId: info.roomId || null,
                 participantId: info.participantId || null,
                 producerId: consumer.producerId || null,
+                spatialLayer: sLayer,
+                temporalLayer: tLayer,
                 ...sample
               });
               seen.add(consumer.id);
@@ -343,9 +352,24 @@ class QoeCollector {
         role: s.role || 'unknown',
         node_id: nodeId
       };
+      // Wave 6 Stream C Wall 1b — sfu_stream_bitrate_bps carries
+      // spatial_layer + temporal_layer for per-layer attribution. Other
+      // stream-prefixed gauges keep the 4-label shape (no layer cross-cut
+      // wanted there; packet-loss / jitter / rtt don't differ usefully
+      // per simulcast layer). Sentinel '-1' represents "non-simulcast or
+      // unknown" so the series is always dimensionally consistent.
+      const spatialLabel = (s.spatialLayer == null || !Number.isFinite(s.spatialLayer))
+        ? '-1' : String(Math.trunc(s.spatialLayer));
+      const temporalLabel = (s.temporalLayer == null || !Number.isFinite(s.temporalLayer))
+        ? '-1' : String(Math.trunc(s.temporalLayer));
+      const bitrateLbls = {
+        ...lbls,
+        spatial_layer: spatialLabel,
+        temporal_layer: temporalLabel,
+      };
       const key = `${id}|${lbls.kind}|${lbls.role}`;
       this._liveStreamLabels.add(key);
-      g.streamBitrate.set(lbls, s.bitrate || 0);
+      g.streamBitrate.set(bitrateLbls, s.bitrate || 0);
       g.streamPacketsLost.set(lbls, s.packetsLost || 0);
       g.streamPackets.set(lbls, s.packetCount || 0);
       g.streamBytes.set(lbls, s.byteCount || 0);

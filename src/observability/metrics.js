@@ -102,7 +102,12 @@ const nodeTotalBitrate = new promClient.Gauge({
 const streamBitrate = new promClient.Gauge({
   name: 'sfu_stream_bitrate_bps',
   help: 'Per-stream bitrate (bits per second)',
-  labelNames: ['producer_id', 'kind', 'role', 'node_id'],
+  // Wave 6 Stream C Wall 1b: spatial_layer + temporal_layer added so per-layer
+  // bitrate is observable. `-1` is the sentinel for "non-simulcast or layer
+  // unknown" (consumer.appData.spatialLayer hasn't been populated by a
+  // layerschange event yet) — keeps a single-encoding consumer's series
+  // dimensionally compatible with the simulcast case.
+  labelNames: ['producer_id', 'kind', 'role', 'node_id', 'spatial_layer', 'temporal_layer'],
   registers: [register]
 });
 
@@ -510,6 +515,71 @@ const hlsSegmentWatchdog = new promClient.Counter({
   labelNames: ['node_id', 'arn_hash'],
   registers: [register]
 });
+
+// Wave 6 Stream C Wall 1b — per-consumer active simulcast layer.
+//
+// Tracks the current spatial/temporal layer mediasoup has selected for
+// each consumer. Driven by `consumer.on('layerschange', ...)`. The label
+// set is high-cardinality by `consumer_id`, but per-consumer series are
+// cleaned up via `clearConsumerActiveLayer` on consumer close, so the
+// in-memory footprint scales with live viewers, not lifetime viewers.
+//
+// `spatial`/`temporal` are stringified ints; the sentinel `-1` represents
+// the "no preference / unset" state (initial value before mediasoup
+// emits a layerschange — also what we set when a viewer sends no
+// Prefer-Layer header at all).
+const consumerActiveLayer = new promClient.Gauge({
+  name: 'sfu_consumer_active_layer',
+  help: 'Currently-active spatial/temporal simulcast layer per WHEP consumer (driven by mediasoup layerschange events)',
+  labelNames: ['node_id', 'consumer_id', 'kind', 'spatial', 'temporal'],
+  registers: [register]
+});
+
+// Track which (consumer_id) currently has an active series so
+// `clearConsumerActiveLayer` can wipe every layer-tuple variant a single
+// consumer wandered through (otherwise a consumer that walked s=0→s=1
+// would leak both series until process exit).
+const _consumerActiveLayerSeen = new Map(); // consumerId -> Set<`kind|spatial|temporal`>
+
+function _layerStr(v) {
+  if (v == null) return '-1';
+  if (!Number.isFinite(v)) return '-1';
+  return String(Math.trunc(v));
+}
+
+const _CONSUMER_LAYER_KINDS = new Set(['audio', 'video', 'screen']);
+function setConsumerActiveLayer({ consumerId, kind, spatial, temporal }) {
+  if (!consumerId) return;
+  const k = _CONSUMER_LAYER_KINDS.has(kind) ? kind : 'video';
+  const s = _layerStr(spatial);
+  const t = _layerStr(temporal);
+  // Remove the prior series for this consumer (if any) before stamping
+  // the new one — without this we'd leave a stale `spatial=0` gauge
+  // sitting at 1 forever after a layerswitch to spatial=1.
+  const prior = _consumerActiveLayerSeen.get(consumerId);
+  if (prior) {
+    for (const key of prior) {
+      const [pk, ps, pt] = key.split('|');
+      try { consumerActiveLayer.remove(nodeLabel(), consumerId, pk, ps, pt); } catch (_) {}
+    }
+    prior.clear();
+  }
+  try { consumerActiveLayer.labels(nodeLabel(), consumerId, k, s, t).set(1); } catch (_) {}
+  const set = prior || new Set();
+  set.add(`${k}|${s}|${t}`);
+  _consumerActiveLayerSeen.set(consumerId, set);
+}
+
+function clearConsumerActiveLayer(consumerId) {
+  if (!consumerId) return;
+  const prior = _consumerActiveLayerSeen.get(consumerId);
+  if (!prior) return;
+  for (const key of prior) {
+    const [pk, ps, pt] = key.split('|');
+    try { consumerActiveLayer.remove(nodeLabel(), consumerId, pk, ps, pt); } catch (_) {}
+  }
+  _consumerActiveLayerSeen.delete(consumerId);
+}
 
 // Wave 6 Stream D — StreamEventsHub membership-aware unicast.
 // Counts each peer.sendToPeer('stream-events', ...) the local hub issued —
@@ -1234,5 +1304,8 @@ module.exports = {
   observeRecordingUpload,
   // Wave 6 Stream D — StreamEventsHub membership-aware unicast
   incStreamEventsTargetedDelivered,
+  // Wave 6 Stream C Wall 1b — per-consumer simulcast layer SLI
+  setConsumerActiveLayer,
+  clearConsumerActiveLayer,
   nodeLabel
 };
