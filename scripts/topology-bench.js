@@ -27,6 +27,8 @@ function arg(flag, defValue) {
 }
 
 const NS = arg('--ns', 'live-streaming');
+const CTX = arg('--context', process.env.KUBECTL_CONTEXT || '');
+const CTX_FLAG = CTX ? `--context=${CTX}` : '';
 const ROOMS = Number(arg('--rooms', 20));
 const PEERS = Number(arg('--peers', 4));
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
@@ -38,7 +40,7 @@ if (!ADMIN_TOKEN) {
 // Discover SFU pods.
 function discoverPods() {
   const out = execSync(
-    `kubectl -n ${NS} get pods -l app=sfu --no-headers -o custom-columns=NAME:.metadata.name --field-selector=status.phase=Running`,
+    `kubectl ${CTX_FLAG} -n ${NS} get pods -l app=sfu --no-headers -o custom-columns=NAME:.metadata.name --field-selector=status.phase=Running`,
     { encoding: 'utf8' }
   );
   return out.trim().split('\n').filter(Boolean);
@@ -47,6 +49,7 @@ function discoverPods() {
 // Run a curl from a pod, return { status, body }.
 function curlFrom(pod, method, path, body, contentType = 'application/json') {
   const args = [
+    ...(CTX_FLAG ? [CTX_FLAG] : []),
     'exec', '-n', NS, pod, '--',
     'wget', '-qO-', '-S',
     '--method', method,
@@ -68,7 +71,7 @@ function curlFrom(pod, method, path, body, contentType = 'application/json') {
 }
 
 function metricMap(pod) {
-  const out = execSync(`kubectl -n ${NS} exec ${pod} -- wget -qO- http://localhost:3001/api/metrics`, { encoding: 'utf8' });
+  const out = execSync(`kubectl ${CTX_FLAG} -n ${NS} exec ${pod} -- wget -qO- http://localhost:3001/api/metrics`, { encoding: 'utf8' });
   const m = {};
   for (const line of out.split('\n')) {
     if (line.startsWith('#') || !line.trim()) continue;
@@ -144,7 +147,7 @@ async function main() {
   for (const { arn } of created) {
     const entry = pods[0];
     try {
-      const out = execSync(`kubectl -n ${NS} exec ${entry} -- wget -qO- --header="Authorization: Bearer ${ADMIN_TOKEN}" "http://localhost:3001/api/route/${encodeURIComponent(arn)}"`, { encoding: 'utf8' });
+      const out = execSync(`kubectl ${CTX_FLAG} -n ${NS} exec ${entry} -- wget -qO- --header="Authorization: Bearer ${ADMIN_TOKEN}" "http://localhost:3001/api/route/${encodeURIComponent(arn)}"`, { encoding: 'utf8' });
       const j = JSON.parse(out);
       owners[arn] = j.ownerNodeId || j.owner || 'unknown';
     } catch (err) {
