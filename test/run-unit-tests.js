@@ -139,6 +139,7 @@ const UNIT_TESTS = [
   'storage-local.test.js',
   'storage-s3-multipart.test.js',
   'transcription-enqueuer.test.js',
+  'anti-stampede-multi-pod.test.js',
   'StreamEventsHub.test.js',
   'tap-manager.test.js',
   'thumbnail-manager.test.js',
