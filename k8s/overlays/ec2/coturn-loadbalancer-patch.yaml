@@ -45,7 +45,7 @@ spec:
             - name: LB_HOSTNAME
               # NLB hostname allocated by the coturn Service. Stable for the
               # lifetime of the LB; if recreated, update this value.
-              value: "k8s-livestre-coturn-f163024040-783be5d1534dcd23.elb.us-east-1.amazonaws.com"
+              value: "k8s-livestre-coturn-f60c528c48-0c64a51d60e17814.elb.us-east-1.amazonaws.com"
           volumeMounts:
             - name: coturn-shared
               mountPath: /shared
