@@ -543,19 +543,23 @@ module.exports = (dependencies) => {
     }]);
   });
 
-  // Full pipeline state snapshot (one curl to see everything)
-  router.get('/debug/state', debugState(dependencies));
+  // Full pipeline state snapshot (one curl to see everything).
+  // Auth-gated: exposes participant IDs, transport states, and room topology.
+  // Wave 7 Stream 1.1 — previously "no auth required" (info-disclosure fix).
+  router.get('/debug/state', adminAuth, debugState(dependencies));
   // Raw distributed-core membership snapshot (statuses + lastSeen + metadata).
-  // Polled to diagnose gossip instability post-K2.
-  router.get('/debug/cluster-membership', debugClusterMembership(dependencies));
-  // Aggregated state from all cluster nodes
-  router.get('/debug/aggregate', debugAggregate(dependencies));
+  // Auth-gated: exposes cluster topology (IP addresses, gossip ports, peer IDs).
+  router.get('/debug/cluster-membership', adminAuth, debugClusterMembership(dependencies));
+  // Aggregated state from all cluster nodes.
+  // Auth-gated: fans out to every pod's /debug/state — doubly sensitive.
+  router.get('/debug/aggregate', adminAuth, debugAggregate(dependencies));
 
   // ICE / mediasoup listenInfo + announcedAddress diagnostic. First port
   // of call when a publisher reports "DTLS never completes" — distinguishes
   // misconfigured announcedAddress / kubectl port-forward UDP gaps / pod
   // IP NAT from real network-path failures. See ice-config.js header.
-  router.get('/debug/ice-config', debugIceConfig(dependencies));
+  // Auth-gated: exposes DTLS/ICE configuration details.
+  router.get('/debug/ice-config', adminAuth, debugIceConfig(dependencies));
 
   // Diagnostic: dump live transport/consumer/producer state (hub#1040)
   // Returns { webRtc: [...], pipe: [...] } — pipe transports surface
@@ -563,7 +567,9 @@ module.exports = (dependencies) => {
   // failure (publisher's WebRtc bytesRecv=0) from pipe failure (publisher
   // has bytes but pipe.bytesSent on source pod is 0) from egress failure
   // (pipe arrived on remote pod but the local Consumer doesn't forward).
-  router.get('/diag', async (req, res) => {
+  // Auth-gated: exposes DTLS/ICE state, participant IDs, producer/consumer IDs.
+  // Wave 7 Stream 1.1 — previously unauthenticated (info-disclosure fix).
+  router.get('/diag', adminAuth, async (req, res) => {
     const tm = dependencies.transportManager;
 
     async function dumpTransport(id, info) {
