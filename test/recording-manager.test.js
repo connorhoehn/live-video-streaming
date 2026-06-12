@@ -824,6 +824,100 @@ async function testStopAllRecordings() {
   restoreBackend();
 }
 
+// --- Wave 7 Stream 3.4: recordings list lTrim cap test ---
+
+async function testRecordingsListLTrimCap() {
+  // Verify that _persistRecord caps the Redis list at LVS_RECORDING_LIST_MAX_ENTRIES
+  // (default 500) by calling lTrim after every rPush. Push 502 entries and
+  // assert the list never exceeds 500.
+
+  const RecordingManager = require('../src/recording/RecordingManager');
+  const outputDir = path.join(__dirname, '../.tmp/test-recordings-ltrim');
+
+  // In-memory Redis list simulation.
+  const store = new Map();
+  const lTrimCalls = [];
+
+  const fakeRedis = {
+    connected: true,
+    client: {
+      async rPush(key, value) {
+        if (!store.has(key)) store.set(key, []);
+        store.get(key).push(value);
+      },
+      async lTrim(key, start, end) {
+        lTrimCalls.push({ key, start, end });
+        const list = store.get(key);
+        if (!list) return;
+        // Redis lTrim(-cap, -1) keeps the tail `cap` entries.
+        const trimmed = end === -1 && start < 0
+          ? list.slice(start)           // negative start = from end
+          : list.slice(start, end + 1);
+        store.set(key, trimmed);
+      },
+      async lRange(key, start, end) {
+        const list = store.get(key) || [];
+        return end === -1 ? list.slice(start) : list.slice(start, end + 1);
+      },
+    }
+  };
+
+  const channelStore = {
+    redis: fakeRedis,
+    async get() { return null; },
+  };
+
+  const mgr = new RecordingManager({
+    router: mockRouter(),
+    transportManager: mockTransportManager(),
+    channelStore,
+    roomManager: mockRoomManager(),
+    meshPipeManager: mockMeshPipeManager(),
+    webhookDispatcher: mockWebhookDispatcher(),
+    outputDir,
+  });
+
+  const arn = 'arn:test:ltrim-cap';
+  const cap = 500;
+
+  // Override env so the cap is deterministic regardless of process env.
+  const prevEnv = process.env.LVS_RECORDING_LIST_MAX_ENTRIES;
+  process.env.LVS_RECORDING_LIST_MAX_ENTRIES = String(cap);
+
+  try {
+    // Push 502 entries via _persistRecord.
+    for (let i = 0; i < 502; i++) {
+      await mgr._persistRecord(arn, { recordingId: `rec-${i}`, index: i });
+    }
+
+    // After 502 rPush+lTrim calls, the list should be exactly `cap` long.
+    const list = store.get(`recordings:${arn}`) || [];
+    assert.strictEqual(list.length, cap,
+      `Expected list length ${cap}, got ${list.length}`);
+
+    // lTrim must have been called once per rPush.
+    assert.strictEqual(lTrimCalls.length, 502,
+      `Expected 502 lTrim calls, got ${lTrimCalls.length}`);
+
+    // Every lTrim call must target the correct key with -cap/-1 bounds.
+    for (const call of lTrimCalls) {
+      assert.strictEqual(call.key, `recordings:${arn}`, 'lTrim key mismatch');
+      assert.strictEqual(call.start, -cap, `lTrim start should be -${cap}`);
+      assert.strictEqual(call.end, -1, 'lTrim end should be -1');
+    }
+
+    // The surviving entries should be the last `cap` pushed (indices 2..501).
+    const parsed = list.map(v => JSON.parse(v));
+    assert.strictEqual(parsed[0].index, 502 - cap,
+      `First surviving entry should have index ${502 - cap}`);
+    assert.strictEqual(parsed[parsed.length - 1].index, 501,
+      'Last surviving entry should have index 501');
+  } finally {
+    if (prevEnv === undefined) delete process.env.LVS_RECORDING_LIST_MAX_ENTRIES;
+    else process.env.LVS_RECORDING_LIST_MAX_ENTRIES = prevEnv;
+  }
+}
+
 // --- Run all tests ---
 
 async function run() {
@@ -844,6 +938,7 @@ async function run() {
     ['listRecordings returns empty array', testListRecordingsEmpty],
     ['distributed lock prevents concurrent start', testDistributedLockConcurrentStart],
     ['stopAll stops all active recordings', testStopAllRecordings],
+    ['recordings list lTrim cap (502 pushes → 500 entries)', testRecordingsListLTrimCap],
   ];
 
   let passed = 0;

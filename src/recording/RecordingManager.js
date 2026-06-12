@@ -3873,6 +3873,13 @@ class RecordingManager {
     if (!redis || !redis.connected) return;
     try {
       await redis.client.rPush(`recordings:${arn}`, JSON.stringify(record));
+      // Cap the list so unbounded recording history doesn't exhaust Redis
+      // memory. Keeps the newest `cap` entries (right end of the list).
+      // LVS_RECORDING_LIST_MAX_ENTRIES defaults to 500 — enough for ~41 days
+      // of hourly recordings per channel, well above any real-world retention
+      // window. Operators can raise it without a redeploy via the env var.
+      const cap = parseInt(process.env.LVS_RECORDING_LIST_MAX_ENTRIES, 10) || 500;
+      await redis.client.lTrim(`recordings:${arn}`, -cap, -1);
     } catch (err) {
       log.error({ arn, err: err.message }, 'persist failed');
     }

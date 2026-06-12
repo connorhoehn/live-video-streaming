@@ -1145,20 +1145,26 @@ class TransportManager extends EventEmitter {
   }
   
   /**
-   * Resume a consumer
+   * Resume a consumer. O(1) via _consumerIndex → transport appData lookup.
+   * The _consumerIndex Map is populated in createConsumer() and cleared on
+   * consumer.observer.close, so a stale consumerId will fall through to the
+   * "not found" error rather than resolving to a closed consumer.
    */
   async resumeConsumer(consumerId) {
-    // Find transport that has this consumer
-    for (const [transportId, transport] of this.transports.entries()) {
-      if (transport.appData && transport.appData.consumers) {
-        const consumer = transport.appData.consumers.get(consumerId);
-        if (consumer) {
-          await consumer.resume();
-          return true;
-        }
+    const transportId = this._consumerIndex.get(consumerId);
+    if (transportId) {
+      const transportInfo = this.transports.get(transportId);
+      const consumer = transportInfo
+        && transportInfo.transport
+        && transportInfo.transport.appData
+        && transportInfo.transport.appData.consumers
+        && transportInfo.transport.appData.consumers.get(consumerId);
+      if (consumer) {
+        await consumer.resume();
+        return true;
       }
     }
-    
+
     throw new Error(`Consumer ${consumerId} not found`);
   }
 
