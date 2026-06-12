@@ -15,7 +15,7 @@
 //     "integrationHealth": {
 //       "whipSuccessRate": number in [0,1],         // success_count / total
 //       "consumerWiringSkewMax": number in [0,1],   // max(1 - actual/expected)
-//       "fanoutSkewMax": number in [0,1],           // DEPRECATED alias of consumerWiringSkewMax, removed after 2026-08-01
+//       "fanoutSkewMax": number in [0,1],           // DEPRECATED JSON alias of consumerWiringSkewMax (Prometheus gauge alias removed Wave 7 Stream 2.3)
 //       "recordingFinalizeP95Sec": number,          // p95 from histogram buckets
 //       "admissionGateUtilization": number in [0,Inf),  // pod_count / pod_cap
 //       "composeQueueDepth": number in [0,Inf),         // lvs_compose_queue_depth gauge (this pod, summed if multi-series)
@@ -285,10 +285,10 @@ async function readIntegrationHealth(deps) {
   return {
     whipSuccessRate: _computeWhipSuccessRate(all),
     consumerWiringSkewMax,
-    // DEPRECATED: mirrors consumerWiringSkewMax. Removed after 2026-08-01
-    // alongside the underlying `sfu_session_fanout_skew` gauge alias in
-    // src/observability/metrics.js. Retained so existing dashboard / CLI
-    // consumers keep reading a fresh value during the deprecation window.
+    // DEPRECATED JSON field — mirrors consumerWiringSkewMax. The underlying
+    // Prometheus gauge alias was removed in Wave 7 Stream 2.3. This field
+    // is retained for API consumers that read fanoutSkewMax directly; remove
+    // once all callers have migrated to consumerWiringSkewMax.
     fanoutSkewMax: consumerWiringSkewMax,
     recordingFinalizeP95Sec: _computeRecordingFinalizeP95(all),
     admissionGateUtilization: _computeAdmissionGateUtilization(all),

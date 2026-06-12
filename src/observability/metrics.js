@@ -15,6 +15,7 @@ const log = require('../log').child({ subsystem: 'metrics' });
 //       sfu_dtls_handshake_duration_seconds  DTLS handshake latency
 //       sfu_ice_pair_selected                ICE pair selection events
 //       sfu_whip_duration_seconds            WHIP request end-to-end latency
+//       sfu_whep_duration_seconds            WHEP request end-to-end latency
 //       sfu_mesh_pipe_bytes_total            Bytes across cross-node pipes
 //       sfu_recording_duration_seconds       Recording session durations
 //       sfu_recording_bytes_total            Bytes written per recording dest
@@ -203,6 +204,14 @@ const whipDuration = new promClient.Histogram({
   registers: [register]
 });
 
+const whepDuration = new promClient.Histogram({
+  name: 'sfu_whep_duration_seconds',
+  help: 'WHEP POST end-to-end duration (parse offer → 201 response)',
+  labelNames: ['node_id', 'outcome'], // outcome: success|fail
+  buckets: [0.05, 0.1, 0.25, 0.5, 1, 2, 5],
+  registers: [register]
+});
+
 const meshPipeBytes = new promClient.Counter({
   name: 'sfu_mesh_pipe_bytes_total',
   help: 'Bytes transferred across cross-node mesh pipes',
@@ -322,25 +331,14 @@ const fanoutActual = new promClient.Gauge({
   registers: [register]
 });
 
-// Per-pod consumer-wiring completeness gauge. Renamed from
-// `sfu_session_fanout_skew` because that name misled on-call into
-// reading it as a cluster-wide fan-out balance signal — it is not.
+// Per-pod consumer-wiring completeness gauge. Formerly aliased from a
+// deprecated metric that misled on-call into reading it as a
+// cluster-wide fan-out balance signal — it is not.
 // It measures one thing: on THIS pod, for this arn, what fraction of
 // the consumer transports we should have wired are actually wired.
 const consumerWiringSkew = new promClient.Gauge({
   name: 'sfu_session_consumer_wiring_skew',
   help: 'Per-arn ratio of actual / expected consumer transports wired on this pod. 1.0 means every viewer for the arn has wired a consumer to every locally-known producer for the arn. NOT a cluster fan-out balance gauge — measures per-pod wiring completeness only.',
-  labelNames: ['node_id', 'arn_hash'],
-  registers: [register]
-});
-
-// DEPRECATED: see sfu_session_consumer_wiring_skew. Remove after 2026-08-01.
-// Retained as a parallel gauge with identical update semantics so existing
-// dashboards / alerts that reference the old name continue to read fresh
-// values during the deprecation window.
-const fanoutSkew = new promClient.Gauge({
-  name: 'sfu_session_fanout_skew',
-  help: 'DEPRECATED alias of sfu_session_consumer_wiring_skew. Remove after 2026-08-01. Ratio of actual / expected consumer transports wired on this pod for this arn.',
   labelNames: ['node_id', 'arn_hash'],
   registers: [register]
 });
@@ -617,6 +615,11 @@ function incIcePairSelected({ local_type, remote_type, protocol }) {
 function observeWhip(outcome, durationSec) {
   const valid = outcome === 'success' ? 'success' : 'fail';
   whipDuration.labels(nodeLabel(), valid).observe(Math.max(0, durationSec));
+}
+
+function observeWhep(outcome, durationSec) {
+  const valid = outcome === 'success' ? 'success' : 'fail';
+  whepDuration.labels(nodeLabel(), valid).observe(Math.max(0, durationSec));
 }
 
 function incMeshBytes({ direction, remote_node, bytes }) {
@@ -947,10 +950,6 @@ function setFanoutCounts(arn, expected, actual) {
     fanoutExpected.labels(nodeLabel(), h).set(exp);
     fanoutActual.labels(nodeLabel(), h).set(act);
     consumerWiringSkew.labels(nodeLabel(), h).set(skew);
-    // DEPRECATED: keep the old gauge in lockstep until 2026-08-01 so
-    // dashboards / alerts that still reference sfu_session_fanout_skew
-    // continue to read fresh values.
-    fanoutSkew.labels(nodeLabel(), h).set(skew);
   } catch (_) { /* defensive */ }
 }
 
@@ -1155,8 +1154,6 @@ function clearFanoutCounts(arn) {
     fanoutExpected.remove(nodeLabel(), h);
     fanoutActual.remove(nodeLabel(), h);
     consumerWiringSkew.remove(nodeLabel(), h);
-    // DEPRECATED: keep the old gauge cleaned in lockstep until 2026-08-01.
-    fanoutSkew.remove(nodeLabel(), h);
   } catch (_) { /* defensive */ }
 }
 
@@ -1221,8 +1218,6 @@ module.exports = {
     pipeStreamBitrate, pipeStreamPacketsLost, activeTransports, podTransportCount,
     // hub#1236
     fanoutExpected, fanoutActual, consumerWiringSkew,
-    // DEPRECATED: remove after 2026-08-01 — see sfu_session_consumer_wiring_skew.
-    fanoutSkew,
     // per-(arn × pod × kind) fan-out distribution
     consumersPerPod,
     // hub#1364 — fan-out filter observability
@@ -1240,7 +1235,7 @@ module.exports = {
     hlsSegmentWatchdog
   },
   histograms: {
-    dtlsHandshakeDuration, whipDuration, recordingDuration,
+    dtlsHandshakeDuration, whipDuration, whepDuration, recordingDuration,
     // hub#1236
     sessionFirstMedia,
     // hub#1255
@@ -1250,6 +1245,7 @@ module.exports = {
   observeDtlsHandshake,
   incIcePairSelected,
   observeWhip,
+  observeWhep,
   incMeshBytes,
   incEgressBytes,
   incMeshPipeOpen,

@@ -252,6 +252,7 @@ module.exports = (deps) => {
     ? bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'subscriber' })
     : (req, res, next) => next();
   return [auth, async (req, res) => {
+  const whepStart = Date.now();
   // hub#1233 — module-log fallback for tests that bypass the app's
   // traceContext mount. Once we have arn / transportId / participantId
   // we re-child req.log so every downstream record carries them.
@@ -1117,6 +1118,7 @@ module.exports = (deps) => {
     const entry = deps.transportManager.transports.get(tInfo.id);
     if (entry) entry.etag = etag;
 
+    metrics.observeWhep('success', (Date.now() - whepStart) / 1000);
     req.log.info({ consumerCount: consumers.length }, 'WHEP response sent — 201');
     const whepHeaders = {
       'Content-Type': 'application/sdp',
@@ -1156,6 +1158,7 @@ module.exports = (deps) => {
         .type('application/json')
         .send(JSON.stringify({ error: 'pod at capacity', retryAfter: 5 }));
     }
+    metrics.observeWhep('fail', (Date.now() - whepStart) / 1000);
     req.log.error({ err: err.message, stack: err.stack }, 'WHEP failed — 500');
     res.status(500).type('text/plain').send(err.message);
     // hub#1242 — drop the pending marker so a legitimate retry isn't
