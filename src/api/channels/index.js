@@ -31,6 +31,7 @@ const {
 } = require('../../middleware/idempotency');
 const { createWithRetry } = require('./createRetry');
 const pickoff = require('./pickoff');
+const lifecycle = require('../../cluster/lifecycle');
 
 // WHIP POST handler — inlined so admin-token bypass + producer auto-cleanup survive pod restarts
 // without needing a separate kubectl cp for whip.js.
@@ -60,6 +61,17 @@ function makeWhipHandler(deps) {
     // hub#1233 — fall back to module log if upstream middleware didn't run
     // (older test rigs mount the router without the app's traceContext).
     if (!req.log) req.log = log;
+    // Drain guard: mirrors WHEP (whep.js:262-267). Don't accept new publishers
+    // on a pod that is about to exit — the WHIP session and its producers would
+    // be torn down seconds later anyway. 503 + Retry-After lets the client
+    // (or the upstream 307 pickoff path) retry against the replacement pod.
+    if (lifecycle.isDraining()) {
+      req.log.warn('WHIP request rejected — pod draining');
+      return res.status(503)
+        .set('Retry-After', '15')
+        .type('application/json')
+        .send(JSON.stringify({ error: 'pod draining', retryAfter: 15 }));
+    }
 
     // ChannelRouter ownership gate (hub#2159 / SERVER-CORE handoff).
     //
