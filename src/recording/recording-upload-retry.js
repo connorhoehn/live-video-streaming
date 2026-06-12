@@ -12,6 +12,13 @@
 // failure modes (5xx, throttling) without the cross-repo dep. See the
 // researcher's audit for the heavier follow-up plan.
 //
+// Queue key namespacing: the Redis LIST key is scoped to this pod's nodeId
+// (recording-upload-retry:<nodeId>). A shared global key would let pod B
+// dequeue pod A's entry whose `localPath` lives on pod A's emptyDir volume —
+// every attempt on pod B ENOENTs silently, burning all 5 retry slots with no
+// successful upload. Pod-local keys ensure each pod only retries its own
+// entries, where the local file still exists.
+//
 // Wire:
 //   const retry = new RecordingUploadRetry({ redisMesh, nodeId });
 //   retry.start(async (entry) => backend.putFile(entry.s3Key, entry.localPath, 'video/mp4'));
@@ -22,7 +29,14 @@
 const clusterMetrics = require('../observability/cluster-metrics');
 const log = require('../log').child({ subsystem: 'recording-upload-retry' });
 
-const QUEUE_KEY = 'recording-upload-retry';
+const QUEUE_KEY_BASE = 'recording-upload-retry';
+
+// Build the pod-local queue key from a nodeId.
+// Falls back to NODE_ID env var (same source as metrics.nodeLabel()) when the
+// constructor does not receive an explicit nodeId.
+function queueKey(nodeId) {
+  return `${QUEUE_KEY_BASE}:${nodeId || process.env.NODE_ID || 'unknown'}`;
+}
 // Exponential backoff schedule in ms: 5s, 15s, 45s, 135s, 405s.
 // Indexed by `attempts` (0 = first failure → 5s before retry).
 const BACKOFF_MS = [5000, 15000, 45000, 135000, 405000];
@@ -30,7 +44,10 @@ const BACKOFF_MS = [5000, 15000, 45000, 135000, 405000];
 class RecordingUploadRetry {
   constructor({ redisMesh, nodeId, intervalMs = 30000, maxAttempts = 5 } = {}) {
     this.redisMesh = redisMesh || null;
-    this.nodeId = nodeId || null;
+    this.nodeId = nodeId || process.env.NODE_ID || 'unknown';
+    // Each instance resolves its own queue key at construction time so that
+    // two instances with different nodeIds write to isolated Redis LISTs.
+    this._queueKey = queueKey(this.nodeId);
     this.intervalMs = intervalMs;
     this.maxAttempts = maxAttempts;
     this._timer = null;
@@ -65,7 +82,7 @@ class RecordingUploadRetry {
       enqueuedAt: Date.now(),
     };
     try {
-      await client.rPush(QUEUE_KEY, JSON.stringify(entry));
+      await client.rPush(this._queueKey, JSON.stringify(entry));
       log.info({ arn, recordingId, s3Key, attempts: entry.attempts, nextAttemptAt: entry.nextAttemptAt }, 'enqueued for retry');
       return true;
     } catch (err) {
@@ -115,9 +132,9 @@ class RecordingUploadRetry {
       const client = this._client();
       if (!client || !this._uploadFn) return;
       let len = 0;
-      try { len = await client.lLen(QUEUE_KEY); } catch (_) { return; }
+      try { len = await client.lLen(this._queueKey); } catch (_) { return; }
       for (let i = 0; i < len; i++) {
-        const raw = await client.lPop(QUEUE_KEY);
+        const raw = await client.lPop(this._queueKey);
         if (!raw) break;
         let entry;
         try { entry = JSON.parse(raw); }
@@ -128,7 +145,7 @@ class RecordingUploadRetry {
         const now = Date.now();
         if (entry.nextAttemptAt && entry.nextAttemptAt > now) {
           // Not yet due — re-push at the tail unchanged.
-          try { await client.rPush(QUEUE_KEY, raw); } catch (_) {}
+          try { await client.rPush(this._queueKey, raw); } catch (_) {}
           continue;
         }
         try {
@@ -155,7 +172,7 @@ class RecordingUploadRetry {
             nextAttemptAt: Date.now() + backoff,
           };
           clusterMetrics.incRecordingUploadRetry('fail');
-          try { await client.rPush(QUEUE_KEY, JSON.stringify(next)); }
+          try { await client.rPush(this._queueKey, JSON.stringify(next)); }
           catch (e) {
             log.error({ err: e.message, s3Key: entry.s3Key }, 're-enqueue failed');
           }
@@ -172,5 +189,8 @@ class RecordingUploadRetry {
 }
 
 module.exports = RecordingUploadRetry;
-module.exports.QUEUE_KEY = QUEUE_KEY;
+// QUEUE_KEY: the resolved key for this process (using NODE_ID env var).
+// QUEUE_KEY_BASE: the bare prefix without nodeId — use for test key derivation.
+module.exports.QUEUE_KEY = queueKey();
+module.exports.QUEUE_KEY_BASE = QUEUE_KEY_BASE;
 module.exports.BACKOFF_MS = BACKOFF_MS;
