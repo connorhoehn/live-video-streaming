@@ -252,3 +252,121 @@ data:
                 peer should own the ARN), or a slow new-room thundering
                 herd. Current p99: {{ $value | printf "%.1f" }} hops.
               runbook_url: "docs/runbooks/RUNBOOK-ADMISSION-REDIRECT-CHAIN.md"
+
+      # Recording pipeline health, mediasoup worker stability, singleton leader
+      # election coverage, and WHEP success rate (Wave 7 Stream 2.2).
+      # Covers the four P0/P1 on-call gaps identified in the observability audit:
+      #   1. RecordingFinalizeSlow        — finalize p95 > 2m
+      #   2. MediasoupWorkerRestarting    — worker restart rate > 0
+      #   3. SingletonLeaderMissing       — no elected leader for recording-gc / channel-reaper
+      #   4. RecordingUploadFailureRate   — upload failure ratio > 10%
+      #   5. SfuWhepSuccessRateLow        — WHEP success rate < 95% (mirror of SfuWhipSuccessRateLow)
+      - name: sfu-recording-and-worker-health
+        interval: 30s
+        rules:
+          - alert: RecordingFinalizeSlow
+            expr: |
+              histogram_quantile(
+                0.95,
+                sum by (le) (rate(sfu_recording_finalize_seconds_bucket[5m]))
+              ) > 120
+            for: 5m
+            labels:
+              severity: warning
+              service: sfu
+            annotations:
+              summary: "Recording finalize p95 > 120s (5m window)"
+              description: |
+                The p95 of sfu_recording_finalize_seconds has been above
+                120 seconds for 5 minutes — recordings are taking >2m
+                from stopRecording to manifest persisted. User-visible
+                symptom: playback URL still 404s minutes after stopping.
+                Covers all three finalize stages: compose, upload,
+                manifest. Check the per-stage logs to name the slow stage.
+                Current p95: {{ $value | printf "%.0f" }}s.
+              runbook_url: "https://github.com/connorhoehn/live-video-streaming/blob/main/docs/runbooks/RUNBOOK-RECORDING-FINALIZE.md"
+
+          - alert: MediasoupWorkerRestarting
+            expr: |
+              rate(lvs_worker_restart_total[5m]) > 0
+            for: 2m
+            labels:
+              severity: critical
+              service: sfu
+            annotations:
+              summary: "Mediasoup worker is restarting (2m window)"
+              description: |
+                lvs_worker_restart_total has been incrementing for 2+
+                minutes on pod {{ $labels.pod }}. A restarting mediasoup
+                worker drops all producers and consumers on that worker
+                during the restart window — users see black tiles or
+                dropped publisher sessions. Cause is almost always a
+                worker OOM-kill or a fatal V8 exception in native code.
+                Current restart rate: {{ $value | printf "%.4f" }}/s.
+              runbook_url: "https://github.com/connorhoehn/live-video-streaming/blob/main/docs/runbooks/RUNBOOK-POD-DRAIN.md"
+
+          - alert: SingletonLeaderMissing
+            expr: |
+              dcore_election_leader{group=~"recording-gc|channel-reaper"} == 0
+            for: 5m
+            labels:
+              severity: critical
+              service: sfu
+            annotations:
+              summary: "No singleton leader elected for {{ $labels.group }} (5m window)"
+              description: |
+                No pod holds the dcore LeasedKVLock for the
+                {{ $labels.group }} singleton. recording-gc cleans up
+                orphaned S3 objects; channel-reaper tombstones stale
+                channels. Without a leader both are silently skipped.
+                After 5+ minutes this is not a transient election race —
+                the Redis lease store is unhealthy or all pods are
+                failing the heartbeat. Check Redis connectivity and
+                singletons startup logs.
+              runbook_url: "https://github.com/connorhoehn/live-video-streaming/blob/main/docs/runbooks/RUNBOOK-RECORDING-FINALIZE.md"
+
+          - alert: RecordingUploadFailureRate
+            expr: |
+              (
+                rate(sfu_recording_upload_seconds_count{outcome="fail"}[5m])
+                /
+                rate(sfu_recording_upload_seconds_count[5m])
+              ) > 0.1
+            for: 5m
+            labels:
+              severity: warning
+              service: sfu
+            annotations:
+              summary: "Recording upload failure rate > 10% (5m window)"
+              description: |
+                More than 10% of recording segment uploads are failing
+                over the last 5 minutes. Recordings may finalize
+                incomplete or not at all. Common causes: S3 throttle,
+                IAM credential expiry, network partition between SFU
+                pods and the storage endpoint, or cross-pod retry queue
+                ENOENT (see hub#1354). Current failure ratio:
+                {{ $value | printf "%.3f" }}.
+              runbook_url: "https://github.com/connorhoehn/live-video-streaming/blob/main/docs/runbooks/RUNBOOK-RECORDING-FINALIZE.md"
+
+          - alert: SfuWhepSuccessRateLow
+            expr: |
+              (
+                sum(rate(sfu_whep_duration_seconds_count{outcome="success"}[5m]))
+                /
+                sum(rate(sfu_whep_duration_seconds_count[5m]))
+              ) < 0.95
+            for: 5m
+            labels:
+              severity: warning
+              service: sfu
+            annotations:
+              summary: "WHEP success rate < 95% (5m window)"
+              description: |
+                Less than 95% of WHEP subscribe attempts have succeeded
+                over the last 5 minutes. Surface for "viewers see a
+                black tile / never connect" user reports. The histogram
+                covers the full WHEP request path — auth, transport
+                create, consumer wiring, ICE negotiation. Any of those
+                throwing or returning non-2xx counts as a failed outcome.
+                Current value: {{ $value | printf "%.3f" }}.
+              runbook_url: "docs/runbooks/RUNBOOK-WHIP-SUCCESS-RATE-LOW.md"
