@@ -79,6 +79,22 @@ async function buildKernel(config) {
     ? { type: 'redis', url: config.redisUrl }
     : { type: 'memory' };
 
+  // Wave 7 Stream 3.3 — bound CRDT tombstone TTL and updateLog
+  // (audit: .agent/WAVE-7-AUDIT-SCALE.md Wall 3)
+  //
+  // Without these bounds, CrdtEntityRegistry defaults all three to
+  // Number.POSITIVE_INFINITY. At 10K channels with 5% hourly churn:
+  //   - 12K tombstones/day × 30 days = 360K tombstones ≈ 36 MB/pod
+  //   - updateLog grows 100K+ entries ≈ additional 20 MB/pod
+  //   - Over a multi-week uptime window this crosses the 1 GB memory limit
+  //     and triggers a silent OOM kill that cascades into recording loss.
+  //
+  // tombstoneTTLMs: 7 days — safely larger than any realistic partition
+  //   duration; tombstones for deleted channels are reaped after this window.
+  // maxUpdateLogEntries: 50K — F3 ring buffer shipped in dcore; wired here
+  //   so the log never grows past ~10 MB regardless of channel churn rate.
+  // updateLogRetentionMs: 24h — catch-up sync window for late-joining pods;
+  //   entries older than 24h are not needed for any realistic re-join.
   return Cluster.create({
     nodeId: config.nodeId,
     topic: config.topic || DEFAULT_TOPIC,
@@ -90,6 +106,9 @@ async function buildKernel(config) {
     // failureDetection { 1s heartbeat, 6s deadTimeout, activeProbing: true }
     // autoReclaim     { 500ms jitter, default-on }
     // — both are upstream defaults that match our spec; omit to inherit.
+    tombstoneTTLMs: 7 * 24 * 3600 * 1000,      // 7 days — caps tombstone retention
+    maxUpdateLogEntries: 50_000,                // F3 ring buffer — caps memory growth
+    updateLogRetentionMs: 24 * 3600 * 1000,    // 24h — caps log replay window
   });
 }
 
