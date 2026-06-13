@@ -11,7 +11,7 @@
 
 export type LvsTrackKind = 'audio' | 'video' | 'screen';
 
-export type LvsConnectionQuality = 'excellent' | 'good' | 'poor' | 'lost' | 'unknown';
+export type LvsConnectionQuality = 'excellent' | 'good' | 'fair' | 'poor' | 'lost' | 'unknown';
 
 export type LvsConnectionState =
   | 'disconnected'
@@ -140,9 +140,20 @@ export interface LvsAudioLevelEvent {
   audioLevel: number;
 }
 
+export interface LvsConnectionQualityStats {
+  /** Fraction of packets lost (0–1). */
+  packetLossRate: number;
+  /** Jitter in milliseconds. */
+  jitter: number;
+  /** Round-trip time in milliseconds. */
+  rtt: number;
+}
+
 export interface LvsConnectionQualityEvent {
   participant: LvsParticipant;
   connectionQuality: LvsConnectionQuality;
+  /** Raw stats snapshot used to compute the tier. */
+  stats: LvsConnectionQualityStats;
 }
 
 export interface LvsRecordingStateEvent {
@@ -211,6 +222,12 @@ export interface LvsClientOptions {
   subscribeKinds?: LvsSubscribeKinds;
   /** Audio-level poll rate Hz; 0 disables (default 1). */
   audioLevelHz?: number;
+  /**
+   * Connection-quality poll rate Hz; 0 disables (default 0.5 = 2 s interval).
+   * The SDK polls RTCPeerConnection.getStats() at this rate and emits
+   * `connectionQualityChanged` only when the computed tier changes.
+   */
+  qualityHz?: number;
   /** Test injection: alternate RTCPeerConnection. */
   RTCPeerConnectionImpl?: typeof RTCPeerConnection;
   /** Test injection: alternate WebSocket. */

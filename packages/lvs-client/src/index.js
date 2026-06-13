@@ -28,5 +28,6 @@ export { StageDiscovery } from './discovery.js';
 export { TypedEmitter } from './emitter.js';
 export { decodeJwtClaims } from './jwt.js';
 export { normalizeHttpOrigin, httpToWs, resolveResourceUrl, waitForIceGather } from './sdp.js';
+export { ConnectionQualityMonitor, computeQualityTier, extractQualityStats } from './quality-monitor.js';
 
 export const VERSION = '0.4.2';

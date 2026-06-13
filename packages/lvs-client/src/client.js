@@ -6,6 +6,7 @@ import { LvsTrack } from './track.js';
 import { WhipPublisher } from './whip.js';
 import { WhepSubscriber } from './whep.js';
 import { StageDiscovery } from './discovery.js';
+import { ConnectionQualityMonitor } from './quality-monitor.js';
 
 /**
  * LvsClient — first-class LVS-native client.
@@ -39,6 +40,7 @@ export class LvsClient extends TypedEmitter {
    * @param {boolean} [opts.autoSubscribe=true]     Auto-WHEP newcomers.
    * @param {'audio'|'video'|'audio-video'} [opts.subscribeKinds='audio-video']
    * @param {number} [opts.audioLevelHz=1]          Audio-level sample rate.
+   * @param {number} [opts.qualityHz=0.5]           Connection-quality poll rate Hz (default 0.5 = 2s interval). 0 disables.
    * @param {typeof RTCPeerConnection} [opts.RTCPeerConnectionImpl]
    * @param {typeof WebSocket} [opts.WebSocketImpl]
    * @param {typeof fetch} [opts.fetchImpl]
@@ -90,6 +92,8 @@ export class LvsClient extends TypedEmitter {
     this._autoSubscribe = opts.autoSubscribe !== false;
     this._subscribeKinds = opts.subscribeKinds || 'audio-video';
     this._audioLevelHz = Math.max(0, opts.audioLevelHz ?? 1);
+    // qualityHz: default 0.5 Hz → 2 s interval. 0 disables quality polling.
+    this._qualityHz = Math.max(0, opts.qualityHz ?? 0.5);
 
     this._RTCPC = opts.RTCPeerConnectionImpl
       || (typeof RTCPeerConnection !== 'undefined' ? RTCPeerConnection : null);
@@ -508,6 +512,7 @@ export class LvsClient extends TypedEmitter {
       isScreen,
       tracks: [],
       audioLevelTimer: null,
+      qualityMonitor: null,
       // v3.1 — Agent 2 audit: the parent dedup check
       // (_handleProducerAdded) gates on `state === 'open'|'connecting'`.
       // Mark connecting now; flip to 'open' after `subscriber.start()`
@@ -580,6 +585,19 @@ export class LvsClient extends TypedEmitter {
         () => this._sampleAudioLevel(entry),
         Math.round(1000 / this._audioLevelHz),
       );
+    }
+
+    if (this._qualityHz > 0 && subscriber.pc) {
+      const monitor = new ConnectionQualityMonitor({
+        pc: subscriber.pc,
+        intervalMs: Math.round(1000 / this._qualityHz),
+        onChange: (quality, stats) => {
+          entry.participant.connectionQuality = quality;
+          this.emit('connectionQualityChanged', { participant: entry.participant, connectionQuality: quality, stats });
+        },
+      });
+      entry.qualityMonitor = monitor;
+      monitor.start();
     }
   }
 
@@ -772,6 +790,10 @@ export class LvsClient extends TypedEmitter {
     if (entry.audioLevelTimer) {
       clearInterval(entry.audioLevelTimer);
       entry.audioLevelTimer = null;
+    }
+    if (entry.qualityMonitor) {
+      entry.qualityMonitor.stop();
+      entry.qualityMonitor = null;
     }
     for (const track of entry.tracks) {
       entry.participant._removeTrack(track);
