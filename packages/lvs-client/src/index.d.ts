@@ -17,6 +17,7 @@ export type LvsConnectionState =
   | 'disconnected'
   | 'connecting'
   | 'connected'
+  | 'recovering'
   | 'disconnecting';
 
 export type LvsSubscribeKinds = 'audio' | 'video' | 'audio-video';
@@ -344,9 +345,30 @@ export class WhepSubscriber {
   constructor(opts: WhepSubscriberOptions);
   readonly pc: RTCPeerConnection | null;
   readonly resourceUrl: string | null;
-  readonly state: 'idle' | 'connecting' | 'open' | 'closed' | 'failed';
+  /**
+   * 'idle'       — not yet started.
+   * 'connecting' — WHEP POST in flight.
+   * 'open'       — session live.
+   * 'recovering' — ICE failure detected; PATCH or re-POST in progress.
+   * 'closed'     — stop() called.
+   * 'failed'     — unrecoverable.
+   */
+  state: 'idle' | 'connecting' | 'open' | 'recovering' | 'closed' | 'failed';
   start(): Promise<RTCPeerConnection>;
   stop(): Promise<void>;
+  /**
+   * Register a handler invoked when the effective connection state changes
+   * due to ICE events: 'recovering' | 'open' | 'failed'.
+   * @param handler
+   */
+  onConnectionStateChange(handler: (state: 'recovering' | 'open' | 'failed') => void): void;
+  /**
+   * Execute the ICE recovery ladder immediately:
+   *   1. PATCH the WHEP resource URL with an ICE-restart SDP fragment.
+   *   2. On failure / timeout → DELETE + re-POST.
+   * Exposed for direct invocation in tests or custom recovery flows.
+   */
+  recover(): Promise<void>;
 }
 
 export interface StageDiscoveryOptions {

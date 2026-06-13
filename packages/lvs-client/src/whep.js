@@ -4,6 +4,20 @@ import { waitForIceGather, resolveResourceUrl } from './sdp.js';
  * WHEP subscriber for one producer identity. Spins up an RTCPeerConnection
  * with recv-only transceivers, posts the offer, applies the answer, and
  * exposes the inbound tracks through `pc.ontrack`.
+ *
+ * ICE recovery ladder (G1 + G11):
+ *   1. `iceconnectionstatechange === 'disconnected'` → starts a 5 s deadline.
+ *      If ICE recovers to 'connected' before the deadline, the timer is cancelled.
+ *   2. Deadline fires OR state jumps directly to 'failed' → calls
+ *      `pc.restartIce()` and PATCHes the WHEP resource URL with the resulting
+ *      SDP fragment (Content-Type: application/trickle-ice-sdpfrag, If-Match: *).
+ *   3. PATCH returns non-2xx OR times out (5 s) → DELETE the resource and
+ *      re-POST a fresh WHEP request to fully re-establish the session.
+ *
+ * State transitions visible externally:
+ *   'open' → 'recovering' on disconnect/failure.
+ *   'recovering' → 'open' on successful PATCH or re-POST.
+ *   'recovering' → 'failed' when the fallback re-POST also fails.
  */
 export class WhepSubscriber {
   /**
@@ -21,6 +35,8 @@ export class WhepSubscriber {
    * @param {RTCConfiguration} [opts.rtcConfig]
    * @param {typeof RTCPeerConnection} [opts.RTCPeerConnectionImpl]
    * @param {typeof fetch} [opts.fetchImpl]
+   * @param {number} [opts.iceDisconnectDeadlineMs=5000]  Deadline before PATCH fires on 'disconnected'.
+   * @param {number} [opts.icePatchTimeoutMs=5000]  Max time to wait for PATCH response.
    */
   constructor(opts) {
     this._httpOrigin = opts.httpOrigin;
@@ -60,6 +76,17 @@ export class WhepSubscriber {
     // callsites that haven't migrated yet still work.
     this._onTrackHandler = null;
     this._bufferedTracks = [];
+
+    // ICE recovery state
+    this._iceDisconnectDeadlineMs = (typeof opts.iceDisconnectDeadlineMs === 'number')
+      ? opts.iceDisconnectDeadlineMs : 5000;
+    this._icePatchTimeoutMs = (typeof opts.icePatchTimeoutMs === 'number')
+      ? opts.icePatchTimeoutMs : 5000;
+    this._iceDisconnectTimer = null;  // deadline timer for 'disconnected' state
+    this._iceRecoveryInFlight = false; // guard against concurrent recovery attempts
+
+    // connectionStateChange handler — called when ICE recovery transitions state.
+    this._onConnectionStateChange = null;
   }
 
   /**
@@ -79,6 +106,19 @@ export class WhepSubscriber {
     for (const ev of drained) {
       try { handler(ev); } catch (_e) { /* swallow — match pc.ontrack semantics */ }
     }
+  }
+
+  /**
+   * Register a handler for ICE recovery state transitions. Called whenever
+   * the subscriber's effective connection state changes due to ICE events:
+   *   'recovering' — ICE failure/disconnect triggered a recovery attempt.
+   *   'open'       — Recovery succeeded (PATCH or re-POST).
+   *   'failed'     — Recovery exhausted all steps; subscriber is dead.
+   * @param {(state: string) => void} handler
+   */
+  onConnectionStateChange(handler) {
+    if (typeof handler !== 'function') return;
+    this._onConnectionStateChange = handler;
   }
 
   async start() {
@@ -171,12 +211,18 @@ export class WhepSubscriber {
     this.resourceUrl = resolveResourceUrl(location, this._httpOrigin);
     await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
     this.state = 'open';
+
+    // Wire ICE recovery ladder onto the RTCPeerConnection.
+    // This MUST run after setRemoteDescription so the ICE agent is active.
+    this._wireIceRecovery(pc);
+
     return pc;
   }
 
   async stop() {
     if (this.state === 'closed') return;
     this.state = 'closed';
+    this._cancelIceDisconnectTimer();
     if (this.resourceUrl) {
       try {
         const token = await this._resolveToken();
@@ -191,6 +237,207 @@ export class WhepSubscriber {
       this.pc = null;
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // ICE recovery ladder — internal
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Wire `iceconnectionstatechange` onto `pc` to drive the 3-step recovery
+   * ladder. Idempotent — only one listener is registered per pc instance.
+   * @param {RTCPeerConnection} pc
+   */
+  _wireIceRecovery(pc) {
+    pc.oniceconnectionstatechange = () => {
+      const iceState = pc.iceConnectionState;
+      if (iceState === 'connected' || iceState === 'completed') {
+        // ICE recovered on its own (or was never broken) — cancel any pending deadline.
+        this._cancelIceDisconnectTimer();
+        // If we were in 'recovering', surface the state transition.
+        if (this.state === 'recovering') {
+          this.state = 'open';
+          this._emitConnectionStateChange('open');
+        }
+        return;
+      }
+      if (iceState === 'disconnected') {
+        // Step 1: Start the deadline timer. If ICE recovers to 'connected'
+        // before the deadline, the timer is cancelled above.
+        if (this._iceDisconnectTimer !== null) return; // already pending
+        this._iceDisconnectTimer = setTimeout(() => {
+          this._iceDisconnectTimer = null;
+          this._triggerIceRestart();
+        }, this._iceDisconnectDeadlineMs);
+        return;
+      }
+      if (iceState === 'failed') {
+        // Step 2a: Skip the disconnect deadline — jump straight to restart.
+        this._cancelIceDisconnectTimer();
+        this._triggerIceRestart();
+      }
+    };
+  }
+
+  _cancelIceDisconnectTimer() {
+    if (this._iceDisconnectTimer !== null) {
+      clearTimeout(this._iceDisconnectTimer);
+      this._iceDisconnectTimer = null;
+    }
+  }
+
+  /**
+   * Entry point for the recovery ladder. Called when the disconnect deadline
+   * fires or ICE state jumps to 'failed'. Guarded against concurrent calls.
+   */
+  _triggerIceRestart() {
+    if (this.state === 'closed' || this.state === 'failed') return;
+    if (this._iceRecoveryInFlight) return;
+    this._iceRecoveryInFlight = true;
+    this.state = 'recovering';
+    this._emitConnectionStateChange('recovering');
+    this.recover().finally(() => {
+      this._iceRecoveryInFlight = false;
+    });
+  }
+
+  /**
+   * Execute the full ICE recovery sequence:
+   *   1. PATCH the WHEP resource URL with an ICE-restart SDP fragment.
+   *   2. On PATCH failure / timeout → DELETE + re-POST.
+   *
+   * Exposed as a public method so tests can call it directly without
+   * simulating the RTCPeerConnection event sequence.
+   *
+   * @returns {Promise<void>}
+   */
+  async recover() {
+    if (this.state === 'closed') return;
+    // Ensure state is 'recovering' even when called directly from tests.
+    if (this.state !== 'recovering') {
+      this.state = 'recovering';
+      this._emitConnectionStateChange('recovering');
+    }
+
+    const patchOk = await this._tryPatchIceRestart();
+    if (patchOk) {
+      this.state = 'open';
+      this._emitConnectionStateChange('open');
+      return;
+    }
+
+    // Step 3: PATCH failed — fall back to DELETE + re-POST.
+    await this._fallbackReconnect();
+  }
+
+  /**
+   * PATCH the existing WHEP resource URL with an ICE-restart SDP fragment.
+   * Returns true on 2xx, false on non-2xx or timeout.
+   *
+   * Server contract (whep-patch.js):
+   *   PATCH /:arn/whep/:transportId
+   *   Content-Type: application/trickle-ice-sdpfrag
+   *   If-Match: *    (triggers restart path vs. trickle path)
+   *   Body: SDP fragment containing a=ice-ufrag / a=ice-pwd
+   *
+   * The SDP fragment is generated by calling `pc.restartIce()` followed by
+   * `pc.createOffer()` to capture the new ICE credentials from the local SDP.
+   * @returns {Promise<boolean>}
+   */
+  async _tryPatchIceRestart() {
+    const pc = this.pc;
+    const resourceUrl = this.resourceUrl;
+    if (!pc || !resourceUrl) return false;
+
+    let fragment;
+    try {
+      // `restartIce()` queues an ICE restart; the new credentials appear in
+      // the next createOffer() result. We build a minimal SDP fragment from
+      // those credentials to send to the server.
+      if (typeof pc.restartIce === 'function') {
+        pc.restartIce();
+      }
+      const offer = await pc.createOffer({ iceRestart: true });
+      fragment = _extractIceFragment(offer.sdp);
+    } catch (_e) {
+      return false;
+    }
+
+    if (!fragment) return false;
+
+    const token = await this._resolveToken().catch(() => null);
+    if (!token) return false;
+
+    try {
+      const res = await _fetchWithTimeout(this._fetch, resourceUrl, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/trickle-ice-sdpfrag',
+          'Authorization': `Bearer ${token}`,
+          // If-Match: * triggers the ICE-restart path on the server
+          // (whep-patch.js isRestart check). Using '*' avoids needing to
+          // track the ETag across restart cycles; the server validates the
+          // transport still exists regardless.
+          'If-Match': '*',
+        },
+        body: fragment,
+      }, this._icePatchTimeoutMs);
+      return res.ok;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  /**
+   * Fallback reconnect: DELETE the existing resource and POST a fresh WHEP.
+   * The subscriber's `pc`, `resourceUrl`, and `state` are reset so `start()`
+   * can be re-invoked cleanly.
+   */
+  async _fallbackReconnect() {
+    if (this.state === 'closed') return;
+
+    // DELETE the existing resource so the server cleans up the consumer.
+    if (this.resourceUrl) {
+      try {
+        const token = await this._resolveToken().catch(() => null);
+        if (token) {
+          await this._fetch(this.resourceUrl, {
+            method: 'DELETE',
+            headers: { 'Authorization': `Bearer ${token}` },
+          });
+        }
+      } catch (_e) { /* best effort */ }
+    }
+
+    // Close the old PeerConnection.
+    if (this.pc) {
+      try { this.pc.close(); } catch (_e) { /* */ }
+      this.pc = null;
+    }
+    this.resourceUrl = null;
+
+    // Re-POST. The `state` guard in start() checks for an existing `pc`
+    // (not state), so we reset pc above and call start() directly.
+    try {
+      await this.start();
+      // start() sets state='open' on success.
+      this._emitConnectionStateChange('open');
+    } catch (_e) {
+      this.state = 'failed';
+      this._emitConnectionStateChange('failed');
+    }
+  }
+
+  /** Emit a connectionStateChange notification to the registered handler. */
+  _emitConnectionStateChange(newState) {
+    const h = this._onConnectionStateChange;
+    if (typeof h === 'function') {
+      try { h(newState); } catch (_e) { /* swallow */ }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // End ICE recovery
+  // ---------------------------------------------------------------------------
 
   _endpointUrl() {
     const params = new URLSearchParams();
@@ -209,4 +456,65 @@ export class WhepSubscriber {
     }
     return next;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Module-level helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Extract a minimal ICE-restart SDP fragment from a full SDP string.
+ * Returns a string containing the a=ice-ufrag and a=ice-pwd lines for
+ * the first media section, or null if either is absent.
+ *
+ * The server's parseFragment() (whep-patch.js) accepts a fragment with
+ * just ufrag + pwd; a candidate line is not required for a restart.
+ *
+ * @param {string} sdp
+ * @returns {string|null}
+ */
+function _extractIceFragment(sdp) {
+  if (typeof sdp !== 'string') return null;
+  const lines = sdp.split(/\r?\n/);
+  let ufrag = null;
+  let pwd = null;
+  let inMedia = false;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith('m=')) { inMedia = true; continue; }
+    if (line.startsWith('a=ice-ufrag:')) {
+      // Prefer the media-section value (consistent with whep-patch.js parser).
+      const v = line.slice('a=ice-ufrag:'.length).trim();
+      if (inMedia && ufrag === null) { ufrag = v; continue; }
+      if (!inMedia && ufrag === null) { ufrag = v; }
+    } else if (line.startsWith('a=ice-pwd:')) {
+      const v = line.slice('a=ice-pwd:'.length).trim();
+      if (inMedia && pwd === null) { pwd = v; continue; }
+      if (!inMedia && pwd === null) { pwd = v; }
+    }
+    if (ufrag !== null && pwd !== null && inMedia) break;
+  }
+  if (!ufrag || !pwd) return null;
+  return `a=ice-ufrag:${ufrag}\r\na=ice-pwd:${pwd}\r\n`;
+}
+
+/**
+ * Wrap a fetch call with a hard timeout. Rejects with an error when
+ * `timeoutMs` elapses before the response arrives.
+ *
+ * @param {typeof fetch} fetchFn
+ * @param {string} url
+ * @param {object} init
+ * @param {number} timeoutMs
+ * @returns {Promise<Response>}
+ */
+function _fetchWithTimeout(fetchFn, url, init, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('WHEP PATCH: request timed out')), timeoutMs);
+    fetchFn(url, init).then(
+      (res) => { clearTimeout(timer); resolve(res); },
+      (err) => { clearTimeout(timer); reject(err); },
+    );
+  });
 }
