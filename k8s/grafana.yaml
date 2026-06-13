@@ -214,6 +214,230 @@ data:
       "version": 1,
       "weekStart": ""
     }
+  per-arn-qoe.json: |
+    {
+      "annotations": {"list": []},
+      "editable": true,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 1,
+      "id": null,
+      "liveNow": false,
+      "panels": [
+        {
+          "type": "timeseries",
+          "title": "Viewer RTT p50 / p95 / p99",
+          "description": "Round-trip time quantiles across all viewers for the selected stream. Sourced from sfu_stream_rtt_seconds (Stream 8.5 histogram). High p99 (>500 ms) indicates a network-path problem for a tail of viewers.",
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+          "id": 1,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {
+            "defaults": {"unit": "s"},
+            "overrides": [
+              {"matcher": {"id": "byName", "options": "p50"}, "properties": [{"id": "color", "value": {"fixedColor": "green", "mode": "fixed"}}]},
+              {"matcher": {"id": "byName", "options": "p95"}, "properties": [{"id": "color", "value": {"fixedColor": "yellow", "mode": "fixed"}}]},
+              {"matcher": {"id": "byName", "options": "p99"}, "properties": [{"id": "color", "value": {"fixedColor": "red", "mode": "fixed"}}]}
+            ]
+          },
+          "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+          "targets": [
+            {
+              "expr": "histogram_quantile(0.50, sum by (le) (rate(sfu_stream_rtt_seconds_bucket{arn_hash=\"$arn_hash\"}[5m])))",
+              "legendFormat": "p50",
+              "refId": "A"
+            },
+            {
+              "expr": "histogram_quantile(0.95, sum by (le) (rate(sfu_stream_rtt_seconds_bucket{arn_hash=\"$arn_hash\"}[5m])))",
+              "legendFormat": "p95",
+              "refId": "B"
+            },
+            {
+              "expr": "histogram_quantile(0.99, sum by (le) (rate(sfu_stream_rtt_seconds_bucket{arn_hash=\"$arn_hash\"}[5m])))",
+              "legendFormat": "p99",
+              "refId": "C"
+            }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Jitter p95",
+          "description": "95th-percentile jitter for the selected stream. Sourced from sfu_stream_jitter_seconds (Stream 8.5 histogram). Spikes above 50 ms correlate with visible video stutter for viewers.",
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+          "id": 2,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {
+            "defaults": {"unit": "s"},
+            "overrides": []
+          },
+          "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+          "targets": [
+            {
+              "expr": "histogram_quantile(0.95, sum by (le) (rate(sfu_stream_jitter_seconds_bucket{arn_hash=\"$arn_hash\"}[5m])))",
+              "legendFormat": "jitter p95",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Packet Loss % (rate)",
+          "description": "Rate of cumulative lost packets for the selected stream. Spikes indicate network-level congestion or producer instability. Sourced from sfu_stream_packets_lost_total{arn_hash}.",
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+          "id": 3,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {
+            "defaults": {"unit": "pps"},
+            "overrides": []
+          },
+          "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+          "targets": [
+            {
+              "expr": "sum by (kind, role) (rate(sfu_stream_packets_lost_total{arn_hash=\"$arn_hash\"}[5m]))",
+              "legendFormat": "{{role}} {{kind}}",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "First-Media Latency p95 (publisher vs subscriber)",
+          "description": "95th-percentile time from transport creation to first RTP packet, broken down by publisher and subscriber roles. Sourced from sfu_session_first_media_seconds. High subscriber p95 indicates consumer-wiring delay; high publisher p95 indicates encoder or network startup delay.",
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+          "id": 4,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {
+            "defaults": {"unit": "s"},
+            "overrides": []
+          },
+          "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+          "targets": [
+            {
+              "expr": "histogram_quantile(0.95, sum by (le, role, kind) (rate(sfu_session_first_media_seconds_bucket{role=\"publisher\"}[5m])))",
+              "legendFormat": "publisher {{kind}} p95",
+              "refId": "A"
+            },
+            {
+              "expr": "histogram_quantile(0.95, sum by (le, role, kind) (rate(sfu_session_first_media_seconds_bucket{role=\"subscriber\"}[5m])))",
+              "legendFormat": "subscriber {{kind}} p95",
+              "refId": "B"
+            }
+          ]
+        },
+        {
+          "type": "timeseries",
+          "title": "Consumer-Wiring Skew (actual / expected)",
+          "description": "Per-pod ratio of actual consumer transports wired vs expected for this arn. 1.0 = every viewer has a wired consumer for every local producer. Drops below 0.95 trigger the SfuConsumerWiringSkew alert. Sourced from sfu_session_consumer_wiring_skew{arn_hash}.",
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
+          "id": 5,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {
+            "defaults": {"unit": "percentunit", "min": 0, "max": 1, "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "yellow", "value": 0.95}, {"color": "green", "value": 1.0}]}},
+            "overrides": []
+          },
+          "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}},
+          "targets": [
+            {
+              "expr": "sfu_session_consumer_wiring_skew{arn_hash=\"$arn_hash\"}",
+              "legendFormat": "{{node_id}}",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "type": "stat",
+          "title": "Channel-Ready Flag",
+          "description": "1 = at least one WHIP publisher has reached DTLS=connected and the channel is genuinely joinable from this pod. 0 = not yet ready or room has been GC'd. Sourced from sfu_channel_ready{arn_hash}. Non-1 value during a live hangout is the primary triage signal for black-screen failures.",
+          "gridPos": {"h": 4, "w": 6, "x": 12, "y": 16},
+          "id": 6,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": {"mode": "thresholds"},
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {"color": "red", "value": null},
+                  {"color": "green", "value": 1}
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "background", "graphMode": "none", "justifyMode": "center"},
+          "targets": [
+            {
+              "expr": "max(sfu_channel_ready{arn_hash=\"$arn_hash\"})",
+              "legendFormat": "channel-ready",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "type": "stat",
+          "title": "Active Viewer Count",
+          "description": "Number of viewers (consumer-transport RTT streams) currently active for this arn. Computed as the count of distinct rate-series over the last 1 minute. A value of 0 while the channel-ready flag is 1 indicates all viewers have disconnected but the room is still live.",
+          "gridPos": {"h": 4, "w": 6, "x": 18, "y": 16},
+          "id": 7,
+          "datasource": {"type": "prometheus", "uid": "Prometheus"},
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "color": {"mode": "thresholds"},
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {"color": "blue", "value": null},
+                  {"color": "green", "value": 1}
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "background", "graphMode": "none", "justifyMode": "center"},
+          "targets": [
+            {
+              "expr": "count(rate(sfu_stream_rtt_seconds_count{arn_hash=\"$arn_hash\"}[1m]) > 0) or vector(0)",
+              "legendFormat": "viewers",
+              "refId": "A"
+            }
+          ]
+        }
+      ],
+      "refresh": "10s",
+      "schemaVersion": 39,
+      "tags": ["sfu", "qoe", "per-arn", "live-streaming"],
+      "templating": {
+        "list": [
+          {
+            "name": "arn_hash",
+            "label": "ARN (hash)",
+            "type": "query",
+            "datasource": {"type": "prometheus", "uid": "Prometheus"},
+            "definition": "label_values(sfu_stream_jitter_seconds, arn_hash)",
+            "query": {
+              "query": "label_values(sfu_stream_jitter_seconds, arn_hash)",
+              "refId": "Prometheus-arn_hash-Variable-Query"
+            },
+            "refresh": 2,
+            "sort": 1,
+            "includeAll": false,
+            "multi": false,
+            "hide": 0,
+            "current": {},
+            "options": [],
+            "regex": "",
+            "allValue": null
+          }
+        ]
+      },
+      "time": {"from": "now-30m", "to": "now"},
+      "timepicker": {},
+      "timezone": "",
+      "title": "Per-ARN QoE",
+      "uid": "per-arn-qoe",
+      "version": 1,
+      "weekStart": ""
+    }
   sfu-routing-health.json: |
     {
       "annotations": {"list": []},
