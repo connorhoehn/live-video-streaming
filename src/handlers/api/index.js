@@ -84,6 +84,16 @@ const { getStream, stopStream } = require('../../api/channels/stream-actions');
 // response.arn; chat rooms are implicit on LVS so this just mints an ARN.
 const createChatRoom = require('../../api/chat-rooms/create');
 
+// IVS CreateStage (Wave 8 / audit finding #2) — VNL replenish-pool.ts hot path.
+// Wraps a new LVS channel in the IVS Stage envelope:
+//   response.stage.arn, response.stage.endpoints.whip, response.stage.endpoints.events.
+const createStage = require('../../api/stages/create');
+
+// Cross-repo drift fix (AUDIT-CROSS-REPO-2026-06-13 #3) — re-derive composedUrl
+// from the current cluster's LVS_BROWSER_URL at playback-token time so platform-api
+// does not serve a stale URL stored in DDB before a hostname/prefix change.
+const composedUrlHandler = require('../../api/recordings/composed-url');
+
 // Sessions alias layer — Path B VNL→LVS gateway cutover.
 // Cognito JWT is wired per-route inside sessionsRouter on the 3 lifecycle
 // endpoints (POST /, /:id/join, /:id/end). The /sessions mount is doubled
@@ -311,6 +321,21 @@ module.exports = (dependencies) => {
   // this endpoint mints an ARN and returns the IVS CreateRoom envelope without
   // persisting any state.  Auth: opsAuth (same tier as other mutating ops endpoints).
   router.post('/chat-rooms', opsAuth, express.json({ limit: '4kb' }), createChatRoom());
+
+  // IVS CreateStage (Wave 8 / audit finding #2) — VNL replenish-pool.ts blocker.
+  // Wraps a new LVS channel in the IVS Stage envelope so VNL pool-replenishment
+  // can read response.stage.arn / .endpoints.whip / .endpoints.events.
+  // Auth: opsAuth (mutating — creates a channel).
+  router.post('/stages', opsAuth, express.json({ limit: '16kb' }), createStage(dependencies));
+
+  // GET /api/recordings/:id/composed-url-current?arn=<channelArn>
+  // Cross-repo drift fix (AUDIT-CROSS-REPO-2026-06-13 #3).
+  // Re-derives the composed MP4 playback URL from the CURRENT LVS_BROWSER_URL
+  // so platform-api can serve a fresh URL at playback-token time instead of the
+  // potentially stale URL persisted in DDB when the recording.completed webhook
+  // was originally received (before a hostname rotation / path-prefix change).
+  // Auth: admin token OR stream-key / participant JWT.
+  router.get('/recordings/:id/composed-url-current', ...composedUrlHandler(dependencies));
 
   // Sessions lifecycle (Path B VNL→LVS gateway cutover) — POST /, /:id/join,
   // /:id/end. Cognito JWT validation is wired per-route INSIDE this router

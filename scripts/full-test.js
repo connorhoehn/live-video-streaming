@@ -57,9 +57,7 @@ async function checkNodeHealth() {
   
   for (const node of nodes) {
     try {
-      const fetch = require('node-fetch');
-      const actualFetch = fetch.default || fetch;
-      const response = await actualFetch(`${node.url}/api/health`);
+      const response = await fetch(`${node.url}/api/health`);
       if (response.ok) {
         console.log(`  ✅ ${node.id}: Running`);
       } else {

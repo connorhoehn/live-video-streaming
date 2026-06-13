@@ -4,10 +4,8 @@
  * Test script to create a stream with mock producers and test mesh fan-out
  */
 
-const fetch = require('node-fetch');
-
-// Handle node-fetch v3 ES module
-const actualFetch = fetch.default || fetch;
+// Uses Node 20+ built-in fetch
+const actualFetch = fetch;
 
 // Configuration
 const SFU_NODES = [
