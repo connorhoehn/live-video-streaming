@@ -5,6 +5,7 @@ const path = require('path');
 const log = require('../../log').child({ subsystem: 'api' });
 const { createIceServersHandler } = require('../../api/ice-servers');
 const adminAuth = require('../../auth/adminAuth');
+const opsAuth = require('../../auth/opsAuth');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const { LVS_OWNER_NODE_HEADER, LVS_LEASE_EXPIRES_HEADER } = require('../../utils/constants');
 
@@ -63,6 +64,8 @@ const debugState = require('../../api/debug/state');
 const debugAggregate = require('../../api/debug/aggregate');
 const debugClusterMembership = require('../../api/debug/cluster-membership');
 const debugIceConfig = require('../../api/debug/ice-config');
+const debugPlacement = require('../../api/debug/placement');
+const debugSingletons = require('../../api/debug/singletons');
 
 // Proxy + cluster snapshot (dashboard observability)
 const proxyHandler = require('../../api/proxy');
@@ -73,6 +76,9 @@ const clusterSingletons = require('../../api/cluster/singletons');
 const channelsRouter = require('../../api/channels/index');
 const eventSubscriptionsRouter = require('../../api/event-subscriptions');
 const callsRouter = require('../../api/calls/index');
+
+// IVS GetStream + StopStream parity (Wave 7 hub — VNL drop-in coverage, G10)
+const { getStream, stopStream } = require('../../api/channels/stream-actions');
 
 // Sessions alias layer — Path B VNL→LVS gateway cutover.
 // Cognito JWT is wired per-route inside sessionsRouter on the 3 lifecycle
@@ -203,6 +209,20 @@ module.exports = (dependencies) => {
   const channelsRouterInstance = channelsRouter(dependencies);
   router.use('/channels', channelsRouterInstance);
 
+  // IVS GetStream + StopStream (Wave 7 / G10 consumer audit).
+  // Mounted AFTER channelsRouterInstance so the /channels sub-router's
+  // OWNED_PATTERNS middleware doesn't intercept these routes (stream-actions
+  // intentionally reads/writes local pod state without ownership redirect).
+  //
+  //   GET  /api/channels/:arn/stream       — GetStream equivalent
+  //   POST /api/channels/:arn/stream/stop  — StopStream equivalent
+  //
+  // The :arn parameter here is URL-decoded inside the handler; these paths
+  // are NOT in the OWNED_PATTERNS list in channels/index.js so they bypass
+  // the per-WHIP redirect middleware.
+  router.get('/channels/:arn/stream', getStream(dependencies));
+  router.post('/channels/:arn/stream/stop', express.json({ limit: '4kb' }), stopStream(dependencies));
+
   // Admin: channel reaper for ghost-channel cleanup
   router.use('/admin/channels', channelsAdmin(dependencies));
 
@@ -247,9 +267,11 @@ module.exports = (dependencies) => {
   // cluster.signalLeaving()) happens later when SIGTERM arrives.
   //
   // Idempotent — calling twice is safe; second call is a no-op. Auth-
-  // gated via admin token: the preStop curl injects ADMIN_TOKEN from the
-  // pod's env, so an external caller can't drain a pod accidentally.
-  router.post('/admin/lifecycle/drain', (req, res) => {
+  // gated via OPS_TOKEN (lifecycle drain is a mutating ops action — a
+  // leaked ADMIN_TOKEN must not allow pod drain). Falls back to ADMIN_TOKEN
+  // when OPS_TOKEN is unset for backward-compat. The preStop curl injects
+  // the appropriate token from the pod env.
+  router.post('/admin/lifecycle/drain', opsAuth, (req, res) => {
     try {
       const lifecycle = require('../../cluster/lifecycle');
       if (!lifecycle.isDraining()) {
@@ -561,6 +583,16 @@ module.exports = (dependencies) => {
   // Auth-gated: exposes DTLS/ICE configuration details.
   router.get('/debug/ice-config', adminAuth, debugIceConfig(dependencies));
 
+  // ADR-003 placement decision counter snapshot — diagnose claim redirects,
+  // stampede suppression firing rate, and per-pod ring state in one curl.
+  // Auth-gated: exposes internal placement strategy state.
+  router.get('/debug/placement', adminAuth, debugPlacement(dependencies));
+
+  // Singleton leadership snapshot — shows current LeasedKVLock holder +
+  // lease expiry for each singleton group (recording-gc, channel-reaper, etc.).
+  // Auth-gated: exposes pod identity and lease state.
+  router.get('/debug/singletons', adminAuth, debugSingletons(dependencies));
+
   // Diagnostic: dump live transport/consumer/producer state (hub#1040)
   // Returns { webRtc: [...], pipe: [...] } — pipe transports surface
   // bytesRecv/bytesSent so cross-pod debugging can distinguish ingress
@@ -656,12 +688,13 @@ module.exports = (dependencies) => {
     res.json(mappings);
   });
 
-  // Cluster snapshot (dashboard Cluster tab)
-  router.get('/cluster/snapshot', clusterSnapshot(dependencies));
+  // Cluster snapshot (dashboard Cluster tab) — read-only, requires ADMIN_TOKEN.
+  router.get('/cluster/snapshot', adminAuth, clusterSnapshot(dependencies));
 
   // Per-pod view of LeasedKVLock holders for each SingletonManager
   // group. Lets an operator verify "exactly one pod" without redis-cli.
-  router.get('/cluster/singletons', clusterSingletons(dependencies));
+  // Read-only, requires ADMIN_TOKEN.
+  router.get('/cluster/singletons', adminAuth, clusterSingletons(dependencies));
 
   // Proxy — lets browser reach peer SFU pods through this node.
   // Use express.raw for the body so the proxy gets the unparsed bytes

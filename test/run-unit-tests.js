@@ -33,6 +33,7 @@ const UNIT_TESTS = [
   'auth/participantTokens.test.js',
   'auth/keys.test.js',
   'auth/adminAuth.test.js',
+  'auth/opsAuth.test.js',
   'hls/timed-metadata.test.js',
   'hls/llhls-utils.test.js',
   'api-metrics.test.js',
@@ -51,6 +52,7 @@ const UNIT_TESTS = [
   'api/channels/chatTokens.test.js',
   'api/channels/timedMetadata.test.js',
   'api/channels/chat-events.test.js',
+  'api/channels/stream-actions.test.js',
   'api/channels/participantTokens.test.js',
   'api/sessions/sessions.test.js',
   'api/sessions/sessions-alias.test.js',
@@ -190,6 +192,8 @@ const UNIT_TESTS = [
   'api/debug/aggregate.test.js',
   'api/debug/state.test.js',
   'api/debug/auth-gate.test.js',
+  'api/debug/placement.test.js',
+  'api/debug/singletons.test.js',
   'exporters/CloudWatchExporter.test.js',
   // hub#1366/#1404/#1418/#1429 — node:test files. These were added only
   // to NODE_TEST_FILES in prior commits; without a UNIT_TESTS entry the
@@ -221,6 +225,8 @@ const INTEGRATION_TESTS = [
 // Invoked with `node --test <file>` instead of `node <file>` so describe/it
 // resolve from the test runner's globals + per-suite assertion reporting works.
 const NODE_TEST_FILES = [
+  'auth/opsAuth.test.js',
+  'auth/adminAuth.test.js',
   'managers/ConfigManager.test.js',
   'managers/PeerManager.test.js',
   'dvr/DvrPlaylist.test.js',
@@ -229,6 +235,8 @@ const NODE_TEST_FILES = [
   'api/debug/aggregate.test.js',
   'api/debug/state.test.js',
   'api/debug/auth-gate.test.js',
+  'api/debug/placement.test.js',
+  'api/debug/singletons.test.js',
   'exporters/CloudWatchExporter.test.js',
   'whep-sustained-pli.test.js',
   'whip-delete-release-guard.test.js',
