@@ -579,6 +579,36 @@ function clearConsumerActiveLayer(consumerId) {
   _consumerActiveLayerSeen.delete(consumerId);
 }
 
+// State-machine P0 (audit finding #3) — zombie CLAIMED channel sweep.
+// Incremented each time ChannelReaper.runZombieSweep() releases a channel
+// that has been CLAIMED for > ZOMBIE_TIMEOUT_MS with no active producer.
+// The incident class: WHIP client drops before SDP completes → lease
+// heartbeats forever → subsequent WHIPs for that ARN are 307'd to a pod
+// with no room and no producer → NO_PRODUCERS loop until pod restart.
+// Labeled by node_id only; cardinality is bounded (one counter per pod).
+const zombieChannelReleased = new promClient.Counter({
+  name: 'sfu_zombie_channel_released_total',
+  help: 'CLAIMED channel leases released by the zombie-sweep (no active producer after ZOMBIE_TIMEOUT_MS)',
+  labelNames: ['node_id'],
+  registers: [register],
+});
+
+function incZombieChannelReleased() {
+  try { zombieChannelReleased.labels(nodeLabel()).inc(); } catch (_) { /* defensive */ }
+}
+
+// Wave 8 Security P0 — query-param token deprecation counter.
+// Counts every request that used ?token= instead of Authorization: Bearer.
+// path ∈ {playback, chat_ws} — closed set; one series per endpoint per pod.
+// Operator action: when this counter has been at zero for ≥1 week, flip
+// LVS_LEGACY_QUERY_TOKEN_ENABLED=false to enforce header-only auth.
+const authQueryTokenTotal = new promClient.Counter({
+  name: 'lvs_auth_query_token_total',
+  help: 'Requests that used the deprecated ?token= query param instead of Authorization: Bearer',
+  labelNames: ['node_id', 'path'],
+  registers: [register],
+});
+
 // Wave 7 — HS256 deprecation gate.
 // Counts every HS256 token accepted while LVS_JWT_HS256_ALLOWED=true.
 // Labels:
@@ -1159,6 +1189,14 @@ function incStreamEventsTargetedDelivered() {
   try { streamEventsTargetedDelivered.labels(nodeLabel()).inc(); } catch (_) { /* */ }
 }
 
+// Wave 8 Security P0 — query-param token deprecation counter helper.
+// path is a closed set: 'playback' | 'chat_ws'.
+const _AUTH_QUERY_TOKEN_PATHS = new Set(['playback', 'chat_ws']);
+function incAuthQueryToken(path) {
+  const p = _AUTH_QUERY_TOKEN_PATHS.has(path) ? path : 'unknown';
+  try { authQueryTokenTotal.labels(nodeLabel(), p).inc(); } catch (_) { /* defensive */ }
+}
+
 // Wave 7 — HS256 acceptance counter helper.
 // caller/iss are extracted from the decoded JWT payload by bearerAuth.
 // Both are sanitised: truncated to 128 chars, non-string coerced to
@@ -1264,6 +1302,8 @@ module.exports = {
     hlsSegmentWatchdog,
     // Wave 7 — HS256 deprecation gate
     hs256AcceptanceTotal,
+    // Wave 8 Security P0 — query-param token deprecation
+    authQueryTokenTotal,
   },
   histograms: {
     dtlsHandshakeDuration, whipDuration, whepDuration, recordingDuration,
@@ -1336,5 +1376,9 @@ module.exports = {
   clearConsumerActiveLayer,
   // Wave 7 — HS256 deprecation gate
   incHs256Acceptance,
+  // Wave 8 Security P0 — query-param token deprecation
+  incAuthQueryToken,
+  // State-machine P0 — zombie CLAIMED channel sweep
+  incZombieChannelReleased,
   nodeLabel
 };

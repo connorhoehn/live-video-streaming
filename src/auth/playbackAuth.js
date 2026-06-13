@@ -1,6 +1,25 @@
 const log = require('../log').child({ subsystem: 'playback-auth' });
 const jwt = require('jsonwebtoken');
 const keys = require('./keys');
+const { incAuthQueryToken } = require('../observability/metrics');
+const flags = require('../config/flags');
+
+// Rate-limit deprecation warnings to at most one log per minute per
+// (caller IP, path) tuple. Key: `${ip}:${path}` → expiry timestamp.
+const _deprecWarnSeen = new Map();
+const DEPREC_WARN_TTL_MS = 60_000;
+const MAX_DEPREC_WARN_CACHE = 1024;
+
+function _maybeWarnQueryToken(req, path) {
+  const ip = (req.headers && req.headers['x-forwarded-for']) || req.socket?.remoteAddress || 'unknown';
+  const key = `${ip}:${path}`;
+  const now = Date.now();
+  const expiry = _deprecWarnSeen.get(key);
+  if (expiry && now < expiry) return; // already warned recently
+  if (_deprecWarnSeen.size >= MAX_DEPREC_WARN_CACHE) _deprecWarnSeen.clear();
+  _deprecWarnSeen.set(key, now + DEPREC_WARN_TTL_MS);
+  log.warn({ path, caller: ip }, '[SECURITY] Deprecated ?token= query param used — migrate to Authorization: Bearer header (AUDIT-SECURITY-2026-06-13 #1)');
+}
 
 /**
  * Playback authorization middleware for HLS and WHEP endpoints.
@@ -103,8 +122,28 @@ function playbackAuthMiddleware(deps) {
         return next();
       }
 
-      // Channel is private — require token
-      const token = req.query.token;
+      // Channel is private — require token.
+      // Preferred: Authorization: Bearer <token> header.
+      // Legacy fallback: ?token= query param (AUDIT-SECURITY-2026-06-13 #1).
+      let token = null;
+      const authHeader = req.headers && (req.headers['authorization'] || req.headers['Authorization']);
+      if (authHeader && /^Bearer\s+/i.test(authHeader)) {
+        token = authHeader.replace(/^Bearer\s+/i, '').trim() || null;
+      }
+
+      if (!token && req.query && req.query.token) {
+        if (!flags.LVS_LEGACY_QUERY_TOKEN_ENABLED) {
+          log.warn({ arn }, '[SECURITY] ?token= query param rejected — LVS_LEGACY_QUERY_TOKEN_ENABLED=false');
+          return res.status(401).json({
+            error: 'Authorization required via Bearer header — query param tokens are disabled',
+            code: 'QUERY_TOKEN_DISABLED',
+          });
+        }
+        token = req.query.token;
+        incAuthQueryToken('playback');
+        _maybeWarnQueryToken(req, 'playback');
+      }
+
       if (!token) {
         log.info({ arn }, 'playback denied: missing token for authorized channel');
         return res.status(403).json({

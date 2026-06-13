@@ -4,8 +4,26 @@ const { WebSocketServer } = require('ws');
 const { verify, hasCapability, hasChatCapability } = require('../auth/participantTokens');
 const log = require('../log').child({ subsystem: 'chat-ws' });
 const { traceContextFromHeader } = require('../middleware/traceContext');
+const { incAuthQueryToken } = require('../observability/metrics');
+const flags = require('../config/flags');
 
 const PATH_RE = /^\/api\/channels\/([^/]+)\/chat\/socket\/?$/;
+
+// Rate-limit deprecation warnings to at most one log per minute per
+// (caller IP, path) tuple. Key: `${ip}` → expiry timestamp.
+const _deprecWarnSeen = new Map();
+const DEPREC_WARN_TTL_MS = 60_000;
+const MAX_DEPREC_WARN_CACHE = 1024;
+
+function _maybeWarnQueryToken(req) {
+  const ip = (req.headers && req.headers['x-forwarded-for']) || req.socket?.remoteAddress || 'unknown';
+  const now = Date.now();
+  const expiry = _deprecWarnSeen.get(ip);
+  if (expiry && now < expiry) return; // already warned recently
+  if (_deprecWarnSeen.size >= MAX_DEPREC_WARN_CACHE) _deprecWarnSeen.clear();
+  _deprecWarnSeen.set(ip, now + DEPREC_WARN_TTL_MS);
+  log.warn({ path: 'chat_ws', caller: ip }, '[SECURITY] Deprecated ?token= query param used — migrate to Authorization: Bearer header (AUDIT-SECURITY-2026-06-13 #1)');
+}
 
 function parseUrl(reqUrl) {
   const u = url.parse(reqUrl, true);
@@ -14,11 +32,32 @@ function parseUrl(reqUrl) {
   return { arn: decodeURIComponent(m[1]), query: u.query };
 }
 
+/**
+ * Extract token from request. Preferred source is Authorization: Bearer header.
+ * Falls back to ?token= query param when LVS_LEGACY_QUERY_TOKEN_ENABLED=true,
+ * incrementing the deprecation counter and emitting a rate-limited warn log.
+ * Returns { token, queryParamDisabled } — queryParamDisabled=true means the
+ * query param was present but the flag has been flipped off.
+ */
 function extractToken(req, query) {
-  if (query && query.token) return query.token;
+  // Preferred: Authorization: Bearer header
   const auth = req.headers['authorization'] || req.headers['Authorization'];
-  if (auth && /^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
-  return null;
+  if (auth && /^Bearer\s+/i.test(auth)) {
+    const t = auth.replace(/^Bearer\s+/i, '').trim();
+    if (t) return { token: t, queryParamDisabled: false };
+  }
+
+  // Legacy fallback: ?token= query param
+  if (query && query.token) {
+    if (!flags.LVS_LEGACY_QUERY_TOKEN_ENABLED) {
+      return { token: null, queryParamDisabled: true };
+    }
+    incAuthQueryToken('chat_ws');
+    _maybeWarnQueryToken(req);
+    return { token: query.token, queryParamDisabled: false };
+  }
+
+  return { token: null, queryParamDisabled: false };
 }
 
 function attach(httpServer, { chatHub, secret, historyLimit = 50 }) {
@@ -27,7 +66,13 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50 }) {
   httpServer.on('upgrade', (req, socket, head) => {
     const parsed = parseUrl(req.url);
     if (!parsed) return; // not for us
-    const token = extractToken(req, parsed.query);
+    const { token, queryParamDisabled } = extractToken(req, parsed.query);
+    if (queryParamDisabled) {
+      log.warn({ arn: parsed.arn }, '[SECURITY] ?token= query param rejected — LVS_LEGACY_QUERY_TOKEN_ENABLED=false');
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     let payload;
     try {
       payload = verify(token, secret ? { secret } : undefined);
