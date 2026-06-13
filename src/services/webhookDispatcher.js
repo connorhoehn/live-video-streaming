@@ -20,6 +20,8 @@ const http = require('http');
 const https = require('https');
 const { URL } = require('url');
 const log = require('../log').child({ subsystem: 'webhook' });
+let metrics;
+try { metrics = require('../observability/metrics'); } catch (_) { metrics = null; }
 
 // Status-code-aware POST. Resolves with { status, body } on ANY HTTP response
 // (so callers can decide success based on statusCode), rejects on transport
@@ -62,6 +64,57 @@ const LEGACY_SCAN_COUNT = 100;
 // One bad receiver must not starve the queue: a single tick processes at
 // most this many items even if more are ready.
 const DRAIN_BATCH_MAX = 100;
+
+// ── HMAC secret resolution (cross-repo drift, Audit-4 finding #1) ────────────
+//
+// LVS signs outbound webhooks; platform-api verifies with its own env var name.
+// Both names must resolve to the same secret or HMAC verification fails with a
+// silent 401 → no DDB write → recording invisible.  Accept both names, prefer
+// the more specific `LVS_WEBHOOK_SECRET`, and log which one is active so
+// operators can detect a mis-provisioned pod immediately after startup.
+//
+// Resolution order:
+//   1. Both set, same value  → use it, no complaint.
+//   2. Both set, differ      → use LVS_WEBHOOK_SECRET, log error.
+//   3. Only LVS_WEBHOOK_SECRET → use it.
+//   4. Only WEBHOOK_HMAC_SECRET → use it (legacy path).
+//   5. Neither               → null (fail-closed in _deliver).
+function resolveHmacSecret() {
+  const specific = process.env.LVS_WEBHOOK_SECRET;
+  const legacy   = process.env.WEBHOOK_HMAC_SECRET;
+
+  if (specific && legacy) {
+    if (specific !== legacy) {
+      log.error(
+        { vars: ['LVS_WEBHOOK_SECRET', 'WEBHOOK_HMAC_SECRET'] },
+        'HMAC env var drift: LVS_WEBHOOK_SECRET and WEBHOOK_HMAC_SECRET are both set ' +
+        'but differ — using LVS_WEBHOOK_SECRET. Align both vars to prevent recording loss.'
+      );
+    }
+    log.info({ var_name: 'LVS_WEBHOOK_SECRET' }, 'webhook HMAC signing active');
+    try { if (metrics) metrics.incWebhookSigningVar('LVS_WEBHOOK_SECRET'); } catch (_) {}
+    return { secret: specific, varName: 'LVS_WEBHOOK_SECRET' };
+  }
+  if (specific) {
+    log.info({ var_name: 'LVS_WEBHOOK_SECRET' }, 'webhook HMAC signing active');
+    try { if (metrics) metrics.incWebhookSigningVar('LVS_WEBHOOK_SECRET'); } catch (_) {}
+    return { secret: specific, varName: 'LVS_WEBHOOK_SECRET' };
+  }
+  if (legacy) {
+    log.info({ var_name: 'WEBHOOK_HMAC_SECRET' }, 'webhook HMAC signing active (legacy var name)');
+    try { if (metrics) metrics.incWebhookSigningVar('WEBHOOK_HMAC_SECRET'); } catch (_) {}
+    return { secret: legacy, varName: 'WEBHOOK_HMAC_SECRET' };
+  }
+  log.error(
+    'webhook HMAC signing secret not configured: set LVS_WEBHOOK_SECRET (preferred) ' +
+    'or WEBHOOK_HMAC_SECRET. Outbound webhooks will be unsigned — platform-api will ' +
+    'reject them with 401 and recordings will not be persisted in the DB.'
+  );
+  try { if (metrics) metrics.incWebhookSigningVar('none'); } catch (_) {}
+  return { secret: null, varName: 'none' };
+}
+
+const { secret: _hmacSecret, varName: _hmacVarName } = resolveHmacSecret();
 
 const EB_DETAIL_TYPES = {
   'stream.started': 'IVS Stream State Change',
@@ -200,12 +253,11 @@ class WebhookDispatcher {
         // not included in the HMAC — so this is purely additive.
         'X-Webhook-Timestamp': new Date().toISOString(),
       };
-      const secret = process.env.WEBHOOK_HMAC_SECRET;
-      if (secret) {
+      if (_hmacSecret) {
         // Sign the bytes we actually send. Passing the Buffer directly to
         // HMAC.update (rather than re-stringifying) guarantees byte-for-byte
         // parity with the request body.
-        const sig = crypto.createHmac('sha256', secret).update(bodyBuf).digest('hex');
+        const sig = crypto.createHmac('sha256', _hmacSecret).update(bodyBuf).digest('hex');
         headers['X-LVS-Signature'] = `sha256=${sig}`;
       }
       const res = await this._httpPost({
@@ -406,3 +458,4 @@ module.exports.postRaw = postRaw;
 module.exports.RETRY_ZSET = RETRY_ZSET;
 module.exports.LEGACY_KEY_PREFIX = LEGACY_KEY_PREFIX;
 module.exports.DRAIN_BATCH_MAX = DRAIN_BATCH_MAX;
+module.exports.resolveHmacSecret = resolveHmacSecret;

@@ -16,6 +16,7 @@
  */
 
 const assert = require('assert');
+const crypto = require('crypto');
 const WebhookDispatcher = require('../src/services/webhookDispatcher');
 const { buildEventBridgePayload, RETRY_ZSET, LEGACY_KEY_PREFIX, DRAIN_BATCH_MAX } = WebhookDispatcher;
 
@@ -538,6 +539,136 @@ async function testMigrationIdempotent() {
   assert.strictEqual(third.lists, 1);
 }
 
+// ── Tests for HMAC env var resolution (Audit-4 drift #1) ────────────────────
+//
+// resolveHmacSecret() reads process.env at call time, so we can exercise all
+// five cases by setting/deleting the vars around each call.
+
+function withEnv(vars, fn) {
+  // Save and restore env vars around fn().
+  const saved = {};
+  for (const [k, v] of Object.entries(vars)) {
+    saved[k] = process.env[k];
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  try { return fn(); }
+  finally {
+    for (const [k, sv] of Object.entries(saved)) {
+      if (sv === undefined) delete process.env[k];
+      else process.env[k] = sv;
+    }
+  }
+}
+
+function testHmacBothSetSameValue() {
+  console.log('  HMAC: both vars set, same value → uses it, no error emitted');
+  // Retrieve the resolver fresh by requiring the module — the exported
+  // resolveHmacSecret reads process.env at call time.
+  const { resolveHmacSecret } = require('../src/services/webhookDispatcher');
+  const result = withEnv(
+    { LVS_WEBHOOK_SECRET: 'shared-secret', WEBHOOK_HMAC_SECRET: 'shared-secret' },
+    () => resolveHmacSecret()
+  );
+  assert.strictEqual(result.secret, 'shared-secret');
+  assert.strictEqual(result.varName, 'LVS_WEBHOOK_SECRET');
+}
+
+function testHmacBothSetDifferentValues() {
+  console.log('  HMAC: both vars set, different values → uses LVS_WEBHOOK_SECRET');
+  const { resolveHmacSecret } = require('../src/services/webhookDispatcher');
+  const result = withEnv(
+    { LVS_WEBHOOK_SECRET: 'new-secret', WEBHOOK_HMAC_SECRET: 'old-secret' },
+    () => resolveHmacSecret()
+  );
+  assert.strictEqual(result.secret, 'new-secret', 'should prefer LVS_WEBHOOK_SECRET');
+  assert.strictEqual(result.varName, 'LVS_WEBHOOK_SECRET');
+}
+
+function testHmacOnlyLegacySet() {
+  console.log('  HMAC: only WEBHOOK_HMAC_SECRET set → uses it (legacy path)');
+  const { resolveHmacSecret } = require('../src/services/webhookDispatcher');
+  const result = withEnv(
+    { LVS_WEBHOOK_SECRET: undefined, WEBHOOK_HMAC_SECRET: 'legacy-secret' },
+    () => resolveHmacSecret()
+  );
+  assert.strictEqual(result.secret, 'legacy-secret');
+  assert.strictEqual(result.varName, 'WEBHOOK_HMAC_SECRET');
+}
+
+function testHmacOnlyNewVarSet() {
+  console.log('  HMAC: only LVS_WEBHOOK_SECRET set → uses it (new path)');
+  const { resolveHmacSecret } = require('../src/services/webhookDispatcher');
+  const result = withEnv(
+    { LVS_WEBHOOK_SECRET: 'new-only-secret', WEBHOOK_HMAC_SECRET: undefined },
+    () => resolveHmacSecret()
+  );
+  assert.strictEqual(result.secret, 'new-only-secret');
+  assert.strictEqual(result.varName, 'LVS_WEBHOOK_SECRET');
+}
+
+function testHmacNeitherSet() {
+  console.log('  HMAC: neither var set → fails closed (secret null, varName none)');
+  const { resolveHmacSecret } = require('../src/services/webhookDispatcher');
+  const result = withEnv(
+    { LVS_WEBHOOK_SECRET: undefined, WEBHOOK_HMAC_SECRET: undefined },
+    () => resolveHmacSecret()
+  );
+  assert.strictEqual(result.secret, null);
+  assert.strictEqual(result.varName, 'none');
+}
+
+// Verify that _deliver actually signs with the resolved secret.  We do
+// this by constructing a dispatcher backed by a fresh module load that has
+// a known secret wired, firing a delivery, and checking the
+// X-LVS-Signature header on the captured call matches the expected HMAC.
+async function testHmacSignatureAppliedOnDeliver() {
+  console.log('  HMAC: _deliver applies X-LVS-Signature derived from resolved secret');
+  const secret = 'test-hmac-secret-deliver';
+
+  // Clear the module cache so a fresh require picks up the env var.
+  delete require.cache[require.resolve('../src/services/webhookDispatcher')];
+  const oldSpecific = process.env.LVS_WEBHOOK_SECRET;
+  const oldLegacy   = process.env.WEBHOOK_HMAC_SECRET;
+  process.env.LVS_WEBHOOK_SECRET = secret;
+  delete process.env.WEBHOOK_HMAC_SECRET;
+
+  let FreshDispatcher;
+  try {
+    FreshDispatcher = require('../src/services/webhookDispatcher');
+  } finally {
+    // Restore env; next require picks up the restored state if needed.
+    if (oldSpecific === undefined) delete process.env.LVS_WEBHOOK_SECRET;
+    else process.env.LVS_WEBHOOK_SECRET = oldSpecific;
+    if (oldLegacy === undefined) delete process.env.WEBHOOK_HMAC_SECRET;
+    else process.env.WEBHOOK_HMAC_SECRET = oldLegacy;
+    // Put the original module back so subsequent tests are unaffected.
+    delete require.cache[require.resolve('../src/services/webhookDispatcher')];
+  }
+
+  const httpPost = mockHttpPost({ status: 200 });
+  const dispatcher = new FreshDispatcher({
+    channelStore: mockChannelStore(),
+    redisMesh: mockRedisMesh(),
+    httpPost,
+  });
+
+  const event = { type: 'recording.completed', id: 'evt-sig-test' };
+  await dispatcher._deliver('http://example.com/hook', event, 1, 'sig-arn');
+
+  assert.strictEqual(httpPost._calls.length, 1, 'expected one HTTP call');
+  const { opts, body } = httpPost._calls[0];
+  const sigHeader = opts.headers['X-LVS-Signature'];
+  assert.ok(sigHeader, 'expected X-LVS-Signature header to be present');
+  assert.ok(sigHeader.startsWith('sha256='), 'expected sha256= prefix');
+
+  const expectedSig = 'sha256=' + crypto
+    .createHmac('sha256', secret)
+    .update(Buffer.from(body, 'utf8'))
+    .digest('hex');
+  assert.strictEqual(sigHeader, expectedSig, 'HMAC signature must match');
+}
+
 // ── Runner ───────────────────────────────────────────────────────────────────
 
 async function run() {
@@ -556,6 +687,13 @@ async function run() {
   await testDrainAtomicClaim();
   await testMigrationMovesLegacyListsToZset();
   await testMigrationIdempotent();
+  // HMAC env var resolution (Audit-4 drift #1)
+  testHmacBothSetSameValue();
+  testHmacBothSetDifferentValues();
+  testHmacOnlyLegacySet();
+  testHmacOnlyNewVarSet();
+  testHmacNeitherSet();
+  await testHmacSignatureAppliedOnDeliver();
   console.log('All webhookDispatcher tests passed\n');
 }
 

@@ -26,31 +26,10 @@ const log = require('../log').child({ subsystem: 'metrics' });
 // singleton Registry keeps things simple.
 
 // Defensive import: during rolling deploys prom-client may not yet be present
-// in node_modules (e.g., Phase 5 added the dep but the running image was
-// built before). Fall back to a no-op registry so the SFU boots and the worst
-// case is missing metrics, not a crash loop.
-let promClient;
-try { promClient = require('prom-client'); }
-catch (_) {
-  const noop = () => {};
-  const stub = { inc: noop, dec: noop, set: noop, observe: noop, labels: () => stub, reset: noop };
-  class StubRegistry {
-    constructor() { this.contentType = 'text/plain'; }
-    registerMetric() {}
-    getMetricsAsJSON() { return []; }
-    metrics() { return ''; }
-    resetMetrics() {}
-    setDefaultLabels() {}
-  }
-  promClient = {
-    Registry:  StubRegistry,
-    Gauge:     class { inc(){} dec(){} set(){} reset(){} labels(){ return stub; } },
-    Counter:   class { inc(){} reset(){}  labels(){ return stub; } },
-    Histogram: class { observe(){} reset(){} labels(){ return stub; } },
-    collectDefaultMetrics() {},
-  };
-  log.warn('prom-client not installed, metrics disabled - rebuild image to enable');
-}
+// in node_modules. Fall back to a no-op registry so the SFU boots and the
+// worst case is missing metrics, not a crash loop.
+// Shared stub lives in _promClientStub.js so all three metrics modules agree.
+const promClient = require('./_promClientStub');
 
 const register = new promClient.Registry();
 // Default label attached to every metric; can be overridden by explicit
@@ -807,6 +786,18 @@ const webhookDelivery = new promClient.Counter({
   registers: [register],
 });
 
+// Cross-repo drift (Audit-4 finding #1) — which env var name is supplying
+// the HMAC signing secret on this pod. var_name ∈ {LVS_WEBHOOK_SECRET,
+// WEBHOOK_HMAC_SECRET, none}. Incremented once at startup so the metric
+// appears in the very first scrape.  Operators can alert on var_name="none"
+// to catch un-provisioned pods before a silent recording-loss incident.
+const webhookSigningVar = new promClient.Counter({
+  name: 'lvs_webhook_signing_var_total',
+  help: 'Which env var name supplied the HMAC signing secret at startup (var_name: LVS_WEBHOOK_SECRET | WEBHOOK_HMAC_SECRET | none)',
+  labelNames: ['node_id', 'var_name'],
+  registers: [register],
+});
+
 function recordRecordingStarted(destination) {
   const dest = ['local', 's3', 'gcs', 'azure'].includes(destination) ? destination : 'local';
   try { recordingStarted.labels(nodeLabel(), dest).inc(); } catch (_) {}
@@ -842,6 +833,15 @@ function recordWebhookDelivery(event, outcome) {
   const evt = typeof event === 'string' && event.length < 64 ? event : 'unknown';
   const out = outcome === 'fail' ? 'fail' : 'ok';
   try { webhookDelivery.labels(nodeLabel(), evt, out).inc(); } catch (_) {}
+}
+
+// Cross-repo drift (Audit-4 finding #1) — call once at startup to record
+// which env var name provided the HMAC secret.  var_name is a closed set:
+// LVS_WEBHOOK_SECRET | WEBHOOK_HMAC_SECRET | none.
+const _SIGNING_VAR_NAMES = new Set(['LVS_WEBHOOK_SECRET', 'WEBHOOK_HMAC_SECRET', 'none']);
+function incWebhookSigningVar(varName) {
+  const v = _SIGNING_VAR_NAMES.has(varName) ? varName : 'none';
+  try { webhookSigningVar.labels(nodeLabel(), v).inc(); } catch (_) { /* defensive */ }
 }
 
 // Explicit participant-reap counter (DELETE /channels/:arn/participants/:pid).
@@ -1333,6 +1333,7 @@ module.exports = {
   observeSegmentUpload,
   observeRecordingBridge,  // ADR-001 — RtpReorderBuffer + bridge lifecycle metrics
   recordWebhookDelivery,
+  incWebhookSigningVar,
   observeParticipantReap,
   // Producer-state primitive (commit f2105ee).
   observeProducerStatePatch,
