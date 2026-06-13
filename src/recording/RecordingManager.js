@@ -232,7 +232,7 @@ function arnSafe(arn) {
 }
 
 class RecordingManager {
-  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, coordination, uploadRetry, recordingRepair, streamEventsHub, outputDir = '/tmp/recordings' }) {
+  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, coordination, uploadRetry, recordingRepair, transcriptionEnqueuer, streamEventsHub, outputDir = '/tmp/recordings' }) {
     this.router = router;
     this.transportManager = transportManager;
     this.channelStore = channelStore;
@@ -260,6 +260,12 @@ class RecordingManager {
     // the manager still records the integrity grade even when the queue
     // is absent.
     this.recordingRepair = recordingRepair || null;
+    // Pick 3 / Wave 8 — when present, _finalizeRecording enqueues a
+    // transcription job via Redis after _persistRecord when the channel's
+    // recording profile has transcribe=true. DLQ + circuit-breaker logic
+    // lives entirely inside TranscriptionJobEnqueuer; a failure here never
+    // blocks the finalize path (enqueue is fire-and-forget, errors logged).
+    this.transcriptionEnqueuer = transcriptionEnqueuer || null;
     this.outputDir = outputDir; // local scratch dir; ffmpeg always writes here first
     this.activeRecordings = new Map();
     this.pending = new Map();
@@ -1548,8 +1554,11 @@ class RecordingManager {
       });
     } catch (_) {}
 
+    // Resolve recording profile once — consumed by both the webhook
+    // dispatcher and the transcription enqueuer below.
+    const webhookProfile = resolveRecordingProfile(s.config);
+
     if (this.webhookDispatcher) {
-      const webhookProfile = resolveRecordingProfile(s.config);
       this.webhookDispatcher.emit(arn, 'recording.completed', {
         recordingId: record.recordingId,
         segments: record.segments,
@@ -1580,6 +1589,42 @@ class RecordingManager {
       }).then(
         () => { try { metrics.recordWebhookDelivery('recording.completed', 'ok'); } catch (_) {} },
         () => { try { metrics.recordWebhookDelivery('recording.completed', 'fail'); } catch (_) {} },
+      );
+    }
+
+    // Pick 3 / Wave 8 — transcription enqueue. Fire-and-forget: a failure
+    // here (Redis down, breaker open, etc.) is absorbed by the enqueuer
+    // and routed to its DLQ. The finalize path must not throw from this block.
+    if (this.transcriptionEnqueuer && webhookProfile.transcribe === true) {
+      const txTracks = Array.isArray(record.tracks)
+        ? record.tracks.map((t) => ({
+            legId: t.legId || null,
+            url: t.url || t.file || null,
+            participantId: t.participantId || null,
+          }))
+        : [];
+      this.transcriptionEnqueuer.enqueue({
+        recordingId: record.recordingId,
+        channelArn: arn,
+        tracks: txTracks,
+        durationMs: record.durationMs,
+        destination: record.destination,
+        composedUrl: record.composedUrl || null,
+        recordingProfile: webhookProfile.profile,
+      }).then(
+        (r) => {
+          if (r.ok) {
+            log.info({ arn, recordingId: record.recordingId, entryId: r.entryId },
+              'transcription job enqueued');
+          } else {
+            log.warn({ arn, recordingId: record.recordingId, reason: r.reason, entryId: r.entryId },
+              'transcription job routed to DLQ');
+          }
+        },
+        (err) => {
+          log.error({ arn, recordingId: record.recordingId, err: err && err.message },
+            'transcription enqueue threw unexpectedly');
+        },
       );
     }
 

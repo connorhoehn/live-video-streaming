@@ -41,6 +41,7 @@ const { defaultLoadSampler } = require('./cluster/peerLoad');
 const RecordingManager = require('./recording/RecordingManager');
 const RecordingUploadRetry = require('./recording/recording-upload-retry');
 const RecordingRepair = require('./recording/RecordingRepair');
+const TranscriptionJobEnqueuer = require('./recording/TranscriptionJobEnqueuer');
 const MeshPipeManager = require('./mesh/MeshPipeManager');
 const RoomMembership = require('./cluster/RoomMembership');
 const ViewerTracker = require('./services/ViewerTracker');
@@ -663,6 +664,15 @@ class Application {
       });
       this.dependencies.recordingRepair = recordingRepair;
 
+      // Pick 3 / Wave 8 — transcription job enqueuer. Uses the same Redis
+      // client as upload-retry (channelRedis) for queue storage. The enqueuer
+      // carries its own DLQ + circuit breaker so Redis blips or Anthropic
+      // rate-limit events don't surface as recording-finalize errors.
+      const transcriptionEnqueuer = new TranscriptionJobEnqueuer({
+        redis: retryRedis,
+      });
+      this.dependencies.transcriptionEnqueuer = transcriptionEnqueuer;
+
       this.dependencies.recordingManager = new RecordingManager({
         router: this.dependencies.router,
         transportManager: this.dependencies.transportManager,
@@ -673,6 +683,7 @@ class Application {
         coordination: this.dependencies.coordination || null,
         uploadRetry,
         recordingRepair,
+        transcriptionEnqueuer,
         streamEventsHub: this.dependencies.streamEventsHub,
         outputDir: process.env.RECORDING_DIR || '/tmp/recordings',
       });

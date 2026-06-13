@@ -918,6 +918,279 @@ async function testRecordingsListLTrimCap() {
   }
 }
 
+// --- TranscriptionJobEnqueuer wiring tests ---
+
+function mockTranscriptionEnqueuer() {
+  const calls = [];
+  return {
+    calls,
+    async enqueue(payload) {
+      calls.push(payload);
+      return { ok: true, entryId: 'txj-test', queue: 'transcription-job-queued' };
+    },
+  };
+}
+
+async function testTranscriptionEnqueueFiresWhenTranscribeTrue() {
+  // Verify: when recordingConfiguration.transcribe=true, finalize calls
+  // transcriptionEnqueuer.enqueue() with recordingId + channelArn + tracks.
+  //
+  // Strategy: inject a minimal fake session into activeRecordings that has
+  // perPeerUploads populated (so the zero-tracks prune gate is bypassed) and
+  // a mock ffmpegProc that is already exited (so stopRecording flows straight
+  // to finalize without waiting on SIGTERM). This is the same pattern the
+  // real multi-leg path uses — perPeerUploads → tracks[].
+  const RecordingManager = require('../src/recording/RecordingManager');
+  const outputDir = path.join(__dirname, '../.tmp/test-recordings-tx-true');
+  const txEnqueuer = mockTranscriptionEnqueuer();
+
+  const channelStore = mockChannelStore();
+  const arn = 'arn:test:channel:tx-true';
+  const recordingId = 'test-rec-tx-true';
+
+  // Fake channelStore with a full Redis surface for _persistRecord.
+  const store = new Map();
+  const fakeChannelStore = {
+    redis: {
+      connected: true,
+      client: {
+        async rPush(key, value) {
+          if (!store.has(key)) store.set(key, []);
+          store.get(key).push(value);
+        },
+        async lTrim() {},
+        async lRange(key) { return store.get(key) || []; },
+      },
+    },
+    async get() {
+      return {
+        recordingConfiguration: {
+          enabled: true,
+          destination: 'local',
+          transcribe: true,
+        },
+      };
+    },
+  };
+
+  const mgr = new RecordingManager({
+    router: mockRouter(),
+    transportManager: mockTransportManager(),
+    channelStore: fakeChannelStore,
+    roomManager: mockRoomManager(),
+    meshPipeManager: mockMeshPipeManager(),
+    webhookDispatcher: mockWebhookDispatcher(),
+    transcriptionEnqueuer: txEnqueuer,
+    outputDir,
+  });
+
+  // Inject a minimal fake session. perPeerUploads gives us one track entry
+  // so the zero-track prune gate is bypassed and finalize proceeds to
+  // _persistRecord + enqueue.
+  const fakeExitedProc = new (require('events').EventEmitter)();
+  fakeExitedProc.killed = true;
+  fakeExitedProc.exitCode = 0;
+  fakeExitedProc.kill = () => {};
+
+  const fakeSession = {
+    recordingId,
+    startedAt: new Date(Date.now() - 2000),
+    config: { destination: 'local', transcribe: true },
+    segments: [],
+    consumers: [],
+    transports: [],
+    uploadInFlight: new Map(),
+    segDir: path.join(outputDir, 'fake-seg-dir'),
+    sdpPath: path.join(outputDir, 'fake-seg-dir', 'input.sdp'),
+    _stopping: false,
+    ffmpegProc: fakeExitedProc,
+    // perPeerUploads → record.tracks (bypasses zero-track prune).
+    perPeerUploads: [
+      { participantId: 'p1', key: 'key/a.mp4', url: 'https://example.com/a.mp4', size: 1024 },
+    ],
+  };
+
+  // Create the segDir so _persistRecord's fs.mkdirSync doesn't throw.
+  require('fs').mkdirSync(fakeSession.segDir, { recursive: true });
+  mgr.activeRecordings.set(arn, fakeSession);
+
+  await mgr.stopRecording(arn);
+
+  // Allow .then() microtasks on the fire-and-forget enqueue to settle.
+  await new Promise(r => setTimeout(r, 10));
+
+  assert.strictEqual(txEnqueuer.calls.length, 1, 'enqueue should be called once');
+  const job = txEnqueuer.calls[0];
+  assert.ok(typeof job.recordingId === 'string' && job.recordingId.length > 0,
+    'recordingId must be a non-empty string');
+  assert.strictEqual(job.channelArn, arn, 'channelArn must match the channel arn');
+  assert.ok(Array.isArray(job.tracks), 'tracks must be an array');
+  assert.strictEqual(job.tracks.length, 1, 'one track entry expected from perPeerUploads');
+}
+
+async function testTranscriptionEnqueueNoopWhenTranscribeFalse() {
+  // Verify: when transcribe is absent/false, enqueuer.enqueue() is NOT called
+  // even when the recording has valid tracks and reaches the enqueue decision
+  // point. Uses the same fake-session approach as the transcribe=true test so
+  // the assertion validates the actual branch, not the prune short-circuit.
+  const RecordingManager = require('../src/recording/RecordingManager');
+  const outputDir = path.join(__dirname, '../.tmp/test-recordings-tx-false');
+  const txEnqueuer = mockTranscriptionEnqueuer();
+
+  const arn = 'arn:test:channel:tx-false';
+  const recordingId = 'test-rec-tx-false';
+
+  const store = new Map();
+  const fakeChannelStore = {
+    redis: {
+      connected: true,
+      client: {
+        async rPush(key, value) {
+          if (!store.has(key)) store.set(key, []);
+          store.get(key).push(value);
+        },
+        async lTrim() {},
+        async lRange(key) { return store.get(key) || []; },
+      },
+    },
+    async get() {
+      return {
+        recordingConfiguration: {
+          enabled: true,
+          destination: 'local',
+          // transcribe intentionally omitted — defaults to false
+        },
+      };
+    },
+  };
+
+  const mgr = new RecordingManager({
+    router: mockRouter(),
+    transportManager: mockTransportManager(),
+    channelStore: fakeChannelStore,
+    roomManager: mockRoomManager(),
+    meshPipeManager: mockMeshPipeManager(),
+    webhookDispatcher: mockWebhookDispatcher(),
+    transcriptionEnqueuer: txEnqueuer,
+    outputDir,
+  });
+
+  const fakeExitedProc = new (require('events').EventEmitter)();
+  fakeExitedProc.killed = true;
+  fakeExitedProc.exitCode = 0;
+  fakeExitedProc.kill = () => {};
+
+  const fakeSession = {
+    recordingId,
+    startedAt: new Date(Date.now() - 2000),
+    config: { destination: 'local' },  // transcribe absent
+    segments: [],
+    consumers: [],
+    transports: [],
+    uploadInFlight: new Map(),
+    segDir: path.join(outputDir, 'fake-seg-dir'),
+    sdpPath: path.join(outputDir, 'fake-seg-dir', 'input.sdp'),
+    _stopping: false,
+    ffmpegProc: fakeExitedProc,
+    perPeerUploads: [
+      { participantId: 'p2', key: 'key/b.mp4', url: 'https://example.com/b.mp4', size: 512 },
+    ],
+  };
+
+  require('fs').mkdirSync(fakeSession.segDir, { recursive: true });
+  mgr.activeRecordings.set(arn, fakeSession);
+
+  await mgr.stopRecording(arn);
+  await new Promise(r => setTimeout(r, 10));
+
+  assert.strictEqual(txEnqueuer.calls.length, 0,
+    'enqueue must NOT be called when transcribe is false/absent');
+}
+
+async function testTranscriptionEnqueueNoopWhenEnqueuerAbsent() {
+  // Verify: when transcriptionEnqueuer is not passed (back-compat), finalize
+  // completes without error even when transcribe=true. Uses the same
+  // fake-session approach to ensure the decision point is reached.
+  const RecordingManager = require('../src/recording/RecordingManager');
+  const outputDir = path.join(__dirname, '../.tmp/test-recordings-tx-absent');
+
+  const arn = 'arn:test:channel:tx-absent';
+  const recordingId = 'test-rec-tx-absent';
+
+  const store = new Map();
+  const fakeChannelStore = {
+    redis: {
+      connected: true,
+      client: {
+        async rPush(key, value) {
+          if (!store.has(key)) store.set(key, []);
+          store.get(key).push(value);
+        },
+        async lTrim() {},
+        async lRange(key) { return store.get(key) || []; },
+      },
+    },
+    async get() {
+      return {
+        recordingConfiguration: {
+          enabled: true,
+          destination: 'local',
+          transcribe: true,  // transcribe=true but no enqueuer — must not throw
+        },
+      };
+    },
+  };
+
+  const mgr = new RecordingManager({
+    router: mockRouter(),
+    transportManager: mockTransportManager(),
+    channelStore: fakeChannelStore,
+    roomManager: mockRoomManager(),
+    meshPipeManager: mockMeshPipeManager(),
+    webhookDispatcher: mockWebhookDispatcher(),
+    // transcriptionEnqueuer intentionally omitted (back-compat)
+    outputDir,
+  });
+
+  assert.strictEqual(mgr.transcriptionEnqueuer, null,
+    'transcriptionEnqueuer must default to null when not provided');
+
+  const fakeExitedProc = new (require('events').EventEmitter)();
+  fakeExitedProc.killed = true;
+  fakeExitedProc.exitCode = 0;
+  fakeExitedProc.kill = () => {};
+
+  const fakeSession = {
+    recordingId,
+    startedAt: new Date(Date.now() - 2000),
+    config: { destination: 'local', transcribe: true },
+    segments: [],
+    consumers: [],
+    transports: [],
+    uploadInFlight: new Map(),
+    segDir: path.join(outputDir, 'fake-seg-dir'),
+    sdpPath: path.join(outputDir, 'fake-seg-dir', 'input.sdp'),
+    _stopping: false,
+    ffmpegProc: fakeExitedProc,
+    perPeerUploads: [
+      { participantId: 'p3', key: 'key/c.mp4', url: 'https://example.com/c.mp4', size: 768 },
+    ],
+  };
+
+  require('fs').mkdirSync(fakeSession.segDir, { recursive: true });
+  mgr.activeRecordings.set(arn, fakeSession);
+
+  // stopRecording must complete without throwing even though transcribe=true
+  // but no enqueuer is wired (back-compat: new constructor arg is optional).
+  let threw = false;
+  try {
+    await mgr.stopRecording(arn);
+  } catch (err) {
+    threw = true;
+  }
+  assert.strictEqual(threw, false, 'stopRecording must not throw when enqueuer is absent');
+}
+
 // --- Run all tests ---
 
 async function run() {
@@ -939,6 +1212,9 @@ async function run() {
     ['distributed lock prevents concurrent start', testDistributedLockConcurrentStart],
     ['stopAll stops all active recordings', testStopAllRecordings],
     ['recordings list lTrim cap (502 pushes → 500 entries)', testRecordingsListLTrimCap],
+    ['transcription enqueue fires when transcribe=true', testTranscriptionEnqueueFiresWhenTranscribeTrue],
+    ['transcription enqueue no-op when transcribe=false', testTranscriptionEnqueueNoopWhenTranscribeFalse],
+    ['transcription enqueue no-op when enqueuer absent (back-compat)', testTranscriptionEnqueueNoopWhenEnqueuerAbsent],
   ];
 
   let passed = 0;
