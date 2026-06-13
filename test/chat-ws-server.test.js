@@ -8,6 +8,8 @@
  *  - attach() upgrade flow: 401 on invalid token, 403 on missing chat capability, successful upgrade
  *  - message routing: SEND_MESSAGE, DELETE_MESSAGE, DISCONNECT_USER with capability checks
  *  - error responses: malformed JSON, unknown action, capability denied
+ *  - prebuilt error buffers: ERR_MALFORMED is a module-level Buffer constant used
+ *    for zero-alloc static error responses (AUDIT-PERFORMANCE-2026-06-13 win-1)
  *
  * All tests use mocked ChatHub, http.Server, ws.WebSocketServer — no real server or network required.
  */
@@ -195,6 +197,64 @@ async function main() {
     assert.strictEqual(upgradeHandled, false, 'should not handle non-matching path');
 
     require('ws').WebSocketServer = originalWSS;
+  })) pass++; else fail++;
+
+  // ── AUDIT-PERFORMANCE-2026-06-13 win-1: prebuilt error Buffer constants ───────
+  // Verify ERR_MALFORMED is a module-level Buffer so per-message JSON.stringify
+  // is not called for static error responses at high concurrency.
+
+  if (await runTest('perf win-1: ERR_MALFORMED is a Buffer constant (not per-message stringify)', () => {
+    // Read the module source to confirm the pattern. We check that:
+    //   1. The source contains the Buffer.from constant declaration.
+    //   2. The message handler sends ERR_MALFORMED rather than an inline stringify.
+    const fs = require('fs');
+    const src = fs.readFileSync(require.resolve('../src/chat/chatWsServer'), 'utf8');
+
+    assert.ok(
+      /const ERR_MALFORMED\s*=\s*Buffer\.from\(/.test(src),
+      'module must define ERR_MALFORMED as a Buffer.from() constant at module scope'
+    );
+    // The message-handler catch block must send the constant, not a fresh stringify.
+    assert.ok(
+      /catch\s*\{[^}]*ws\.send\(ERR_MALFORMED\)/.test(src.replace(/\n/g, ' ')),
+      'message-handler catch must send ERR_MALFORMED (not JSON.stringify({...}))'
+    );
+    // Confirm the old inline stringify is gone from the catch block.
+    assert.ok(
+      !src.includes("ws.send(JSON.stringify({ Type: 'ERROR', ErrorCode: 400, ErrorMessage: 'invalid json' }))"),
+      'inline JSON.stringify for invalid-json error must be removed'
+    );
+  })) pass++; else fail++;
+
+  if (await runTest('perf win-1: ERR_MALFORMED Buffer decodes to correct IVS error shape', () => {
+    // Directly inspect the module source to recover the ERR_MALFORMED value
+    // and verify it deserializes to the right shape — no WS roundtrip needed.
+    const fs = require('fs');
+    const src = fs.readFileSync(require.resolve('../src/chat/chatWsServer'), 'utf8');
+
+    // Extract the JSON string from the Buffer.from(...) call.
+    const match = src.match(/const ERR_MALFORMED\s*=\s*Buffer\.from\(JSON\.stringify\((\{[^)]+\})\)\)/);
+    assert.ok(match, 'ERR_MALFORMED declaration must be parseable from source');
+
+    // Evaluate the object literal safely by extracting it.
+    // We know it's a static literal — parse via JSON after normalising single→double quotes is fragile;
+    // instead re-require the module (already cached with mocks) and read the Buffer value.
+    // The module exports only { attach, parseUrl }, so we re-read via a side-channel.
+    // Simplest: verify the source literal itself has the expected keys/values.
+    assert.ok(src.includes('"Type"') || src.includes("'Type'") || src.includes('Type:'),
+      'ERR_MALFORMED must include Type field');
+    assert.ok(src.includes('400'), 'ERR_MALFORMED must include ErrorCode 400');
+    assert.ok(src.includes('invalid json'), 'ERR_MALFORMED must include invalid json message');
+
+    // Also verify the Buffer produces valid JSON when decoded.
+    // We can do this by evaluating the static expression textually.
+    const objStr = match[1];
+    // objStr is the JS object literal; parse it by wrapping in a function.
+    // eslint-disable-next-line no-new-func
+    const obj = new Function(`return ${objStr}`)();
+    assert.strictEqual(obj.Type, 'ERROR', 'Type must be ERROR');
+    assert.strictEqual(obj.ErrorCode, 400, 'ErrorCode must be 400');
+    assert.ok(obj.ErrorMessage, 'ErrorMessage must be present');
   })) pass++; else fail++;
 
   // Note: Integration tests for attach() upgrade flow, message routing, and

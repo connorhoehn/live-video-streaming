@@ -883,9 +883,11 @@ module.exports = (deps) => {
         }
       } else if (deps._clusterAdapter && typeof deps._clusterAdapter.getAliveNodes === 'function') {
         // Back-compat fallback when aliveIdSet isn't wired (e.g. test rigs
-        // using a stale ClusterAdapter mock).
-        const aliveIds = deps._clusterAdapter.getAliveNodes().map((n) => n.id || n.nodeId);
-        if (!aliveIds.includes(owner.nodeId)) {
+        // using a stale ClusterAdapter mock). Build a Set for O(1) lookup —
+        // the old .map(...).includes(...) was O(N) per request
+        // (AUDIT-PERFORMANCE-2026-06-13 win-2; removed linear scan).
+        const aliveIdSet = new Set(deps._clusterAdapter.getAliveNodes().map((n) => n.id || n.nodeId));
+        if (!aliveIdSet.has(owner.nodeId)) {
           (req.log || log).info(
             { arn, deadOwner: owner.nodeId },
             'redirect-skipped — owner not in alive-set, falling through to local handler'

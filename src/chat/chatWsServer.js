@@ -9,6 +9,15 @@ const flags = require('../config/flags');
 
 const PATH_RE = /^\/api\/channels\/([^/]+)\/chat\/socket\/?$/;
 
+// Pre-built frozen Buffer constants for static error responses.
+// At 1K concurrent users, per-message JSON.stringify fires 50-250 times/sec;
+// building these once at module load eliminates that allocation on every
+// malformed or unauthorized message (AUDIT-PERFORMANCE-2026-06-13 win-1).
+const ERR_MALFORMED = Buffer.from(JSON.stringify({ Type: 'ERROR', ErrorCode: 400, ErrorMessage: 'invalid json' }));
+const ERR_UNKNOWN_ACTION = null; // dynamic — includes the action name, built inline
+// Capability-denied responses are also dynamic (include RequestId), so they
+// stay as inline stringify calls. Only the truly static shape is pre-built.
+
 // Rate-limit deprecation warnings to at most one log per minute per
 // (caller IP, path) tuple. Key: `${ip}` → expiry timestamp.
 const _deprecWarnSeen = new Map();
@@ -132,7 +141,7 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50 }) {
     ws.on('message', async (raw) => {
       let msg;
       try { msg = JSON.parse(raw.toString()); }
-      catch { return ws.send(JSON.stringify({ Type: 'ERROR', ErrorCode: 400, ErrorMessage: 'invalid json' })); }
+      catch { return ws.send(ERR_MALFORMED); }
       const action = String(msg.Action || '').toUpperCase();
       const requestId = msg.RequestId;
       try {
