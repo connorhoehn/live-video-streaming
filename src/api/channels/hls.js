@@ -11,6 +11,7 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 // (or partial P of segment N) is present in the playlist file before responding.
 
 const fs = require('fs');
+const fsp = require('fs').promises;
 const path = require('path');
 const { injectDateranges } = require('../../hls/TimedMetadata');
 const { injectServerControl } = require('../../hls/llhlsUtils');
@@ -34,7 +35,12 @@ function corsHeaders(res, channel) {
 async function waitForFile(filePath, timeoutMs = 8000, intervalMs = 200) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (fs.existsSync(filePath) && fs.statSync(filePath).size > 0) return true;
+    try {
+      const st = await fsp.stat(filePath);
+      if (st.size > 0) return true;
+    } catch (_) {
+      // file not yet present — fall through to sleep
+    }
     await new Promise(r => setTimeout(r, intervalMs));
   }
   return false;
@@ -72,16 +78,16 @@ function playlistHas(text, wantMsn, wantPart) {
 async function blockUntilReady(playlistPath, wantMsn, wantPart, maxWaitMs = 5000, intervalMs = 100) {
   const deadline = Date.now() + maxWaitMs;
   while (Date.now() < deadline) {
-    if (fs.existsSync(playlistPath)) {
-      try {
-        const text = fs.readFileSync(playlistPath, 'utf8');
-        if (playlistHas(text, wantMsn, wantPart)) return text;
-      } catch (_) {}
+    try {
+      const text = await fsp.readFile(playlistPath, 'utf8');
+      if (playlistHas(text, wantMsn, wantPart)) return text;
+    } catch (_) {
+      // file not yet written — fall through to sleep
     }
     await new Promise(r => setTimeout(r, intervalMs));
   }
   // Return whatever we have (best-effort) on timeout.
-  try { return fs.readFileSync(playlistPath, 'utf8'); } catch (_) { return null; }
+  try { return await fsp.readFile(playlistPath, 'utf8'); } catch (_) { return null; }
 }
 
 const playlist = (deps) => async (req, res) => {
@@ -162,7 +168,7 @@ const playlist = (deps) => async (req, res) => {
     const injectAllowed = playlistName === 'playlist.m3u8' && deps.timedMetadataQueue && !inbandOn;
     let outBody = body;
     if (outBody == null) {
-      try { outBody = fs.readFileSync(playlistPath, 'utf8'); } catch (_) { outBody = null; }
+      try { outBody = await fsp.readFile(playlistPath, 'utf8'); } catch (_) { outBody = null; }
     }
     if (injectAllowed && outBody != null) {
       const entries = deps.timedMetadataQueue.active(arn);
@@ -213,7 +219,9 @@ const segment = (deps) => async (req, res) => {
     }
     const dir = deps.hlsMuxer.channelDir(arn);
     const segPath = path.join(dir, seg);
-    if (!fs.existsSync(segPath)) {
+    try {
+      await fsp.access(segPath);
+    } catch (_) {
       return res.status(404).type('text/plain').send('segment not found');
     }
     let ctype = 'application/octet-stream';

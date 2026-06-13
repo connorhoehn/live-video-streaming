@@ -96,8 +96,9 @@ const streamPacketsLost = new promClient.Gauge({
   // Gauge-typed because the legacy collector re-sets it each scrape from a
   // cumulative mediasoup counter (not a monotonic local counter we increment).
   // Kept as `_total` for dashboard backwards-compat.
+  // Wave 8.5: arn_hash label added for per-ARN QoE cardinality eviction.
   help: 'Per-stream cumulative lost packets (snapshot)',
-  labelNames: ['producer_id', 'kind', 'role', 'node_id'],
+  labelNames: ['producer_id', 'kind', 'role', 'node_id', 'arn_hash'],
   registers: [register]
 });
 
@@ -115,19 +116,113 @@ const streamBytes = new promClient.Gauge({
   registers: [register]
 });
 
-const streamJitter = new promClient.Gauge({
+// Wave 8.5 — converted from Gauge to Histogram with arn_hash label.
+// Bucket boundaries tuned for typical WebRTC jitter (5ms–250ms range).
+// Cardinality: producer_id × kind × role × node_id × arn_hash — evicted
+// via _qoeArnLRU sweeper (below) to keep live series ≤ ~50K cluster-wide.
+const streamJitter = new promClient.Histogram({
   name: 'sfu_stream_jitter_seconds',
-  help: 'Per-stream jitter in seconds',
-  labelNames: ['producer_id', 'kind', 'role', 'node_id'],
+  help: 'Per-stream jitter in seconds (histogram, Wave 8.5)',
+  labelNames: ['producer_id', 'kind', 'role', 'node_id', 'arn_hash'],
+  buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25],
   registers: [register]
 });
 
-const streamRtt = new promClient.Gauge({
+// Wave 8.5 — converted from Gauge to Histogram with arn_hash label.
+// Bucket boundaries tuned for typical WebRTC RTT (25ms–1000ms range).
+const streamRtt = new promClient.Histogram({
   name: 'sfu_stream_rtt_seconds',
-  help: 'Per-stream round-trip time in seconds',
-  labelNames: ['producer_id', 'kind', 'role', 'node_id'],
+  help: 'Per-stream round-trip time in seconds (histogram, Wave 8.5)',
+  labelNames: ['producer_id', 'kind', 'role', 'node_id', 'arn_hash'],
+  buckets: [0.025, 0.05, 0.1, 0.2, 0.5, 1.0],
   registers: [register]
 });
+
+// Wave 8.5 — LRU cardinality eviction for per-ARN QoE histograms.
+//
+// Problem: 10K arns × 6 buckets × 3 metrics × 5 pods = ~900K Prometheus
+// series cluster-wide. Above the comfortable ceiling.
+//
+// Solution: track last-seen timestamp per arn_hash; sweep entries older
+// than 1 hour every 60s; call histogram.remove({arn_hash}) to drop the
+// Prometheus label set so dead channels don't consume memory indefinitely.
+// Cap the LRU at 50_000 entries; on overflow, evict the oldest entry
+// first (true LRU — O(1) because Map iteration is insertion-ordered and
+// each observe() moves the entry to the tail via delete+re-insert).
+const _QOE_ARN_LRU_MAX = 50_000;
+const _QOE_ARN_LRU_TTL_MS = 60 * 60 * 1000; // 1 hour
+const _qoeArnLRU = new Map(); // arn_hash → { lastSeen: number }
+
+function _qoeArnTouch(arnHashVal) {
+  if (_qoeArnLRU.has(arnHashVal)) {
+    // Move to tail (most-recently-used) by delete+re-insert.
+    _qoeArnLRU.delete(arnHashVal);
+  } else if (_qoeArnLRU.size >= _QOE_ARN_LRU_MAX) {
+    // Evict the LRU entry (first in iteration order).
+    const oldestKey = _qoeArnLRU.keys().next().value;
+    _qoeArnLRU.delete(oldestKey);
+    // Remove all label variants for this arn_hash from both histograms.
+    try { streamJitter.remove({ arn_hash: oldestKey }); } catch (_) {}
+    try { streamRtt.remove({ arn_hash: oldestKey }); } catch (_) {}
+    try { streamPacketsLost.remove({ arn_hash: oldestKey }); } catch (_) {}
+  }
+  _qoeArnLRU.set(arnHashVal, { lastSeen: Date.now() });
+}
+
+function _sweepQoeArnLRU() {
+  const cutoff = Date.now() - _QOE_ARN_LRU_TTL_MS;
+  // Collect expired keys first to avoid mutating the Map during iteration.
+  const expired = [];
+  for (const [key, val] of _qoeArnLRU) {
+    if (val.lastSeen < cutoff) expired.push(key);
+  }
+  for (const key of expired) {
+    _qoeArnLRU.delete(key);
+    try { streamJitter.remove({ arn_hash: key }); } catch (_) {}
+    try { streamRtt.remove({ arn_hash: key }); } catch (_) {}
+    try { streamPacketsLost.remove({ arn_hash: key }); } catch (_) {}
+  }
+}
+
+// Start the sweep timer lazily on first observe call; this keeps the module
+// side-effect-free for test environments that never call observeQoeJitter /
+// observeQoeRtt (the timer would fire on a stale process and warn in tests).
+let _qoeArnSweepTimer = null;
+function _ensureQoeArnSweep() {
+  if (_qoeArnSweepTimer) return;
+  _qoeArnSweepTimer = setInterval(_sweepQoeArnLRU, 60_000);
+  if (_qoeArnSweepTimer.unref) _qoeArnSweepTimer.unref();
+}
+
+/**
+ * Observe jitter for a stream. `arn` is the full ARN string; it's hashed
+ * internally. `producerId`, `kind`, `role` mirror the existing label set.
+ * The LRU touch keeps the arn_hash alive in the sweeper.
+ */
+function observeQoeJitter({ producerId, kind, role, arn, jitterSec }) {
+  if (typeof jitterSec !== 'number' || !isFinite(jitterSec) || jitterSec < 0) return;
+  const h = arnHash(arn);
+  _qoeArnTouch(h);
+  _ensureQoeArnSweep();
+  try {
+    streamJitter.labels(producerId || 'unknown', kind || 'unknown', role || 'unknown', nodeLabel(), h)
+      .observe(jitterSec);
+  } catch (_) {}
+}
+
+/**
+ * Observe RTT for a stream. Same shape as observeQoeJitter.
+ */
+function observeQoeRtt({ producerId, kind, role, arn, rttSec }) {
+  if (typeof rttSec !== 'number' || !isFinite(rttSec) || rttSec < 0) return;
+  const h = arnHash(arn);
+  _qoeArnTouch(h);
+  _ensureQoeArnSweep();
+  try {
+    streamRtt.labels(producerId || 'unknown', kind || 'unknown', role || 'unknown', nodeLabel(), h)
+      .observe(rttSec);
+  } catch (_) {}
+}
 
 // hub#801: Framerate and keyframe interval monitoring
 const streamFps = new promClient.Gauge({
@@ -1281,7 +1376,7 @@ module.exports = {
   gauges: {
     localProducers, localConsumers, pipeCount, pipedProducers,
     nodeTotalBitrate, streamBitrate, streamPacketsLost, streamPackets,
-    streamBytes, streamJitter, streamRtt, streamFps, streamKeyframeInterval,
+    streamBytes, streamFps, streamKeyframeInterval,
     pipeStreamBitrate, pipeStreamPacketsLost, activeTransports, podTransportCount,
     // hub#1236
     fanoutExpected, fanoutActual, consumerWiringSkew,
@@ -1292,6 +1387,15 @@ module.exports = {
     // hub#1356
     hlsSegmentSecondsSinceRoll
   },
+  // Wave 8.5 — jitter + rtt are now Histograms (not Gauges); exposed on
+  // histograms so callers can still reach them. The qoeCollector uses
+  // observeQoeJitter / observeQoeRtt helpers instead of direct gauge writes.
+  // Exposed here for test introspection.
+  qoeHistograms: { streamJitter, streamRtt, streamPacketsLost },
+  // Exposed for test control of the LRU sweeper internals.
+  _qoeArnLRU,
+  _sweepQoeArnLRU,
+  _qoeArnSweepTimer: () => _qoeArnSweepTimer,
   counters: {
     icePairSelected, meshPipeBytes, egressBytes, recordingBytes,
     // closed-set label-drop tally
@@ -1381,5 +1485,8 @@ module.exports = {
   incAuthQueryToken,
   // State-machine P0 — zombie CLAIMED channel sweep
   incZombieChannelReleased,
+  // Wave 8.5 — per-ARN QoE histogram helpers (jitter + rtt)
+  observeQoeJitter,
+  observeQoeRtt,
   nodeLabel
 };

@@ -93,13 +93,21 @@ function mockMetrics() {
       streamPacketsLost: mockGauge('streamPacketsLost'),
       streamPackets: mockGauge('streamPackets'),
       streamBytes: mockGauge('streamBytes'),
-      streamJitter: mockGauge('streamJitter'),
-      streamRtt: mockGauge('streamRtt'),
       streamFps: mockGauge('streamFps'),
       streamKeyframeInterval: mockGauge('streamKeyframeInterval'),
       pipeStreamBitrate: mockGauge('pipeStreamBitrate'),
       pipeStreamPacketsLost: mockGauge('pipeStreamPacketsLost')
     },
+    // Wave 8.5 — jitter + rtt are now Histograms; qoeCollector uses the
+    // helper functions instead of direct gauge writes. Expose no-ops so
+    // the mock doesn't throw on the defensive checks in _publish().
+    qoeHistograms: {
+      streamJitter: { remove: () => {} },
+      streamRtt: { remove: () => {} }
+    },
+    observeQoeJitter: () => {},
+    observeQoeRtt: () => {},
+    arnHash: (arn) => (arn && typeof arn === 'string' && arn.length > 0) ? 'mockhash' : 'unknown',
     incMeshBytes: () => {},
     incEgressBytes: (args) => {
       const calls = store.get('_incEgressBytes_calls') || [];

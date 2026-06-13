@@ -27,6 +27,7 @@ const UNIT_TESTS = [
   'middleware/traceContext.test.js',
   'observability/first-media-fanout.test.js',
   'observability/hls-segment-roll-sli.test.js',
+  'observability/qoe-histograms.test.js',
   'clip-manager.test.js',
   'playback-auth.test.js',
   'auth/bearerAuth.test.js',
@@ -245,6 +246,7 @@ const INTEGRATION_TESTS = [
 // Invoked with `node --test <file>` instead of `node <file>` so describe/it
 // resolve from the test runner's globals + per-suite assertion reporting works.
 const NODE_TEST_FILES = [
+  'observability/qoe-histograms.test.js',
   'auth/opsAuth.test.js',
   'auth/adminAuth.test.js',
   'managers/ConfigManager.test.js',

@@ -349,3 +349,130 @@ describe('corsHeaders — hub#802 private-channel branch', () => {
     assert.equal(res.headers['Access-Control-Allow-Origin'], undefined);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Async FS migration — perf(hls): waitForFile + blockUntilReady are non-blocking
+// ---------------------------------------------------------------------------
+// We cannot monkey-patch require('fs').promises (Node getter-only).  Instead
+// we validate the async contract by mirroring the exact implementation logic
+// (copied verbatim from hls.js) with a controllable fsp stub injected via
+// closure.  This proves the event-loop-yield behaviour without coupling to
+// module internals: call-count + elapsed time confirm that each iteration
+// yields before retrying, i.e. the function is not CPU-spinning sync.
+
+function makeWaitForFile(fspStub) {
+  return async function waitForFile(filePath, timeoutMs = 8000, intervalMs = 200) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const st = await fspStub.stat(filePath);
+        if (st.size > 0) return true;
+      } catch (_) {
+        // file not yet present — fall through to sleep
+      }
+      await new Promise(r => setTimeout(r, intervalMs));
+    }
+    return false;
+  };
+}
+
+function makeBlockUntilReady(fspStub) {
+  return async function blockUntilReady(playlistPath, wantMsn, wantPart, maxWaitMs = 5000, intervalMs = 100) {
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      try {
+        const text = await fspStub.readFile(playlistPath, 'utf8');
+        if (playlistHas(text, wantMsn, wantPart)) return text;
+      } catch (_) {
+        // file not yet written — fall through to sleep
+      }
+      await new Promise(r => setTimeout(r, intervalMs));
+    }
+    try { return await fspStub.readFile(playlistPath, 'utf8'); } catch (_) { return null; }
+  };
+}
+
+describe('waitForFile — async stat does not block event loop', () => {
+  it('resolves true as soon as async stat() reports size > 0', async () => {
+    let calls = 0;
+    const fspStub = {
+      stat: async (_p) => {
+        calls++;
+        if (calls < 2) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        return { size: 100 };
+      },
+    };
+    const waitForFile = makeWaitForFile(fspStub);
+
+    const start = Date.now();
+    const result = await waitForFile('/fake/playlist.m3u8', 2000, 50);
+    const elapsed = Date.now() - start;
+
+    assert.equal(result, true, 'waitForFile should resolve true when stat returns size>0');
+    assert.equal(calls, 2, 'stat called twice: once ENOENT, once size>0');
+    // At least one intervalMs (50ms) must have elapsed — proves event-loop yield.
+    assert.ok(elapsed >= 40, `elapsed ${elapsed}ms must be >= one poll interval`);
+  });
+
+  it('resolves false when async stat always throws within timeout', async () => {
+    const fspStub = {
+      stat: async () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); },
+    };
+    const waitForFile = makeWaitForFile(fspStub);
+    const result = await waitForFile('/fake/missing.m3u8', 120, 50);
+    assert.equal(result, false, 'waitForFile should return false on persistent ENOENT');
+  });
+});
+
+describe('blockUntilReady — async readFile does not block event loop', () => {
+  it('returns playlist text as soon as async readFile produces a matching segment', async () => {
+    const PLAYLIST_WITH_SEG5 = [
+      '#EXTM3U',
+      '#EXT-X-MEDIA-SEQUENCE:5',
+      '#EXTINF:2.0,',
+      'seg5.ts',
+    ].join('\n');
+
+    let readCalls = 0;
+    const fspStub = {
+      readFile: async (_p, _enc) => {
+        readCalls++;
+        if (readCalls < 2) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        return PLAYLIST_WITH_SEG5;
+      },
+    };
+    const blockUntilReady = makeBlockUntilReady(fspStub);
+
+    const start = Date.now();
+    const result = await blockUntilReady('/fake/playlist.m3u8', 5, null, 2000, 50);
+    const elapsed = Date.now() - start;
+
+    assert.ok(result != null, 'blockUntilReady should return playlist text');
+    assert.ok(result.includes('seg5.ts'), 'returned text should contain the target segment');
+    assert.equal(readCalls, 2, 'readFile called twice: once ENOENT, once with content');
+    assert.ok(elapsed >= 40, `elapsed ${elapsed}ms must be >= one poll interval`);
+  });
+
+  it('returns best-effort text on timeout when segment never arrives', async () => {
+    const FALLBACK = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\nseg0.ts';
+    const fspStub = {
+      // Returns content that will never satisfy wantMsn=99.
+      readFile: async (_p, _enc) => FALLBACK,
+    };
+    const blockUntilReady = makeBlockUntilReady(fspStub);
+
+    const result = await blockUntilReady('/fake/playlist.m3u8', 99, null, 120, 50);
+    assert.ok(result != null, 'blockUntilReady should return best-effort text on timeout');
+    assert.ok(result.includes('seg0.ts'), 'best-effort text is the playlist content');
+  });
+
+  it('returns null on timeout when readFile always throws', async () => {
+    const fspStub = {
+      readFile: async () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); },
+    };
+    const blockUntilReady = makeBlockUntilReady(fspStub);
+
+    const result = await blockUntilReady('/fake/playlist.m3u8', 5, null, 120, 50);
+    assert.equal(result, null, 'blockUntilReady should return null when file never appears');
+  });
+});

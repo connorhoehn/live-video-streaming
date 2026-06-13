@@ -367,14 +367,25 @@ class QoeCollector {
         spatial_layer: spatialLabel,
         temporal_layer: temporalLabel,
       };
+      // Wave 8.5 — compute arn_hash for per-ARN QoE histograms.
+      // roomId is the ARN string; arnHash() returns the first-8-hex sha256.
+      const arnHashVal = metrics.arnHash(s.roomId || '');
+      const lostLbls = { ...lbls, arn_hash: arnHashVal };
       const key = `${id}|${lbls.kind}|${lbls.role}`;
       this._liveStreamLabels.add(key);
       g.streamBitrate.set(bitrateLbls, s.bitrate || 0);
-      g.streamPacketsLost.set(lbls, s.packetsLost || 0);
+      g.streamPacketsLost.set(lostLbls, s.packetsLost || 0);
       g.streamPackets.set(lbls, s.packetCount || 0);
       g.streamBytes.set(lbls, s.byteCount || 0);
-      g.streamJitter.set(lbls, s.jitter || 0);
-      g.streamRtt.set(lbls, s.roundTripTime || 0);
+      // Wave 8.5 — jitter + rtt are now Histograms; use the helper so the
+      // LRU touch and arn_hash labelling are applied correctly.
+      // Defensive: metrics mock in tests may not expose these helpers.
+      if ((s.jitter || 0) > 0 && metrics.observeQoeJitter) {
+        metrics.observeQoeJitter({ producerId: id, kind: s.kind || 'unknown', role: s.role || 'unknown', arn: s.roomId || '', jitterSec: s.jitter });
+      }
+      if ((s.roundTripTime || 0) > 0 && metrics.observeQoeRtt) {
+        metrics.observeQoeRtt({ producerId: id, kind: s.kind || 'unknown', role: s.role || 'unknown', arn: s.roomId || '', rttSec: s.roundTripTime });
+      }
       // hub#801: FPS and keyframe interval
       if (s.framesPerSecond != null && s.framesPerSecond > 0) {
         g.streamFps.set(lbls, s.framesPerSecond);
@@ -414,10 +425,12 @@ class QoeCollector {
     try { g.streamPacketsLost.remove({ producer_id: id }); } catch (_) {}
     try { g.streamPackets.remove({ producer_id: id }); } catch (_) {}
     try { g.streamBytes.remove({ producer_id: id }); } catch (_) {}
-    try { g.streamJitter.remove({ producer_id: id }); } catch (_) {}
-    try { g.streamRtt.remove({ producer_id: id }); } catch (_) {}
     try { g.streamFps.remove({ producer_id: id }); } catch (_) {}
     try { g.streamKeyframeInterval.remove({ producer_id: id }); } catch (_) {}
+    // Wave 8.5 — jitter + rtt are now Histograms; remove by producer_id.
+    // Defensive: metrics mock in tests may not expose qoeHistograms.
+    try { if (metrics.qoeHistograms) { metrics.qoeHistograms.streamJitter.remove({ producer_id: id }); } } catch (_) {}
+    try { if (metrics.qoeHistograms) { metrics.qoeHistograms.streamRtt.remove({ producer_id: id }); } } catch (_) {}
     // Clean up frame tracking
     this._previousFrames.delete(id);
   }
