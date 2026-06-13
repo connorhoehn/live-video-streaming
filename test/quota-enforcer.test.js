@@ -10,8 +10,53 @@ const assert = require('assert');
 const QuotaEnforcer = require('../src/services/quotaEnforcer');
 
 // Mock Redis client
+// Includes an eval() implementation that runs the three Lua scripts QuotaEnforcer
+// ships (INCR_WITH_TTL, DECR_WITH_FLOOR, CHECK_INCR_WITH_TTL) as plain JS so
+// the test can run without a real Redis server.  The scripts are matched by
+// content-hash prefix rather than the full body to stay resilient to whitespace
+// changes.  Any unknown script throws so new scripts don't silently no-op.
 function mockRedis({ connected = true, initialData = {} } = {}) {
   const data = { ...initialData };
+
+  // Minimal Lua-script emulation for the three scripts used by QuotaEnforcer.
+  // We identify scripts by their first REDIS command token.
+  function evalScript(script, keys, args) {
+    const s = script.replace(/\s+/g, ' ').trim();
+    if (s.startsWith("local v = redis.call('INCR'") && s.includes("redis.call('EXPIRE'") && !s.includes('tonumber(ARGV[1])')) {
+      // INCR_WITH_TTL_LUA — incr + expire, returns new value
+      const key = keys[0];
+      const current = parseInt(data[key], 10) || 0;
+      const newVal = current + 1;
+      data[key] = String(newVal);
+      return newVal;
+    }
+    if (s.startsWith("local v = redis.call('DECR'")) {
+      // DECR_WITH_FLOOR_LUA — decr with floor 0
+      const key = keys[0];
+      const current = parseInt(data[key], 10) || 0;
+      const newVal = current - 1;
+      if (newVal < 0) {
+        data[key] = '0';
+        return 0;
+      }
+      data[key] = String(newVal);
+      return newVal;
+    }
+    if (s.startsWith("local v = redis.call('INCR'") && s.includes('tonumber(ARGV[1])')) {
+      // CHECK_INCR_WITH_TTL_LUA — atomic check-and-incr with rollback
+      const key = keys[0];
+      const limit = parseInt(args[0], 10);
+      const current = parseInt(data[key], 10) || 0;
+      const newVal = current + 1;
+      if (newVal > limit) {
+        // roll back — key unchanged
+        return -1;
+      }
+      data[key] = String(newVal);
+      return newVal;
+    }
+    throw new Error(`mockRedis: unknown Lua script: ${s.slice(0, 60)}`);
+  }
 
   return {
     connected,
@@ -44,7 +89,13 @@ function mockRedis({ connected = true, initialData = {} } = {}) {
           }
           return k === pattern;
         });
-      }
+      },
+      // node-redis v5 signature: eval(script, { keys, arguments })
+      async eval(script, opts) {
+        const keys = opts && opts.keys ? opts.keys : [];
+        const args = opts && opts.arguments ? opts.arguments : [];
+        return evalScript(script, keys, args);
+      },
     }
   };
 }

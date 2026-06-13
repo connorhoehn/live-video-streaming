@@ -172,16 +172,19 @@ async function testStreamQuotaUrlDecoding() {
   console.log('✅ checkStreamQuota URL decoding works');
 }
 
-// Test: checkViewerQuota allows when under limit
+// Test: checkViewerQuota attaches quotaAccount + viewerQuotaLimit to req (hub#1231 new contract)
+// The middleware no longer gates — it resolves the effective limit via resolveQuota() and
+// attaches { quotaAccount, viewerQuotaLimit } so the WHEP handler can do the atomic
+// CHECK-AND-INCR in a single Lua round-trip (tryIncrementViewers).
 async function testViewerQuotaAllowed() {
-  console.log('🔍 Testing: checkViewerQuota allows when under limit');
+  console.log('🔍 Testing: checkViewerQuota attaches limit and always calls next()');
 
   const deps = {
     quotaEnforcer: {
-      checkViewerLimit: async (arn, account) => {
-        assert.strictEqual(arn, 'arn:test:channel:789');
+      resolveQuota: async (account, quotaName) => {
         assert.strictEqual(account, 'default');
-        return { allowed: true, current: 500, limit: 10000 };
+        assert.strictEqual(quotaName, 'MAX_VIEWERS_PER_CHANNEL');
+        return 10000;
       }
     }
   };
@@ -194,22 +197,21 @@ async function testViewerQuotaAllowed() {
   const middleware = checkViewerQuota(deps);
   await middleware(req, res, next);
 
-  assert.strictEqual(nextCalled, true, 'next() should be called');
+  assert.strictEqual(nextCalled, true, 'next() should always be called (no gating in middleware)');
   assert.strictEqual(req.quotaAccount, 'default', 'quotaAccount should be attached');
-  assert.strictEqual(res.statusCode, null, 'no response should be sent');
+  assert.strictEqual(req.viewerQuotaLimit, 10000, 'viewerQuotaLimit should be attached');
+  assert.strictEqual(res.statusCode, null, 'no response should be sent — gating is in the handler');
 
-  console.log('✅ checkViewerQuota allow works');
+  console.log('✅ checkViewerQuota attaches limit and calls next()');
 }
 
-// Test: checkViewerQuota returns 429 when quota exceeded
+// Test: checkViewerQuota with a capped limit still calls next (handler gates, not middleware)
 async function testViewerQuotaExceeded() {
-  console.log('🔍 Testing: checkViewerQuota returns 429 when quota exceeded');
+  console.log('🔍 Testing: checkViewerQuota attaches capped limit and still calls next()');
 
   const deps = {
     quotaEnforcer: {
-      checkViewerLimit: async () => {
-        return { allowed: false, current: 10000, limit: 10000 };
-      }
+      resolveQuota: async () => 10000
     }
   };
 
@@ -221,13 +223,13 @@ async function testViewerQuotaExceeded() {
   const middleware = checkViewerQuota(deps);
   await middleware(req, res, next);
 
-  assert.strictEqual(nextCalled, false, 'next() should not be called');
-  assert.strictEqual(res.statusCode, 429, 'status should be 429');
-  assert.strictEqual(res.headers['Retry-After'], '30', 'Retry-After should be 30');
-  assert.strictEqual(res.contentType, 'text/plain', 'content type should be text/plain');
-  assert.strictEqual(res.body, 'Viewer limit exceeded for this channel (10000/10000)');
+  // hub#1231: middleware NEVER returns 429 — it always calls next().
+  // The handler gates via tryIncrementViewers (atomic Lua) to prevent race.
+  assert.strictEqual(nextCalled, true, 'next() should be called — middleware no longer gates');
+  assert.strictEqual(res.statusCode, null, 'middleware should NOT send 429 (handler does)');
+  assert.strictEqual(req.viewerQuotaLimit, 10000, 'limit should be attached for handler use');
 
-  console.log('✅ checkViewerQuota 429 works');
+  console.log('✅ checkViewerQuota does not gate (hub#1231 contract)');
 }
 
 // Test: checkViewerQuota passes through when quotaEnforcer missing
@@ -250,13 +252,13 @@ async function testViewerQuotaMissingEnforcer() {
   console.log('✅ checkViewerQuota missing enforcer works');
 }
 
-// Test: checkViewerQuota fails open on exception
+// Test: checkViewerQuota fails open on resolveQuota exception (attaches limit=0 = unlimited)
 async function testViewerQuotaFailOpen() {
-  console.log('🔍 Testing: checkViewerQuota fails open on exception');
+  console.log('🔍 Testing: checkViewerQuota fails open on resolveQuota exception');
 
   const deps = {
     quotaEnforcer: {
-      checkViewerLimit: async () => {
+      resolveQuota: async () => {
         throw new Error('Redis timeout');
       }
     }
@@ -270,8 +272,10 @@ async function testViewerQuotaFailOpen() {
   const middleware = checkViewerQuota(deps);
   await middleware(req, res, next);
 
+  // Fail-open: resolveQuota throws → limit defaults to 0 (unlimited), next() called
   assert.strictEqual(nextCalled, true, 'next() should be called on error (fail open)');
   assert.strictEqual(res.statusCode, null, 'no response should be sent');
+  assert.strictEqual(req.viewerQuotaLimit, 0, 'limit defaults to 0 (unlimited) on error');
 
   console.log('✅ checkViewerQuota fail-open works');
 }
@@ -282,9 +286,11 @@ async function testViewerQuotaUrlDecoding() {
 
   const deps = {
     quotaEnforcer: {
-      checkViewerLimit: async (arn) => {
-        assert.strictEqual(arn, 'arn:test:channel:999', 'ARN should be decoded');
-        return { allowed: true, current: 10, limit: 10000 };
+      resolveQuota: async (account, quotaName) => {
+        // The arn is passed to resolveQuotaAccount for tenant lookup; the
+        // decoded form should reach any channelStore.get call. No channelStore
+        // here so this just exercises the decode path indirectly.
+        return 10000;
       }
     }
   };
@@ -298,6 +304,7 @@ async function testViewerQuotaUrlDecoding() {
   await middleware(req, res, next);
 
   assert.strictEqual(nextCalled, true, 'next() should be called');
+  assert.strictEqual(req.viewerQuotaLimit, 10000, 'limit attached after URL decode');
 
   console.log('✅ checkViewerQuota URL decoding works');
 }

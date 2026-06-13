@@ -329,7 +329,7 @@ describe('src/api/channels/chatBans.js', () => {
         userId: 'user2',
         reason: 'abuse',
         bannedAt: '2026-05-02T00:00:00Z',
-        expiresAt: '2026-06-01T00:00:00Z'
+        expiresAt: '2030-01-01T00:00:00Z'
       });
 
       const deps = { redisMesh: { client: redis } };

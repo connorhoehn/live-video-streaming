@@ -102,6 +102,37 @@ async function readCounterValue(name) {
   return m.values[0].value;
 }
 
+// Fake WorkerPool — provides the _restartWorker(index) / getWorker(index)
+// surface that app.restartWorker() calls after the mediasoup pool migration.
+// Each _restartWorker call creates a fresh fake worker+router+webRtcServer at
+// index 0 so the backward-compat alias refresh in app.js gets a non-undefined
+// object back.
+let _workerPoolPid = 5000;
+function makeFakeWorkerPool() {
+  const workers = [
+    {
+      worker: { pid: ++_workerPoolPid },
+      router: { id: `router-${_workerPoolPid}` },
+      webRtcServer: { id: `wrtcs-${_workerPoolPid}` },
+    },
+  ];
+  return {
+    async _restartWorker(index) {
+      // Simulate creating a new worker at index
+      _workerPoolPid++;
+      workers[index] = {
+        worker: { pid: _workerPoolPid },
+        router: { id: `router-${_workerPoolPid}` },
+        webRtcServer: { id: `wrtcs-${_workerPoolPid}` },
+      };
+    },
+    getWorker(index) {
+      if (!workers[index]) throw new Error(`no worker at index ${index}`);
+      return workers[index];
+    },
+  };
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────────
 async function testCloseAllInvokedAndCounterIncremented() {
   console.log('  worker restart – closeAll() invoked + counter incremented');
@@ -111,6 +142,7 @@ async function testCloseAllInvokedAndCounterIncremented() {
     worker: { rtcMinPort: 10000, rtcMaxPort: 10999 },
     router: { mediaCodecs: [] },
   };
+  app.dependencies.workerPool = makeFakeWorkerPool();
   app.dependencies.transportManager = makeFakeTransportManager();
   app.dependencies.routerManager = makeFakeRouterManager();
   app.dependencies.worker = { pid: 1234 };
@@ -172,6 +204,7 @@ async function testCounterIncrementsAcrossMultipleRestarts() {
     worker: { rtcMinPort: 10000, rtcMaxPort: 10999 },
     router: { mediaCodecs: [] },
   };
+  app.dependencies.workerPool = makeFakeWorkerPool();
   app.dependencies.transportManager = makeFakeTransportManager();
   app.dependencies.routerManager = makeFakeRouterManager();
   app.dependencies.worker = { pid: 1 };
@@ -206,6 +239,7 @@ async function testNoTransportManagerIsTolerated() {
     worker: { rtcMinPort: 10000, rtcMaxPort: 10999 },
     router: { mediaCodecs: [] },
   };
+  app.dependencies.workerPool = makeFakeWorkerPool();
   // Intentionally omit transportManager — early-boot crash scenario.
   app.dependencies.routerManager = makeFakeRouterManager();
 

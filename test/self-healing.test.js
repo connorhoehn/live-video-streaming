@@ -113,6 +113,7 @@ function testAutoScaling() {
   console.log('  Auto-scaling – scale-down with cooldown');
   const mm2 = new MetricsManager('test-node-2');
   mm2.scalingCooldown = 0; // disable cooldown for test
+  mm2._clusterSize = 2;   // must be >1 or MetricsManager skips scale-down on solo node
   const events2 = [];
   mm2.on('scale-down', (data) => events2.push(data));
   mm2.checkThresholds(10);
