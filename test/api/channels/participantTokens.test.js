@@ -86,15 +86,34 @@ async function main() {
     assert.ok(res.body.error);
   });
 
-  await test('200 publisher: token + expiresAt + role + arn in response', async () => {
+  await test('200 publisher: IVS participantToken envelope present', async () => {
     const h = makeHandler();
     const res = makeRes();
     await h(makeReq({ role: 'publisher' }), res);
     assert.strictEqual(res.statusCode, 200);
-    assert.ok(typeof res.body.token === 'string');
-    assert.ok(typeof res.body.expiresAt === 'string');
+    // IVS envelope (G9 audit fix) — VNL reads .participantToken.*
+    const pt = res.body.participantToken;
+    assert.ok(pt, 'participantToken sub-object must be present');
+    assert.ok(typeof pt.token === 'string', 'participantToken.token must be a string');
+    assert.ok(typeof pt.participantId === 'string', 'participantToken.participantId must be a string');
+    assert.ok(typeof pt.expirationTime === 'string', 'participantToken.expirationTime must be present');
+    assert.deepStrictEqual(pt.capabilities, ['PUBLISH', 'SUBSCRIBE']);
+    assert.ok(typeof pt.duration === 'number', 'participantToken.duration (minutes) must be a number');
+    // Back-compat top-level fields must still exist
+    assert.ok(typeof res.body.token === 'string', 'top-level token must be preserved for back-compat');
+    assert.ok(typeof res.body.expiresAt === 'string', 'top-level expiresAt must be preserved for back-compat');
     assert.strictEqual(res.body.role, 'publisher');
     assert.strictEqual(res.body.arn, ARN);
+  });
+
+  await test('200 subscriber: capabilities = [SUBSCRIBE] only', async () => {
+    const h = makeHandler();
+    const res = makeRes();
+    await h(makeReq({ role: 'subscriber' }), res);
+    assert.strictEqual(res.statusCode, 200);
+    const pt = res.body.participantToken;
+    assert.ok(pt, 'participantToken sub-object must be present');
+    assert.deepStrictEqual(pt.capabilities, ['SUBSCRIBE']);
   });
 
   await test('200 subscriber is the default when role is omitted', async () => {
@@ -103,6 +122,7 @@ async function main() {
     await h(makeReq({}), res);
     assert.strictEqual(res.statusCode, 200);
     assert.strictEqual(res.body.role, 'subscriber');
+    assert.ok(res.body.participantToken, 'participantToken must be present even for default role');
   });
 
   await test('default ttlSeconds is 3600 — expiresAt is ~1h from now', async () => {

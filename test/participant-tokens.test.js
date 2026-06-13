@@ -92,13 +92,23 @@ async function testPublisherRoleHappyPath() {
 
   assert.strictEqual(res.statusCode, 200, `expected 200; got ${res.statusCode}`);
   assert.ok(res.body, 'response body should exist');
-  assert.ok(res.body.token, 'response should include token');
-  assert.ok(res.body.expiresAt, 'response should include expiresAt');
+
+  // IVS envelope (G9) — both paths must work
+  const pt = res.body.participantToken;
+  assert.ok(pt, 'participantToken sub-object must be present');
+  assert.ok(pt.token, 'participantToken.token must be present');
+  assert.ok(pt.participantId, 'participantToken.participantId must be present');
+  assert.ok(pt.expirationTime, 'participantToken.expirationTime must be present');
+  assert.deepStrictEqual(pt.capabilities, ['PUBLISH', 'SUBSCRIBE']);
+
+  // Back-compat top-level fields
+  assert.ok(res.body.token, 'top-level token must be preserved for back-compat');
+  assert.ok(res.body.expiresAt, 'top-level expiresAt must be preserved for back-compat');
   assert.strictEqual(res.body.role, 'publisher', 'response role should be publisher');
   assert.strictEqual(res.body.arn, arn, 'response arn should match');
 
-  // Verify token claims
-  const claims = verify(res.body.token);
+  // Verify token claims using the envelope token
+  const claims = verify(pt.token);
   assert.ok(claims, 'token should verify');
   assert.strictEqual(claims.arn, arn);
   assert.strictEqual(claims.role, 'publisher');
@@ -132,8 +142,11 @@ async function testSubscriberRoleHappyPath() {
 
   assert.strictEqual(res.statusCode, 200, `expected 200; got ${res.statusCode}`);
   assert.strictEqual(res.body.role, 'subscriber', 'response role should be subscriber');
+  const pt = res.body.participantToken;
+  assert.ok(pt, 'participantToken sub-object must be present');
+  assert.deepStrictEqual(pt.capabilities, ['SUBSCRIBE']);
 
-  const claims = verify(res.body.token);
+  const claims = verify(pt.token);
   assert.strictEqual(claims.role, 'subscriber');
 }
 

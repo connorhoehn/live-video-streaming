@@ -3,8 +3,18 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 // Auth: Bearer streamKey (channel owner only).
 // Body: { role: 'publisher'|'subscriber', participantId?: string, ttlSeconds?: number }
 //
-// Response:
-//   { token, participantId, expiresAt, role, arn }
+// Response (IVS-parity shape, audit finding G9 / Wave 8):
+//   {
+//     participantToken: {          ← IVS envelope (VNL reads .participantToken.token)
+//       token, participantId,
+//       expirationTime,            ← IVS field name
+//       capabilities,              ← ['PUBLISH','SUBSCRIBE'] | ['SUBSCRIBE']
+//       duration,                  ← minutes (IVS field)
+//       expiresAt,                 ← @deprecated  kept for back-compat
+//     },
+//     // @deprecated top-level fields — kept for back-compat with WSG + older callers
+//     token, participantId, expiresAt, role, arn
+//   }
 //
 // Caller-supplied participantId wins (stable IDs across reconnects). When
 // omitted, a UUID is minted. The id is embedded in the JWT claim so the
@@ -37,7 +47,26 @@ module.exports = (deps) => {
       }
       const token = sign({ arn, role, participantId, ttlSeconds });
       const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
-      res.json({ token, participantId, expiresAt, role, arn });
+      const capabilities = role === 'publisher' ? ['PUBLISH', 'SUBSCRIBE'] : ['SUBSCRIBE'];
+      const durationMinutes = Math.floor(ttlSeconds / 60);
+      res.json({
+        // IVS-parity envelope (G9) — VNL reads .participantToken.token / .participantId / .expirationTime
+        participantToken: {
+          token,
+          participantId,
+          expirationTime: expiresAt,  // IVS field name
+          capabilities,
+          duration: durationMinutes,
+          // @deprecated — kept inside the sub-object for any caller that spread the envelope
+          expiresAt,
+        },
+        // @deprecated top-level fields — preserved for back-compat with WSG + pre-G9 callers
+        token,
+        participantId,
+        expiresAt,
+        role,
+        arn,
+      });
     } catch (e) {
       log.error({ err: e.message }, 'participant-token mint failed');
       res.status(500).json({ error: e.message });
