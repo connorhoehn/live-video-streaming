@@ -1431,8 +1431,5 @@ function _djb2(str) {
 
 module.exports = ChannelRouter;
 module.exports.ChannelRouter = ChannelRouter;
-module.exports._constants = {
-  RESOURCE_PREFIX,
-  LEASE_KEY_PREFIX,
-  DEFAULT_LEASE_TTL_MS,
-};
+// @private — RESOURCE_PREFIX, LEASE_KEY_PREFIX, DEFAULT_LEASE_TTL_MS are
+// internal to ChannelRouter and not part of its public API.

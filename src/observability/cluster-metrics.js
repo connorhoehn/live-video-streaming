@@ -19,28 +19,9 @@ const log = require('../log').child({ subsystem: 'cluster-metrics' });
 // owned locally) and src/cluster/singletons.js (election leader via
 // _updateGauge). Lock-held wiring is per-acquirer where load-bearing.
 
-// Defensive prom-client import. During a rolling deploy the dep may briefly
-// be missing from node_modules; fall back to no-op stubs so requiring this
-// module never crashes the process. Mirrors src/observability/metrics.js.
-let promClient;
-try { promClient = require('prom-client'); }
-catch (_) {
-  const noop = () => {};
-  const stub = { inc: noop, dec: noop, set: noop, observe: noop, labels: () => stub, reset: noop };
-  class StubRegistry {
-    constructor() { this.contentType = 'text/plain'; }
-    registerMetric() {}
-    getSingleMetric() { return null; }
-    getMetricsAsJSON() { return []; }
-    metrics() { return ''; }
-  }
-  promClient = {
-    Registry: StubRegistry,
-    Gauge:   class { inc(){} dec(){} set(){} reset(){} labels(){ return stub; } },
-    Counter: class { inc(){} reset(){}  labels(){ return stub; } }
-  };
-  log.warn('prom-client not installed, metrics disabled');
-}
+// Defensive prom-client import. Shared stub in _promClientStub.js covers the
+// rolling-deploy case where prom-client may be briefly absent from node_modules.
+const promClient = require('./_promClientStub');
 
 // Resolve the registry to attach metrics to. Prefer the shared SFU registry
 // from ./metrics (so /metrics serves everything in one scrape); if that

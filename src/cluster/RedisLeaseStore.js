@@ -160,5 +160,5 @@ class RedisLeaseStore {
 
 module.exports = RedisLeaseStore;
 module.exports.RedisLeaseStore = RedisLeaseStore;
-// Exported for tests that want to inspect / patch.
-module.exports._scripts = { LUA_TRY_CLAIM, LUA_RENEW_IF_OWNER, LUA_RELEASE_IF_OWNER };
+// @private — Lua scripts are internal implementation details; no external
+// callers verified. Tests drive via the public tryСlaim/renew/release API.

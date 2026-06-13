@@ -445,8 +445,6 @@ class RecordingGc {
 
 module.exports = RecordingGc;
 module.exports.RecordingGc = RecordingGc;
-module.exports.DEFAULT_TTL_DAYS = DEFAULT_TTL_DAYS;
-module.exports.DEFAULT_TICK_MS = DEFAULT_TICK_MS;
-module.exports.CHECKPOINT_KEY = CHECKPOINT_KEY;
-module.exports.SCAN_COUNT = SCAN_COUNT;
-module.exports.SCAN_PATTERN = SCAN_PATTERN;
+// @private — DEFAULT_TTL_DAYS, DEFAULT_TICK_MS, CHECKPOINT_KEY, SCAN_COUNT,
+// SCAN_PATTERN are internal implementation details. Operator knobs are
+// RECORDING_TTL_DAYS and RECORDING_GC_TICK_MS env vars.

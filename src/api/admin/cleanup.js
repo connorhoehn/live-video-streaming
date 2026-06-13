@@ -108,26 +108,6 @@ async function pruneOrphanRecordings(deps, { arns } = {}) {
   return { scanned: scanned.length, removed };
 }
 
-// Bound-deps helpers — used by the coordination façade so callers can invoke
-// cleanup through one seam (deps.coordination.cleanup.*). Keeps the HTTP
-// router and the in-process API in sync.
-function bindCleanup(deps) {
-  return {
-    pruneNodes: (opts) => pruneStaleNodes(deps, opts || {}),
-    pruneRecordings: (opts) => pruneOrphanRecordings(deps, opts || {}),
-    async dryRun() {
-      const nodes = await pruneStaleNodes({ ...deps, redisMesh: deps.redisMesh && {
-        client: deps.redisMesh.client,
-        async getActiveNodes() { return deps.redisMesh.getActiveNodes(); }
-      }}, { staleAfterSec: 30 });
-      // dry-run for recordings: report what's there but don't delete; for now
-      // return the same shape with a dryRun: true flag. Future: factor a
-      // shared scan helper out of pruneOrphanRecordings.
-      return { stale_nodes: nodes, dryRun: true };
-    },
-  };
-}
-
 module.exports = (deps) => {
   const express = require('express');
   const r = express.Router();
@@ -188,6 +168,5 @@ module.exports = (deps) => {
   return r;
 };
 
-module.exports.bindCleanup = bindCleanup;
 module.exports.pruneStaleNodes = pruneStaleNodes;
 module.exports.pruneOrphanRecordings = pruneOrphanRecordings;

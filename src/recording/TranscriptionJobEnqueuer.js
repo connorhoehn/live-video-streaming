@@ -313,9 +313,6 @@ function _randomId() {
 }
 
 module.exports = TranscriptionJobEnqueuer;
-module.exports.TRANSCRIPTION_JOBS = DEFAULT_QUEUE;
-module.exports.DEFAULT_BACKOFF_MS = DEFAULT_BACKOFF_MS;
-module.exports.DEFAULT_MAX_ATTEMPTS = DEFAULT_MAX_ATTEMPTS;
-module.exports.BREAKER_CLOSED = BREAKER_CLOSED;
-module.exports.BREAKER_OPEN = BREAKER_OPEN;
-module.exports.BREAKER_HALF_OPEN = BREAKER_HALF_OPEN;
+// @private — internal constants are not part of the public API.
+// Tests that need to inspect defaults should construct an instance and read
+// opts back, or import the event-catalog constant directly.

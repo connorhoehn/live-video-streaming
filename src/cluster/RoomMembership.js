@@ -451,6 +451,5 @@ class RoomMembership {
 }
 
 module.exports = RoomMembership;
-module.exports.SCAN_PATTERN = SCAN_PATTERN;
-module.exports.SCAN_COUNT = SCAN_COUNT;
-module.exports.DEFAULT_SWEEP_INTERVAL_MS = DEFAULT_SWEEP_INTERVAL_MS;
+// @private — SCAN_PATTERN, SCAN_COUNT, DEFAULT_SWEEP_INTERVAL_MS are internal
+// defaults. Tests tune sweep cadence via constructor opts.sweepIntervalMs.

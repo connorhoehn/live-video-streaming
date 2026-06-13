@@ -175,6 +175,7 @@ class ProducerReaper {
 }
 
 module.exports = ProducerReaper;
-// Exported for direct unit testing — production callers go through the class.
-module.exports.TICK_INTERVAL_MS = TICK_INTERVAL_MS;
-module.exports.STUCK_FOR_MS = STUCK_FOR_MS;
+// @private — TICK_INTERVAL_MS and STUCK_FOR_MS are internal defaults. Tests
+// drive deterministically by injecting tickIntervalMs/stuckForMs via the
+// constructor; env-var overrides (REAPER_TICK_INTERVAL_MS, REAPER_STUCK_FOR_MS)
+// are the operator-facing knobs.

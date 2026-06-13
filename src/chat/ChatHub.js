@@ -273,5 +273,7 @@ class ChatHub {
 }
 
 module.exports = ChatHub;
-module.exports.BUS_NAMESPACE = BUS_NAMESPACE;
+// @private — BUS_NAMESPACE is an internal prefix; use busChannelFor() for the
+// public channel name. Removing the raw export avoids callers hardcoding the
+// prefix instead of going through the helper.
 module.exports.busChannelFor = busChannelFor;

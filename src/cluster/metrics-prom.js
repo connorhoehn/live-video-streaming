@@ -30,36 +30,11 @@ const log = require('../log').child({ subsystem: 'metrics-prom' });
 // prom-client surface — never crashes the process. Mirrors the pattern in
 // `src/observability/cluster-metrics.js` and `src/observability/metrics.js`.
 
-let promClient;
-try { promClient = require('prom-client'); }
-catch (_) { /* handled below */ }
-
-// Either the require above threw, or it returned a falsy module (e.g., test
-// poisoned the require cache). Either way, install no-op stubs so the adapter
-// surface stays callable. The adapter's per-method paths additionally check
-// `this._broken` so callers that hit the gauge/counter/histogram constructors
-// don't crash even on partial breakage.
-if (!promClient || !promClient.Registry) {
-  const noop = () => {};
-  const stub = { inc: noop, dec: noop, set: noop, observe: noop, labels: () => stub, reset: noop };
-  class StubRegistry {
-    constructor() { this.contentType = 'text/plain'; }
-    registerMetric() {}
-    removeSingleMetric() {}
-    getSingleMetric() { return null; }
-    getMetricsAsJSON() { return []; }
-    metrics() { return ''; }
-    resetMetrics() {}
-    clear() {}
-  }
-  promClient = {
-    Registry:  StubRegistry,
-    Gauge:     class { constructor() {} inc(){} dec(){} set(){} reset(){} labels(){ return stub; } get(){ return { values: [] }; } },
-    Counter:   class { constructor() {} inc(){} reset(){}        labels(){ return stub; } get(){ return { values: [] }; } },
-    Histogram: class { constructor() {} observe(){} reset(){}    labels(){ return stub; } get(){ return { values: [] }; } }
-  };
-  log.warn('prom-client not installed, metrics adapter is no-op');
-}
+// Defensive prom-client import. Shared stub in _promClientStub.js covers both
+// the rolling-deploy case (lib absent) and tests that poison the require cache.
+// The adapter's per-method paths additionally check `this._broken` so callers
+// that hit the gauge/counter/histogram constructors don't crash on partial breakage.
+const promClient = require('../observability/_promClientStub');
 
 // Defensive flag: when prom-client itself is broken (loaded but throws on
 // construction, mock-undefined in tests, etc.) we degrade to a fully
