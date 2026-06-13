@@ -73,3 +73,10 @@ Look for `unable to fetch metrics`, `desired replicas > maxReplicas`, or `scalin
 
 - If `sfu_pod_transport_count` is the sole signal (no related `sfu_whip_duration_seconds_count{outcome="pod_at_capacity"}` increase), the metric may be wrong — see hub#1041 / hub#1334 for known counter-accounting bugs.
 - If saturation + leak + HPA-stuck all align, you're in incident mode. Page the operator with the prometheus screenshot + `kubectl describe pod sfu-N`.
+
+## Related runbooks
+
+- [RUNBOOK-WHIP-SUCCESS-RATE-LOW.md](RUNBOOK-WHIP-SUCCESS-RATE-LOW.md) — the downstream WHIP failure alert that saturation causes (`outcome="pod_at_capacity"`)
+- [RUNBOOK-PROXY-HOP-ERRORS.md](RUNBOOK-PROXY-HOP-ERRORS.md) — proxy hops returning 503 from a saturated target pod
+- [RUNBOOK-POD-DRAIN.md](RUNBOOK-POD-DRAIN.md) — draining a saturated pod without truncating recordings
+- [RUNBOOK-FANOUT-SKEW.md](RUNBOOK-FANOUT-SKEW.md) — consumer-wiring gaps that can follow an admission rejection on a hot pod

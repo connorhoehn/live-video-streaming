@@ -410,6 +410,13 @@ not mounted on the path you hit — open a hub task against
 
 ---
 
+## Related runbooks
+
+- [RUNBOOK-FANOUT-SKEW.md](RUNBOOK-FANOUT-SKEW.md) — if join succeeds but some viewers on the same pod see black tiles (consumer-wiring skew)
+- [RUNBOOK-WHIP-SUCCESS-RATE-LOW.md](RUNBOOK-WHIP-SUCCESS-RATE-LOW.md) — publisher-side failure triage when the `traceparent` trail ends at WHIP
+- [RUNBOOK-RECORDING-NOT-PLAYABLE.md](RUNBOOK-RECORDING-NOT-PLAYABLE.md) — if the `traceparent` trail ends at `recording.finalize.stage stuck on upload`
+- [RUNBOOK-ADMISSION-REDIRECT-CHAIN.md](RUNBOOK-ADMISSION-REDIRECT-CHAIN.md) — if the trail shows multiple hop redirects before a successful or failed claim
+
 ## See also
 
 - `src/middleware/traceContext.js` — parser + Express middleware

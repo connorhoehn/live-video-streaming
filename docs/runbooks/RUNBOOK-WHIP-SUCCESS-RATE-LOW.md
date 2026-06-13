@@ -72,3 +72,11 @@ Each row carries `traceparent` (W3C, hub#1233). Cross-correlate with the gateway
 - If `outcome="produce_failed"` is the dominant cause AND `sfu_recording_finalize_hard_ceiling_total` is also incrementing, the mediasoup worker is wedged. **Restart the pod.** Likely a memory leak — file a hub task with the pod's `kubectl describe` + a 30-minute `prom` snapshot.
 - If the alert clears within 5 minutes of a recent deploy or env-var change, suspect the change. Roll back as the first move; investigate from the rollback baseline.
 - If the success rate drops below 0.5 across all pods simultaneously, the cluster is in a degraded mode. Check Redis health (`kubectl exec -it sfu-0 -- redis-cli -h redis ping`), the coordinator pod, and the distributed-core cluster gossip (`scripts/validate-dcore-gossip.sh`).
+
+## Related runbooks
+
+- [RUNBOOK-ADMISSION-GATE-SATURATED.md](RUNBOOK-ADMISSION-GATE-SATURATED.md) — if `outcome="pod_at_capacity"` is the dominant failure class
+- [RUNBOOK-FANOUT-SKEW.md](RUNBOOK-FANOUT-SKEW.md) — post-WHIP fan-out delivery failures (viewer side)
+- [RUNBOOK-RECORDING-NOT-PLAYABLE.md](RUNBOOK-RECORDING-NOT-PLAYABLE.md) — post-stop recording finalize tail
+- [RUNBOOK-POD-DRAIN.md](RUNBOOK-POD-DRAIN.md) — if a mediasoup worker restart is the cause (`outcome="transport_create"`)
+- [RUNBOOK-CORRELATE-FAILED-JOIN.md](RUNBOOK-CORRELATE-FAILED-JOIN.md) — single-session traceparent correlation when the failure is not cluster-wide

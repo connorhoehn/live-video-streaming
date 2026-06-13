@@ -121,10 +121,7 @@ Key invariants:
 | `src/ws/`, `src/websocket/`                 | WebSocket push (channel events, chat)                            |
 | `src/dvr/`, `src/taps/`, `src/thumbnails/`  | Phase-F extensions (DVR playlists, audio taps, thumbnails)       |
 | `src/services/`, `src/storage/`             | Webhook delivery + storage abstractions                          |
-| `public/admin/`                             | Vanilla JS Ops Dashboard + Studio (being replaced by `ui/`)      |
-| `public/admin/studio/`                      | Browser broadcast studio (WHIP)                                  |
-| `public/admin/dashboard/`                   | Channels / nodes / recordings tables                             |
-| `ui/`                                       | React + Vite SPA (replacement for `public/admin/`)               |
+| `ui/`                                       | React + Vite SPA (Admin Dashboard — Cluster, Integration-health) |
 | `k8s/base/`                                 | Environment-neutral kustomize base                               |
 | `k8s/overlays/local/`                       | Colima / Tilt overlay (host-network coturn, ICE-TCP=127.0.0.1)   |
 | `k8s/overlays/ec2/`                         | EKS overlay (per-pod EIPs, ingress-nginx, NLB coturn)            |
@@ -187,13 +184,11 @@ launches Vite for the React SPA.
 | URL                                  | What                                              |
 |--------------------------------------|---------------------------------------------------|
 | `http://localhost:10380`             | Tilt UI                                           |
-| `http://localhost:3901/admin/`       | Vanilla Ops Dashboard (legacy; still works)       |
-| `http://localhost:5173/ui/`          | React SPA, Vite dev server (HMR)                  |
+| `http://localhost:5199/ui/`          | React SPA, Vite dev server (HMR)                  |
 | `http://localhost:3901/ui/`          | React SPA served from the SFU pod (prod-style)    |
 | `http://localhost:3901/api/health`   | Per-pod health (returns `nodeId`)                 |
 | `http://localhost:3000`              | Grafana (`sfu-overview` dashboard)                |
 | `http://localhost:9090`              | Prometheus                                        |
-| `http://localhost:2020/`, `:4000/`   | Coordinator UI + API                              |
 
 `ADMIN_TOKEN` defaults to `admin`. Pass it as `Authorization: Bearer admin`
 to the `/api/*` routes.
@@ -287,6 +282,20 @@ The most important env vars on the SFU pod. Defaults applied in
 ## 9. Roadmap
 
 Tracked in detail in `ROADMAP.md`. High-level status:
+
+### Wave 6: distributed-core flip complete (2026-05-21)
+
+All IVS-parity gaps closed and the `USE_DISTRIBUTED_CORE` feature flag was permanently removed — distributed-core is now the only coordination mode. Every previously-gated subsystem (RecordingGc, ChannelReaper, PipePullHandler, ChannelOwnershipRouter) is always active. The `LeasedKVLock` election model replaced the SETNX-backstop approach for singleton workers, giving recording-gc and channel-reaper proper leader election with heartbeat health metrics. `hack/RUNBOOK-DCORE-FLIP.md` is archived; the flip is done and irreversible.
+
+### Wave 7: production hardening shipped (2026-06-07 – 2026-06-11)
+
+Observability and operational hardening across the integration loop with `websocket-gateway`:
+
+- **Debug auth gate** (`OPS_TOKEN`): `/api/debug/*` endpoints now require `Authorization: Bearer <OPS_TOKEN>` (separate from `ADMIN_TOKEN`), gating diagnostic access without blocking lifecycle endpoints.
+- **WHIP drain guard**: `POST /api/admin/lifecycle/drain` is idempotent and blocks new WHIP/WHEP admits before SIGTERM arrives, preventing 503 flaps during rolling restarts.
+- **`ADMIN_TOKEN` vs `OPS_TOKEN` split**: admin lifecycle + channel operations use `ADMIN_TOKEN`; read-only debug/diagnostic endpoints use `OPS_TOKEN`, reducing blast radius of token exposure.
+- **WHEP latency histogram** (`sfu_whep_duration_seconds`): full WHEP path is now instrumented end-to-end (auth → transport create → consumer wiring → ICE negotiation), mirroring the WHIP SLI and powering the `SfuWhepSuccessRateLow` alert.
+- **5 new runbooks** shipped: `RUNBOOK-POD-DRAIN.md`, `RUNBOOK-PROXY-HOP-ERRORS.md`, `RUNBOOK-CLAIM-REDIRECT-LOOPS.md`, `RUNBOOK-ADMISSION-REDIRECT-CHAIN.md`, `RUNBOOK-RECORDING-FINALIZE.md`. See `docs/runbooks/INDEX.md` for the full alert→runbook map.
 
 - **Done**: Phase 1 (dev loop with Tilt + Colima), Phase 2 (EC2 baseline +
   per-pod EIPs), Phase 3 (channel owner pinning in Redis), Phase 5
