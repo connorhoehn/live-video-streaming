@@ -426,6 +426,8 @@ class MeshPipeManager extends EventEmitter {
       });
 
       if (!this.peerMessaging) {
+        // No recovery possible — close the transport before throwing.
+        try { local.transport ? local.transport.close() : this.transportManager.getPipeTransport(local.id)?.transport?.close(); } catch (_) {}
         throw new Error('mesh-pipe: peerMessaging required (legacy HTTP path removed)');
       }
       const handshakePayload = {
@@ -434,9 +436,26 @@ class MeshPipeManager extends EventEmitter {
         port: local.port,
         srtpParameters: local.srtpParameters,
       };
-      const remoteSide = await this.peerMessaging.requestPeer(
-        remote.id, 'mesh.pipe.handshake', handshakePayload, { timeoutMs: 4000 }
-      );
+      let remoteSide;
+      try {
+        remoteSide = await this.peerMessaging.requestPeer(
+          remote.id, 'mesh.pipe.handshake', handshakePayload, { timeoutMs: 4000 }
+        );
+      } catch (err) {
+        // Bug #2 fix: requestPeer timeout / rejection leaves the locally-
+        // allocated PipeTransport (mediasoup C++ object + UDP port) open
+        // with no path to close it — it is never added to `this.pipes` so
+        // evictPipe() can't reach it either. Close it before re-throwing so
+        // the mediasoup worker reclaims the port. PipeTransport.close() is
+        // idempotent.
+        try {
+          const localInfo = this.transportManager.getPipeTransport(local.id);
+          if (localInfo && localInfo.transport && !localInfo.transport.closed) {
+            localInfo.transport.close();
+          }
+        } catch (_) {}
+        throw err;
+      }
       if (remoteSide && remoteSide.error) throw new Error(remoteSide.error);
 
       await this.transportManager.connectPipeTransport(local.id, {
@@ -971,6 +990,15 @@ class MeshPipeManager extends EventEmitter {
           try { live.close(); } catch (_) {}
         }
         this.pipedProducers.delete(producerId);
+        // Bug #1 fix: maintain _pipedByArn secondary index. Without this,
+        // hasPipedProducerForArn(arn) returns true after teardown, causing
+        // WHEP fast-path to attempt consume() against a deleted producer →
+        // opaque mediasoup error → black screen.
+        const arnSet = this._pipedByArn.get(roomId);
+        if (arnSet) {
+          arnSet.delete(producerId);
+          if (arnSet.size === 0) this._pipedByArn.delete(roomId);
+        }
         closed += 1;
       }
     }
