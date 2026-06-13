@@ -80,6 +80,10 @@ const callsRouter = require('../../api/calls/index');
 // IVS GetStream + StopStream parity (Wave 7 hub — VNL drop-in coverage, G10)
 const { getStream, stopStream } = require('../../api/channels/stream-actions');
 
+// IVS CreateRoom stub (Wave 8 / audit finding #3) — VNL replenish-pool.ts reads
+// response.arn; chat rooms are implicit on LVS so this just mints an ARN.
+const createChatRoom = require('../../api/chat-rooms/create');
+
 // Sessions alias layer — Path B VNL→LVS gateway cutover.
 // Cognito JWT is wired per-route inside sessionsRouter on the 3 lifecycle
 // endpoints (POST /, /:id/join, /:id/end). The /sessions mount is doubled
@@ -301,6 +305,13 @@ module.exports = (dependencies) => {
   // Voice calling API
   router.use('/calls', callsRouter(dependencies));
 
+  // IVS CreateRoom stub (Wave 8 / audit finding #3).
+  // VNL replenish-pool.ts calls CreateRoomCommand and reads response.arn.
+  // Chat rooms are implicit on LVS (every channel has a WS at /api/channels/:arn/ws);
+  // this endpoint mints an ARN and returns the IVS CreateRoom envelope without
+  // persisting any state.  Auth: opsAuth (same tier as other mutating ops endpoints).
+  router.post('/chat-rooms', opsAuth, express.json({ limit: '4kb' }), createChatRoom());
+
   // Sessions lifecycle (Path B VNL→LVS gateway cutover) — POST /, /:id/join,
   // /:id/end. Cognito JWT validation is wired per-route INSIDE this router
   // via the `cognitoAuth` dep so only the lifecycle 3 are gated; the
@@ -382,8 +393,10 @@ module.exports = (dependencies) => {
     }
   });
 
-  // SFU node registration (from signaling server)
-  router.post('/register-sfu', (req, res) => {
+  // SFU node registration (from signaling server).
+  // Auth-gated (opsAuth): an unauthenticated caller could register a fake node
+  // and poison the cluster's alive-node list — audit finding #4.
+  router.post('/register-sfu', opsAuth, (req, res) => {
     const { nodeId, port, capabilities } = req.body;
     
     dependencies.metricsManager.addSfuNode(nodeId, {
@@ -403,8 +416,10 @@ module.exports = (dependencies) => {
     res.json({ success: true, nodeId });
   });
 
-  // Smart SFU node selection for multi-node streaming
-  router.post('/select-sfu-node', (req, res) => {
+  // Smart SFU node selection for multi-node streaming.
+  // Auth-gated (opsAuth): exposes cluster topology and load; also allows a
+  // caller to influence routing by passing excludeNodes — audit finding #5.
+  router.post('/select-sfu-node', opsAuth, (req, res) => {
     try {
       const { excludeNodes = [] } = req.body;
       const aliveNodes = dependencies.clusterAdapter.getAliveNodes();
@@ -502,8 +517,10 @@ module.exports = (dependencies) => {
   // Producer management endpoints
   router.get('/producers', getProducers(dependencies));
 
-  // Cluster node discovery
-  router.get('/nodes', async (req, res) => {
+  // Cluster node discovery.
+  // Auth-gated (adminAuth): returns pod IPs / hostnames for every cluster
+  // member — full pod enumeration without auth is audit finding #2.
+  router.get('/nodes', adminAuth, async (req, res) => {
     const nodeId = dependencies.nodeId || process.env.NODE_ID || 'unknown';
     const seen = new Map();
 
@@ -552,8 +569,9 @@ module.exports = (dependencies) => {
   // coturn instead of dialing the mediasoup pod's announced IP directly.
   router.get('/ice-servers', createIceServersHandler({ log }));
 
-  // Endpoint discovery for multi-pod load balancing
-  router.get('/endpoints', (req, res) => {
+  // Endpoint discovery for multi-pod load balancing.
+  // Auth-gated (adminAuth): exposes pod host + port — audit finding #3.
+  router.get('/endpoints', adminAuth, (req, res) => {
     const nodeId = dependencies.nodeId || process.env.NODE_ID || 'unknown';
     const port = parseInt(process.env.PORT) || 3001;
     const host = process.env.POD_IP || 'localhost';
@@ -677,7 +695,8 @@ module.exports = (dependencies) => {
     res.json(peers);
   });
 
-  router.get('/peers/stats', (req, res) => {
+  // Auth-gated (adminAuth): exposes per-peer connection stats — audit finding #3.
+  router.get('/peers/stats', adminAuth, (req, res) => {
     const stats = dependencies.peerManager.getConnectionStats();
     res.json(stats);
   });

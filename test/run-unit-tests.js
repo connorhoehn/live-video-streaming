@@ -54,6 +54,7 @@ const UNIT_TESTS = [
   'api/channels/chat-events.test.js',
   'api/channels/stream-actions.test.js',
   'api/channels/participantTokens.test.js',
+  'api/chat-rooms.test.js',
   'api/sessions/sessions.test.js',
   'api/sessions/sessions-alias.test.js',
   'api/channels/chatBans.test.js',
@@ -163,6 +164,8 @@ const UNIT_TESTS = [
   'lvs-client.test.js',
   // Registered 2026-06-01 — were orphan (existed in test/ but not run).
   'channel-reaper.test.js',
+  // State-machine P0 — zombie CLAIMED channel sweep (AUDIT-STATE-MACHINES-2026-06-13 #3).
+  'zombie-channel-sweep.test.js',
   'chat-tokens.test.js',
   'health.test.js',
   'managers/RoomManager.test.js',
@@ -193,6 +196,7 @@ const UNIT_TESTS = [
   'api/debug/aggregate.test.js',
   'api/debug/state.test.js',
   'api/debug/auth-gate.test.js',
+  'api/cluster/topology-auth-gate.test.js',
   'api/debug/placement.test.js',
   'api/debug/singletons.test.js',
   'exporters/CloudWatchExporter.test.js',
@@ -210,6 +214,9 @@ const UNIT_TESTS = [
   'managers/CallManager.test.js',
   'websocket/callEvents.test.js',
   'websocket/roomEvents.test.js',
+  // Wave 8 Security P0 — JWT-in-query-param Bearer migration (AUDIT-SECURITY-2026-06-13 #1)
+  'auth/query-token-playback.test.js',
+  'auth/query-token-chat-ws.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
@@ -236,6 +243,7 @@ const NODE_TEST_FILES = [
   'api/debug/aggregate.test.js',
   'api/debug/state.test.js',
   'api/debug/auth-gate.test.js',
+  'api/cluster/topology-auth-gate.test.js',
   'api/debug/placement.test.js',
   'api/debug/singletons.test.js',
   'exporters/CloudWatchExporter.test.js',
