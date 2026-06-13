@@ -1,9 +1,18 @@
 // Unified Bearer auth — accepts streamKey and/or JWT participant token.
 // Sets req.channel + req.authMode='streamKey', or req.token + req.authMode='jwt'.
-// JWT verification: RS256 (via participantTokens.verify); HS256 fallback when JWT_SECRET is set.
+// JWT verification: RS256 (via participantTokens.verify); HS256 fallback when
+// JWT_SECRET is set AND LVS_JWT_HS256_ALLOWED=true (default true).
+//
+// Wave 7 HS256 deprecation gate:
+//   LVS_JWT_HS256_ALLOWED=false  → HS256 tokens are rejected outright.
+//   LVS_JWT_HS256_ALLOWED=true   → HS256 tokens accepted; counter
+//     lvs_auth_hs256_acceptance_total{caller,iss} incremented + a
+//     rate-limited deprecation warning emitted (once per minute per
+//     (caller, iss) tuple).
 
 const jwt = require('jsonwebtoken');
 const { verify } = require('./participantTokens');
+const log = require('../log').child({ subsystem: 'bearer-auth' });
 
 let _metrics;
 function metrics() {
@@ -11,6 +20,34 @@ function metrics() {
   try { _metrics = require('../observability/cluster-metrics'); }
   catch (_) { _metrics = null; }
   return _metrics;
+}
+
+// Rate-limit: one deprecation warning per (caller, iss) tuple per minute.
+// Map key → last-warned timestamp (ms).
+const _hs256WarnedAt = new Map();
+const _HS256_WARN_INTERVAL_MS = 60_000;
+
+function _hs256Accepted(decoded) {
+  // decoded comes from jwt.verify — iss and sub are standard JWT claims;
+  // we use iss as the canonical "who issued this" identifier. Fall back to
+  // sub, then 'unknown'.
+  const iss = (decoded && typeof decoded.iss === 'string' && decoded.iss) || 'unknown';
+  const caller = iss; // use iss as the caller label too (best we have without out-of-band metadata)
+
+  // Increment the counter unconditionally.
+  const m = metrics();
+  if (m && typeof m.incHs256Acceptance === 'function') {
+    try { m.incHs256Acceptance({ caller, iss }); } catch (_) {}
+  }
+
+  // Rate-limited deprecation warning.
+  const key = `${caller}\x00${iss}`;
+  const now = Date.now();
+  const last = _hs256WarnedAt.get(key) || 0;
+  if (now - last >= _HS256_WARN_INTERVAL_MS) {
+    _hs256WarnedAt.set(key, now);
+    log.warn('HS256 token accepted — caller must migrate to RS256/JWKS (set LVS_JWT_HS256_ALLOWED=false to enforce)', { caller, iss });
+  }
 }
 
 function verifyAny(tok) {
@@ -31,12 +68,30 @@ function verifyAny(tok) {
   try { return verify(tok); } catch (e) {
     const secret = process.env.JWT_SECRET;
     if (!secret) throw e;
+
+    // Wave 7 — gate: reject HS256 when the flag is explicitly disabled.
+    // flags.js reads env at require-time; re-require so tests that mutate
+    // process.env and bust the cache see the updated value.
+    let hs256Allowed = true;
+    try {
+      // Bust the flags cache so env-mutation tests see the new value.
+      const flagsPath = require.resolve('../config/flags');
+      delete require.cache[flagsPath];
+      hs256Allowed = require('../config/flags').LVS_JWT_HS256_ALLOWED;
+    } catch (_) { /* flags module absent in stubbed test environments — default allow */ }
+
+    if (!hs256Allowed) {
+      log.warn('HS256 path disabled — caller must migrate to RS256/JWKS');
+      throw new Error('HS256 path disabled — caller must migrate to RS256/JWKS');
+    }
+
     try {
       const decoded = jwt.verify(tok, secret, { algorithms: ['HS256'] });
       const m = metrics();
       if (m && typeof m.incJwtVerified === 'function') {
         try { m.incJwtVerified('HS256', 'ok'); } catch (_) {}
       }
+      _hs256Accepted(decoded);
       return { arn: decoded.arn, role: decoded.role, exp: decoded.exp };
     } catch (hsErr) {
       const m = metrics();

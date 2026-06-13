@@ -579,6 +579,21 @@ function clearConsumerActiveLayer(consumerId) {
   _consumerActiveLayerSeen.delete(consumerId);
 }
 
+// Wave 7 — HS256 deprecation gate.
+// Counts every HS256 token accepted while LVS_JWT_HS256_ALLOWED=true.
+// Labels:
+//   caller — value of the `iss` JWT claim, falling back to 'unknown'.
+//   iss    — same as caller; retained as a separate dimension so existing
+//             dashboards that filter by iss work without joining on caller.
+// Operator action: when this counter has been at zero for ≥1 week, flip
+// LVS_JWT_HS256_ALLOWED=false to enforce the RS256/JWKS-only path.
+const hs256AcceptanceTotal = new promClient.Counter({
+  name: 'lvs_auth_hs256_acceptance_total',
+  help: 'HS256 tokens accepted while LVS_JWT_HS256_ALLOWED=true — retire HS256 when this counter is zero for a week',
+  labelNames: ['node_id', 'caller', 'iss'],
+  registers: [register],
+});
+
 // Wave 6 Stream D — StreamEventsHub membership-aware unicast.
 // Counts each peer.sendToPeer('stream-events', ...) the local hub issued —
 // i.e. one increment per (event, recipient pod). Cardinality stays at one
@@ -1144,6 +1159,20 @@ function incStreamEventsTargetedDelivered() {
   try { streamEventsTargetedDelivered.labels(nodeLabel()).inc(); } catch (_) { /* */ }
 }
 
+// Wave 7 — HS256 acceptance counter helper.
+// caller/iss are extracted from the decoded JWT payload by bearerAuth.
+// Both are sanitised: truncated to 128 chars, non-string coerced to
+// 'unknown' so a malformed payload can't blow label cardinality.
+function incHs256Acceptance({ caller, iss } = {}) {
+  const sanitize = (v) => {
+    if (!v || typeof v !== 'string') return 'unknown';
+    return v.slice(0, 128);
+  };
+  try {
+    hs256AcceptanceTotal.labels(nodeLabel(), sanitize(caller), sanitize(iss)).inc();
+  } catch (_) { /* defensive */ }
+}
+
 // hub#1236 — when a room fully drains we want the gauge series to disappear
 // from /metrics so the SfuConsumerWiringSkew alert doesn't latch on a closed
 // channel. The Gauge `.remove(...)` API takes the label values.
@@ -1232,7 +1261,9 @@ module.exports = {
     // hub#1364 — fan-out filter open reasons
     meshPipeOpenTotal,
     // hub#1356
-    hlsSegmentWatchdog
+    hlsSegmentWatchdog,
+    // Wave 7 — HS256 deprecation gate
+    hs256AcceptanceTotal,
   },
   histograms: {
     dtlsHandshakeDuration, whipDuration, whepDuration, recordingDuration,
@@ -1303,5 +1334,7 @@ module.exports = {
   // Wave 6 Stream C Wall 1b — per-consumer simulcast layer SLI
   setConsumerActiveLayer,
   clearConsumerActiveLayer,
+  // Wave 7 — HS256 deprecation gate
+  incHs256Acceptance,
   nodeLabel
 };
