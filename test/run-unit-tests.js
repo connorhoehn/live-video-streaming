@@ -230,6 +230,10 @@ const UNIT_TESTS = [
   // (AUDIT-TEST-COVERAGE-2026-06-13 Gap 3). Two real Express servers,
   // shared entity registry (CRDT memory mode), no Redis/mediasoup required.
   'integration/cross-pod-whip-whep.test.js',
+  // Wave 8 Stream 8.7 — recording crash recovery
+  'recording-session-registry.test.js',
+  'recording-sweeper.test.js',
+  'recording-manager-crash-recovery.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)

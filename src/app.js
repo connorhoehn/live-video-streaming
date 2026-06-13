@@ -42,6 +42,9 @@ const RecordingManager = require('./recording/RecordingManager');
 const RecordingUploadRetry = require('./recording/recording-upload-retry');
 const RecordingRepair = require('./recording/RecordingRepair');
 const TranscriptionJobEnqueuer = require('./recording/TranscriptionJobEnqueuer');
+// Wave 8 Stream 8.7 — crash recovery
+const RecordingSessionRegistry = require('./recording/RecordingSessionRegistry');
+const RecordingSweeper = require('./workers/recording-sweeper');
 const MeshPipeManager = require('./mesh/MeshPipeManager');
 const RoomMembership = require('./cluster/RoomMembership');
 const ViewerTracker = require('./services/ViewerTracker');
@@ -673,6 +676,16 @@ class Application {
       });
       this.dependencies.transcriptionEnqueuer = transcriptionEnqueuer;
 
+      // Wave 8 Stream 8.7 — crash recovery: per-session Redis lease registry.
+      // Feature-gated by RECORDING_CRASH_RECOVERY_ENABLED (default false).
+      // Constructed unconditionally so the RecordingManager holds a reference;
+      // the registry itself is no-ops when Redis is unavailable.
+      const sessionRegistry = new RecordingSessionRegistry({
+        redis: retryRedis,
+        nodeId: this.config.nodeId,
+      });
+      this.dependencies.recordingSessionRegistry = sessionRegistry;
+
       this.dependencies.recordingManager = new RecordingManager({
         router: this.dependencies.router,
         transportManager: this.dependencies.transportManager,
@@ -684,6 +697,7 @@ class Application {
         uploadRetry,
         recordingRepair,
         transcriptionEnqueuer,
+        sessionRegistry,
         streamEventsHub: this.dependencies.streamEventsHub,
         outputDir: process.env.RECORDING_DIR || '/tmp/recordings',
       });
@@ -1163,6 +1177,25 @@ class Application {
     this.dependencies.recordingGc = recordingGc;
     this.dependencies.channelReaper = channelReaper;
 
+    // Wave 8 Stream 8.7 — recording crash recovery sweeper. Finds recording
+    // sessions orphaned by pod death and transitions them to failed:incomplete
+    // within 60s. Feature-gated by RECORDING_CRASH_RECOVERY_ENABLED (default
+    // false for one deploy cycle). Only wired when the recording subsystem is
+    // active (recordingSessionRegistry is set) AND the flag is ON.
+    let recordingSweeper = null;
+    if (
+      process.env.RECORDING_CRASH_RECOVERY_ENABLED === 'true' &&
+      this.dependencies.recordingSessionRegistry
+    ) {
+      recordingSweeper = new RecordingSweeper({
+        registry: this.dependencies.recordingSessionRegistry,
+        channelRedis: this.dependencies.channelRedis,
+        coordination: this.dependencies.coordination || null,
+        nodeId: this.config.nodeId,
+      });
+      this.dependencies.recordingSweeper = recordingSweeper;
+    }
+
     // Cluster-aware RoomMembership SREM sweep. Flag-gated and OFF by
     // default — the existing tombstone TTL (ttlSec*2 = 120s) is the
     // baseline eviction path. When ON, the singleton leader runs a
@@ -1200,6 +1233,9 @@ class Application {
       recordingGc,
       channelReaper,
       roomMembershipSweeper,
+      // Wave 8 Stream 8.7 — undefined when flag is off; SingletonManager skips
+      // candidates with falsy worker references.
+      recordingSweeper,
     });
     await this.dependencies.singletonManager.start();
 

@@ -48,6 +48,12 @@ class SingletonManager {
    *                                     ClusterSweep). Behind the
    *                                     RM_DEAD_POD_SWEEP_ENABLED flag —
    *                                     wired only when the flag is ON.
+   * @param {object} [deps.recordingSweeper] Worker with start/stop methods.
+   *                                     Wave 8 Stream 8.7 — finds recording
+   *                                     sessions orphaned by pod death and
+   *                                     transitions them to failed:incomplete.
+   *                                     Behind the RECORDING_CRASH_RECOVERY_ENABLED
+   *                                     flag — wired only when the flag is ON.
    * @param {object} [deps.clusterAdapter]  Accepted for back-compat; unused
    *                                        by the LeasedKVLock path. Will go
    *                                        away once all callers migrate.
@@ -81,6 +87,10 @@ class SingletonManager {
       // ON; otherwise the dep stays undefined and this candidate is
       // skipped below.
       ['room-membership-sweeper', this.deps.roomMembershipSweeper],
+      // Wave 8 Stream 8.7 — recording crash recovery sweeper. Finds sessions
+      // orphaned by pod death and transitions them to state=failed:incomplete.
+      // Wired by app.js only when RECORDING_CRASH_RECOVERY_ENABLED=true.
+      ['recording-sweeper', this.deps.recordingSweeper],
     ];
 
     for (const [groupId, worker] of candidates) {

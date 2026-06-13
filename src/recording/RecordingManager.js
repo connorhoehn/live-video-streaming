@@ -36,6 +36,13 @@ const metrics = require('../observability/metrics');
 // recording-upload-retry queue's metric.
 const clusterMetrics = require('../observability/cluster-metrics');
 const { probeAll } = require('./integrityProbe');
+// Wave 8 Stream 8.7 — crash recovery registry. Optional: when present, every
+// recording start registers a lease with a 30s TTL; every clean finalize
+// releases it. Orphaned leases (pod died mid-recording) are adopted by the
+// recording-sweeper singleton and transitioned to state=failed:incomplete.
+// Gated by RECORDING_CRASH_RECOVERY_ENABLED (default false) at registry level.
+// eslint-disable-next-line no-unused-vars
+const RecordingSessionRegistry = require('./RecordingSessionRegistry');
 
 // Build a credential-free snapshot of the storage backend config so
 // RecordingGc can reconstruct an equivalent backend at sweep time.
@@ -232,7 +239,7 @@ function arnSafe(arn) {
 }
 
 class RecordingManager {
-  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, coordination, uploadRetry, recordingRepair, transcriptionEnqueuer, streamEventsHub, outputDir = '/tmp/recordings' }) {
+  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, coordination, uploadRetry, recordingRepair, transcriptionEnqueuer, sessionRegistry, streamEventsHub, outputDir = '/tmp/recordings' }) {
     this.router = router;
     this.transportManager = transportManager;
     this.channelStore = channelStore;
@@ -266,6 +273,16 @@ class RecordingManager {
     // lives entirely inside TranscriptionJobEnqueuer; a failure here never
     // blocks the finalize path (enqueue is fire-and-forget, errors logged).
     this.transcriptionEnqueuer = transcriptionEnqueuer || null;
+    // Wave 8 Stream 8.7 — crash recovery. When present (and
+    // RECORDING_CRASH_RECOVERY_ENABLED=true), each startRecording() registers
+    // a Redis lease; each stopRecording() releases it. A sibling pod's sweeper
+    // adopts orphaned leases and writes a failed:incomplete record so there is
+    // always an operator-actionable signal within 60s of pod death.
+    this.sessionRegistry = sessionRegistry || null;
+    // Start shared heartbeat ticker once the manager is constructed.
+    if (this.sessionRegistry) {
+      this.sessionRegistry.startHeartbeat(() => [...this.activeRecordings.keys()]);
+    }
     this.outputDir = outputDir; // local scratch dir; ffmpeg always writes here first
     this.activeRecordings = new Map();
     this.pending = new Map();
@@ -816,6 +833,13 @@ class RecordingManager {
         });
 
         this.activeRecordings.set(arn, session);
+        // Wave 8 Stream 8.7 — crash recovery: register the lease AFTER the
+        // session is committed to activeRecordings so there is no window where
+        // ffmpeg is alive but no lease exists. The heartbeat ticker started in
+        // the constructor will refresh TTLs every 10s for all active sessions.
+        if (this.sessionRegistry && process.env.RECORDING_CRASH_RECOVERY_ENABLED === 'true') {
+          this.sessionRegistry.register(recordingId, { arn, recordingId, startedAt }).catch(() => {});
+        }
         // P2 — count + gauge. Started fires once per session here; gauge
         // is updated from activeRecordings.size on every start/stop.
         try {
@@ -974,6 +998,13 @@ class RecordingManager {
       if (s._stopping) return null;
       s._stopping = true;
       this.activeRecordings.delete(arn);
+      // Wave 8 Stream 8.7 — crash recovery: unregister the lease on clean
+      // finalize so the sweeper never sees this session as orphaned. Done
+      // immediately after deletion from activeRecordings (before any async work)
+      // so the unregister fires even if the rest of finalize throws.
+      if (this.sessionRegistry && s.recordingId && process.env.RECORDING_CRASH_RECOVERY_ENABLED === 'true') {
+        this.sessionRegistry.unregister(s.recordingId).catch(() => {});
+      }
       // P2 — refresh active-recordings gauge after deletion.
       try { metrics.setActiveRecordings(this.activeRecordings.size); } catch (_) {}
 

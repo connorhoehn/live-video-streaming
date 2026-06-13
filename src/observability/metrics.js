@@ -646,8 +646,31 @@ const zombieChannelReleased = new promClient.Counter({
   registers: [register],
 });
 
+// Wave 8 Stream 8.7 — recording crash recovery.
+// Incremented by the recording-sweeper worker each time it transitions an
+// orphaned recording session (pod died mid-recording) to state=failed:incomplete.
+// reason ∈ {pod_died, lease_expired, unknown}.
+// Cardinality: 3 reasons × pod count — trivially bounded.
+// Runbook: alert when this counter is rising AND
+//   lvs_recording_orphan_adopted_total / sfu_recording_started_total > 0.01
+//   (>1% of recordings are crashing) — indicates pod stability issue.
+const recordingOrphanAdopted = new promClient.Counter({
+  name: 'lvs_recording_orphan_adopted_total',
+  help: 'Recording sessions adopted by the sweeper after pod death (state=failed:incomplete)',
+  labelNames: ['node_id', 'reason'],
+  registers: [register],
+});
+
 function incZombieChannelReleased() {
   try { zombieChannelReleased.labels(nodeLabel()).inc(); } catch (_) { /* defensive */ }
+}
+
+// Wave 8 Stream 8.7 — recording orphan adoption counter helper.
+// reason ∈ {pod_died, lease_expired, unknown} — closed set enforced at call site
+// (recording-sweeper.js).
+function incRecordingOrphanAdopted(reason) {
+  const r = typeof reason === 'string' && reason.length < 32 ? reason : 'unknown';
+  try { recordingOrphanAdopted.labels(nodeLabel(), r).inc(); } catch (_) { /* defensive */ }
 }
 
 // Wave 8 Security P0 — query-param token deprecation counter.
@@ -1467,6 +1490,8 @@ module.exports = {
   incAuthQueryToken,
   // State-machine P0 — zombie CLAIMED channel sweep
   incZombieChannelReleased,
+  // Wave 8 Stream 8.7 — recording crash recovery orphan adoption
+  incRecordingOrphanAdopted,
   // Wave 8.5 — per-ARN QoE histogram helpers (jitter + rtt)
   observeQoeJitter,
   observeQoeRtt,
