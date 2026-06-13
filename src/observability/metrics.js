@@ -30,7 +30,7 @@ const log = require('../log').child({ subsystem: 'metrics' });
 // worst case is missing metrics, not a crash loop.
 // Shared stub lives in _promClientStub.js so all three metrics modules agree.
 const promClient = require('./_promClientStub');
-const { arnHash: _dcoreArnHash, CardinalityGuard, BUCKETS, closedSet } = require('distributed-core');
+const { arnHash: _dcoreArnHash, BUCKETS, closedSet, createGuardedHistogram } = require('distributed-core');
 
 const register = new promClient.Registry();
 // Default label attached to every metric; can be overridden by explicit
@@ -144,24 +144,29 @@ const streamRtt = new promClient.Histogram({
 // Problem: 10K arns × 6 buckets × 3 metrics × 5 pods = ~900K Prometheus
 // series cluster-wide. Above the comfortable ceiling.
 //
-// Solution: dcore CardinalityGuard tracks last-seen per arn_hash, sweeps
-// entries older than 1 hour every 60s, and calls onEvict to tombstone the
-// Prometheus series via histogram.remove({arn_hash}). Cap: 50K keys.
-const qoeGuard = new CardinalityGuard({
-  maxKeys: 50_000,
-  ttlMs: 60 * 60 * 1000,     // 1h
-  sweepIntervalMs: 60_000,    // 60s
-  onEvict: (key) => {
-    try { streamJitter.remove({ arn_hash: key }); } catch (_) {}
-    try { streamRtt.remove({ arn_hash: key }); } catch (_) {}
-    try { streamPacketsLost.remove({ arn_hash: key }); } catch (_) {}
+// Solution: dcore createGuardedHistogram wires a CardinalityGuard to the
+// primary histogram (streamRtt) and registers siblings (streamJitter +
+// streamPacketsLost) so that a single eviction tombstones all three.
+// Cap: 50K keys; TTL: 1h; sweep: 60s. (Phase 2 H2-B: ~-20 LOC vs bespoke
+// CardinalityGuard + manual onEvict block.)
+const _guardedRtt = createGuardedHistogram({
+  histogram: streamRtt,
+  guardLabel: 'arn_hash',
+  siblings: [streamJitter, streamPacketsLost],
+  guardOptions: {
+    maxKeys: 50_000,
+    ttlMs: 60 * 60 * 1000,   // 1h
+    sweepIntervalMs: 60_000,  // 60s
   },
 });
+// Expose the guard directly so tests can call .size() / .sweep() on it.
+const qoeGuard = _guardedRtt.guard;
 
 /**
  * Observe jitter for a stream. `arn` is the full ARN string; it's hashed
  * internally. `producerId`, `kind`, `role` mirror the existing label set.
- * The guard touch keeps the arn_hash alive in the sweeper.
+ * The guard touch keeps the arn_hash alive in the sweeper; eviction via
+ * _guardedRtt removes all three QoE metrics for the ARN.
  */
 function observeQoeJitter({ producerId, kind, role, arn, jitterSec }) {
   if (typeof jitterSec !== 'number' || !isFinite(jitterSec) || jitterSec < 0) return;
@@ -175,14 +180,20 @@ function observeQoeJitter({ producerId, kind, role, arn, jitterSec }) {
 
 /**
  * Observe RTT for a stream. Same shape as observeQoeJitter.
+ * Delegates to _guardedRtt.observe() which does guard.touch() + histogram.observe()
+ * in one call.
  */
 function observeQoeRtt({ producerId, kind, role, arn, rttSec }) {
   if (typeof rttSec !== 'number' || !isFinite(rttSec) || rttSec < 0) return;
   const h = arnHash(arn);
-  qoeGuard.touch(h);
   try {
-    streamRtt.labels(producerId || 'unknown', kind || 'unknown', role || 'unknown', nodeLabel(), h)
-      .observe(rttSec);
+    _guardedRtt.observe({
+      producer_id: producerId || 'unknown',
+      kind: kind || 'unknown',
+      role: role || 'unknown',
+      node_id: nodeLabel(),
+      arn_hash: h,
+    }, rttSec);
   } catch (_) {}
 }
 
