@@ -55,6 +55,7 @@ const UNIT_TESTS = [
   'api/channels/stream-actions.test.js',
   'api/channels/participantTokens.test.js',
   'api/chat-rooms.test.js',
+  'api/stages/stages.test.js',
   'api/sessions/sessions.test.js',
   'api/sessions/sessions-alias.test.js',
   'api/channels/chatBans.test.js',
@@ -217,6 +218,17 @@ const UNIT_TESTS = [
   // Wave 8 Security P0 — JWT-in-query-param Bearer migration (AUDIT-SECURITY-2026-06-13 #1)
   'auth/query-token-playback.test.js',
   'auth/query-token-chat-ws.test.js',
+  // Closes Audit-8 #1 gap (AUDIT-TEST-COVERAGE-2026-06-13): TransportManager public API
+  'managers/transport-manager.test.js',
+  // Wave 8 Performance — prebuilt chat WS error buffers + alive-set O(1) lookup
+  // (AUDIT-PERFORMANCE-2026-06-13 wins 1+2)
+  'perf-alive-set-linear-scan.test.js',
+  // AUDIT-CROSS-REPO-2026-06-13 #3 — composedUrl staleness fix
+  'api/recordings/composed-url.test.js',
+  // Audit-8 most-risk integration gap: cross-pod WHIP→WHEP end-to-end
+  // (AUDIT-TEST-COVERAGE-2026-06-13 Gap 3). Two real Express servers,
+  // shared entity registry (CRDT memory mode), no Redis/mediasoup required.
+  'integration/cross-pod-whip-whep.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
@@ -260,6 +272,8 @@ const NODE_TEST_FILES = [
   'managers/CallManager.test.js',
   'websocket/callEvents.test.js',
   'websocket/roomEvents.test.js',
+  // Closes Audit-8 #1 gap (AUDIT-TEST-COVERAGE-2026-06-13): TransportManager public API
+  'managers/transport-manager.test.js',
 ];
 
 async function runTest(file) {
