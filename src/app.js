@@ -1142,6 +1142,12 @@ class Application {
     const channelReaper = new ChannelReaper({
       channelStore: this.dependencies.channelStore,
       sessionStore: this.dependencies.sessionStore,
+      // Zombie-sweep deps (state-machine P0 — AUDIT-STATE-MACHINES-2026-06-13 #3).
+      // channelRouter is constructed above (line ~993) before the singletons
+      // block, so it is available here. roomManager is built in initializeManagers
+      // and is always available at this point.
+      channelRouter: this.dependencies.channelRouter || null,
+      roomManager: this.dependencies.roomManager || null,
     });
     this.dependencies.recordingGc = recordingGc;
     this.dependencies.channelReaper = channelReaper;
