@@ -30,7 +30,7 @@ const log = require('../log').child({ subsystem: 'metrics' });
 // worst case is missing metrics, not a crash loop.
 // Shared stub lives in _promClientStub.js so all three metrics modules agree.
 const promClient = require('./_promClientStub');
-const { arnHash: _dcoreArnHash, CardinalityGuard, BUCKETS } = require('distributed-core');
+const { arnHash: _dcoreArnHash, CardinalityGuard, BUCKETS, closedSet } = require('distributed-core');
 
 const register = new promClient.Registry();
 // Default label attached to every metric; can be overridden by explicit
@@ -281,9 +281,12 @@ const egressBytes = new promClient.Counter({
 //                        race or genuine no-viewer state; degraded mode)
 //   membership_unknown — getViewerPodsForArn threw; defensive fan-to-all
 //   no_filter          — flag off or roomMembership null (legacy path)
-const _MESH_PIPE_OPEN_REASONS = new Set([
-  'viewer_bound', 'fallback_all', 'membership_unknown', 'no_filter',
-]);
+// 'other' included so closedSet can use it as fallback; incMeshPipeOpen
+// still bumps metricLabelDropped when coerce() falls back to 'other'.
+const _MESH_PIPE_OPEN_REASONS = closedSet(
+  ['viewer_bound', 'fallback_all', 'membership_unknown', 'no_filter', 'other'],
+  { fallback: 'other' }
+);
 const meshPipeOpenTotal = new promClient.Counter({
   name: 'sfu_mesh_pipe_open_total',
   help: 'Fan-out decisions by gate reason — measures viewer-filter effectiveness',
@@ -504,9 +507,12 @@ const recordingUploadSeconds = new promClient.Histogram({
   registers: [register],
 });
 
+const _TRANSCRIPTION_DLQ_REASONS = closedSet(
+  ['max_attempts', 'rate_limited', 'validation_error', 'redis_error', 'breaker_open', 'unknown'],
+  { fallback: 'unknown' }
+);
 function incTranscriptionDlq(reason) {
-  const allowed = ['max_attempts', 'rate_limited', 'validation_error', 'redis_error', 'breaker_open', 'unknown'];
-  const r = allowed.includes(reason) ? reason : 'unknown';
+  const r = _TRANSCRIPTION_DLQ_REASONS.coerce(reason);
   try { transcriptionDlqTotal.labels(nodeLabel(), r).inc(); } catch (_) {}
 }
 function setTranscriptionBreakerState(state) {
@@ -517,11 +523,11 @@ function setTranscriptionBreakerState(state) {
 }
 function incRecordingUploadBytes(destination, bytes) {
   if (!bytes || bytes <= 0) return;
-  const dest = ['local', 's3', 'gcs', 'azure'].includes(destination) ? destination : 'local';
+  const dest = _DESTINATIONS.coerce(destination);
   try { recordingUploadBytesTotal.labels(nodeLabel(), dest).inc(bytes); } catch (_) {}
 }
 function observeRecordingUpload({ destination, durationSec, outcome }) {
-  const dest = ['local', 's3', 'gcs', 'azure'].includes(destination) ? destination : 'local';
+  const dest = _DESTINATIONS.coerce(destination);
   const out = outcome === 'fail' ? 'fail' : 'ok';
   if (typeof durationSec === 'number' && isFinite(durationSec) && durationSec >= 0) {
     try { recordingUploadSeconds.labels(nodeLabel(), dest, out).observe(durationSec); } catch (_) {}
@@ -581,10 +587,10 @@ function _layerStr(v) {
   return String(Math.trunc(v));
 }
 
-const _CONSUMER_LAYER_KINDS = new Set(['audio', 'video', 'screen']);
+const _CONSUMER_LAYER_KINDS = closedSet(['audio', 'video', 'screen'], { fallback: 'video' });
 function setConsumerActiveLayer({ consumerId, kind, spatial, temporal }) {
   if (!consumerId) return;
-  const k = _CONSUMER_LAYER_KINDS.has(kind) ? kind : 'video';
+  const k = _CONSUMER_LAYER_KINDS.coerce(kind);
   const s = _layerStr(spatial);
   const t = _layerStr(temporal);
   // Remove the prior series for this consumer (if any) before stamping
@@ -679,8 +685,9 @@ function nodeLabel() {
   return process.env.NODE_ID || 'unknown';
 }
 
+const _DTLS_RESULTS = closedSet(['success', 'timeout', 'error'], { fallback: 'error' });
 function observeDtlsHandshake(result, durationSec) {
-  const valid = ['success', 'timeout', 'error'].includes(result) ? result : 'error';
+  const valid = _DTLS_RESULTS.coerce(result);
   dtlsHandshakeDuration.labels(nodeLabel(), valid).observe(Math.max(0, durationSec));
 }
 
@@ -709,21 +716,26 @@ function incMeshBytes({ direction, remote_node, bytes }) {
   meshPipeBytes.labels(nodeLabel(), dir, String(remote_node || 'unknown')).inc(bytes);
 }
 
+// Shared recording-destination validator — used by observeRecording,
+// recordRecordingStarted, recordRecordingCompleted, observeSegmentUpload,
+// incRecordingUploadBytes, and observeRecordingUpload.
+const _DESTINATIONS = closedSet(['local', 's3', 'gcs', 'azure'], { fallback: 'local' });
+
 // Bump cumulative browser-egress bytes for a consumer-side sample. Kind comes
 // from the mediasoup consumer.kind (audio|video) plus a 'screen' bucket the
 // caller can pass when the producer is a screen-share sub-pid.
-const _EGRESS_KINDS = new Set(['audio', 'video', 'screen']);
+const _EGRESS_KINDS = closedSet(['audio', 'video', 'screen'], { fallback: 'video' });
 function incEgressBytes({ kind, bytes }) {
   if (!bytes || bytes <= 0) return;
-  const k = _EGRESS_KINDS.has(kind) ? kind : 'video';
+  const k = _EGRESS_KINDS.coerce(kind);
   egressBytes.labels(nodeLabel(), k).inc(bytes);
 }
 
 function incMeshPipeOpen(reason) {
-  // Closed-set validation — unknown reasons go to 'other' and bump the
-  // generic label-drop counter (same discipline as setConsumersPerPod).
-  const r = _MESH_PIPE_OPEN_REASONS.has(reason) ? reason : 'other';
+  const r = _MESH_PIPE_OPEN_REASONS.coerce(reason);
   if (r === 'other') {
+    // Unknown reason collapsed to 'other' — bump the label-drop counter so
+    // the leak is observable (same discipline as setConsumersPerPod).
     try {
       metricLabelDropped.labels(nodeLabel(), 'mesh_pipe_open', 'reason').inc();
     } catch (_) { /* swallow — defensive against missing counter */ }
@@ -737,7 +749,7 @@ function setPipeOrphanTargets(count) {
 }
 
 function observeRecording({ destination, durationSec, bytes }) {
-  const dest = ['local', 's3', 'gcs', 'azure'].includes(destination) ? destination : 'local';
+  const dest = _DESTINATIONS.coerce(destination);
   if (typeof durationSec === 'number' && isFinite(durationSec) && durationSec >= 0) {
     recordingDuration.labels(nodeLabel(), dest).observe(durationSec);
   }
@@ -856,12 +868,12 @@ const webhookSigningVar = new promClient.Counter({
 });
 
 function recordRecordingStarted(destination) {
-  const dest = ['local', 's3', 'gcs', 'azure'].includes(destination) ? destination : 'local';
+  const dest = _DESTINATIONS.coerce(destination);
   try { recordingStarted.labels(nodeLabel(), dest).inc(); } catch (_) {}
 }
 
 function recordRecordingCompleted(destination, outcome /* 'ok' | 'fail' */) {
-  const dest = ['local', 's3', 'gcs', 'azure'].includes(destination) ? destination : 'local';
+  const dest = _DESTINATIONS.coerce(destination);
   const out = outcome === 'fail' ? 'fail' : 'ok';
   try { recordingCompleted.labels(nodeLabel(), dest, out).inc(); } catch (_) {}
 }
@@ -879,7 +891,7 @@ function setActiveRecordings(count) {
 }
 
 function observeSegmentUpload({ destination, durationSec, outcome }) {
-  const dest = ['local', 's3', 'gcs', 'azure'].includes(destination) ? destination : 'local';
+  const dest = _DESTINATIONS.coerce(destination);
   const out = outcome === 'fail' ? 'fail' : 'ok';
   if (typeof durationSec === 'number' && isFinite(durationSec) && durationSec >= 0) {
     try { segmentUploadDuration.labels(nodeLabel(), dest, out).observe(durationSec); } catch (_) {}
@@ -895,9 +907,9 @@ function recordWebhookDelivery(event, outcome) {
 // Cross-repo drift (Audit-4 finding #1) — call once at startup to record
 // which env var name provided the HMAC secret.  var_name is a closed set:
 // LVS_WEBHOOK_SECRET | WEBHOOK_HMAC_SECRET | none.
-const _SIGNING_VAR_NAMES = new Set(['LVS_WEBHOOK_SECRET', 'WEBHOOK_HMAC_SECRET', 'none']);
+const _SIGNING_VAR_NAMES = closedSet(['LVS_WEBHOOK_SECRET', 'WEBHOOK_HMAC_SECRET', 'none'], { fallback: 'none' });
 function incWebhookSigningVar(varName) {
-  const v = _SIGNING_VAR_NAMES.has(varName) ? varName : 'none';
+  const v = _SIGNING_VAR_NAMES.coerce(varName);
   try { webhookSigningVar.labels(nodeLabel(), v).inc(); } catch (_) { /* defensive */ }
 }
 
@@ -915,8 +927,9 @@ const participantReap = new promClient.Counter({
   registers: [register],
 });
 
+const _PARTICIPANT_REAP_OUTCOMES = closedSet(['reaped', 'not_found', 'error'], { fallback: 'error' });
 function observeParticipantReap(outcome) {
-  const out = ['reaped', 'not_found', 'error'].includes(outcome) ? outcome : 'error';
+  const out = _PARTICIPANT_REAP_OUTCOMES.coerce(outcome);
   try { participantReap.labels(nodeLabel(), out).inc(); } catch (_) {}
 }
 
@@ -952,20 +965,22 @@ const producerStatePatchDuration = new promClient.Histogram({
 
 // Outcome labels are a closed set — drop unknown values into 'error' so a
 // stray code path can't blow label cardinality.
-const _PRODUCER_STATE_OUTCOMES = new Set([
-  'changed', 'idempotent', 'denied', 'not_found', 'validation_error', 'error',
-]);
-const _PRODUCER_STATE_KINDS = new Set(['audio', 'video', 'screen']);
+const _PRODUCER_STATE_OUTCOMES = closedSet(
+  ['changed', 'idempotent', 'denied', 'not_found', 'validation_error', 'error'],
+  { fallback: 'error' }
+);
+// 'unknown' included so closedSet accepts it as fallback (matches pre-existing behaviour).
+const _PRODUCER_STATE_KINDS = closedSet(['audio', 'video', 'screen', 'unknown'], { fallback: 'unknown' });
 
 function observeProducerStatePatch({ field, outcome, kind, durationSec }) {
-  const o = _PRODUCER_STATE_OUTCOMES.has(outcome) ? outcome : 'error';
+  const o = _PRODUCER_STATE_OUTCOMES.coerce(outcome);
   const f = typeof field === 'string' && field.length > 0 && field.length < 32 ? field : 'unknown';
   try { producerStatePatches.labels(nodeLabel(), f, o).inc(); } catch (_) {}
   if (typeof durationSec === 'number' && isFinite(durationSec) && durationSec >= 0) {
     try { producerStatePatchDuration.labels(nodeLabel(), o).observe(durationSec); } catch (_) {}
   }
   if (outcome === 'changed' && kind) {
-    const k = _PRODUCER_STATE_KINDS.has(kind) ? kind : 'unknown';
+    const k = _PRODUCER_STATE_KINDS.coerce(kind);
     try { producerStateFanout.labels(nodeLabel(), k).inc(); } catch (_) {}
   }
 }
@@ -983,10 +998,10 @@ const sessionRefreshToken = new promClient.Counter({
   registers: [register],
 });
 
-const _REFRESH_RESULTS = new Set(['minted', 'unknown', 'ended', 'error']);
+const _REFRESH_RESULTS = closedSet(['minted', 'unknown', 'ended', 'error'], { fallback: 'error' });
 
 function observeSessionRefresh(result) {
-  const r = _REFRESH_RESULTS.has(result) ? result : 'error';
+  const r = _REFRESH_RESULTS.coerce(result);
   try { sessionRefreshToken.labels(nodeLabel(), r).inc(); } catch (_) {}
 }
 
@@ -1015,11 +1030,12 @@ function arnHash(arn) {
 // {audio, video, screen}; anything else collapses to 'unknown' so a
 // future code path bug can't blow cardinality. `role` is
 // {publisher, subscriber}.
-const _FIRST_MEDIA_KINDS = new Set(['audio', 'video', 'screen']);
-const _FIRST_MEDIA_ROLES = new Set(['publisher', 'subscriber']);
+// 'unknown' included in both sets so closedSet accepts it as fallback (matches pre-existing behaviour).
+const _FIRST_MEDIA_KINDS = closedSet(['audio', 'video', 'screen', 'unknown'], { fallback: 'unknown' });
+const _FIRST_MEDIA_ROLES = closedSet(['publisher', 'subscriber', 'unknown'], { fallback: 'unknown' });
 function observeFirstMedia({ kind, role, durationSec }) {
-  const k = _FIRST_MEDIA_KINDS.has(kind) ? kind : 'unknown';
-  const r = _FIRST_MEDIA_ROLES.has(role) ? role : 'unknown';
+  const k = _FIRST_MEDIA_KINDS.coerce(kind);
+  const r = _FIRST_MEDIA_ROLES.coerce(role);
   if (typeof durationSec !== 'number' || !isFinite(durationSec) || durationSec < 0) return;
   try {
     sessionFirstMedia.labels(nodeLabel(), k, r).observe(durationSec);
@@ -1159,9 +1175,9 @@ const composeQueueFullTotal = new promClient.Counter({
   registers: [register],
 });
 
-const _COMPOSE_OUTCOMES = new Set(['ok', 'failed', 'skipped', 'degraded']);
+const _COMPOSE_OUTCOMES = closedSet(['ok', 'failed', 'skipped', 'degraded'], { fallback: 'failed' });
 function incComposeTotal(outcome) {
-  const o = _COMPOSE_OUTCOMES.has(outcome) ? outcome : 'failed';
+  const o = _COMPOSE_OUTCOMES.coerce(outcome);
   try { composeTotal.labels(nodeLabel(), o).inc(); } catch (_) {}
 }
 function observeComposeDuration(nInputs, durationSec) {
@@ -1173,9 +1189,9 @@ function observeComposeDuration(nInputs, durationSec) {
     : 'unknown';
   try { composeDuration.labels(nodeLabel(), n).observe(durationSec); } catch (_) {}
 }
-const _COMPOSE_INPUT_RESULTS = new Set(['kept', 'skipped', 'repaired']);
+const _COMPOSE_INPUT_RESULTS = closedSet(['kept', 'skipped', 'repaired'], { fallback: 'skipped' });
 function incComposeInputs(result, n = 1) {
-  const r = _COMPOSE_INPUT_RESULTS.has(result) ? result : 'skipped';
+  const r = _COMPOSE_INPUT_RESULTS.coerce(result);
   try { composeInputsTotal.labels(nodeLabel(), r).inc(n); } catch (_) {}
 }
 function setComposeActive(n) {
@@ -1193,11 +1209,11 @@ function incComposeQueueFull() {
 // at the call-site so we still record the tail latency). Bucket layout
 // is tuned for the 1s–10min user-visible range; >10min should already
 // have paged on the existing RecordingFinalizeSlow surface.
-const _FINALIZE_OUTCOMES = new Set(['ok', 'fail']);
-const _FINALIZE_DESTINATIONS = new Set(['local', 's3', 'gcs', 'azure']);
+const _FINALIZE_OUTCOMES = closedSet(['ok', 'fail'], { fallback: 'fail' });
+const _FINALIZE_DESTINATIONS = closedSet(['local', 's3', 'gcs', 'azure'], { fallback: 'local' });
 function observeRecordingFinalize({ destination, outcome, durationSec }) {
-  const dest = _FINALIZE_DESTINATIONS.has(destination) ? destination : 'local';
-  const out = _FINALIZE_OUTCOMES.has(outcome) ? outcome : 'fail';
+  const dest = _FINALIZE_DESTINATIONS.coerce(destination);
+  const out = _FINALIZE_OUTCOMES.coerce(outcome);
   if (typeof durationSec !== 'number' || !isFinite(durationSec) || durationSec < 0) return;
   try {
     recordingFinalize.labels(nodeLabel(), dest, out).observe(durationSec);
@@ -1238,9 +1254,10 @@ function incStreamEventsTargetedDelivered() {
 
 // Wave 8 Security P0 — query-param token deprecation counter helper.
 // path is a closed set: 'playback' | 'chat_ws'.
-const _AUTH_QUERY_TOKEN_PATHS = new Set(['playback', 'chat_ws']);
+// 'unknown' included so closedSet accepts it as fallback (matches pre-existing behaviour).
+const _AUTH_QUERY_TOKEN_PATHS = closedSet(['playback', 'chat_ws', 'unknown'], { fallback: 'unknown' });
 function incAuthQueryToken(path) {
-  const p = _AUTH_QUERY_TOKEN_PATHS.has(path) ? path : 'unknown';
+  const p = _AUTH_QUERY_TOKEN_PATHS.coerce(path);
   try { authQueryTokenTotal.labels(nodeLabel(), p).inc(); } catch (_) { /* defensive */ }
 }
 
@@ -1284,6 +1301,10 @@ function clearFanoutCounts(arn) {
 // the object is empty) MUST be cleared via `clearConsumersPerPod` so
 // dead arns drop out of /metrics. Callers that drive this from the
 // fan-out snapshot already do that on room drain.
+// Plain Set — not closedSet — because the loop below aggregates ALL unknown
+// kinds into a single 'other' bucket rather than coercing each to a single
+// fallback. closedSet.coerce() collapses many→one, but here we want a running
+// sum across all unknown entries. The metricLabelDropped bump remains inline.
 const _CONSUMERS_PER_POD_KINDS = new Set(['audio', 'video', 'screen']);
 function setConsumersPerPod(arn, counts) {
   if (!arn || !counts || typeof counts !== 'object') return;
