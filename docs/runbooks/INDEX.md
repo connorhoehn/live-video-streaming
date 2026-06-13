@@ -326,3 +326,15 @@ alert fires; gateway surfaces 503 or 500 on WHIP/WHEP calls.
 | Singleton leader election lost | [RUNBOOK-RECORDING-FINALIZE.md](RUNBOOK-RECORDING-FINALIZE.md) |
 | Recording crash recovery (pod-died orphans) | [RUNBOOK-RECORDING-CRASH-RECOVERY.md](RUNBOOK-RECORDING-CRASH-RECOVERY.md), [RUNBOOK-POD-DRAIN.md](RUNBOOK-POD-DRAIN.md) |
 | Cross-pod bandwidth unexpectedly high | [RUNBOOK-MESH-FILTER-FALLBACK.md](RUNBOOK-MESH-FILTER-FALLBACK.md), [RUNBOOK-PIPE-ORPHAN-TARGETS.md](RUNBOOK-PIPE-ORPHAN-TARGETS.md) |
+
+---
+
+## Validation scripts
+
+One-shot operator scripts that exercise a live cluster and exit 0/non-zero.
+Run these after deploys or DTLS/recording fixes to confirm end-to-end behaviour.
+
+| Script | What it validates |
+|---|---|
+| `scripts/validate-recording.sh` | Recording pipeline via direct pod-IP (in-cluster wcli → sfu-0 WHIP → MP4 on disk) |
+| `scripts/validate-cluster-recording.sh` | Recording pipeline via external NLB (wcli → ingress → SFU → MP4 > 10 KB → ffprobe → state=finalized) |
