@@ -24,6 +24,7 @@ the alert(s) or symptom it covers, and when to reach for it.
 | `RecordingFinalizeSlow` | warning | [RUNBOOK-RECORDING-FINALIZE.md](RUNBOOK-RECORDING-FINALIZE.md) |
 | `RecordingUploadFailureRate` | warning | [RUNBOOK-RECORDING-FINALIZE.md](RUNBOOK-RECORDING-FINALIZE.md) |
 | `SingletonLeaderMissing` | critical | [RUNBOOK-RECORDING-FINALIZE.md](RUNBOOK-RECORDING-FINALIZE.md) |
+| `RecordingCrashRateHigh` | warning | [RUNBOOK-RECORDING-CRASH-RECOVERY.md](RUNBOOK-RECORDING-CRASH-RECOVERY.md) |
 | `MediasoupWorkerRestarting` | critical | [RUNBOOK-POD-DRAIN.md](RUNBOOK-POD-DRAIN.md) |
 | _(no alert — symptom-driven)_ | — | [RUNBOOK-CORRELATE-FAILED-JOIN.md](RUNBOOK-CORRELATE-FAILED-JOIN.md) |
 | _(no alert — symptom-driven)_ | — | [RUNBOOK-RECORDING-NOT-PLAYABLE.md](RUNBOOK-RECORDING-NOT-PLAYABLE.md) |
@@ -227,6 +228,28 @@ observed; dcore gossip is suspected to include a zombie pod entry.
 
 ---
 
+### RUNBOOK-RECORDING-CRASH-RECOVERY.md
+
+**Alert:** `RecordingCrashRateHigh`
+
+**Symptom:** More than 1% of active recording sessions are being adopted
+as `state=failed:incomplete` by the sibling-pod sweeper (`recording-sweeper`
+singleton). Indicates pods are dying mid-recording — via OOMKill, node
+eviction, or ffmpeg crashes — faster than the normal error budget allows.
+Only active when `RECORDING_CRASH_RECOVERY_ENABLED=true` (Wave 8.7 feature
+gate; shipped at bb15835).
+
+**When to use it:** `RecordingCrashRateHigh` fires; users report recordings
+showing `failed:incomplete` with `crashRecovery: true`; `recording:active:*`
+keys accumulate in Redis without being DELed; `lvs_recording_orphan_adopted_total`
+is non-zero and rising.
+
+**Related:** [RUNBOOK-RECORDING-FINALIZE.md](RUNBOOK-RECORDING-FINALIZE.md),
+[RUNBOOK-POD-DRAIN.md](RUNBOOK-POD-DRAIN.md),
+[RUNBOOK-RECORDING-NOT-PLAYABLE.md](RUNBOOK-RECORDING-NOT-PLAYABLE.md)
+
+---
+
 ### RUNBOOK-RECORDING-FINALIZE.md
 
 **Alerts:** `RecordingFinalizeSlow`, `RecordingUploadFailureRate`, `SingletonLeaderMissing`
@@ -301,4 +324,5 @@ alert fires; gateway surfaces 503 or 500 on WHIP/WHEP calls.
 | Recording playback 404 | [RUNBOOK-RECORDING-NOT-PLAYABLE.md](RUNBOOK-RECORDING-NOT-PLAYABLE.md), [RUNBOOK-RECORDING-FINALIZE.md](RUNBOOK-RECORDING-FINALIZE.md), [RUNBOOK-POD-DRAIN.md](RUNBOOK-POD-DRAIN.md) |
 | Pod operations / rolling restart | [RUNBOOK-POD-DRAIN.md](RUNBOOK-POD-DRAIN.md), [RUNBOOK-ADMISSION-GATE-SATURATED.md](RUNBOOK-ADMISSION-GATE-SATURATED.md) |
 | Singleton leader election lost | [RUNBOOK-RECORDING-FINALIZE.md](RUNBOOK-RECORDING-FINALIZE.md) |
+| Recording crash recovery (pod-died orphans) | [RUNBOOK-RECORDING-CRASH-RECOVERY.md](RUNBOOK-RECORDING-CRASH-RECOVERY.md), [RUNBOOK-POD-DRAIN.md](RUNBOOK-POD-DRAIN.md) |
 | Cross-pod bandwidth unexpectedly high | [RUNBOOK-MESH-FILTER-FALLBACK.md](RUNBOOK-MESH-FILTER-FALLBACK.md), [RUNBOOK-PIPE-ORPHAN-TARGETS.md](RUNBOOK-PIPE-ORPHAN-TARGETS.md) |
