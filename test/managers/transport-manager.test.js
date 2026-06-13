@@ -45,6 +45,76 @@ const TransportManager = require('../../src/managers/TransportManager');
 
 let _nextId = 1;
 
+function makeFakeProducer(kind = 'video') {
+  const id = `producer-${_nextId++}`;
+  const obsListeners = new Map();
+  const listeners    = new Map();
+  let closed = false;
+  return {
+    id,
+    kind,
+    rtpParameters: { codecs: [{ mimeType: `video/VP8` }] },
+    on(event, fn) {
+      let s = listeners.get(event);
+      if (!s) { s = new Set(); listeners.set(event, s); }
+      s.add(fn);
+    },
+    observer: {
+      on(event, fn) {
+        let s = obsListeners.get(event);
+        if (!s) { s = new Set(); obsListeners.set(event, s); }
+        s.add(fn);
+      },
+      once(event, fn) {
+        let s = obsListeners.get(event);
+        if (!s) { s = new Set(); obsListeners.set(event, s); }
+        s.add(fn);
+      },
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      const handlers = obsListeners.get('close');
+      if (handlers) for (const h of handlers) { try { h(); } catch (_) {} }
+    },
+    get _closed() { return closed; },
+  };
+}
+
+function makeFakeConsumer(kind = 'video') {
+  const id = `consumer-${_nextId++}`;
+  const obsListeners = new Map();
+  const listeners    = new Map();
+  let closed = false;
+  return {
+    id,
+    kind,
+    rtpParameters: {},
+    type: 'simple',
+    producerPaused: false,
+    on(event, fn) {
+      let s = listeners.get(event);
+      if (!s) { s = new Set(); listeners.set(event, s); }
+      s.add(fn);
+    },
+    observer: {
+      once(event, fn) {
+        let s = obsListeners.get(event);
+        if (!s) { s = new Set(); obsListeners.set(event, s); }
+        s.add(fn);
+      },
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      const handlers = obsListeners.get('close');
+      if (handlers) for (const h of handlers) { try { h(); } catch (_) {} }
+    },
+    async resume() {},
+    get _closed() { return closed; },
+  };
+}
+
 function makeFakeTransport(overrides = {}) {
   const id = `transport-${_nextId++}`;
   const listeners    = new Map(); // event → Set<fn>
@@ -94,6 +164,9 @@ function makeFakeTransport(overrides = {}) {
     async setMinOutgoingBitrate() { this.setMinOutgoingBitrateCalls++; },
     async setMaxOutgoingBitrate() { this.setMaxOutgoingBitrateCalls++; },
     async getStats()              { return [{ type: 'candidate-pair' }]; },
+    // Stubs for producer / consumer creation
+    async produce(_opts)  { return makeFakeProducer(); },
+    async consume(_opts)  { return makeFakeConsumer(); },
     ...overrides,
   };
   return t;
@@ -645,6 +718,92 @@ describe('TransportManager', () => {
       const alpha = mgr.getParticipantTransports('p-alpha');
       assert.strictEqual(alpha.length, 2);
       assert.ok(alpha.every(t => t.participantId === 'p-alpha'));
+    });
+  });
+
+  // ── BUG-1 fix: closeTransport single-ownership teardown ───────────────────────
+  // Validates that _unindexTransportByArn is called exactly once per
+  // closeTransport() invocation: via the observer.once('close') handler, NOT
+  // also from closeTransport() itself (the double-apply that BUG-1 flagged).
+
+  describe('closeTransport — single-ownership teardown (BUG-1 fix)', () => {
+    it('_unindexTransportByArn is called exactly once when closeTransport() is invoked', async () => {
+      const mgr = makeManager();
+      const result = await mgr.createProducerTransport({ roomId: 'arn-single-own' });
+
+      let callCount = 0;
+      const orig = mgr._unindexTransportByArn.bind(mgr);
+      mgr._unindexTransportByArn = (...args) => {
+        callCount++;
+        return orig(...args);
+      };
+
+      await mgr.closeTransport(result.id);
+      assert.strictEqual(callCount, 1,
+        '_unindexTransportByArn must be called exactly once — dual-ownership regression guard');
+    });
+
+    it('transport is removed from the map after closeTransport() via observer path', async () => {
+      const mgr = makeManager();
+      const result = await mgr.createProducerTransport({ roomId: 'arn-observer-rm' });
+      assert.strictEqual(mgr.transports.size, 1);
+      await mgr.closeTransport(result.id);
+      // The observer.once('close') handler (not closeTransport itself) owns the delete.
+      assert.strictEqual(mgr.transports.size, 0);
+    });
+
+    it('_transportsByArn is clean after closeTransport() — no stale entry', async () => {
+      const mgr = makeManager();
+      const result = await mgr.createProducerTransport({ roomId: 'arn-stale-guard' });
+      await mgr.closeTransport(result.id);
+      assert.strictEqual(mgr._transportsByArn.has('arn-stale-guard'), false,
+        'secondary index must not hold a stale entry after close');
+    });
+  });
+
+  // ── BUG-2 fix: getProducerCount / getConsumerCount correct level ──────────────
+  // createProducer() stores producers on transportInfo.transport.appData.producers
+  // (the inner mediasoup transport), not on the wrapper transportInfo.appData.
+  // Before the fix both helpers always returned 0.
+
+  describe('getProducerCount / getConsumerCount (BUG-2 fix)', () => {
+    it('getProducerCount returns 1 after createProducer()', async () => {
+      const mgr = makeManager();
+      const pt = await mgr.createProducerTransport({ roomId: 'arn-pcount' });
+      assert.strictEqual(mgr.getProducerCount(), 0);
+      await mgr.createProducer(pt.id, { kind: 'video', rtpParameters: {} });
+      assert.strictEqual(mgr.getProducerCount(), 1,
+        'getProducerCount must be 1 after one producer — BUG-2 regression guard');
+    });
+
+    it('getConsumerCount returns 1 after createConsumer()', async () => {
+      const mgr = makeManager();
+      const ct = await mgr.createConsumerTransport({ roomId: 'arn-ccount' });
+      assert.strictEqual(mgr.getConsumerCount(), 0);
+      await mgr.createConsumer(ct.id, { producerId: 'p-fake', rtpCapabilities: {} });
+      assert.strictEqual(mgr.getConsumerCount(), 1,
+        'getConsumerCount must be 1 after one consumer — BUG-2 regression guard');
+    });
+
+    it('getProducerCount decrements when transport closes', async () => {
+      const mgr = makeManager();
+      const pt = await mgr.createProducerTransport({ roomId: 'arn-pdec' });
+      await mgr.createProducer(pt.id, { kind: 'audio', rtpParameters: {} });
+      assert.strictEqual(mgr.getProducerCount(), 1);
+      // Close the transport — observer.once('close') removes it from the map.
+      await mgr.closeTransport(pt.id);
+      assert.strictEqual(mgr.getProducerCount(), 0,
+        'getProducerCount must return 0 after the owning transport is closed');
+    });
+
+    it('getConsumerCount decrements when transport closes', async () => {
+      const mgr = makeManager();
+      const ct = await mgr.createConsumerTransport({ roomId: 'arn-cdec' });
+      await mgr.createConsumer(ct.id, { producerId: 'p-fake', rtpCapabilities: {} });
+      assert.strictEqual(mgr.getConsumerCount(), 1);
+      await mgr.closeTransport(ct.id);
+      assert.strictEqual(mgr.getConsumerCount(), 0,
+        'getConsumerCount must return 0 after the owning transport is closed');
     });
   });
 

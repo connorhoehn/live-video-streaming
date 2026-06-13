@@ -857,12 +857,19 @@ class TransportManager extends EventEmitter {
     }
 
     try {
-      transportInfo.transport.close();
-
+      // BUG-1 fix: the observer.once('close') handler wired in
+      // createProducerTransport / createConsumerTransport is the single
+      // source of truth for Map.delete + _unindexTransportByArn. Calling
+      // transport.close() here triggers that observer synchronously (our
+      // fake) or asynchronously (real mediasoup), which removes the entry.
+      // We must NOT also call transports.delete / _unindexTransportByArn
+      // here — that was the dual-ownership that caused any future teardown
+      // state to be applied twice. Pipe transports have no observer handler
+      // wired, so we still handle them inline.
       if (webrtcTransport) {
-        this.transports.delete(transportId);
-        this._unindexTransportByArn(transportInfo.roomId, transportId);
+        transportInfo.transport.close(); // observer.once('close') does the rest
       } else {
+        transportInfo.transport.close();
         this.pipeTransports.delete(transportId);
       }
 
@@ -1110,19 +1117,26 @@ class TransportManager extends EventEmitter {
 
   getProducerCount() {
     let count = 0;
-    for (const transport of this.transports.values()) {
-      if (transport.appData && transport.appData.producers) {
-        count += transport.appData.producers.size;
+    // BUG-2 fix: the Map values are transportInfo wrappers
+    // ({ transport, type, … }), not mediasoup transports. Producer/consumer
+    // tracking lives on transportInfo.transport.appData (the inner mediasoup
+    // object), not on the wrapper. Previously this walked transportInfo.appData
+    // which is always undefined → always returned 0.
+    for (const transportInfo of this.transports.values()) {
+      if (transportInfo.transport && transportInfo.transport.appData && transportInfo.transport.appData.producers) {
+        count += transportInfo.transport.appData.producers.size;
       }
     }
     return count;
   }
-  
+
   getConsumerCount() {
     let count = 0;
-    for (const transport of this.transports.values()) {
-      if (transport.appData && transport.appData.consumers) {
-        count += transport.appData.consumers.size;
+    // BUG-2 fix: same wrong-level access as getProducerCount — fixed to
+    // walk transportInfo.transport.appData.consumers.
+    for (const transportInfo of this.transports.values()) {
+      if (transportInfo.transport && transportInfo.transport.appData && transportInfo.transport.appData.consumers) {
+        count += transportInfo.transport.appData.consumers.size;
       }
     }
     return count;
