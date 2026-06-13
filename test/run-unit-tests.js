@@ -234,6 +234,9 @@ const UNIT_TESTS = [
   'recording-session-registry.test.js',
   'recording-sweeper.test.js',
   'recording-manager-crash-recovery.test.js',
+  // DTLS role-mapping regression contract (bug f161753, 2026-06-13).
+  // Fails if dtlsRoleFromOffer is re-inverted (setup:actpass→'server' collision path).
+  'integration/whip-dtls-role-contract.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
