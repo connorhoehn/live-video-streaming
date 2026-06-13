@@ -56,6 +56,11 @@ function readTransport() {
   return 'dual';
 }
 
+// TTL for the sweeper backstop: 1 hour of inactivity → evict.
+const ARN_SEQ_TTL_MS = 3_600_000;
+// Sweeper tick cadence.
+const ARN_SEQ_SWEEP_INTERVAL_MS = 60_000;
+
 class StreamEventsHub {
   constructor() {
     // arn -> Set<socket>
@@ -74,6 +79,9 @@ class StreamEventsHub {
     // recycled but seq values are bounded by N events/arn over uptime.
     // Used by stage WS replay buffer + lvs-client gap detection.
     this._arnSeq = new Map();
+    // arn -> last Date.now() at which _arnSeq was written. Used by the
+    // sweeper backstop to evict entries idle for >1 hour.
+    this._arnLastTouched = new Map();
 
     // Wave 6 Stream D wiring. Both nullable — when either is missing the
     // emit() path silently falls back to the legacy pubsub broadcast.
@@ -90,6 +98,17 @@ class StreamEventsHub {
     // Both transports stamp the same eventId on the wire, so the second
     // copy can be dropped without inspecting payload contents.
     this._dedupByArn = new Map();
+
+    // Sweeper backstop: evict _arnSeq/_arnLastTouched/_dedupByArn entries
+    // idle for more than ARN_SEQ_TTL_MS. .unref() so this timer doesn't
+    // prevent clean process exit.
+    this._arnSeqSweepTimer = setInterval(
+      () => this._sweepArnSeq(),
+      ARN_SEQ_SWEEP_INTERVAL_MS
+    );
+    if (typeof this._arnSeqSweepTimer.unref === 'function') {
+      this._arnSeqSweepTimer.unref();
+    }
   }
 
   // Stamp a sequential eventId on a fanout payload. nodeId-prefixed so a
@@ -100,7 +119,64 @@ class StreamEventsHub {
     const prev = this._arnSeq.get(arn) || 0;
     const next = prev + 1;
     this._arnSeq.set(arn, next);
+    this._arnLastTouched.set(arn, Date.now());
     return this._nodeId ? `${this._nodeId}:${next}` : String(next);
+  }
+
+  /**
+   * Wire a RoomManager so that when a room closes (last participant left)
+   * the corresponding arn entry is evicted from _arnSeq / _arnLastTouched /
+   * _dedupByArn immediately rather than waiting for the sweeper. The roomId
+   * emitted by RoomManager is the channel ARN — see channels/index.js where
+   * rooms are created with `roomId: arn`.
+   *
+   * Idempotent: a second call with a different instance replaces the
+   * listener on the old one and attaches to the new one.
+   *
+   * @param {import('events').EventEmitter|null} rm  RoomManager instance
+   */
+  setRoomManager(rm) {
+    // Detach from the previous RoomManager if any.
+    if (this._roomManager && this._onRoomClosed) {
+      this._roomManager.removeListener('roomClosed', this._onRoomClosed);
+    }
+    this._roomManager = rm || null;
+    if (!this._roomManager) {
+      this._onRoomClosed = null;
+      return;
+    }
+    this._onRoomClosed = ({ roomId: arn }) => {
+      this._evictArn(arn);
+    };
+    this._roomManager.on('roomClosed', this._onRoomClosed);
+  }
+
+  /**
+   * Evict all per-arn state for `arn`. Called on room-close and by the
+   * sweeper for idle entries.
+   * @param {string} arn
+   */
+  _evictArn(arn) {
+    this._arnSeq.delete(arn);
+    this._arnLastTouched.delete(arn);
+    this._dedupByArn.delete(arn);
+  }
+
+  /**
+   * Sweeper backstop. Runs every ARN_SEQ_SWEEP_INTERVAL_MS (60 s).
+   * Deletes entries whose lastTouchedAt is older than ARN_SEQ_TTL_MS
+   * (1 hour). Entries that have never been touched (seeded only via a
+   * cluster-receive path without a local emit) carry no lastTouched entry
+   * and are left alone — they'll be cleaned up if/when their arn is
+   * room-closed or a local emit updates the timestamp.
+   */
+  _sweepArnSeq() {
+    const cutoff = Date.now() - ARN_SEQ_TTL_MS;
+    for (const [arn, ts] of this._arnLastTouched) {
+      if (ts < cutoff) {
+        this._evictArn(arn);
+      }
+    }
   }
 
   /**

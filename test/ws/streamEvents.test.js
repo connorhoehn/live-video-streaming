@@ -8,10 +8,12 @@
  *   4. emit(arn, eventType, payload): delivers events to subscribed sockets
  *   5. subscriberCount(arn): returns count of subscribers
  *   6. Edge cases: null/undefined params, emit to empty channel, socket.emit() throws
+ *   7. _arnSeq eviction: room-close event-driven + sweeper backstop (Wave 8 Stream 8.3)
  */
 
-const { describe, it } = require('node:test');
+const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('assert');
+const EventEmitter = require('events');
 const StreamEventsHub = require('../../src/ws/streamEvents');
 
 // ── Test helpers ─────────────────────────────────────────────────────────────
@@ -396,6 +398,151 @@ describe('src/ws/streamEvents.js', () => {
 
       hub.unsubscribe('arn:channel:test', sock1);
       assert.strictEqual(hub.subscriberCount('arn:channel:test'), 1);
+    });
+  });
+
+  // ── Wave 8 Stream 8.3 — _arnSeq eviction ─────────────────────────────────
+
+  describe('_arnSeq eviction (Wave 8 Stream 8.3)', () => {
+    let hub;
+
+    beforeEach(() => {
+      hub = new StreamEventsHub();
+      // Stop the background sweeper so it doesn't interfere with manual tests.
+      clearInterval(hub._arnSeqSweepTimer);
+    });
+
+    afterEach(() => {
+      // Ensure the timer is cleaned up even if a test recreates it.
+      if (hub._arnSeqSweepTimer) clearInterval(hub._arnSeqSweepTimer);
+    });
+
+    it('event-driven eviction: roomClosed removes _arnSeq entry', () => {
+      const rm = new EventEmitter();
+      hub.setRoomManager(rm);
+
+      // Seed a seq entry by emitting an event.
+      hub.emit('arn:channel:evict-me', 'producer.added', {});
+      assert.ok(hub._arnSeq.has('arn:channel:evict-me'), '_arnSeq should exist before close');
+
+      // Simulate room close (roomId === arn in production).
+      rm.emit('roomClosed', { roomId: 'arn:channel:evict-me' });
+
+      assert.strictEqual(hub._arnSeq.has('arn:channel:evict-me'), false,
+        '_arnSeq entry should be deleted on roomClosed');
+    });
+
+    it('event-driven eviction: roomClosed removes _arnLastTouched and _dedupByArn entries', () => {
+      const rm = new EventEmitter();
+      hub.setRoomManager(rm);
+
+      hub.emit('arn:channel:evict2', 'producer.added', {});
+      // Seed dedup entry by exercising _dedupSeen directly.
+      hub._dedupSeen('arn:channel:evict2', 'evt-1');
+      assert.ok(hub._arnLastTouched.has('arn:channel:evict2'));
+      assert.ok(hub._dedupByArn.has('arn:channel:evict2'));
+
+      rm.emit('roomClosed', { roomId: 'arn:channel:evict2' });
+
+      assert.strictEqual(hub._arnLastTouched.has('arn:channel:evict2'), false,
+        '_arnLastTouched entry should be deleted on roomClosed');
+      assert.strictEqual(hub._dedupByArn.has('arn:channel:evict2'), false,
+        '_dedupByArn entry should be deleted on roomClosed');
+    });
+
+    it('setRoomManager(null) detaches listener — subsequent roomClosed events are no-ops', () => {
+      const rm = new EventEmitter();
+      hub.setRoomManager(rm);
+      hub.emit('arn:channel:detach', 'producer.added', {});
+
+      // Detach.
+      hub.setRoomManager(null);
+
+      // roomClosed should not evict because the listener was removed.
+      rm.emit('roomClosed', { roomId: 'arn:channel:detach' });
+      assert.ok(hub._arnSeq.has('arn:channel:detach'),
+        '_arnSeq should NOT be deleted after setRoomManager(null)');
+    });
+
+    it('sweeper: deletes stale entries and leaves fresh ones intact', () => {
+      const NOW = Date.now();
+      const STALE_TTL = 3_600_000; // 1 hour
+
+      // Seed 3 arns: one fresh, two stale.
+      hub._arnSeq.set('arn:fresh', 5);
+      hub._arnLastTouched.set('arn:fresh', NOW);
+
+      hub._arnSeq.set('arn:stale-1', 10);
+      hub._arnLastTouched.set('arn:stale-1', NOW - STALE_TTL - 1);
+
+      hub._arnSeq.set('arn:stale-2', 20);
+      hub._arnLastTouched.set('arn:stale-2', NOW - STALE_TTL - 60_000);
+
+      hub._sweepArnSeq();
+
+      assert.ok(hub._arnSeq.has('arn:fresh'), 'fresh entry should survive sweep');
+      assert.strictEqual(hub._arnSeq.has('arn:stale-1'), false, 'stale-1 should be evicted');
+      assert.strictEqual(hub._arnSeq.has('arn:stale-2'), false, 'stale-2 should be evicted');
+    });
+
+    it('sweeper: _dedupByArn entries for stale arns are also evicted', () => {
+      const NOW = Date.now();
+      const STALE_TTL = 3_600_000;
+
+      hub._arnSeq.set('arn:stale-dedup', 1);
+      hub._arnLastTouched.set('arn:stale-dedup', NOW - STALE_TTL - 1);
+      hub._dedupByArn.set('arn:stale-dedup', { ids: new Set(['e1']), order: ['e1'] });
+
+      hub._sweepArnSeq();
+
+      assert.strictEqual(hub._dedupByArn.has('arn:stale-dedup'), false,
+        '_dedupByArn for stale arn should be evicted by sweeper');
+    });
+
+    it('_arnSeq.size stays bounded under churn (1000 arns x 2 ops each)', () => {
+      // Emit on 1000 distinct arns. Every emit updates lastTouched.
+      // Then close all rooms. _arnSeq should be empty.
+      const rm = new EventEmitter();
+      hub.setRoomManager(rm);
+
+      const ARNS = Array.from({ length: 1000 }, (_, i) => `arn:channel:churn-${i}`);
+      for (const arn of ARNS) {
+        hub.emit(arn, 'producer.added', {});
+        hub.emit(arn, 'producer.removed', {});
+      }
+
+      // All arns were active — size == 1000 before eviction.
+      assert.strictEqual(hub._arnSeq.size, 1000, '_arnSeq should have 1000 entries before close');
+
+      // Simulate all rooms closing.
+      for (const arn of ARNS) {
+        rm.emit('roomClosed', { roomId: arn });
+      }
+
+      assert.strictEqual(hub._arnSeq.size, 0,
+        '_arnSeq should be empty after all rooms close');
+    });
+
+    it('_nextEventId updates _arnLastTouched on every call', () => {
+      const before = Date.now();
+      hub._nextEventId('arn:channel:ts-check');
+      const after = Date.now();
+
+      const ts = hub._arnLastTouched.get('arn:channel:ts-check');
+      assert.ok(ts >= before && ts <= after,
+        '_arnLastTouched should be set to approximately Date.now()');
+    });
+
+    it('sweeper does not touch entries with no lastTouched record', () => {
+      // An arn in _arnSeq but NOT in _arnLastTouched (e.g. seeded by a
+      // cluster-receive path) should survive the sweep.
+      hub._arnSeq.set('arn:no-touch', 99);
+      // Deliberately do NOT set _arnLastTouched for this arn.
+
+      hub._sweepArnSeq();
+
+      assert.ok(hub._arnSeq.has('arn:no-touch'),
+        'entries without lastTouched should be left alone by the sweeper');
     });
   });
 });
