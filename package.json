@@ -24,7 +24,7 @@
     "@aws-sdk/lib-storage": "^3.1064.0",
     "@connorhoehn/event-catalog": "github:connorhoehnslalom/event-catalog#f59f78df4b5d93e638f5145998e2225a946ffa09",
     "cors": "^2.8.5",
-    "distributed-core": "github:connorhoehn/distributed-core#bcee68a9",
+    "distributed-core": "github:connorhoehn/distributed-core#93fb8383",
     "eventemitter3": "^5.0.0",
     "express": "^4.18.2",
     "jose": "^6.2.3",
