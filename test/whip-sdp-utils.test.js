@@ -115,7 +115,7 @@ async function runTest(name, fn) {
 async function testParseOfferVP8() {
   const result = parseOffer(MINIMAL_VP8_OFFER);
   assert.ok(result.dtlsParameters, 'has dtlsParameters');
-  assert.strictEqual(result.dtlsParameters.role, 'server', 'setup=actpass → server');
+  assert.strictEqual(result.dtlsParameters.role, 'client', 'setup=actpass → role: client (remote=client, mediasoup passive)');
   assert.strictEqual(result.dtlsParameters.fingerprints[0].algorithm, 'sha-256');
   assert.strictEqual(result.mediaPlans.length, 1, 'one media plan');
   const plan = result.mediaPlans[0];
@@ -145,7 +145,7 @@ async function testParseOfferOpus() {
 
 async function testParseOfferH264() {
   const result = parseOffer(H264_OFFER);
-  assert.strictEqual(result.dtlsParameters.role, 'server', 'setup=active → server');
+  assert.strictEqual(result.dtlsParameters.role, 'client', 'setup=active → role: client (remote=client, mediasoup server)');
   const plan = result.mediaPlans[0];
   assert.strictEqual(plan.rtpParameters.codecs[0].mimeType, 'video/H264');
   const params = plan.rtpParameters.codecs[0].parameters;
@@ -252,9 +252,29 @@ a=ssrc:20000 cname:multi
 }
 
 async function testParseOfferDtlsSetupPassive() {
+  // `dtlsParameters.role` is the REMOTE peer's role passed to mediasoup
+  // `transport.connect()`. Remote setup:passive means remote IS the server
+  // (waiting). So the role value is 'server' — and mediasoup will act as
+  // client (DTLS-active, sending ClientHello).
   const offerPassive = MINIMAL_VP8_OFFER.replace('a=setup:actpass', 'a=setup:passive');
   const result = parseOffer(offerPassive);
-  assert.strictEqual(result.dtlsParameters.role, 'client', 'setup=passive → client');
+  assert.strictEqual(result.dtlsParameters.role, 'server', 'setup=passive → remote is server');
+}
+
+async function testParseOfferDtlsSetupActive() {
+  // Remote setup:active means remote IS the client (will send ClientHello).
+  // role value 'client' — mediasoup will act as server (DTLS-passive, waiting).
+  const offerActive = MINIMAL_VP8_OFFER.replace('a=setup:actpass', 'a=setup:active');
+  const result = parseOffer(offerActive);
+  assert.strictEqual(result.dtlsParameters.role, 'client', 'setup=active → remote is client');
+}
+
+async function testParseOfferDtlsSetupActpass() {
+  // setup:actpass: remote can be either role. We pick role='client' so
+  // mediasoup acts as server (DTLS-passive). This is the WebRTC convention
+  // for a server answering a browser/Pion publisher.
+  const result = parseOffer(MINIMAL_VP8_OFFER);
+  assert.strictEqual(result.dtlsParameters.role, 'client', 'setup=actpass → remote is client (mediasoup passive)');
 }
 
 async function testParseOfferHeaderExtensionFiltering() {
@@ -689,7 +709,9 @@ async function testFmtpRoundTrip() {
     ['parseOffer throws on no usable codec', testParseOfferNoUsableCodec],
     ['parseOffer handles offer without RTX', testParseOfferNoRtx],
     ['parseOffer handles multiple media sections', testParseOfferMultipleMedia],
-    ['parseOffer negotiates DTLS setup=passive → client', testParseOfferDtlsSetupPassive],
+    ['parseOffer negotiates DTLS setup=passive → role: server', testParseOfferDtlsSetupPassive],
+    ['parseOffer negotiates DTLS setup=active → role: client', testParseOfferDtlsSetupActive],
+    ['parseOffer negotiates DTLS setup=actpass → role: client', testParseOfferDtlsSetupActpass],
     ['parseOffer filters unsupported header extensions', testParseOfferHeaderExtensionFiltering],
     ['parseOffer extracts rtcp-fb attributes', testParseOfferRtcpFeedback],
 

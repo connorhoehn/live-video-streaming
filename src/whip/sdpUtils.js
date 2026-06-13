@@ -49,14 +49,25 @@ function pickIce(media) {
   };
 }
 
-// Map SDP a=setup to mediasoup DTLS role.
-//   offer: active   → we wait → mediasoup 'server'
-//   offer: passive  → we initiate → mediasoup 'client'
-//   offer: actpass  → either; we pick 'server' (let peer initiate)
+// Map SDP a=setup to the value passed as mediasoup `transport.connect({dtlsParameters: {role}})`.
+//
+// IMPORTANT: when passed to `transport.connect()`, `dtlsParameters.role` is the
+// REMOTE peer's role (mediasoup picks the opposite for itself). Previous code
+// here inverted this — passing role='server' for setup:actpass made mediasoup
+// believe the remote wanted to be SERVER, so mediasoup acted as CLIENT and
+// sent the first ClientHello. With both Pion and mediasoup sending ClientHello,
+// the handshake collided and OpenSSL emitted a Fatal UnexpectedMessage Alert
+// ~218ms after ICE connected, killing every 1-peer cluster smoke.
+//
+// Diagnosis: .agent/DTLS-FAILURE-DIAGNOSIS-2026-06-13.md (pcap evidence).
+//
+//   offer: active   → remote (Pion) will send ClientHello first → role='client', mediasoup is server (passive, waits)
+//   offer: passive  → remote (Pion) waits                       → role='server', mediasoup is client (active, sends ClientHello)
+//   offer: actpass  → flexible; pick remote=client so mediasoup is server (matches WebRTC convention)
 function dtlsRoleFromOffer(setup) {
-  if (setup === 'active') return 'server';
-  if (setup === 'passive') return 'client';
-  return 'server';
+  if (setup === 'active') return 'client';
+  if (setup === 'passive') return 'server';
+  return 'client';
 }
 
 // Extract DTLS parameters from offer for transport.connect()
