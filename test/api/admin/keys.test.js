@@ -1,16 +1,19 @@
 'use strict';
 /**
- * Unit tests for src/api/admin/keys.js — the admin-gated RS256 keypair
+ * Unit tests for src/api/admin/keys.js — the opsAuth-gated RS256 keypair
  * rotation endpoint operators hit instead of dropping a private-*.pem
  * into /etc/jwt-keys.
  *
  *   POST /api/admin/keys/rotate
  *
- * Validates: adminAuth wiring (missing/wrong bearer, server misconfig
+ * Validates: opsAuth wiring (missing/wrong bearer, server misconfig
  * posture), happy-path response shape, KEY_GRACE_PERIOD env coercion
  * (default 3600, custom positive integer, NaN-fallback, 0-fallback),
  * rotateKey() throw → 500 with error body, deprecatedKid=null pass-
  * through, and the kids array reflecting allPublicKeys() output order.
+ *
+ * Key rotation is a write mutation gated by OPS_TOKEN (Wave 7 two-tier auth).
+ * When OPS_TOKEN is unset, opsAuth falls back to ADMIN_TOKEN (backward-compat).
  *
  * Mocks src/auth/keys so the endpoint's destructured (rotateKey,
  * allPublicKeys) bindings are replaced per-test via require.cache
@@ -23,6 +26,7 @@ const http = require('http');
 
 const KEYS_MODULE_PATH = require.resolve('../../../src/auth/keys');
 const ADMIN_KEYS_MODULE_PATH = require.resolve('../../../src/api/admin/keys');
+const OPS_AUTH_MODULE_PATH = require.resolve('../../../src/auth/opsAuth');
 
 // ── Module mocking ────────────────────────────────────────────────────────────
 
@@ -35,12 +39,15 @@ function loadAdminKeysWith({ rotateKey, allPublicKeys }) {
     paths: [],
     exports: { rotateKey, allPublicKeys },
   };
+  // Re-require opsAuth so it picks up the current env vars.
+  delete require.cache[OPS_AUTH_MODULE_PATH];
   delete require.cache[ADMIN_KEYS_MODULE_PATH];
   return require('../../../src/api/admin/keys');
 }
 
 function restoreModuleCache() {
   delete require.cache[KEYS_MODULE_PATH];
+  delete require.cache[OPS_AUTH_MODULE_PATH];
   delete require.cache[ADMIN_KEYS_MODULE_PATH];
 }
 
@@ -119,7 +126,7 @@ async function main() {
       const factory = loadAdminKeysWith(happyStubs());
       const res = await req(makeApp(factory), { method: 'POST', path: '/api/admin/keys/rotate', body: {} });
       assert.strictEqual(res.status, 401);
-      assert.match(res.body.error, /admin token required/);
+      assert.match(res.body.error, /ops token required/);
       restoreModuleCache();
     });
 
@@ -132,14 +139,15 @@ async function main() {
       restoreModuleCache();
     });
 
-    await t('ADMIN_TOKEN unset → 500 server-misconfigured (strict posture)', async () => {
+    await t('both OPS_TOKEN and ADMIN_TOKEN unset → 500 server-misconfigured (strict posture)', async () => {
       delete process.env.ADMIN_TOKEN;
+      delete process.env.OPS_TOKEN;
       const factory = loadAdminKeysWith(happyStubs());
       const res = await req(makeApp(factory), {
         method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
       });
       assert.strictEqual(res.status, 500);
-      assert.match(res.body.error, /ADMIN_TOKEN unset/);
+      assert.match(res.body.error, /OPS_TOKEN|misconfigured/);
       process.env.ADMIN_TOKEN = TOKEN;
       restoreModuleCache();
     });

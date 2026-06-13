@@ -56,13 +56,14 @@ describe('admin disconnect-session', () => {
     else process.env.ADMIN_TOKEN = originalAdminToken;
   });
 
-  it('500 when ADMIN_TOKEN env unset', async () => {
+  it('500 when both OPS_TOKEN and ADMIN_TOKEN are unset (misconfigured)', async () => {
     delete process.env.ADMIN_TOKEN;
+    delete process.env.OPS_TOKEN;
     const req = makeReq({ arn: ARN, transportId: 't1' }, {});
     const res = makeRes();
     await disconnectSession(makeDeps())(req, res);
     assert.strictEqual(res._status, 500);
-    assert.match(res._body.error, /ADMIN_TOKEN unset/);
+    assert.match(res._body.error, /OPS_TOKEN|misconfigured/);
   });
 
   it('401 on bad bearer', async () => {

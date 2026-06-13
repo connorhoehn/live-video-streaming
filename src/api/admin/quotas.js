@@ -1,11 +1,13 @@
 // Admin API for per-tenant quota overrides (Block 23).
 //
-// All endpoints require the admin Bearer token (mirrors src/api/admin/cleanup.js):
+//   GET    /api/admin/quotas               - ADMIN_TOKEN (read-only list)
+//   GET    /api/admin/quotas/:accountId    - ADMIN_TOKEN (read-only single)
+//   PUT    /api/admin/quotas/:accountId    - OPS_TOKEN   (write: set override)
+//   POST   /api/admin/quotas/:accountId/reset - OPS_TOKEN (write: flush quota counters)
+//   DELETE /api/admin/quotas/:accountId    - OPS_TOKEN   (write: remove override)
 //
-//   GET    /api/admin/quotas               - list all configured accounts + overrides
-//   GET    /api/admin/quotas/:accountId    - single account override (or null)
-//   PUT    /api/admin/quotas/:accountId    - body { maxConcurrentStreams?, maxViewersPerChannel? }
-//   DELETE /api/admin/quotas/:accountId    - remove override (falls back to env default)
+// OPS_TOKEN falls back to ADMIN_TOKEN when OPS_TOKEN is unset (backward-compat).
+// See src/auth/opsAuth.js for the two-tier token scheme.
 //
 // When no AccountLimitsService is wired into `deps.accountLimits`, every
 // endpoint returns 503. This keeps the surface predictable in single-tenant
@@ -14,6 +16,7 @@
 'use strict';
 
 const adminAuth = require('../../auth/adminAuth');
+const opsAuth = require('../../auth/opsAuth');
 const log = require('../../log').child({ subsystem: 'admin-quotas' });
 
 function ensureService(deps, res) {
@@ -35,10 +38,9 @@ function sanitizeBody(body) {
 module.exports = (deps) => {
   const express = require('express');
   const r = express.Router();
-  r.use(adminAuth);
 
-  // GET /api/admin/quotas - list all account overrides
-  r.get('/', async (_req, res) => {
+  // GET /api/admin/quotas - list all account overrides (read-only → ADMIN_TOKEN)
+  r.get('/', adminAuth, async (_req, res) => {
     const svc = ensureService(deps, res);
     if (!svc) return;
     try {
@@ -54,8 +56,8 @@ module.exports = (deps) => {
     }
   });
 
-  // GET /api/admin/quotas/:accountId
-  r.get('/:accountId', async (req, res) => {
+  // GET /api/admin/quotas/:accountId (read-only → ADMIN_TOKEN)
+  r.get('/:accountId', adminAuth, async (req, res) => {
     const svc = ensureService(deps, res);
     if (!svc) return;
     try {
@@ -70,8 +72,8 @@ module.exports = (deps) => {
     }
   });
 
-  // PUT /api/admin/quotas/:accountId
-  r.put('/:accountId', async (req, res) => {
+  // PUT /api/admin/quotas/:accountId (write → OPS_TOKEN)
+  r.put('/:accountId', opsAuth, async (req, res) => {
     const svc = ensureService(deps, res);
     if (!svc) return;
     const accountId = req.params.accountId;
@@ -99,7 +101,8 @@ module.exports = (deps) => {
   // failed and the account is stuck at MAX_CONCURRENT_STREAMS / 429s. SCAN
   // is non-blocking — DEL is per-batch so a large key set doesn't stall
   // Redis. Returns { resetCount } for visibility.
-  r.post('/:accountId/reset', async (req, res) => {
+  // POST /api/admin/quotas/:accountId/reset (write: flush counters → OPS_TOKEN)
+  r.post('/:accountId/reset', opsAuth, async (req, res) => {
     const accountId = req.params.accountId;
     const redisMesh = deps && deps.redisMesh;
     if (!redisMesh || !redisMesh.connected || !redisMesh.client) {
@@ -161,8 +164,8 @@ module.exports = (deps) => {
     }
   });
 
-  // DELETE /api/admin/quotas/:accountId
-  r.delete('/:accountId', async (req, res) => {
+  // DELETE /api/admin/quotas/:accountId (write → OPS_TOKEN)
+  r.delete('/:accountId', opsAuth, async (req, res) => {
     const svc = ensureService(deps, res);
     if (!svc) return;
     try {

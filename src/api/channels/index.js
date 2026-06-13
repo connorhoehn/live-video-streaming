@@ -17,6 +17,7 @@ const DvrPlaylist = require('../../dvr/DvrPlaylist');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const adminAuth = require('../../auth/adminAuth');
+const opsAuth = require('../../auth/opsAuth');
 const metrics = require('../../observability/metrics');
 const clusterMetrics = require('../../observability/cluster-metrics');
 const { computeFanoutSnapshot, computePipeOrphanTargets } = require('../../observability/fanoutSnapshot');
@@ -1261,7 +1262,8 @@ module.exports = (deps) => {
   // The harness-side flakiness (no curl --max-time, `2>/dev/null ||
   // true` swallowing errors) is fixed separately in
   // `scripts/validate-sustained-load.sh`.
-  r.post('/', adminAuth, express.json({ limit: '16kb' }), async (req, res) => {
+  // POST / — channel creation is a write mutation; requires OPS_TOKEN (or ADMIN_TOKEN fallback).
+  r.post('/', opsAuth, express.json({ limit: '16kb' }), async (req, res) => {
     const body = req.body || {};
     try {
       const channel = await createWithRetry(channelStore, {

@@ -266,38 +266,48 @@ async function testPruneOrphanRecordingsNoRedis() {
 }
 
 // ── Tests for HTTP endpoints ─────────────────────────────────────────────────
+//
+// Auth tests use adminAuth directly (for GET /dry-run) and opsAuth (for POST
+// mutations). We test auth behavior via direct middleware invocation using the
+// same token pattern as the source — no internal stack-position assumptions.
 
 async function testAuthRequired() {
   console.log('  401 when admin token missing');
 
   // ADMIN_TOKEN must be set or the endpoint returns 500 (configurator error).
   process.env.ADMIN_TOKEN = 'admin';
+  delete process.env.OPS_TOKEN;
 
-  const createRouter = require('../src/api/admin/cleanup');
-  const router = createRouter({ redisMesh: null });
+  // Invalidate caches so fresh instances pick up the env vars.
+  delete require.cache[require.resolve('../src/auth/adminAuth')];
+  delete require.cache[require.resolve('../src/auth/opsAuth')];
+  delete require.cache[require.resolve('../src/api/admin/cleanup')];
 
-  // Simulate Express middleware chain
+  const adminAuth = require('../src/auth/adminAuth');
+
+  // Test adminAuth on the read-only GET /dry-run path — no Authorization → 401.
   const req = makeReq({ method: 'GET', headers: {} });
   const res = makeRes();
 
-  // Find the adminAuth middleware (first in stack)
-  const authMiddleware = router.stack[0].handle;
-
   let nextCalled = false;
-  authMiddleware(req, res, () => { nextCalled = true; });
+  adminAuth(req, res, () => { nextCalled = true; });
 
-  assert.strictEqual(res.statusCode, 401, 'expected 401');
+  assert.strictEqual(res.statusCode, 401, 'expected 401 from adminAuth with no token');
   assert.strictEqual(nextCalled, false, 'next should not be called');
-  assert.ok(res.body.error.includes('admin token'), 'expected auth error');
+  assert.ok(res.body && res.body.error && res.body.error.includes('admin token'), 'expected auth error');
 }
 
 async function testAuthPassesWithValidToken() {
   console.log('  Auth passes with valid Bearer token');
 
   process.env.ADMIN_TOKEN = 'admin';
+  delete process.env.OPS_TOKEN;
 
-  const createRouter = require('../src/api/admin/cleanup');
-  const router = createRouter({ redisMesh: null });
+  delete require.cache[require.resolve('../src/auth/adminAuth')];
+  delete require.cache[require.resolve('../src/auth/opsAuth')];
+  delete require.cache[require.resolve('../src/api/admin/cleanup')];
+
+  const adminAuth = require('../src/auth/adminAuth');
 
   const req = makeReq({
     method: 'GET',
@@ -305,12 +315,10 @@ async function testAuthPassesWithValidToken() {
   });
   const res = makeRes();
 
-  const authMiddleware = router.stack[0].handle;
-
   let nextCalled = false;
-  authMiddleware(req, res, () => { nextCalled = true; });
+  adminAuth(req, res, () => { nextCalled = true; });
 
-  assert.strictEqual(nextCalled, true, 'next should be called');
+  assert.strictEqual(nextCalled, true, 'next should be called with correct ADMIN_TOKEN');
   assert.notStrictEqual(res.statusCode, 401, 'should not be 401');
 }
 
@@ -318,9 +326,13 @@ async function testAuthFailsWhenAdminTokenUnset() {
   console.log('  500 when ADMIN_TOKEN env var is unset');
 
   delete process.env.ADMIN_TOKEN;
+  delete process.env.OPS_TOKEN;
 
-  const createRouter = require('../src/api/admin/cleanup');
-  const router = createRouter({ redisMesh: null });
+  delete require.cache[require.resolve('../src/auth/adminAuth')];
+  delete require.cache[require.resolve('../src/auth/opsAuth')];
+  delete require.cache[require.resolve('../src/api/admin/cleanup')];
+
+  const adminAuth = require('../src/auth/adminAuth');
 
   const req = makeReq({
     method: 'GET',
@@ -328,13 +340,12 @@ async function testAuthFailsWhenAdminTokenUnset() {
   });
   const res = makeRes();
 
-  const authMiddleware = router.stack[0].handle;
   let nextCalled = false;
-  authMiddleware(req, res, () => { nextCalled = true; });
+  adminAuth(req, res, () => { nextCalled = true; });
 
-  assert.strictEqual(res.statusCode, 500, 'expected 500');
+  assert.strictEqual(res.statusCode, 500, 'expected 500 from adminAuth when ADMIN_TOKEN unset');
   assert.strictEqual(nextCalled, false, 'next should not be called');
-  assert.ok(res.body.error.includes('ADMIN_TOKEN'), 'expected misconfig error');
+  assert.ok(res.body && res.body.error && res.body.error.includes('ADMIN_TOKEN'), 'expected misconfig error');
 }
 
 // ── Runner ───────────────────────────────────────────────────────────────────

@@ -14,11 +14,13 @@
 //   dryRun        bool     POST only; if true, equivalent to GET
 //   limit         number   cap deletions per call (default 500)
 //
-// Auth: Bearer ADMIN_TOKEN (env var REQUIRED — endpoints 500 if unset) —
-// same posture as every other handler under src/api/admin/.
+// Auth: GET /prune (dry-run, read-only) → ADMIN_TOKEN.
+//       POST /prune (channel deletion) → OPS_TOKEN (falls back to ADMIN_TOKEN if unset).
+// See src/auth/opsAuth.js for the two-tier token scheme.
 
 const log = require('../../log').child({ subsystem: 'admin-channels' });
 const adminAuth = require('../../auth/adminAuth');
+const opsAuth = require('../../auth/opsAuth');
 
 function parseOlderThanSec(value, fallback = 14400) {
   if (value === undefined || value === null || value === '') return fallback;
@@ -84,10 +86,9 @@ async function findGhostChannels(deps, { olderThanSec, limit }) {
 module.exports = (deps) => {
   const express = require('express');
   const r = express.Router();
-  r.use(adminAuth);
 
-  // GET = dry-run preview. Same query params as POST except `dryRun` is implied.
-  r.get('/prune', async (req, res) => {
+  // GET /prune — read-only dry-run; requires ADMIN_TOKEN.
+  r.get('/prune', adminAuth, async (req, res) => {
     try {
       const olderThanSec = parseOlderThanSec(req.query.olderThanSec);
       const limit = Math.max(1, Math.min(5000, Number(req.query.limit) || 500));
@@ -99,7 +100,8 @@ module.exports = (deps) => {
     }
   });
 
-  r.post('/prune', express.json({ limit: '4kb' }), async (req, res) => {
+  // POST /prune — channel deletion mutation; requires OPS_TOKEN (or ADMIN_TOKEN fallback).
+  r.post('/prune', opsAuth, express.json({ limit: '4kb' }), async (req, res) => {
     try {
       const body = req.body || {};
       const olderThanSec = parseOlderThanSec(body.olderThanSec ?? req.query.olderThanSec);

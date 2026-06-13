@@ -9,23 +9,27 @@
 //     closes any open WebSockets for that userId.
 //   - Mirrors AWS IVS Chat `DisconnectUserCommand`.
 //
-// Both endpoints are bearer-token-gated against `ADMIN_TOKEN`.
+// Both endpoints are bearer-token-gated against OPS_TOKEN (write mutations).
+// OPS_TOKEN falls back to ADMIN_TOKEN when OPS_TOKEN is unset (backward-compat).
+// See src/auth/opsAuth.js for the two-tier token scheme.
 
 'use strict';
 
 const log = require('../../log').child({ subsystem: 'api-admin' });
-const { isAuthorized } = require('../../auth/adminAuth');
+const { isOpsAuthorized } = require('../../auth/opsAuth');
 
-function adminAuthOrReject(req, res) {
+function opsAuthOrReject(req, res) {
   // Mirror the shared middleware's split between "misconfigured" (500) and
   // "unauthorized" (401), but inside a handler — so we can keep these routes
   // mounted directly via app.delete(...) rather than reshaping them as a
-  // router.use(adminAuth) sub-router.
-  if (!process.env.ADMIN_TOKEN) {
-    res.status(500).json({ error: 'server misconfigured: ADMIN_TOKEN unset' });
+  // router.use(opsAuth) sub-router.
+  const opsToken = process.env.OPS_TOKEN;
+  const adminToken = process.env.ADMIN_TOKEN;
+  if (!opsToken && !adminToken) {
+    res.status(500).json({ error: 'server misconfigured: OPS_TOKEN (or ADMIN_TOKEN fallback) unset' });
     return false;
   }
-  if (!isAuthorized(req)) {
+  if (!isOpsAuthorized(req)) {
     res.status(401).type('text/plain').send('unauthorized');
     return false;
   }
@@ -34,7 +38,7 @@ function adminAuthOrReject(req, res) {
 
 const disconnectParticipant = (deps) => async (req, res) => {
   try {
-    if (!adminAuthOrReject(req, res)) return;
+    if (!opsAuthOrReject(req, res)) return;
     const arn = decodeURIComponent(req.params.arn);
     const participantId = decodeURIComponent(req.params.participantId);
     const reason = (req.body && req.body.reason) || 'admin disconnect';
@@ -73,7 +77,7 @@ const disconnectParticipant = (deps) => async (req, res) => {
 
 const disconnectChatUser = (deps) => async (req, res) => {
   try {
-    if (!adminAuthOrReject(req, res)) return;
+    if (!opsAuthOrReject(req, res)) return;
     const arn = decodeURIComponent(req.params.arn);
     const userId = decodeURIComponent(req.params.userId);
     const reason = (req.body && req.body.reason) || 'admin disconnect';

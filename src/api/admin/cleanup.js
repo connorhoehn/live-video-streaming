@@ -1,18 +1,23 @@
 // Lifecycle cleanup tools: prune Redis state that no longer reflects reality.
-// All endpoints require the admin Bearer token.
 //
 //   GET  /api/admin/cleanup/dry-run  → list what WOULD be pruned (no mutations)
+//                                      Auth: ADMIN_TOKEN (read-only)
 //   POST /api/admin/cleanup/nodes    → drop nodes with no heartbeat in `staleAfterSec`
+//                                      Auth: OPS_TOKEN (or ADMIN_TOKEN fallback)
 //   POST /api/admin/cleanup/recordings
 //         body: { arns?: string[] }  → optional filter; defaults to all channels
 //     Removes recording-list entries whose MP4 is NOT reachable on the
-//     currently-registered pod for that record (handles the "pod restart wiped
-//     /tmp/recordings but Redis kept the metadata" bug).
+//     currently-registered pod for that record.
+//                                      Auth: OPS_TOKEN (or ADMIN_TOKEN fallback)
 //   POST /api/admin/cleanup/all      → shorthand for nodes + recordings
+//                                      Auth: OPS_TOKEN (or ADMIN_TOKEN fallback)
+//
+// See src/auth/opsAuth.js for the two-tier token scheme.
 
 const fs = require('fs');
 const path = require('path');
 const adminAuth = require('../../auth/adminAuth');
+const opsAuth = require('../../auth/opsAuth');
 
 async function pruneStaleNodes(deps, { staleAfterSec = 30 } = {}) {
   const { redisMesh } = deps;
@@ -126,9 +131,8 @@ function bindCleanup(deps) {
 module.exports = (deps) => {
   const express = require('express');
   const r = express.Router();
-  r.use(adminAuth);
 
-  r.get('/dry-run', async (_req, res) => {
+  r.get('/dry-run', adminAuth, async (_req, res) => {
     try {
       // Dry-run: don't mutate. Simulate stale-node check by reading; simulate
       // orphan-recording check by scanning all recordings:* keys in Redis.
@@ -157,7 +161,7 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  r.post('/nodes', async (req, res) => {
+  r.post('/nodes', opsAuth, async (req, res) => {
     try {
       const staleAfterSec = Number(req.body && req.body.staleAfterSec) || 30;
       const result = await pruneStaleNodes(deps, { staleAfterSec });
@@ -165,7 +169,7 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  r.post('/recordings', async (req, res) => {
+  r.post('/recordings', opsAuth, async (req, res) => {
     try {
       const arns = Array.isArray(req.body && req.body.arns) ? req.body.arns : undefined;
       const result = await pruneOrphanRecordings(deps, { arns });
@@ -173,7 +177,7 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  r.post('/all', async (req, res) => {
+  r.post('/all', opsAuth, async (req, res) => {
     try {
       const nodes = await pruneStaleNodes(deps, { staleAfterSec: 30 });
       const recs  = await pruneOrphanRecordings(deps, {});

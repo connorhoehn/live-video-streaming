@@ -1,4 +1,13 @@
-// Shared admin-token auth middleware.
+// Shared admin-token auth middleware — READ-ONLY debug/cluster surface.
+//
+// Two-tier token scheme (Wave 7 prod-hardening audit):
+//   ADMIN_TOKEN — gates read-only debug/cluster endpoints:
+//                 /api/debug/*, /diag, /api/cluster/topology,
+//                 /api/cluster/snapshot, /api/cluster/singletons
+//
+//   OPS_TOKEN   — gates operational mutation endpoints (delete channels,
+//                 quota overrides, key rotation, participant disconnect,
+//                 lifecycle drain). See src/auth/opsAuth.js.
 //
 // Strict posture (no default token): if `process.env.ADMIN_TOKEN` is unset or
 // empty, the endpoint refuses ALL traffic with HTTP 500 — treated as a

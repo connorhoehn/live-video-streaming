@@ -13,15 +13,15 @@
  */
 
 const express = require('express');
-const adminAuth = require('../../auth/adminAuth');
+const opsAuth = require('../../auth/opsAuth');
 const { rotateKey, allPublicKeys } = require('../../auth/keys');
 const log = require('../../log').child({ subsystem: 'admin-keys' });
 
 module.exports = () => {
   const r = express.Router();
-  r.use(adminAuth);
 
-  r.post('/rotate', (req, res) => {
+  // POST /rotate — key rotation is a write; requires OPS_TOKEN (or ADMIN_TOKEN fallback).
+  r.post('/rotate', opsAuth, (req, res) => {
     try {
       const result = rotateKey();
       const graceSeconds = parseInt(process.env.KEY_GRACE_PERIOD, 10) || 3600;

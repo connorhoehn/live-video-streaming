@@ -4,7 +4,8 @@
 //   - Closes the specified producer/consumer WebRTC transport on this pod.
 //   - Emits `participant.disconnected` on the stage-WS bus so other
 //     channel subscribers learn the participant has been kicked.
-//   - Bearer-token-gated against `ADMIN_TOKEN`.
+//   - Bearer-token-gated against OPS_TOKEN (write mutation; falls back to ADMIN_TOKEN).
+//   See src/auth/opsAuth.js for the two-tier token scheme.
 //
 // Distinct from `DELETE /api/admin/channels/:arn/participants/:participantId`:
 //   - Per-transport surgical close, not per-participant sweep.
@@ -22,14 +23,16 @@
 'use strict';
 
 const log = require('../../log').child({ subsystem: 'api-admin' });
-const { isAuthorized } = require('../../auth/adminAuth');
+const { isOpsAuthorized } = require('../../auth/opsAuth');
 
-function adminAuthOrReject(req, res) {
-  if (!process.env.ADMIN_TOKEN) {
-    res.status(500).json({ error: 'server misconfigured: ADMIN_TOKEN unset' });
+function opsAuthOrReject(req, res) {
+  const opsToken = process.env.OPS_TOKEN;
+  const adminToken = process.env.ADMIN_TOKEN;
+  if (!opsToken && !adminToken) {
+    res.status(500).json({ error: 'server misconfigured: OPS_TOKEN (or ADMIN_TOKEN fallback) unset' });
     return false;
   }
-  if (!isAuthorized(req)) {
+  if (!isOpsAuthorized(req)) {
     res.status(401).type('text/plain').send('unauthorized');
     return false;
   }
@@ -38,7 +41,7 @@ function adminAuthOrReject(req, res) {
 
 const disconnectSession = (deps) => async (req, res) => {
   try {
-    if (!adminAuthOrReject(req, res)) return;
+    if (!opsAuthOrReject(req, res)) return;
     const arn = decodeURIComponent(req.params.arn);
     const transportId = decodeURIComponent(req.params.transportId);
     const reason = (req.body && req.body.reason) || 'admin disconnect';
