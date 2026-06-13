@@ -11,6 +11,20 @@ const log = require('../log').child({ subsystem: 'tap-manager' });
 //
 // Persists to Redis (`tap:<tapId>`) so a pod restart can re-establish taps for
 // channels that have producers (others stay in Redis until producer reappears).
+//
+// Bucket index (Wave 8 Stream 8.2 — T2-2 fix):
+//
+//   Legacy listAllFromRedis() / restoreFromRedis() issued `KEYS tap:*` + N×HGETALL
+//   — O(keyspace) blocking call. At scale (many taps across many channels) this
+//   adds measurable Redis stall time.
+//
+//   Bucket index maintains 64 Redis SETs keyed `tap:bucket:<0..63>`. Every
+//   _persist / _unpersist dual-writes to the matching bucket SET. listAllFromRedis()
+//   with TAP_MANAGER_USE_BUCKET=true reads all 64 SETs via SUNION (one round-trip)
+//   then fetches each HASH individually — O(taps + buckets), no keyspace scan.
+//
+//   Bucket assignment: bucketId = fnv1a32(tapId) % TAP_BUCKET_COUNT (64).
+//   FNV-1a 32-bit hash — pure JS, no crypto module, consistent across Node versions.
 
 const fs = require('fs');
 const path = require('path');
@@ -21,9 +35,41 @@ const https = require('https');
 const { URL } = require('url');
 const sdpTransform = require('sdp-transform');
 const { pickFreeUdpPort } = require('../utils/freeUdpPort');
+const { TAP_MANAGER_USE_BUCKET } = require('../config/flags');
 
 const FFMPEG = process.env.FFMPEG_BIN || '/usr/local/bin/ffmpeg';
 const ANNOUNCED_IP = process.env.MESH_ANNOUNCED_IP || '127.0.0.1';
+
+// ── Bucket index constants ────────────────────────────────────────────────────
+const TAP_BUCKET_COUNT = 64;
+const TAP_BUCKET_KEY_PREFIX = 'tap:bucket:';
+
+/**
+ * FNV-1a 32-bit hash. Returns an unsigned integer in [0, 2^32).
+ * Stable across Node versions (no native bindings). Used to assign a tapId to
+ * one of the TAP_BUCKET_COUNT bucket SETs so reads are O(buckets) not O(keyspace).
+ *
+ * @param {string} str
+ * @returns {number}
+ */
+function fnv1a32(str) {
+  let hash = 0x811c9dc5; // FNV offset basis
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    // FNV prime multiplication — keep in 32-bit range via >>> 0.
+    hash = (Math.imul(hash, 0x01000193)) >>> 0;
+  }
+  return hash;
+}
+
+/**
+ * Return the bucket key for a tapId.
+ * @param {string} tapId
+ * @returns {string}
+ */
+function tapBucketKey(tapId) {
+  return `${TAP_BUCKET_KEY_PREFIX}${fnv1a32(tapId) % TAP_BUCKET_COUNT}`;
+}
 
 function findProducersForChannel({ roomManager, meshPipeManager }, arn, kinds) {
   const wanted = new Set(kinds);
@@ -536,16 +582,98 @@ class TapManager {
     return out;
   }
 
+  /**
+   * List all persisted taps from Redis, optionally filtering by ARN.
+   *
+   * Read-path selection (Wave 8 Stream 8.2):
+   *   - TAP_MANAGER_USE_BUCKET=true (default) → `_listBucket()`: SUNION across
+   *     64 bucket SETs + N×HGETALL. No KEYS scan; O(taps + buckets).
+   *   - TAP_MANAGER_USE_BUCKET=false → `_listLegacy()`: KEYS 'tap:*' fallback
+   *     (preserved for operator rollback / debugging).
+   *
+   * @param {string} [arn] - optional ARN filter
+   * @returns {Promise<object[]>}
+   */
   async listAllFromRedis(arn) {
     if (!this.redisMesh || !this.redisMesh.connected) return [];
+    const recs = TAP_MANAGER_USE_BUCKET
+      ? await this._listBucket()
+      : await this._listLegacy();
+    if (!arn) return recs;
+    return recs.filter(r => r.arn === arn);
+  }
+
+  /**
+   * Legacy KEYS-scan list path (preserved for fallback / rollback).
+   *
+   * Issues `KEYS tap:*` — O(keyspace), blocking. Kept so operators can flip
+   * TAP_MANAGER_USE_BUCKET=false during a migration window without losing
+   * functionality.
+   *
+   * @returns {Promise<object[]>}
+   */
+  async _listLegacy() {
     const keys = await this.redisMesh.client.keys('tap:*');
     const out = [];
     for (const k of keys) {
+      // Skip bucket-index keys that match the glob (tap:bucket:<N>).
+      if (k.startsWith(TAP_BUCKET_KEY_PREFIX)) continue;
       const data = await this.redisMesh.client.hGetAll(k);
       if (!data || !data.tapId) continue;
-      const rec = this._decodeRedis(data);
-      if (arn && rec.arn !== arn) continue;
-      out.push(rec);
+      out.push(this._decodeRedis(data));
+    }
+    return out;
+  }
+
+  /**
+   * Bucket-index list path (Wave 8 Stream 8.2).
+   *
+   * Reads all 64 bucket SETs via a single SUNION call, then fetches each
+   * tap HASH individually. No KEYS scan — O(taps + buckets) with bounded
+   * Redis blocking per individual command.
+   *
+   * Falls back to `_listLegacy()` on SUNION error (e.g. old Redis version
+   * or network hiccup) to preserve correctness during degraded operation.
+   *
+   * @returns {Promise<object[]>}
+   */
+  async _listBucket() {
+    const bucketKeys = [];
+    for (let i = 0; i < TAP_BUCKET_COUNT; i++) {
+      bucketKeys.push(`${TAP_BUCKET_KEY_PREFIX}${i}`);
+    }
+    let tapIds = [];
+    try {
+      const result = await this.redisMesh.client.sUnion(bucketKeys);
+      if (Array.isArray(result)) tapIds = result;
+    } catch (err) {
+      log.warn({ err: err && err.message }, '_listBucket: SUNION failed; falling back to legacy KEYS scan');
+      return this._listLegacy();
+    }
+
+    // Migration safety: if bucket result is empty, check whether legacy
+    // KEYS would find taps (dual-write skew during a rolling deploy where
+    // old pods haven't started writing buckets yet).
+    if (tapIds.length === 0) {
+      let legacyCount = 0;
+      try {
+        const legacyKeys = await this.redisMesh.client.keys('tap:*');
+        legacyCount = legacyKeys.filter(k => !k.startsWith(TAP_BUCKET_KEY_PREFIX)).length;
+      } catch (_) { /* best-effort */ }
+      if (legacyCount > 0) {
+        log.warn(
+          { legacyCount },
+          '_listBucket: bucket index is empty but legacy KEYS found taps — dual-write skew during rolling deploy'
+        );
+        return this._listLegacy();
+      }
+    }
+
+    const out = [];
+    for (const tapId of tapIds) {
+      const data = await this.redisMesh.client.hGetAll(`tap:${tapId}`);
+      if (!data || !data.tapId) continue;
+      out.push(this._decodeRedis(data));
     }
     return out;
   }
@@ -580,21 +708,26 @@ class TapManager {
     } catch (err) {
       log.warn({ tapId: rec.tapId, err: err.message }, 'persist failed');
     }
+    // Bucket dual-write — always-on regardless of TAP_MANAGER_USE_BUCKET so
+    // the bucket is warm before the flag is ever read. Best-effort — the tap
+    // HASH is the source of truth; the bucket SET is the fast-path index.
+    try { await this.redisMesh.client.sAdd(tapBucketKey(rec.tapId), rec.tapId); } catch (_) { /* best-effort */ }
   }
 
   async _unpersist(tapId) {
     if (!this.redisMesh || !this.redisMesh.connected) return;
     try { await this.redisMesh.client.del(`tap:${tapId}`); } catch (_) {}
+    // Bucket dual-write — remove from bucket SET. Always-on, best-effort.
+    try { await this.redisMesh.client.sRem(tapBucketKey(tapId), tapId); } catch (_) { /* best-effort */ }
   }
 
   async restoreFromRedis() {
     if (!this.redisMesh || !this.redisMesh.connected) return 0;
-    const keys = await this.redisMesh.client.keys('tap:*');
+    // Use the flag-gated listAllFromRedis() so restoreFromRedis() also benefits
+    // from the bucket read path (Wave 8 Stream 8.2 — eliminates KEYS scan here).
+    const recs = await this.listAllFromRedis();
     let restored = 0;
-    for (const k of keys) {
-      const data = await this.redisMesh.client.hGetAll(k);
-      if (!data || !data.tapId) continue;
-      const rec = this._decodeRedis(data);
+    for (const rec of recs) {
       if (this.taps.has(rec.tapId)) continue;
       // Only re-establish if the channel has at least one producer of any
       // requested kind locally (or piped). Otherwise leave the record in Redis

@@ -108,7 +108,8 @@ function mockMeshPipeManager(pipedProducers) {
 }
 
 function mockRedisMesh(connected = true) {
-  const store = new Map();
+  const store = new Map();  // key -> HASH object
+  const sets = new Map();   // key -> Set<string>  (for sAdd/sRem/sMembers/sUnion)
   return {
     connected,
     client: {
@@ -129,9 +130,29 @@ function mockRedisMesh(connected = true) {
       },
       async del(key) {
         store.delete(key);
+      },
+      async sAdd(key, member) {
+        if (!sets.has(key)) sets.set(key, new Set());
+        sets.get(key).add(member);
+      },
+      async sRem(key, member) {
+        if (sets.has(key)) sets.get(key).delete(member);
+      },
+      async sMembers(key) {
+        const s = sets.get(key);
+        return s ? [...s] : [];
+      },
+      async sUnion(keys) {
+        const out = new Set();
+        for (const k of keys) {
+          const s = sets.get(k);
+          if (s) for (const v of s) out.add(v);
+        }
+        return [...out];
       }
     },
-    _store: store
+    _store: store,
+    _sets: sets,
   };
 }
 
@@ -825,6 +846,217 @@ async function testProducerChurnReArm() {
   assert.ok(keysAfterRearm[0].endsWith(reArmed.tapId), 'remaining record matches the fresh tapId');
 }
 
+// ── Wave 8 Stream 8.2 bucket-index tests ─────────────────────────────────────
+
+// Helper: reload TapManager with a specific flag value.
+function loadTapManagerWithFlag(bucketEnabled) {
+  delete require.cache[require.resolve('../src/taps/TapManager')];
+  delete require.cache[require.resolve('../src/config/flags')];
+  const orig = process.env.TAP_MANAGER_USE_BUCKET;
+  process.env.TAP_MANAGER_USE_BUCKET = bucketEnabled ? 'true' : 'false';
+  const TapManager = require('../src/taps/TapManager');
+  // Restore env after require so the module snapshot is captured correctly.
+  if (orig == null) delete process.env.TAP_MANAGER_USE_BUCKET;
+  else process.env.TAP_MANAGER_USE_BUCKET = orig;
+  return TapManager;
+}
+
+// Test: bucket SET is written when a tap is created.
+async function testBucketWriteOnCreate() {
+  const TapManager = loadTapManagerWithFlag(true);
+
+  const router = new MockRouter();
+  const transportManager = mockTransportManager();
+  const channelStore = mockChannelStore();
+  const roomManager = mockRoomManager({
+    'arn:bucket-create': {
+      participants: new Map([
+        ['p1', { producers: new Map([['prod_audio', { id: 'prod_audio', kind: 'audio' }]]) }]
+      ])
+    }
+  });
+  const meshPipeManager = mockMeshPipeManager([]);
+  const redisMesh = mockRedisMesh();
+
+  const mgr = new TapManager({ router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh });
+  const tap = await mgr.createTap({
+    arn: 'arn:bucket-create', kinds: ['audio'],
+    destination: { type: 'rtp', target: '192.0.2.1:5004' }
+  });
+
+  // At least one bucket SET should contain the tapId.
+  let found = false;
+  for (const [k, s] of redisMesh._sets) {
+    if (k.startsWith('tap:bucket:') && s.has(tap.tapId)) { found = true; break; }
+  }
+  assert.ok(found, 'tapId should appear in a tap:bucket:<N> SET after createTap');
+}
+
+// Test: bucket SET entry is removed when a tap is deleted.
+async function testBucketWriteOnDelete() {
+  const TapManager = loadTapManagerWithFlag(true);
+
+  const router = new MockRouter();
+  const transportManager = mockTransportManager();
+  const channelStore = mockChannelStore();
+  const roomManager = mockRoomManager({
+    'arn:bucket-del': {
+      participants: new Map([
+        ['p1', { producers: new Map([['prod_audio', { id: 'prod_audio', kind: 'audio' }]]) }]
+      ])
+    }
+  });
+  const meshPipeManager = mockMeshPipeManager([]);
+  const redisMesh = mockRedisMesh();
+
+  const mgr = new TapManager({ router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh });
+  const tap = await mgr.createTap({
+    arn: 'arn:bucket-del', kinds: ['audio'],
+    destination: { type: 'rtp', target: '192.0.2.1:5004' }
+  });
+
+  // Confirm it's in a bucket.
+  let inBucket = false;
+  for (const s of redisMesh._sets.values()) { if (s.has(tap.tapId)) { inBucket = true; break; } }
+  assert.ok(inBucket, 'tapId should be in bucket before delete');
+
+  await mgr.deleteTap(tap.tapId);
+
+  // Now it should be gone from all bucket SETs.
+  let stillInBucket = false;
+  for (const s of redisMesh._sets.values()) { if (s.has(tap.tapId)) { stillInBucket = true; break; } }
+  assert.ok(!stillInBucket, 'tapId should be removed from bucket SET after deleteTap');
+}
+
+// Test: _listBucket() returns the full active-tap set.
+async function testListBucketReturnsAllTaps() {
+  const TapManager = loadTapManagerWithFlag(true);
+
+  const router = new MockRouter();
+  const transportManager = mockTransportManager();
+  const channelStore = mockChannelStore();
+  const roomManager = mockRoomManager({
+    'arn:lb-a': { participants: new Map([['p1', { producers: new Map([['prod_audio', { id: 'prod_audio', kind: 'audio' }]]) }]]) },
+    'arn:lb-b': { participants: new Map([['p1', { producers: new Map([['prod_audio', { id: 'prod_audio', kind: 'audio' }]]) }]]) },
+    'arn:lb-c': { participants: new Map([['p1', { producers: new Map([['prod_audio', { id: 'prod_audio', kind: 'audio' }]]) }]]) },
+  });
+  const meshPipeManager = mockMeshPipeManager([]);
+  const redisMesh = mockRedisMesh();
+
+  const mgr = new TapManager({ router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh });
+
+  await mgr.createTap({ arn: 'arn:lb-a', kinds: ['audio'], destination: { type: 'rtp', target: '192.0.2.1:5000' } });
+  await mgr.createTap({ arn: 'arn:lb-b', kinds: ['audio'], destination: { type: 'rtp', target: '192.0.2.1:5001' } });
+  await mgr.createTap({ arn: 'arn:lb-c', kinds: ['audio'], destination: { type: 'rtp', target: '192.0.2.1:5002' } });
+
+  // _listBucket() should return records for all 3 taps.
+  const recs = await mgr._listBucket();
+  assert.strictEqual(recs.length, 3, '_listBucket() should return all 3 persisted taps');
+  const arns = new Set(recs.map(r => r.arn));
+  assert.ok(arns.has('arn:lb-a') && arns.has('arn:lb-b') && arns.has('arn:lb-c'), 'all ARNs present');
+}
+
+// Test: flag-gated branching — listAllFromRedis uses bucket when flag=true, legacy when flag=false.
+async function testFlagGatedBranching() {
+  const router = new MockRouter();
+  const transportManager = mockTransportManager();
+  const channelStore = mockChannelStore();
+  const roomManager = mockRoomManager({
+    'arn:flag-gate': { participants: new Map([['p1', { producers: new Map([['prod_audio', { id: 'prod_audio', kind: 'audio' }]]) }]]) },
+  });
+  const meshPipeManager = mockMeshPipeManager([]);
+  const redisMesh = mockRedisMesh();
+
+  // Create tap with bucket flag ON — populates both HASH and bucket SET.
+  const MgrOn = loadTapManagerWithFlag(true);
+  const mgrOn = new MgrOn({ router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh });
+  const tap = await mgrOn.createTap({
+    arn: 'arn:flag-gate', kinds: ['audio'], destination: { type: 'rtp', target: '192.0.2.1:5000' }
+  });
+
+  // Bucket reads work when flag is true.
+  const recsOn = await mgrOn.listAllFromRedis();
+  assert.strictEqual(recsOn.length, 1, 'flag=true: should read 1 tap via bucket path');
+
+  // Legacy path also works when flag is false (uses KEYS tap:* scan).
+  const MgrOff = loadTapManagerWithFlag(false);
+  const mgrOff = new MgrOff({ router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh });
+  const recsOff = await mgrOff.listAllFromRedis();
+  assert.strictEqual(recsOff.length, 1, 'flag=false: should read 1 tap via legacy KEYS path');
+  assert.strictEqual(recsOff[0].tapId, tap.tapId);
+}
+
+// Test: _listBucket() returns [] when all buckets are empty (no taps).
+async function testListBucketEmptyBuckets() {
+  const TapManager = loadTapManagerWithFlag(true);
+  const redisMesh = mockRedisMesh();
+
+  const mgr = new TapManager({
+    router: new MockRouter(),
+    transportManager: mockTransportManager(),
+    channelStore: mockChannelStore(),
+    roomManager: mockRoomManager({}),
+    meshPipeManager: mockMeshPipeManager([]),
+    redisMesh,
+  });
+
+  const recs = await mgr._listBucket();
+  assert.deepStrictEqual(recs, [], '_listBucket() should return [] when no taps exist');
+}
+
+// Test: _listBucket() falls back to legacy when sUnion throws.
+async function testListBucketFallbackOnSUnionError() {
+  const TapManager = loadTapManagerWithFlag(true);
+
+  const router = new MockRouter();
+  const transportManager = mockTransportManager();
+  const channelStore = mockChannelStore();
+  const roomManager = mockRoomManager({
+    'arn:fallback': { participants: new Map([['p1', { producers: new Map([['prod_audio', { id: 'prod_audio', kind: 'audio' }]]) }]]) },
+  });
+  const meshPipeManager = mockMeshPipeManager([]);
+  const redisMesh = mockRedisMesh();
+
+  const mgr = new TapManager({ router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh });
+  const tap = await mgr.createTap({
+    arn: 'arn:fallback', kinds: ['audio'], destination: { type: 'rtp', target: '192.0.2.1:5000' }
+  });
+
+  // Sabotage sUnion so it throws.
+  redisMesh.client.sUnion = async () => { throw new Error('SUNION not supported'); };
+
+  // _listBucket should catch the error and fall through to legacy.
+  const recs = await mgr._listBucket();
+  assert.strictEqual(recs.length, 1, '_listBucket() should fall back to legacy KEYS when SUNION throws');
+  assert.strictEqual(recs[0].tapId, tap.tapId);
+}
+
+// Test: ARN filter works correctly on the bucket read path.
+async function testListAllFromRedisArnFilterBucketPath() {
+  const TapManager = loadTapManagerWithFlag(true);
+
+  const router = new MockRouter();
+  const transportManager = mockTransportManager();
+  const channelStore = mockChannelStore();
+  const roomManager = mockRoomManager({
+    'arn:filter-a': { participants: new Map([['p1', { producers: new Map([['prod_audio', { id: 'prod_audio', kind: 'audio' }]]) }]]) },
+    'arn:filter-b': { participants: new Map([['p1', { producers: new Map([['prod_audio', { id: 'prod_audio', kind: 'audio' }]]) }]]) },
+  });
+  const meshPipeManager = mockMeshPipeManager([]);
+  const redisMesh = mockRedisMesh();
+
+  const mgr = new TapManager({ router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh });
+  const tapA = await mgr.createTap({ arn: 'arn:filter-a', kinds: ['audio'], destination: { type: 'rtp', target: '192.0.2.1:5000' } });
+  await mgr.createTap({ arn: 'arn:filter-b', kinds: ['audio'], destination: { type: 'rtp', target: '192.0.2.1:5001' } });
+
+  const filtered = await mgr.listAllFromRedis('arn:filter-a');
+  assert.strictEqual(filtered.length, 1, 'ARN filter should return only taps for arn:filter-a');
+  assert.strictEqual(filtered[0].tapId, tapA.tapId);
+
+  const all = await mgr.listAllFromRedis();
+  assert.strictEqual(all.length, 2, 'no ARN filter returns all taps');
+}
+
 async function main() {
   console.log('\n=== TapManager tests (hub#490, self-driven) ===');
   const results = [];
@@ -840,6 +1072,15 @@ async function main() {
   results.push(await runTest('findProducersForChannel discovers mesh piped producers', testFindProducersForChannelMeshPipe));
   results.push(await runTest('webhook-PCM bytes arrive at stub HTTP sink', testWebhookPcmBytesArriveAtSink));
   results.push(await runTest('tap re-armed after producer churn', testProducerChurnReArm));
+
+  // Wave 8 Stream 8.2 — bucket-index tests
+  results.push(await runTest('bucket SET written on tap create', testBucketWriteOnCreate));
+  results.push(await runTest('bucket SET cleared on tap delete', testBucketWriteOnDelete));
+  results.push(await runTest('_listBucket() returns full active-tap set', testListBucketReturnsAllTaps));
+  results.push(await runTest('flag-gated branching (bucket vs legacy read)', testFlagGatedBranching));
+  results.push(await runTest('_listBucket() returns [] when all buckets empty', testListBucketEmptyBuckets));
+  results.push(await runTest('_listBucket() falls back to legacy on SUNION error', testListBucketFallbackOnSUnionError));
+  results.push(await runTest('listAllFromRedis() ARN filter on bucket path', testListAllFromRedisArnFilterBucketPath));
 
   const passed = results.filter(Boolean).length;
   const total = results.length;
