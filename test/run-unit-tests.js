@@ -76,6 +76,7 @@ const UNIT_TESTS = [
   'api/jwks-metrics.test.js',
   'admin-cleanup.test.js',
   'channel-store.test.js',
+  'channel-store-bucket.test.js',
   'entity-registry-mesh-adapter.test.js',
   'metrics-bridge.test.js',
   'worker-pool.test.js',

@@ -60,4 +60,21 @@ module.exports = {
   // lvs_auth_hs256_acceptance_total counter has been at zero for ≥1 week in
   // prod (meaning all callers have migrated).
   LVS_JWT_HS256_ALLOWED:       flag('LVS_JWT_HS256_ALLOWED', true),
+
+  // Wave 8 Stream 8.1 — channel-store bucket index.
+  // When true (default), channelStore.list() reads from the 64-bucket SET
+  // index instead of issuing a blocking KEYS 'channel:*' scan. Writes always
+  // dual-write to both schemas so the bucket is warm before the flag is ever
+  // checked. Flip to false to fall back to the legacy KEYS path during a
+  // migration window (e.g. if bucket skew is detected).
+  CHANNEL_STORE_USE_BUCKET:    flag('CHANNEL_STORE_USE_BUCKET', true),
+
+  // Wave 8 Stream 8.2 — TapManager bucket-index read path.
+  //
+  // When true (default), listAllFromRedis() and restoreFromRedis() read from
+  // the 64-slot bucket SET index (`tap:bucket:<N>`) instead of issuing a
+  // blocking `KEYS tap:*` scan.  Writes always dual-write to both schemas so
+  // the bucket is warm before the flag is ever consulted.  Flip to false to
+  // revert to the KEYS scan path for debugging.
+  TAP_MANAGER_USE_BUCKET:      flag('TAP_MANAGER_USE_BUCKET', true),
 };

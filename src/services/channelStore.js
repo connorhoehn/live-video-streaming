@@ -2,14 +2,63 @@
 // Key layout:
 //   channel:<arn>            HASH of {arn, name, streamKey, createdAt, ingestEndpoint, playbackUrl, webhookUrl?, recordingConfiguration?, thumbnailConfig?}
 //   streamkey:<key>          STRING -> arn (reverse lookup for ingest auth)
+//   channel:bucket:<n>       SET of arns assigned to this bucket (0-63, dual-write)
 //
 // recordingConfiguration / thumbnailConfig are stored as JSON strings; decoded on read.
+//
+// Bucket index (Wave 8 Stream 8.1 — T2-1 fix):
+//
+//   Legacy list() issued `KEYS channel:*` + N×HGETALL — O(keyspace) blocking
+//   call that halts Redis during the scan. At 10K channels this is tens of ms.
+//
+//   Bucket index maintains 64 Redis SETs keyed `channel:bucket:<0..63>`.
+//   Every create/delete dual-writes to the matching bucket SET.
+//   list() with CHANNEL_STORE_USE_BUCKET=true issues SUNION across all 64
+//   buckets (one round-trip via multi-key SUNION) + N×HGETALL — the Redis
+//   SUNION is O(total-members) but not a keyspace scan, so it does not block
+//   Redis for other clients.
+//
+//   Bucket assignment: bucketId = stableHash(arn) % BUCKET_COUNT (64).
+//   stableHash is an FNV-1a 32-bit hash — pure JS, no crypto module needed,
+//   consistent across Node versions.
 const crypto = require('crypto');
 const {
   isRecordingProfile,
   resolveRecordingProfile,
   RECORDING_PROFILE_REGISTRY_VERSION,
 } = require('@connorhoehn/event-catalog');
+const { CHANNEL_STORE_USE_BUCKET } = require('../config/flags');
+
+// ── Bucket index constants ────────────────────────────────────────────────────
+const BUCKET_COUNT = 64;
+const BUCKET_KEY_PREFIX = 'channel:bucket:';
+
+/**
+ * FNV-1a 32-bit hash. Returns an unsigned integer in [0, 2^32).
+ * Stable across Node versions (no native bindings). Used to assign an ARN to
+ * one of the BUCKET_COUNT bucket SETs so reads are O(buckets) not O(keyspace).
+ *
+ * @param {string} str
+ * @returns {number}
+ */
+function fnv1a32(str) {
+  let hash = 0x811c9dc5; // FNV offset basis
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    // FNV prime multiplication — keep in 32-bit range via >>> 0.
+    hash = (Math.imul(hash, 0x01000193)) >>> 0;
+  }
+  return hash;
+}
+
+/**
+ * Return the bucket key for an ARN.
+ * @param {string} arn
+ * @returns {string}
+ */
+function bucketKey(arn) {
+  return `${BUCKET_KEY_PREFIX}${fnv1a32(arn) % BUCKET_COUNT}`;
+}
 
 // destination: 'local' | 's3' | 'gcs' | 'azure'
 // Backend-specific config lives under matching keys (s3/gcs/azure); each is an
@@ -129,6 +178,11 @@ class ChannelStore {
     };
     await this.client.hSet(`channel:${arn}`, channel);
     await this.client.set(`streamkey:${streamKey}`, arn);
+    // Bucket dual-write — always-on regardless of CHANNEL_STORE_USE_BUCKET so
+    // the bucket is warm before the flag is ever read. Failures are best-effort
+    // (the channel HASH is the source of truth; the bucket SET is a fast-path
+    // index for list()).
+    try { await this.client.sAdd(bucketKey(arn), arn); } catch (_) { /* best-effort */ }
     return { ...channel, recordingConfiguration: recCfg, thumbnailConfig: thumbCfg, authorized: Boolean(authorized), type: channelType };
   }
 
@@ -181,15 +235,110 @@ class ChannelStore {
     return normalizeChannel(data);
   }
 
+  /**
+   * List all channels.
+   *
+   * Read-path selection (Wave 8 Stream 8.1):
+   *   - CHANNEL_STORE_USE_BUCKET=true (default) → `_listBucket()`: SUNION
+   *     across 64 bucket SETs + N×HGETALL. O(channels) reads but avoids the
+   *     blocking KEYS keyspace scan.
+   *   - CHANNEL_STORE_USE_BUCKET=false → `_listLegacy()`: KEYS 'channel:*'
+   *     fallback (preserved for the migration window / operator rollback).
+   *
+   * @returns {Promise<object[]>}
+   */
   async list() {
     if (!this.connected) return [];
+    if (CHANNEL_STORE_USE_BUCKET) {
+      return this._listBucket();
+    }
+    return this._listLegacy();
+  }
+
+  /**
+   * Legacy KEYS-scan list path (preserved for fallback / rollback).
+   *
+   * Issues `KEYS channel:*` — O(keyspace), blocking. Hot path at 10K channels
+   * takes tens of ms. Kept so operators can flip CHANNEL_STORE_USE_BUCKET=false
+   * during the migration window without losing functionality.
+   *
+   * @returns {Promise<object[]>}
+   */
+  async _listLegacy() {
     const keys = await this.client.keys('channel:*');
     const out = [];
     for (const k of keys) {
+      // Skip non-channel keys that match the glob (bucket keys, tombstones, etc.)
+      if (!k.startsWith('channel:') || k.startsWith(BUCKET_KEY_PREFIX)) continue;
       const data = await this.client.hGetAll(k);
       const ch = normalizeChannel(data);
       if (ch) {
-        // omit streamKey from list view
+        const { streamKey, ...rest } = ch;
+        out.push(rest);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Bucket-index list path (Wave 8 Stream 8.1).
+   *
+   * Reads all 64 bucket SETs via a single SUNION call, then fetches each
+   * channel HASH individually. No KEYS scan — O(channels + buckets) with
+   * bounded Redis blocking per individual command.
+   *
+   * Migration safety: if all bucket SETs are empty but legacy KEYS would find
+   * channels, logs a warning (dual-write skew during a rolling deploy where
+   * old pods haven't started writing buckets yet).
+   *
+   * @returns {Promise<object[]>}
+   */
+  async _listBucket() {
+    // Build the list of all 64 bucket key names.
+    const bucketKeys = [];
+    for (let i = 0; i < BUCKET_COUNT; i++) {
+      bucketKeys.push(`${BUCKET_KEY_PREFIX}${i}`);
+    }
+    // SUNION returns the union of all member SETs in one round-trip.
+    let arns = [];
+    try {
+      const result = await this.client.sUnion(bucketKeys);
+      if (Array.isArray(result)) arns = result;
+    } catch (err) {
+      // Fall through to legacy on SUNION error (e.g. old Redis version).
+      process.emitWarning(
+        `channelStore._listBucket: SUNION failed (${err && err.message}); falling back to legacy KEYS scan`,
+        'ChannelStoreBucketWarn'
+      );
+      return this._listLegacy();
+    }
+
+    // Migration safety check: if bucket result is empty, verify legacy path
+    // also agrees. A discrepancy means dual-write skew (old pods rolling).
+    if (arns.length === 0) {
+      let legacyCount = 0;
+      try {
+        const legacyKeys = await this.client.keys('channel:*');
+        // Filter to real channel keys (not bucket keys, tombstones, etc.)
+        legacyCount = legacyKeys.filter(
+          k => k.startsWith('channel:') && !k.startsWith(BUCKET_KEY_PREFIX)
+        ).length;
+      } catch (_) { /* best-effort */ }
+      if (legacyCount > 0) {
+        process.emitWarning(
+          `channelStore._listBucket: bucket index is empty but legacy KEYS found ${legacyCount} channel(s) — dual-write skew during rolling deploy`,
+          'ChannelStoreBucketSkewWarn'
+        );
+        // Return legacy data during the skew window rather than returning [].
+        return this._listLegacy();
+      }
+    }
+
+    const out = [];
+    for (const arn of arns) {
+      const data = await this.client.hGetAll(`channel:${arn}`);
+      const ch = normalizeChannel(data);
+      if (ch) {
         const { streamKey, ...rest } = ch;
         out.push(rest);
       }
@@ -210,6 +359,8 @@ class ChannelStore {
     // discover the deletion before we let the ARN look like a 404 again.
     try { await this.client.set(`tombstone:${arn}`, '1', { EX: 3600 }); }
     catch (_) { /* tombstone is best-effort; missing it falls back to 404 */ }
+    // Bucket dual-write — remove from bucket SET. Always-on, best-effort.
+    try { await this.client.sRem(bucketKey(arn), arn); } catch (_) { /* best-effort */ }
     return true;
   }
 
@@ -241,3 +392,7 @@ class ChannelStore {
 }
 
 module.exports = ChannelStore;
+module.exports.BUCKET_COUNT = BUCKET_COUNT;
+module.exports.BUCKET_KEY_PREFIX = BUCKET_KEY_PREFIX;
+module.exports.bucketKey = bucketKey;
+module.exports.fnv1a32 = fnv1a32;
