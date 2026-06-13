@@ -1123,6 +1123,10 @@ class Application {
       this.dependencies.meshPipeManager.coordination = this.dependencies.coordination;
       this.dependencies.meshPipeManager.peerMessaging = clusterAdapter.peerMessaging;
       this.dependencies.meshPipeManager.peerDispatcher = clusterAdapter.peerDispatcher;
+      // Wire member:left → outer-map cleanup (Wave 8 Stream 8.4).
+      if (clusterAdapter.clusterManager) {
+        this.dependencies.meshPipeManager.setClusterManager(clusterAdapter.clusterManager);
+      }
     }
 
     // Leader-elected singleton workers — only one pod in the cluster runs each.

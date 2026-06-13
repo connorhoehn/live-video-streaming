@@ -147,6 +147,35 @@ class MeshPipeManager extends EventEmitter {
     this._localArnProducers = new Map();
 
     this._scanTimer = null;
+
+    // Optional clusterManager for member:left subscription. Set via
+    // setClusterManager() (called from app.js after clusterAdapter.initialize()).
+    // Kept null if the caller doesn't inject one (test rigs, legacy setups).
+    this._clusterManager = null;
+    // Bound handler stored so we can remove it cleanly in stop().
+    this._onMemberLeft = null;
+  }
+
+  /**
+   * Wire the distributed-core ClusterManager so MeshPipeManager can subscribe
+   * to `member:left` and eagerly tear down outer-map entries for the departed
+   * node. Must be called before start() for the subscription to be active from
+   * the first scan tick. Calling after start() is also safe — it will add the
+   * listener immediately.
+   *
+   * @param {import('events').EventEmitter|null} cm
+   */
+  setClusterManager(cm) {
+    // Remove any previous listener before re-wiring (idempotent).
+    if (this._onMemberLeft && this._clusterManager) {
+      try { this._clusterManager.removeListener('member:left', this._onMemberLeft); } catch (_) {}
+    }
+    this._clusterManager = cm;
+    if (!cm || typeof cm.on !== 'function') return;
+    this._onMemberLeft = (nodeId) => {
+      this._teardownPipesForNode(nodeId);
+    };
+    cm.on('member:left', this._onMemberLeft);
   }
 
   start() {
@@ -245,6 +274,13 @@ class MeshPipeManager extends EventEmitter {
     if (this._idleSweepTimer) {
       clearInterval(this._idleSweepTimer);
       this._idleSweepTimer = null;
+    }
+    // Remove the member:left listener to prevent stale callbacks from firing
+    // after the manager has been stopped (e.g. during test teardown or graceful
+    // pod shutdown where clusterManager outlives MeshPipeManager).
+    if (this._onMemberLeft && this._clusterManager) {
+      try { this._clusterManager.removeListener('member:left', this._onMemberLeft); } catch (_) {}
+      this._onMemberLeft = null;
     }
   }
 
@@ -850,6 +886,75 @@ class MeshPipeManager extends EventEmitter {
       const info = this.pipedProducers.get(producerId);
       if (info) yield { producerId, info };
     }
+  }
+
+  /**
+   * Tear down ALL state keyed on a departed cluster node. Called by the
+   * `member:left` event handler (see setClusterManager) and also exposed as
+   * a public method so callers that don't use setClusterManager can invoke it
+   * directly (e.g. an integration test or a higher-level manager).
+   *
+   * Steps:
+   *   1. Evict the outbound pipe transport (if we hold one).
+   *   2. Close every piped Producer whose source is the departing node and
+   *      remove it from both the primary `pipedProducers` map and the
+   *      `_pipedByArn` secondary index.
+   *   3. Remove the node from `_pipeActivity` bookkeeping.
+   *   4. Remove the node from `_knownPeers` so a same-id reconnect is treated
+   *      as a fresh join on the next _scan tick.
+   *
+   * This is distinct from `teardownPipesForRoom` (which tears down by ARN)
+   * and from `evictPipe` (which only tears down the transport-level pipe, not
+   * the piped producer records on top of it).
+   *
+   * @param {string} nodeId
+   */
+  _teardownPipesForNode(nodeId) {
+    if (!nodeId) return;
+
+    // 1. Evict the outbound pipe (transport + reset notification to peer).
+    //    If the peer just left the cluster the reset RPC will fail — that is
+    //    expected and logged at warn level inside evictPipe / _sendResetTo.
+    if (this.pipes.has(nodeId)) {
+      this.evictPipe(nodeId, `member:left — nodeId ${nodeId}`);
+    }
+
+    // 2. Close piped producers whose source is the departed node.
+    let closedProducers = 0;
+    for (const [producerId, info] of this.pipedProducers) {
+      if (!info || info.sourceNodeId !== nodeId) continue;
+
+      // Try to close the live mediasoup producer so its observer fires and
+      // the `producerUnpiped` event is emitted (notifying RecordingManager).
+      const live = this.transportManager
+        && typeof this.transportManager.getProducer === 'function'
+        && this.transportManager.getProducer(producerId);
+      if (live && !live.closed) {
+        try { live.close(); } catch (_) {}
+      }
+
+      // Remove from primary map.
+      this.pipedProducers.delete(producerId);
+
+      // Remove from secondary ARN index.
+      if (info.roomId) {
+        const arnSet = this._pipedByArn.get(info.roomId);
+        if (arnSet) {
+          arnSet.delete(producerId);
+          if (arnSet.size === 0) this._pipedByArn.delete(info.roomId);
+        }
+      }
+      closedProducers += 1;
+    }
+
+    // 3. Drop activity-map entry.
+    this._pipeActivity.delete(nodeId);
+
+    // 4. Remove from known-peers so a same-id reconnect triggers late-join
+    //    replay on the next _scan tick.
+    this._knownPeers.delete(nodeId);
+
+    log.info({ nodeId, closedProducers }, 'member:left — outer-map cleanup done');
   }
 
   async teardownPipesForRoom(roomId) {
