@@ -10,6 +10,7 @@ const playbackTokensHandler = require('./playbackTokens');
 const { playlist: hlsPlaylist, segment: hlsSegment } = require('./hls');
 const { post: timedMetadataPost } = require('./timedMetadata');
 const { post: chatTokensPost } = require('./chatTokens');
+const { postChatEvent } = require('./chat-events');
 const playbackAuthMiddleware = require('../../auth/playbackAuth');
 const { createClip, listClips, getClip, downloadClip, deleteClip } = require('./clips');
 const DvrPlaylist = require('../../dvr/DvrPlaylist');
@@ -2027,6 +2028,13 @@ module.exports = (deps) => {
   r.post('/:arn/chat/ban', express.json({ limit: '4kb' }), banUser(deps));
   r.delete('/:arn/chat/ban/:userId', unbanUser(deps));
   r.get('/:arn/chat/bans', listBans(deps));
+
+  // IVS SendEvent parity (G6 — Wave 7 Stream 4.2).
+  // Publishes a typed `chat:event` frame to all stage-WS subscribers for the
+  // channel. Admin token or channel-scoped JWT required.
+  // Unblocks 33 VNL callsites for moderation/lobby/promo events — see
+  // .agent/WAVE-7-AUDIT-CONSUMER.md G6.
+  r.post('/:arn/chat/events', express.json({ limit: '4kb' }), postChatEvent(deps));
 
   // Producers list API (hub#1063) — enumerate active producers for multi-stream WHEP
   const producersModule = require('./producers');
