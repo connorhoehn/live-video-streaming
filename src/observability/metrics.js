@@ -30,6 +30,7 @@ const log = require('../log').child({ subsystem: 'metrics' });
 // worst case is missing metrics, not a crash loop.
 // Shared stub lives in _promClientStub.js so all three metrics modules agree.
 const promClient = require('./_promClientStub');
+const { arnHash: _dcoreArnHash, CardinalityGuard, BUCKETS } = require('distributed-core');
 
 const register = new promClient.Registry();
 // Default label attached to every metric; can be overridden by explicit
@@ -124,7 +125,7 @@ const streamJitter = new promClient.Histogram({
   name: 'sfu_stream_jitter_seconds',
   help: 'Per-stream jitter in seconds (histogram, Wave 8.5)',
   labelNames: ['producer_id', 'kind', 'role', 'node_id', 'arn_hash'],
-  buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25],
+  buckets: BUCKETS.jitter,
   registers: [register]
 });
 
@@ -134,7 +135,7 @@ const streamRtt = new promClient.Histogram({
   name: 'sfu_stream_rtt_seconds',
   help: 'Per-stream round-trip time in seconds (histogram, Wave 8.5)',
   labelNames: ['producer_id', 'kind', 'role', 'node_id', 'arn_hash'],
-  buckets: [0.025, 0.05, 0.1, 0.2, 0.5, 1.0],
+  buckets: BUCKETS.rtt,
   registers: [register]
 });
 
@@ -143,67 +144,29 @@ const streamRtt = new promClient.Histogram({
 // Problem: 10K arns × 6 buckets × 3 metrics × 5 pods = ~900K Prometheus
 // series cluster-wide. Above the comfortable ceiling.
 //
-// Solution: track last-seen timestamp per arn_hash; sweep entries older
-// than 1 hour every 60s; call histogram.remove({arn_hash}) to drop the
-// Prometheus label set so dead channels don't consume memory indefinitely.
-// Cap the LRU at 50_000 entries; on overflow, evict the oldest entry
-// first (true LRU — O(1) because Map iteration is insertion-ordered and
-// each observe() moves the entry to the tail via delete+re-insert).
-const _QOE_ARN_LRU_MAX = 50_000;
-const _QOE_ARN_LRU_TTL_MS = 60 * 60 * 1000; // 1 hour
-const _qoeArnLRU = new Map(); // arn_hash → { lastSeen: number }
-
-function _qoeArnTouch(arnHashVal) {
-  if (_qoeArnLRU.has(arnHashVal)) {
-    // Move to tail (most-recently-used) by delete+re-insert.
-    _qoeArnLRU.delete(arnHashVal);
-  } else if (_qoeArnLRU.size >= _QOE_ARN_LRU_MAX) {
-    // Evict the LRU entry (first in iteration order).
-    const oldestKey = _qoeArnLRU.keys().next().value;
-    _qoeArnLRU.delete(oldestKey);
-    // Remove all label variants for this arn_hash from both histograms.
-    try { streamJitter.remove({ arn_hash: oldestKey }); } catch (_) {}
-    try { streamRtt.remove({ arn_hash: oldestKey }); } catch (_) {}
-    try { streamPacketsLost.remove({ arn_hash: oldestKey }); } catch (_) {}
-  }
-  _qoeArnLRU.set(arnHashVal, { lastSeen: Date.now() });
-}
-
-function _sweepQoeArnLRU() {
-  const cutoff = Date.now() - _QOE_ARN_LRU_TTL_MS;
-  // Collect expired keys first to avoid mutating the Map during iteration.
-  const expired = [];
-  for (const [key, val] of _qoeArnLRU) {
-    if (val.lastSeen < cutoff) expired.push(key);
-  }
-  for (const key of expired) {
-    _qoeArnLRU.delete(key);
+// Solution: dcore CardinalityGuard tracks last-seen per arn_hash, sweeps
+// entries older than 1 hour every 60s, and calls onEvict to tombstone the
+// Prometheus series via histogram.remove({arn_hash}). Cap: 50K keys.
+const qoeGuard = new CardinalityGuard({
+  maxKeys: 50_000,
+  ttlMs: 60 * 60 * 1000,     // 1h
+  sweepIntervalMs: 60_000,    // 60s
+  onEvict: (key) => {
     try { streamJitter.remove({ arn_hash: key }); } catch (_) {}
     try { streamRtt.remove({ arn_hash: key }); } catch (_) {}
     try { streamPacketsLost.remove({ arn_hash: key }); } catch (_) {}
-  }
-}
-
-// Start the sweep timer lazily on first observe call; this keeps the module
-// side-effect-free for test environments that never call observeQoeJitter /
-// observeQoeRtt (the timer would fire on a stale process and warn in tests).
-let _qoeArnSweepTimer = null;
-function _ensureQoeArnSweep() {
-  if (_qoeArnSweepTimer) return;
-  _qoeArnSweepTimer = setInterval(_sweepQoeArnLRU, 60_000);
-  if (_qoeArnSweepTimer.unref) _qoeArnSweepTimer.unref();
-}
+  },
+});
 
 /**
  * Observe jitter for a stream. `arn` is the full ARN string; it's hashed
  * internally. `producerId`, `kind`, `role` mirror the existing label set.
- * The LRU touch keeps the arn_hash alive in the sweeper.
+ * The guard touch keeps the arn_hash alive in the sweeper.
  */
 function observeQoeJitter({ producerId, kind, role, arn, jitterSec }) {
   if (typeof jitterSec !== 'number' || !isFinite(jitterSec) || jitterSec < 0) return;
   const h = arnHash(arn);
-  _qoeArnTouch(h);
-  _ensureQoeArnSweep();
+  qoeGuard.touch(h);
   try {
     streamJitter.labels(producerId || 'unknown', kind || 'unknown', role || 'unknown', nodeLabel(), h)
       .observe(jitterSec);
@@ -216,8 +179,7 @@ function observeQoeJitter({ producerId, kind, role, arn, jitterSec }) {
 function observeQoeRtt({ producerId, kind, role, arn, rttSec }) {
   if (typeof rttSec !== 'number' || !isFinite(rttSec) || rttSec < 0) return;
   const h = arnHash(arn);
-  _qoeArnTouch(h);
-  _ensureQoeArnSweep();
+  qoeGuard.touch(h);
   try {
     streamRtt.labels(producerId || 'unknown', kind || 'unknown', role || 'unknown', nodeLabel(), h)
       .observe(rttSec);
@@ -1041,22 +1003,12 @@ function setPodTransportCount(count) {
 }
 
 // hub#1236 — bounded arn hash for fan-out gauges. First 8 hex of sha256(arn)
-// keeps label cardinality at ~64 distinct series at 1000-channel scale
-// (Prometheus best practice: <100 series per metric). A tiny in-process cache
-// avoids re-hashing the same ARN on every WHIP/WHEP — the cache is bounded
-// to MAX_ARN_HASH_CACHE entries; on overflow we drop the whole thing rather
-// than evict-by-LRU (avoids touching every gauge series mid-scrape).
-const _crypto = require('crypto');
-const MAX_ARN_HASH_CACHE = 4096;
-const _arnHashCache = new Map();
+// keeps label cardinality at ~64 distinct series at 1000-channel scale.
+// Delegated to dcore's arnHash (4096-entry LRU cache, identical semantics).
+// The null/undefined guard is preserved here: dcore throws on non-strings.
 function arnHash(arn) {
   if (!arn || typeof arn !== 'string') return 'unknown';
-  const cached = _arnHashCache.get(arn);
-  if (cached) return cached;
-  const h = _crypto.createHash('sha256').update(arn).digest('hex').slice(0, 8);
-  if (_arnHashCache.size >= MAX_ARN_HASH_CACHE) _arnHashCache.clear();
-  _arnHashCache.set(arn, h);
-  return h;
+  return _dcoreArnHash(arn);
 }
 
 // hub#1236 — `kind` validation. The label set is exactly
@@ -1392,10 +1344,8 @@ module.exports = {
   // observeQoeJitter / observeQoeRtt helpers instead of direct gauge writes.
   // Exposed here for test introspection.
   qoeHistograms: { streamJitter, streamRtt, streamPacketsLost },
-  // Exposed for test control of the LRU sweeper internals.
-  _qoeArnLRU,
-  _sweepQoeArnLRU,
-  _qoeArnSweepTimer: () => _qoeArnSweepTimer,
+  // Exposed for test control of the CardinalityGuard (replaces _qoeArnLRU).
+  qoeGuard,
   counters: {
     icePairSelected, meshPipeBytes, egressBytes, recordingBytes,
     // closed-set label-drop tally
