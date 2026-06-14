@@ -185,9 +185,19 @@ spec:
             requests:
               cpu: 50m
               memory: 256Mi
+              # Disk pressure mitigation (#109). /tmp/recordings, HLS sessions,
+              # thumbnails, and ffmpeg stderr logs accumulate on the kubelet's
+              # ephemeral storage. Without requests/limits, the kubelet
+              # oversubscribes the node and evicts pods when the node hits its
+              # disk-pressure threshold (~2 GiB free on EKS spot nodes).
+              # Request 2Gi so scheduler picks nodes that can host it; limit
+              # at 4Gi so a runaway producer can't take down the node.
+              # See .agent/SMOKE-1PEER-CLUSTER-2026-06-13.md "Blocker B".
+              ephemeral-storage: 2Gi
             limits:
               cpu: 500m
               memory: 512Mi
+              ephemeral-storage: 4Gi
           readinessProbe:
             httpGet:
               path: /api/health
@@ -214,4 +224,9 @@ spec:
             secretName: jwt-keys
             optional: true  # falls back to ephemeral per-pod keys if absent
         - name: recordings
-          emptyDir: {}
+          emptyDir:
+            # Hard cap on the recordings tmpfs so a runaway ffmpeg can't fill
+            # the node disk (#109). 3Gi keeps room for HLS sessions + thumbnails
+            # alongside MP4 segments under the 4Gi ephemeral-storage limit
+            # above (with 1Gi headroom for /tmp/* outside the mount).
+            sizeLimit: 3Gi
