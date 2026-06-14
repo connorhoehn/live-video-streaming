@@ -1816,7 +1816,13 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  r.get('/', async (req, res) => {
+  // GET / — channel list (enumeration).
+  // Auth: adminAuth — any unauthenticated caller could enumerate all active
+  // channels including ARNs, stream keys, webhook URLs, and recording config.
+  // WSG gatewayApi.ts currently calls this browser-direct; until that path
+  // routes through platform-api (or presents an ADMIN_TOKEN), it will receive
+  // 401.  See WSG-INTEGRATION-SCOPE-2026-06-13.md §3b + §5 Q1.
+  r.get('/', adminAuth, async (req, res) => {
     try { res.json(await channelStore.list()); }
     catch (e) { res.status(500).json({ error: e.message }); }
   });
@@ -2047,7 +2053,13 @@ module.exports = (deps) => {
   // this so users don't drop into a half-ready room (publishers present
   // but DTLS not done → WHEPs 425 → tiles flicker). See producers.js
   // buildReadiness for the state machine (empty / pending / ready).
-  r.get('/:arn/ready', producersModule.readinessHandler(deps));
+  //
+  // Auth: adminAuth — exposes per-participant DTLS state and producer
+  // topology (participantIds, kinds, dtlsState). WSG gatewayApi.ts
+  // currently calls this browser-direct (AUDIT-CROSS-REPO-2026-06-13 §3b);
+  // it will receive 401 until that path routes through platform-api or
+  // presents an ADMIN_TOKEN.  See WSG-INTEGRATION-SCOPE-2026-06-13.md §5 Q1.
+  r.get('/:arn/ready', adminAuth, producersModule.readinessHandler(deps));
 
   // Channel-scoped media transport API (mediasoup-client compatible).
   r.use('/:arn', channelTransports(deps));

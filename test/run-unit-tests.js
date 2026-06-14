@@ -239,6 +239,9 @@ const UNIT_TESTS = [
   // DTLS role-mapping regression contract (bug f161753, 2026-06-13).
   // Fails if dtlsRoleFromOffer is re-inverted (setup:actpass→'server' collision path).
   'integration/whip-dtls-role-contract.test.js',
+  // Wave 9 Layer 1 — auth-gate GET /api/channels + GET /api/channels/:arn/ready
+  // (WSG-INTEGRATION-SCOPE-2026-06-13 §3b browser-direct LVS route gaps).
+  'api/channels/auth-gate-browse.test.js',
   // F7 audit fix: pipe-produce must use producer.id (not pipeConsumer.id).
   'mesh/MeshPipeManager-pipe-produce-id.test.js',
   // Wave 9.5: sfu_pipe_orphan_targets gauge — silent-regression guard.
@@ -250,6 +253,8 @@ const UNIT_TESTS = [
   // Wave 9.7 — distributed-core pin bump compat (arnHash hex, closedSet API, createGuardedHistogram, LeasedKVLock)
   'integration/dcore-bump-compat.test.js',
 ];
+
+// NOTE: api/channels/auth-gate-browse.test.js is also registered above in UNIT_TESTS.
 
 // Integration tests that require live cluster (excluded from `npm test`)
 const INTEGRATION_TESTS = [
@@ -305,6 +310,8 @@ const NODE_TEST_FILES = [
   'hls/hls-muxer-mux-loop.test.js',
   // Wave 9.4 / H18 — WorkerPool workerEvicted + TransportManager handle eviction
   'managers/worker-pool-eviction.test.js',
+  // Wave 9 Layer 1 — auth-gate GET /api/channels + GET /api/channels/:arn/ready
+  'api/channels/auth-gate-browse.test.js',
 ];
 
 async function runTest(file) {
