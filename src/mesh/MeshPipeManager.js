@@ -636,10 +636,34 @@ class MeshPipeManager extends EventEmitter {
       }
       const pipeConsumer = await info.transport.consume({ producerId: producer.id });
 
+      // Prescribed producer ID convention (F7 / ADR-003):
+      //
+      // mediasoup's own Router.pipeToRouter(keepId=true) passes the ORIGINAL
+      // producer's id as the `id` field of the remote produce() call — NOT
+      // the consumer's id. See mediasoup Router.js:620:
+      //   id: keepId ? producer.id : utils.generateUUIDv4()
+      //
+      // Using producer.id means:
+      //   1. The idempotency guard (pipedProducers.has(id)) deduplicates on
+      //      the canonical stream identity. Each concurrent fan-out of the
+      //      SAME producer carries the same id, so only one produce() call
+      //      reaches mediasoup regardless of how many parallel ensurePipe()
+      //      races complete simultaneously.
+      //   2. The receiver can look up the original producer by id without
+      //      needing the originalProducerId field separately.
+      //   3. The convention is transport-namespaced: mediasoup's
+      //      produce({id}) scopes uniqueness to the transport, so
+      //      producer.id on different pipe transports are independent.
+      //
+      // The prior code used pipeConsumer.id (a freshly-minted UUID per
+      // consume() call). Two concurrent fan-outs of the same producer would
+      // carry DIFFERENT consumer UUIDs, both passing the idempotency guard
+      // and creating two pipe producers on the remote transport for the same
+      // source — double-delivery. Fix: use producer.id (audit F7).
       const result = await this._sendProduceRpc(remote, {
         sourceNodeId: this.nodeId,
         originalProducerId: producer.id,
-        id: pipeConsumer.id,
+        id: producer.id,
         kind: pipeConsumer.kind,
         rtpParameters: pipeConsumer.rtpParameters,
         paused: pipeConsumer.producerPaused,
@@ -689,7 +713,7 @@ class MeshPipeManager extends EventEmitter {
               const pipeConsumer = await info2.transport.consume({ producerId: producer.id });
               const retryResult = await this._sendProduceRpc(remote, {
                 sourceNodeId: this.nodeId, originalProducerId: producer.id,
-                id: pipeConsumer.id, kind: pipeConsumer.kind,
+                id: producer.id, kind: pipeConsumer.kind,
                 rtpParameters: pipeConsumer.rtpParameters,
                 paused: pipeConsumer.producerPaused, roomId, participantId,
               });

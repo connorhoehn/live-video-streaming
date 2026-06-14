@@ -27,6 +27,7 @@ const UNIT_TESTS = [
   'middleware/traceContext.test.js',
   'observability/first-media-fanout.test.js',
   'observability/hls-segment-roll-sli.test.js',
+  'observability/metricsMiddleware.test.js',
   'observability/qoe-histograms.test.js',
   'clip-manager.test.js',
   'playback-auth.test.js',
@@ -238,6 +239,8 @@ const UNIT_TESTS = [
   // DTLS role-mapping regression contract (bug f161753, 2026-06-13).
   // Fails if dtlsRoleFromOffer is re-inverted (setup:actpass→'server' collision path).
   'integration/whip-dtls-role-contract.test.js',
+  // F7 audit fix: pipe-produce must use producer.id (not pipeConsumer.id).
+  'mesh/MeshPipeManager-pipe-produce-id.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
@@ -254,6 +257,7 @@ const INTEGRATION_TESTS = [
 // Invoked with `node --test <file>` instead of `node <file>` so describe/it
 // resolve from the test runner's globals + per-suite assertion reporting works.
 const NODE_TEST_FILES = [
+  'observability/metricsMiddleware.test.js',
   'observability/qoe-histograms.test.js',
   'auth/opsAuth.test.js',
   'auth/adminAuth.test.js',
@@ -285,6 +289,8 @@ const NODE_TEST_FILES = [
   'websocket/webrtcEvents.test.js',
   // Closes Audit-8 #1 gap (AUDIT-TEST-COVERAGE-2026-06-13): TransportManager public API
   'managers/transport-manager.test.js',
+  // F7 audit fix: pipe-produce must use producer.id (not pipeConsumer.id).
+  'mesh/MeshPipeManager-pipe-produce-id.test.js',
 ];
 
 async function runTest(file) {
