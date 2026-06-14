@@ -366,7 +366,11 @@ class TransportManager extends EventEmitter {
         type: 'producer',
         createdAt: new Date(),
         roomId: options.roomId,
-        participantId: options.participantId
+        participantId: options.participantId,
+        // H18: store the router id at create time so closeTransportsForWorker()
+        // can filter transports belonging to a crashed worker's router without
+        // requiring callers to pass a workerIndex through the call chain.
+        routerId: this.router && this.router.id,
       });
       this._indexTransportByArn(options.roomId, transport.id);
       // W6 — auto-evict the entry on transport close. _attachAutoCleanup
@@ -487,7 +491,10 @@ class TransportManager extends EventEmitter {
         type: 'consumer',
         createdAt: new Date(),
         roomId: options.roomId,
-        participantId: options.participantId
+        participantId: options.participantId,
+        // H18: same router-id annotation as producer transports — lets
+        // closeTransportsForWorker() filter without call-site changes.
+        routerId: this.router && this.router.id,
       });
       this._indexTransportByArn(options.roomId, transport.id);
       // W6 — see createProducerTransport: auto-evict the Map entry on close
@@ -731,13 +738,30 @@ class TransportManager extends EventEmitter {
 
       log.info({ consumerId: consumer.id, producerId: consumerOptions.producerId, kind: consumer.kind, transportId }, 'consumer created');
 
-      // Log when consumer closes
+      // Log when consumer closes due to transport teardown (no action needed —
+      // the transport close will destroy the consumer automatically).
       consumer.on('transportclose', () => {
         log.warn({ consumerId: consumer.id, kind: consumer.kind, reason: 'transport-closed' }, 'consumer closed');
       });
+
+      // H17 fix: explicitly close the consumer when its upstream producer is gone.
+      // Without this, the mediasoup C++ consumer object lives on, WHEP clients
+      // hang waiting for media that will never arrive, and sfu_pod_transport_count
+      // spikes until ICE consent times out (~25 s). consumer.close() is idempotent.
       consumer.on('producerclose', () => {
-        log.info({ consumerId: consumer.id, kind: consumer.kind, reason: 'producer-closed' }, 'consumer closed');
+        log.info({ consumerId: consumer.id, kind: consumer.kind }, 'consumer closing — producer gone');
+        try { consumer.close(); } catch (_) {}
+        this.emit('consumerClosed', {
+          consumerId:    consumer.id,
+          transportId,
+          reason:        'producer-closed',
+          roomId:        transportInfo.roomId,
+          participantId: transportInfo.participantId,
+        });
       });
+
+      // _consumerIndex cleanup: fires whenever the consumer closes (via producerclose
+      // above, transport close, or an explicit consumer.close() call).
       if (consumer.observer && typeof consumer.observer.once === 'function') {
         consumer.observer.once('close', () => {
           this._consumerIndex.delete(consumer.id);
@@ -1054,6 +1078,50 @@ class TransportManager extends EventEmitter {
     this.pipeTransports.clear();
 
     return total;
+  }
+
+  /**
+   * Wave 9.4 / H18 — evict stale transport handles that belonged to a crashed
+   * mediasoup worker's router.
+   *
+   * Called from app.js in response to WorkerPool's `workerEvicted` event.
+   * Closing each transport fires its observer.once('close') handler, which
+   * removes it from this.transports + the secondary indexes — the same cleanup
+   * chain that fires on normal ICE/DTLS close. We do NOT clear the maps
+   * ourselves here; the observer handlers own that responsibility.
+   *
+   * @param {string} routerId  The router.id that was on the dying worker
+   *                           (captured by WorkerPool before `_createWorker`
+   *                           replaces the routers[index] slot).
+   * @returns {number}         Number of transport handles that were closed.
+   */
+  closeTransportsForWorker(routerId) {
+    if (!routerId) return 0;
+    let closed = 0;
+
+    // Snapshot the entries — we cannot iterate and mutate a Map simultaneously.
+    const entries = Array.from(this.transports.values());
+    for (const info of entries) {
+      if (info.routerId !== routerId) continue;
+      try {
+        info.transport.close(); // fires observer.once('close') → removes from maps
+      } catch (err) {
+        log.warn({ err: err.message, transportId: info.transport && info.transport.id, routerId },
+          'error closing transport for dead worker (H18)');
+      }
+      closed++;
+    }
+
+    if (closed > 0) {
+      log.info({ routerId, closed }, 'H18: evicted stale transport handles for dead worker');
+      try {
+        const metrics = require('../observability/metrics');
+        metrics.incWorkerEvictedTransports(routerId, closed);
+        metrics.setPodTransportCount(this.transports.size);
+      } catch (_) { /* metrics must never crash the eviction path */ }
+    }
+
+    return closed;
   }
 
   /**
