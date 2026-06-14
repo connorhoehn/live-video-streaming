@@ -278,6 +278,27 @@ module.exports = (deps) => {
   const arn = decodeURIComponent(req.params.arn);
   req._arn = arn;
 
+  // Wave 8.9 — OTLP span for the WHEP exchange. No-op when OTLP_ENABLED!=1
+  // (tracing.getTracer returns a noop tracer). Span is ended via res.on('finish')
+  // so every exit path (201, 307, 404, 409, 503, error) closes it cleanly
+  // without per-branch instrumentation.
+  let _whepSpan = null;
+  try {
+    const _whepCtx = tracing.applyHeadSampleOverride(req);
+    _whepSpan = tracing.getTracer('lvs.whep').startSpan(
+      'lvs.whep.exchange',
+      { attributes: { 'sfu.arn': arn, 'http.method': 'POST' } },
+      _whepCtx,
+    );
+    res.on('finish', () => {
+      try {
+        _whepSpan.setAttribute('http.status_code', res.statusCode);
+        _whepSpan.setStatus(res.statusCode >= 500 ? { code: 2 /* ERROR */ } : { code: 1 /* OK */ });
+        _whepSpan.end();
+      } catch (_) { /* span end must never block response */ }
+    });
+  } catch (_) { /* tracing must never block WHEP */ }
+
   // Admission-gate 307 pickoff (D2 v1, hub#1366) — picker-pod branch.
   //
   // If hops>0 we were 307'd here by a saturated owner. Proxy to the
