@@ -1191,6 +1191,101 @@ async function testTranscriptionEnqueueNoopWhenEnqueuerAbsent() {
   assert.strictEqual(threw, false, 'stopRecording must not throw when enqueuer is absent');
 }
 
+// --- Regression: single-publisher listRecordings returns [] bug ---
+//
+// Root cause: the v3.1 zero-tracks prune gate checked only `record.tracks[]`.
+// Single-publisher (non-multi-leg) recordings never set tracks[] — they use
+// segments[] as the playback source. When a valid recording_00000.mp4 existed
+// on disk, the guard fired hasZeroTracks=true, deleted the segDir, and
+// skipped _persistRecord entirely, so listRecordings returned [].
+//
+// Fix: the gate now requires BOTH hasZeroTracks AND hasZeroSegments before
+// pruning. A session with segments[] populated is persisted even if tracks[]
+// is absent (single-publisher path).
+
+async function testSinglePublisherPersistsWithSegments() {
+  // Inject a session that simulates a completed single-publisher recording:
+  //   - segments[] has one entry (the recording_00000.mp4 was uploaded)
+  //   - legSessions is absent (not multi-leg)
+  //   - perPeerUploads is absent
+  // This is the exact shape that triggered the bug.
+
+  const RecordingManager = require('../src/recording/RecordingManager');
+  const outputDir = path.join(__dirname, '../.tmp/test-recordings-single-pub');
+
+  const store = new Map();
+  const fakeChannelStore = {
+    redis: {
+      connected: true,
+      client: {
+        async rPush(key, value) {
+          if (!store.has(key)) store.set(key, []);
+          store.get(key).push(value);
+        },
+        async lTrim() {},
+        async lRange(key) { return store.get(key) || []; },
+      },
+    },
+    async get() {
+      return { recordingConfiguration: { enabled: true, destination: 'local' } };
+    },
+  };
+
+  const mgr = new RecordingManager({
+    router: mockRouter(),
+    transportManager: mockTransportManager(),
+    channelStore: fakeChannelStore,
+    roomManager: mockRoomManager(),
+    meshPipeManager: mockMeshPipeManager(),
+    webhookDispatcher: mockWebhookDispatcher(),
+    outputDir,
+  });
+
+  const arn = 'arn:test:channel:single-pub-regression';
+  const recordingId = 'test-rec-single-pub';
+
+  // ffmpegProc already exited — stopRecording won't wait on SIGTERM.
+  const fakeExitedProc = new (require('events').EventEmitter)();
+  fakeExitedProc.killed = true;
+  fakeExitedProc.exitCode = 0;
+  fakeExitedProc.kill = () => {};
+
+  const segDir = path.join(outputDir, 'fake-seg-dir-single-pub');
+  require('fs').mkdirSync(segDir, { recursive: true });
+
+  const fakeSession = {
+    recordingId,
+    startedAt: new Date(Date.now() - 5000),
+    config: { destination: 'local' },
+    // Single-publisher: segments[] carries the uploaded recording file.
+    segments: [
+      { file: 'recording_00000.mp4', key: 'ch/rec/recording_00000.mp4',
+        url: 'file:///tmp/recordings/ch/rec/recording_00000.mp4', size: 524288 },
+    ],
+    consumers: [],
+    transports: [],
+    uploadInFlight: new Map(),
+    segDir,
+    sdpPath: path.join(segDir, 'input.sdp'),
+    _stopping: false,
+    ffmpegProc: fakeExitedProc,
+    // No perPeerUploads, no legSessions — this is the single-publisher shape.
+  };
+
+  mgr.activeRecordings.set(arn, fakeSession);
+
+  await mgr.stopRecording(arn);
+
+  // listRecordings must return the persisted record via Redis.
+  const recordings = await mgr.listRecordings(arn);
+  assert.strictEqual(recordings.length, 1,
+    'single-publisher recording must appear in listRecordings (bug: was pruned because tracks[] absent)');
+  assert.strictEqual(recordings[0].recordingId, recordingId,
+    'persisted record must carry the correct recordingId');
+  assert.ok(Array.isArray(recordings[0].segments) && recordings[0].segments.length === 1,
+    'persisted record must carry segments[]');
+}
+
 // --- Run all tests ---
 
 async function run() {
@@ -1215,6 +1310,7 @@ async function run() {
     ['transcription enqueue fires when transcribe=true', testTranscriptionEnqueueFiresWhenTranscribeTrue],
     ['transcription enqueue no-op when transcribe=false', testTranscriptionEnqueueNoopWhenTranscribeFalse],
     ['transcription enqueue no-op when enqueuer absent (back-compat)', testTranscriptionEnqueueNoopWhenEnqueuerAbsent],
+    ['single-publisher recording persisted when segments[] present (regression)', testSinglePublisherPersistsWithSegments],
   ];
 
   let passed = 0;

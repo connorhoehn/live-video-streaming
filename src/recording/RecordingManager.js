@@ -1456,20 +1456,30 @@ class RecordingManager {
     }
     try { clusterMetrics.incRecordingFinalizeIntegrity(integrity); } catch (_) {}
 
-    // v3.1 — prune zero-track recordings. After Audit 3's first-RTP
-    // gate, dead publishers never get a `tracks[]` entry; if EVERY
-    // admitted leg was reaped, the recording has nothing playable and
-    // shouldn't clutter the dashboard with an unrecoverable empty card.
-    // Most common cause in local dev: kubectl-port-forward ICE-TCP
+    // v3.1 — prune recordings with no playable content. After Audit 3's
+    // first-RTP gate, dead publishers never get a `tracks[]` entry; if
+    // EVERY admitted leg was reaped, the recording has nothing playable
+    // and shouldn't clutter the dashboard with an unrecoverable empty card.
+    //
+    // IMPORTANT: single-publisher recordings (non-multi-leg path) use
+    // `segments[]` as the playback source — `tracks[]` is only populated
+    // for multi-leg (composePerPeer) sessions. The guard must check BOTH:
+    // if either has content, the recording is playable and must be
+    // persisted. Checking only `tracks[]` caused single-publisher
+    // recordings to be silently pruned and deleted, leaving `listRecordings`
+    // returning `[]` even when a valid recording_00000.mp4 existed on disk.
+    //
+    // Most common prune trigger in local dev: kubectl-port-forward ICE-TCP
     // can't complete DTLS reliably with 2+ concurrent peers, so the
     // publisher's transport stays dtlsState='new', no RTP flows, all
     // legs reap at the 8s first-RTP window. Skip persist + delete the
     // segDir so the recording list reflects what's actually playable.
     const hasZeroTracks = !Array.isArray(record.tracks) || record.tracks.length === 0;
-    if (hasZeroTracks) {
+    const hasZeroSegments = !Array.isArray(record.segments) || record.segments.length === 0;
+    if (hasZeroTracks && hasZeroSegments) {
       log.warn({ arn, recordingId: record.recordingId, segDir: s.segDir,
                  durationMs: record.durationMs },
-               'recording finalize — zero playable tracks; pruning (likely all publishers failed first-RTP gate)');
+               'recording finalize — zero playable tracks and segments; pruning (likely all publishers failed first-RTP gate)');
       try { fs.rmSync(s.segDir, { recursive: true, force: true }); } catch (_) {}
       // Still emit completion telemetry so dashboards see the attempt
       // and operators can correlate with the dead-producer counter.
