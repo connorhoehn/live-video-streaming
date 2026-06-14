@@ -527,6 +527,19 @@ class Application {
       this.dependencies.router,
       this.dependencies.mediasoupConfig
     );
+
+    // Wave 9.4 / H18 — wire per-worker transport eviction. When a mediasoup
+    // worker crashes, WorkerPool._restartWorker emits 'workerEvicted' with the
+    // dead router's id BEFORE spawning the replacement. TransportManager uses
+    // the routerId to close stale handles whose C++ objects are already gone.
+    // Without this, any WHIP/WHEP code that touches a stale transport handle
+    // after the worker restart will throw from the mediasoup C++ layer.
+    this.dependencies.workerPool.on('workerEvicted', ({ index, routerId }) => {
+      if (!this.dependencies.transportManager) return;
+      const evicted = this.dependencies.transportManager.closeTransportsForWorker(routerId);
+      log.info({ workerIndex: index, routerId, evicted }, 'H18: workerEvicted — stale transports closed');
+    });
+
     this.dependencies.routerManager = new RouterManager(
       [this.dependencies.worker],
       {

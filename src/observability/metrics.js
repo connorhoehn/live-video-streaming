@@ -646,6 +646,20 @@ const zombieChannelReleased = new promClient.Counter({
   registers: [register],
 });
 
+// Wave 9.4 / H18 — per-worker transport eviction counter (WorkerPool._restartWorker).
+// Incremented each time closeTransportsForWorker() evicts a stale handle from
+// TransportManager after a mediasoup worker crash and restart. Labeled by
+// worker_id so per-worker crash frequency is observable in production.
+// Cardinality: worker_count × pod_count — trivially bounded (typically ≤8 workers/pod).
+// Alert: sustained non-zero rate indicates a worker instability pattern that may
+// require per-worker resource limits or mediasoup version investigation.
+const workerEvictedTransports = new promClient.Counter({
+  name: 'lvs_worker_evicted_transports_total',
+  help: 'WebRTC transport handles evicted from TransportManager after a mediasoup worker crash (closeTransportsForWorker)',
+  labelNames: ['node_id', 'worker_id'],
+  registers: [register],
+});
+
 // Wave 8 Stream 8.7 — recording crash recovery.
 // Incremented by the recording-sweeper worker each time it transitions an
 // orphaned recording session (pod died mid-recording) to state=failed:incomplete.
@@ -663,6 +677,15 @@ const recordingOrphanAdopted = new promClient.Counter({
 
 function incZombieChannelReleased() {
   try { zombieChannelReleased.labels(nodeLabel()).inc(); } catch (_) { /* defensive */ }
+}
+
+// Wave 9.4 / H18 — increment the worker-evicted-transports counter.
+// workerId: string or number identifying the crashed worker (typically the
+// worker index). count: number of transport handles evicted (default 1).
+function incWorkerEvictedTransports(workerId, count = 1) {
+  const wid = workerId != null ? String(workerId) : 'unknown';
+  const n = Math.max(1, Math.floor(Number(count)) || 1);
+  try { workerEvictedTransports.labels(nodeLabel(), wid).inc(n); } catch (_) { /* defensive */ }
 }
 
 // Wave 8 Stream 8.7 — recording orphan adoption counter helper.
@@ -1514,6 +1537,8 @@ module.exports = {
   incZombieChannelReleased,
   // Wave 8 Stream 8.7 — recording crash recovery orphan adoption
   incRecordingOrphanAdopted,
+  // Wave 9.4 / H18 — per-worker transport eviction on _restartWorker
+  incWorkerEvictedTransports,
   // Wave 8.5 — per-ARN QoE histogram helpers (jitter + rtt)
   observeQoeJitter,
   observeQoeRtt,

@@ -10,10 +10,12 @@
 
 const mediasoup = require('mediasoup');
 const os = require('os');
+const EventEmitter = require('events');
 const log = require('../log').child({ subsystem: 'worker-pool' });
 
-class WorkerPool {
+class WorkerPool extends EventEmitter {
   constructor() {
+    super();
     this.workers = [];
     this.routers = [];
     this.webRtcServers = [];
@@ -320,6 +322,18 @@ class WorkerPool {
         log.warn({ workerIndex: index, err: err.message }, 'error closing dead worker');
       }
     }
+
+    // Wave 9.4 / H18: capture the dead router's id BEFORE _createWorker()
+    // replaces routers[index]. TransportManager uses this id to evict stale
+    // handles that were created on the old router's C++ objects — those
+    // objects are now gone and any access to them from JS throws or silently
+    // misbehaves. Emitting before _createWorker() guarantees the eviction
+    // runs while the old routerId is still the one stamped on transportInfo
+    // entries (new transports created after the replacement will get the new
+    // router's id and will not be evicted). If TransportManager hasn't been
+    // wired by app.js yet the event is a no-op.
+    const deadRouterId = this.routers[index] && this.routers[index].id;
+    this.emit('workerEvicted', { index, routerId: deadRouterId });
 
     await this._createWorker(index);
   }
