@@ -338,3 +338,5 @@ Run these after deploys or DTLS/recording fixes to confirm end-to-end behaviour.
 |---|---|
 | `scripts/validate-recording.sh` | Recording pipeline via direct pod-IP (in-cluster wcli → sfu-0 WHIP → MP4 on disk) |
 | `scripts/validate-cluster-recording.sh` | Recording pipeline via external NLB (wcli → ingress → SFU → MP4 > 10 KB → ffprobe → state=finalized) |
+| `scripts/validate-multi-publisher.sh` | Two concurrent WHIP publishers (red/blue lavfi) on one channel + one WHEP viewer; asserts >= MIN_BYTES received and reports per-publisher pod placement via /api/debug/state (confirms cross-pod mesh-pipe fan-out when publishers land on different pods) |
+| `scripts/validate-multi-channel.sh` | 10 channels × 10 concurrent publishers × 10 concurrent WHEP viewers; asserts each viewer received >= MIN_BYTES and checks room-affinity spread (no single pod should own > 60 % of channels across a 3-pod cluster) |
