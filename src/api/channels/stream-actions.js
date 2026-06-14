@@ -174,10 +174,22 @@ function getStream(deps) {
       } catch (_) { /* best-effort */ }
     }
 
-    return res.status(200).json({
+    // IVS GetStream envelope shape: wrap stream fields in a `stream` object
+    // so VNL callers reading `response.stream?.viewerCount` work correctly.
+    // Top-level fields preserved for back-compat with existing LVS consumers.
+    const streamEnvelope = {
       arn,
       state: live ? 'LIVE' : 'OFFLINE',
       startTime: live ? startTime : null,
+      viewerCount,
+      channelArn: arn,
+    };
+    return res.status(200).json({
+      stream: streamEnvelope,
+      // back-compat: top-level mirror of the envelope fields.
+      arn,
+      state: streamEnvelope.state,
+      startTime: streamEnvelope.startTime,
       viewerCount,
       channel: { arn },
     });

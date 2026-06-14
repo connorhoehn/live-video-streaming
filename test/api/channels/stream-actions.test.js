@@ -234,6 +234,38 @@ async function testGetStreamViewerCount() {
   assert.strictEqual(res.body.viewerCount, 42);
 }
 
+async function testGetStreamIvsEnvelope() {
+  // VNL reads `response.stream?.viewerCount` per the IVS GetStream shape.
+  // Ensure the response includes the `stream` envelope alongside the
+  // back-compat top-level fields.
+  console.log("  7. GetStream: includes IVS-shape `stream` envelope (VNL compat)");
+
+  const arn = TEST_ARN;
+  const deps = {
+    channelStore: mockChannelStore({ channels: { [arn]: { arn } } }),
+    roomManager: mockRoomWithProducer(arn, 'prod-1', 'pid-1'),
+    transportManager: mockTransportManager({ liveProducerIds: ['prod-1'] }),
+    channelRouter: mockChannelRouter(),
+    viewerTracker: mockViewerTracker(7),
+  };
+  const handler = getStream(deps);
+  const req = makeReq({ arn });
+  const res = makeRes();
+  await handler(req, res);
+
+  assert.strictEqual(res.statusCode, 200);
+  // Envelope present
+  assert.ok(res.body.stream, 'response has stream envelope');
+  assert.strictEqual(res.body.stream.arn, arn);
+  assert.strictEqual(res.body.stream.state, 'LIVE');
+  assert.strictEqual(res.body.stream.viewerCount, 7);
+  assert.strictEqual(res.body.stream.channelArn, arn, 'channelArn inside envelope');
+  // Back-compat top-level mirror still present
+  assert.strictEqual(res.body.state, 'LIVE');
+  assert.strictEqual(res.body.viewerCount, 7);
+  assert.deepStrictEqual(res.body.channel, { arn });
+}
+
 async function testGetStreamPipedProducer() {
   console.log('  7. GetStream: piped producer counts as LIVE');
 
@@ -416,6 +448,7 @@ async function run() {
   await testGetStream401NoToken();
   await testGetStream200AdminToken();
   await testGetStreamViewerCount();
+  await testGetStreamIvsEnvelope();
   await testGetStreamPipedProducer();
   await testStopStreamSuccess();
   await testStopStream404UnknownArn();
@@ -423,7 +456,7 @@ async function run() {
   await testStopStream401NoToken();
   await testStopStreamClosesAllProducers();
 
-  console.log('All stream-actions tests passed (12 tests)\n');
+  console.log('All stream-actions tests passed (13 tests)\n');
 }
 
 if (require.main === module) {
