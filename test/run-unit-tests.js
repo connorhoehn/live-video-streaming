@@ -242,6 +242,9 @@ const UNIT_TESTS = [
   // Wave 9 Layer 1 — auth-gate GET /api/channels + GET /api/channels/:arn/ready
   // (WSG-INTEGRATION-SCOPE-2026-06-13 §3b browser-direct LVS route gaps).
   'api/channels/auth-gate-browse.test.js',
+  // Wave 9 Layer 1 — health/info/stats/producers auth gate (audit finding #5).
+  // /api/health stays public (k8s probe); /api/health/detailed + /info + /stats/* + /producers gated.
+  'api/health-info-stats-auth-gate.test.js',
   // F7 audit fix: pipe-produce must use producer.id (not pipeConsumer.id).
   'mesh/MeshPipeManager-pipe-produce-id.test.js',
   // Wave 9.5: sfu_pipe_orphan_targets gauge — silent-regression guard.
@@ -312,6 +315,8 @@ const NODE_TEST_FILES = [
   'managers/worker-pool-eviction.test.js',
   // Wave 9 Layer 1 — auth-gate GET /api/channels + GET /api/channels/:arn/ready
   'api/channels/auth-gate-browse.test.js',
+  // Wave 9 Layer 1 — health/info/stats/producers auth gate (audit finding #5).
+  'api/health-info-stats-auth-gate.test.js',
 ];
 
 async function runTest(file) {

@@ -210,6 +210,13 @@ function mountRoutingHandlers(parentRouter, deps) {
 }
 
 module.exports = (dependencies) => {
+  // Auth-bypass startup warn — LVS_AUTH_BYPASS=true is dev-only.
+  // Log at warn level so it appears in shared / staging envs where operators
+  // might not notice the flag was left on (audit finding #5 follow-up).
+  if (process.env.LVS_AUTH_BYPASS === 'true') {
+    log.warn('AUTH BYPASS ENABLED (LVS_AUTH_BYPASS=true) — never set in shared envs');
+  }
+
   // Channel routing surface — /api/route/:arn + /api/cluster/topology.
   // Mounted EARLY so the static `/route/:arn` path can't be shadowed by a
   // later wildcard mount (admin/channels uses a routes object so :arn
@@ -359,38 +366,39 @@ module.exports = (dependencies) => {
     res.json(dependencies.router.rtpCapabilities);
   });
 
-  // Health check endpoint
+  // Health check endpoint — minimal public probe used by k8s readiness/liveness.
+  // Returns only nodeId + status so unauthenticated kubelet probes cannot read
+  // transport counts, CPU%, memory%, PID, or connection info (audit finding #5).
+  // Full system metrics are at GET /api/health/detailed (adminAuth required).
   router.get('/health', (req, res) => {
-    const nodeId = req.nodeId || 'unknown';
-    
+    const nodeId = req.nodeId || process.env.NODE_ID || 'unknown';
+    res.json({ nodeId, status: 'ok', timestamp: new Date().toISOString() });
+  });
+
+  // Detailed health — full system metrics behind adminAuth.
+  // Replaces the old unauthenticated /api/health payload (audit finding #5).
+  // Admin UI + monitoring dashboards should use this endpoint.
+  router.get('/health/detailed', adminAuth, (req, res) => {
+    const nodeId = req.nodeId || process.env.NODE_ID || 'unknown';
     try {
-      // Get system metrics
       const cpuUsage = process.cpuUsage();
       const memUsage = process.memoryUsage();
-      
-      // Calculate CPU percentage (simplified)
       const cpuPercent = Math.min(100, (cpuUsage.user + cpuUsage.system) / 10000);
-      
-      // Calculate memory percentage
       const memPercent = (memUsage.heapUsed / memUsage.heapTotal) * 100;
-      
-      // Get connection count from peer manager
-      const connections = dependencies.peerManager ? dependencies.peerManager.getActivePeerCount() : 0;
-      
-      // Get router info
-      const routerInfo = dependencies.router ? {
-        id: dependencies.router.id,
-        closed: dependencies.router.closed
-      } : null;
-      
-      // Get transport counts
-      const transportCounts = dependencies.transportManager ? {
-        producers: dependencies.transportManager.getProducerCount(),
-        consumers: dependencies.transportManager.getConsumerCount(),
-        transports: dependencies.transportManager.getTransportCount()
-      } : {};
-      
-      const healthData = {
+      const connections = dependencies.peerManager
+        ? dependencies.peerManager.getActivePeerCount()
+        : 0;
+      const routerInfo = dependencies.router
+        ? { id: dependencies.router.id, closed: dependencies.router.closed }
+        : null;
+      const transportCounts = dependencies.transportManager
+        ? {
+            producers: dependencies.transportManager.getProducerCount(),
+            consumers: dependencies.transportManager.getConsumerCount(),
+            transports: dependencies.transportManager.getTransportCount(),
+          }
+        : {};
+      res.json({
         nodeId,
         status: 'healthy',
         timestamp: new Date().toISOString(),
@@ -404,17 +412,16 @@ module.exports = (dependencies) => {
           platform: process.platform,
           version: process.version,
           pid: process.pid,
-          memoryUsage: memUsage
-        }
-      };
-      
-      res.json(healthData);
-    } catch (error) {
-      console.error('❌ Health check error:', error);
-      res.status(500).json({
+          memoryUsage: memUsage,
+        },
+      });
+    } catch (err) {
+      log.error({ err: err.message }, 'health/detailed assembly error');
+      res.status(503).json({
+        nodeId,
         status: 'unhealthy',
-        error: error.message,
-        timestamp: new Date().toISOString()
+        reason: err.message,
+        timestamp: new Date().toISOString(),
       });
     }
   });
@@ -500,28 +507,32 @@ module.exports = (dependencies) => {
   router.get('/rooms/:roomId', deprecationWarning('/rooms/:roomId', 'GET /api/channels/:arn'), getRoomInfo(dependencies));
   router.delete('/rooms/:roomId', deprecationWarning('/rooms/:roomId', 'DELETE /api/channels/:arn'), deleteRoom(dependencies));
 
-  // Statistics endpoints
-  router.get('/stats', getStats(dependencies));
-  router.get('/stats/node', (req, res) => {
+  // Statistics endpoints — auth-gated (adminAuth).
+  // These expose per-metric counters (room count, transport count, producers,
+  // consumers) which map directly to cluster topology state. Audit finding #5.
+  router.get('/stats', adminAuth, getStats(dependencies));
+  router.get('/stats/node', adminAuth, (req, res) => {
     const metrics = dependencies.metricsManager.getMetrics();
     res.json(metrics.nodeStats);
   });
 
-  router.get('/stats/transport', (req, res) => {
+  router.get('/stats/transport', adminAuth, (req, res) => {
     const metrics = dependencies.metricsManager.getMetrics();
     res.json(metrics.transportStats);
   });
 
-  router.get('/stats/router', (req, res) => {
+  router.get('/stats/router', adminAuth, (req, res) => {
     const metrics = dependencies.metricsManager.getMetrics();
     res.json(metrics.routerStats);
   });
 
-  // Node information endpoint
-  router.get('/info', (req, res) => {
+  // Node information endpoint — auth-gated (adminAuth).
+  // Returns memory, uptime, stream/transport/producer/consumer counts.
+  // Audit finding #5: unauthenticated info-disclosure.
+  router.get('/info', adminAuth, (req, res) => {
     const metrics = dependencies.metricsManager.getMetrics();
     const streams = dependencies.streamManager || dependencies.roomManager || new Map();
-    
+
     res.json({
       nodeId: dependencies.metricsManager.nodeId,
       port: dependencies.metricsManager.port,
@@ -532,7 +543,7 @@ module.exports = (dependencies) => {
       transports: metrics.transportStats?.total || 0,
       producers: metrics.transportStats?.producers || 0,
       consumers: metrics.transportStats?.consumers || 0,
-      timestamp: new Date().toISOString()
+      timestamp: new Date().toISOString(),
     });
   });
 
@@ -540,8 +551,10 @@ module.exports = (dependencies) => {
   router.post('/streams/create', deprecationWarning('/streams/create', 'POST /api/channels/:arn/whip'), createStream(dependencies.streams, dependencies.metricsManager));
   router.get('/streams', deprecationWarning('/streams', 'GET /api/channels'), getStreams(dependencies));
 
-  // Producer management endpoints
-  router.get('/producers', getProducers(dependencies));
+  // Producer management endpoints — auth-gated (adminAuth).
+  // Exposes active producer list with participantId + roomId + streamId.
+  // Audit finding #5: unauthenticated participant enumeration.
+  router.get('/producers', adminAuth, getProducers(dependencies));
 
   // Cluster node discovery.
   // Auth-gated (adminAuth): returns pod IPs / hostnames for every cluster
