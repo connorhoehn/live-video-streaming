@@ -176,13 +176,16 @@ class RecordingSessionRegistry {
     if (!client) return [];
 
     const orphans = [];
-    let cursor = 0;
+    // node-redis v4 requires cursor as STRING for SCAN ('arguments[1]" must be
+    // of type "string | Buffer"' error otherwise). Match the convention used in
+    // src/services/webhookDispatcher.js — start at '0' and compare string-wise.
+    let cursor = '0';
     const pattern = 'recording:active:*';
 
     try {
       do {
         const result = await client.scan(cursor, { MATCH: pattern, COUNT: 100 });
-        cursor = result.cursor;
+        cursor = String(result.cursor);
         const keys = result.keys || [];
 
         for (const key of keys) {
@@ -220,7 +223,7 @@ class RecordingSessionRegistry {
             leaseExpiredAt: meta.leaseUntil ? new Date(meta.leaseUntil).toISOString() : null,
           });
         }
-      } while (cursor !== 0);
+      } while (cursor !== '0');
     } catch (err) {
       this._log.warn({ err: err.message }, 'listOrphaned scan failed');
     }
