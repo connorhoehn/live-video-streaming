@@ -1,4 +1,6 @@
 const log = require('../../log').child({ subsystem: 'api-channels' });
+// Wave 8.9 — OTLP tracing scaffold.
+const tracing = require('../../observability/tracing');
 // POST /api/channels/:arn/whep   Content-Type: application/sdp
 // Body = SDP offer (recvonly). Returns 201 with SDP answer body and Location header.
 // V1: consumes the first available producer of each kind in the channel.

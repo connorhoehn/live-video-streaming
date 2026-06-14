@@ -1611,6 +1611,12 @@ class Application {
       await this.servers.webServer.stop();
     }
 
+    // Wave 8.9 — flush OTLP spans before process exit so the last batch
+    // of traces is delivered to Tempo rather than dropped in-process.
+    try {
+      await require('./observability/tracing').shutdown();
+    } catch (_) { /* tracing flush must never block shutdown */ }
+
     log.info('application shutdown complete');
   }
 

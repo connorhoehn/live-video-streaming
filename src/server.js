@@ -1,3 +1,9 @@
+// Wave 8.9 — OTLP tracing scaffold.  Must be the very first require() so
+// OTel auto-instrumentation can hook into Node's module-loader before any
+// instrumented library (express, http, redis, …) is loaded.
+// No-op when OTLP_ENABLED != "1".
+require('./observability/tracing').startTracing();
+
 const Application = require('./app');
 const log = require('./log').child({ subsystem: 'server' });
 

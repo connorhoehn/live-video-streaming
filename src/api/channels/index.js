@@ -1,4 +1,7 @@
 const log = require('../../log').child({ subsystem: 'api-channels' });
+// Wave 8.9 — OTLP tracing. Lazy-required so the module loads without error
+// when OTLP_ENABLED=0.
+const tracing = require('../../observability/tracing');
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
@@ -63,6 +66,16 @@ function makeWhipHandler(deps) {
     // hub#1233 — fall back to module log if upstream middleware didn't run
     // (older test rigs mount the router without the app's traceContext).
     if (!req.log) req.log = log;
+
+    // Wave 8.9 — lvs.whip.exchange span. Covers the full WHIP handler from
+    // entry (SDP offer received) to produce/201 (media path established).
+    // No-op when OTLP_ENABLED != "1" — noop tracer returns a noop span.
+    const _whipCtx = tracing.applyHeadSampleOverride(req);
+    const _whipSpan = tracing.getTracer('lvs.whip').startSpan(
+      'lvs.whip.exchange',
+      { attributes: { 'sfu.node_id': process.env.NODE_ID || 'unknown' } },
+      _whipCtx
+    );
     // Drain guard: mirrors WHEP (whep.js:262-267). Don't accept new publishers
     // on a pod that is about to exit — the WHIP session and its producers would
     // be torn down seconds later anyway. 503 + Retry-After lets the client
@@ -292,6 +305,8 @@ function makeWhipHandler(deps) {
     }
     try {
       const arn = decodeURIComponent(req.params.arn);
+      // Wave 8.9 — stamp ARN on the span now that it's decoded.
+      try { _whipSpan.setAttribute('sfu.arn', arn); } catch (_) {}
       const sdp = req.body;
       if (typeof sdp !== 'string' || !sdp.includes('v=0')) {
         metrics.observeWhip('fail', (Date.now() - whipStart) / 1000);
@@ -670,6 +685,16 @@ function makeWhipHandler(deps) {
     } finally {
       if (gateAcquired) deps.admissionGate.release();
       metrics.observeWhip(whipOutcome, (Date.now() - whipStart) / 1000);
+      // Wave 8.9 — end the WHIP span with outcome.
+      try {
+        _whipSpan.setAttribute('sfu.whip.outcome', whipOutcome);
+        _whipSpan.setStatus(
+          whipOutcome === 'success'
+            ? { code: 1 /* OK */ }
+            : { code: 2 /* ERROR */, message: whipOutcome }
+        );
+        _whipSpan.end();
+      } catch (_) { /* spans must never crash the request path */ }
     }
   };
   return [whipAuth, whipPost];
@@ -900,6 +925,24 @@ module.exports = (deps) => {
       const location = `/api/proxy/${encodeURIComponent(owner.nodeId)}${originalUrl}`;
       res.setHeader('Location', location);
       res.setHeader('X-Sfu-Owner', owner.nodeId);
+      // Wave 8.9 — lvs.placement.redirect span: records placement decisions
+      // (307s) so Tempo traces show the picker-pod → owner-pod hop.
+      try {
+        const _redirectCtx = tracing.applyHeadSampleOverride(req);
+        const _redirectSpan = tracing.getTracer('lvs.placement').startSpan(
+          'lvs.placement.redirect',
+          {
+            attributes: {
+              'sfu.node_id': process.env.NODE_ID || 'unknown',
+              'sfu.arn': arn,
+              'sfu.owner_node_id': owner.nodeId,
+              'http.status_code': 307,
+            },
+          },
+          _redirectCtx
+        );
+        _redirectSpan.end();
+      } catch (_) { /* tracing must never block 307 */ }
       return res.status(307).type('text/plain').send(`owner is ${owner.nodeId}`);
     } catch (err) {
       (req.log || log).warn({ err: err.message }, 'redirect middleware failed');
