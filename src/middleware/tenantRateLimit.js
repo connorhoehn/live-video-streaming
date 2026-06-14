@@ -25,6 +25,7 @@
 
 'use strict';
 
+const { randomUUID } = require('crypto');
 const log = require('../log').child({ subsystem: 'tenant-rate-limit' });
 const metrics = require('../observability/metrics');
 
@@ -59,8 +60,12 @@ function tenantRateLimit({ redis, limit = 100, windowSec = 60, keyExtractor } = 
       pipeline.zRemRangeByScore(key, 0, now - windowMs);
       // 2. Count remaining in-window entries (pre-insert).
       pipeline.zCard(key);
-      // 3. Insert this request with a unique member (same-ms collision-safe).
-      pipeline.zAdd(key, [{ score: now, value: `${now}-${Math.random().toString(36).slice(2, 8)}` }]);
+      // 3. Insert this request with a unique member. randomUUID() gives 122
+      //    bits of entropy — same-ms collision is statistically impossible
+      //    even at sustained millions of req/s per node. Math.random with 6
+      //    base-36 chars would hit birthday-paradox collision (~50%) at
+      //    ~46K concurrent same-ms requests, silently dropping increments.
+      pipeline.zAdd(key, [{ score: now, value: `${now}-${randomUUID()}` }]);
       // 4. Refresh the key TTL so idle tenants don't linger indefinitely.
       pipeline.expire(key, windowSec + 1);
 
