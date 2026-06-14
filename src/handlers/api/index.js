@@ -56,7 +56,9 @@ const { disconnectSession } = require('../../api/admin/disconnect-session');
 // (platform-api, websocket-gateway) can verify SFU-minted participant tokens.
 const jwksHandler = require('../../api/jwks');
 // Prometheus scrape target — text-format /api/metrics.
-const metricsHandler = require('../../api/metrics');
+// metricsMiddleware is the extracted factory; the legacy src/api/metrics.js
+// handler is kept for reference but no longer mounted (see route below).
+const metricsMiddleware = require('../../observability/metricsMiddleware');
 const getProducers = require('../../api/producers/index');
 
 // Debug state snapshot
@@ -301,13 +303,12 @@ module.exports = (dependencies) => {
     }
   });
 
-  // Prometheus text-format scrape target. The handler defers to
-  // qoeCollector.formatPrometheus() which exposes the prom-client Registry
-  // populated by src/observability/metrics.js (legacy sfu_* metrics) and
-  // src/observability/cluster-metrics.js (dcore_* metrics). Without this
-  // mount, /api/metrics returned 404 and Grafana dashboards showed "no
-  // data" — surfaced by validate-metrics-parity.sh 2026-05-13.
-  router.get('/metrics', metricsHandler(dependencies));
+  // Prometheus text-format scrape target. metricsMiddleware() reads directly
+  // from the shared prom-client Registry (src/observability/metrics.js +
+  // cluster-metrics.js). Default mode: no auth, no cache — identical
+  // observable behavior to the previous inline handler.
+  // See .agent/METRICS-ENGINE-PHASE2-2026-06-13.md § H2-C.
+  router.get('/metrics', metricsMiddleware({}));
 
   // Global event subscriptions (IVS EventBridge equivalent)
   router.use('/event-subscriptions', eventSubscriptionsRouter(dependencies));
