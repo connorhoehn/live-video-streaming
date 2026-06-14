@@ -1418,6 +1418,46 @@ function clearConsumersPerPod(arn) {
   }
 }
 
+// Wave 9 Layer 2 — per-tenant rate-limit observability.
+//
+// tenant_id_hash uses arnHash() so cardinality is bounded regardless of
+// how many tenants are active. The raw tenantId is never stored as a label.
+//
+// Both counters carry node_id (via default labels) and tenant_id_hash.
+const tenantRateLimitAllowed = new promClient.Counter({
+  name: 'lvs_tenant_rate_limit_allowed_total',
+  help: 'Requests that passed the per-tenant sliding-window rate limit',
+  labelNames: ['node_id', 'tenant_id_hash'],
+  registers: [register],
+});
+
+const tenantRateLimitOver = new promClient.Counter({
+  name: 'lvs_tenant_rate_limit_over_total',
+  help: 'Requests that exceeded the per-tenant sliding-window rate limit (429 returned)',
+  labelNames: ['node_id', 'tenant_id_hash'],
+  registers: [register],
+});
+
+/**
+ * Increment the allowed counter for a tenant.
+ * @param {object} opts
+ * @param {string} opts.tenantId - Raw tenant ID string; hashed before labelling.
+ */
+function incTenantRateLimitAllowed({ tenantId } = {}) {
+  const h = arnHash(tenantId);
+  try { tenantRateLimitAllowed.labels(nodeLabel(), h).inc(); } catch (_) { /* defensive */ }
+}
+
+/**
+ * Increment the over-limit counter for a tenant (paired with a 429 response).
+ * @param {object} opts
+ * @param {string} opts.tenantId - Raw tenant ID string; hashed before labelling.
+ */
+function incTenantRateLimitOver({ tenantId } = {}) {
+  const h = arnHash(tenantId);
+  try { tenantRateLimitOver.labels(nodeLabel(), h).inc(); } catch (_) { /* defensive */ }
+}
+
 module.exports = {
   register,
   contentType: register.contentType,
@@ -1458,6 +1498,9 @@ module.exports = {
     authQueryTokenTotal,
     // Audit F1+F10 — DTLS fingerprint echo guard
     dtlsFingerprintEcho,
+    // Wave 9 Layer 2 — per-tenant rate-limit SLI
+    tenantRateLimitAllowed,
+    tenantRateLimitOver,
   },
   histograms: {
     dtlsHandshakeDuration, whipDuration, whepDuration, recordingDuration,
@@ -1544,5 +1587,8 @@ module.exports = {
   observeQoeRtt,
   // Audit F1+F10 — DTLS fingerprint echo guard
   incDtlsFingerprintEcho,
+  // Wave 9 Layer 2 — per-tenant rate-limit SLI
+  incTenantRateLimitAllowed,
+  incTenantRateLimitOver,
   nodeLabel
 };
