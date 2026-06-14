@@ -90,6 +90,17 @@ class RoomManager extends EventEmitter {
       throw new Error(`Room ${roomId} not found`);
     }
 
+    // Bug 5 (H6) — last-participant close race. If leaveRoom has begun the
+    // close sequence (participants emptied + _closing flag set + about to
+    // run closeRoom + rooms.delete), a concurrent joinRoom previously could
+    // land a participant in the dying room, leaving an orphan
+    // participantToRoom entry that pointed at a roomId rooms.get(roomId)
+    // no longer returned. Subsequent leaveRoom for that participant would
+    // silently return null and skip all producer/consumer cleanup.
+    if (room._closing) {
+      throw new Error(`Room ${roomId} is closing — retry join after close completes`);
+    }
+
     if (room.participants.size >= room.settings.maxParticipants) {
       throw new Error(`Room ${roomId} is full`);
     }
@@ -148,8 +159,12 @@ class RoomManager extends EventEmitter {
     log.info({ roomId, participantId, remainingCount: room.participants.size }, 'participant left');
     this.emit('participantLeft', { roomId, participantId, participant });
 
-    // Auto-close empty rooms
+    // Auto-close empty rooms. Set _closing BEFORE awaiting closeRoom so a
+    // concurrent joinRoom on the same tick rejects rather than landing in
+    // the dying room — closes the H6 race documented in
+    // .agent/AUDIT-STATE-MACHINES-2026-06-13.md Bug 5.
     if (room.participants.size === 0) {
+      room._closing = true;
       await this.closeRoom(roomId);
     }
 

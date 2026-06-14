@@ -251,6 +251,50 @@ async function testCloseRoomEmitsEvent() {
   assert.strictEqual(emitted.roomId, 'room15');
 }
 
+async function testJoinRejectedWhenRoomClosing() {
+  // Bug 5 (H6) regression: a concurrent joinRoom must reject when the
+  // room is mid-close. Simulate by setting _closing manually after creating
+  // the room, then attempting joinRoom.
+  const mgr = new RoomManager();
+  await mgr.createRoom({ roomId: 'room18' });
+  const room = mgr.getRoom('room18');
+  room._closing = true;
+
+  let threw = null;
+  try {
+    await mgr.joinRoom('room18', 'u-late');
+  } catch (e) { threw = e; }
+
+  assert.ok(threw, 'joinRoom should throw when room is _closing');
+  assert.match(threw.message, /closing/i, 'error message mentions closing');
+  assert.strictEqual(mgr.participantToRoom.has('u-late'), false, 'no orphan participantToRoom entry');
+}
+
+async function testLeaveRoomSetsClosingFlagBeforeClose() {
+  // Bug 5 (H6) regression: leaveRoom must set _closing on the room BEFORE
+  // awaiting closeRoom, so any concurrent joinRoom on the same tick sees
+  // the flag.
+  const mgr = new RoomManager();
+  await mgr.createRoom({ roomId: 'room19' });
+  await mgr.joinRoom('room19', 'u1');
+
+  const room = mgr.getRoom('room19');
+  // Patch closeRoom to capture _closing state during the await.
+  const originalCloseRoom = mgr.closeRoom.bind(mgr);
+  let observedClosingDuringClose = false;
+  mgr.closeRoom = async (rid, reason) => {
+    if (rid === 'room19') {
+      observedClosingDuringClose = room._closing === true;
+    }
+    return originalCloseRoom(rid, reason);
+  };
+
+  await mgr.leaveRoom('u1');
+
+  assert.strictEqual(observedClosingDuringClose, true,
+    '_closing must be true while closeRoom is awaited');
+}
+
 async function testGetAllRooms() {
   const mgr = new RoomManager();
   await mgr.createRoom({ roomId: 'room16' });
@@ -282,6 +326,8 @@ async function testGetAllRooms() {
   results.push(await runTest('closeRoom not found', testCloseRoomNotFound));
   results.push(await runTest('closeRoom with participants', testCloseRoomWithParticipants));
   results.push(await runTest('closeRoom emits event', testCloseRoomEmitsEvent));
+  results.push(await runTest('joinRoom rejected when _closing (H6)', testJoinRejectedWhenRoomClosing));
+  results.push(await runTest('leaveRoom sets _closing before close (H6)', testLeaveRoomSetsClosingFlagBeforeClose));
   results.push(await runTest('getAllRooms', testGetAllRooms));
 
   const passed = results.filter(Boolean).length;
