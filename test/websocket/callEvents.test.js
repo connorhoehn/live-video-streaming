@@ -8,6 +8,8 @@
  * integration loop (CLAUDE.md "Current focus"). Sibling of #1443
  * (HTTP /api/calls router) and #1449 (CallManager state machine).
  *
+ * Includes audit F1 DTLS fingerprint-echo guard tests.
+ *
  * Run: node --test test/websocket/callEvents.test.js
  */
 
@@ -15,6 +17,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const factory = require('../../src/websocket/events/callEvents');
+const metrics = require('../../src/observability/metrics');
 
 function mkSocket(id) { const e = []; return { id, emit(ev, p) { e.push({ ev, p }); }, e }; }
 function mkIo(ids = []) { const m = new Map(); for (const i of ids) m.set(i, mkSocket(i)); return { sockets: { sockets: m } }; }
@@ -28,6 +31,12 @@ function mkCall(o = {}) {
     ]),
   };
 }
+// SFU fingerprint used in transport stubs (non-echo shape)
+const SFU_FP = 'AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99';
+const SFU_DTLS = { fingerprints: [{ algorithm: 'sha-256', value: SFU_FP }], role: 'auto' };
+const CLIENT_FP = '11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00';
+const CLIENT_DTLS = { fingerprints: [{ algorithm: 'sha-256', value: CLIENT_FP }], role: 'client' };
+
 function mkMgrs(over = {}) {
   return {
     cm: {
@@ -46,8 +55,10 @@ function mkMgrs(over = {}) {
       createProducer: async () => ({ id: 'prod-1', kind: 'audio' }),
       canConsume: () => true,
       createConsumer: async () => ({ id: 'cons-1', kind: 'audio', rtpParameters: {} }),
-      createProducerTransport: async () => ({ id: 'pt', iceParameters: {}, iceCandidates: [], dtlsParameters: {} }),
-      createConsumerTransport: async () => ({ id: 'ct', iceParameters: {}, iceCandidates: [], dtlsParameters: {} }),
+      createProducerTransport: async () => ({ id: 'pt', iceParameters: {}, iceCandidates: [], dtlsParameters: SFU_DTLS }),
+      createConsumerTransport: async () => ({ id: 'ct', iceParameters: {}, iceCandidates: [], dtlsParameters: SFU_DTLS }),
+      // getTransport is called by the fingerprint-echo guard in connect-transport
+      getTransport: () => ({ dtlsParameters: SFU_DTLS }),
       ...over.tm,
     },
     rm: {
@@ -115,8 +126,9 @@ describe('call.accept', () => {
         participants: new Map([['alice', { id: 'alice', status: 'active' }], ['bob', { id: 'bob', status: 'active' }]]),
       }) },
       tm: {
-        createProducerTransport: async () => { pt++; return { id: 'pt', iceParameters: {}, iceCandidates: [], dtlsParameters: {} }; },
-        createConsumerTransport: async () => { ct++; return { id: 'ct', iceParameters: {}, iceCandidates: [], dtlsParameters: {} }; },
+        createProducerTransport: async () => { pt++; return { id: 'pt', iceParameters: {}, iceCandidates: [], dtlsParameters: SFU_DTLS }; },
+        createConsumerTransport: async () => { ct++; return { id: 'ct', iceParameters: {}, iceCandidates: [], dtlsParameters: SFU_DTLS }; },
+        getTransport: () => ({ dtlsParameters: SFU_DTLS }),
       },
       rm: { getRoom: () => ({ participants: new Map() }), joinRoom: async () => { joined++; } },
     };
@@ -127,6 +139,13 @@ describe('call.accept', () => {
       const evs = io.sockets.sockets.get(id).e.map(x => x.ev);
       assert.ok(evs.includes('call.accepted'));
       assert.ok(evs.includes('call.transport-created'));
+      // Verify both sfuDtlsParameters (new) and dtlsParameters (legacy back-compat) are emitted
+      const tce = io.sockets.sockets.get(id).e.find(x => x.ev === 'call.transport-created');
+      assert.ok(tce, 'call.transport-created event must be present');
+      assert.deepEqual(tce.p.producerTransport.sfuDtlsParameters, SFU_DTLS, 'producerTransport.sfuDtlsParameters must be set');
+      assert.deepEqual(tce.p.producerTransport.dtlsParameters, SFU_DTLS, 'producerTransport.dtlsParameters (legacy) must be set');
+      assert.deepEqual(tce.p.consumerTransport.sfuDtlsParameters, SFU_DTLS, 'consumerTransport.sfuDtlsParameters must be set');
+      assert.deepEqual(tce.p.consumerTransport.dtlsParameters, SFU_DTLS, 'consumerTransport.dtlsParameters (legacy) must be set');
     }
   });
 
@@ -241,18 +260,66 @@ describe('toggle handlers (mute/unmute/hold/unhold)', () => {
 });
 
 describe('call.connect-transport', () => {
-  it('happy delegates to transportManager.connectTransport; error → callback({error})', async () => {
+  it('happy: delegates to transportManager.connectTransport with client fingerprint; error → callback({error})', async () => {
     let args = null;
-    const { handlers } = mk({ tm: { connectTransport: async (tid, dtls) => { args = { tid, dtls }; } } });
+    const { handlers } = mk({ tm: { connectTransport: async (tid, dtls) => { args = { tid, dtls }; }, getTransport: () => ({ dtlsParameters: SFU_DTLS }) } });
     const c = cb();
-    await handlers['call.connect-transport'](mkSocket('x'), { transportId: 't1', dtlsParameters: { f: 1 } }, c.fn);
+    await handlers['call.connect-transport'](mkSocket('x'), { transportId: 't1', dtlsParameters: CLIENT_DTLS }, c.fn);
     assert.equal(c.r.v.success, true);
-    assert.deepEqual(args, { tid: 't1', dtls: { f: 1 } });
-    const { handlers: h2 } = mk({ tm: { connectTransport: async () => { throw new Error('dtls'); } } });
+    assert.deepEqual(args, { tid: 't1', dtls: CLIENT_DTLS });
+    const { handlers: h2 } = mk({ tm: { connectTransport: async () => { throw new Error('dtls'); }, getTransport: () => null } });
     const c2 = cb(); const restore = mute();
     await h2['call.connect-transport'](mkSocket('x'), {}, c2.fn);
     restore();
     assert.equal(c2.r.v.error, 'dtls');
+  });
+
+  it('fingerprint-echo guard: rejects when caller echoes SFU fingerprint + increments metric', async () => {
+    let connected = false;
+    const { handlers } = mk({ tm: {
+      connectTransport: async () => { connected = true; },
+      getTransport: () => ({ dtlsParameters: SFU_DTLS }),
+    } });
+    // Snapshot the counter before the call
+    const before = await metrics.counters.dtlsFingerprintEcho.get();
+    const beforeVal = (before.values.find(v => v.labels.source === 'callEvents') || { value: 0 }).value;
+
+    const c = cb(); const restore = mute();
+    // Send the SFU's own fingerprint as if it were the client's
+    await handlers['call.connect-transport'](mkSocket('x'), { transportId: 't1', dtlsParameters: SFU_DTLS }, c.fn);
+    restore();
+    assert.equal(connected, false, 'connectTransport must NOT be called on echo');
+    assert.ok(c.r.v.error, 'callback must receive error');
+    assert.ok(c.r.v.error.includes('sfuDtlsParameters'), 'error message must name sfuDtlsParameters');
+
+    const after = await metrics.counters.dtlsFingerprintEcho.get();
+    const afterVal = (after.values.find(v => v.labels.source === 'callEvents') || { value: 0 }).value;
+    assert.equal(afterVal, beforeVal + 1, 'lvs_dtls_fingerprint_echo_total{source=callEvents} must increment by 1');
+  });
+
+  it('fingerprint-echo guard: passes through when fingerprints differ (real client shape)', async () => {
+    let connected = false;
+    const { handlers } = mk({ tm: {
+      connectTransport: async () => { connected = true; },
+      getTransport: () => ({ dtlsParameters: SFU_DTLS }),
+    } });
+    const c = cb();
+    await handlers['call.connect-transport'](mkSocket('x'), { transportId: 't1', dtlsParameters: CLIENT_DTLS }, c.fn);
+    assert.equal(connected, true, 'connectTransport must be called when fingerprints differ');
+    assert.equal(c.r.v.success, true);
+  });
+
+  it('fingerprint-echo guard: no-ops when getTransport returns null (transport not found yet)', async () => {
+    let connected = false;
+    const { handlers } = mk({ tm: {
+      connectTransport: async () => { connected = true; },
+      getTransport: () => null,
+    } });
+    const c = cb();
+    // Even if we pass SFU_DTLS, guard can't compare (no transport) so it passes through
+    await handlers['call.connect-transport'](mkSocket('x'), { transportId: 't1', dtlsParameters: SFU_DTLS }, c.fn);
+    assert.equal(connected, true);
+    assert.equal(c.r.v.success, true);
   });
 });
 

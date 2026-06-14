@@ -1286,6 +1286,26 @@ function incStreamEventsTargetedDelivered() {
   try { streamEventsTargetedDelivered.labels(nodeLabel()).inc(); } catch (_) { /* */ }
 }
 
+// Audit F1+F10 — DTLS fingerprint echo guard.
+// Incremented when a WS client sends back the SFU's own DTLS fingerprint
+// as the "remote" fingerprint in call.connect-transport or connect-transport.
+// source ∈ {callEvents, webrtcEvents} — identifies which signalling path
+// triggered the echo detection. Cardinality: 2 sources × pod count, trivially
+// bounded. Rate rising in production indicates a client SDK bug or a proxied
+// loopback; alert at any sustained non-zero rate.
+const dtlsFingerprintEcho = new promClient.Counter({
+  name: 'lvs_dtls_fingerprint_echo_total',
+  help: 'WS connect-transport calls where the inbound dtlsParameters fingerprint matched the SFU\'s own (caller echoed sfuDtlsParameters back)',
+  labelNames: ['node_id', 'source'],
+  registers: [register],
+});
+
+const _DTLS_ECHO_SOURCES = closedSet(['callEvents', 'webrtcEvents'], { fallback: 'webrtcEvents' });
+function incDtlsFingerprintEcho(source) {
+  const s = _DTLS_ECHO_SOURCES.coerce(source);
+  try { dtlsFingerprintEcho.labels(nodeLabel(), s).inc(); } catch (_) { /* defensive */ }
+}
+
 // Wave 8 Security P0 — query-param token deprecation counter helper.
 // path is a closed set: 'playback' | 'chat_ws'.
 // 'unknown' included so closedSet accepts it as fallback (matches pre-existing behaviour).
@@ -1413,6 +1433,8 @@ module.exports = {
     hs256AcceptanceTotal,
     // Wave 8 Security P0 — query-param token deprecation
     authQueryTokenTotal,
+    // Audit F1+F10 — DTLS fingerprint echo guard
+    dtlsFingerprintEcho,
   },
   histograms: {
     dtlsHandshakeDuration, whipDuration, whepDuration, recordingDuration,
@@ -1495,5 +1517,7 @@ module.exports = {
   // Wave 8.5 — per-ARN QoE histogram helpers (jitter + rtt)
   observeQoeJitter,
   observeQoeRtt,
+  // Audit F1+F10 — DTLS fingerprint echo guard
+  incDtlsFingerprintEcho,
   nodeLabel
 };

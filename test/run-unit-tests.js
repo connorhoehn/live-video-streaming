@@ -216,6 +216,7 @@ const UNIT_TESTS = [
   'managers/CallManager.test.js',
   'websocket/callEvents.test.js',
   'websocket/roomEvents.test.js',
+  'websocket/webrtcEvents.test.js',
   // Wave 8 Security P0 — JWT-in-query-param Bearer migration (AUDIT-SECURITY-2026-06-13 #1)
   'auth/query-token-playback.test.js',
   'auth/query-token-chat-ws.test.js',
@@ -281,6 +282,7 @@ const NODE_TEST_FILES = [
   'managers/CallManager.test.js',
   'websocket/callEvents.test.js',
   'websocket/roomEvents.test.js',
+  'websocket/webrtcEvents.test.js',
   // Closes Audit-8 #1 gap (AUDIT-TEST-COVERAGE-2026-06-13): TransportManager public API
   'managers/transport-manager.test.js',
 ];

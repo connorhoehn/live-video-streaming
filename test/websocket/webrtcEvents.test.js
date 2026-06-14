@@ -19,8 +19,16 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const factory = require('../../src/websocket/events/webrtcEvents');
+const metrics = require('../../src/observability/metrics');
 
 // ── helpers ────────────────────────────────────────────────────────────────
+
+// SFU fingerprint used in transport stubs (audit F10)
+const SFU_FP = 'AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99';
+const SFU_DTLS_P = { fingerprints: [{ algorithm: 'sha-256', value: SFU_FP }], role: 'auto' };
+const SFU_DTLS_C = { fingerprints: [{ algorithm: 'sha-256', value: SFU_FP }], role: 'auto' };
+const CLIENT_FP  = '11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00';
+const CLIENT_DTLS = { fingerprints: [{ algorithm: 'sha-256', value: CLIENT_FP }], role: 'client' };
 
 function mkSocket(id) {
   const emitted = [];
@@ -42,13 +50,13 @@ function mkTransportMgr(over = {}) {
       id: 't-prod',
       iceParameters: { i: 'p' },
       iceCandidates: [{ c: 1 }],
-      dtlsParameters: { d: 'p' },
+      dtlsParameters: SFU_DTLS_P,
     }),
     createConsumerTransport: async () => ({
       id: 't-cons',
       iceParameters: { i: 'c' },
       iceCandidates: [{ c: 2 }],
-      dtlsParameters: { d: 'c' },
+      dtlsParameters: SFU_DTLS_C,
     }),
     connectTransport: async () => undefined,
     createProducer: async () => ({ id: 'p-1' }),
@@ -60,6 +68,8 @@ function mkTransportMgr(over = {}) {
       producerPaused: false,
     }),
     canConsume: () => true,
+    // getTransport is called by the fingerprint-echo guard in connect-transport
+    getTransport: () => ({ dtlsParameters: SFU_DTLS_P }),
     getProducer: () => ({
       pause: async () => undefined,
       resume: async () => undefined,
@@ -195,7 +205,9 @@ describe('create-transport', () => {
     assert.equal(cb.id, 't-prod');
     assert.deepEqual(cb.iceParameters, { i: 'p' });
     assert.deepEqual(cb.iceCandidates, [{ c: 1 }]);
-    assert.deepEqual(cb.dtlsParameters, { d: 'p' });
+    // Audit F10: both sfuDtlsParameters (new) and dtlsParameters (legacy back-compat) must be present
+    assert.deepEqual(cb.sfuDtlsParameters, SFU_DTLS_P, 'sfuDtlsParameters must be set');
+    assert.deepEqual(cb.dtlsParameters, SFU_DTLS_P, 'dtlsParameters (legacy) must be set');
     assert.deepEqual(pm.calls.addTransportToPeer, [{ sid: 's-alice', tid: 't-prod' }]);
   });
 
@@ -242,26 +254,81 @@ describe('create-transport', () => {
 // ── connect-transport ──────────────────────────────────────────────────────
 
 describe('connect-transport', () => {
-  it('happy: callback({ success: true }) after connectTransport resolves', async () => {
+  it('happy: callback({ success: true }) after connectTransport resolves with client fingerprint', async () => {
     let connected = null;
     const { handlers } = mkFactory({ tm: mkTransportMgr({
       connectTransport: async (tid, dtls) => { connected = { tid, dtls }; },
+      getTransport: () => ({ dtlsParameters: SFU_DTLS_P }),
     }) });
     const sock = mkSocket();
     let cb = null;
-    await handlers['connect-transport'](sock, { transportId: 't-1', dtlsParameters: { d: 1 } }, (r) => { cb = r; });
+    await handlers['connect-transport'](sock, { transportId: 't-1', dtlsParameters: CLIENT_DTLS }, (r) => { cb = r; });
     assert.deepEqual(cb, { success: true });
-    assert.deepEqual(connected, { tid: 't-1', dtls: { d: 1 } });
+    assert.deepEqual(connected, { tid: 't-1', dtls: CLIENT_DTLS });
   });
 
   it('error → callback({ error })', async () => {
     const { handlers } = mkFactory({ tm: mkTransportMgr({
       connectTransport: async () => { throw new Error('dtls-fail'); },
+      getTransport: () => null,
     }) });
     const sock = mkSocket();
     let cb = null;
     await handlers['connect-transport'](sock, { transportId: 't-1', dtlsParameters: {} }, (r) => { cb = r; });
     assert.equal(cb.error, 'dtls-fail');
+  });
+
+  it('fingerprint-echo guard: rejects when caller echoes SFU fingerprint + increments metric', async () => {
+    let connected = false;
+    const { handlers } = mkFactory({ tm: mkTransportMgr({
+      connectTransport: async () => { connected = true; },
+      getTransport: () => ({ dtlsParameters: SFU_DTLS_P }),
+    }) });
+    // Snapshot the counter before the call
+    const before = await metrics.counters.dtlsFingerprintEcho.get();
+    const beforeVal = (before.values.find(v => v.labels.source === 'webrtcEvents') || { value: 0 }).value;
+
+    const sock = mkSocket();
+    let cb = null;
+    // Suppress the console.error the handler emits
+    const origErr = console.error; console.error = () => {};
+    await handlers['connect-transport'](sock, { transportId: 't-1', dtlsParameters: SFU_DTLS_P }, (r) => { cb = r; });
+    console.error = origErr;
+
+    assert.equal(connected, false, 'connectTransport must NOT be called on echo');
+    assert.ok(cb.error, 'callback must receive error');
+    assert.ok(cb.error.includes('sfuDtlsParameters'), 'error message must name sfuDtlsParameters');
+
+    const after = await metrics.counters.dtlsFingerprintEcho.get();
+    const afterVal = (after.values.find(v => v.labels.source === 'webrtcEvents') || { value: 0 }).value;
+    assert.equal(afterVal, beforeVal + 1, 'lvs_dtls_fingerprint_echo_total{source=webrtcEvents} must increment by 1');
+  });
+
+  it('fingerprint-echo guard: passes through when fingerprints differ (real client shape)', async () => {
+    let connected = false;
+    const { handlers } = mkFactory({ tm: mkTransportMgr({
+      connectTransport: async () => { connected = true; },
+      getTransport: () => ({ dtlsParameters: SFU_DTLS_P }),
+    }) });
+    const sock = mkSocket();
+    let cb = null;
+    await handlers['connect-transport'](sock, { transportId: 't-1', dtlsParameters: CLIENT_DTLS }, (r) => { cb = r; });
+    assert.equal(connected, true, 'connectTransport must be called when fingerprints differ');
+    assert.deepEqual(cb, { success: true });
+  });
+
+  it('fingerprint-echo guard: no-ops when getTransport returns null', async () => {
+    let connected = false;
+    const { handlers } = mkFactory({ tm: mkTransportMgr({
+      connectTransport: async () => { connected = true; },
+      getTransport: () => null,
+    }) });
+    const sock = mkSocket();
+    let cb = null;
+    // Guard cannot compare fingerprints without a transport object — must pass through
+    await handlers['connect-transport'](sock, { transportId: 't-1', dtlsParameters: SFU_DTLS_P }, (r) => { cb = r; });
+    assert.equal(connected, true);
+    assert.deepEqual(cb, { success: true });
   });
 });
 

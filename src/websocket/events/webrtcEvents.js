@@ -7,6 +7,23 @@
 // legacy client still on the pre-WHIP signalling, but it no longer
 // initiates cross-pod fan-out.
 
+const { incDtlsFingerprintEcho } = require('../../observability/metrics');
+
+// Guard: reject connect-transport calls where the caller echoes back the SFU's
+// own DTLS fingerprint. See callEvents.js for the rationale (audit F10).
+function assertNotEchoedFingerprint(inboundDtls, sfuTransport, source) {
+  if (!inboundDtls || !sfuTransport) return;
+  const inboundFp = inboundDtls.fingerprints && inboundDtls.fingerprints[0] && inboundDtls.fingerprints[0].value;
+  const sfuFp = sfuTransport.dtlsParameters && sfuTransport.dtlsParameters.fingerprints &&
+    sfuTransport.dtlsParameters.fingerprints[0] && sfuTransport.dtlsParameters.fingerprints[0].value;
+  if (inboundFp && sfuFp && inboundFp === sfuFp) {
+    incDtlsFingerprintEcho(source);
+    throw new Error(
+      'DTLS fingerprint matches SFU\'s own — caller echoed sfuDtlsParameters back. Send YOUR fingerprint.'
+    );
+  }
+}
+
 module.exports = (transportManager, roomManager, routerManager, router, peerManager, dependencies) => {
   return {
     'get-router-capabilities': (socket, { roomId }, callback) => {
@@ -52,6 +69,10 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
           id: transport.id,
           iceParameters: transport.iceParameters,
           iceCandidates: transport.iceCandidates,
+          // sfuDtlsParameters is the authoritative field (audit F10 fix).
+          // dtlsParameters is kept for one release cycle so existing browser
+          // SDKs that haven't adopted the new name still work.
+          sfuDtlsParameters: transport.dtlsParameters,
           dtlsParameters: transport.dtlsParameters
         });
       } catch (error) {
@@ -64,6 +85,8 @@ module.exports = (transportManager, roomManager, routerManager, router, peerMana
       try {
         console.log('🔗 [TRANSPORT] Connecting transport:', transportId);
         console.log('🔗 [TRANSPORT] DTLS parameters:', dtlsParameters);
+        const sfuTransportInfo = transportManager.getTransport && transportManager.getTransport(transportId);
+        assertNotEchoedFingerprint(dtlsParameters, sfuTransportInfo, 'webrtcEvents');
         await transportManager.connectTransport(transportId, dtlsParameters);
         callback({ success: true });
       } catch (error) {

@@ -1,3 +1,23 @@
+const { incDtlsFingerprintEcho } = require('../../observability/metrics');
+
+// Guard: reject connect-transport calls where the caller echoes back the SFU's
+// own DTLS fingerprint. This is the "F1 class" confusion: the outbound
+// `sfuDtlsParameters` field carries the SFU fingerprint, but a mis-coded
+// client might send it back as the "remote" fingerprint, causing the SFU to
+// compare its own certificate against itself and fail DTLS in confusing ways.
+function assertNotEchoedFingerprint(inboundDtls, sfuTransport, source) {
+  if (!inboundDtls || !sfuTransport) return;
+  const inboundFp = inboundDtls.fingerprints && inboundDtls.fingerprints[0] && inboundDtls.fingerprints[0].value;
+  const sfuFp = sfuTransport.dtlsParameters && sfuTransport.dtlsParameters.fingerprints &&
+    sfuTransport.dtlsParameters.fingerprints[0] && sfuTransport.dtlsParameters.fingerprints[0].value;
+  if (inboundFp && sfuFp && inboundFp === sfuFp) {
+    incDtlsFingerprintEcho(source);
+    throw new Error(
+      'DTLS fingerprint matches SFU\'s own — caller echoed sfuDtlsParameters back. Send YOUR fingerprint.'
+    );
+  }
+}
+
 module.exports = (callManager, transportManager, roomManager, dependencies) => {
   return {
     'call.initiate': async (socket, data, callback) => {
@@ -239,6 +259,13 @@ module.exports = (callManager, transportManager, roomManager, dependencies) => {
       try {
         const { callId, transportId, dtlsParameters } = data;
 
+        // Back-compat: if the caller only sent the legacy `dtlsParameters` field
+        // (not the renamed `sfuDtlsParameters`), warn once. This guard fires
+        // before we look up the transport so we can't compare fingerprints yet —
+        // the echo-fingerprint check below covers the real security case.
+        const sfuTransportInfo = transportManager.getTransport && transportManager.getTransport(transportId);
+        assertNotEchoedFingerprint(dtlsParameters, sfuTransportInfo, 'callEvents');
+
         await transportManager.connectTransport(transportId, dtlsParameters);
 
         callback({ success: true });
@@ -359,12 +386,18 @@ async function setupCallMedia(call, io, transportManager, roomManager) {
           id: producerTransport.id,
           iceParameters: producerTransport.iceParameters,
           iceCandidates: producerTransport.iceCandidates,
+          // sfuDtlsParameters is the authoritative field (audit F1 fix).
+          // dtlsParameters is kept for one release cycle so existing browser
+          // SDKs that haven't adopted the new name still work.
+          sfuDtlsParameters: producerTransport.dtlsParameters,
           dtlsParameters: producerTransport.dtlsParameters
         },
         consumerTransport: {
           id: consumerTransport.id,
           iceParameters: consumerTransport.iceParameters,
           iceCandidates: consumerTransport.iceCandidates,
+          // Same dual-emit as producerTransport — see above.
+          sfuDtlsParameters: consumerTransport.dtlsParameters,
           dtlsParameters: consumerTransport.dtlsParameters
         }
       });
