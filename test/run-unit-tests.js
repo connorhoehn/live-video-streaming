@@ -241,6 +241,12 @@ const UNIT_TESTS = [
   'integration/whip-dtls-role-contract.test.js',
   // F7 audit fix: pipe-produce must use producer.id (not pipeConsumer.id).
   'mesh/MeshPipeManager-pipe-produce-id.test.js',
+  // Wave 9.5: sfu_pipe_orphan_targets gauge — silent-regression guard.
+  'mesh/pipe-orphan-targets.test.js',
+  // Wave 9.6: HlsMuxer mux loop — _tick state machine, cooldown, dedup, watchdog.
+  'hls/hls-muxer-mux-loop.test.js',
+  // Wave 9.4 / H18 — WorkerPool workerEvicted + TransportManager handle eviction
+  'managers/worker-pool-eviction.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
@@ -291,6 +297,12 @@ const NODE_TEST_FILES = [
   'managers/transport-manager.test.js',
   // F7 audit fix: pipe-produce must use producer.id (not pipeConsumer.id).
   'mesh/MeshPipeManager-pipe-produce-id.test.js',
+  // Wave 9.5: sfu_pipe_orphan_targets gauge — silent-regression guard.
+  'mesh/pipe-orphan-targets.test.js',
+  // Wave 9.6: HlsMuxer mux loop — _tick state machine, cooldown, dedup, watchdog.
+  'hls/hls-muxer-mux-loop.test.js',
+  // Wave 9.4 / H18 — WorkerPool workerEvicted + TransportManager handle eviction
+  'managers/worker-pool-eviction.test.js',
 ];
 
 async function runTest(file) {
