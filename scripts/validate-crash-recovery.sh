@@ -64,7 +64,8 @@ ARN_ENC=""
 WCLI=""
 TARGET_POD=""        # pod we kill (sfu-2 or sfu-1)
 TARGET_IP=""         # podIP of the kill target
-SIBLING_IP=""        # a sibling pod we use for metric checks
+SIBLING_IP=""        # sfu-0 — always present, used as fallback API target
+ALL_SFU_IPS=""       # space-separated IPs of ALL sfu pods (filled at step 2)
 REVERTED_FLAG=0
 
 cleanup() {
@@ -157,6 +158,16 @@ if [ -z "$SIBLING_IP" ]; then
   exit 1
 fi
 ok "sibling: sfu-0 ($SIBLING_IP)"
+
+# Collect IPs of ALL sfu pods so metric checks can sum across the whole cluster.
+# The recording-sweeper is singleton-elected — it runs on whichever pod won the
+# LeasedKVLock election, which may be any pod (not necessarily sfu-0).
+# We capture the full list here, before the kill, so we can poll all of them
+# post-kill (the target pod will have restarted but won't have the old counter).
+ALL_SFU_IPS=$(kubectl -n "$NS" get pods -l app=sfu \
+  -o jsonpath='{range .items[*]}{.status.podIP}{"\n"}{end}' 2>/dev/null \
+  | tr -d '[:space:]' | tr '\n' ' ' || true)
+note "all sfu pod IPs: $ALL_SFU_IPS"
 
 # Confirm the flag is live on the target pod
 FLAG_VAL=$(kubectl -n "$NS" exec "$TARGET_POD" -- printenv RECORDING_CRASH_RECOVERY_ENABLED 2>/dev/null | tr -d '[:space:]')
@@ -337,7 +348,19 @@ if [ -n "$REDIS_POD" ] && [ -n "$ARN" ]; then
       RECORD_ELAPSED=$(($(date +%s) - KILL_TIME))
       ok "recordings:$ARN contains state=failed:incomplete + crashRecovery=true (T+${RECORD_ELAPSED}s)"
       RECORD_POD=$(echo "$CRASH_RECORD" | jq -r '.lastKnownPodId // "?"' 2>/dev/null || true)
-      note "lastKnownPodId=$RECORD_POD (should be $TARGET_POD's nodeId)"
+      # lastKnownPodId must equal the nodeId stored in the Redis lease (SESSION_NODE),
+      # which is the singleton-elected pod running RecordingManager/ffmpeg.
+      # It is NOT the WHIP-producer's owner pod (TARGET_POD): the producer's pod
+      # only receives the inbound WHIP stream; the elected pod manages ffmpeg/recording.
+      # SESSION_NODE was captured from the recording:active:* HASH in step 5.
+      if [ -n "$SESSION_NODE" ] && [ "$RECORD_POD" = "$SESSION_NODE" ]; then
+        ok "lastKnownPodId=$RECORD_POD matches lease owner SESSION_NODE=$SESSION_NODE"
+      elif [ -n "$SESSION_NODE" ]; then
+        bad "lastKnownPodId=$RECORD_POD does not match lease owner SESSION_NODE=$SESSION_NODE"
+        note "lastKnownPodId should be the singleton-elected recording pod, not the WHIP-producer's pod ($TARGET_POD)"
+      else
+        note "lastKnownPodId=$RECORD_POD (SESSION_NODE unknown — Redis step 5 was skipped)"
+      fi
       break
     fi
     sleep 2
@@ -351,9 +374,64 @@ else
   note "recordings list assertion skipped (no redis pod)"
 fi
 
-# 7d. Check metric incremented on a sibling pod
+# 7d. Check metric incremented on ANY alive pod.
+#
+# The recording-sweeper is singleton-elected via LeasedKVLock — only ONE pod
+# runs the sweeper at a time, and it can be any pod in the cluster.  The
+# prom-client Counter only appears in /metrics output AFTER its first .inc()
+# call, and only on the pod that incremented it.
+#
+# Strategy: capture the per-pod baseline BEFORE the kill, then after adoption
+# sum lvs_recording_orphan_adopted_total{reason="pod_died"} across ALL alive
+# pods.  If the cluster-wide sum increased, the metric fired somewhere.
+# (The restarted target pod starts with zero counters, so it's safe to include
+# it in the after-sum — it won't inflate the delta.)
+#
+# Helper: sum the metric across a space-separated list of pod IPs.
+sum_orphan_metric() {
+  local total=0
+  for ip in $ALL_SFU_IPS; do
+    local val
+    val=$(kubectl -n "$NS" exec "$WCLI" -- \
+      curl -sS --max-time 4 \
+      "http://$ip:$METRICS_PORT/metrics" 2>/dev/null \
+      | grep '^lvs_recording_orphan_adopted_total{' \
+      | grep 'reason="pod_died"' \
+      | awk '{print $2}' | head -1 | tr -d '[:space:]' || true)
+    val=${val:-0}
+    total=$((total + ${val:-0}))
+  done
+  echo "$total"
+}
+
 METRIC_OK=0
-if [ -n "$SIBLING_IP" ]; then
+if [ -n "$ALL_SFU_IPS" ]; then
+  # Baseline: sum across all pods before kill (captured now; kill already happened
+  # but adoption hasn't finished yet — baseline reflects pre-adoption state).
+  METRIC_BEFORE_TOTAL=$(sum_orphan_metric)
+  note "metric cluster baseline (pre-adoption): lvs_recording_orphan_adopted_total{reason=\"pod_died\"} sum=$METRIC_BEFORE_TOTAL"
+
+  for i in $(seq 1 20); do
+    METRIC_AFTER_TOTAL=$(sum_orphan_metric)
+    MB_INT=$(printf '%d' "${METRIC_BEFORE_TOTAL:-0}" 2>/dev/null || echo 0)
+    MA_INT=$(printf '%d' "${METRIC_AFTER_TOTAL:-0}" 2>/dev/null || echo 0)
+    if [ "$MA_INT" -gt "$MB_INT" ]; then
+      METRIC_OK=1
+      ok "lvs_recording_orphan_adopted_total{reason=\"pod_died\"} incremented cluster-wide: $MB_INT → $MA_INT"
+      break
+    fi
+    sleep 2
+  done
+  if [ "$METRIC_OK" -eq 0 ]; then
+    bad "lvs_recording_orphan_adopted_total{reason=\"pod_died\"} did not increment on any pod (cluster sum before=$METRIC_BEFORE_TOTAL, after=${METRIC_AFTER_TOTAL:-?})"
+    note "possible causes: metrics endpoint not on port $METRICS_PORT, sweeper not elected, flag not enabled"
+    note "check elected sweeper pod: kubectl logs -n $NS -l app=sfu --tail=200 | grep recording-sweeper"
+    FAILC=$((FAILC+1))
+  fi
+elif [ -n "$SIBLING_IP" ]; then
+  # Fallback: ALL_SFU_IPS was empty (older kubectl or label mismatch); fall back
+  # to the original sfu-0-only check with a warning.
+  warn "ALL_SFU_IPS not populated — metric check falls back to sfu-0 only (sweeper may be on another pod)"
   for i in $(seq 1 20); do
     METRIC_AFTER=$(kubectl -n "$NS" exec "$WCLI" -- \
       curl -sS --max-time 4 \
@@ -362,23 +440,22 @@ if [ -n "$SIBLING_IP" ]; then
       | grep 'reason="pod_died"' \
       | awk '{print $2}' | head -1 | tr -d '[:space:]' || echo 0)
     METRIC_AFTER=${METRIC_AFTER:-0}
-    # Compare as integers; metric_before may be empty/0
     MB_INT=$(printf '%d' "${METRIC_BEFORE:-0}" 2>/dev/null || echo 0)
     MA_INT=$(printf '%d' "${METRIC_AFTER:-0}" 2>/dev/null || echo 0)
     if [ "$MA_INT" -gt "$MB_INT" ]; then
       METRIC_OK=1
-      ok "lvs_recording_orphan_adopted_total{reason=\"pod_died\"} incremented: $MB_INT → $MA_INT"
+      ok "lvs_recording_orphan_adopted_total{reason=\"pod_died\"} incremented on sfu-0: $MB_INT → $MA_INT"
       break
     fi
     sleep 2
   done
   if [ "$METRIC_OK" -eq 0 ]; then
-    bad "lvs_recording_orphan_adopted_total{reason=\"pod_died\"} did not increment (before=$METRIC_BEFORE, after=${METRIC_AFTER:-0})"
-    note "possible causes: metrics endpoint not on port $METRICS_PORT, sweeper not elected, flag not enabled"
+    bad "lvs_recording_orphan_adopted_total{reason=\"pod_died\"} did not increment on sfu-0 (before=$METRIC_BEFORE, after=${METRIC_AFTER:-0})"
+    note "possible causes: metrics endpoint not on port $METRICS_PORT, sweeper elected on different pod, flag not enabled"
     FAILC=$((FAILC+1))
   fi
 else
-  note "metric assertion skipped (no sibling IP)"
+  note "metric assertion skipped (no sfu IPs available)"
 fi
 
 # ── 8. revert feature flag ────────────────────────────────────────────────────

@@ -283,6 +283,58 @@ const tests = [
     await assert.doesNotReject(() => registry.register(null, {}));
     await assert.doesNotReject(() => registry.register(undefined, {}));
   }],
+
+  // ── lastKnownPodId semantics contract ──────────────────────────────────
+  //
+  // The `nodeId` stored in the Redis lease by register() is the
+  // singleton-elected pod running RecordingManager/ffmpeg — NOT the
+  // WHIP-producer's owner pod.  These two pods are different in a multi-pod
+  // cluster where the producer lands on sfu-2 but the elected recording pod
+  // is sfu-0.  The sweeper copies this nodeId into lastKnownPodId so
+  // operators know which pod held the ffmpeg process at crash time.
+  //
+  // This test encodes that contract: the registered payload's nodeId equals
+  // the registry's own nodeId (the recording pod), and listOrphaned()
+  // surfaces that same nodeId on the orphan object — which becomes
+  // lastKnownPodId in the failed:incomplete record.
+
+  ['lastKnownPodId semantics: nodeId is the recording pod, not the producer pod', async () => {
+    // Simulate a 2-pod cluster where:
+    //   recording-pod  = sfu-elected (singleton-elected; runs RecordingManager/ffmpeg)
+    //   producer-pod   = sfu-producer (received the WHIP publish but does NOT manage ffmpeg)
+    //   sweeper-pod    = sfu-sweeper  (a third pod that runs the orphan sweeper)
+    const RECORDING_POD = 'sfu-elected';
+    const PRODUCER_POD  = 'sfu-producer';
+    const SWEEPER_POD   = 'sfu-sweeper';
+
+    // Step 1: the elected recording pod registers its session.
+    const sharedRedis = new FakeRedis();
+    const { registry: recordingRegistry } = makeRegistry({ nodeId: RECORDING_POD, redis: sharedRedis });
+    await recordingRegistry.register('session-lkp', { arn: 'arn:lkp', recordingId: 'rec-lkp' });
+
+    // The stored payload must carry nodeId = RECORDING_POD.
+    const raw = await sharedRedis.client.get('recording:active:session-lkp');
+    assert.ok(raw, 'lease key must exist');
+    const meta = JSON.parse(raw);
+    assert.equal(meta.nodeId, RECORDING_POD,
+      'nodeId in lease must be the singleton-elected recording pod');
+    assert.notEqual(meta.nodeId, PRODUCER_POD,
+      'nodeId must NOT be the WHIP-producer owner pod');
+
+    // Step 2: the sweeper pod (a sibling) runs listOrphaned().
+    // It uses a separate registry instance with its own nodeId (sfu-sweeper),
+    // sharing the same Redis store.  The recording pod has died — it is absent
+    // from the alive-set — but the producer pod is still alive.
+    const { registry: sweeperRegistry } = makeRegistry({ nodeId: SWEEPER_POD, redis: sharedRedis });
+
+    // Producer still alive; recording pod (RECORDING_POD) is dead (not in aliveNodeIds).
+    const orphans = await sweeperRegistry.listOrphaned(new Set([PRODUCER_POD, SWEEPER_POD]));
+    assert.equal(orphans.length, 1, 'session should be orphaned (recording pod died)');
+    assert.equal(orphans[0].nodeId, RECORDING_POD,
+      'orphan.nodeId (→lastKnownPodId) must be the recording pod, not the producer pod');
+    assert.notEqual(orphans[0].nodeId, PRODUCER_POD,
+      'orphan.nodeId must not be the producer pod even though the producer pod is still alive');
+  }],
 ];
 
 async function main() {

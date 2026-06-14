@@ -146,6 +146,11 @@ class RecordingSweeper {
       state: 'failed:incomplete',
       reason: 'pod-died',
       leaseExpiredAt: leaseExpiredAt || null,
+      // lastKnownPodId = the singleton-elected pod that held the recording
+      // lease (i.e. the pod running RecordingManager/ffmpeg).  This is the
+      // nodeId stored in the recording:active:<id> Redis key by
+      // RecordingSessionRegistry.register().  It is NOT necessarily the
+      // same as the WHIP-producer's owner pod.
       lastKnownPodId: nodeId || null,
       destination: 'unknown',
       segments: [],
@@ -153,7 +158,7 @@ class RecordingSweeper {
       // Structural markers so listRecordings consumers can distinguish
       // crash-recovery records from normal finalized records.
       crashRecovery: true,
-      nodeId: this._nodeId, // pod that adopted this orphan
+      nodeId: this._nodeId, // pod that adopted this orphan (the sweeper pod)
     };
 
     // Persist to the Redis recordings list for this ARN (same key as

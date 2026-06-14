@@ -73,6 +73,12 @@ class RecordingSessionRegistry {
 
     const now = Date.now();
     const leaseUntil = now + this._ttlMs;
+    // nodeId is the pod that IS managing this recording session — i.e. the
+    // singleton-elected pod running RecordingManager / ffmpeg.  It is NOT the
+    // "producer owner" pod that received the WHIP publish; those two pods can
+    // differ in a multi-pod cluster.  The sweeper uses nodeId to (a) skip
+    // sessions whose pod is still alive and (b) set lastKnownPodId in the
+    // failed:incomplete record so operators know which pod held the lease.
     const payload = JSON.stringify({
       nodeId: this._nodeId,
       arn: arn || null,
