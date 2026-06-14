@@ -1265,10 +1265,36 @@ class Application {
     // bails because !location → silent in-flight teardown → ghost
     // participant with all-ended tracks stuck in the React tile.
     const { CORS_EXPOSED_HEADERS } = require('./utils/constants');
+    // CORS origin allowlist (Wave 9.1). Default behavior is `origin: '*'`
+    // which allows any browser origin to call the SFU. In production with a
+    // known set of frontends, the operator can pin LVS_CORS_ORIGINS to a
+    // comma-separated allowlist; '*' (default) preserves existing behavior
+    // until the operator decides to tighten it.
+    //
+    // Per-origin echo is required (rather than `origin: '*'`) so that
+    // browsers permit `Authorization: Bearer ...` headers under CORS — the
+    // `Access-Control-Allow-Credentials` semantics demand a specific origin.
+    const corsOriginsEnv = (process.env.LVS_CORS_ORIGINS || '*').trim();
+    const corsOriginsAllowlist = corsOriginsEnv === '*'
+      ? null  // wildcard
+      : new Set(corsOriginsEnv.split(',').map((s) => s.trim()).filter(Boolean));
     sfuApp.use(cors({
+      origin: corsOriginsAllowlist
+        ? (origin, callback) => {
+            // origin === undefined for same-origin / curl / non-browser.
+            if (!origin || corsOriginsAllowlist.has(origin)) {
+              return callback(null, true);
+            }
+            callback(new Error('CORS origin not allowed'), false);
+          }
+        : true,
       exposedHeaders: CORS_EXPOSED_HEADERS,
     }));
-    sfuApp.use(express.json());
+    // Global body-size cap (Wave 9.1). Express default is 100KB but explicit
+    // is better — and 256KB is well above any legitimate WHIP/WHEP SDP offer
+    // (~20KB typical, ~80KB with extreme simulcast permutations). Stops a
+    // malformed-body DoS that sends an arbitrarily-large JSON payload.
+    sfuApp.use(express.json({ limit: '256kb' }));
 
     // hub#1233 — per-request traceparent + req.log child. Reads incoming
     // W3C `traceparent` (websocket-gateway already injects on its outbound
