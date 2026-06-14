@@ -30,7 +30,14 @@ module.exports = function metricsMiddleware(options = {}) {
     registry = require('./metrics').register,
     // nodeIdLabel is injected as a default label into the registry at first
     // call so every series carries it without per-metric wiring.
-    nodeIdLabel = process.env.HOSTNAME || 'unknown',
+    //
+    // Preference order matches src/observability/metrics.js — `NODE_ID` is
+    // the canonical k8s downward-API env we propagate to all pods; `HOSTNAME`
+    // is the fallback for non-k8s environments. The previous version preferred
+    // HOSTNAME, which is the same as NODE_ID in practice on k8s but caused a
+    // visible divergence on `setDefaultLabels` callers that read NODE_ID
+    // directly.
+    nodeIdLabel = process.env.NODE_ID || process.env.HOSTNAME || 'unknown',
     // When requireAuth is true, authChecker(req) must return truthy or
     // the handler responds 401. Allows hosting /metrics behind the same
     // router that is directly internet-accessible without a sidecar.
