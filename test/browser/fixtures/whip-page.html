@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<!--
+  test/browser/fixtures/whip-page.html
+  Minimal WHIP publisher page used by the Playwright browser smoke.
+  URL params:
+    whipUrl     — full WHIP endpoint, e.g. https://sfu-dev.connorhoehn.com/api/channels/arn.../whip
+    streamKey   — Bearer token for the WHIP Authorization header
+    timeoutMs   — ICE connection timeout in ms (default 15000)
+
+  The page drives an RTCPeerConnection through the full WHIP exchange:
+    getUserMedia → createOffer → POST SDP → setRemoteDescription → trickle ICE
+
+  State is exposed on window globals for Playwright page.evaluate() queries:
+    window.__iceStates     — ordered list of iceConnectionState transitions
+    window.__bytesSent     — cumulative bytes sent from RTCStatsReport (updated every 500ms)
+    window.__error         — string if a fatal error occurred before ICE connected
+    window.__connected     — true once iceConnectionState reaches 'connected' or 'completed'
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>WHIP Publish Smoke</title>
+</head>
+<body>
+<pre id="log"></pre>
+<script>
+(async () => {
+  const params  = new URLSearchParams(location.search);
+  const whipUrl    = params.get('whipUrl');
+  const streamKey  = params.get('streamKey');
+  const timeoutMs  = parseInt(params.get('timeoutMs') || '15000', 10);
+
+  window.__iceStates  = [];
+  window.__bytesSent  = 0;
+  window.__connected  = false;
+  window.__error      = null;
+
+  const log = (msg) => {
+    console.log('[whip-page] ' + msg);
+    document.getElementById('log').textContent += msg + '\n';
+  };
+
+  if (!whipUrl || !streamKey) {
+    window.__error = 'missing required param: whipUrl or streamKey';
+    log('ERROR: ' + window.__error);
+    return;
+  }
+
+  log('params ok — whipUrl=' + whipUrl);
+
+  // 1. Acquire fake media (--use-fake-device-for-media-stream supplies a
+  //    synthetic test pattern at 640x480 30fps when the Chromium flag is set).
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+    log('getUserMedia ok — tracks: ' + stream.getTracks().map(t => t.kind).join(', '));
+  } catch (err) {
+    window.__error = 'getUserMedia failed: ' + err.message;
+    log('ERROR: ' + window.__error);
+    return;
+  }
+
+  // 2. Build RTCPeerConnection.
+  const pc = new RTCPeerConnection({ iceServers: [] });
+
+  for (const track of stream.getTracks()) {
+    pc.addTrack(track, stream);
+    log('added track kind=' + track.kind);
+  }
+
+  pc.oniceconnectionstatechange = () => {
+    const s = pc.iceConnectionState;
+    window.__iceStates.push(s);
+    log('iceConnectionState → ' + s);
+    if (s === 'connected' || s === 'completed') {
+      window.__connected = true;
+    }
+  };
+
+  pc.onicecandidateerror = (ev) => {
+    log('icecandidateerror: ' + ev.errorText + ' (url=' + ev.url + ')');
+  };
+
+  // Collect trickle candidates to send after the initial exchange.
+  const pendingCandidates = [];
+  pc.onicecandidate = (ev) => {
+    if (ev.candidate) {
+      pendingCandidates.push(ev.candidate);
+    }
+  };
+
+  // 3. Create offer.
+  let offer;
+  try {
+    offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    log('offer created — sdpMid count: ' + (offer.sdp.match(/^m=/gm) || []).length);
+  } catch (err) {
+    window.__error = 'createOffer failed: ' + err.message;
+    log('ERROR: ' + window.__error);
+    return;
+  }
+
+  // 4. POST SDP offer to WHIP endpoint.
+  let resp;
+  try {
+    resp = await fetch(whipUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/sdp',
+        'Authorization': 'Bearer ' + streamKey,
+      },
+      body: offer.sdp,
+    });
+  } catch (err) {
+    window.__error = 'WHIP POST fetch failed: ' + err.message;
+    log('ERROR: ' + window.__error);
+    return;
+  }
+
+  log('WHIP POST → ' + resp.status);
+  if (!resp.ok) {
+    const body = await resp.text().catch(() => '(unreadable)');
+    window.__error = 'WHIP POST returned ' + resp.status + ': ' + body.slice(0, 200);
+    log('ERROR: ' + window.__error);
+    return;
+  }
+
+  // 5. Parse the SDP answer and apply it.
+  const answerSdp = await resp.text();
+  try {
+    await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+    log('setRemoteDescription ok');
+  } catch (err) {
+    window.__error = 'setRemoteDescription failed: ' + err.message;
+    log('ERROR: ' + window.__error);
+    return;
+  }
+
+  // 6. Send any trickle ICE candidates gathered so far.
+  //    WHIP trickle is sent to the resource URL returned in Location header.
+  const resourceUrl = resp.headers.get('Location') || whipUrl;
+  for (const cand of pendingCandidates) {
+    fetch(resourceUrl, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/trickle-ice-sdpfrag' },
+      body: 'a=' + cand.candidate,
+    }).catch(() => {/* trickle failures are non-fatal */});
+  }
+
+  // 7. Poll RTC stats to accumulate bytesSent.
+  const statsPoll = setInterval(async () => {
+    try {
+      const stats = await pc.getStats();
+      let total = 0;
+      stats.forEach((r) => {
+        if (r.type === 'outbound-rtp' && typeof r.bytesSent === 'number') {
+          total += r.bytesSent;
+        }
+      });
+      window.__bytesSent = total;
+    } catch (_) { /* ignore */ }
+  }, 500);
+
+  // 8. Auto-close after timeoutMs to avoid orphaned pages.
+  setTimeout(() => {
+    clearInterval(statsPoll);
+    log('page timeout reached — bytesSent=' + window.__bytesSent);
+  }, timeoutMs + 2000);
+
+  log('WHIP exchange complete — waiting for ICE');
+})();
+</script>
+</body>
+</html>

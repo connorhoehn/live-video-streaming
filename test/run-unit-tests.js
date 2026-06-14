@@ -247,6 +247,8 @@ const UNIT_TESTS = [
   'hls/hls-muxer-mux-loop.test.js',
   // Wave 9.4 / H18 — WorkerPool workerEvicted + TransportManager handle eviction
   'managers/worker-pool-eviction.test.js',
+  // Wave 9.7 — distributed-core pin bump compat (arnHash hex, closedSet API, createGuardedHistogram, LeasedKVLock)
+  'integration/dcore-bump-compat.test.js',
 ];
 
 // Integration tests that require live cluster (excluded from `npm test`)
