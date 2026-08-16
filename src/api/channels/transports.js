@@ -50,6 +50,12 @@ module.exports = (deps) => {
     res.json(out);
   });
 
+  // All four signaling routes below read JSON bodies (rtpParameters /
+  // rtpCapabilities run 10–20KB for full simulcast permutations). 32kb
+  // matches the jsonBody cap in src/handlers/api/index.js. There is no
+  // app-level parser — this mount is what makes req.body exist here.
+  r.use(express.json({ limit: '32kb' }));
+
   // POST /transports {role, participantId?}
   r.post('/transports', async (req, res, next) => {
     const role = (req.body && req.body.role) || (req.query.role || 'consumer').toString();

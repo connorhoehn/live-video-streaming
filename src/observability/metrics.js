@@ -1261,6 +1261,46 @@ function incComposeQueueFull() {
   try { composeQueueFullTotal.labels(nodeLabel()).inc(); } catch (_) {}
 }
 
+// HTTP edge hardening observability — CORS denials, body-parser rejections,
+// and unhandled request errors. These exist so edge misconfiguration is a
+// dashboard signal instead of a silent 500: a mistyped LVS_CORS_ORIGINS
+// entry shows up as a cors_denied spike (403s, not fake SFU errors), and a
+// client sending an oversized body shows up as body_rejected{too_large}
+// rather than vanishing into the default express error printer.
+const httpCorsDeniedTotal = new promClient.Counter({
+  name: 'sfu_http_cors_denied_total',
+  help: 'Requests rejected 403 because their Origin was not in the LVS_CORS_ORIGINS allowlist',
+  labelNames: ['node_id'],
+  registers: [register]
+});
+// reason is a closed set — body-parser error types collapse into it.
+const _BODY_REJECT_REASONS = closedSet(
+  ['too_large', 'parse_failed', 'other'],
+  { fallback: 'other' }
+);
+const httpBodyRejectedTotal = new promClient.Counter({
+  name: 'sfu_http_body_rejected_total',
+  help: 'Request bodies rejected by a body parser (413 too_large, 400 parse_failed)',
+  labelNames: ['node_id', 'reason'],
+  registers: [register]
+});
+const httpUnhandledErrorTotal = new promClient.Counter({
+  name: 'sfu_http_unhandled_error_total',
+  help: 'Requests that reached the final error handler with an unclassified error (responded 500)',
+  labelNames: ['node_id'],
+  registers: [register]
+});
+function incHttpCorsDenied() {
+  try { httpCorsDeniedTotal.labels(nodeLabel()).inc(); } catch (_) {}
+}
+function incHttpBodyRejected(reason) {
+  const r = _BODY_REJECT_REASONS.coerce(reason);
+  try { httpBodyRejectedTotal.labels(nodeLabel(), r).inc(); } catch (_) {}
+}
+function incHttpUnhandledError() {
+  try { httpUnhandledErrorTotal.labels(nodeLabel()).inc(); } catch (_) {}
+}
+
 // hub#1255 — recording finalize observer. outcome distinguishes a clean
 // `recording stopped` return from any throw inside stopRecording (caught
 // at the call-site so we still record the tail latency). Bucket layout
@@ -1552,6 +1592,9 @@ module.exports = {
   observeRecordingFinalize,
   // compose-grid (on-demand post-processing)
   incComposeTotal,
+  incHttpCorsDenied,
+  incHttpBodyRejected,
+  incHttpUnhandledError,
   observeComposeDuration,
   incComposeInputs,
   setComposeActive,

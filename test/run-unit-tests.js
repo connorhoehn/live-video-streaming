@@ -25,6 +25,7 @@ const UNIT_TESTS = [
   'middleware/quotaMiddleware.test.js',
   'middleware/redisRateLimiter.test.js',
   'middleware/traceContext.test.js',
+  'middleware/httpHardening.test.js',
   // Wave 9 Layer 2 — per-tenant rate-limit primitive (unwired)
   'middleware/tenantRateLimit.test.js',
   'observability/first-media-fanout.test.js',

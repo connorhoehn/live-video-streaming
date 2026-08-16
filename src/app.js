@@ -1265,36 +1265,36 @@ class Application {
     // bails because !location → silent in-flight teardown → ghost
     // participant with all-ended tracks stuck in the React tile.
     const { CORS_EXPOSED_HEADERS } = require('./utils/constants');
-    // CORS origin allowlist (Wave 9.1). Default behavior is `origin: '*'`
-    // which allows any browser origin to call the SFU. In production with a
-    // known set of frontends, the operator can pin LVS_CORS_ORIGINS to a
-    // comma-separated allowlist; '*' (default) preserves existing behavior
-    // until the operator decides to tighten it.
-    //
-    // Per-origin echo is required (rather than `origin: '*'`) so that
-    // browsers permit `Authorization: Bearer ...` headers under CORS — the
-    // `Access-Control-Allow-Credentials` semantics demand a specific origin.
-    const corsOriginsEnv = (process.env.LVS_CORS_ORIGINS || '*').trim();
-    const corsOriginsAllowlist = corsOriginsEnv === '*'
-      ? null  // wildcard
-      : new Set(corsOriginsEnv.split(',').map((s) => s.trim()).filter(Boolean));
+    // CORS origin allowlist (Wave 9.1, reworked). Default '*' keeps any
+    // browser origin working; operator pins LVS_CORS_ORIGINS to a
+    // comma-separated allowlist to tighten. With an allowlist active,
+    // corsOriginGuard 403s disallowed origins explicitly (counted via
+    // sfu_http_cors_denied_total + warn-logged with the origin) BEFORE
+    // cors() runs — the previous version passed an Error to the cors
+    // origin callback, which surfaced every denial as a stack-trace 500
+    // and would have read as an SFU outage on dashboards. cors() itself
+    // now runs in plain echo mode (origin: true) and never errors; the
+    // per-origin echo is what lets browsers send Authorization headers.
+    const { parseCorsOrigins, corsOriginGuard, bodyErrorHandler } =
+      require('./middleware/httpHardening');
+    const corsConfig = parseCorsOrigins(process.env.LVS_CORS_ORIGINS);
+    if (!corsConfig.wildcard) {
+      sfuApp.use(corsOriginGuard(corsConfig.allowlist));
+    }
     sfuApp.use(cors({
-      origin: corsOriginsAllowlist
-        ? (origin, callback) => {
-            // origin === undefined for same-origin / curl / non-browser.
-            if (!origin || corsOriginsAllowlist.has(origin)) {
-              return callback(null, true);
-            }
-            callback(new Error('CORS origin not allowed'), false);
-          }
-        : true,
+      origin: true,
       exposedHeaders: CORS_EXPOSED_HEADERS,
     }));
-    // Global body-size cap (Wave 9.1). Express default is 100KB but explicit
-    // is better — and 256KB is well above any legitimate WHIP/WHEP SDP offer
-    // (~20KB typical, ~80KB with extreme simulcast permutations). Stops a
-    // malformed-body DoS that sends an arbitrarily-large JSON payload.
-    sfuApp.use(express.json({ limit: '256kb' }));
+    // NOTE: deliberately NO global express.json() here. A global parser
+    // consumes the body before any router runs, which silently disables
+    // every per-route express.json({limit}) cap (body-parser skips when
+    // req._body is set) — the Wave 9.1 "256kb cap" actually RAISED the
+    // effective limit on routes that declared 4kb. Body parsing is
+    // per-route: each body-reading route mounts its own parser with an
+    // explicit limit (see src/handlers/api/index.js and
+    // src/api/channels/index.js). Parser failures are classified by
+    // bodyErrorHandler (mounted last) into 413/400 + metrics.
+    this._bodyErrorHandler = bodyErrorHandler();
 
     // hub#1233 — per-request traceparent + req.log child. Reads incoming
     // W3C `traceparent` (websocket-gateway already injects on its outbound
@@ -1380,6 +1380,15 @@ class Application {
     sfuApp.get('/api/visualization', (req, res) => {
       res.json(this.dependencies.clusterAdapter.getVisualizationData());
     });
+
+    // Terminal error middleware — MUST stay the last layer added to sfuApp
+    // (express matches layers in registration order; anything registered
+    // after this escapes classification). Converts body-parser failures to
+    // 413/400 + sfu_http_body_rejected_total and counts anything else as
+    // sfu_http_unhandled_error_total before responding 500 — previously
+    // there was NO error middleware, so every middleware error (including
+    // CORS denials) fell through to express's default stack-trace 500.
+    sfuApp.use(this._bodyErrorHandler);
 
     // Optionally start the web dashboard server on this node
     if (process.env.IS_DASHBOARD === 'true') {

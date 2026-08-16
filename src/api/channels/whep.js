@@ -279,9 +279,12 @@ module.exports = (deps) => {
   req._arn = arn;
 
   // Wave 8.9 — OTLP span for the WHEP exchange. No-op when OTLP_ENABLED!=1
-  // (tracing.getTracer returns a noop tracer). Span is ended via res.on('finish')
-  // so every exit path (201, 307, 404, 409, 503, error) closes it cleanly
-  // without per-branch instrumentation.
+  // (tracing.getTracer returns a noop tracer). Span is ended on 'finish' OR
+  // 'close' (end-once guard): 'finish' covers every responded exit path
+  // (201, 307, 404, 409, 503, error); 'close' covers client aborts mid-ICE
+  // — routine on WHEP — which never fire 'finish' and previously leaked
+  // the span unexported, hiding exactly the abandoned-negotiation traces
+  // worth looking at.
   let _whepSpan = null;
   try {
     const _whepCtx = tracing.applyHeadSampleOverride(req);
@@ -290,13 +293,23 @@ module.exports = (deps) => {
       { attributes: { 'sfu.arn': arn, 'http.method': 'POST' } },
       _whepCtx,
     );
-    res.on('finish', () => {
+    let _whepSpanEnded = false;
+    const _endWhepSpan = (aborted) => {
+      if (_whepSpanEnded) return;
+      _whepSpanEnded = true;
       try {
-        _whepSpan.setAttribute('http.status_code', res.statusCode);
-        _whepSpan.setStatus(res.statusCode >= 500 ? { code: 2 /* ERROR */ } : { code: 1 /* OK */ });
+        if (aborted && !res.writableFinished) {
+          _whepSpan.setAttribute('sfu.whep.aborted', true);
+          _whepSpan.setStatus({ code: 2 /* ERROR */, message: 'client aborted' });
+        } else {
+          _whepSpan.setAttribute('http.status_code', res.statusCode);
+          _whepSpan.setStatus(res.statusCode >= 500 ? { code: 2 /* ERROR */ } : { code: 1 /* OK */ });
+        }
         _whepSpan.end();
       } catch (_) { /* span end must never block response */ }
-    });
+    };
+    res.on('finish', () => _endWhepSpan(false));
+    res.on('close', () => _endWhepSpan(true));
   } catch (_) { /* tracing must never block WHEP */ }
 
   // Admission-gate 307 pickoff (D2 v1, hub#1366) — picker-pod branch.

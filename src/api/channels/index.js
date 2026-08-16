@@ -1479,7 +1479,7 @@ module.exports = (deps) => {
   });
 
   // PUT /:arn/thumbnail-config  Bearer streamKey or admin token, body { enabled, intervalSeconds }
-  r.put('/:arn/thumbnail-config', async (req, res) => {
+  r.put('/:arn/thumbnail-config', express.json({ limit: '4kb' }), async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
       if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
@@ -1807,7 +1807,7 @@ module.exports = (deps) => {
 
   // PUT /:arn/recording-config   Bearer streamKey or admin token
   // body { enabled, destination: 'local'|'s3'|'gcs'|'azure', s3?, gcs?, azure? }
-  r.put('/:arn/recording-config', async (req, res) => {
+  r.put('/:arn/recording-config', express.json({ limit: '8kb' }), async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
       if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
@@ -1842,7 +1842,7 @@ module.exports = (deps) => {
   });
 
   // PUT /:arn/webhook  Bearer streamKey or admin token, body { url }
-  r.put('/:arn/webhook', async (req, res) => {
+  r.put('/:arn/webhook', express.json({ limit: '4kb' }), async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
       if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
@@ -1970,7 +1970,7 @@ module.exports = (deps) => {
     }
   });
 
-  r.post('/:arn/participant-tokens', participantTokensHandler(deps));
+  r.post('/:arn/participant-tokens', express.json({ limit: '4kb' }), participantTokensHandler(deps));
 
   // Playback tokens for authorized channels (hub#790)
   r.post('/:arn/playback-tokens', express.json({ limit: '4kb' }), playbackTokensHandler(deps));
@@ -2017,7 +2017,7 @@ module.exports = (deps) => {
     }
   });
 
-  r.post('/:arn/keys/rotate', async (req, res) => {
+  r.post('/:arn/keys/rotate', express.json({ limit: '4kb' }), async (req, res) => {
     try {
       const ch = await channelStore.rotateKey(decodeURIComponent(req.params.arn));
       if (!ch) return res.status(404).json({ error: 'not found' });
@@ -2027,7 +2027,7 @@ module.exports = (deps) => {
 
   // Tap API (Phase F3) — fan-out producers to RTP / webhook-PCM / WHIP sinks.
   // POST /:arn/taps   Bearer streamKey or admin token, body { destination, kinds?, transcode? }
-  r.post('/:arn/taps', async (req, res) => {
+  r.post('/:arn/taps', express.json({ limit: '8kb' }), async (req, res) => {
     try {
       if (!tapManager) return res.status(503).json({ error: 'tap manager not available' });
       const arn = decodeURIComponent(req.params.arn);

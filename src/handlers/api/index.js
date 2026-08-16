@@ -1,6 +1,16 @@
 // Central API router that mounts all sub-routers
 const express = require('express');
 const router = express.Router();
+// Per-route body parsers. There is deliberately NO app-level express.json()
+// (a global parser consumes the body first and silently disables every
+// route-level {limit} cap — body-parser skips when req._body is set), so
+// every body-reading route/mount below attaches one of these explicitly.
+// jsonBody (32kb) is for mediasoup signaling payloads (rtpCapabilities /
+// rtpParameters run 10–20KB); jsonBodySmall (4kb) is for everything else.
+// Oversize → 413, malformed → 400, both classified + counted by the
+// bodyErrorHandler mounted last in src/app.js.
+const jsonBody = express.json({ limit: '32kb' });
+const jsonBodySmall = express.json({ limit: '4kb' });
 const path = require('path');
 const log = require('../../log').child({ subsystem: 'api' });
 const { createIceServersHandler } = require('../../api/ice-servers');
@@ -258,7 +268,7 @@ module.exports = (dependencies) => {
   router.delete('/admin/channels/:arn/participants/:participantId', disconnectParticipant(dependencies));
   router.delete('/admin/channels/:arn/chat-users/:userId', disconnectChatUser(dependencies));
   // hub#1249 — per-transport surgical disconnect (reactive revocation).
-  router.post('/admin/channels/:arn/sessions/:transportId/disconnect', disconnectSession(dependencies));
+  router.post('/admin/channels/:arn/sessions/:transportId/disconnect', jsonBodySmall, disconnectSession(dependencies));
 
   // JWKS — public keys for participant-token verification by external services.
   // Mounted at /api/.well-known/jwks.json (so it lives under the same /api prefix
@@ -268,13 +278,13 @@ module.exports = (dependencies) => {
   // Admin cleanup sub-router — /api/admin/cleanup/{dry-run,nodes,recordings,all}.
   // Was defined at src/api/admin/cleanup.js but never mounted (same pattern as
   // /api/metrics K1 fix). Surfaced by validate-full-lifecycle.sh step 11.
-  router.use('/admin/cleanup', cleanupAdmin(dependencies));
+  router.use('/admin/cleanup', jsonBodySmall, cleanupAdmin(dependencies));
 
   // Admin per-tenant quota overrides (Block 23) — /api/admin/quotas/*.
   // Reads/writes Redis hashes that the QuotaEnforcer consults at runtime,
   // letting operators give one customer a 100-stream allowance while another
   // gets 10 without restarting pods.
-  router.use('/admin/quotas', quotasAdmin(dependencies));
+  router.use('/admin/quotas', jsonBodySmall, quotasAdmin(dependencies));
 
   // Admin JWT signing key rotation (ROADMAP F7 close-out) — POST /api/admin/
   // keys/rotate generates a new RS256 keypair, promotes it to active, and
@@ -321,7 +331,7 @@ module.exports = (dependencies) => {
   router.use('/event-subscriptions', eventSubscriptionsRouter(dependencies));
 
   // Voice calling API
-  router.use('/calls', callsRouter(dependencies));
+  router.use('/calls', jsonBodySmall, callsRouter(dependencies));
 
   // IVS CreateRoom stub (Wave 8 / audit finding #3).
   // VNL replenish-pool.ts calls CreateRoomCommand and reads response.arn.
@@ -429,7 +439,7 @@ module.exports = (dependencies) => {
   // SFU node registration (from signaling server).
   // Auth-gated (opsAuth): an unauthenticated caller could register a fake node
   // and poison the cluster's alive-node list — audit finding #4.
-  router.post('/register-sfu', opsAuth, (req, res) => {
+  router.post('/register-sfu', opsAuth, jsonBodySmall, (req, res) => {
     const { nodeId, port, capabilities } = req.body;
     
     dependencies.metricsManager.addSfuNode(nodeId, {
@@ -452,7 +462,7 @@ module.exports = (dependencies) => {
   // Smart SFU node selection for multi-node streaming.
   // Auth-gated (opsAuth): exposes cluster topology and load; also allows a
   // caller to influence routing by passing excludeNodes — audit finding #5.
-  router.post('/select-sfu-node', opsAuth, (req, res) => {
+  router.post('/select-sfu-node', opsAuth, jsonBodySmall, (req, res) => {
     try {
       const { excludeNodes = [] } = req.body;
       const aliveNodes = dependencies.clusterAdapter.getAliveNodes();
@@ -484,10 +494,10 @@ module.exports = (dependencies) => {
   };
 
   // Modern transport endpoints
-  router.post('/transports/producer', createProducerTransport(dependencies));
-  router.post('/transports/consumer', createConsumerTransport(dependencies));
-  router.post('/transports/connect', connectTransport(dependencies));
-  router.post('/transports/consume', consume(dependencies));
+  router.post('/transports/producer', jsonBody, createProducerTransport(dependencies));
+  router.post('/transports/consumer', jsonBody, createConsumerTransport(dependencies));
+  router.post('/transports/connect', jsonBody, connectTransport(dependencies));
+  router.post('/transports/consume', jsonBody, consume(dependencies));
 
   // (Legacy /api/transports/produce and /api/pipe-transports/* routes removed
   //  with the mesh-pipe HTTP fan-out path — see import block above.)
@@ -502,8 +512,8 @@ module.exports = (dependencies) => {
       res.status(500).json({ error: error.message });
     }
   });
-  router.post('/rooms/create', deprecationWarning('/rooms/create', 'POST /api/channels'), createRoom(dependencies));
-  router.post('/rooms/join', deprecationWarning('/rooms/join', '/api/channels/:arn/whip or /whep'), joinRoom(dependencies));
+  router.post('/rooms/create', deprecationWarning('/rooms/create', 'POST /api/channels'), jsonBodySmall, createRoom(dependencies));
+  router.post('/rooms/join', deprecationWarning('/rooms/join', '/api/channels/:arn/whip or /whep'), jsonBodySmall, joinRoom(dependencies));
   router.get('/rooms/:roomId', deprecationWarning('/rooms/:roomId', 'GET /api/channels/:arn'), getRoomInfo(dependencies));
   router.delete('/rooms/:roomId', deprecationWarning('/rooms/:roomId', 'DELETE /api/channels/:arn'), deleteRoom(dependencies));
 
@@ -548,7 +558,7 @@ module.exports = (dependencies) => {
   });
 
   // Stream management endpoints (DEPRECATED - hub#1044)
-  router.post('/streams/create', deprecationWarning('/streams/create', 'POST /api/channels/:arn/whip'), createStream(dependencies.streams, dependencies.metricsManager));
+  router.post('/streams/create', deprecationWarning('/streams/create', 'POST /api/channels/:arn/whip'), jsonBodySmall, createStream(dependencies.streams, dependencies.metricsManager));
   router.get('/streams', deprecationWarning('/streams', 'GET /api/channels'), getStreams(dependencies));
 
   // Producer management endpoints — auth-gated (adminAuth).

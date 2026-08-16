@@ -60,11 +60,19 @@ module.exports = (deps) => {
   // must be disjoint. Tests that don't pass cognitoAuth get a no-op pass-through.
   const cognitoAuth = deps.cognitoAuth || ((_req, _res, next) => next());
 
+  // Per-route body parser — there is no app-level express.json() (a global
+  // parser would defeat route-level {limit} caps elsewhere), so the four
+  // lifecycle routes mount their own. 8kb covers the largest legit payload
+  // (POST / with recordingConfiguration). Deliberately NOT mounted at the
+  // /sessions prefix in handlers/api/index.js: the channels alias router
+  // shares that mount and enforces its own tighter per-route caps.
+  const jsonBody = express.json({ limit: '8kb' });
+
   // ── POST /api/sessions ─────────────────────────────────────────────────────
   // Body: { name?, type?, creatorId, metadata?, lobbyName?, findOrCreate?, expiresInSec? }
   // Returns: { sessionId, channelArn, createdAt, joinUrl, viewerUrl, hostToken,
   //            lobbyName?, sessionFound? }
-  router.post('/', cognitoAuth, async (req, res) => {
+  router.post('/', cognitoAuth, jsonBody, async (req, res) => {
     try {
       const {
         name, type, creatorId, metadata,
@@ -196,7 +204,7 @@ module.exports = (deps) => {
   // ── POST /api/sessions/:id/join ────────────────────────────────────────────
   // Body: { userId, displayName, role? }
   // Returns: { token, websocketUrl, expiresAt, participantId, role, displayName }
-  router.post('/:id/join', cognitoAuth, async (req, res) => {
+  router.post('/:id/join', cognitoAuth, jsonBody, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.id);
       const { userId, displayName, role } = req.body || {};
@@ -271,7 +279,7 @@ module.exports = (deps) => {
   // issuing the new token. Same TTL as initial join (1 hour). The caller
   // (lvs-react via getAuthToken hook) re-issues this just before the old
   // token's exp.
-  router.post('/:id/refresh-token', cognitoAuth, async (req, res) => {
+  router.post('/:id/refresh-token', cognitoAuth, jsonBody, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.id);
       const { participantId, role } = req.body || {};
@@ -328,7 +336,7 @@ module.exports = (deps) => {
   //   - hard=true OR no participantId → hard-end immediately
   //   - sendBeacon text/plain bodies accepted (legacy gateway behavior)
   // Returns: { sessionId, endedAt, durationMs, participantsRemaining? }
-  router.post('/:id/end', cognitoAuth, async (req, res) => {
+  router.post('/:id/end', cognitoAuth, jsonBody, async (req, res) => {
     // Reflective CORS so a sendBeacon from a third-party origin (gateway
     // running on a different host than the SFU) is accepted regardless of
     // the global cors() defaults.
