@@ -28,7 +28,7 @@
     "@opentelemetry/exporter-trace-otlp-http": "^0.219.0",
     "@opentelemetry/sdk-node": "^0.219.0",
     "cors": "^2.8.5",
-    "distributed-core": "github:connorhoehn/distributed-core#d877851ffef441b1a0245b9fe746147b8023cf76",
+    "distributed-core": "github:connorhoehn/distributed-core#edcf6912656548b6487e697ce36d054d6bc44762",
     "eventemitter3": "^5.0.0",
     "express": "^4.18.2",
     "jose": "^6.2.3",
