@@ -25,6 +25,23 @@ spec:
             # HTTPS-validate (no cert for the IP).
             - name: LVS_BROWSER_URL
               value: "https://sfu-dev.connorhoehn.com"
+            # CORS origin allowlist (Wave 9.1, enforcement reworked at
+            # dd515f0: disallowed origins get an explicit 403 +
+            # sfu_http_cors_denied_total, never a 500; malformed entries
+            # warn at boot). Origins that legitimately hit this SFU from a
+            # browser:
+            #   - self: the /ui admin app is served from the SFU's own
+            #     hostname, and browsers send an Origin header on POSTs
+            #     even same-origin — omitting self would 403 the admin UI.
+            #   - localhost:15174 (+127.0.0.1): websocket-gateway frontend
+            #     dev server, which hits the SFU directly (no vite proxy —
+            #     see the CORS_EXPOSED_HEADERS comment in src/app.js).
+            #   - localhost:5199 (+127.0.0.1): LVS ui dev server. Normally
+            #     proxied via vite to :3901, listed for direct-to-cloud use.
+            # Add the WSG production frontend origin here when one exists.
+            # Rollback: set to "*" (or delete) to restore wildcard.
+            - name: LVS_CORS_ORIGINS
+              value: "https://sfu-dev.connorhoehn.com,http://localhost:15174,http://127.0.0.1:15174,http://localhost:5199,http://127.0.0.1:5199"
             # Public TURN: override the cluster-internal default so
             # /api/ice-servers returns a browser-routable address. Without
             # this, clients receive `coturn.live-streaming.svc.cluster.local`

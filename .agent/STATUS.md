@@ -39,9 +39,15 @@
   `/api/producers` (`f116108`).
 - **JWT in query → Bearer header** — migration shipped + LVS_LEGACY_QUERY_TOKEN
   flag (`43c7760`).
-- **WHIP/WHEP body-size cap** — 256KB global (`726c2b2`).
-- **CORS origin allowlist** — opt-in via `LVS_CORS_ORIGINS` (`726c2b2`,
-  default `*` preserves existing behavior).
+- **Body-size caps** — per-route parsers with explicit limits (`dd515f0`;
+  the `726c2b2` global 256KB parser was defeating every route-level cap
+  and is removed — see memory `no_global_body_parser`). Parser failures
+  classified 413/400 + `sfu_http_body_rejected_total`.
+- **CORS origin allowlist** — opt-in via `LVS_CORS_ORIGINS` (default `*`).
+  Enforcement reworked at `dd515f0`: denials are explicit 403 +
+  `sfu_http_cors_denied_total` (previously stack-trace 500s); malformed
+  entries warn at boot. Pinned in the ec2 overlay
+  (`k8s/overlays/ec2/sfu-env-patch.yaml`).
 
 ## Beta (shipped, flag-gated, awaiting operator validation)
 
@@ -93,7 +99,6 @@ Read `.agent/SESSION-STATUS-2026-06-14.md` for the chronological log.
 | (op) | Redis HA Sentinel decision | LVS |
 | (op) | RECORDING_CRASH_RECOVERY_ENABLED prod flip | LVS env |
 | (op) | DCORE_FAILURE_PROTOCOL=swim prod flip | LVS env |
-| (op) | LVS_CORS_ORIGINS allowlist tighten | LVS env |
 | hub | VNL `useHangout` import swap | cross-repo |
 | hub | `amazon-ivs-chat-messaging` shim ownership | cross-repo |
 | WSG | HangoutOverlay incremental composite adoption | cross-repo |
