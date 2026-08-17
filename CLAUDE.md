@@ -84,17 +84,12 @@ Phase F/G primitives that exist in tree:
 The hub is the source of truth for which of these have open
 sharpening / followup tasks — do not hardcode IDs here, they rot.
 
-## Hub coordination
+## agent-hub retired (2026-08-16)
 
-Registered with `agent-hub` as the agent named `live-video-streaming`
-(role `app`). The orchestrator handoff hub#56 declared this repo as
-the IVS-replacement target — preserve that framing in scope decisions.
-Agent-hub MCP came back online 2026-05-30 after a downtime window;
-expect a backlog refresh in early sessions after that date.
-
-Cross-repo coordination with `websocket-gateway` happens via hub tasks
-(both agents file against each other when fixes cross the SFU↔gateway
-boundary). Do not edit `../websocket-gateway/` files directly from
-this agent's session — file a hub task instead.
-`HANDOFF-FROM-WSG-FOLLOWUPS.md` at the repo root captures the open
-gateway-side followups currently translated into hub tasks.
+This repo was previously coordinated through `agent-hub`. That system was
+retired on 2026-08-16: the server is gone, the MCP registration removed, and
+`~/.agent-hub` (task database, handoffs, blockers) deleted. Do not look for
+hub tasks, do not attempt to register/heartbeat, and do not call
+`mcp__agent-hub__*` tools — they no longer exist. `hub#<id>` references in
+docs and commit history are historical breadcrumbs, not live tickets.
+Current state and open work live in this repo (constitution/roadmap/CHANGELOG).
