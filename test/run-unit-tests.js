@@ -102,6 +102,10 @@ const UNIT_TESTS = [
   'log.test.js',
   'whip-sdp-utils.test.js',
   'whip/simulcastParser.test.js',
+  // Lives under scripts/fuzz/ next to the harness it validates. Was never
+  // registered here, which let its corpus assertion rot invisibly against
+  // the rid-simulcast parser (0fab8f5) — caught + fixed 2026-08-17.
+  '../scripts/fuzz/whip-sdp-fuzz.test.js',
   'sdp-utils-msid-colon.test.js',
   'api/event-subscriptions.test.js',
   'stream-health-monitor.test.js',

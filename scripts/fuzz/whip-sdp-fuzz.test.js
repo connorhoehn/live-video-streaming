@@ -43,8 +43,15 @@ function testCorpusParsesCleanly() {
       for (const plan of r.mediaPlans) {
         const enc = plan.rtpParameters.encodings || [];
         for (const e of enc) {
-          assert.ok(typeof e.ssrc === 'number' && Number.isFinite(e.ssrc),
-            `${f.name}: bad ssrc ${e.ssrc}`);
+          // An encoding is addressed EITHER by ssrc (classic) or by rid
+          // (rid-based simulcast, 0fab8f5 — modern Chrome sends a=rid
+          // without per-rid ssrcs and mediasoup accepts rid-keyed
+          // encodings). Requiring ssrc on every encoding was a stale
+          // pre-simulcast assumption.
+          const hasSsrc = typeof e.ssrc === 'number' && Number.isFinite(e.ssrc);
+          const hasRid = typeof e.rid === 'string' && e.rid.length > 0;
+          assert.ok(hasSsrc || hasRid,
+            `${f.name}: encoding has neither finite ssrc nor rid: ${JSON.stringify(e)}`);
         }
       }
       console.log(`  ${f.name}: parses cleanly (${r.mediaPlans.length} m-line(s))`);
@@ -85,11 +92,50 @@ function testMutatorDeterminism() {
   console.log(`  determinism: seed=42 gives ${c1} crashes both runs`);
 }
 
+// Regression replay: every .sdp under findings/ is a past defect input
+// (2026-06-10 run surfaced the g.ssrcs.split crash + 5xx-on-parse class,
+// both since fixed: the typeof guard at sdpUtils.js and the 400 wrapping
+// in the WHIP/WHEP handlers). The parser must never throw anything but
+// its own tame validation errors on these, no matter how the corpus of
+// saved findings grows. findings/ is gitignored — this test no-ops when
+// the archive is absent (fresh clones), and bites when it's present.
+function testFindingsReplay() {
+  const findingsDir = path.join(__dirname, 'findings');
+  if (!fs.existsSync(findingsDir)) {
+    console.log('  findings/ absent — replay skipped (fresh clone)');
+    return;
+  }
+  const files = [];
+  (function walk(d) {
+    for (const f of fs.readdirSync(d)) {
+      const fp = path.join(d, f);
+      if (fs.statSync(fp).isDirectory()) walk(fp);
+      else if (f.endsWith('.sdp')) files.push(fp);
+    }
+  })(findingsDir);
+  const TAME = /no DTLS fingerprint|no usable codec|Invalid SDP/;
+  let crashes = 0;
+  for (const fp of files) {
+    const sdp = fs.readFileSync(fp, 'utf8');
+    try {
+      PARSER.parseOffer(sdp);
+    } catch (e) {
+      if (!TAME.test(e.message || '')) {
+        crashes++;
+        console.log(`  CRASH ${path.basename(fp)}: ${e.message}`);
+      }
+    }
+  }
+  assert.strictEqual(crashes, 0, `${crashes} findings re-crash the parser`);
+  console.log(`  replayed ${files.length} archived findings — 0 crashes`);
+}
+
 const tests = [
   ['corpus loads', testCorpusLoads],
   ['corpus parses cleanly', testCorpusParsesCleanly],
   ['empty SDP handled', testEmptySdpHandled],
   ['mutator determinism', testMutatorDeterminism],
+  ['archived findings replay clean', testFindingsReplay],
 ];
 
 let failed = 0;

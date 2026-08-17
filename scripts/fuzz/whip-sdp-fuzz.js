@@ -236,7 +236,22 @@ function runLocal(corpus) {
       threw = err;
     }
     const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
-    if (elapsedMs > 100) hung = true;
+    // Hang detection needs confirmation: a single wall-clock measurement
+    // over the threshold is usually a GC pause landing mid-parse (the
+    // oversize mutation allocates megabytes of string garbage), not
+    // input-driven complexity. Verified 2026-08-17: same-seed runs put
+    // "hangs" on disjoint iterations, and every flagged input re-parsed
+    // in ~1ms warm. So: only record a hang if the SAME input is slow on
+    // a majority of immediate re-parses — GC won't strike thrice.
+    if (elapsedMs > 100) {
+      let slowCount = 0;
+      for (let k = 0; k < 3; k++) {
+        const t = process.hrtime.bigint();
+        try { parseOffer(gen.sdp); } catch (_) { /* throw parity not needed here */ }
+        if (Number(process.hrtime.bigint() - t) / 1e6 > 100) slowCount++;
+      }
+      hung = slowCount >= 2;
+    }
 
     // Invariant: any thrown error must be a tame Error (not a TypeError
     // from undefined deref, not a RangeError) — but practically, the
