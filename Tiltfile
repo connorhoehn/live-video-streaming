@@ -54,12 +54,13 @@ update_settings(max_parallel_updates=4)
 # so the Docker build can resolve the file: dependency.
 local('rsync -a --delete --exclude node_modules --exclude .git ../ui-components/ .ui-components/')
 
-# Same pattern for the sibling distributed-core repo. Dockerfile (line ~46)
-# expects ./distributed-core/ to exist in the build context; the runtime
-# image consumes its pre-built dist/. Without this rsync the in-repo copy
-# drifts behind the sibling's main branch (the entire purpose of the file:
-# dep is to track that branch).
-local('rsync -a --delete --exclude node_modules --exclude .git ../distributed-core/ distributed-core/')
+# NOTE: the sibling distributed-core repo is NOT rsync'd here. It used to be,
+# back when package.json carried a `file:` dep and the Dockerfile copied the
+# subtree out of the build context. Commit 0053314 moved that to the github:
+# pin `npm ci` resolves over SSH (see the `ssh='default'` arg below), which
+# left the rsync producing ~100MB that nothing read — and, because
+# `distributed-core/` was absent from the `ignore` list, shipping all of it
+# into the Docker build context on every build. Removed 2026-08-18.
 
 docker_build_with_restart(
     'live-streaming/sfu',
