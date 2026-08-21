@@ -90,6 +90,25 @@ describe('auth/participantTokens', () => {
       assert.strictEqual(jwt.decode(long).displayName.length, 80);
     });
 
+    it('F4: verify() round-trips the displayName claim (whitelist regression)', () => {
+      const token = participantTokens.sign({
+        arn: 'arn:aws:ivs:us-west-2:123:stage/abc',
+        role: 'publisher',
+        userId: 'u-1',
+        displayName: 'Hank Anderson',
+        ttlSeconds: 3600,
+      });
+      const verified = participantTokens.verify(token);
+      assert.strictEqual(verified.displayName, 'Hank Anderson');
+      // And absent stays absent — no empty-string leakage.
+      const plain = participantTokens.sign({
+        arn: 'arn:aws:ivs:us-west-2:123:stage/abc',
+        role: 'publisher',
+        ttlSeconds: 3600,
+      });
+      assert.ok(!('displayName' in participantTokens.verify(plain)));
+    });
+
     it('F4: should omit displayName claim when absent or blank', () => {
       for (const displayName of [undefined, '', '   ', 42]) {
         const token = participantTokens.sign({

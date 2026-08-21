@@ -172,6 +172,13 @@ function verify(token, _opts) {
         sub: decoded.sub,
         mid: decoded.mid,
         participantId: decoded.participantId,
+        // F4: displayName must survive verification — this whitelist
+        // silently dropped it, so req.token.displayName was always
+        // undefined at the WHIP handler and producer.added never carried
+        // a name even though the token did.
+        ...(typeof decoded.displayName === 'string' && decoded.displayName
+          ? { displayName: decoded.displayName }
+          : {}),
         capabilities: Array.isArray(decoded.capabilities) ? decoded.capabilities.slice() : [],
         attributes: decoded.attributes || {},
         exp: decoded.exp,

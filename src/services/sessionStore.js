@@ -155,7 +155,7 @@ class SessionStore {
    * participantCount. Idempotent — re-adding the same participantId
    * increments only once.
    */
-  async addParticipant(sid, { participantId, identity, role }) {
+  async addParticipant(sid, { participantId, identity, role, displayName }) {
     if (!this.connected || !sid || !participantId) return null;
     const added = await this.client.sAdd(`session:${sid}:participants`, participantId);
     if (added > 0) {
@@ -165,11 +165,27 @@ class SessionStore {
     await this.client.hSet(`session:${sid}:p:${participantId}`, {
       identity: identity || '',
       role: role || 'subscriber',
+      // F4: persist the human name so /refresh-token can re-mint it into
+      // the claim. Refresh-minted tokens previously dropped displayName,
+      // and WhipPublisher prefers the refreshed token — so producers
+      // (and therefore remote tiles) lost the name entirely.
+      displayName: displayName || '',
       joinedAt: String(now),
       lastRefreshAt: String(now),
     });
     await this.touch(sid);
     return this._participantCount(sid);
+  }
+
+  /**
+   * Full participant record (identity, role, displayName, joinedAt,
+   * lastRefreshAt) or null. Used by /refresh-token to rebuild claims.
+   */
+  async getParticipant(sid, participantId) {
+    if (!this.connected || !sid || !participantId) return null;
+    const rec = await this.client.hGetAll(`session:${sid}:p:${participantId}`);
+    if (!rec || Object.keys(rec).length === 0) return null;
+    return rec;
   }
 
   /**

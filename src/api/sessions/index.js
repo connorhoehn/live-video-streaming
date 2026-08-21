@@ -113,7 +113,10 @@ module.exports = (deps) => {
 
       const channelType = type === 'PRIVATE' ? 'PRIVATE' : 'STANDARD';
       const channel = await channelStore.create({
-        name: name || undefined,
+        // Default the channel name to the lobby so operator listings
+        // (GET /api/channels) and e2e verifiers can resolve a lobby by
+        // name instead of a bare UUID. Explicit `name` still wins.
+        name: name || lobbyName || undefined,
         type: channelType,
         webhookUrl: metadata && metadata.webhookUrl ? metadata.webhookUrl : undefined,
         // Pass through recordingConfiguration so platform-api callers
@@ -246,6 +249,7 @@ module.exports = (deps) => {
           participantId,
           identity: userId,
           role: participantRole,
+          displayName: displayName || userId,  // F4: refresh re-mints from this
         }).catch((err) => {
           log.warn({ err: err.message, arn, participantId }, 'sessionStore.addParticipant failed (non-fatal)');
         });
@@ -312,10 +316,26 @@ module.exports = (deps) => {
 
       const participantRole = role === 'publisher' ? 'publisher' : 'subscriber';
       const ttlSeconds = 3600;
+      // F4: rebuild identity claims from the participant record —
+      // refresh-minted tokens are what WhipPublisher actually sends
+      // (getAuthToken supersedes the join token), so dropping
+      // displayName/userId here silently stripped names from every
+      // producer.added.
+      let storedIdentity;
+      let storedDisplayName;
+      if (typeof sessionStore.getParticipant === 'function') {
+        const rec = await sessionStore.getParticipant(arn, participantId).catch(() => null);
+        if (rec) {
+          storedIdentity = rec.identity || undefined;
+          storedDisplayName = rec.displayName || undefined;
+        }
+      }
       const token = signParticipantToken({
         arn,
         role: participantRole,
         participantId,
+        userId: storedIdentity,
+        displayName: storedDisplayName,
         ttlSeconds,
       });
       await sessionStore.recordRefresh(arn, participantId).catch(() => undefined);
