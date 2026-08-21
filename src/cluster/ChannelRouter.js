@@ -362,6 +362,22 @@ class ChannelRouter {
    *                                     admission-gate state.
    * @returns {Promise<{ owned: boolean, ownerNodeId: string | null, redirect?: string }>}
    */
+  /**
+   * Resolve the owner for a not-acquired claim attempt. In a single
+   * process, two CONCURRENT claims for the same arn race — the loser
+   * looks up the owner and finds… this same node (the winner). Treating
+   * that as "peer owns it" sends the request into proxyRequestToOwner
+   * (self), which refuses with 500. Self-owner is ALWAYS owned:true.
+   */
+  async _resolveNonOwned(arn) {
+    const ownerNodeId = await this.getOwnerNodeId(arn);
+    if (ownerNodeId === this.nodeId) {
+      this.logger.info({ arn }, 'owner resolution: self — treating as owned');
+      return { owned: true, ownerNodeId: this.nodeId };
+    }
+    return { owned: false, ownerNodeId };
+  }
+
   async claim(arn, { hopCount = 0, req } = {}) {
     if (!arn || typeof arn !== 'string') {
       throw new Error('ChannelRouter.claim: arn must be a non-empty string');
@@ -416,7 +432,7 @@ class ChannelRouter {
         leaseAcquired = await lock.start();
       } catch (err) {
         this.logger.warn({ arn, err: err.message }, 'lease start failed');
-        return { owned: false, ownerNodeId: await this.getOwnerNodeId(arn) };
+        return this._resolveNonOwned(arn);
       }
       if (!leaseAcquired) {
         // Lease contention — either a peer holds it, or our own previous
@@ -427,19 +443,9 @@ class ChannelRouter {
         //     zombie; releaseIfOwner is a compare-and-DEL that only
         //     succeeds when the stored owner matches our nodeId+arn, so
         //     it's a no-op for any other pod and safe to call.
-        const ownerNodeId = await this.getOwnerNodeId(arn);
-        if (ownerNodeId === this.nodeId) {
-          // WE are the registered owner — the lock.start() contention was
-          // against our own live (or mid-release) lease, not a peer's.
-          // Returning owned:false here sent the WHIP into
-          // proxyRequestToOwner(self), which correctly refuses with 500
-          // ('asked to proxy a channel we own'). Single-node repro: an
-          // idle-release racing a fresh claim. Treat self-owner as owned.
-          this.logger.info({ arn }, 'lease contention against self — treating as owned');
-          return { owned: true, ownerNodeId: this.nodeId };
-        }
-        if (ownerNodeId) {
-          return { owned: false, ownerNodeId };
+        const contested = await this._resolveNonOwned(arn);
+        if (contested.owned || contested.ownerNodeId) {
+          return contested;
         }
         try {
           await this._leaseStore.releaseIfOwner(arn, `${this.nodeId}:${arn}`);
@@ -457,8 +463,10 @@ class ChannelRouter {
           return { owned: false, ownerNodeId: null };
         }
         if (!leaseAcquired) {
-          // Lost a race to a peer that grabbed the freed lease in the gap.
-          return { owned: false, ownerNodeId: await this.getOwnerNodeId(arn) };
+          // Lost a race for the freed lease — usually to a CONCURRENT
+          // claim in this same process (two WHIPs racing), sometimes a
+          // peer. Self resolves to owned.
+          return this._resolveNonOwned(arn);
         }
       }
     }
