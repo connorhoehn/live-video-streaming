@@ -236,6 +236,7 @@ module.exports = (deps) => {
         role: participantRole,
         userId,                 // Wave 5: derives `mid` via uuidv5(arn#userId)
         participantId,
+        displayName: displayName || userId,  // F4: name rides the claim
         ttlSeconds,
       });
 

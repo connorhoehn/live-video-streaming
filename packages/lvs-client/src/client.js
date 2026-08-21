@@ -465,6 +465,17 @@ export class LvsClient extends TypedEmitter {
       this._participants.set(baseId, participant);
     }
 
+    // F4 (2026-08-21): the SFU threads the JWT displayName claim onto
+    // producer.added (live emits AND late-joiner replay). Fold it into
+    // attributes so UIs label tiles by name instead of memberId UUIDs.
+    // Applied to existing participants too — the name may arrive on a
+    // later producer (e.g. audio-first join, video later).
+    if (typeof msg.displayName === 'string' && msg.displayName
+        && participant.attributes.displayName !== msg.displayName) {
+      participant.attributes = { ...participant.attributes, displayName: msg.displayName };
+      if (!isNew) this.emit('participantUpdated', { participant });
+    }
+
     if (isNew) {
       this.emit('participantJoined', { participant });
     }

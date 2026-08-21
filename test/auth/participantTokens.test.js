@@ -71,6 +71,37 @@ describe('auth/participantTokens', () => {
       assert.strictEqual(decoded.payload.role, 'subscriber');
     });
 
+    it('F4: should carry a trimmed, bounded displayName claim when provided', () => {
+      const token = participantTokens.sign({
+        arn: 'arn:aws:ivs:us-west-2:123:stage/abc',
+        role: 'publisher',
+        displayName: '  Connor H  ',
+        ttlSeconds: 3600,
+      });
+      const decoded = jwt.decode(token);
+      assert.strictEqual(decoded.displayName, 'Connor H');
+
+      const long = participantTokens.sign({
+        arn: 'arn:aws:ivs:us-west-2:123:stage/abc',
+        role: 'publisher',
+        displayName: 'x'.repeat(500),
+        ttlSeconds: 3600,
+      });
+      assert.strictEqual(jwt.decode(long).displayName.length, 80);
+    });
+
+    it('F4: should omit displayName claim when absent or blank', () => {
+      for (const displayName of [undefined, '', '   ', 42]) {
+        const token = participantTokens.sign({
+          arn: 'arn:aws:ivs:us-west-2:123:stage/abc',
+          role: 'publisher',
+          displayName,
+          ttlSeconds: 3600,
+        });
+        assert.ok(!('displayName' in jwt.decode(token)));
+      }
+    });
+
     it('should reject missing arn', () => {
       assert.throws(
         () => participantTokens.sign({ role: 'publisher' }),

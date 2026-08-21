@@ -346,6 +346,11 @@ function makeWhipHandler(deps) {
       // pass memberId, legacy clients pass participantId. The two never
       // need to coexist on the same request — first non-empty wins.
       const participantId = req.query.memberId || req.query.participantId || `whip-${Date.now()}`;
+      // F4 (2026-08-21): the JWT claim is the ONLY server-side hop that
+      // knows the human name — surface it on producer.added so SDKs can
+      // label remote tiles instead of rendering raw memberId UUIDs.
+      const displayName = (req.token && typeof req.token.displayName === 'string' && req.token.displayName)
+        || undefined;
       // hub#1249 admission-gate: reject the WHIP at entry if the
       // (arn, participantId) is denylisted. Without this gate, the
       // transport gets created and the watcher closes it ~1 RTT later —
@@ -498,7 +503,7 @@ function makeWhipHandler(deps) {
         }
         const live = deps.transportManager.getProducer(p.id);
         producers.push(live);
-        await deps.roomManager.addProducerToParticipant(arn, participantId, p.id, { kind: plan.kind });
+        await deps.roomManager.addProducerToParticipant(arn, participantId, p.id, { kind: plan.kind, ...(displayName ? { displayName } : {}) });
         // hub#1236 — first-media SLI on the publisher side. Records
         // transport-create → first RTP via the producer trace event.
         // Falls back to the producer `score` observer for older mediasoup
@@ -589,7 +594,7 @@ function makeWhipHandler(deps) {
           // and replay consumers reconstruct the same UI without waiting
           // for a fresh `producer.state-changed`.
           deps.streamEventsHub.emit(arn, 'producer.added', {
-            producerId: p.id, kind: plan.kind, participantId, isPiped: false,
+            producerId: p.id, kind: plan.kind, participantId, displayName, isPiped: false,
             state: (live && live.appData && live.appData.state) || defaultProducerState(),
           });
           if (live && live.observer) {

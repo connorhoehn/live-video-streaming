@@ -45,7 +45,8 @@ module.exports = (deps) => {
       if (role !== 'publisher' && role !== 'subscriber') {
         return res.status(400).json({ error: 'invalid role' });
       }
-      const token = sign({ arn, role, participantId, ttlSeconds });
+      const displayName = (req.body && typeof req.body.displayName === 'string' && req.body.displayName.trim()) || undefined;
+      const token = sign({ arn, role, participantId, displayName, ttlSeconds });
       const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
       const capabilities = role === 'publisher' ? ['PUBLISH', 'SUBSCRIBE'] : ['SUBSCRIBE'];
       const durationMinutes = Math.floor(ttlSeconds / 60);

@@ -39,7 +39,7 @@ function metrics() {
  * @param {string} [opts.participantId]  caller-supplied legacy participantId; falls back to derived mid
  * @param {number} [opts.ttlSeconds=3600]
  */
-function sign({ arn, role, userId, participantId, ttlSeconds = 3600 }) {
+function sign({ arn, role, userId, participantId, displayName, ttlSeconds = 3600 }) {
   if (!arn) throw new Error('arn required');
   if (role !== 'publisher' && role !== 'subscriber') throw new Error('invalid role');
   // NOTE: an earlier LVS_ISSUE_ADMIN_TOKEN escape hatch lived here —
@@ -66,6 +66,13 @@ function sign({ arn, role, userId, participantId, ttlSeconds = 3600 }) {
   // (web-broadcast-shim, realtime-modules-v0.11.1). Set to memberId when
   // available so the legacy code path lines up with the Wave 6+ shape.
   if (legacyPid) claims.participantId = legacyPid;
+  // F4 (2026-08-21): carry the human display name in the claim so the
+  // WHIP handler can attribute producers by NAME, not just id — remote
+  // tiles rendered raw memberId UUIDs because no server hop ever knew
+  // the name. Bounded to keep token size sane.
+  if (typeof displayName === 'string' && displayName.trim()) {
+    claims.displayName = displayName.trim().slice(0, 80);
+  }
 
   const tok = jwt.sign(claims, k.privateKey, {
     algorithm: 'RS256',

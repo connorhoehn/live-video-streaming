@@ -688,6 +688,9 @@ export function useLVSHangout(opts) {
 
     client.on('connectionStateChanged', onConnState);
     client.on('participantJoined', onChange);
+    // F4: attribute changes on an EXISTING participant (displayName
+    // arriving with a later producer) must re-render tiles too.
+    client.on('participantUpdated', onChange);
     client.on('participantLeft', (e) => {
       _pruneParticipantRefs(
         e.participant.id,

@@ -95,9 +95,11 @@ module.exports = (deps) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
       const { kind, rtpParameters, participantId } = req.body;
+      const displayName = (req.token && typeof req.token.displayName === 'string' && req.token.displayName)
+        || undefined;
       const producer = await transportManager.createProducer(req.params.tid, { kind, rtpParameters });
       if (participantId) {
-        await roomManager.addProducerToParticipant(arn, participantId, producer.id, { kind });
+        await roomManager.addProducerToParticipant(arn, participantId, producer.id, { kind, ...(displayName ? { displayName } : {}) });
       }
       const live = transportManager.getProducer(producer.id);
       if (meshPipeManager) {
@@ -106,7 +108,7 @@ module.exports = (deps) => {
       }
       if (streamEventsHub) {
         streamEventsHub.emit(arn, 'producer.added', {
-          producerId: producer.id, kind: producer.kind, participantId, isPiped: false
+          producerId: producer.id, kind: producer.kind, participantId, displayName, isPiped: false
         });
         if (live && live.observer) {
           live.observer.once('close', () => {
