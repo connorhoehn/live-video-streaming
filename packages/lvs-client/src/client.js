@@ -127,6 +127,18 @@ export class LvsClient extends TypedEmitter {
     // LvsTrack creation (track event fires AFTER producer.added on some
     // browsers).
     this._producerIndex = new Map(); // producerId -> { participantId, kind, state }
+    // F6 (2026-08-21) — participant liveness. When a remote participant's
+    // LAST producer closes without a participant.left (tab crash, SFU
+    // reap), the participant would otherwise linger in _participants
+    // forever and render as a dead black tile. A grace timer per baseId
+    // synthesizes participant-left if no new producer shows up in time.
+    // Grace > camera-toggle churn (video producer close + reopen) and
+    // > refresh re-publish, both of which cancel the timer via
+    // _handleProducerAdded.
+    this._orphanTimers = new Map(); // baseId -> timeout handle
+    this._orphanGraceMs = typeof opts.participantOrphanGraceMs === 'number'
+      ? opts.participantOrphanGraceMs
+      : 15000;
     this._localProducerIds = new Map(); // kind -> producerId (for local mute)
   }
 
@@ -376,6 +388,8 @@ export class LvsClient extends TypedEmitter {
     for (const id of [...this._participants.keys()]) {
       if (id !== this._participantId) this._participants.delete(id);
     }
+    for (const timer of this._orphanTimers.values()) clearTimeout(timer);
+    this._orphanTimers.clear();
     this._setConnectionState('disconnected');
   }
 
@@ -426,6 +440,17 @@ export class LvsClient extends TypedEmitter {
         kind: msg.kind || null,
         state: msg.state || null,
       });
+    }
+
+    // F6 — fresh producer means the participant is alive: cancel any
+    // pending orphan eviction (camera toggled back on, refresh re-published).
+    {
+      const aliveId = normalizeParticipantId(rawId);
+      const pending = this._orphanTimers.get(aliveId);
+      if (pending) {
+        clearTimeout(pending);
+        this._orphanTimers.delete(aliveId);
+      }
     }
 
     // Self-filter: skip producers that are OUR OWN echo. Match against
@@ -647,6 +672,37 @@ export class LvsClient extends TypedEmitter {
         if (pid === msg.producerId) this._localProducerIds.delete(kind);
       }
     }
+
+    // F6 — was that the participant's LAST producer? If so, start the
+    // orphan grace timer; expiry without a new producer synthesizes
+    // participant-left so consumers drop the dead tile. Self is exempt
+    // (local producers are managed by the publish path).
+    const baseId = normalizeParticipantId(rawId);
+    if (baseId === this._participantId) return;
+    if (this._memberId && baseId === this._memberId) return;
+    if (!this._participants.has(baseId)) return;
+    if (this._hasLiveProducers(baseId)) return;
+    if (this._orphanTimers.has(baseId)) return;
+    const timer = setTimeout(() => {
+      this._orphanTimers.delete(baseId);
+      // Re-check on fire — a producer may have raced in between the
+      // schedule and now without hitting the cancel path.
+      if (this._hasLiveProducers(baseId)) return;
+      this._handleParticipantLeft({ participantId: baseId });
+    }, this._orphanGraceMs);
+    // Don't hold the process open for a grace timer (Node consumers/tests).
+    if (typeof timer.unref === 'function') timer.unref();
+    this._orphanTimers.set(baseId, timer);
+  }
+
+  /** F6 — does the producer index still carry any producer for this baseId? */
+  _hasLiveProducers(baseId) {
+    for (const entry of this._producerIndex.values()) {
+      if (entry.participantId && normalizeParticipantId(entry.participantId) === baseId) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -768,6 +824,13 @@ export class LvsClient extends TypedEmitter {
     const rawId = extractParticipantId(msg);
     if (!rawId) return;
     const baseId = normalizeParticipantId(rawId);
+    // F6 — a real (or synthesized) departure supersedes any pending
+    // orphan-grace eviction.
+    const pendingOrphan = this._orphanTimers.get(baseId);
+    if (pendingOrphan) {
+      clearTimeout(pendingOrphan);
+      this._orphanTimers.delete(baseId);
+    }
     // Tear down any subscriber against this identity (camera and :screen).
     for (const [wireId, sub] of [...this._subscribers]) {
       if (wireId === baseId || wireId === `${baseId}:screen`) {

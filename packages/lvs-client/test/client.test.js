@@ -453,3 +453,70 @@ test('LvsClient with autoSubscribe=false does not WHEP automatically', async () 
   assert.equal(client.participants().length, 1);
   await client.leave();
 });
+
+// ─── F6 (2026-08-21): participant orphan-grace eviction ─────────────────────
+//
+// A remote participant whose LAST producer closes without a
+// participant.left (tab crash, SFU reap) must not linger as a dead tile
+// forever: after the grace window with no new producer, the client
+// synthesizes participant-left. A producer re-appearing inside the
+// window (camera toggle, refresh re-publish) cancels the eviction.
+
+test('LvsClient evicts a participant after their last producer closes (orphan grace)', async () => {
+  const { client } = buildClient({ participantOrphanGraceMs: 30 });
+  await client.connect();
+  const left = [];
+  client.on('participantLeft', (e) => left.push(e.participant.id));
+  const ws = FakeWebSocket.instances[0];
+  ws._deliver({ type: 'producer.added', participantId: 'bob', producerId: 'p1' });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(client.participants().some((p) => p.id === 'bob'));
+
+  ws._deliver({ type: 'producer.removed', participantId: 'bob', producerId: 'p1' });
+  // Still present inside the grace window…
+  assert.ok(client.participants().some((p) => p.id === 'bob'));
+  await new Promise((r) => setTimeout(r, 80));
+  // …gone after it.
+  assert.deepEqual(left, ['bob']);
+  assert.ok(!client.participants().some((p) => p.id === 'bob'));
+  await client.leave();
+});
+
+test('LvsClient cancels orphan eviction when a producer re-appears in the grace window', async () => {
+  const { client } = buildClient({ participantOrphanGraceMs: 60 });
+  await client.connect();
+  const left = [];
+  client.on('participantLeft', (e) => left.push(e.participant.id));
+  const ws = FakeWebSocket.instances[0];
+  ws._deliver({ type: 'producer.added', participantId: 'bob', producerId: 'p1' });
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Camera toggle: video producer closes, then a new one opens.
+  ws._deliver({ type: 'producer.removed', participantId: 'bob', producerId: 'p1' });
+  await new Promise((r) => setTimeout(r, 10));
+  ws._deliver({ type: 'producer.added', participantId: 'bob', producerId: 'p2' });
+  await new Promise((r) => setTimeout(r, 100));
+
+  assert.deepEqual(left, []);
+  assert.ok(client.participants().some((p) => p.id === 'bob'));
+  await client.leave();
+});
+
+test('LvsClient keeps a participant whose OTHER producer is still live', async () => {
+  const { client } = buildClient({ participantOrphanGraceMs: 30 });
+  await client.connect();
+  const left = [];
+  client.on('participantLeft', (e) => left.push(e.participant.id));
+  const ws = FakeWebSocket.instances[0];
+  ws._deliver({ type: 'producer.added', participantId: 'bob', producerId: 'p-audio', kind: 'audio' });
+  ws._deliver({ type: 'producer.added', participantId: 'bob', producerId: 'p-video', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Camera off: only the video producer closes — audio keeps bob alive.
+  ws._deliver({ type: 'producer.removed', participantId: 'bob', producerId: 'p-video' });
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.deepEqual(left, []);
+  assert.ok(client.participants().some((p) => p.id === 'bob'));
+  await client.leave();
+});
