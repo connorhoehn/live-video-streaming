@@ -220,13 +220,19 @@ test('setLocalTrackMuted() flips enabled immediately + PATCHes once producerId k
   });
   await new Promise((r) => setTimeout(r, 0));
 
-  // Toggle again — this time we actually PATCH.
+  // The queued mute FLUSHES as soon as the self-echo lands (2026-08-21):
+  // previously the pre-echo toggle was lost forever and peers kept
+  // rendering live video. One reconciliation PATCH fires on echo.
+  const flushPatches = fetch.calls.filter((c) => (c.init && c.init.method === 'PATCH') && /\/state$/.test(c.url));
+  assert.equal(flushPatches.length, 1, 'queued mute reconciles on producer.added echo');
+
+  // Toggle again — explicit PATCH on top of the flush.
   const patched = await client.setLocalTrackMuted('audio', true);
   assert.equal(patched.changed, true);
   assert.equal(audio.enabled, false);
 
   const patches = fetch.calls.filter((c) => (c.init && c.init.method === 'PATCH') && /\/state$/.test(c.url));
-  assert.equal(patches.length, 1);
+  assert.equal(patches.length, 2);
   await client.leave();
 });
 
