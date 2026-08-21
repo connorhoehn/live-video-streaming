@@ -471,6 +471,14 @@ export class LvsClient extends TypedEmitter {
       // producerId by kind so setProducerState({muted}) can PATCH it.
       if (msg.producerId && msg.kind) {
         this._localProducerIds.set(msg.kind, msg.producerId);
+        // Flush a mute that raced ahead of this echo: the user toggled
+        // camera/mic before we learned the producerId, so
+        // setLocalTrackMuted returned {queued:true} without a PATCH.
+        // Reconcile the server state now that we can address it.
+        const localTrack = this._publishedTracks.find((t) => t.kind === msg.kind);
+        if (localTrack && localTrack._muted) {
+          this.setProducerState(msg.producerId, { muted: true }).catch(() => {});
+        }
       }
       return;
     }

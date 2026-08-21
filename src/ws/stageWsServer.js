@@ -196,11 +196,17 @@ function makeHubSubscriber(ws, arn, selfId) {
     emit(_event, msg) {
       if (ws.readyState !== 1) return; // OPEN
 
-      // Self-filter producer.* and participant.* events — the hub fans out
-      // to all subscribers on the arn, but a publisher should not learn
-      // about its own producers via the discovery channel.
+      // Self-filter participant.* events — the hub fans out to all
+      // subscribers on the arn, and a client must not tear itself down
+      // on its own participant.left echo. producer.added/removed ARE
+      // delivered to self (2026-08-21): lvs-client's isSelfId branch
+      // depends on the echo to learn its own producerIds — without it,
+      // _localProducerIds stays empty on fresh sessions and every
+      // camera-off / mute PATCH silently queues forever, so peers keep
+      // rendering live video after the sender disabled the camera.
       const data = msg.data || {};
-      if (selfId && _eventBelongsToSelf(data.participantId, selfId)) return;
+      if (selfId && _eventBelongsToSelf(data.participantId, selfId)
+          && msg.type !== 'producer.added' && msg.type !== 'producer.removed') return;
 
       try { ws.send(JSON.stringify(_toWireFrame(msg))); } catch (_) { /* */ }
     },
