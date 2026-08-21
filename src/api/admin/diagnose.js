@@ -35,9 +35,18 @@ const { makeHttpRequest } = require('../../utils/http');
 const log = require('../../log').child({ subsystem: 'admin-diagnose' });
 const adminAuth = require('../../auth/adminAuth');
 
+// Forward the operator's admin token on the per-pod hops — those
+// endpoints are admin-gated, so without the header every pod (including
+// SELF) answered 401 'admin token required' and the aggregate reported
+// producers:0 for channels that were actively streaming.
+function adminHeaders() {
+  const t = process.env.ADMIN_TOKEN;
+  return t ? { Authorization: `Bearer ${t}` } : {};
+}
+
 async function fetchPodDiag(host, port, timeoutMs = 4000) {
   try {
-    const raw = await makeHttpRequest(`http://${host}:${port}/api/diag`, { method: 'GET', timeout: timeoutMs });
+    const raw = await makeHttpRequest(`http://${host}:${port}/api/diag`, { method: 'GET', timeout: timeoutMs, headers: adminHeaders() });
     return JSON.parse(raw);
   } catch (e) {
     return { error: e.message };
@@ -48,7 +57,7 @@ async function fetchPodProducers(host, port, arnEnc, timeoutMs = 4000) {
   try {
     const raw = await makeHttpRequest(
       `http://${host}:${port}/api/channels/${arnEnc}/producers`,
-      { method: 'GET', timeout: timeoutMs }
+      { method: 'GET', timeout: timeoutMs, headers: adminHeaders() }
     );
     return JSON.parse(raw);
   } catch (e) {
