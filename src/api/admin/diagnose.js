@@ -104,7 +104,12 @@ module.exports = (deps) => {
         }
 
         // Bucket producers by isPiped — local-on-this-pod vs piped-from-elsewhere.
-        const arr = Array.isArray(producers) ? producers : [];
+        // The per-pod endpoint wraps its list ({ producers: [...] }); accept
+        // both shapes — the bare-array assumption silently mapped every pod
+        // to zero producers (diagnose said 0 while streams were live).
+        const arr = Array.isArray(producers)
+          ? producers
+          : (Array.isArray(producers?.producers) ? producers.producers : []);
         const localProducers = arr.filter((p) => !p.isPiped);
         const pipedProducers = arr.filter((p) => p.isPiped);
 
