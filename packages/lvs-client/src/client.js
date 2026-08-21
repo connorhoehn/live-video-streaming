@@ -140,6 +140,7 @@ export class LvsClient extends TypedEmitter {
       ? opts.participantOrphanGraceMs
       : 15000;
     this._localProducerIds = new Map(); // kind -> producerId (for local mute)
+    this._localMuteIntent = new Map();  // kind -> boolean (explicit user intent)
   }
 
   get participantId() { return this._participantId; }
@@ -474,9 +475,9 @@ export class LvsClient extends TypedEmitter {
         // Flush a mute that raced ahead of this echo: the user toggled
         // camera/mic before we learned the producerId, so
         // setLocalTrackMuted returned {queued:true} without a PATCH.
-        // Reconcile the server state now that we can address it.
-        const localTrack = this._publishedTracks.find((t) => t.kind === msg.kind);
-        if (localTrack && localTrack._muted) {
+        // Keyed on EXPLICIT intent — _muted also folds in W3C decoder
+        // starvation, which would false-positive a mute on join.
+        if (this._localMuteIntent.get(msg.kind) === true) {
           this.setProducerState(msg.producerId, { muted: true }).catch(() => {});
         }
       }
@@ -814,6 +815,7 @@ export class LvsClient extends TypedEmitter {
    * `producer.state-changed`. Idempotent.
    */
   async setLocalTrackMuted(kind, muted) {
+    this._localMuteIntent.set(kind, !!muted);
     const localTrack = this._publishedTracks.find((t) => t.kind === kind);
     if (localTrack && localTrack.mediaStreamTrack) {
       localTrack.mediaStreamTrack.enabled = !muted;

@@ -122,6 +122,17 @@ export class LvsTrack extends TypedEmitter {
     return this._muted;
   }
 
+  /**
+   * Server-declared mute state ONLY (producer-state envelopes). Distinct
+   * from `muted`, which also folds in W3C decoder starvation — a freshly
+   * attached WHEP track reads muted:true until frames flow, so UI gates
+   * that hide the <video> on `muted` deadlock (element never mounts →
+   * frames never start). Camera-off UX must key on THIS.
+   */
+  get serverMuted() {
+    return Boolean(this._state && this._state.muted === true);
+  }
+
   setMuted(muted) {
     this._muted = !!muted;
     if (this.mediaStreamTrack) {

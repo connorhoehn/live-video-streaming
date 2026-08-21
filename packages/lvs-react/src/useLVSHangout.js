@@ -217,6 +217,7 @@ export function buildMemberView({
       memberId: memberId ?? lvsParticipant.id,
       mediaStreamTrack: t.mediaStreamTrack,
       muted: Boolean(t.muted),
+      serverMuted: Boolean(t.serverMuted),
     });
   }
   const view = {
