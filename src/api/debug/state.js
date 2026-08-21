@@ -54,6 +54,41 @@ module.exports = (deps) => async (req, res) => {
         const iceState = t.iceState || undefined;
         const state = dtlsState;
         byState[state] = (byState[state] || 0) + 1;
+        // Per-consumer media state (2026-08-21 frozen-tile debugging):
+        // ICE/DTLS 'connected' says nothing about whether RTP is flowing —
+        // paused flags, simulcast layer selection, and score are where a
+        // keyframe-then-freeze actually shows up.
+        let transportStats = null;
+        try {
+          const raw = await t.getStats();
+          const st = (raw || []).find((x) => x.type === 'webrtc-transport' || x.transportId);
+          if (st) transportStats = { bytesSent: st.bytesSent, bytesReceived: st.bytesReceived, rtpBytesSent: st.rtpBytesSent, probationBytesSent: st.probationBytesSent, availableOutgoingBitrate: st.availableOutgoingBitrate };
+        } catch (_) {}
+        const consumers = [];
+        const consMap = t.appData && t.appData.consumers;
+        if (consMap && consMap.size) {
+          for (const [cid, c] of consMap) {
+            let stats = null;
+            try {
+              const raw = await c.getStats();
+              const out = (raw || []).find((x) => x.type === 'outbound-rtp');
+              if (out) stats = { packetCount: out.packetCount, byteCount: out.byteCount, score: out.score };
+            } catch (_) { /* worker gone — leave stats null */ }
+            consumers.push({
+              id: cid,
+              kind: c.kind,
+              mid: c.rtpParameters && c.rtpParameters.mid,
+              rtpParameters: c.rtpParameters,
+              ssrc: c.rtpParameters && c.rtpParameters.encodings && c.rtpParameters.encodings[0] && c.rtpParameters.encodings[0].ssrc,
+              paused: c.paused,
+              producerPaused: c.producerPaused,
+              score: c.score,
+              currentLayers: c.currentLayers || null,
+              preferredLayers: c.preferredLayers || null,
+              stats,
+            });
+          }
+        }
         webrtcList.push({
           id,
           type: 'webrtc',
@@ -62,6 +97,8 @@ module.exports = (deps) => async (req, res) => {
           iceState,
           roomId: info.roomId || null,
           participantId: info.participantId || null,
+          ...(transportStats ? { transportStats } : {}),
+          ...(consumers.length ? { consumers } : {}),
         });
       }
 

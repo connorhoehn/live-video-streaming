@@ -182,6 +182,52 @@ function _hasMeshPipedProducerForArn(deps, arn) {
  * (the target's PeerConnection hasn't completed handshake) vs 409 "no
  * producers" (the channel really is empty for this filter).
  */
+
+/**
+ * Adapt the router's RtpCapabilities to the SUBSCRIBER's offer (2026-08-21).
+ *
+ * mediasoup stamps outgoing RTP with the header-extension IDs and payload
+ * types from the RtpCapabilities passed to consume(). Passing the raw router
+ * caps meant consumers emitted mediasoup's canonical IDs (mid=1, twcc=5, …)
+ * and RTX PT 100, while the answer SDP echoed the BROWSER's offer IDs
+ * (mid=4, twcc=3, …, rtx=97) as RFC 8285/3264 require. On audio+video
+ * BUNDLE subscriptions Chrome maps ext id 1 to ssrc-audio-level, so every
+ * video packet carrying mediasoup's mid@1 was misparsed and dropped — the
+ * "remote tile shows one frame then freezes / stays black" hangout bug.
+ * Video-only subscriptions survived by SSRC-demux fallback, which is why
+ * the ops-UI watch page worked while in-app calls froze.
+ *
+ * Remap each header extension and codec PT to the offer's negotiated values
+ * (per kind); drop extensions the offer didn't include so mediasoup never
+ * emits an ID Chrome would misread.
+ */
+function adaptRtpCapabilitiesToOffer(routerCaps, parsedMedia) {
+  const extIdByKindUri = { audio: new Map(), video: new Map() };
+  const ptByKindMime = { audio: new Map(), video: new Map() };
+  for (const m of parsedMedia || []) {
+    if (m.type !== 'audio' && m.type !== 'video') continue;
+    for (const e of m.ext || []) {
+      if (!extIdByKindUri[m.type].has(e.uri)) extIdByKindUri[m.type].set(e.uri, e.value);
+    }
+    for (const r of m.rtp || []) {
+      const mime = (m.type + '/' + r.codec).toLowerCase();
+      if (!ptByKindMime[m.type].has(mime)) ptByKindMime[m.type].set(mime, r.payload);
+    }
+  }
+  const headerExtensions = [];
+  for (const he of routerCaps.headerExtensions || []) {
+    const ids = extIdByKindUri[he.kind];
+    const id = ids && ids.get(he.uri);
+    if (id != null) headerExtensions.push({ ...he, preferredId: id });
+  }
+  const codecs = (routerCaps.codecs || []).map((c) => {
+    const pts = ptByKindMime[c.kind];
+    const pt = pts && pts.get(String(c.mimeType).toLowerCase());
+    return pt != null ? { ...c, preferredPayloadType: pt } : c;
+  });
+  return { ...routerCaps, codecs, headerExtensions };
+}
+
 function findProducerOfKind(deps, arn, kind, participantId, opts) {
   const exclude = opts && opts.exclude;
   const room = deps.roomManager.getRoom(arn);
@@ -623,6 +669,12 @@ module.exports = (deps) => {
     // because the client's _subscribers.has(rawId) gate blocks retry.
     let anyKindNotYetReady = false;
     const notReadyDiag = [];
+    // 2026-08-21 — consume with capabilities adapted to THIS offer so the
+    // RTP mediasoup emits matches what the answer advertises (see
+    // adaptRtpCapabilitiesToOffer).
+    const subscriberRtpCapabilities = adaptRtpCapabilitiesToOffer(
+      deps.router.rtpCapabilities, parsed.media,
+    );
     for (const m of parsed.media) {
       if (m.type !== 'audio' && m.type !== 'video') continue;
       const [found, diag] = findProducerOfKind(deps, arn, m.type, targetParticipantId, { exclude: excludeParticipantId });
@@ -665,7 +717,7 @@ module.exports = (deps) => {
       const { producerId, participantId: producerPid } = found;
       req.log.info({ producerId, producerPid, kind: m.type, roomParticipantCount }, 'WHEP producer found');
       if (!deps.transportManager.canConsume(tInfo.id, {
-        producerId, rtpCapabilities: deps.router.rtpCapabilities
+        producerId, rtpCapabilities: subscriberRtpCapabilities
       })) {
         req.log.warn({ producerId, kind: m.type }, 'WHEP canConsume returned false');
         producerSurrogates.push(null);
@@ -673,7 +725,7 @@ module.exports = (deps) => {
       }
       const c = await deps.transportManager.createConsumer(tInfo.id, {
         producerId,
-        rtpCapabilities: deps.router.rtpCapabilities,
+        rtpCapabilities: subscriberRtpCapabilities,
         paused: false
       });
       req.log.info({ consumerId: c.consumer.id, producerId, kind: m.type }, 'WHEP consumer created');
