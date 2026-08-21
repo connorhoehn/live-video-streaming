@@ -176,6 +176,17 @@ class WebhookDispatcher {
    * @returns {{ id: string }} subscription handle
    */
   subscribe(url, filter = '*') {
+    // Idempotent on (url, filter): consumers (e.g. platform-api's
+    // LVS_WEBHOOK_BOOTSTRAP) re-register on every boot against this
+    // long-lived process. Without dedup that accumulated 2,356 identical
+    // subscriptions (2026-08-21), so ONE recording event fanned out into
+    // thousands of HTTP deliveries through the SFU event loop — starving
+    // signaling right as calls started (frozen remote tiles).
+    const existing = this._globalSubs.find(s => s.url === url && s.filter === filter);
+    if (existing) {
+      log.info({ id: existing.id, url, filter }, 'global subscription already registered (dedup)');
+      return { id: existing.id };
+    }
     const id = crypto.randomUUID();
     this._globalSubs.push({ id, url, filter });
     log.info({ id, url, filter }, 'global subscription registered');
