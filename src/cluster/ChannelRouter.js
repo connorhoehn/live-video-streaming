@@ -428,6 +428,16 @@ class ChannelRouter {
         //     succeeds when the stored owner matches our nodeId+arn, so
         //     it's a no-op for any other pod and safe to call.
         const ownerNodeId = await this.getOwnerNodeId(arn);
+        if (ownerNodeId === this.nodeId) {
+          // WE are the registered owner — the lock.start() contention was
+          // against our own live (or mid-release) lease, not a peer's.
+          // Returning owned:false here sent the WHIP into
+          // proxyRequestToOwner(self), which correctly refuses with 500
+          // ('asked to proxy a channel we own'). Single-node repro: an
+          // idle-release racing a fresh claim. Treat self-owner as owned.
+          this.logger.info({ arn }, 'lease contention against self — treating as owned');
+          return { owned: true, ownerNodeId: this.nodeId };
+        }
         if (ownerNodeId) {
           return { owned: false, ownerNodeId };
         }
