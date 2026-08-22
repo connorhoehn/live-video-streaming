@@ -432,7 +432,7 @@ const screenSharePublishersActive = new promClient.Gauge({
 // channel is genuinely joinable from the SFU side), and flips back to
 // 0 when RoomManager closes the room. Disambiguates the 5 hangout
 // failure classes documented in
-// websocket-gateway/e2e/tests/hangout/FAILURE-MODES.md:
+// realtime-examples/e2e/tests/hangout/FAILURE-MODES.md:
 //
 //   - announce-race        → channelReady=1 but gateway hasn't published
 //                            the discovery event yet

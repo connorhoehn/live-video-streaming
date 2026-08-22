@@ -291,7 +291,7 @@ This sub-step was "publish to npm". The operator confirmed there is no npm publi
 
 ## The no-regression e2e set (gate at every wave boundary)
 
-Must pass at the end of every wave. Sourced from `../websocket-gateway/e2e/tests/`:
+Must pass at the end of every wave. Sourced from `../realtime-examples/e2e/tests/`:
 
 **Calls (24 specs):** `dm-invite-accept`, `invite-delivery-ground-truth`, `invite-queue-fifo`, `late-join`, `late-screen-share-binding`, `late-localUserId-self-filter`, `ice-restart-mid-call`, `refresh-mid-call`, `resume-after-refresh`, `ws-reconnect-mid-invite`, `ghost-session-eviction`, `camera-toggle`, `camera-toggle-no-flicker`, `setCameraEnabled-stopped-track-recovery`, `screen-share`, `three-person`, `two-tab-camera-bidir`, `recording-composed-playback`, `recording-pill-only-while-live`, `dm-recording-in-list`, `autoplay-block-recovery`, `backgrounded-tab`, `ring-timeout`, `whip-permission-denied`.
 
@@ -339,6 +339,6 @@ Must pass at the end of every wave. Sourced from `../websocket-gateway/e2e/tests
 - `packages/lvs-client/src/index.d.ts` — the SDK lvs-react wraps
 - `src/api/sessions/index.js` — the alias layer that becomes canonical in Wave 4
 - `../realtime-modules/src/client/video/useLVSHangout.ts` — the 1,605-LOC contract source for Wave 1 parity
-- `../websocket-gateway/frontend/src/components/hangout/HangoutOverlay.tsx` — the highest-blast-radius consumer for Wave 3
-- `../websocket-gateway/src/realtime-fanout/call/CallStateStore.ts` — drops video-session ownership in Wave 7
+- `../realtime-examples/frontend/src/components/hangout/HangoutOverlay.tsx` — the highest-blast-radius consumer for Wave 3
+- `../realtime-examples/src/realtime-fanout/call/CallStateStore.ts` — drops video-session ownership in Wave 7
 - `../platform-api/src/routes/videoSessions.ts` — collapses in Wave 7

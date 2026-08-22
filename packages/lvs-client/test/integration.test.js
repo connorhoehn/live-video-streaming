@@ -27,7 +27,7 @@
  *
  * Media is NOT exercised at the pixel level — this is signaling /
  * event-stream verification. End-to-end pixel coverage is the job of
- * the Playwright e2e suite under websocket-gateway/e2e/.
+ * the Playwright e2e suite under realtime-examples/e2e/.
  *
  * Native WebRTC in Node requires `wrtc` (or similar). When absent,
  * the test falls back to a no-op RTCPeerConnection stub for the

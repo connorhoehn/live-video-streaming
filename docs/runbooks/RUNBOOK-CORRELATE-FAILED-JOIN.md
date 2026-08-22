@@ -95,7 +95,7 @@ time — every closed loop here costs 5x more MTTR than a tagged one.
 The `sfu_channel_ready` gauge and consumer-wiring metrics can often
 identify the failure class before you dig into raw logs. There are 5
 documented hangout failure classes (source of truth:
-`websocket-gateway/e2e/tests/hangout/FAILURE-MODES.md` and
+`realtime-examples/e2e/tests/hangout/FAILURE-MODES.md` and
 `src/observability/metrics.js:380-395`).
 
 `arn_hash` below is the first 8 hex chars of `sha256(arn)` — check the
@@ -428,9 +428,9 @@ not mounted on the path you hit — open a hub task against
   definition and failure-class commentary.
 - `src/managers/TransportManager.js:126-143` — `channel-ready-for-join`
   log event emission site.
-- `websocket-gateway/src/services/pipeline-service.ts` — outbound
+- `realtime-examples/src/services/pipeline-service.ts` — outbound
   injection (axios interceptor + WS upgrade headers).
-- `websocket-gateway/e2e/tests/hangout/FAILURE-MODES.md` — Playwright
+- `realtime-examples/e2e/tests/hangout/FAILURE-MODES.md` — Playwright
   spec failure-mode catalog (the canonical upstream reference for the
   5 classes).
 - `RUNBOOK-FANOUT-SKEW.md` — if the join succeeds but some viewers see

@@ -127,7 +127,7 @@ function _attachWebRtcMetrics(transport, ctx) {
       // reach DTLS=connected on a given arn flips sfu_channel_ready=1
       // and emits a structured log. Disambiguates the 5 hangout failure
       // classes documented in
-      // websocket-gateway/e2e/tests/hangout/FAILURE-MODES.md without
+      // realtime-examples/e2e/tests/hangout/FAILURE-MODES.md without
       // requiring the on-call to correlate gateway timestamps with SFU
       // logs. The metrics module owns idempotency so multiple concurrent
       // publishers don't double-fire.

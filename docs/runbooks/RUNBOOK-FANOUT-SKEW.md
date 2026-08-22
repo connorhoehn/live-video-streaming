@@ -49,7 +49,7 @@ sfu_session_fanout_actual_consumers{node_id="<pod>", arn_hash="<hash>"}
 For each missing peer, the four most likely failure surfaces, ordered by frequency:
 
 #### A. WHEP never POSTed (gateway-side)
-Filter SFU logs for `WHEP transport created` on the missing peer's session. If absent, the gateway never opened the subscription. Cross-check `../websocket-gateway` logs for `useLVSSubscriber` errors.
+Filter SFU logs for `WHEP transport created` on the missing peer's session. If absent, the gateway never opened the subscription. Cross-check `../realtime-examples` logs for `useLVSSubscriber` errors.
 
 #### B. WHEP rejected (cap, auth, or pod-at-capacity)
 ```bash

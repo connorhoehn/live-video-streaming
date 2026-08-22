@@ -40,7 +40,7 @@ event-catalog coverage, IVS migration story, local-dev DX.
 | G1 | **High** | lvs-client SDK | No automatic ICE-restart on transport failure (`iceConnectionState === 'failed'`). LvsClient never monitors `pc.oniceconnectionstatechange`; a bad ICE path leaves the subscriber silently stalled with no recovery. | `packages/lvs-client/src/whep.js`, `whip.js` — no `iceconnectionstatechange` listener | 1–2d: add state monitor + WHEP re-POST after WHIP `replaceTrack` ice-restart path |
 | G2 | **High** | lvs-client SDK | WHIP/WHEP reconnect is one-shot: if the initial POST fails permanently (non-425) the subscriber is marked `failed` and waits for the next `producer.added`. If a transport closes mid-session (`pc.connectionState === 'closed'`) LvsClient never re-opens it. | `packages/lvs-client/src/client.js:477` — `state === 'open'\|'connecting'` dedup gate; `packages/lvs-client/src/whep.js:119` — only retries 425 | 1d: add `connectionstate` monitor → trigger `_subscribeTo` retry with exponential backoff |
 | G3 | **High** | lvs-client SDK | No `connectionQualityChanged` event is emitted at runtime. `LvsParticipant.connectionQuality` field exists in types and is declared in README/event table, but nothing in the SDK actually updates it or fires the event. The event listener is wired in `index.d.ts` but has zero emitters in the JS. | `packages/lvs-client/src/client.js` — `connectionQualityChanged` never emitted; `packages/lvs-client/src/index.d.ts:178` declares it | 1d: add RTCStats-based quality scoring (jitter + packet-loss rollup) in `_sampleAudioLevel` cadence |
-| G4 | **High** | WSG cluster split-brain | At N>1 pods, `gossipPeers` stays 0 because `bootstrapViaCreateCluster()` doesn't feed pre-boot Redis peer list into `transport.seedNodes`. Comment at line 514 of `cluster-bootstrap.js` acknowledges this. DC's `createCluster()` call signature doesn't accept a `seedNodes` override yet. | `websocket-gateway/src/cluster/cluster-bootstrap.js:513-518` | WSG-side: 1d once DC ships `seedProvider` callback; or ~4h workaround via pre-boot static seed env var `WSG_SEED_NODES` |
+| G4 | **High** | WSG cluster split-brain | At N>1 pods, `gossipPeers` stays 0 because `bootstrapViaCreateCluster()` doesn't feed pre-boot Redis peer list into `transport.seedNodes`. Comment at line 514 of `cluster-bootstrap.js` acknowledges this. DC's `createCluster()` call signature doesn't accept a `seedNodes` override yet. | `realtime-examples/src/cluster/cluster-bootstrap.js:513-518` | WSG-side: 1d once DC ships `seedProvider` callback; or ~4h workaround via pre-boot static seed env var `WSG_SEED_NODES` |
 | G5 | **Med** | lvs-client SDK | No integration test is wired into CI or Tilt. `packages/lvs-client/test/integration.test.js` requires three env vars (`LVS_INTEGRATION_ENDPOINT`, `TOKEN_A`, `TOKEN_B`) and is entirely excluded from `npm test`. There's no `make` / Tilt target or CI job that actually runs these against a live cluster. | `packages/lvs-client/test/integration.test.js:49` — `skip` guard; `packages/lvs-client/package.json` — scripts only runs unit tests | 0.5d: wire a `validate-lvs-client.sh` Tilt local_resource that mints two tokens + runs the 3 integration scenarios |
 | G6 | **Med** | IVS migration — SendEvent | `POST /api/channels/:arn/chat/events` (IVS `SendEvent` equivalent) does not exist. 33 VNL callsites depend on it. Without this VNL cannot broadcast moderation/lobby/promo events via chat WS. | `.agent/IVS-CONTROL-PLANE-AUDIT-2026-05-30.md` §3 Chat | ~200 LOC (120 impl + 80 test) |
 | G7 | **Med** | IVS migration — CreateStage params | `POST /api/channels` doesn't accept `autoParticipantRecordingConfiguration` or `participantTokenConfigurations`. The pool-replenishment hot path in VNL (`replenish-pool.ts:272`) passes both on every new stage. | `.agent/IVS-CONTROL-PLANE-AUDIT-2026-05-30.md` §3 Stages | ~150 LOC |
@@ -80,7 +80,7 @@ Ranked by unblocking consumer code, not by implementation risk.
    `transport.seedNodes` (or `opts.nodes`) so pods bootstrap with a non-empty peer
    list. The current code snapshots and logs the list AFTER boot (line 520) as a
    diagnostic only. This is a WSG-side fix; the LVS-side has no dependency.
-   Effort: ~4h. File: `websocket-gateway/src/cluster/cluster-bootstrap.js`.
+   Effort: ~4h. File: `realtime-examples/src/cluster/cluster-bootstrap.js`.
 
 4. **[P1] IVS migration: `SendEvent` → `POST /api/channels/:arn/chat/events` (G6)**
    33 VNL callsites. Admin-gated; body `{ eventName, attributes }`; broadcasts a
@@ -162,7 +162,7 @@ already describes this pattern.
 
 Unblocks: every multi-pod WSG deployment. Without it, the cluster health check marks
 every pod as partitioned immediately after boot.
-File: `websocket-gateway/src/cluster/cluster-bootstrap.js:283-296`.
+File: `realtime-examples/src/cluster/cluster-bootstrap.js:283-296`.
 
 ### Win 3 — IVS SendEvent endpoint (G6)
 
@@ -223,10 +223,10 @@ bootstrap, not the health logic itself.
 - `src/handlers/api/index.js` — API route surface, `GET /api/ice-servers` without auth
 - `src/api/channels/index.js:1072` — WHEP PATCH (trickle ICE), server-side ICE-restart supported
 - `src/api/ice-servers.js` — TURN credential minting, no auth gate
-- `websocket-gateway/src/cluster/cluster-bootstrap.js:269` — `bootstrapViaFacade`, peer-register after boot
-- `websocket-gateway/src/cluster/cluster-bootstrap.js:513-518` — explicit comment about seedNodes limitation
-- `websocket-gateway/src/cluster/cluster-health.js` — split-brain logic, correct
-- `websocket-gateway/src/core/node-manager.js:270` — `_refreshClusterHealthSnapshot`, reads gossipPeers
+- `realtime-examples/src/cluster/cluster-bootstrap.js:269` — `bootstrapViaFacade`, peer-register after boot
+- `realtime-examples/src/cluster/cluster-bootstrap.js:513-518` — explicit comment about seedNodes limitation
+- `realtime-examples/src/cluster/cluster-health.js` — split-brain logic, correct
+- `realtime-examples/src/core/node-manager.js:270` — `_refreshClusterHealthSnapshot`, reads gossipPeers
 - `websocket-gateway/.agent/MIGRATION-VNL-TO-LVS.md` — VNL→LVS migration plan
 - `.agent/IVS-CONTROL-PLANE-AUDIT-2026-05-30.md` — IVS control-plane gap list (SendEvent, CreateStage params, etc.)
 - `event-catalog/src/declarations/recording-profiles.ts` — only LVS-touching catalog file

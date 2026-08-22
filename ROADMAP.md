@@ -382,7 +382,7 @@ In parallel, the **integration loop** with `websocket-gateway`'s
 hangout / call / recording widgets continues — bug-class queue
 (remote-peer black-screen, screen-share fan-out across tabs,
 intermittent recording playback) lives in the hub. The validation
-surface is `../websocket-gateway/e2e/{calls,hangout,recordings}/`
+surface is `../realtime-examples/e2e/{calls,hangout,recordings}/`
 under Playwright. The integration-loop runner (`scripts/run-integration-loop.sh`,
 shipped hub#1143/1144/1145) auto-files comments-or-tasks per failure class
 and raises a blocker after three consecutive strikes.

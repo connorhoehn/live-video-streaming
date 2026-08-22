@@ -20,7 +20,7 @@
  *   - Survives a published track whose .stop() throws (e.g. closed
  *     RTCRtpSender on lvs-client teardown) and falls back to the stream.
  *
- * Unparks: ../../websocket-gateway/e2e/tests/calls/
+ * Unparks: ../../realtime-examples/e2e/tests/calls/
  * setCameraEnabled-stopped-track-recovery.spec.ts (`.fixme` at line 129).
  */
 

@@ -130,7 +130,7 @@ hub queue.
 
 ## 4. websocket-gateway as a signaling/presence dependency
 
-Read-only audit of `~/Projects/websocket-gateway/`:
+Read-only audit of `~/Projects/realtime-examples/`:
 
 - It's a **WebSocket pub/sub gateway** (NLB → ECS Fargate fleet → Redis
   pub/sub). NOT a streaming gateway.
@@ -248,8 +248,8 @@ rule. Tasks deferred to operator decision (filed as open questions in
 - `/Users/dev/Projects/videonowandlater/backend/package.json`
 - `grep -r '@aws-sdk/client-ivs*' videonowandlater/backend/src` — IVS API enumeration
 - `grep -r 'amazon-ivs-*' videonowandlater/web/src` — frontend SDK usage
-- `/Users/dev/Projects/websocket-gateway/README.md`
-- `/Users/dev/Projects/websocket-gateway/lib/ivs-chat-stack.ts`
+- `/Users/dev/Projects/realtime-examples/README.md`
+- `/Users/dev/Projects/realtime-examples/lib/ivs-chat-stack.ts`
 - `ROADMAP.md` (this repo)
 - `docs/proposals/distributed-core-integration/03-integration-architecture.md`
 

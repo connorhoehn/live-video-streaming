@@ -387,7 +387,7 @@ failing CI.
 #### 9.10 — WSG hangout overlay integration: file hub task + e2e smoke gap (P0 strategic) — no code, operator-gated
 
 **Context:** Per the CONSTITUTION and active integration loop: "validation surface:
-`../websocket-gateway/e2e/{calls,hangout,recordings}/` — Playwright specs are the failure
+`../realtime-examples/e2e/{calls,hangout,recordings}/` — Playwright specs are the failure
 surface that drives SFU + gateway fixes."
 
 **Current state:** No WSG e2e Playwright spec for the full hangout flow exercises LVS's

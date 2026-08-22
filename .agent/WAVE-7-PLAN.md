@@ -394,7 +394,7 @@ Admin-gated. Add unit tests covering: success, invalid eventName, auth required.
 
 #### Stream 4.3 — WSG split-brain seed fix (G4)
 
-**Deliverable:** In `websocket-gateway/src/cluster/cluster-bootstrap.js`,
+**Deliverable:** In `realtime-examples/src/cluster/cluster-bootstrap.js`,
 in `bootstrapViaFacade()`, call `register.listPeers()` BEFORE `Cluster.create()`
 and populate `clusterConfig.transport.seedNodes` with the result. Handle the case
 where DC's `size === 1` facade path needs the `seedNodes` wired (or use the

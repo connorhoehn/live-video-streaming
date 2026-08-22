@@ -4,7 +4,7 @@
  * Closes the zero-coverage gap on the 13-route Express router mounted at
  * /api/calls. This is the SFU side of the websocket-gateway hangout/call
  * integration loop — the Playwright e2e specs under
- * ../websocket-gateway/e2e/calls/ exercise this surface end-to-end, but
+ * ../realtime-examples/e2e/calls/ exercise this surface end-to-end, but
  * no `npm test` red gates a commit that breaks the 400/404/201/200
  * contract.
  *

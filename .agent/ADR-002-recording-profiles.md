@@ -25,11 +25,11 @@ Each lives in 7+ call sites across 3 repos:
 - `platform-api/src/routes/videoSessions.ts:161-175` (request schema +
   defaults)
 - `platform-api/src/routes/lvsWebhooks.ts:520` (webhook consumer)
-- `websocket-gateway/frontend/src/hooks/useVideoCall.ts:153-178`
+- `realtime-examples/frontend/src/hooks/useVideoCall.ts:153-178`
   (startCall signature)
-- `websocket-gateway/frontend/src/components/hangout/HangoutOverlay.tsx:1499-1509`
+- `realtime-examples/frontend/src/components/hangout/HangoutOverlay.tsx:1499-1509`
   (localStorage + caller)
-- `websocket-gateway/frontend/src/pages/RecordingsPage.tsx:221-248`
+- `realtime-examples/frontend/src/pages/RecordingsPage.tsx:221-248`
   (checkbox UI + persistence)
 
 Every new recording shape we want — `'broadcast'` (IVS-parity live),

@@ -990,7 +990,7 @@ export function useLVSHangout(opts) {
   // that already fired during refocus; the second catches the slower
   // path where decode warmup completes after our first build.
   //
-  // Unparks websocket-gateway/e2e/tests/calls/backgrounded-tab.spec.ts:39
+  // Unparks realtime-examples/e2e/tests/calls/backgrounded-tab.spec.ts:39
   // (`.fixme`). Per memory `gateway_hangout_overlay_shape`, this lives
   // in the hook (not HangoutOverlay) so all 3 gateway consumers
   // (HangoutOverlay, VideoCallPanel, HangoutDemoPage) inherit.
@@ -1047,7 +1047,7 @@ export function useLVSHangout(opts) {
   // hits the re-acquire path at line ~763 (readyState !== 'live') and
   // either replaceCameraTrack() or full re-publish.
   //
-  // Unparks websocket-gateway/e2e/tests/calls/
+  // Unparks realtime-examples/e2e/tests/calls/
   // setCameraEnabled-stopped-track-recovery.spec.ts (`.fixme` at line 129).
   useEffect(() => {
     if (typeof window === 'undefined') return undefined;

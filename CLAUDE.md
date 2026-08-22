@@ -31,7 +31,7 @@ shipped checklist (do not re-file shipped items as hub tasks).
 Active work is the **integration loop** with `websocket-gateway`'s
 hangout/call/recording widgets:
 
-- Validation surface: `../websocket-gateway/e2e/{calls,hangout,recordings}/`
+- Validation surface: `../realtime-examples/e2e/{calls,hangout,recordings}/`
   — Playwright specs are the failure surface that drives SFU + gateway
   fixes.
 - Bug classes the user is grinding on: remote-peer black-screen,

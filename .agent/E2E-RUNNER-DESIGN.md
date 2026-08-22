@@ -8,7 +8,7 @@ hub follow-ups filed by hub#1077 (see "Follow-up tasks" at bottom).
 Operators want the `live-video-streaming` + `websocket-gateway` agent
 pools to grind on the call / hangout / screen-share / recording
 integration nonstop until green, using Playwright (in
-`../websocket-gateway/e2e/{calls,hangout,recordings}/`) as the
+`../realtime-examples/e2e/{calls,hangout,recordings}/`) as the
 validation surface. Without a runner, agents finish dispatched tasks
 and idle — the loop should *generate* the next task automatically from
 real failure signal.
@@ -28,7 +28,7 @@ real failure signal.
    without resolution → runner raises a blocker (not another
    comment), so the bug class stops being noise.
 5. **Cross-repo via handoffs only.** Runner never edits
-   `../websocket-gateway/`. If a trace implicates gateway code,
+   `../realtime-examples/`. If a trace implicates gateway code,
    runner files a hub task owned by `websocket-gateway`.
 
 ## Architecture
@@ -51,7 +51,7 @@ as a subprocess and the parser calls the escalator as a subprocess
 
 - Idempotently brings up local Tilt cluster (`hack/dev-up.sh` or
   equivalent — check for existing pod, skip bring-up if green).
-- Runs `cd ../websocket-gateway/e2e && npm test -- --reporter=json
+- Runs `cd ../realtime-examples/e2e && npm test -- --reporter=json
   --output e2e-results.json calls hangout recordings`.
 - Captures: result JSON, stdout/stderr, trace zips, screenshots.
 - Emits a stable artifact layout under `/tmp/lvs-loop-<UTC-ISO>/`.
@@ -133,7 +133,7 @@ If the only matches are `done` tasks (no open/claimed/blocked):
   with `owner_agent="websocket-gateway"` AND a parallel
   `create_handoff` to that agent summarising the failure +
   pointing at the trace path.
-- Runner never edits `../websocket-gateway/` files. If a fix needs
+- Runner never edits `../realtime-examples/` files. If a fix needs
   both repos, file two tasks (one per agent) and link via the
   handoff message.
 

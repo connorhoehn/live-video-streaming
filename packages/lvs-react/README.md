@@ -47,7 +47,7 @@ Sibling repos in local dev may instead pin both packages via `file:` paths,
 matching the historical `web-broadcast-shim` pattern WSG already uses:
 
 ```jsonc
-// frontend/package.json (sibling repo, e.g. websocket-gateway/frontend)
+// frontend/package.json (sibling repo, e.g. realtime-examples/frontend)
 {
   "dependencies": {
     "@connorhoehn/lvs-client": "file:../live-video-streaming/packages/lvs-client",

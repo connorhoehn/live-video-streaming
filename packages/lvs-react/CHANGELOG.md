@@ -61,7 +61,7 @@ are rejected.
 Decision policy isolated as exported `_shouldRecoverOnRefocus(...)` —
 11/11 boundary + defensive tests green.
 
-Unparks `../../websocket-gateway/e2e/tests/calls/backgrounded-tab.spec.ts:39`
+Unparks `../../realtime-examples/e2e/tests/calls/backgrounded-tab.spec.ts:39`
 (`.fixme`). The spec backgrounds for 30s, expects recovery within 10s
 of refocus. Our immediate refresh + 2s nudge both land inside that
 window.
@@ -86,7 +86,7 @@ SSR-safe (no-op when `typeof window === 'undefined'`). Cleanup on hook
 unmount restores any prior `window.__hangoutDebug` shape.
 
 Unparks the regression that motivated this:
-`../../websocket-gateway/e2e/tests/calls/setCameraEnabled-stopped-track-recovery.spec.ts:129`
+`../../realtime-examples/e2e/tests/calls/setCameraEnabled-stopped-track-recovery.spec.ts:129`
 (`.fixme`). With the seam wired, after stopping the track and re-toggling
 the camera, `setCameraEnabled(on=true)` hits the re-acquire branch at
 `useLVSHangout.js:763` (readyState !== 'live') and either

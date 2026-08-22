@@ -165,7 +165,7 @@ The SDK's 41-test suite uses `node:test` with in-memory mocks for
 cluster needed for unit verification.
 
 For end-to-end testing against a live cluster, see
-`../websocket-gateway/e2e/calls/` and `../websocket-gateway/e2e/hangout/`.
+`../realtime-examples/e2e/calls/` and `../realtime-examples/e2e/hangout/`.
 
 ## License
 
