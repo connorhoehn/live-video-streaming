@@ -325,6 +325,26 @@ function buildAnswer({ transport, producers, parsedOffer }) {
         direction: 'inactive',
         iceUfrag: iceParameters.usernameFragment,
         icePwd: iceParameters.password,
+        // ICE candidates MUST ride the inactive section too: with BUNDLE,
+        // the browser gathers/connects on the FIRST m-line only — when a
+        // no-producer section leads (screen-only WHEP: inactive audio,
+        // then video), omitting candidates here left the whole transport
+        // stuck at ice/dtls 'new' — zero bytes ever flowed while every
+        // server-side object looked healthy.
+        candidates: iceCandidates.map((c, idx) => {
+          const cand = {
+            foundation: String(idx + 1),
+            component: c.component || 1,
+            transport: c.protocol,
+            priority: c.priority,
+            ip: c.ip,
+            port: c.port,
+            type: c.type,
+          };
+          if (c.protocol === 'tcp') cand.tcptype = c.tcpType || 'passive';
+          return cand;
+        }),
+        endOfCandidates: 'end-of-candidates',
         fingerprint: (() => {
           const fps = dtlsParameters.fingerprints || [];
           const chosen = FP_PRIORITY.map(p => fps.find(f => f.algorithm === p)).find(Boolean) || fps[0];
