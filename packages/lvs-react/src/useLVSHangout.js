@@ -692,6 +692,12 @@ export function useLVSHangout(opts) {
     // F4: attribute changes on an EXISTING participant (displayName
     // arriving with a later producer) must re-render tiles too.
     client.on('participantUpdated', onChange);
+    // Server producer-state envelopes (mute/camera-off) update
+    // track._state without any W3C decoder transition — the avatar↔video
+    // swap must re-render from THIS event, not wait for frames to
+    // (re)start. Without it, camera-back-on tiles stayed avatars until
+    // an unrelated refresh.
+    client.on('producerStateChanged', onChange);
     client.on('participantLeft', (e) => {
       _pruneParticipantRefs(
         e.participant.id,
