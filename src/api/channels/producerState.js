@@ -97,7 +97,7 @@ function diffKeys(current, patch) {
 // producer.pause(), false → producer.resume(). Mediasoup propagates the
 // pause to all consumers automatically, but we still emit a stage-WS
 // frame so the UI updates without round-tripping the consumer pause.
-async function applySideEffects(producer, changedKeys, newState) {
+async function applySideEffects(producer, changedKeys, newState, deps) {
   for (const k of changedKeys) {
     if (k === 'muted') {
       if (newState.muted) {
@@ -108,9 +108,42 @@ async function applySideEffects(producer, changedKeys, newState) {
         if (typeof producer.resume === 'function' && producer.paused) {
           await producer.resume();
         }
+        // Camera back ON: paused-then-resumed video consumers sit on a
+        // dead decoder until a NEW keyframe arrives — mediasoup does not
+        // request one on producer.resume(), so the peer's re-mounted
+        // <video> stayed at videoWidth 0 forever (camera-off → on left
+        // remote tiles blank). Mirror RecordingManager's pattern:
+        // immediate PLI + staggered retries for slow encoders.
+        if (producer.kind === 'video') {
+          requestConsumersKeyFrame(deps, producer.id);
+        }
       }
     }
   }
+}
+
+// Walk every live transport's consumer map and PLI the ones consuming
+// this producer. Fire-and-forget with staggered retries (the publisher's
+// encoder may need a beat to restart after track re-enable).
+function requestConsumersKeyFrame(deps, producerId) {
+  const tm = deps && deps.transportManager;
+  if (!tm || !tm.transports) return;
+  const kick = () => {
+    for (const [, info] of tm.transports) {
+      const consumers = info && info.transport && info.transport.appData
+        && info.transport.appData.consumers;
+      if (!consumers) continue;
+      for (const [, consumer] of consumers) {
+        if (consumer.producerId !== producerId) continue;
+        try {
+          if (typeof consumer.requestKeyFrame === 'function') consumer.requestKeyFrame();
+        } catch (_) { /* best-effort */ }
+      }
+    }
+  };
+  kick();
+  setTimeout(kick, 700);
+  setTimeout(kick, 1500);
 }
 
 // PATCH /api/channels/:arn/producers/:producerId/state
@@ -171,7 +204,7 @@ function patchProducerState(deps) {
 
     if (changed.length > 0) {
       try {
-        await applySideEffects(found.producer, changed, merged);
+        await applySideEffects(found.producer, changed, merged, deps);
       } catch (err) {
         obs({ field: changed[0], outcome: 'error', durationSec: dur() });
         return res.status(500).json({ error: `apply failed: ${err && err.message}` });
