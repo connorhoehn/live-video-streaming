@@ -132,10 +132,13 @@ test('LvsClient.publishScreenShare() WHIP URL preserves the :screen suffix (omit
   // Camera WHIP continues to send both for seat tracking.
   assert.equal(cameraUrl.searchParams.get('participantId'), 'alice');
   assert.equal(cameraUrl.searchParams.get('memberId'), memberId);
-  // Screen WHIP MUST send the :screen-suffixed participantId and MUST NOT
-  // send memberId — otherwise the SFU's `memberId || participantId`
-  // precedence rule re-keys the screen producer under the camera's pid.
-  assert.equal(screenUrl.searchParams.get('participantId'), 'alice:screen');
+  // Screen WHIP MUST send the :screen-suffixed MEMBER identity and MUST
+  // NOT send a bare memberId param (the SFU's `memberId || participantId`
+  // precedence would strip the suffix). 2026-08-22: the suffix base is
+  // the MEMBER id, not the api participantId — the camera keys producers
+  // under mid, so `apiPid:screen` created a second base identity on
+  // every subscriber (phantom avatar tile named like the sharer).
+  assert.equal(screenUrl.searchParams.get('participantId'), `${memberId}:screen`);
   assert.equal(screenUrl.searchParams.get('memberId'), null,
     'screen WHIP must NOT send memberId (it would strip the :screen suffix at the SFU)');
   await client.leave();

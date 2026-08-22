@@ -265,7 +265,15 @@ export class LvsClient extends TypedEmitter {
     }
     const tracks = [opts.video];
     if (opts.audio) tracks.push(opts.audio);
-    const screenPid = `${this._participantId}:screen`;
+    // Suffix the MEMBER identity when we have one: the camera WHIP keys
+    // its producers under memberId (`?memberId=<mid>`), so subscribers
+    // index hank's camera participant by mid. Publishing the screen
+    // under `${apiParticipantId}:screen` created a SECOND base identity
+    // on every peer (`<apiPid>` vs `<mid>`) — a phantom avatar member
+    // named like the sharer next to their real tile. `${mid}:screen`
+    // collapses to the same base participant on subscribers while
+    // keeping the `:screen` suffix every downstream check keys on.
+    const screenPid = `${this._memberId || this._participantId}:screen`;
     const publisher = new WhipPublisher({
       httpOrigin: this._httpOrigin,
       channelArn: this._channelArn,
