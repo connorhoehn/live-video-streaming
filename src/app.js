@@ -517,6 +517,19 @@ class Application {
     //  - stageWsServer (/api/channels/:arn/ws) — fan-out to Stage SDK clients
     this.dependencies.streamEventsHub = new StreamEventsHub();
 
+    // Bridge RoomManager's participantLeft to the stage-WS hub
+    // (2026-08-22). A CLEAN leave (WHIP DELETE, admin disconnect,
+    // leaveRoom) only ever logged + emitted on the in-process
+    // EventEmitter — subscribers never got a `participant.left` frame,
+    // so peers' tiles lingered for the full client-side orphan grace
+    // (15s) even when the departure was orderly. The stage-WS doc
+    // header always advertised this frame; now it actually fires.
+    this.dependencies.roomManager.on('participantLeft', ({ roomId, participantId }) => {
+      try {
+        this.dependencies.streamEventsHub.emit(roomId, 'participant.left', { participantId });
+      } catch (_) { /* fan-out is best-effort */ }
+    });
+
     // IVS Chat-compatible hub. Cross-pod fan-out via channelRedis pub/sub when
     // present; in-process only when channelRedis is null (single-pod / tests).
     this.dependencies.chatHub = new ChatHub({

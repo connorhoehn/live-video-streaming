@@ -665,8 +665,13 @@ a=ssrc:20000 cname:multi
   assert.strictEqual(answerParsed.media[0].type, 'audio', 'first m-section must stay audio');
   assert.strictEqual(answerParsed.media[1].type, 'video', 'second m-section must stay video');
 
-  // The null slot must be marked inactive (port=0 + a=inactive).
-  assert.strictEqual(answerParsed.media[0].port, 0, 'null-producer slot must have port=0');
+  // The null slot must be marked inactive — but NOT rejected (port 0),
+  // 2026-08-22: a port-0 answer section leaves the BUNDLE group per
+  // RFC 8843, and when it's the bundle TAG Chrome then requires every
+  // later m-line to be rejected too ('The m= section with mid=1 should
+  // be rejected'). Offer-active/no-producer answers port 9 + a=inactive
+  // so the BUNDLE stays intact; only offer-REJECTED sections answer 0.
+  assert.strictEqual(answerParsed.media[0].port, 9, 'null-producer slot answers an active port (BUNDLE-safe)');
   assert.strictEqual(answerParsed.media[0].direction, 'inactive', 'null-producer slot must be a=inactive');
 
   // The video slot still carries the producer's msid (colon preserved).
