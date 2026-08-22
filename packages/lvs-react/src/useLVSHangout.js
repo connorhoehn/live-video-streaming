@@ -198,6 +198,35 @@ function computeMediaFlags(streams) {
  * userId, isSelf, isOwner) + tracks: SessionTrack[]. Both views share
  * the same underlying data — `members` is `participants` with extra fields.
  */
+// J3 (2026-08-22) — stable stream identity across refreshes.
+//
+// The hand-built fallback below used to do `new MediaStream()` on EVERY
+// buildMemberView call. During WHEP warm-up the hook refreshes on each
+// W3C mute/unmute (frames starting and stalling), so consumers received
+// a brand-new stream object every time, React re-assigned
+// `video.srcObject`, and the decoder restarted — the play/pause/play
+// choppiness users see for the first seconds of a call. Worse, it was
+// self-reinforcing: the restart caused another stall, which fired
+// another mute event, which forced another rebuild.
+//
+// Cache the constructed stream on the participant, keyed by the set of
+// track ids it contains. Same tracks => same MediaStream object => React
+// leaves srcObject alone and the decoder keeps running.
+function stableStream(owner, cacheKey, tracks) {
+  const sig = tracks
+    .map((t) => (t.mediaStreamTrack && t.mediaStreamTrack.id) || '')
+    .sort()
+    .join('|');
+  const cache = owner[cacheKey];
+  if (cache && cache.sig === sig) return cache.stream;
+  const stream = new MediaStream();
+  for (const t of tracks) {
+    try { stream.addTrack(t.mediaStreamTrack); } catch { /* already present */ }
+  }
+  owner[cacheKey] = { sig, stream };
+  return stream;
+}
+
 export function buildMemberView({
   lvsParticipant,
   displayName,
@@ -297,10 +326,7 @@ export function buildParticipantView({
       try { cameraStream.addTrack(t.mediaStreamTrack); } catch { /* already present */ }
     }
   } else {
-    cameraStream = new MediaStream();
-    for (const t of cameraTracks) {
-      try { cameraStream.addTrack(t.mediaStreamTrack); } catch { /* already present */ }
-    }
+    cameraStream = stableStream(lvsParticipant, '__cameraStreamCache', cameraTracks);
   }
 
   let screenStream;
@@ -316,10 +342,7 @@ export function buildParticipantView({
         try { screenStream.addTrack(t.mediaStreamTrack); } catch { /* already present */ }
       }
     } else {
-      screenStream = new MediaStream();
-      for (const t of screenTracks) {
-        try { screenStream.addTrack(t.mediaStreamTrack); } catch { /* already present */ }
-      }
+      screenStream = stableStream(lvsParticipant, '__screenStreamCache', screenTracks);
     }
   }
 
