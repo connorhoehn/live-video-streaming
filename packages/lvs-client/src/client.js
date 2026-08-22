@@ -136,6 +136,7 @@ export class LvsClient extends TypedEmitter {
     // > refresh re-publish, both of which cancel the timer via
     // _handleProducerAdded.
     this._orphanTimers = new Map(); // baseId -> timeout handle
+    this._recoveringLegs = new Set(); // WhepSubscribers mid-ICE-recovery
     this._orphanGraceMs = typeof opts.participantOrphanGraceMs === 'number'
       ? opts.participantOrphanGraceMs
       : 15000;
@@ -559,6 +560,25 @@ export class LvsClient extends TypedEmitter {
       RTCPeerConnectionImpl: this._RTCPC,
       fetchImpl: this._fetch,
     });
+    // Aggregate per-leg ICE recovery into the client connectionState
+    // (2026-08-22). WhepSubscriber has emitted 'recovering'/'open' since
+    // the recovery-ladder work, but NOTHING consumed it — the documented
+    // 'reconnecting' aggregate state never fired and consumers' banners
+    // (ReconnectingBanner keyed on phase==='reconnecting') never showed
+    // during a network drop; tiles just froze silently.
+    subscriber.onConnectionStateChange((legState) => {
+      if (legState === 'recovering') {
+        this._recoveringLegs.add(subscriber);
+        if (this._connectionState === 'connected') {
+          this._setConnectionState('reconnecting');
+        }
+      } else {
+        this._recoveringLegs.delete(subscriber);
+        if (this._recoveringLegs.size === 0 && this._connectionState === 'reconnecting') {
+          this._setConnectionState('connected');
+        }
+      }
+    });
     const entry = {
       whep: subscriber,
       participant,
@@ -879,6 +899,7 @@ export class LvsClient extends TypedEmitter {
 
   _teardownSubscriber(wireId, entry) {
     if (!entry) return;
+    if (entry.whep) this._recoveringLegs.delete(entry.whep);
     if (entry.audioLevelTimer) {
       clearInterval(entry.audioLevelTimer);
       entry.audioLevelTimer = null;

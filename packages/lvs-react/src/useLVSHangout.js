@@ -676,6 +676,11 @@ export function useLVSHangout(opts) {
       // Map lvs-client's lower-level state to our aggregate.
       if (state === 'connected') setConnectionState('connected');
       else if (state === 'connecting') setConnectionState('connecting');
+      // 2026-08-22 — ICE recovery aggregate. The client now emits
+      // 'reconnecting' while any WHEP leg runs its recovery ladder;
+      // dropping it here left the documented aggregate state dead and
+      // the ReconnectingBanner never fired on network hiccups.
+      else if (state === 'reconnecting') setConnectionState('reconnecting');
       else if (state === 'disconnected') setConnectionState('failed');
     };
     const onChange = () => {
