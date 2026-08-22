@@ -468,6 +468,13 @@ function makeWhipHandler(deps) {
         catch (_) { /* */ }
       }
       for (const plan of mediaPlans) {
+        if (plan.rejected) {
+          // Rejected/inactive offer m-line (camera-off republish) — no
+          // producer; the null slot keeps buildAnswer's index alignment
+          // so it emits the mandatory port-0 answer section.
+          producers.push(null);
+          continue;
+        }
         // Wave 6 cluster-fuzz follow-up: mediasoup `transport.produce()`
         // throws `UnsupportedError` on unrecognized codecs (e.g. H264
         // when only VP8 is in the router config) and `TypeError: missing

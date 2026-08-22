@@ -249,6 +249,18 @@ function parseOffer(sdp) {
     if (m.type !== 'audio' && m.type !== 'video') continue;
     const mid = m.mid != null ? String(m.mid) : String(midCounter);
     midCounter += 1;
+    // RFC 3264: port 0 (or a=inactive) marks the m-line REJECTED — the
+    // client is not sending this kind (camera-off republish offers an
+    // audio-only WHIP with the video section zeroed). Producing for it
+    // anyway made buildAnswer emit an ACTIVE m-line where Chrome
+    // requires a rejected one → setRemoteDescription throws ("The m=
+    // section with mid='N' should be rejected") → the WHOLE publish
+    // dies and the session's fatal-error path ends the call for
+    // everyone. Keep the slot (answer m-count must match) but flag it.
+    if (m.port === 0 || m.direction === 'inactive') {
+      mediaPlans.push({ kind: m.type, mid, rejected: true, rtpParameters: null, payloads: (m.payloads || '').toString() });
+      continue;
+    }
     mediaPlans.push({
       kind: m.type,
       mid,
