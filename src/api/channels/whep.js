@@ -677,6 +677,17 @@ module.exports = (deps) => {
     );
     for (const m of parsed.media) {
       if (m.type !== 'audio' && m.type !== 'video') continue;
+      // RFC 3264 — a port-0 / inactive offer m-line is REJECTED: the
+      // subscriber isn't asking for this kind (screen-only WHEPs offer
+      // a zeroed audio section). Consuming for it made buildAnswer emit
+      // an ACTIVE section where Chrome requires a rejected one →
+      // setRemoteDescription threw and the whole subscribe died. Null
+      // surrogate keeps the answer's m-line count aligned; buildAnswer
+      // emits the mandatory port-0 section.
+      if (m.port === 0 || m.direction === 'inactive') {
+        producerSurrogates.push(null);
+        continue;
+      }
       const [found, diag] = findProducerOfKind(deps, arn, m.type, targetParticipantId, { exclude: excludeParticipantId });
       if (!found) {
         // W5 — distinguish "no producers exist" from "all producers filtered
