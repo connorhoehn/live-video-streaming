@@ -700,6 +700,16 @@ class RecordingManager {
           '-max_delay', '5000000',            // 5 s
           '-reorder_queue_size', '1000',
           '-fflags', '+genpts',
+          // 2026-08-22 — analyze window. VP8 in an SDP carries no frame
+          // size, so ffmpeg must DECODE a keyframe to learn dimensions.
+          // Its RTP-input defaults (analyzeduration 0) give up long
+          // before the first I-frame lands, and it then exits with
+          // "Could not find codec parameters for stream 0 (Video: vp8,
+          // yuv420p): unspecified size" — the silent empty-recording
+          // class: session completes, manifest written, file is 28
+          // bytes. 10s covers the keyframe retry ladder above.
+          '-analyzeduration', '10000000',     // 10 s
+          '-probesize', '10000000',           // 10 MB
           '-i', sdpPath,
           '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23',
           '-c:a', 'aac',
@@ -1990,6 +2000,15 @@ class RecordingManager {
     const ffmpegArgs = [
       '-loglevel', 'warning',
       '-protocol_whitelist', 'file,udp,rtp',
+      // Same RTP-input tuning + analyze window as the composed path:
+      // without them a per-leg recording silently produces a 28-byte
+      // file ("Could not find codec parameters ... unspecified size").
+      '-buffer_size', '8388608',
+      '-max_delay', '5000000',
+      '-reorder_queue_size', '1000',
+      '-fflags', '+genpts',
+      '-analyzeduration', '10000000',
+      '-probesize', '10000000',
       '-i', sdpPath,
       '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23',
       '-c:a', 'aac',
