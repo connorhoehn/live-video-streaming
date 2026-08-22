@@ -216,6 +216,18 @@ function adaptRtpCapabilitiesToOffer(routerCaps, parsedMedia) {
   }
   const headerExtensions = [];
   for (const he of routerCaps.headerExtensions || []) {
+    // NEVER negotiate the sdes:mid extension on WHEP consumers
+    // (2026-08-22). mediasoup stamps the RTP MID ext with the
+    // CONSUMER's own mid (per-transport counter starting at 0), while
+    // the answer SDP must echo the OFFER's a=mid values. Whenever those
+    // diverge — a screen-only WHEP is video mid=1 after the rejected
+    // audio line, but its single consumer sends MID '0' — Chrome's
+    // MID-first demux silently drops every packet and the track sits
+    // W3C-muted at videoWidth 0 forever, RTP flowing the whole time.
+    // Camera WHEPs only ever worked because their consumer mids (0,1)
+    // happened to line up with the offer's. Dropping the ext forces
+    // SSRC demux, which the answer stamps correctly for every m-line.
+    if (he.uri === 'urn:ietf:params:rtp-hdrext:sdes:mid') continue;
     const ids = extIdByKindUri[he.kind];
     const id = ids && ids.get(he.uri);
     if (id != null) headerExtensions.push({ ...he, preferredId: id });
