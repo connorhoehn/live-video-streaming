@@ -112,6 +112,24 @@ module.exports = (deps) => {
       }
 
       const channelType = type === 'PRIVATE' ? 'PRIVATE' : 'STANDARD';
+      // 2026-08-22 — pick a COMPOSING recording profile by lobby shape.
+      // The channel default ({enabled, destination}) carries no profile,
+      // so resolveRecordingProfile synthesized composePerPeer:false and
+      // every multi-party call recorded ONE participant's producer
+      // (findProducersForChannel takes the first video it finds) — the
+      // other people were simply absent from the file. `dm:` lobbies get
+      // the 2-leg `dm` profile; hangouts/rooms get `hangout` (12 legs).
+      // An explicit recordingConfiguration from the caller always wins,
+      // and callers that want the old single-producer shape can ask for
+      // the `broadcast` profile.
+      const callerRecordingConfig = (req.body && req.body.recordingConfiguration) || null;
+      let recordingConfiguration = callerRecordingConfig;
+      if (!callerRecordingConfig || !callerRecordingConfig.recordingProfile) {
+        const profile = typeof lobbyName === 'string' && lobbyName.startsWith('dm:')
+          ? 'dm'
+          : 'hangout';
+        recordingConfiguration = { ...(callerRecordingConfig || {}), recordingProfile: profile };
+      }
       const channel = await channelStore.create({
         // Default the channel name to the lobby so operator listings
         // (GET /api/channels) and e2e verifiers can resolve a lobby by
@@ -122,7 +140,7 @@ module.exports = (deps) => {
         // Pass through recordingConfiguration so platform-api callers
         // (and any other session-creating consumer) can configure
         // recording without dropping to the lower-level POST /api/channels.
-        recordingConfiguration: req.body && req.body.recordingConfiguration ? req.body.recordingConfiguration : undefined,
+        recordingConfiguration,
       });
 
       const sessionId = channel.arn;
