@@ -742,6 +742,20 @@ module.exports = (deps) => {
       req.log.info({ consumerId: c.consumer.id, producerId, kind: m.type }, 'WHEP consumer created');
       consumers.push(c.consumer);
 
+      // Keyframe kick for mid-stream joins. mediasoup's implicit request
+      // on consumer creation is not reliably honored (RecordingManager
+      // already retries manually for the same reason) — a subscriber who
+      // attaches after the producer's initial keyframe decodes NOTHING
+      // until the next periodic one, which low-fps sources (canvas
+      // screen shares) may not emit for a long time. Immediate +
+      // staggered retries; DTLS may still be settling at t=0.
+      if (c.consumer.kind === 'video' && typeof c.consumer.requestKeyFrame === 'function') {
+        const kick = () => { try { c.consumer.requestKeyFrame(); } catch (_) { /* closed */ } };
+        kick();
+        setTimeout(kick, 700);
+        setTimeout(kick, 1500);
+      }
+
       // Wave 6 Stream C Wall 1b — per-consumer simulcast layer selection.
       //
       // If the WHEP request carried a Prefer-Layer header, push it down to
