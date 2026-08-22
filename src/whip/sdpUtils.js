@@ -302,8 +302,16 @@ function buildAnswer({ transport, producers, parsedOffer }) {
       // with "order of m-lines in answer doesn't match order in offer."
       mediaSections.push({
         type: offerM.type,
-        // port=0 marks the m-line as rejected/inactive per RFC 3264.
-        port: 0,
+        // Match the OFFER's rejection state. A port-0 answer section is
+        // REMOVED from the BUNDLE group per RFC 8843 — and when it's the
+        // bundle TAG (audio, mid 0, first in the group), Chrome then
+        // requires every later bundled m-line to be rejected too and
+        // throws "The m= section with mid='1' should be rejected" on an
+        // otherwise-valid answer (screen-only WHEP: no audio producer,
+        // live video). So: offer rejected → answer rejected (port 0);
+        // offer active but nothing to send → ACTIVE section (port 9)
+        // with a=inactive direction, which keeps the BUNDLE intact.
+        port: offerM.port === 0 ? 0 : 9,
         protocol: offerM.protocol || 'UDP/TLS/RTP/SAVPF',
         // Preserve the offer's payload-types so the line is well-formed;
         // sdp-transform requires this attribute.
