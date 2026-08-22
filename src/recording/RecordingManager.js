@@ -2077,7 +2077,32 @@ class RecordingManager {
   async _spawnLegFfmpeg({ arn, recordingId, leg, segDir }) {
     const admission = await this._admitLegConsumers({ arn, leg });
     try {
-      return this._startLegFfmpeg({ arn, recordingId, leg, segDir, admission });
+      const legSession = this._startLegFfmpeg({ arn, recordingId, leg, segDir, admission });
+      // 2026-08-22 — START THE MEDIA. _admitLegConsumers creates
+      // consumers `paused: true` and builds (but does not start) the
+      // dgram bridges; on the DYNAMIC path armFirstRtpGate does both.
+      // This static-cohort startup path skipped both, so every leg
+      // created at recording start received no RTP at all: ffmpeg sat
+      // until "Error during demuxing: Operation timed out" and wrote an
+      // empty file, while later-joining legs recorded fine. Symptom was
+      // a composed recording containing only the peers who joined AFTER
+      // recording began.
+      //
+      // Ordering mirrors the composed path: give ffmpeg ~200ms to bind
+      // its UDP sockets before packets start flowing, otherwise the
+      // first burst (including the keyframe) lands on a dead port.
+      setTimeout(() => {
+        try { if (admission.videoBridge) admission.videoBridge.start(); } catch (_) {}
+        try { if (admission.audioBridge) admission.audioBridge.start(); } catch (_) {}
+        try { if (admission.videoConsumer) admission.videoConsumer.resume(); } catch (_) {}
+        try { if (admission.audioConsumer) admission.audioConsumer.resume(); } catch (_) {}
+        try {
+          if (admission.videoConsumer && typeof admission.videoConsumer.requestKeyFrame === 'function') {
+            admission.videoConsumer.requestKeyFrame();
+          }
+        } catch (_) {}
+      }, 200);
+      return legSession;
     } catch (err) {
       this._releaseLegAdmission(admission);
       throw err;
