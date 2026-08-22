@@ -523,3 +523,37 @@ test('LvsClient keeps a participant whose OTHER producer is still live', async (
   assert.ok(client.participants().some((p) => p.id === 'bob'));
   await client.leave();
 });
+
+// ─── J1 (2026-08-22): a `:screen` departure must not evict the human ────────
+//
+// The SFU emits participant.left for the `${mid}:screen` sub-identity when a
+// sharer stops sharing. normalizeParticipantId() strips the suffix, so the
+// old handler deleted the sharer's CAMERA participant and they vanished from
+// every peer's grid.
+
+test('participant.left for a :screen id tears down only the screen sub, keeps the person', async () => {
+  const { client } = buildClient();
+  await client.connect();
+  const left = [];
+  client.on('participantLeft', (e) => left.push(e.participant.id));
+  const ws = FakeWebSocket.instances[0];
+
+  ws._deliver({ type: 'producer.added', participantId: 'bob', producerId: 'p-cam', kind: 'video' });
+  ws._deliver({ type: 'producer.added', participantId: 'bob:screen', producerId: 'p-scr', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(client.participants().some((p) => p.id === 'bob'), 'bob present after publishing camera + screen');
+
+  // Sharer stops sharing — the :screen room participant departs.
+  ws._deliver({ type: 'participant.left', participantId: 'bob:screen' });
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.deepEqual(left, [], 'no participantLeft for the human');
+  assert.ok(client.participants().some((p) => p.id === 'bob'), 'bob still in the call after stopping the share');
+
+  // A REAL departure still removes them.
+  ws._deliver({ type: 'participant.left', participantId: 'bob' });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(left, ['bob']);
+  assert.ok(!client.participants().some((p) => p.id === 'bob'));
+  await client.leave();
+});

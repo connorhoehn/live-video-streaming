@@ -862,6 +862,23 @@ export class LvsClient extends TypedEmitter {
     const rawId = extractParticipantId(msg);
     if (!rawId) return;
     const baseId = normalizeParticipantId(rawId);
+    // J1 (2026-08-22) — a `:screen` departure is a SUB-IDENTITY leaving
+    // (the sharer stopped sharing), NOT the human leaving the call.
+    // normalizeParticipantId strips the suffix, so the old code deleted
+    // the sharer's camera participant and they vanished from every
+    // peer's grid. Tear down only the screen subscriber and return; the
+    // base participant keeps its camera/audio tracks.
+    if (String(rawId).endsWith(':screen')) {
+      const wireId = `${baseId}:screen`;
+      const sub = this._subscribers.get(wireId);
+      if (sub) {
+        this._teardownSubscriber(wireId, sub);
+        this._subscribers.delete(wireId);
+      }
+      const owner = this._participants.get(baseId);
+      if (owner) this.emit('participantUpdated', { participant: owner });
+      return;
+    }
     // F6 — a real (or synthesized) departure supersedes any pending
     // orphan-grace eviction.
     const pendingOrphan = this._orphanTimers.get(baseId);

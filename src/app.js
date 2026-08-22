@@ -524,10 +524,38 @@ class Application {
     // so peers' tiles lingered for the full client-side orphan grace
     // (15s) even when the departure was orderly. The stage-WS doc
     // header always advertised this frame; now it actually fires.
+    // J1 (2026-08-22) — the raw event is NOT a reliable "this human is
+    // gone" signal. Two transient removals look identical to a real
+    // departure:
+    //   - a `:screen` sub-identity leaving (sharer stopped sharing);
+    //   - camera-off, which unpublishes (WHIP DELETE → participant
+    //     removed) and immediately republishes audio-only.
+    // Fanning those out deleted the person from every peer's grid.
+    // Screen ids are skipped entirely (subscribers tear down from
+    // `producer.removed`), and real ids are debounced: emit only if the
+    // participant is STILL absent after the settle window.
+    const PARTICIPANT_LEFT_SETTLE_MS = 1500;
+    const pendingLeft = new Map(); // `${roomId}|${participantId}` -> timer
     this.dependencies.roomManager.on('participantLeft', ({ roomId, participantId }) => {
-      try {
-        this.dependencies.streamEventsHub.emit(roomId, 'participant.left', { participantId });
-      } catch (_) { /* fan-out is best-effort */ }
+      if (typeof participantId === 'string' && participantId.endsWith(':screen')) return;
+      const key = `${roomId}|${participantId}`;
+      if (pendingLeft.has(key)) return;
+      const timer = setTimeout(() => {
+        pendingLeft.delete(key);
+        try {
+          const room = this.dependencies.roomManager.getRoom(roomId);
+          // Came back within the window (republish) — not a departure.
+          if (room && room.participants && room.participants.has(participantId)) return;
+          this.dependencies.streamEventsHub.emit(roomId, 'participant.left', { participantId });
+        } catch (_) { /* fan-out is best-effort */ }
+      }, PARTICIPANT_LEFT_SETTLE_MS);
+      if (typeof timer.unref === 'function') timer.unref();
+      pendingLeft.set(key, timer);
+    });
+    this.dependencies.roomManager.on('participantJoined', ({ roomId, participantId }) => {
+      const key = `${roomId}|${participantId}`;
+      const t = pendingLeft.get(key);
+      if (t) { clearTimeout(t); pendingLeft.delete(key); }
     });
 
     // IVS Chat-compatible hub. Cross-pod fan-out via channelRedis pub/sub when
