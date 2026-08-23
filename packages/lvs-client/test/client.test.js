@@ -557,3 +557,53 @@ test('participant.left for a :screen id tears down only the screen sub, keeps th
   assert.ok(!client.participants().some((p) => p.id === 'bob'));
   await client.leave();
 });
+
+// ─── Republish race (2026-08-22) ───────────────────────────────────────────
+//
+// A publisher that re-publishes (camera off→on does unpublish + publish; any
+// full re-WHIP does the same) emits producer.added for the NEW producers and
+// producer.removed for the OLD ones — in EITHER order. When `added` lands
+// first it is skipped because the subscriber is still 'open', and the
+// following `removed` tears that subscriber down: the peer is left with no
+// subscriber and no further events to create one, so the tile stays black
+// forever. Peers must re-subscribe when live producers remain.
+
+test('re-subscribes when producer.added (new) is followed by producer.removed (old)', async () => {
+  const { client, fetch } = buildClient();
+  await client.connect();
+  const ws = FakeWebSocket.instances[0];
+
+  ws._deliver({ type: 'producer.added', participantId: 'bob', producerId: 'p-old', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 0));
+  const afterFirst = fetch.calls.filter((c) => /\/whep\?/.test(c.url)).length;
+  assert.equal(afterFirst, 1, 'initial subscribe');
+
+  // Republish: NEW producer announced first, THEN the old one is removed.
+  ws._deliver({ type: 'producer.added', participantId: 'bob', producerId: 'p-new', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 0));
+  ws._deliver({ type: 'producer.removed', participantId: 'bob', producerId: 'p-old', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const afterRepublish = fetch.calls.filter((c) => /\/whep\?/.test(c.url)).length;
+  assert.ok(afterRepublish > afterFirst,
+    `peer must re-subscribe after a republish (whep calls ${afterFirst} -> ${afterRepublish})`);
+  await client.leave();
+});
+
+test('does NOT re-subscribe when the participant has no producers left', async () => {
+  const { client, fetch } = buildClient();
+  await client.connect();
+  const ws = FakeWebSocket.instances[0];
+
+  ws._deliver({ type: 'producer.added', participantId: 'bob', producerId: 'p1', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 0));
+  const before = fetch.calls.filter((c) => /\/whep\?/.test(c.url)).length;
+
+  // Genuine departure — the last producer goes away and nothing replaces it.
+  ws._deliver({ type: 'producer.removed', participantId: 'bob', producerId: 'p1', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const after = fetch.calls.filter((c) => /\/whep\?/.test(c.url)).length;
+  assert.equal(after, before, 'no resubscribe storm when the peer is actually gone');
+  await client.leave();
+});

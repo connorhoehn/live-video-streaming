@@ -710,6 +710,28 @@ export class LvsClient extends TypedEmitter {
       }
     }
 
+    // 2026-08-22 — REPUBLISH RACE. A publisher that re-publishes (camera
+    // off→on takes unpublish + publish, and any full re-WHIP does) emits
+    // producer.added for the NEW producers and producer.removed for the
+    // OLD ones, and they can arrive in either order. When `added` lands
+    // first it is skipped (the subscriber is still 'open'), and then this
+    // teardown deletes the subscriber — leaving the peer with no
+    // subscriber and no further events to trigger one. The tile stays
+    // black forever. If the participant still has live producers after
+    // the teardown, re-subscribe immediately.
+    {
+      const baseForResub = normalizeParticipantId(rawId);
+      const isSelfResub = baseForResub === this._participantId
+        || (this._memberId && baseForResub === this._memberId);
+      if (!isSelfResub && this._autoSubscribe && this._hasLiveProducers(baseForResub)) {
+        const participant = this._participants.get(baseForResub);
+        if (participant) {
+          this._subscribeTo(rawId, participant, isScreenSuffix(rawId))
+            .catch((err) => this._emitError(err));
+        }
+      }
+    }
+
     // F6 — was that the participant's LAST producer? If so, start the
     // orphan grace timer; expiry without a new producer synthesizes
     // participant-left so consumers drop the dead tile. Self is exempt
