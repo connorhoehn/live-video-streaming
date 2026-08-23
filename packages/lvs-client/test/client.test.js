@@ -582,7 +582,9 @@ test('re-subscribes when producer.added (new) is followed by producer.removed (o
   ws._deliver({ type: 'producer.added', participantId: 'bob', producerId: 'p-new', kind: 'video' });
   await new Promise((r) => setTimeout(r, 0));
   ws._deliver({ type: 'producer.removed', participantId: 'bob', producerId: 'p-old', kind: 'video' });
-  await new Promise((r) => setTimeout(r, 0));
+  // Re-subscribe is coalesced on a short timer so an audio+video removal
+  // burst settles before we judge whether media still exists.
+  await new Promise((r) => setTimeout(r, 400));
 
   const afterRepublish = fetch.calls.filter((c) => /\/whep\?/.test(c.url)).length;
   assert.ok(afterRepublish > afterFirst,
@@ -601,7 +603,7 @@ test('does NOT re-subscribe when the participant has no producers left', async (
 
   // Genuine departure — the last producer goes away and nothing replaces it.
   ws._deliver({ type: 'producer.removed', participantId: 'bob', producerId: 'p1', kind: 'video' });
-  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 400));
 
   const after = fetch.calls.filter((c) => /\/whep\?/.test(c.url)).length;
   assert.equal(after, before, 'no resubscribe storm when the peer is actually gone');

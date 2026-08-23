@@ -137,6 +137,7 @@ export class LvsClient extends TypedEmitter {
     // _handleProducerAdded.
     this._orphanTimers = new Map(); // baseId -> timeout handle
     this._recoveringLegs = new Set(); // WhepSubscribers mid-ICE-recovery
+    this._resubTimers = new Map();    // wireId -> pending re-subscribe timer
     this._orphanGraceMs = typeof opts.participantOrphanGraceMs === 'number'
       ? opts.participantOrphanGraceMs
       : 15000;
@@ -400,6 +401,8 @@ export class LvsClient extends TypedEmitter {
     }
     for (const timer of this._orphanTimers.values()) clearTimeout(timer);
     this._orphanTimers.clear();
+    for (const timer of this._resubTimers.values()) clearTimeout(timer);
+    this._resubTimers.clear();
     this._setConnectionState('disconnected');
   }
 
@@ -723,12 +726,26 @@ export class LvsClient extends TypedEmitter {
       const baseForResub = normalizeParticipantId(rawId);
       const isSelfResub = baseForResub === this._participantId
         || (this._memberId && baseForResub === this._memberId);
-      if (!isSelfResub && this._autoSubscribe && this._hasLiveProducers(baseForResub)) {
-        const participant = this._participants.get(baseForResub);
-        if (participant) {
+      if (!isSelfResub && this._autoSubscribe) {
+        // Coalesce: a participant's audio and video removals arrive
+        // back-to-back, so deciding on the FIRST one re-subscribes while
+        // the second producer is still mid-teardown — a wasted WHEP that
+        // is immediately torn down again. Settle on a macrotask so the
+        // whole removal burst (and any replacement producer.added) has
+        // landed before we judge whether media still exists.
+        if (this._resubTimers.has(rawId)) clearTimeout(this._resubTimers.get(rawId));
+        const t = setTimeout(() => {
+          this._resubTimers.delete(rawId);
+          const stillOpen = this._subscribers.get(rawId);
+          if (stillOpen && (stillOpen.state === 'open' || stillOpen.state === 'connecting')) return;
+          if (!this._hasLiveProducers(baseForResub)) return;
+          const participant = this._participants.get(baseForResub);
+          if (!participant) return;
           this._subscribeTo(rawId, participant, isScreenSuffix(rawId))
             .catch((err) => this._emitError(err));
-        }
+        }, 250);
+        if (typeof t.unref === 'function') t.unref();
+        this._resubTimers.set(rawId, t);
       }
     }
 
