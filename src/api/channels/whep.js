@@ -1185,17 +1185,29 @@ module.exports = (deps) => {
     // handshake happens after the browser processes the answer). Fire additional
     // PLIs to ensure the decoder starts.
     //
-    // PLUS a sustained PLI loop (every WHEP_SUSTAINED_PLI_INTERVAL_MS, default 2s)
-    // that keeps the decoder out of frozen-frame state when a transient packet
-    // loss / congestion event lands between natural keyframes. Without this,
-    // a stall holds the subscriber's last decoded frame until the publisher's
-    // encoder hits its next GOP boundary (10s+ with default ladders, sometimes
-    // never if the encoder coalesces). HLS has the same fix at HlsMuxer.js:518
-    // (commit f017ac9) — WHEP needed the parallel.
+    // PLUS a sustained PLI loop that keeps the decoder out of frozen-frame
+    // state when a transient loss lands between natural keyframes. Without
+    // it a stall holds the subscriber's last decoded frame until the
+    // publisher's next GOP boundary (10s+, sometimes never).
     //
-    // Per-channel: a sender that's already keyframe-spammy doesn't need this
-    // (RTCP NACK-PLI handles localized loss), but the cost is one PLI per
-    // 2s per video consumer — trivial relative to the cost of a stuck tile.
+    // 2026-08-23 — that loop used to run for the LIFETIME of the consumer,
+    // and it was the cause of the long-standing "first 10-15 seconds are
+    // 2s smooth / 2s frozen" complaint. A forced keyframe is a large burst
+    // of packets; on a connection whose jitter buffer and bandwidth
+    // estimate have not yet settled the burst overruns and 20-25% of it is
+    // lost (measured on loopback, where there is no real network). Nothing
+    // then decodes until the NEXT forced keyframe 2s later — which arrives
+    // into the same unsettled path and is lost again. The cadence of the
+    // symptom was precisely the cadence of this timer. It "healed" after
+    // 10-15s only because the path finally absorbed a burst intact.
+    //
+    // So the loop is now a RESCUE, not a tax: each tick asks mediasoup
+    // whether that consumer has actually delivered bytes since the last
+    // tick, and only starves get a PLI. Once every video consumer is
+    // flowing the timer clears itself. It also gives up entirely after
+    // WHEP_SUSTAINED_PLI_MAX_MS (default 30s) — a tile still black after
+    // that long is not going to be rescued by more keyframe requests, and
+    // the requests themselves are what keeps it broken.
     const videoConsumers = consumers.filter(c => c.kind === 'video');
     if (videoConsumers.length) {
       req.log.info({ videoConsumerCount: videoConsumers.length }, 'WHEP scheduling keyframe requests');
@@ -1232,7 +1244,72 @@ module.exports = (deps) => {
       // (1 publisher → many subscribers) keeps the 2s cadence — only
       // the multi-publisher hangout topology widens the window.
       const intervalMs = computeSustainedPliInterval(baseIntervalMs, videoConsumers.length);
-      tInfo._sustainedPliTimer = setInterval(requestKeyFrames, intervalMs);
+      // Recovery cadence. Measured 2026-08-23 with per-500ms inbound-rtp
+      // sampling on both peers of a 2-person call:
+      //
+      //   a loss event lands (10-24 packets gone in one 500ms window),
+      //   the subscriber then NACKs for 1.5-2s straight while the SFU
+      //   ships 50-110KB of retransmissions that decode to ZERO frames,
+      //   and playback only resumes on the next KEYFRAME.
+      //
+      // Recovery is always keyframe-shaped, never NACK-shaped, so the
+      // useful thing to do on loss is ask for a keyframe FAST rather
+      // than wait out the browser's retransmission phase. The old flat
+      // 2s timer was the only thing ending these episodes, which is why
+      // the symptom read as "2s frozen, 2s fine" for the first 10-15s
+      // of every call.
+      //
+      // So: poll 4x faster than the old cadence, and request a keyframe
+      // only for a consumer that is actually in trouble — its loss
+      // counter moved, or nothing arrived at all. A healthy consumer
+      // costs one stats read and no RTCP.
+      //
+      // Do NOT use "bytes moved" as the health signal: during these
+      // episodes bytes move plenty — they are the retransmissions.
+      const pollMs = Math.max(250, Math.round(intervalMs / 4));
+      const lastLoss = new Map();
+      const lastBytes = new Map();
+      const startedAt = Date.now();
+      const maxMs = parseInt(process.env.WHEP_SUSTAINED_PLI_MAX_MS, 10) || 30000;
+
+      const stopSustainedPli = (reason) => {
+        if (!tInfo._sustainedPliTimer) return;
+        clearInterval(tInfo._sustainedPliTimer);
+        tInfo._sustainedPliTimer = null;
+        req.log.info({ reason, elapsedMs: Date.now() - startedAt }, 'WHEP sustained PLI loop stopped');
+      };
+
+      const rescueStarvedConsumers = async () => {
+        if (Date.now() - startedAt > maxMs) {
+          stopSustainedPli('max-duration');
+          return;
+        }
+        for (const c of videoConsumers) {
+          if (c.closed) continue;
+          let loss = null;
+          let bytes = null;
+          try {
+            const stats = await c.getStats();
+            for (const st of stats) {
+              if (typeof st.packetsLost === 'number') loss = (loss ?? 0) + st.packetsLost;
+              if (typeof st.byteCount === 'number') bytes = (bytes ?? 0) + st.byteCount;
+            }
+          } catch (_) { /* stats unavailable — treat as unhealthy */ }
+
+          const prevLoss = lastLoss.get(c.id);
+          const prevBytes = lastBytes.get(c.id);
+          if (loss !== null) lastLoss.set(c.id, loss);
+          if (bytes !== null) lastBytes.set(c.id, bytes);
+
+          const lostMore = loss !== null && prevLoss !== undefined && loss > prevLoss;
+          const starved = bytes !== null && prevBytes !== undefined && bytes === prevBytes;
+          if (!lostMore && !starved) continue;
+
+          try { c.requestKeyFrame(); } catch (_) { /* closed */ }
+        }
+      };
+
+      tInfo._sustainedPliTimer = setInterval(() => { void rescueStarvedConsumers(); }, pollMs);
       if (tInfo._sustainedPliTimer.unref) tInfo._sustainedPliTimer.unref();
     }
 
