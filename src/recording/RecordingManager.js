@@ -1056,11 +1056,27 @@ class RecordingManager {
       }
       await Promise.all(s.legSessions.map((leg) => new Promise((resolve) => {
         const proc = leg.proc;
-        if (!proc || proc.killed || proc.exitCode != null) { resolve(); return; }
+        // Only skip the wait when the process has actually EXITED
+        // (exitCode/signalCode set). `proc.killed` merely means a signal
+        // was SENT — the producer-close path (_wireProducerLifecycle
+        // onRemoved) SIGINTs legs fire-and-forget, so at hang-up time
+        // every leg has killed=true while its ffmpeg is still flushing
+        // the trailing moov. Treating killed as exited let finalize +
+        // auto-compose run ~100ms later against 28-byte stubs → probe
+        // fail → "not enough viable inputs to compose" → composeStatus
+        // stuck 'queued'/'failed' and no composed.mp4 (2026-08-24).
+        if (!proc || proc.exitCode != null || proc.signalCode != null) { resolve(); return; }
         let done = false;
         const finish = () => { if (!done) { done = true; resolve(); } };
         proc.once('exit', finish);
-        try { proc.kill('SIGINT'); } catch (_) {}
+        // Send SIGINT only if one hasn't been sent yet: ffmpeg treats a
+        // SECOND SIGINT as "immediate exit" and abandons the trailing
+        // moov ("Error closing file: Immediate exit requested"), leaving
+        // a 28-byte stub. Legs closed by the producer-close path arrive
+        // here with killed=true and just need their exit awaited.
+        if (!proc.killed) {
+          try { proc.kill('SIGINT'); } catch (_) {}
+        }
         const sigkillTimer = setTimeout(() => {
           if (!done) {
             log.warn({ arn, legId: leg.leg.legId }, 'leg SIGINT unresponsive after 5s — escalating to SIGKILL');

@@ -681,6 +681,89 @@ a=ssrc:20000 cname:multi
   );
 }
 
+async function testBuildAnswerNullVideoSlotCarriesRtpmap() {
+  // Regression for the 2026-08-24 "camera-off ends the OTHER peer's call"
+  // cascade. When a subscriber re-WHEPs against a publisher who is mid
+  // camera-toggle (audio-only republish), the VIDEO slot answers as the
+  // inactive placeholder. That placeholder preserved the offer's payload
+  // types but emitted NO a=rtpmap definitions. Audio placeholders got
+  // away with it (Chrome offers include static PTs 0/8/9, which are
+  // self-describing); video payload types are ALL dynamic, so Chrome had
+  // zero resolvable codecs for the m-section and rejected the whole
+  // answer with "Failed to set remote video description send parameters
+  // for m-section with mid='1'" — the subscriber's session then died.
+  // The placeholder must echo the offer's rtpmap (+fmtp/rtcp-fb) so
+  // every listed payload type resolves.
+  const offerAudioVideo = `v=0
+o=- 1 1 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0 1
+m=audio 9 UDP/TLS/RTP/SAVPF 111
+c=IN IP4 0.0.0.0
+a=ice-ufrag:test
+a=ice-pwd:testpassword1234567890ab
+a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00
+a=setup:actpass
+a=mid:0
+a=rtpmap:111 opus/48000/2
+a=ssrc:10000 cname:multi
+m=video 9 UDP/TLS/RTP/SAVPF 96 97
+c=IN IP4 0.0.0.0
+a=mid:1
+a=rtpmap:96 VP8/90000
+a=rtpmap:97 rtx/90000
+a=fmtp:97 apt=96
+a=rtcp-fb:96 nack pli
+a=ssrc:20000 cname:multi
+`;
+  const { parsed } = parseOffer(offerAudioVideo);
+  const transport = {
+    iceParameters: { usernameFragment: 'd', password: '12345678901234567890abcd' },
+    iceCandidates: [{ protocol: 'udp', ip: '2.2.2.2', port: 9000, type: 'host', priority: 1, component: 1 }],
+    dtlsParameters: {
+      role: 'server',
+      fingerprints: [{ algorithm: 'sha-256', value: '55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55:55' }]
+    }
+  };
+  // Only the AUDIO producer; video slot is null (audio-only republish).
+  const producers = [
+    {
+      participantId: 'hank',
+      rtpParameters: {
+        mid: '0',
+        codecs: [{ mimeType: 'audio/opus', payloadType: 111, clockRate: 48000, channels: 2, parameters: {}, rtcpFeedback: [] }],
+        encodings: [{ ssrc: 30000 }],
+        rtcp: { cname: 'a' },
+        headerExtensions: []
+      }
+    },
+    null,
+  ];
+  const answerSdp = buildAnswer({ transport, producers, parsedOffer: parsed });
+  const answerParsed = sdpTransform.parse(answerSdp);
+
+  assert.strictEqual(answerParsed.media.length, 2, 'answer must keep both m-sections');
+  const videoSection = answerParsed.media[1];
+  assert.strictEqual(videoSection.type, 'video');
+  assert.strictEqual(videoSection.direction, 'inactive', 'video placeholder must be a=inactive');
+
+  // EVERY payload type listed on the m-line must have an rtpmap entry —
+  // this is the assertion that bites on the regression.
+  const listedPts = String(videoSection.payloads).split(/\s+/).filter(Boolean).map(Number);
+  const rtpmapPts = (videoSection.rtp || []).map((r) => Number(r.payload));
+  for (const pt of listedPts) {
+    assert.ok(
+      rtpmapPts.includes(pt),
+      `video placeholder lists PT ${pt} but carries no a=rtpmap for it — ` +
+      'Chrome rejects the answer (no resolvable codec on an all-dynamic-PT m-line)'
+    );
+  }
+  // fmtp (apt binding for RTX) must survive too.
+  const fmtpPts = (videoSection.fmtp || []).map((f) => Number(f.payload));
+  assert.ok(fmtpPts.includes(97), 'video placeholder must keep the rtx apt fmtp');
+}
+
 // ──────────────────────────────────────────────────────────────────────
 // Helper function tests
 // ──────────────────────────────────────────────────────────────────────
@@ -729,6 +812,7 @@ async function testFmtpRoundTrip() {
     ['buildAnswer picks fingerprint by priority order', testBuildAnswerFingerprintPriorityOrder],
     ['buildAnswer includes BUNDLE group', testBuildAnswerBundleGroup],
     ['buildAnswer emits inactive section for null producer slot', testBuildAnswerNullProducerEmitsInactiveSection],
+    ['buildAnswer null VIDEO slot carries rtpmap for every listed PT', testBuildAnswerNullVideoSlotCarriesRtpmap],
 
     // Helpers
     ['fmtp parameter parsing preserves types', testFmtpRoundTrip]

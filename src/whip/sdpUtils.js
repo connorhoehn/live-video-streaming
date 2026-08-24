@@ -316,6 +316,21 @@ function buildAnswer({ transport, producers, parsedOffer }) {
         // Preserve the offer's payload-types so the line is well-formed;
         // sdp-transform requires this attribute.
         payloads: offerM.payloads || '0',
+        // 2026-08-24 — echo the offer's codec definitions (rtpmap/fmtp/
+        // rtcp-fb) for those payload types. Without them the m-line lists
+        // DYNAMIC payload types with no a=rtpmap to resolve them. Audio
+        // sneaks through because Chrome's offers include static PTs
+        // (0/8/9 — PCMU/PCMA/G722) that are self-describing; VIDEO
+        // payloads are ALL dynamic, so an inactive video placeholder
+        // had zero resolvable codecs and Chrome rejected the whole
+        // answer with "Failed to set remote video description send
+        // parameters for m-section with mid='1'". Observed live: a
+        // subscriber re-WHEPs against a publisher who is mid camera-
+        // toggle (audio-only republish) → answer rejected → lvs-client
+        // fatal error → the SUBSCRIBER'S app ends its own call.
+        rtp: offerM.rtp || [],
+        fmtp: offerM.fmtp || [],
+        rtcpFb: offerM.rtcpFb || [],
         connection: { version: 4, ip: '0.0.0.0' },
         // BUNDLE the inactive mid with the rest so a single ICE/DTLS
         // transport carries the (zero) RTP for this section. Chrome
