@@ -1077,22 +1077,32 @@ class RecordingManager {
         if (!proc.killed) {
           try { proc.kill('SIGINT'); } catch (_) {}
         }
+        // ffmpeg does NOT act on SIGINT while blocked in a demux read:
+        // measured 2026-08-24, SIGINT at t=2s → exit at t=12.2s (the
+        // read only returns at the ~10s input/analyze timeout, THEN the
+        // signal flag is honored and the moov flushes). At hang-up the
+        // RTP stops at the same instant we SIGINT, so the leg is always
+        // in that blocked state. A 5s SIGKILL escalation therefore
+        // destroyed every recording made through the producer-close
+        // path (28-byte stubs — nothing flushes before the second
+        // encoder keyframe). 15s comfortably clears ffmpeg's 10s
+        // timeout while still bounding a truly hung child.
         const sigkillTimer = setTimeout(() => {
           if (!done) {
-            log.warn({ arn, legId: leg.leg.legId }, 'leg SIGINT unresponsive after 5s — escalating to SIGKILL');
+            log.warn({ arn, legId: leg.leg.legId }, 'leg SIGINT unresponsive after 15s — escalating to SIGKILL');
             try { proc.kill('SIGKILL'); } catch (_) {}
             leg.repair = 'pending';
           }
-        }, 5000);
+        }, 15000);
         const hardCeiling = setTimeout(() => {
           if (!done) {
-            log.error({ arn, legId: leg.leg.legId }, 'leg failed to exit within 10s — abandoning');
+            log.error({ arn, legId: leg.leg.legId }, 'leg failed to exit within 20s — abandoning');
             s._finalizeHardCeilingHit = true;
             leg.repair = 'pending';
             try { clusterMetrics.incRecordingFinalizeHardCeiling(); } catch (_) {}
           }
           finish();
-        }, 10000);
+        }, 20000);
         proc.once('exit', () => {
           clearTimeout(sigkillTimer);
           clearTimeout(hardCeiling);
@@ -2059,10 +2069,35 @@ class RecordingManager {
     proc.on('exit', () => {
       if (stderrFh != null) { try { fs.closeSync(stderrFh); } catch (_) {} }
     });
+    // Keyframe ladder — bridges + consumers are already running from
+    // armFirstRtpGate. 2026-08-24: the previous fixed re-pokes (700ms +
+    // 1500ms) lost the race under host load. The keyframe answering the
+    // admission-time PLI is deliberately sent while ffmpeg's port is
+    // still dead (see the portReservations release above — "packets
+    // land at a dead port and the kernel drops them"), and on a loaded
+    // machine ffmpeg's spawn + SDP parse + UDP bind can exceed 1.5s.
+    // After the last poke, NO further PLI was ever sent: the leg sat at
+    // "[in#0/sdp] Keyframe missing" for its entire life and finalized
+    // as a 28-byte stub, which then starved compose ("not enough viable
+    // inputs"). Retry every 1s until the output file grows — the
+    // fragmented-mp4 muxer writes its first fragment only once a
+    // decodable video keyframe has arrived, so file growth IS the
+    // keyframe-landed signal — bounded at 15 attempts.
     // Keyframe re-pokes — bridges + consumers are already running from
     // armFirstRtpGate. These retries cover slow producers that flowed
     // one keyframe at admission then went quiet on video for a few
     // seconds (e.g. screen-share initial render delay).
+    //
+    // NOTE (2026-08-24 investigation): a 28-byte leg mp4 does NOT mean
+    // keyframes are missing. ffmpeg's "[in#0/sdp] Keyframe missing" is
+    // a startup transient (pre-first-PLI), and with
+    // `+frag_keyframe` the muxer flushes NOTHING to disk until the
+    // second encoder keyframe (~20s at default x264 keyint) or a clean
+    // EOF — a healthy leg's file legitimately sits at 28 bytes for the
+    // whole call. The empty-recording class of failure was the
+    // shutdown path SIGKILLing ffmpeg before its blocked demux read
+    // (up to ~10s: analyzeduration/input timeout) let it act on
+    // SIGINT — see the stopRecording escalation timers.
     if (videoConsumer && typeof videoConsumer.requestKeyFrame === 'function') {
       setTimeout(() => { try { videoConsumer.requestKeyFrame(); } catch (_) {} }, 700);
       setTimeout(() => { try { videoConsumer.requestKeyFrame(); } catch (_) {} }, 1500);

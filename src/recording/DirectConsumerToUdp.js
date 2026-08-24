@@ -106,7 +106,17 @@ class DirectConsumerToUdp {
     if (this._stopping) return;
     this._lastRtpAt = Date.now();
     this._onEvent('rtp');
-    this._reorder.push(rtpPacket);
+    // COPY the packet before it leaves this callback. mediasoup's
+    // PayloadChannel hands 'rtp' listeners a VIEW into its reused
+    // receive buffer — the bytes are only guaranteed valid
+    // synchronously within this event callback. Both the reorder
+    // buffer (holds packets across ticks whenever a seq gap is open)
+    // and dgram.send() (async — the kernel copy can land after this
+    // callback returns; Node docs: "the buffer must not be modified
+    // until the callback is invoked") outlive that window. One
+    // ~1200-byte copy per packet is noise next to a silent-corruption
+    // class of bug.
+    this._reorder.push(Buffer.from(rtpPacket));
     this._drainAndMaybePause();
   };
 
