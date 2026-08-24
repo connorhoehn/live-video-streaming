@@ -26,10 +26,33 @@ module.exports = (deps) => async (req, res) => {
             for (const [producerId, meta] of participant.producers) {
               // Try to resolve the live mediasoup producer for closed state
               const live = transportManager && transportManager.getProducer(producerId);
+              // Inbound (publisher→SFU) RTP stats — the missing half of the
+              // join-stutter leg attribution. Consumers already expose their
+              // outbound stats below; without this, subscriber-observed loss
+              // can't be attributed to the uplink vs the fanout leg.
+              let stats = null;
+              if (live && !live.closed) {
+                try {
+                  const raw = await live.getStats();
+                  const inb = (raw || []).find((x) => x.type === 'inbound-rtp');
+                  if (inb) stats = {
+                    packetCount: inb.packetCount,
+                    byteCount: inb.byteCount,
+                    packetsLost: inb.packetsLost,
+                    packetsRetransmitted: inb.packetsRetransmitted,
+                    nackCount: inb.nackCount,
+                    pliCount: inb.pliCount,
+                    score: inb.score,
+                    jitter: inb.jitter,
+                  };
+                } catch (_) { /* worker gone */ }
+              }
               producers.push({
                 id: producerId,
                 kind: meta.kind || (live && live.kind) || 'unknown',
                 closed: live ? live.closed : true,
+                score: live && !live.closed ? live.score : undefined,
+                stats,
               });
             }
           }

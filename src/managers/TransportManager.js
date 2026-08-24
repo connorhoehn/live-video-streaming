@@ -212,7 +212,15 @@ class TransportManager extends EventEmitter {
       // output so we always forward at least N bps. setMaxOutgoingBitrate
       // caps the ceiling so a misconfigured publisher can't blow past it.
       // Applied to consumer transports in createConsumerTransport().
-      minOutgoingBitrate: config.minOutgoingBitrate || nested.minOutgoingBitrate || 2000000,
+      // Env-tunable for the join-stutter investigation (2026-08-24).
+      // Hypothesis under test: the 2Mbps floor — added 2026-06-03 for a
+      // loopback-TCP BWE collapse — forces full-rate send into a consumer
+      // whose receive path hasn't warmed up, and the resulting burst
+      // loss IS the first-15s choppiness. LVS_MIN_OUTGOING_BITRATE=0
+      // disables the floor entirely; unset keeps the historical default.
+      minOutgoingBitrate: process.env.LVS_MIN_OUTGOING_BITRATE !== undefined
+        ? (parseInt(process.env.LVS_MIN_OUTGOING_BITRATE, 10) || 0)
+        : (config.minOutgoingBitrate || nested.minOutgoingBitrate || 2000000),
       maxOutgoingBitrate: config.maxOutgoingBitrate || nested.maxOutgoingBitrate || 5000000,
       listenIps: config.listenIps || nested.listenIps || [
         { ip: '0.0.0.0', announcedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1' },
