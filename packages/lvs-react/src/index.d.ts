@@ -140,6 +140,14 @@ export interface UseLVSHangoutResult {
   startScreenShare: () => Promise<void>;
   stopScreenShare: () => void;
   leave: () => void;
+  /**
+   * Remove a remote member's tile immediately, keyed on APPLICATION user
+   * id (not memberId). Intended to be driven from the app's own presence
+   * / call signaling, which learns about a departure far sooner than the
+   * SFU can. Remote-only, idempotent, and self-healing if the member
+   * turns out to be rejoining. Returns the number of members removed.
+   */
+  evictMemberByUserId: (userId: string) => number;
 }
 
 export function useLVSHangout(opts: UseLVSHangoutOptions): UseLVSHangoutResult;

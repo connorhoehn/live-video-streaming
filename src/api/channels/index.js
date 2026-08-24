@@ -351,6 +351,16 @@ function makeWhipHandler(deps) {
       // label remote tiles instead of rendering raw memberId UUIDs.
       const displayName = (req.token && typeof req.token.displayName === 'string' && req.token.displayName)
         || undefined;
+      // 2026-08-24 — the APP user id (`sub`), threaded exactly like the F4
+      // displayName above. Without it there is NO way for a consumer to map
+      // an application-level identity (`dev-carol`) back to a rendered tile:
+      // the roster keys on memberId (a uuidv5 of `${arn}#${userId}`), so the
+      // two namespaces never compare equal. The gateway's call service knows
+      // a peer is gone within ~1s, but could not say WHICH tile to drop —
+      // so tiles sat frozen until the SFU's own ICE consent timeout (~45s
+      // measured locally). This claim is the mapping.
+      const tokenUserId = (req.token && typeof req.token.sub === 'string' && req.token.sub)
+        || undefined;
       // hub#1249 admission-gate: reject the WHIP at entry if the
       // (arn, participantId) is denylisted. Without this gate, the
       // transport gets created and the watcher closes it ~1 RTT later —
@@ -510,7 +520,11 @@ function makeWhipHandler(deps) {
         }
         const live = deps.transportManager.getProducer(p.id);
         producers.push(live);
-        await deps.roomManager.addProducerToParticipant(arn, participantId, p.id, { kind: plan.kind, ...(displayName ? { displayName } : {}) });
+        await deps.roomManager.addProducerToParticipant(arn, participantId, p.id, {
+          kind: plan.kind,
+          ...(displayName ? { displayName } : {}),
+          ...(tokenUserId ? { userId: tokenUserId } : {}),
+        });
         // hub#1236 — first-media SLI on the publisher side. Records
         // transport-create → first RTP via the producer trace event.
         // Falls back to the producer `score` observer for older mediasoup
@@ -601,7 +615,8 @@ function makeWhipHandler(deps) {
           // and replay consumers reconstruct the same UI without waiting
           // for a fresh `producer.state-changed`.
           deps.streamEventsHub.emit(arn, 'producer.added', {
-            producerId: p.id, kind: plan.kind, participantId, displayName, isPiped: false,
+            producerId: p.id, kind: plan.kind, participantId, displayName,
+            userId: tokenUserId, isPiped: false,
             state: (live && live.appData && live.appData.state) || defaultProducerState(),
           });
           if (live && live.observer) {

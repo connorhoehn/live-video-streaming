@@ -383,6 +383,10 @@ class RoomManager extends EventEmitter {
             // F4: producer records carry the JWT display name so
             // late-joiner replay labels tiles like live emits do.
             ...(producerInfo.displayName ? { displayName: producerInfo.displayName } : {}),
+            // Same reasoning for the app userId: replay must carry the
+            // identity mapping or a late joiner can never evict a tile by
+            // application user id.
+            ...(producerInfo.userId ? { userId: producerInfo.userId } : {}),
             participantMetadata: participant.metadata || {}
           });
         }

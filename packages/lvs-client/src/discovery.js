@@ -190,6 +190,8 @@ export class StageDiscovery extends TypedEmitter {
               participantId: p.participantId,
               kind: p.kind,
               isPiped: false,
+              ...(p.displayName ? { displayName: p.displayName } : {}),
+              ...(p.userId ? { userId: p.userId } : {}),
               ...(p.state ? { state: p.state } : {}),
               ...(p.dtlsState ? { dtlsState: p.dtlsState } : {}),
             });

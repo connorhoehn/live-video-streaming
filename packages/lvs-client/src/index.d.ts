@@ -277,6 +277,22 @@ export class LvsClient {
   destroy(): void;
 
   /**
+   * Evict a remote participant NOW, addressed by APPLICATION user id
+   * (`dev-carol`) — the value the SFU stamps from the participant token's
+   * `sub` claim onto every `producer.added`, exposed as
+   * `participant.attributes.userId`.
+   *
+   * Exists because the SFU cannot tell "left" from "silent" until ICE
+   * consent expires (tens of seconds), while an application's own
+   * signaling usually knows within milliseconds. Remote participants
+   * only; idempotent; a rejoining peer is rebuilt from their next
+   * `producer.added`.
+   *
+   * @returns the memberIds actually evicted (empty when nothing matched)
+   */
+  evictParticipantByUserId(userId: string): string[];
+
+  /**
    * Producer-state primitive (extensible). PATCH the state envelope of a
    * specific producer. Owner-authz on the server: the caller's JWT must
    * own the producer (mid match), or be an admin token. Resolves to the

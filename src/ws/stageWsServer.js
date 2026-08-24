@@ -442,6 +442,8 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
               producerId: p.id,
               participantId: p.participantId,
               kind: p.kind,
+              ...(p.displayName ? { displayName: p.displayName } : {}),
+              ...(p.userId ? { userId: p.userId } : {}),
               ...(state ? { state } : {}),
               ...(dtlsState ? { dtlsState } : {}),
             });
@@ -552,6 +554,7 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
                 participantId: p.participantId,
                 kind: p.kind,
                 ...(p.displayName ? { displayName: p.displayName } : {}),
+                ...(p.userId ? { userId: p.userId } : {}),
                 isPiped: false,
                 ...(state ? { state } : {}),
               }));

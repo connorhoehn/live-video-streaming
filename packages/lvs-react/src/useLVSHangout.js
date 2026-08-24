@@ -562,7 +562,13 @@ export function useLVSHangout(opts) {
       } else {
         const cached = memberOwnerRef.current.get(lvsP.id);
         memberIdForView = cached?.memberId ?? lvsP.id;
-        userIdForView = cached?.userId ?? null;
+        // 2026-08-24: prefer the SFU-stamped app userId (from the token's
+        // `sub`, carried on producer.added) over the member.owner.changed
+        // cache. That cache only fills for the same-user multi-tab
+        // arbitration case, so before this fallback `userId` on a remote
+        // member was null for essentially every real peer — which is why
+        // an application-level "carol left" could not be matched to a tile.
+        userIdForView = cached?.userId ?? lvsP.attributes?.userId ?? null;
         // Default remote tabs to owner=true until member.owner.changed
         // says otherwise — server-arbitrated ownership only fans out for
         // same-user multi-tab cases (Wave 5).
@@ -998,6 +1004,27 @@ export function useLVSHangout(opts) {
     setConnectionState('idle');
   }, []);
 
+  /**
+   * Drop a remote member's tile immediately, addressed by APPLICATION
+   * user id (`dev-carol`) rather than by memberId.
+   *
+   * Call this from whatever signaling plane your app already trusts for
+   * presence — it is almost always seconds-to-a-minute faster than the
+   * SFU, which cannot distinguish "left" from "silent" until ICE consent
+   * expires. See LvsClient.evictParticipantByUserId for the guarantees
+   * (remote-only, idempotent, self-healing on rejoin).
+   *
+   * @param {string} userId application user id of the departed member
+   * @returns {number} how many members were removed (0 = no match)
+   */
+  const evictMemberByUserId = useCallback((userId) => {
+    const client = clientRef.current;
+    if (!client || typeof client.evictParticipantByUserId !== 'function') return 0;
+    let removed = [];
+    try { removed = client.evictParticipantByUserId(userId) || []; } catch { return 0; }
+    return removed.length;
+  }, []);
+
   // ── visibility recovery ──────────────────────────────────────────────
   // Browsers throttle backgrounded RTC streams and may decode-pause the
   // tab. When the tab returns to foreground, the W3C `unmute` event
@@ -1106,5 +1133,6 @@ export function useLVSHangout(opts) {
     startScreenShare,
     stopScreenShare,
     leave,
+    evictMemberByUserId,
   };
 }

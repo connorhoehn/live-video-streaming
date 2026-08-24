@@ -522,6 +522,17 @@ export class LvsClient extends TypedEmitter {
       if (!isNew) this.emit('participantUpdated', { participant });
     }
 
+    // 2026-08-24: the SFU also threads the JWT `sub` (the APPLICATION user
+    // id, e.g. `dev-carol`) onto producer.added. Recording it here is what
+    // makes `evictParticipantByUserId` possible — the roster is keyed on
+    // memberId (uuidv5 of `${arn}#${userId}`), so without this claim an
+    // app-level "carol left" signal cannot be matched to a tile at all.
+    if (typeof msg.userId === 'string' && msg.userId
+        && participant.attributes.userId !== msg.userId) {
+      participant.attributes = { ...participant.attributes, userId: msg.userId };
+      if (!isNew) this.emit('participantUpdated', { participant });
+    }
+
     if (isNew) {
       this.emit('participantJoined', { participant });
     }
@@ -895,6 +906,51 @@ export class LvsClient extends TypedEmitter {
       return { producerId: null, queued: true };
     }
     return this.setProducerState(producerId, { muted: !!muted });
+  }
+
+  /**
+   * Evict a remote participant NOW, by application user id.
+   *
+   * Why this exists: the SFU is the slowest thing in the system at
+   * noticing a departure. A peer whose process dies keeps its WHIP
+   * transport alive until ICE consent expires — measured at ~45s locally,
+   * and only then does `participant.left` fan out. Meanwhile the
+   * application's own signaling plane (the gateway's call service) sees
+   * the socket close in ~10ms and already tells every peer WHO left, by
+   * app user id. This method is the door that lets that fast signal
+   * reach the roster.
+   *
+   * The `userId` here is the APP identity (`dev-carol`), never a
+   * memberId. It matches against `attributes.userId`, which the SFU
+   * stamps from the participant token's `sub` claim.
+   *
+   * Deliberately narrow:
+   *  - Remote participants only. A signal about ourselves never removes
+   *    our own local tile.
+   *  - Full departures only. This is not a path for `:screen` sub-identity
+   *    teardown — stopping a screen share must never remove the human, and
+   *    the gateway does not emit a departure for it anyway.
+   *  - Idempotent. Evicting someone already gone is a no-op, and the SFU's
+   *    own late `participant.left` for the same person lands on an empty
+   *    roster entry and does nothing.
+   *
+   * A peer who rejoins gets a fresh `producer.added`, which rebuilds the
+   * participant from scratch — so an eviction that turns out to be
+   * premature (a refresh) self-heals.
+   *
+   * @param {string} userId application user id
+   * @returns {string[]} memberIds actually evicted (empty when no match)
+   */
+  evictParticipantByUserId(userId) {
+    if (!userId || typeof userId !== 'string') return [];
+    const evicted = [];
+    for (const [id, p] of [...this._participants]) {
+      if (p.isLocal) continue;
+      if (!p.attributes || p.attributes.userId !== userId) continue;
+      evicted.push(id);
+    }
+    for (const id of evicted) this._handleParticipantLeft({ participantId: id });
+    return evicted;
   }
 
   _handleParticipantLeft(msg) {
