@@ -184,6 +184,50 @@ function _attachWebRtcMetrics(transport, ctx) {
 }
 
 
+/**
+ * ICE transport policy: which candidate transports this SFU offers.
+ *
+ * LVS_ICE_TRANSPORTS=udp|tcp|both overrides. Default: TCP-ONLY in
+ * development, both (UDP preferred) otherwise.
+ *
+ * The dev default is the fix for the long-standing "first ~15s of a
+ * call freeze/play in ~1s intervals" report — root-caused 2026-08-24:
+ *
+ *   1. On this dev host, SFU→Chrome UDP RTP silently never arrives
+ *      (Chrome→SFU UDP STUN works, so UDP candidate pairs VALIDATE;
+ *      kernel drop counters zero; macOS firewall off; cause of the
+ *      one-way death un-diagnosed).
+ *   2. mediasoup is ICE-lite: the selected tuple follows whichever
+ *      valid remote tuple sent data most recently. Chrome's periodic
+ *      checks re-selected tuples several times per second (measured:
+ *      88 flips in 15s).
+ *   3. Media flowed only during TCP-selected intervals; every
+ *      UDP-selected interval was a black hole. ~40% of originals died
+ *      and came back late as RTX clumps (measured 526 RTX to patch 116
+ *      losses) — the freeze/play rhythm WAS the flap rhythm, healing
+ *      at ~15s when ICE checks quiet down.
+ *   4. TCP-only measured: 2-3 frames decoded EVERY 250ms window from
+ *      t=1s, zero freezes. (This also corrects the 2026-06-03 lore
+ *      blaming "loopback TCP" for BWE collapse — the estimator
+ *      collapsed because of the flapping loss, and pure-TCP runs
+ *      clean.)
+ *
+ * Production keeps UDP: real networks deliver it, and TCP-only there
+ * would add head-of-line blocking for everyone to fix a loopback
+ * pathology.
+ */
+function resolveIceTransportPolicy() {
+  const env = (process.env.LVS_ICE_TRANSPORTS || '').toLowerCase();
+  if (env === 'udp') return { enableUdp: true, enableTcp: false, preferUdp: true };
+  if (env === 'tcp') return { enableUdp: false, enableTcp: true, preferUdp: false };
+  if (env === 'both') return { enableUdp: true, enableTcp: true, preferUdp: true };
+  if (process.env.NODE_ENV === 'development') {
+    return { enableUdp: false, enableTcp: true, preferUdp: false };
+  }
+  const udp = process.env.ENABLE_UDP !== 'false';
+  return { enableUdp: udp, enableTcp: true, preferUdp: udp };
+}
+
 class TransportManager extends EventEmitter {
   constructor(router, config = {}) {
     super();
@@ -225,9 +269,9 @@ class TransportManager extends EventEmitter {
       listenIps: config.listenIps || nested.listenIps || [
         { ip: '0.0.0.0', announcedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1' },
       ],
-      enableUdp: nested.enableUdp !== undefined ? nested.enableUdp : true,
-      enableTcp: nested.enableTcp !== undefined ? nested.enableTcp : true,
-      preferUdp: nested.preferUdp !== undefined ? nested.preferUdp : true,
+      enableUdp: nested.enableUdp !== undefined ? nested.enableUdp : resolveIceTransportPolicy().enableUdp,
+      enableTcp: nested.enableTcp !== undefined ? nested.enableTcp : resolveIceTransportPolicy().enableTcp,
+      preferUdp: nested.preferUdp !== undefined ? nested.preferUdp : resolveIceTransportPolicy().preferUdp,
       webRtcServer: config.webRtcServer || null,
       ...config,
     };
@@ -1357,6 +1401,7 @@ class TransportManager extends EventEmitter {
 }
 
 module.exports = TransportManager;
+module.exports.resolveIceTransportPolicy = resolveIceTransportPolicy;
 // Exported for direct unit testing — production callers go through the class.
 module.exports._attachAutoCleanup = _attachAutoCleanup;
 module.exports._attachWebRtcMetrics = _attachWebRtcMetrics;

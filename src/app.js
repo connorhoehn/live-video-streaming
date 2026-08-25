@@ -12,6 +12,7 @@ const PeerManager = require('./managers/PeerManager');
 const MetricsManager = require('./managers/MetricsManager');
 const RoomManager = require('./managers/RoomManager');
 const TransportManager = require('./managers/TransportManager');
+const { resolveIceTransportPolicy } = require('./managers/TransportManager');
 const WorkerPool = require('./managers/WorkerPool');
 const RouterManager = require('./managers/RouterManager');
 const CallManager = require('./managers/CallManager');
@@ -231,9 +232,7 @@ class Application {
         minimumAvailableOutgoingBitrate: 600000,
         minOutgoingBitrate: 2000000,
         maxOutgoingBitrate: 5000000,
-        enableUdp: process.env.ENABLE_UDP !== 'false',
-        enableTcp: true,
-        preferUdp: process.env.ENABLE_UDP !== 'false'
+        ...resolveIceTransportPolicy()
       }
     };
 
@@ -345,7 +344,7 @@ class Application {
           const probe = await wt.router.createWebRtcTransport({
             webRtcServer: wt.webRtcServer,
             enableUdp: process.env.ENABLE_UDP !== 'false',
-            enableTcp: true,
+            enableTcp: resolveIceTransportPolicy().enableTcp,
             preferUdp: process.env.ENABLE_UDP !== 'false',
           });
           probeSummaries.push({

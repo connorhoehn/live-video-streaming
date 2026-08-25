@@ -118,6 +118,13 @@ module.exports = (deps) => async (req, res) => {
           direction: info.type, // 'producer' or 'consumer' or 'plain-hls'
           dtlsState,
           iceState,
+          // Join-stutter leg attribution: which remote tuple is this
+          // transport actually sending to right now. If this flaps in
+          // sync with the loss windows, packets are dying on a
+          // non-selected-but-open Chrome candidate port.
+          iceSelectedTuple: (t.iceSelectedTuple
+            ? { lp: t.iceSelectedTuple.localPort, rp: t.iceSelectedTuple.remotePort, proto: t.iceSelectedTuple.protocol }
+            : null),
           roomId: info.roomId || null,
           participantId: info.participantId || null,
           ...(transportStats ? { transportStats } : {}),
