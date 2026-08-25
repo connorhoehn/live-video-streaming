@@ -79,6 +79,15 @@ class LocalBackend:
 
     def _fetch_file(self, path: str) -> bytes:
         if not os.path.isfile(path):
+            # LVS stamps track URLs as HOST-absolute file:// paths (the
+            # SFU is a host process). Inside the pod the same directory
+            # is hostPath-mounted at recording_dir, so remap by joining
+            # the trailing <arnSafe>/<recordingId>/<file> onto our dir.
+            tail = "/".join(path.rstrip("/").split("/")[-3:])
+            candidate = os.path.join(self._dir, tail)
+            if os.path.isfile(candidate):
+                path = candidate
+        if not os.path.isfile(path):
             raise StorageError(f"local read miss: {path}")
         with open(path, "rb") as f:
             return f.read()

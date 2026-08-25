@@ -35,6 +35,7 @@ from typing import Any
 
 from . import config, log
 from .audio import AudioError, extract_wav, probe_has_audio
+from .engine_osw import EngineError, OpenSuperWhisperTranscriber
 from .merge import merge
 from .mq_client import MQClient, Message
 from .storage import LocalBackend, S3Backend, StorageError, build as build_storage
@@ -60,14 +61,28 @@ def _arn_safe(arn: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", arn)
 
 
+def _unwrap_envelope(body: dict[str, Any]) -> dict[str, Any]:
+    """platform-api publishes `transcription:job.queued` through
+    event-catalog, which wraps every durable message as
+    {eventName, payload, metadata} — the job fields live under `payload`.
+    The original worker read them at the top level, so every real job
+    was classified malformed and deleted (THE root cause of "jobs queued,
+    zero transcripts", alongside the dead pod). Accept both shapes so a
+    hand-rolled bare payload (tests, manual re-drive) still works."""
+    payload = body.get("payload")
+    if isinstance(payload, dict) and "eventName" in body:
+        return payload
+    return body
+
+
 def _process_message(
     msg: Message,
     cfg: config.Config,
     storage: LocalBackend | S3Backend,
-    transcriber: Transcriber,
+    transcriber: "Transcriber | OpenSuperWhisperTranscriber",
     mq: MQClient,
 ) -> None:
-    body = msg.body
+    body = _unwrap_envelope(msg.body)
     recording_id = body.get("recordingId", "")
     call_id = body.get("callId", "")
     channel_arn = body.get("channelArn", "")
@@ -145,6 +160,7 @@ def _process_message(
             call_id=call_id,
             channel_arn=channel_arn,
             legs=legs,
+            engine=getattr(transcriber, "engine_name", ""),
         )
 
         # Storage key mirrors the LVS recording dir layout so the
@@ -204,7 +220,7 @@ def _process_message(
             wall_time_s=round(elapsed, 1),
         )
 
-    except (StorageError, AudioError) as e:
+    except (StorageError, AudioError, EngineError) as e:
         # Recoverable infra error — don't delete the message; MQ will
         # redeliver after visibility timeout. After 3 attempts the
         # redrive policy moves it to the DLQ.
@@ -243,6 +259,7 @@ def main() -> int:
         destination=cfg.destination,
         recording_dir=cfg.recording_dir if cfg.destination == "local" else None,
         s3_bucket=cfg.s3_bucket if cfg.destination == "s3" else None,
+        engine=cfg.engine,
         whisper_model=cfg.whisper_model,
         whisper_compute_type=cfg.whisper_compute_type,
     )
@@ -250,13 +267,24 @@ def main() -> int:
     _install_signal_handlers()
 
     storage = build_storage(cfg)
-    transcriber = Transcriber(
-        model_size=cfg.whisper_model,
-        compute_type=cfg.whisper_compute_type,
-        cache_dir=cfg.whisper_cache_dir,
-        beam_size=cfg.whisper_beam_size,
-        language=cfg.whisper_language,
-    )
+    # Engine seam — TRANSCRIPTION_ENGINE selects the ASR backend. Both
+    # implementations are lazy about their heavy dependency (faster_whisper
+    # import / app-bundle spawn), so the host worker never needs
+    # faster-whisper installed when running opensuperwhisper and vice versa.
+    transcriber: Transcriber | OpenSuperWhisperTranscriber
+    if cfg.engine == "opensuperwhisper":
+        transcriber = OpenSuperWhisperTranscriber(bin_path=cfg.osw_bin)
+    elif cfg.engine == "faster-whisper":
+        transcriber = Transcriber(
+            model_size=cfg.whisper_model,
+            compute_type=cfg.whisper_compute_type,
+            cache_dir=cfg.whisper_cache_dir,
+            beam_size=cfg.whisper_beam_size,
+            language=cfg.whisper_language,
+        )
+    else:
+        logger.error("unknown_engine", engine=cfg.engine)
+        return 1
     mq = MQClient(cfg.mq_url)
 
     # Bootstrap the MQ queues idempotently — the message-queue service
@@ -275,11 +303,12 @@ def main() -> int:
             logger.warn("queue_ensure_failed_continuing", queue=queue_name, error=str(e))
 
     # Pre-load the model so the first message doesn't pay 20-30s cold
-    # start while holding the MQ visibility lease. The pre-cache in the
-    # Dockerfile populated /models; this just maps it into RAM.
-    logger.info("preloading_whisper_model", model=cfg.whisper_model)
+    # start while holding the MQ visibility lease. For faster-whisper the
+    # Dockerfile pre-cache populated /models and this maps it into RAM;
+    # for opensuperwhisper it just verifies the bundle binary exists.
+    logger.info("warming_engine", engine=cfg.engine, model=cfg.whisper_model)
     transcriber._ensure_loaded()  # noqa: SLF001 — intentional warmup
-    logger.info("ready")
+    logger.info("ready", engine=cfg.engine)
 
     processed = 0
     try:
@@ -293,6 +322,21 @@ def main() -> int:
                 )
             except Exception as e:  # noqa: BLE001 — keep loop alive on transient errors
                 logger.warn("mq_receive_failed_retrying", error=str(e))
+                # Dev MQ runs with persistence disabled — a pod restart
+                # wipes all queues and every receive 404s forever after.
+                # Re-ensure both queues on any receive failure that looks
+                # like a missing queue so the worker self-heals instead
+                # of needing a manual restart.
+                if "404" in str(e):
+                    for queue_name, visibility in [
+                        (cfg.jobs_queue, cfg.mq_visibility_timeout),
+                        (cfg.summaries_queue, 300),
+                    ]:
+                        try:
+                            mq.ensure_queue(queue_name, visibility_timeout_seconds=visibility)
+                            logger.info("queue_recreated_after_404", queue=queue_name)
+                        except Exception as ee:  # noqa: BLE001
+                            logger.warn("queue_recreate_failed", queue=queue_name, error=str(ee))
                 time.sleep(2)
                 continue
             for msg in messages:

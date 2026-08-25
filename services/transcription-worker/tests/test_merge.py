@@ -178,3 +178,66 @@ def test_languages_dedup_and_sort():
     ]
     doc = merge(recording_id="r", call_id="c", channel_arn="a", legs=legs)
     assert doc.languages == ["en", "es"]
+
+
+# --- Degraded (text-only engine) mode ---------------------------------------
+
+def test_leg_granularity_and_none_confidence_survive_merge():
+    """opensuperwhisper yields one text-only segment per leg with None
+    confidences. Merge must label the doc engine + leg granularity and
+    must NOT invent confidence numbers."""
+    legs = [
+        {
+            "track": {"legId": "leg-001", "userId": "alice", "startedAtMs": 1000},
+            "segments": [Segment(start=0.0, end=8.0, text="hi there", no_speech_prob=None, avg_logprob=None)],
+            "meta": {"language": None, "engine": "opensuperwhisper", "timestampGranularity": "leg"},
+        },
+        {
+            "track": {"legId": "leg-002", "userId": "bob", "startedAtMs": 1200},
+            "segments": [Segment(start=0.0, end=7.5, text="hello", no_speech_prob=None, avg_logprob=None)],
+            "meta": {"language": None, "engine": "opensuperwhisper", "timestampGranularity": "leg"},
+        },
+    ]
+    doc = merge(
+        recording_id="r1", call_id="c1", channel_arn="arn:test",
+        legs=legs, engine="opensuperwhisper",
+    )
+    assert doc.engine == "opensuperwhisper"
+    assert doc.timestampGranularity == "leg"
+    assert doc.speakerCount == 2
+    assert all(s.avgLogprob is None and s.noSpeechProb is None for s in doc.segments)
+    # to_dict serializes None confidences as null, and carries the engine.
+    d = doc.to_dict()
+    assert d["engine"] == "opensuperwhisper"
+    assert d["timestampGranularity"] == "leg"
+    assert d["segments"][0]["avgLogprob"] is None
+
+
+def test_same_speaker_none_confidence_collapse_does_not_average():
+    legs = [
+        {
+            "track": {"legId": "leg-001", "userId": "alice", "startedAtMs": 0},
+            "segments": [
+                Segment(start=0.0, end=1.0, text="a", no_speech_prob=None, avg_logprob=None),
+                Segment(start=1.2, end=2.0, text="b", no_speech_prob=None, avg_logprob=None),
+            ],
+            "meta": {"timestampGranularity": "leg"},
+        },
+    ]
+    doc = merge(recording_id="r", call_id="c", channel_arn="a", legs=legs, engine="opensuperwhisper")
+    assert len(doc.segments) == 1  # collapsed
+    assert doc.segments[0].text == "a b"
+    assert doc.segments[0].avgLogprob is None
+
+
+def test_default_engine_metadata_for_faster_whisper_shape():
+    legs = [
+        {
+            "track": {"legId": "leg-001", "userId": "alice", "startedAtMs": 0},
+            "segments": [_seg(0.0, 2.0, "hey")],
+            "meta": {"language": "en"},
+        },
+    ]
+    doc = merge(recording_id="r", call_id="c", channel_arn="a", legs=legs, engine="faster-whisper")
+    assert doc.engine == "faster-whisper"
+    assert doc.timestampGranularity == "segment"

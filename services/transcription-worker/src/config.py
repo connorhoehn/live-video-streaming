@@ -48,6 +48,19 @@ class Config:
     # is enabled.
     lvs_admin_token: str
 
+    # ----- Engine seam ------------------------------------------------------
+    # Which ASR engine to run. 'faster-whisper' (default — the in-cluster
+    # CPU path baked into the Docker image) or 'opensuperwhisper' (macOS
+    # HOST binary, Metal-accelerated; only valid when the worker runs as a
+    # host process, e.g. the Tilt `transcription-worker-host` local_resource).
+    engine: str
+    # Full path to the OpenSuperWhisper executable INSIDE the app bundle.
+    # The brew shim at /opt/homebrew/bin/opensuperwhisper is broken (the
+    # cask copies the bare binary out of the bundle so its resources don't
+    # resolve → instant contextInitializationFailed). Always point at the
+    # bundle binary.
+    osw_bin: str
+
     # ----- Whisper ----------------------------------------------------------
     # Model size. distil-large-v3 is the default — ~6x faster than
     # large-v3 with near-equivalent English accuracy. faster-whisper
@@ -102,6 +115,11 @@ def load() -> Config:
         s3_prefix=_env("S3_PREFIX", ""),
         lvs_base_url=_env("LVS_BASE_URL", "http://host.docker.internal:3901"),
         lvs_admin_token=_env("LVS_ADMIN_TOKEN", ""),
+        engine=_env("TRANSCRIPTION_ENGINE", "faster-whisper"),
+        osw_bin=_env(
+            "OPENSUPERWHISPER_BIN",
+            "/Applications/OpenSuperWhisper.app/Contents/MacOS/opensuperwhisper",
+        ),
         whisper_model=_env("WHISPER_MODEL", "distil-large-v3"),
         whisper_compute_type=_env("WHISPER_COMPUTE_TYPE", "int8"),
         whisper_beam_size=_env_int("WHISPER_BEAM_SIZE", 5),

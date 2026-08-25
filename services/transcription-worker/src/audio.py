@@ -71,6 +71,36 @@ def extract_wav(mp4_bytes: bytes, sample_rate: int = 16000) -> str:
     return out.name
 
 
+def probe_duration_seconds(path: str) -> float | None:
+    """Measured media duration of a file on disk via ffprobe. Used by the
+    opensuperwhisper engine to bound its single per-leg segment with a
+    REAL measurement (that engine emits no timestamps of its own, and we
+    don't fabricate them). Returns None on any probe failure."""
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-show_entries", "format=duration",
+                "-of", "csv=p=0",
+                path,
+            ],
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.decode(errors="replace").strip()
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
 def probe_has_audio(mp4_bytes: bytes) -> bool:
     """Cheap pre-check — does the mp4 actually have an audio stream?
     Avoids burning a faster-whisper run on a screen-share leg (video

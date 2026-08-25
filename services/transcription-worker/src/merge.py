@@ -38,9 +38,11 @@ class TranscriptSegment:
     speakerLabel: str  # human-readable (displayName when available)
     text: str
     # Diagnostic — keep the raw confidence so a UI or downstream filter
-    # can flag low-quality stretches.
-    avgLogprob: float
-    noSpeechProb: float
+    # can flag low-quality stretches. None when the engine doesn't emit
+    # confidences (opensuperwhisper) — serialized as JSON null rather
+    # than a fabricated score.
+    avgLogprob: float | None
+    noSpeechProb: float | None
 
 
 @dataclass
@@ -51,6 +53,14 @@ class TranscriptDoc:
     durationMs: int
     speakerCount: int
     languages: list[str]
+    # Which ASR engine produced this transcript ("faster-whisper" /
+    # "opensuperwhisper"). Lets consumers — and the e2e transcription
+    # gate — verify provenance instead of guessing.
+    engine: str = ""
+    # "segment" — within-leg Whisper segment timing (faster-whisper).
+    # "leg" — one segment per leg spanning the whole leg; the engine
+    # yielded text only, so no finer alignment exists.
+    timestampGranularity: str = "segment"
     segments: list[TranscriptSegment] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -61,8 +71,18 @@ class TranscriptDoc:
             "durationMs": self.durationMs,
             "speakerCount": self.speakerCount,
             "languages": self.languages,
+            "engine": self.engine,
+            "timestampGranularity": self.timestampGranularity,
             "segments": [asdict(s) for s in self.segments],
         }
+
+
+def _avg_or_none(a: float | None, b: float | None) -> float | None:
+    """Collapse-time confidence average that never invents a number:
+    if either side is unknown the result is unknown."""
+    if a is None or b is None:
+        return None
+    return (a + b) / 2
 
 
 def merge(
@@ -72,6 +92,7 @@ def merge(
     channel_arn: str,
     legs: list[dict[str, Any]],
     merge_gap_ms: int = 750,
+    engine: str = "",
 ) -> TranscriptDoc:
     """Combine per-leg Whisper output into a single transcript doc.
 
@@ -93,7 +114,19 @@ def merge(
             durationMs=0,
             speakerCount=0,
             languages=[],
+            engine=engine,
         )
+    # Degraded-timeline detection: if ANY leg came from a text-only
+    # engine (meta.timestampGranularity == "leg"), the merged doc's
+    # timeline is only leg-accurate. Honest label > false precision.
+    granularity = (
+        "leg"
+        if any(
+            (leg.get("meta") or {}).get("timestampGranularity") == "leg"
+            for leg in legs
+        )
+        else "segment"
+    )
     anchor_ms = min(int(leg["track"].get("startedAtMs", 0)) for leg in legs)
 
     all_segments: list[TranscriptSegment] = []
@@ -153,8 +186,9 @@ def merge(
             prev.text = f"{prev.text} {seg.text}".strip()
             # Average the confidence metrics weighted by segment count;
             # cheap approximation, useful for downstream quality filters.
-            prev.avgLogprob = (prev.avgLogprob + seg.avgLogprob) / 2
-            prev.noSpeechProb = (prev.noSpeechProb + seg.noSpeechProb) / 2
+            # None-propagating: an unknown confidence stays unknown.
+            prev.avgLogprob = _avg_or_none(prev.avgLogprob, seg.avgLogprob)
+            prev.noSpeechProb = _avg_or_none(prev.noSpeechProb, seg.noSpeechProb)
         else:
             collapsed.append(seg)
 
@@ -165,5 +199,7 @@ def merge(
         durationMs=max_end_ms,
         speakerCount=len(speakers),
         languages=sorted(languages),
+        engine=engine,
+        timestampGranularity=granularity,
         segments=collapsed,
     )

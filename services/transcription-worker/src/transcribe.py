@@ -23,14 +23,21 @@ class Segment:
     text: str
     # Whisper returns a no-speech probability per segment; we surface it
     # so the merge step can filter cross-talk bleed from a peer file.
-    no_speech_prob: float
+    # None when the engine doesn't report one (opensuperwhisper) — kept
+    # None rather than fabricating a 0.0 confidence.
+    no_speech_prob: float | None
     # avg_logprob is a quality proxy (closer to 0 = more confident).
-    avg_logprob: float
+    # None when the engine doesn't report one.
+    avg_logprob: float | None
 
 
 class Transcriber:
     """Thread-unsafe — designed for a single worker process. Use one
     instance per process and call .transcribe() serially."""
+
+    # Recorded into transcript.json so downstream consumers (and the e2e
+    # gate) can tell which engine produced a given transcript.
+    engine_name = "faster-whisper"
 
     def __init__(
         self,
