@@ -125,10 +125,25 @@ module.exports = (deps) => {
       const callerRecordingConfig = (req.body && req.body.recordingConfiguration) || null;
       let recordingConfiguration = callerRecordingConfig;
       if (!callerRecordingConfig || !callerRecordingConfig.recordingProfile) {
-        const profile = typeof lobbyName === 'string' && lobbyName.startsWith('dm:')
-          ? 'dm'
-          : 'hangout';
+        const isDm = typeof lobbyName === 'string' && lobbyName.startsWith('dm:');
+        const profile = isDm ? 'dm' : 'hangout';
         recordingConfiguration = { ...(callerRecordingConfig || {}), recordingProfile: profile };
+        // 2026-08-24 — the `dm` profile ships transcribe:false in the
+        // event-catalog registry, so DM calls NEVER produced transcripts
+        // (the operator-visible symptom behind "transcription pipeline
+        // exists but real calls yield nothing"). The profile declares
+        // `transcribe` overridable, so an env opt-in flips it per-deploy
+        // without forking the registry: LVS_DM_TRANSCRIBE=true (set by
+        // the dev Tiltfile) rides the sanctioned override mechanism.
+        // resolveRecordingProfile applies it, the webhook's denormalized
+        // `transcribe` field carries it, and platform-api's lvs-webhook
+        // honors it as an override when enqueueing transcription jobs.
+        if (isDm && process.env.LVS_DM_TRANSCRIBE === 'true') {
+          recordingConfiguration.overrides = {
+            ...(recordingConfiguration.overrides || {}),
+            transcribe: true,
+          };
+        }
       }
       const channel = await channelStore.create({
         // Default the channel name to the lobby so operator listings
