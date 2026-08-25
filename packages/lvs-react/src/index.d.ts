@@ -61,6 +61,32 @@ export interface UseLVSHangoutOptions {
    * the LVSProvider's `log` and don't tear down the call.
    */
   refreshStageToken?: () => Promise<string>;
+  /**
+   * Optional transform applied to the outgoing CAMERA video track right
+   * before it is published or swapped in — the seam for filters /
+   * background blur / any insertable-streams or canvas-capture effects
+   * pipeline. Called at all three camera-acquisition sites: initial join
+   * (`reason: 'join'`), `enableCamera()` (`'enable-camera'`), and the
+   * `setCameraEnabled(true)` dead-track re-acquire (`'reacquire'`).
+   * Screen share (getDisplayMedia) is NEVER transformed.
+   *
+   * Contract:
+   *   - The RAW camera track stays owned by the hook (its gUM stream is
+   *     what teardown stops, so the camera LED goes off). Return a new
+   *     track and the hook publishes it AND stops it on the same
+   *     teardown/replacement paths as the raw one.
+   *   - If the transform throws, the hook logs a warning and publishes
+   *     the RAW track — an effects failure never breaks a call.
+   *   - A falsy or non-track return value also falls back to the raw
+   *     track.
+   *   - Identity changes to this option never re-join the call; the new
+   *     function is picked up on the next acquisition (or use
+   *     `replaceLocalVideoTrack` to swap mid-call).
+   */
+  transformVideoTrack?: (
+    track: MediaStreamTrack,
+    info: { reason: 'join' | 'enable-camera' | 'reacquire' },
+  ) => MediaStreamTrack;
 }
 
 export interface HangoutParticipant {
@@ -148,6 +174,18 @@ export interface UseLVSHangoutResult {
    * turns out to be rejoining. Returns the number of members removed.
    */
   evictMemberByUserId: (userId: string) => number;
+  /**
+   * Hot-swap the outgoing camera video track mid-call — toggle effects
+   * (blur on/off, filter change) without renegotiating and without the
+   * hook re-running getUserMedia. Uses the sender-level
+   * `replaceCameraTrack` swap when available, falling back to
+   * unpublish + publish reusing the PROVIDED track. Tracks you pass in
+   * (other than the hook's own raw camera track) are adopted: the hook
+   * stops them on teardown and on the next swap. Returns whether the
+   * swap took effect; false when there is no client or the call isn't
+   * joined. Screen share is unaffected.
+   */
+  replaceLocalVideoTrack: (track: MediaStreamTrack) => Promise<boolean>;
 }
 
 export function useLVSHangout(opts: UseLVSHangoutOptions): UseLVSHangoutResult;

@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.6.0 — 2026-08-25 (camera-video transform seam)
+
+First-class hook-in for camera effects (filters, background blur) on the
+outgoing video — LVS-native, no shims. Screen share (getDisplayMedia) is
+never transformed. Minor bump: additive public API.
+
+- **`transformVideoTrack` option on `useLVSHangout`** —
+  `(track, { reason: 'join' | 'enable-camera' | 'reacquire' }) =>
+  MediaStreamTrack`. Applied to the camera video track right before
+  publish/replace at all three acquisition sites. Failure policy (see
+  `_applyVideoTransform`): a throw logs a warn and publishes the RAW
+  track — an effects failure never breaks a call; falsy/non-track
+  returns also fall back to raw. The raw gUM stream stays owned by the
+  hook (teardown stops it, camera LED goes off); a distinct transformed
+  track is stopped on the same teardown/replacement paths. Read through
+  a ref — changing the callback's identity never re-joins the call.
+  Reaches `LVSHangoutSessionProvider` consumers unchanged (opts are
+  forwarded verbatim).
+- **`replaceLocalVideoTrack(track): Promise<boolean>`** on the hook
+  result — hot-swap the outgoing camera video mid-call (toggle effects
+  on/off) via sender-level `replaceCameraTrack`, falling back to
+  unpublish + publish reusing the PROVIDED track (never re-acquires
+  getUserMedia). Returns false when there is no client or the call
+  isn't joined.
+- Exported pure helper `_applyVideoTransform(transform, track, reason,
+  log)` + unit suite (`test/applyVideoTransform.test.js`).
+- `_stopLocalVideoTrack` unchanged — when a transform is active the
+  published track it targets IS the transformed track, and its
+  stream-ref fallback still covers the raw camera track.
+
 ## 0.5.0 — 2026-06-10 (session-sharing API, drop-in parity)
 
 New API surface mirroring the session-sharing symbols realtime-modules
