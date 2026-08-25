@@ -609,3 +609,56 @@ test('does NOT re-subscribe when the participant has no producers left', async (
   assert.equal(after, before, 'no resubscribe storm when the peer is actually gone');
   await client.leave();
 });
+
+// ─── Screen-share stop must not resub the dead :screen pid (2026-08-25) ────
+//
+// The republish-race resub judged liveness on the BASE participant, so a
+// live camera green-lit a re-subscribe to `bob:screen` right after the
+// screen producer was removed — a guaranteed-409 WHEP whose emitted error
+// tore down otherwise-healthy calls in consumers that treat client errors
+// as fatal (found by the media-effects audit; reproduced with no effects).
+
+test('screen-share stop does NOT resub the :screen pid while the camera lives', async () => {
+  const { client, fetch } = buildClient();
+  const errors = [];
+  client.on('error', (e) => errors.push(String(e?.message ?? e)));
+  await client.connect();
+  const ws = FakeWebSocket.instances[0];
+
+  ws._deliver({ type: 'producer.added', participantId: 'bob', producerId: 'p-cam', kind: 'video' });
+  ws._deliver({ type: 'producer.added', participantId: 'bob:screen', producerId: 'p-scr', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 0));
+  const before = fetch.calls.filter((c) => /\/whep\?/.test(c.url)).length;
+
+  // Sharer stops sharing: the :screen producer goes away, camera remains.
+  ws._deliver({ type: 'producer.removed', participantId: 'bob:screen', producerId: 'p-scr', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 400));
+
+  const after = fetch.calls.filter((c) => /\/whep\?/.test(c.url)).length;
+  assert.equal(after, before,
+    `no WHEP may target the removed :screen pid (whep calls ${before} -> ${after})`);
+  assert.deepEqual(errors, [], 'no client error from a screen-share stop');
+  await client.leave();
+});
+
+test('a REPLACED screen producer still re-subscribes the :screen pid', async () => {
+  const { client, fetch } = buildClient();
+  await client.connect();
+  const ws = FakeWebSocket.instances[0];
+
+  ws._deliver({ type: 'producer.added', participantId: 'bob:screen', producerId: 'scr-old', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 0));
+  const before = fetch.calls.filter((c) => /\/whep\?/.test(c.url)).length;
+
+  // Screen republish: new producer announced first (skipped — subscriber
+  // open), then the old removed. Exact-pid liveness must allow the resub.
+  ws._deliver({ type: 'producer.added', participantId: 'bob:screen', producerId: 'scr-new', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 0));
+  ws._deliver({ type: 'producer.removed', participantId: 'bob:screen', producerId: 'scr-old', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 400));
+
+  const after = fetch.calls.filter((c) => /\/whep\?/.test(c.url)).length;
+  assert.ok(after > before,
+    `screen republish must resub (whep calls ${before} -> ${after})`);
+  await client.leave();
+});

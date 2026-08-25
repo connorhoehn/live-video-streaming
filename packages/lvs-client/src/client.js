@@ -754,11 +754,25 @@ export class LvsClient extends TypedEmitter {
           this._resubTimers.delete(rawId);
           const stillOpen = this._subscribers.get(rawId);
           if (stillOpen && (stillOpen.state === 'open' || stillOpen.state === 'connecting')) return;
-          if (!this._hasLiveProducers(baseForResub)) return;
+          // Liveness must be checked for the EXACT pid being re-subscribed.
+          // The original base-normalized check let a live CAMERA producer
+          // green-light a resub to the `:screen` pid whose producer had
+          // just been removed (screen-share stop) — a guaranteed-409 WHEP
+          // whose error escalated to session death on the subscriber side
+          // (found 2026-08-25 by the media-effects audit; no effects
+          // involved).
+          const liveForRaw = isScreenSuffix(rawId)
+            ? this._hasLiveProducersExact(rawId)
+            : this._hasLiveProducers(baseForResub);
+          if (!liveForRaw) return;
           const participant = this._participants.get(baseForResub);
           if (!participant) return;
+          // An opportunistic resub that fails is NOT a session error —
+          // the next producer.added retries (entry.state==='failed' path).
+          // Emitting it tore down otherwise-healthy calls in consumers
+          // that treat client errors as fatal.
           this._subscribeTo(rawId, participant, isScreenSuffix(rawId))
-            .catch((err) => this._emitError(err));
+            .catch(() => { /* retried by the next producer.added */ });
         }, 250);
         if (typeof t.unref === 'function') t.unref();
         this._resubTimers.set(rawId, t);
@@ -793,6 +807,16 @@ export class LvsClient extends TypedEmitter {
       if (entry.participantId && normalizeParticipantId(entry.participantId) === baseId) {
         return true;
       }
+    }
+    return false;
+  }
+
+  /** Exact-pid variant — no base normalization. A `:screen` sub-pid is
+   *  live only if a producer is registered under that precise id; the
+   *  base participant's camera must NOT satisfy a screen-pid check. */
+  _hasLiveProducersExact(rawId) {
+    for (const entry of this._producerIndex.values()) {
+      if (entry.participantId === rawId) return true;
     }
     return false;
   }
