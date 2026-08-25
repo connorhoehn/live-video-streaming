@@ -41,7 +41,12 @@ const sdpTransform = require('sdp-transform');
 const { pickFreeUdpPort } = require('../utils/freeUdpPort');
 const { TAP_MANAGER_USE_BUCKET } = require('../config/flags');
 
-const FFMPEG = process.env.FFMPEG_BIN || '/usr/local/bin/ffmpeg';
+// Resolve ffmpeg from PATH like RecordingManager does — the previous
+// hardcoded /usr/local/bin/ffmpeg is wrong on Apple-Silicon homebrew
+// (/opt/homebrew/bin), and the resulting spawn ENOENT was an UNHANDLED
+// 'error' event that took the whole SFU down whenever a persisted tap
+// re-armed on boot (found 2026-08-25 during the live-captions wave).
+const FFMPEG = process.env.FFMPEG_BIN || 'ffmpeg';
 const ANNOUNCED_IP = process.env.MESH_ANNOUNCED_IP || '127.0.0.1';
 
 // ── Bucket index constants ────────────────────────────────────────────────────
@@ -462,6 +467,11 @@ class TapManager {
         '-'
       ];
       ffmpegProc = spawn(FFMPEG, ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+      // A failed spawn (bad FFMPEG_BIN, missing binary) must degrade THIS
+      // tap, never crash the SFU via an unhandled 'error' event.
+      ffmpegProc.on('error', (err) => {
+        log.error({ tapId, err: err && err.message }, 'tap ffmpeg spawn failed');
+      });
       ffmpegProc.stderr.on('data', d => {
         const s = d.toString().trim();
         if (s) log.debug({ tapId, output: s.split('\n').pop() }, 'ffmpeg output');
@@ -621,6 +631,9 @@ class TapManager {
         '-'
       ];
       ffmpegProc = spawn(FFMPEG, ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+      ffmpegProc.on('error', (err) => {
+        log.error({ tapId, producerId, err: err && err.message }, 'per-participant ffmpeg spawn failed');
+      });
       ffmpegProc.stderr.on('data', d => {
         const s = d.toString().trim();
         if (s) log.debug({ tapId, producerId, output: s.split('\n').pop() }, 'ffmpeg output');
