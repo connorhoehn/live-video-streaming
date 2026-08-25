@@ -1,0 +1,6 @@
+# Dev-only test dependencies. NOT installed in any runtime image.
+# The unit suite stubs the ASR engine and the Redis publisher, so neither
+# faster-whisper nor redis is required to run it — only pytest + numpy
+# (numpy backs the s16le→float32 conversion under test).
+pytest==8.3.4
+numpy>=1.26

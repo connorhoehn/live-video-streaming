@@ -1,0 +1,16 @@
+# Inference — same CTranslate2-backed Whisper the transcription-worker uses.
+# Imported lazily (src/asr.py) so the unit suite runs without it.
+faster-whisper==1.0.3
+
+# faster-whisper imports `requests` for the HF model download path and does
+# not reliably pull it transitively (same trap documented in
+# transcription-worker/requirements.txt). Pin explicitly.
+requests==2.32.3
+
+# faster-whisper accepts a float32 numpy array directly — the PCM windows are
+# converted in-memory (src/pcm.py), never written to temp files.
+numpy>=1.26
+
+# Caption fan-out: PUBLISH captions:<channelArn> on the same Redis LVS uses.
+# Imported lazily (src/captions.py) so the unit suite runs without it.
+redis==5.0.8

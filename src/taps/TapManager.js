@@ -5,8 +5,12 @@ const log = require('../log').child({ subsystem: 'tap-manager' });
 //
 // Three destination types:
 //   { type: 'rtp', target: 'host:port' } - raw RTP via PlainTransport.connect
-//   { type: 'webhook-pcm', url, chunkMs? } - decode audio to PCM 16k mono via
-//       ffmpeg, POST chunkMs frames to url as application/octet-stream
+//   { type: 'webhook-pcm', url, chunkMs?, perParticipant? } - decode audio to
+//       PCM 16k mono via ffmpeg, POST chunkMs frames to url as
+//       application/octet-stream. With perParticipant:true, one pipeline per
+//       non-screen audio producer (children keyed by producerId under one tap
+//       record); each POST adds X-Participant-Id / X-Producer-Id headers and
+//       the churn poller converges children as speakers come and go.
 //   { type: 'whip', url, bearer? } - outbound WHIP push (v1: opus/vp8 passthru)
 //
 // Persists to Redis (`tap:<tapId>`) so a pod restart can re-establish taps for
@@ -89,6 +93,56 @@ function findProducersForChannel({ roomManager, meshPipeManager }, arn, kinds) {
     }
   }
   return out;
+}
+
+/**
+ * Pure helper (per-participant webhook-pcm taps): given a room's participants
+ * Map (participantId -> { producers: Map<producerId, { id, kind }> }), return
+ * the desired audio-producer set as [{ producerId, participantId }].
+ *
+ * Screen-share sub-pids (participantId ending in ':screen') are excluded —
+ * live captions want microphones, not system/tab audio.
+ *
+ * Exported (as a static on TapManager) so the churn-diffing logic is unit
+ * testable without faking PlainTransports/ffmpeg.
+ *
+ * @param {Map<string, {producers: Map}>|null|undefined} participants
+ * @returns {Array<{producerId: string, participantId: string}>}
+ */
+function _desiredAudioProducers(participants) {
+  const out = [];
+  if (!participants) return out;
+  for (const [participantId, part] of participants) {
+    if (typeof participantId === 'string' && participantId.endsWith(':screen')) continue;
+    if (!part || !part.producers) continue;
+    for (const p of part.producers.values()) {
+      if (p && p.kind === 'audio') out.push({ producerId: p.id, participantId });
+    }
+  }
+  return out;
+}
+
+/**
+ * Pure helper: diff the currently-running child pipelines (iterable of
+ * producerIds) against the desired producer set from _desiredAudioProducers().
+ *
+ * Returns { toStart, toStop }:
+ *   toStart — desired entries with no running child (start a pipeline)
+ *   toStop  — producerIds running a child but no longer desired (tear down)
+ *
+ * Re-arming is idempotent by construction: a producer that is both current
+ * and desired appears in neither list.
+ *
+ * @param {Iterable<string>} current - producerIds with a running child
+ * @param {Array<{producerId: string, participantId: string}>} desired
+ * @returns {{toStart: Array<{producerId: string, participantId: string}>, toStop: string[]}}
+ */
+function _diffChildren(current, desired) {
+  const currentSet = new Set(current);
+  const desiredIds = new Set(desired.map(d => d.producerId));
+  const toStart = desired.filter(d => !currentSet.has(d.producerId));
+  const toStop = [...currentSet].filter(id => !desiredIds.has(id));
+  return { toStart, toStop };
 }
 
 function codecToSdpRtpmap(codec) {
@@ -350,6 +404,11 @@ class TapManager {
 
   async _createWebhookPcmTap({ tapId, arn, kinds, destination }) {
     if (!destination.url) throw new Error('destination.url required');
+    // Per-participant mode: one PlainTransport+ffmpeg pipeline per non-screen
+    // audio producer in the channel, all under this single tap record.
+    if (destination.perParticipant) {
+      return this._createPerParticipantPcmTap({ tapId, arn, destination });
+    }
     // Force audio-only for PCM webhook (video is meaningless for whisper-style consumers).
     const audioOnly = ['audio'];
     const sampleRate = this.defaultPcmSampleRate;
@@ -441,6 +500,233 @@ class TapManager {
         try { t.close(); } catch (_) {}
       }
       throw err;
+    }
+  }
+
+  /**
+   * Collect the desired audio-producer set for a per-participant tap on `arn`:
+   * every non-screen audio producer in the local room, plus mesh-piped audio
+   * producers from remote pods (deduped by participantId, local wins).
+   *
+   * @param {string} arn
+   * @returns {Array<{producerId: string, participantId: string|null}>}
+   */
+  _collectDesiredAudioProducers(arn) {
+    const room = this.roomManager.getRoom(arn);
+    const out = _desiredAudioProducers(room && room.participants);
+    const seenProducers = new Set(out.map(d => d.producerId));
+    const seenParticipants = new Set(out.map(d => d.participantId));
+    if (this.meshPipeManager) {
+      for (const [id, info] of this.meshPipeManager.pipedProducers) {
+        if (!info || info.roomId !== arn || info.kind !== 'audio') continue;
+        const pid = info.participantId;
+        if (typeof pid === 'string' && pid.endsWith(':screen')) continue;
+        if (seenProducers.has(id)) continue;
+        if (pid != null && seenParticipants.has(pid)) continue; // local pipeline wins
+        out.push({ producerId: id, participantId: pid != null ? pid : null });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Per-participant webhook-pcm tap: one PlainTransport+ffmpeg pipeline per
+   * non-screen audio producer, all children keyed by producerId under ONE tap
+   * record. Children re-derive from live producers on restore/churn — only
+   * the tap record (arn + destination incl. perParticipant) is persisted.
+   */
+  async _createPerParticipantPcmTap({ tapId, arn, destination }) {
+    const sampleRate = this.defaultPcmSampleRate;
+    const chunkMs = Math.max(20, Number(destination.chunkMs) || 200);
+
+    const desired = this._collectDesiredAudioProducers(arn);
+    if (desired.length === 0) {
+      const e = new Error('no audio producer in channel');
+      e.code = 'NO_PRODUCERS';
+      throw e;
+    }
+
+    const children = new Map(); // producerId -> child pipeline
+    let firstErr = null;
+    for (const d of desired) {
+      try {
+        const child = await this._startPcmChild({
+          tapId, arn, destination, sampleRate, chunkMs,
+          producerId: d.producerId, participantId: d.participantId,
+        });
+        children.set(d.producerId, child);
+      } catch (err) {
+        // Partial failure is tolerated — the churn poller retries missing
+        // children on the next converge tick. Only fail the create if NO
+        // child could start.
+        if (!firstErr) firstErr = err;
+        log.warn({ tapId, arn, producerId: d.producerId, err: err.message },
+          'per-participant child pipeline failed to start');
+      }
+    }
+    if (children.size === 0) throw firstErr || new Error('no child pipelines started');
+
+    // transports/consumers stay empty at the session level — deleteTap walks
+    // `children` for per-participant taps.
+    return { perParticipant: true, children, transports: [], consumers: [] };
+  }
+
+  /**
+   * Start one PCM pipeline (PlainTransport → ffmpeg → chunked POSTs) for a
+   * single audio producer. Mirrors the single-producer webhook-pcm path but
+   * adds X-Participant-Id / X-Producer-Id headers so the sink can demux
+   * per-speaker streams.
+   *
+   * @returns {Promise<{producerId, participantId, transports, consumers, ffmpegProc, sdpPath}>}
+   */
+  async _startPcmChild({ tapId, arn, destination, sampleRate, chunkMs, producerId, participantId }) {
+    const bytesPerChunk = Math.round(sampleRate * (chunkMs / 1000)) * 2; // mono s16le
+    const transports = [];
+    const consumers = [];
+    let ffmpegProc = null;
+    let sdpPath = null;
+    try {
+      const t = await this.router.createPlainTransport({
+        listenInfo: { protocol: 'udp', ip: '127.0.0.1', announcedAddress: '127.0.0.1' },
+        rtcpMux: true,
+        comedia: false
+      });
+      const port = await pickFreeUdpPort();
+      await t.connect({ ip: '127.0.0.1', port });
+      const c = await t.consume({
+        producerId,
+        rtpCapabilities: this.router.rtpCapabilities,
+        paused: false
+      });
+      this.transportManager.transports.set(t.id, {
+        transport: t, type: 'plain-tap', createdAt: new Date(), roomId: arn, tapId
+      });
+      transports.push(t);
+      consumers.push(c);
+
+      const sdp = buildSdp({ consumers: [c], ports: [port] });
+      const tmpDir = process.env.TAP_TMP_DIR || '/tmp/taps';
+      try { fs.mkdirSync(tmpDir, { recursive: true }); } catch (_) {}
+      // producerId is a uuid in production; sanitize defensively for the path.
+      const safeProducer = String(producerId).replace(/[^a-zA-Z0-9_-]/g, '_');
+      sdpPath = path.join(tmpDir, `${tapId}_${safeProducer}.sdp`);
+      fs.writeFileSync(sdpPath, sdp);
+
+      const ffmpegArgs = [
+        '-protocol_whitelist', 'file,udp,rtp',
+        '-i', sdpPath,
+        '-ac', '1',
+        '-ar', String(sampleRate),
+        '-f', 's16le',
+        '-'
+      ];
+      ffmpegProc = spawn(FFMPEG, ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+      ffmpegProc.stderr.on('data', d => {
+        const s = d.toString().trim();
+        if (s) log.debug({ tapId, producerId, output: s.split('\n').pop() }, 'ffmpeg output');
+      });
+      ffmpegProc.on('exit', (code, sig) => {
+        log.info({ tapId, producerId, participantId, code, signal: sig }, 'per-participant ffmpeg exited');
+      });
+
+      const headers = {
+        'X-Tap-Id': tapId,
+        'X-Channel-Arn': arn,
+        'X-Sample-Rate': String(sampleRate),
+        'X-Encoding': 'pcm_s16le',
+        'X-Channels': '1',
+        'X-Participant-Id': participantId != null ? String(participantId) : '',
+        'X-Producer-Id': String(producerId)
+      };
+      let buf = Buffer.alloc(0);
+      ffmpegProc.stdout.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.length >= bytesPerChunk) {
+          const out = buf.subarray(0, bytesPerChunk);
+          buf = buf.subarray(bytesPerChunk);
+          postBinary(destination.url, Buffer.from(out), headers).catch(err => {
+            log.warn({ tapId, producerId, err: err.message }, 'webhook POST failed');
+          });
+        }
+      });
+
+      log.info({ tapId, arn, producerId, participantId }, 'per-participant PCM child started');
+      return { producerId, participantId, transports, consumers, ffmpegProc, sdpPath };
+    } catch (err) {
+      if (ffmpegProc && !ffmpegProc.killed) { try { ffmpegProc.kill('SIGTERM'); } catch (_) {} }
+      if (sdpPath) { try { fs.unlinkSync(sdpPath); } catch (_) {} }
+      for (const c of consumers) { try { c.close(); } catch (_) {} }
+      for (const t of transports) {
+        try { this.transportManager.transports.delete(t.id); } catch (_) {}
+        try { t.close(); } catch (_) {}
+      }
+      throw err;
+    }
+  }
+
+  /** Tear down one per-participant child pipeline (idempotent, best-effort). */
+  _stopPcmChild(tapId, child) {
+    if (!child) return;
+    if (child.ffmpegProc && !child.ffmpegProc.killed) {
+      try { child.ffmpegProc.kill('SIGTERM'); } catch (_) {}
+    }
+    for (const c of (child.consumers || [])) { try { c.close(); } catch (_) {} }
+    for (const t of (child.transports || [])) {
+      try { this.transportManager.transports.delete(t.id); } catch (_) {}
+      try { t.close(); } catch (_) {}
+    }
+    if (child.sdpPath) { try { fs.unlinkSync(child.sdpPath); } catch (_) {} }
+    log.info({ tapId, producerId: child.producerId, participantId: child.participantId },
+      'per-participant PCM child stopped');
+  }
+
+  /**
+   * Converge every live per-participant tap onto the current producer set:
+   * start children for new audio producers, tear down children whose producer
+   * (or ffmpeg process) is gone. Driven by the existing tap churn poller
+   * (restoreFromRedis every TAP_RESTORE_INTERVAL_MS). Idempotent — a child
+   * whose producer is still live is left untouched.
+   */
+  async _convergePerParticipantTaps() {
+    for (const s of this.taps.values()) {
+      if (!s.children || !s.destination || s.destination.type !== 'webhook-pcm'
+          || !s.destination.perParticipant) continue;
+
+      // A child whose ffmpeg already exited is dead weight — remove it first
+      // so the diff below restarts the pipeline while the producer is live.
+      for (const [producerId, child] of [...s.children]) {
+        const proc = child.ffmpegProc;
+        const dead = proc && (proc.killed || (proc.exitCode !== undefined && proc.exitCode !== null));
+        if (dead) {
+          s.children.delete(producerId);
+          try { this._stopPcmChild(s.tapId, child); } catch (_) {}
+        }
+      }
+
+      const desired = this._collectDesiredAudioProducers(s.arn);
+      const { toStart, toStop } = _diffChildren(s.children.keys(), desired);
+
+      for (const producerId of toStop) {
+        const child = s.children.get(producerId);
+        s.children.delete(producerId);
+        try { this._stopPcmChild(s.tapId, child); } catch (err) {
+          log.warn({ tapId: s.tapId, producerId, err: err.message }, 'child teardown failed');
+        }
+      }
+      for (const d of toStart) {
+        try {
+          const chunkMs = Math.max(20, Number(s.destination.chunkMs) || 200);
+          const child = await this._startPcmChild({
+            tapId: s.tapId, arn: s.arn, destination: s.destination,
+            sampleRate: this.defaultPcmSampleRate, chunkMs,
+            producerId: d.producerId, participantId: d.participantId,
+          });
+          s.children.set(d.producerId, child);
+        } catch (err) {
+          log.warn({ tapId: s.tapId, producerId: d.producerId, err: err.message },
+            'child pipeline start failed (will retry next converge tick)');
+        }
+      }
     }
   }
 
@@ -547,6 +833,13 @@ class TapManager {
     this.taps.delete(tapId);
     if (s.ffmpegProc && !s.ffmpegProc.killed) {
       try { s.ffmpegProc.kill('SIGTERM'); } catch (_) {}
+    }
+    // Per-participant taps: tear down every child pipeline.
+    if (s.children) {
+      for (const child of s.children.values()) {
+        try { this._stopPcmChild(tapId, child); } catch (_) {}
+      }
+      s.children.clear();
     }
     for (const c of (s.consumers || [])) { try { c.close(); } catch (_) {} }
     for (const t of (s.transports || [])) {
@@ -722,6 +1015,13 @@ class TapManager {
   }
 
   async restoreFromRedis() {
+    // Converge live per-participant taps onto the current producer set first —
+    // this is how the churn poller (app.js TAP_RESTORE_INTERVAL_MS) picks up
+    // new speakers and reaps departed ones. No-op when no per-participant taps
+    // exist, and independent of Redis availability.
+    try { await this._convergePerParticipantTaps(); } catch (err) {
+      log.warn({ err: err.message }, 'per-participant converge failed');
+    }
     if (!this.redisMesh || !this.redisMesh.connected) return 0;
     // Use the flag-gated listAllFromRedis() so restoreFromRedis() also benefits
     // from the bucket read path (Wave 8 Stream 8.2 — eliminates KEYS scan here).
@@ -760,3 +1060,6 @@ class TapManager {
 }
 
 module.exports = TapManager;
+// Pure helpers exported for unit tests (per-participant churn diffing).
+module.exports._desiredAudioProducers = _desiredAudioProducers;
+module.exports._diffChildren = _diffChildren;

@@ -1057,6 +1057,349 @@ async function testListAllFromRedisArnFilterBucketPath() {
   assert.strictEqual(all.length, 2, 'no ARN filter returns all taps');
 }
 
+// ── Per-participant webhook-pcm taps ─────────────────────────────────────────
+
+// Pure-helper tests: desired-set derivation + churn diffing.
+async function testDesiredAudioProducersHelper() {
+  delete require.cache[require.resolve('../src/taps/TapManager')];
+  const TapManager = require('../src/taps/TapManager');
+  const { _desiredAudioProducers } = TapManager;
+
+  // Empty / missing input
+  assert.deepStrictEqual(_desiredAudioProducers(null), []);
+  assert.deepStrictEqual(_desiredAudioProducers(new Map()), []);
+
+  const participants = new Map([
+    ['alice', { producers: new Map([
+      ['prod_audio_alice', { id: 'prod_audio_alice', kind: 'audio' }],
+      ['prod_video_alice', { id: 'prod_video_alice', kind: 'video' }],
+    ]) }],
+    ['bob', { producers: new Map([
+      ['prod_audio_bob', { id: 'prod_audio_bob', kind: 'audio' }],
+    ]) }],
+    // Screen-share sub-pid must be excluded even though it has an audio producer.
+    ['alice:screen', { producers: new Map([
+      ['prod_audio_screen', { id: 'prod_audio_screen', kind: 'audio' }],
+    ]) }],
+    // Participant with no producers map — must not crash.
+    ['ghost', {}],
+    // Video-only participant contributes nothing.
+    ['carol', { producers: new Map([
+      ['prod_video_carol', { id: 'prod_video_carol', kind: 'video' }],
+    ]) }],
+  ]);
+
+  const desired = _desiredAudioProducers(participants);
+  assert.strictEqual(desired.length, 2, 'only non-screen audio producers');
+  const byPid = Object.fromEntries(desired.map(d => [d.participantId, d.producerId]));
+  assert.strictEqual(byPid['alice'], 'prod_audio_alice');
+  assert.strictEqual(byPid['bob'], 'prod_audio_bob');
+  assert.ok(!('alice:screen' in byPid), ':screen sub-pid excluded');
+}
+
+async function testDiffChildrenHelper() {
+  delete require.cache[require.resolve('../src/taps/TapManager')];
+  const TapManager = require('../src/taps/TapManager');
+  const { _diffChildren } = TapManager;
+
+  const desired = [
+    { producerId: 'p1', participantId: 'alice' },
+    { producerId: 'p2', participantId: 'bob' },
+  ];
+
+  // Cold start: everything starts, nothing stops.
+  let d = _diffChildren([], desired);
+  assert.deepStrictEqual(d.toStart.map(x => x.producerId), ['p1', 'p2']);
+  assert.deepStrictEqual(d.toStop, []);
+
+  // Converged: no-op (idempotent re-arm).
+  d = _diffChildren(['p1', 'p2'], desired);
+  assert.deepStrictEqual(d.toStart, []);
+  assert.deepStrictEqual(d.toStop, []);
+
+  // Churn both ways: p2 gone, p3 new, p1 stays untouched.
+  d = _diffChildren(['p1', 'p2'], [
+    { producerId: 'p1', participantId: 'alice' },
+    { producerId: 'p3', participantId: 'carol' },
+  ]);
+  assert.deepStrictEqual(d.toStart.map(x => x.producerId), ['p3']);
+  assert.deepStrictEqual(d.toStop, ['p2']);
+
+  // Everyone left.
+  d = _diffChildren(['p1'], []);
+  assert.deepStrictEqual(d.toStart, []);
+  assert.deepStrictEqual(d.toStop, ['p1']);
+}
+
+// perParticipant:true → one child pipeline per non-screen audio producer,
+// each POSTing with X-Participant-Id / X-Producer-Id headers.
+async function testPerParticipantTapCreatesChildPerProducer() {
+  const http = require('http');
+  const received = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      received.push({ headers: req.headers, body: Buffer.concat(chunks) });
+      res.writeHead(200); res.end();
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}/pcm`;
+
+  try {
+    delete require.cache[require.resolve('../src/taps/TapManager')];
+    const TapManager = withMocks({ spawn: mockSpawn }, () => require('../src/taps/TapManager'));
+
+    const router = new MockRouter();
+    const transportManager = mockTransportManager();
+    const roomManager = mockRoomManager({
+      'arn:pp': { participants: new Map([
+        ['alice', { producers: new Map([['prod_audio_alice', { id: 'prod_audio_alice', kind: 'audio' }]]) }],
+        ['bob', { producers: new Map([['prod_audio_bob', { id: 'prod_audio_bob', kind: 'audio' }]]) }],
+        ['alice:screen', { producers: new Map([['prod_audio_scr', { id: 'prod_audio_scr', kind: 'audio' }]]) }],
+      ]) }
+    });
+    const mgr = new TapManager({
+      router, transportManager, channelStore: mockChannelStore(),
+      roomManager, meshPipeManager: mockMeshPipeManager([]), redisMesh: mockRedisMesh(),
+    });
+
+    const chunkMs = 100;
+    const tap = await mgr.createTap({
+      arn: 'arn:pp', kinds: ['audio'],
+      destination: { type: 'webhook-pcm', url, chunkMs, perParticipant: true }
+    });
+
+    const session = mgr.taps.get(tap.tapId);
+    assert.ok(session.perParticipant, 'session flagged perParticipant');
+    assert.strictEqual(session.children.size, 2, 'one child per non-screen audio producer');
+    assert.ok(session.children.has('prod_audio_alice'));
+    assert.ok(session.children.has('prod_audio_bob'));
+    assert.ok(!session.children.has('prod_audio_scr'), ':screen producer must not get a child');
+
+    // Each child owns its own transport + ffmpeg + SDP file.
+    for (const child of session.children.values()) {
+      assert.strictEqual(child.transports.length, 1);
+      assert.ok(child.ffmpegProc && !child.ffmpegProc.killed);
+      assert.ok(fs.existsSync(child.sdpPath), 'child SDP file exists');
+      assert.ok(transportManager.transports.has(child.transports[0].id));
+    }
+
+    // Emit one chunk of PCM from alice's ffmpeg → sink receives it with the
+    // per-participant headers.
+    const bytesPerChunk = Math.round(16000 * (chunkMs / 1000)) * 2;
+    session.children.get('prod_audio_alice').ffmpegProc.stdout.emit('data', Buffer.alloc(bytesPerChunk, 0x11));
+    session.children.get('prod_audio_bob').ffmpegProc.stdout.emit('data', Buffer.alloc(bytesPerChunk, 0x22));
+
+    const deadline = Date.now() + 2000;
+    while (received.length < 2 && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.strictEqual(received.length, 2, `expected 2 POSTs; got ${received.length}`);
+    const byParticipant = Object.fromEntries(received.map(r => [r.headers['x-participant-id'], r]));
+    assert.ok(byParticipant['alice'], 'alice POST arrived');
+    assert.ok(byParticipant['bob'], 'bob POST arrived');
+    assert.strictEqual(byParticipant['alice'].headers['x-producer-id'], 'prod_audio_alice');
+    assert.strictEqual(byParticipant['bob'].headers['x-producer-id'], 'prod_audio_bob');
+    for (const r of received) {
+      assert.strictEqual(r.headers['x-tap-id'], tap.tapId);
+      assert.strictEqual(r.headers['x-channel-arn'], 'arn:pp');
+      assert.strictEqual(r.headers['x-sample-rate'], '16000');
+      assert.strictEqual(r.headers['x-encoding'], 'pcm_s16le');
+      assert.strictEqual(r.body.length, bytesPerChunk);
+    }
+
+    await mgr.deleteTap(tap.tapId);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+// Churn convergence via the existing poller entrypoint (restoreFromRedis):
+// new producer → child started; producer gone → child stopped; re-arm idempotent.
+async function testPerParticipantChurnConverges() {
+  delete require.cache[require.resolve('../src/taps/TapManager')];
+  const TapManager = withMocks({ spawn: mockSpawn }, () => require('../src/taps/TapManager'));
+
+  const router = new MockRouter();
+  const transportManager = mockTransportManager();
+  const participants = new Map([
+    ['alice', { producers: new Map([['prod_audio_alice', { id: 'prod_audio_alice', kind: 'audio' }]]) }],
+  ]);
+  const roomManager = mockRoomManager({ 'arn:churn-pp': { participants } });
+  const mgr = new TapManager({
+    router, transportManager, channelStore: mockChannelStore(),
+    roomManager, meshPipeManager: mockMeshPipeManager([]), redisMesh: mockRedisMesh(),
+  });
+
+  const tap = await mgr.createTap({
+    arn: 'arn:churn-pp', kinds: ['audio'],
+    destination: { type: 'webhook-pcm', url: 'http://sink.example/pcm', perParticipant: true }
+  });
+  const session = mgr.taps.get(tap.tapId);
+  assert.strictEqual(session.children.size, 1);
+  const aliceChild = session.children.get('prod_audio_alice');
+
+  // Idempotent: converge with no churn leaves the child untouched.
+  await mgr.restoreFromRedis();
+  assert.strictEqual(session.children.size, 1);
+  assert.strictEqual(session.children.get('prod_audio_alice'), aliceChild, 'live child not restarted');
+
+  // Bob joins → next poll tick starts his child.
+  participants.set('bob', { producers: new Map([['prod_audio_bob', { id: 'prod_audio_bob', kind: 'audio' }]]) });
+  await mgr.restoreFromRedis();
+  assert.strictEqual(session.children.size, 2, 'new producer converged in');
+  assert.ok(session.children.has('prod_audio_bob'));
+  assert.strictEqual(session.children.get('prod_audio_alice'), aliceChild, 'existing child untouched by re-arm');
+
+  // Alice leaves → her child is torn down (ffmpeg killed, transport freed, SDP gone).
+  participants.delete('alice');
+  await mgr.restoreFromRedis();
+  assert.strictEqual(session.children.size, 1, 'departed producer converged out');
+  assert.ok(!session.children.has('prod_audio_alice'));
+  assert.ok(aliceChild.ffmpegProc.killed, 'dead child ffmpeg killed');
+  assert.ok(aliceChild.consumers[0].closed, 'dead child consumer closed');
+  assert.ok(!transportManager.transports.has(aliceChild.transports[0].id), 'dead child transport unregistered');
+  assert.ok(!fs.existsSync(aliceChild.sdpPath), 'dead child SDP file removed');
+
+  // A child whose ffmpeg died while its producer is still live gets restarted.
+  const bobChild = session.children.get('prod_audio_bob');
+  bobChild.ffmpegProc.kill('SIGKILL');
+  await mgr.restoreFromRedis();
+  const bobChild2 = session.children.get('prod_audio_bob');
+  assert.ok(bobChild2, 'bob child re-armed after ffmpeg death');
+  assert.notStrictEqual(bobChild2, bobChild, 'fresh pipeline object');
+  assert.ok(!bobChild2.ffmpegProc.killed, 'fresh ffmpeg running');
+
+  await mgr.deleteTap(tap.tapId);
+}
+
+// DELETE tears down every child; Redis record round-trips perParticipant and
+// restore re-derives children from live producers (no per-child persistence).
+async function testPerParticipantDeleteAndRestore() {
+  delete require.cache[require.resolve('../src/taps/TapManager')];
+  const TapManager = withMocks({ spawn: mockSpawn }, () => require('../src/taps/TapManager'));
+
+  const router = new MockRouter();
+  const transportManager = mockTransportManager();
+  const participants = new Map([
+    ['alice', { producers: new Map([['prod_audio_alice', { id: 'prod_audio_alice', kind: 'audio' }]]) }],
+    ['bob', { producers: new Map([['prod_audio_bob', { id: 'prod_audio_bob', kind: 'audio' }]]) }],
+  ]);
+  const roomManager = mockRoomManager({ 'arn:pp-persist': { participants } });
+  const redisMesh = mockRedisMesh();
+  const mgr = new TapManager({
+    router, transportManager, channelStore: mockChannelStore(),
+    roomManager, meshPipeManager: mockMeshPipeManager([]), redisMesh,
+  });
+
+  const tap = await mgr.createTap({
+    arn: 'arn:pp-persist', kinds: ['audio'],
+    destination: { type: 'webhook-pcm', url: 'http://sink.example/pcm', chunkMs: 200, perParticipant: true }
+  });
+
+  // Redis round-trip: persisted destination keeps the perParticipant flag,
+  // and NO per-child state is persisted.
+  const data = await redisMesh.client.hGetAll(`tap:${tap.tapId}`);
+  const dest = JSON.parse(data.destination);
+  assert.strictEqual(dest.perParticipant, true, 'perParticipant flag persisted');
+  assert.strictEqual(dest.type, 'webhook-pcm');
+  assert.ok(!('children' in dest), 'no per-child state in Redis');
+  assert.ok(!data.children, 'no children field on the HASH');
+
+  // DELETE tears down every child.
+  const session = mgr.taps.get(tap.tapId);
+  const children = [...session.children.values()];
+  assert.strictEqual(children.length, 2);
+  await mgr.deleteTap(tap.tapId);
+  for (const child of children) {
+    assert.ok(child.ffmpegProc.killed, 'child ffmpeg killed on tap DELETE');
+    assert.ok(child.consumers[0].closed, 'child consumer closed on tap DELETE');
+    assert.ok(!transportManager.transports.has(child.transports[0].id), 'child transport unregistered');
+    assert.ok(!fs.existsSync(child.sdpPath), 'child SDP removed');
+  }
+  assert.strictEqual(transportManager.transports.size, 0, 'no transports leaked');
+
+  // Boot-restore: re-persist a record (simulating a pod that died before
+  // DELETE), then a fresh manager re-derives children from live producers.
+  await mgr._persist({
+    tapId: 'tap_restore_pp', arn: 'arn:pp-persist', kinds: ['audio'],
+    destination: { type: 'webhook-pcm', url: 'http://sink.example/pcm', chunkMs: 200, perParticipant: true },
+    transcode: null, createdAt: new Date().toISOString(),
+  });
+  const mgr2 = new TapManager({
+    router, transportManager, channelStore: mockChannelStore(),
+    roomManager, meshPipeManager: mockMeshPipeManager([]), redisMesh,
+  });
+  const restored = await mgr2.restoreFromRedis();
+  assert.strictEqual(restored, 1, 'perParticipant tap restored from Redis');
+  const restoredSession = [...mgr2.taps.values()][0];
+  assert.ok(restoredSession.destination.perParticipant, 'restored destination keeps flag');
+  assert.strictEqual(restoredSession.children.size, 2, 'children re-derived from live producers');
+  await mgr2.stopAll();
+}
+
+// NO_PRODUCERS when the channel has only screen-audio (or nothing).
+async function testPerParticipantNoProducers() {
+  delete require.cache[require.resolve('../src/taps/TapManager')];
+  const TapManager = withMocks({ spawn: mockSpawn }, () => require('../src/taps/TapManager'));
+
+  const roomManager = mockRoomManager({
+    'arn:pp-empty': { participants: new Map([
+      ['alice:screen', { producers: new Map([['prod_audio_scr', { id: 'prod_audio_scr', kind: 'audio' }]]) }],
+    ]) }
+  });
+  const mgr = new TapManager({
+    router: new MockRouter(), transportManager: mockTransportManager(),
+    channelStore: mockChannelStore(), roomManager,
+    meshPipeManager: mockMeshPipeManager([]), redisMesh: mockRedisMesh(),
+  });
+
+  let code = null;
+  try {
+    await mgr.createTap({
+      arn: 'arn:pp-empty', kinds: ['audio'],
+      destination: { type: 'webhook-pcm', url: 'http://sink.example/pcm', perParticipant: true }
+    });
+  } catch (err) { code = err.code; }
+  assert.strictEqual(code, 'NO_PRODUCERS', 'screen-only audio → NO_PRODUCERS');
+}
+
+// Mesh-piped audio producers from remote pods participate in the desired set.
+async function testPerParticipantIncludesMeshPipedProducers() {
+  delete require.cache[require.resolve('../src/taps/TapManager')];
+  const TapManager = withMocks({ spawn: mockSpawn }, () => require('../src/taps/TapManager'));
+
+  const roomManager = mockRoomManager({
+    'arn:pp-mesh': { participants: new Map([
+      ['alice', { producers: new Map([['prod_audio_alice', { id: 'prod_audio_alice', kind: 'audio' }]]) }],
+    ]) }
+  });
+  const meshPipeManager = mockMeshPipeManager([
+    ['piped_audio_bob', { roomId: 'arn:pp-mesh', kind: 'audio', participantId: 'bob' }],
+    ['piped_audio_scr', { roomId: 'arn:pp-mesh', kind: 'audio', participantId: 'carol:screen' }],
+    ['piped_video_bob', { roomId: 'arn:pp-mesh', kind: 'video', participantId: 'bob' }],
+    ['piped_other_room', { roomId: 'arn:other', kind: 'audio', participantId: 'dave' }],
+  ]);
+  const mgr = new TapManager({
+    router: new MockRouter(), transportManager: mockTransportManager(),
+    channelStore: mockChannelStore(), roomManager, meshPipeManager,
+    redisMesh: mockRedisMesh(),
+  });
+
+  const tap = await mgr.createTap({
+    arn: 'arn:pp-mesh', kinds: ['audio'],
+    destination: { type: 'webhook-pcm', url: 'http://sink.example/pcm', perParticipant: true }
+  });
+  const session = mgr.taps.get(tap.tapId);
+  assert.strictEqual(session.children.size, 2, 'local alice + piped bob');
+  assert.ok(session.children.has('prod_audio_alice'));
+  assert.ok(session.children.has('piped_audio_bob'));
+  assert.strictEqual(session.children.get('piped_audio_bob').participantId, 'bob');
+  await mgr.deleteTap(tap.tapId);
+}
+
 async function main() {
   console.log('\n=== TapManager tests (hub#490, self-driven) ===');
   const results = [];
@@ -1081,6 +1424,15 @@ async function main() {
   results.push(await runTest('_listBucket() returns [] when all buckets empty', testListBucketEmptyBuckets));
   results.push(await runTest('_listBucket() falls back to legacy on SUNION error', testListBucketFallbackOnSUnionError));
   results.push(await runTest('listAllFromRedis() ARN filter on bucket path', testListAllFromRedisArnFilterBucketPath));
+
+  // Per-participant webhook-pcm taps
+  results.push(await runTest('_desiredAudioProducers excludes :screen + non-audio', testDesiredAudioProducersHelper));
+  results.push(await runTest('_diffChildren start/stop/no-op diffing', testDiffChildrenHelper));
+  results.push(await runTest('perParticipant tap: one child per producer + headers', testPerParticipantTapCreatesChildPerProducer));
+  results.push(await runTest('perParticipant tap: churn poller converges children', testPerParticipantChurnConverges));
+  results.push(await runTest('perParticipant tap: DELETE + Redis round-trip/restore', testPerParticipantDeleteAndRestore));
+  results.push(await runTest('perParticipant tap: NO_PRODUCERS when screen-only', testPerParticipantNoProducers));
+  results.push(await runTest('perParticipant tap: mesh-piped producers included', testPerParticipantIncludesMeshPipedProducers));
 
   const passed = results.filter(Boolean).length;
   const total = results.length;
