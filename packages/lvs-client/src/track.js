@@ -163,14 +163,23 @@ export class LvsTrack extends TypedEmitter {
    * Swap the wrapped MediaStreamTrack in place. Used by
    * LvsClient.replaceCameraTrack() when a getUserMedia track ends (camera
    * unplugged, OS revoked permission) and the consumer reacquires a fresh
-   * track without a full re-publish. Stops the old MST so the camera/mic
-   * is released to the OS, then rebinds W3C 'mute'/'unmute'/'ended'
-   * listeners onto the new MST and reseeds `_muted` from its live state.
+   * track without a full re-publish. By default stops the old MST so the
+   * camera/mic is released to the OS, then rebinds W3C
+   * 'mute'/'unmute'/'ended' listeners onto the new MST and reseeds
+   * `_muted` from its live state.
+   *
+   * @param {MediaStreamTrack} next
+   * @param {boolean} [stopOld=true] Pass false when the caller still owns
+   *   the outgoing track — e.g. a media-effects pipeline swapping the
+   *   published track canvas ↔ raw. Stopping the raw camera track there
+   *   would end the source the caller intends to swap back in later
+   *   (found the hard way: revert-to-raw published an ended track and
+   *   remote peers went black).
    */
-  _swapMediaStreamTrack(next) {
+  _swapMediaStreamTrack(next, stopOld = true) {
     this._detachW3CListeners();
     const old = this.mediaStreamTrack;
-    if (old && typeof old.stop === 'function' && old !== next) {
+    if (stopOld && old && typeof old.stop === 'function' && old !== next) {
       try { old.stop(); } catch (_e) { /* */ }
     }
     this.mediaStreamTrack = next;

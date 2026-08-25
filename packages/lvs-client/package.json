@@ -1,6 +1,6 @@
 {
   "name": "@connorhoehn/lvs-client",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "First-class LVS-native client SDK. Direct WHIP/WHEP signaling against a self-hosted live-video-streaming cluster, no AWS-IVS emulation.",
   "type": "module",
   "main": "./src/index.js",

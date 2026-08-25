@@ -333,11 +333,16 @@ export class LvsClient extends TypedEmitter {
    *
    * @param {'audio'|'video'} kind
    * @param {MediaStreamTrack} nextTrack
+   * @param {{ stopPrevious?: boolean }} [opts] stopPrevious defaults to
+   *   true (re-acquire semantics: the old track is dead, release it).
+   *   Pass false when the previous track must stay live — media-effects
+   *   pipelines swap canvas ↔ raw on the same sender and swap the raw
+   *   track back in later.
    * @returns {boolean} true if a publisher + matching local track existed
    *   and were swapped; false otherwise (caller should fall back to a
    *   full re-publish).
    */
-  replaceCameraTrack(kind, nextTrack) {
+  replaceCameraTrack(kind, nextTrack, opts = {}) {
     if (!this._cameraPublisher) return false;
     const local = this._publishedTracks.find(
       (t) => t.kind === kind && t.sourceParticipantId == null,
@@ -345,7 +350,7 @@ export class LvsClient extends TypedEmitter {
     if (!local) return false;
     const swapped = this._cameraPublisher.replaceTrack(kind, nextTrack);
     if (!swapped) return false;
-    local._swapMediaStreamTrack(nextTrack);
+    local._swapMediaStreamTrack(nextTrack, opts.stopPrevious !== false);
     return true;
   }
 

@@ -1157,8 +1157,16 @@ export function useLVSHangout(opts) {
     const client = clientRef.current;
     if (!client || !track || !isJoined || leftRef.current) return false;
     let swapped = false;
-    try { swapped = Boolean(client.replaceCameraTrack?.('video', track)); }
-    catch { swapped = false; }
+    // stopPrevious:false — effect pipelines swap canvas ↔ raw on the same
+    // sender; the default stop-old-track semantics would END the raw
+    // camera track on the canvas swap-in and the later revert would
+    // publish a dead track (remote goes black). Lifecycle of a distinct
+    // transformed track is handled below instead.
+    try {
+      swapped = Boolean(
+        client.replaceCameraTrack?.('video', track, { stopPrevious: false }),
+      );
+    } catch { swapped = false; }
     if (!swapped) {
       // Fallback: full re-publish with the caller's track (no gUM).
       try {

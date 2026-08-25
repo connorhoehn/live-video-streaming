@@ -318,12 +318,15 @@ export class LvsClient {
    * Swap the live MediaStreamTrack of a camera/mic kind without a full
    * WHIP renegotiation. Returns true when both a camera publisher and a
    * local track of that kind existed; false when the caller should fall
-   * back to a full re-publish. Releases the prior MediaStreamTrack so
-   * the camera/mic is returned to the OS.
+   * back to a full re-publish. By default releases the prior
+   * MediaStreamTrack so the camera/mic is returned to the OS; pass
+   * `stopPrevious: false` when the previous track must stay live (media
+   * effects swapping canvas ↔ raw on one sender).
    */
   replaceCameraTrack(
     kind: 'audio' | 'video',
     nextTrack: MediaStreamTrack,
+    opts?: { stopPrevious?: boolean },
   ): boolean;
 
   on<E extends keyof LvsClientEvents>(event: E, handler: LvsClientEvents[E]): this;
