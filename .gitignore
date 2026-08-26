@@ -282,3 +282,6 @@ distributed-core/
 .ui-components/
 .claude/worktrees/
 public/ui/
+
+# LLVM coverage artifacts emitted by instrumented test runs
+*.profraw
