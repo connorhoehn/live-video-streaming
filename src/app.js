@@ -766,6 +766,27 @@ class Application {
         log.warn({ err: err && err.message }, 'compose-tmp sweep failed at boot (ignoring)');
       }
 
+      // Compose reaper. Compose is fire-and-forget after _persistRecord so
+      // finalize never blocks on ffmpeg — but that means a restart between
+      // the persist and the ffmpeg exit strands the recording at
+      // composeStatus='queued' with no composed.mp4 and no error anywhere.
+      // Playback then 404s forever (the FE's playback URL resolves to
+      // composed.mp4). This re-drives those on boot and on an interval, a
+      // few at a time so a deep backlog doesn't pin every core at startup.
+      //
+      // LVS_COMPOSE_REAPER=off disables it; interval/batch are tunable.
+      if ((process.env.LVS_COMPOSE_REAPER || 'on') !== 'off') {
+        try {
+          this.dependencies.recordingManager.startComposeReaper({
+            intervalMs: parseInt(process.env.LVS_COMPOSE_REAPER_INTERVAL_MS, 10) || 300000,
+            limit: parseInt(process.env.LVS_COMPOSE_REAPER_BATCH, 10) || 5,
+          });
+          log.info('compose reaper started');
+        } catch (err) {
+          log.warn({ err: err && err.message }, 'compose reaper failed to start (ignoring)');
+        }
+      }
+
       // Drain function: rebuild the storage backend from the per-recording
       // channel config and re-issue the putFile. Recording config may have
       // mutated since the original attempt; we accept that — the s3Key is

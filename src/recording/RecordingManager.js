@@ -238,6 +238,19 @@ function arnSafe(arn) {
   return arn.replace(/[^a-zA-Z0-9._-]/g, '_');
 }
 
+// Best-effort inverse of arnSafe() for records written before `arn` was
+// stamped onto the record (see _finalizeRecording). arnSafe is lossy, so
+// this only reverses the ONE shape LVS actually mints —
+//   arn:local:ivs:channel/<uuid>  ->  arn_local_ivs_channel_<uuid>
+// (channelStore.js:143). Anything else is returned unchanged, which is
+// harmless: the caller falls back to the on-disk record.json update path,
+// and only the Redis-list mirror is missed.
+function _arnFromSafeDir(dir) {
+  const m = /^arn_([a-z0-9-]+)_([a-z0-9-]+)_([a-z0-9-]+)_(.+)$/i.exec(dir || '');
+  if (!m) return dir;
+  return `arn:${m[1]}:${m[2]}:${m[3]}/${m[4]}`;
+}
+
 class RecordingManager {
   constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, coordination, uploadRetry, recordingRepair, transcriptionEnqueuer, sessionRegistry, streamEventsHub, outputDir = '/tmp/recordings' }) {
     this.router = router;
@@ -287,6 +300,10 @@ class RecordingManager {
     this.activeRecordings = new Map();
     this.pending = new Map();
     this._tickTimer = null;
+    // Compose reaper (startComposeReaper) — re-drives recordings whose
+    // background compose never completed. Null until started.
+    this._composeReaperTimer = null;
+    this._composeReaperRunning = false;
     // K14: arn -> true. Set by `requestChannel(arn)` (called from WHIP
     // handler after producer-create). Tick loop retries startRecording
     // every interval until success — covers the DTLS-handshake race that
@@ -1210,6 +1227,12 @@ class RecordingManager {
     const destination = (s.config && s.config.destination) || 'local';
     const record = {
       recordingId: s.recordingId,
+      // Self-describing: arnSafe() is lossy (every non-[A-Za-z0-9._-] char
+      // becomes '_'), so a record found by walking the outputDir could not
+      // recover its own channel ARN. Any offline repair pass (the compose
+      // reaper, the backfill script) needs it to update the Redis list and
+      // to emit events against the right channel.
+      arn,
       startedAt: s.startedAt.toISOString(),
       endedAt: endedAt.toISOString(),
       durationMs,
@@ -1333,7 +1356,15 @@ class RecordingManager {
     const eligibleLegOutputs = Array.isArray(s.perPeerOutputs)
       ? s.perPeerOutputs.filter((p) => fs.existsSync(p))
       : [];
-    const willComposeInBackground = composeEnabled && eligibleLegOutputs.length >= 2;
+    //
+    // >= 1, not >= 2. A one-participant call used to skip compose
+    // entirely, which left the recording with no composed.mp4 AND no
+    // segments[] entry — the leg mp4 sat on disk with nothing pointing at
+    // it, so playback 404'd. Composing a single leg onto a 1x1 canvas
+    // (layoutFor(1)) keeps the output shape uniform: every recording that
+    // captured media ends up with a composed.mp4 at the same path, which
+    // is what platform-api's URL template assumes.
+    const willComposeInBackground = composeEnabled && eligibleLegOutputs.length >= 1;
     if (willComposeInBackground) {
       composeRan = true;
       record.composeStatus = 'queued';
@@ -1344,8 +1375,9 @@ class RecordingManager {
     if (composeRan) _emitStage('compose', stageComposeMs, composeStageOutcome);
 
     // R2 — populate tracks[] from per-peer outputs (with their uploaded
-    // segment URLs). When compose is off OR there's only one producer,
-    // tracks[] is empty and the FE treats segments[] as the recording.
+    // segment URLs). tracks[] is the raw-download / transcription view;
+    // composed.mp4 is the playback target. See the segments[] note below
+    // for why segments[] is NOT used as a playback fallback here.
     if (Array.isArray(s.perPeerUploads) && s.perPeerUploads.length > 0) {
       record.tracks = s.perPeerUploads.map((t) => ({
         participantId: t.participantId,
@@ -1425,6 +1457,27 @@ class RecordingManager {
         });
       }
       record.tracks = trackEntries;
+
+      // NOTE on segments[] — deliberately left EMPTY in multi-leg mode.
+      //
+      // The consumer (platform-api routes/recordings.ts, mirrored by
+      // src/api/recordings/composed-url.js:_playbackFilename) derives the
+      // playback filename as:
+      //     composedSegment.key -> segments[0].key -> literal 'composed.mp4'
+      // and platform-api never persists composedSegment to DDB, so in
+      // practice the chain is: segments[0].key -> 'composed.mp4'.
+      //
+      // Populating segments[] with the per-leg mp4s would therefore make
+      // segments[0] WIN over the composed grid, and every multi-participant
+      // recording would silently play back as participant #1 only. The
+      // literal 'composed.mp4' fallback is the one that yields the grid,
+      // so segments[] must stay empty and composed.mp4 must always exist.
+      // That invariant is what the >=1 compose gate above and the
+      // compose reaper (startComposeReaper) exist to guarantee.
+      //
+      // (A previous comment here claimed "the FE treats segments[] as the
+      // recording" when tracks[] is empty. That fallback never existed —
+      // it is what orphaned every solo recording.)
 
       // v3 timeline block — drives dynamic-grid compose. stateEvents +
       // audioActivity are reserved-empty for v4 (mute icons, active-speaker).
@@ -1542,7 +1595,7 @@ class RecordingManager {
     // flipping composeStatus to 'ok' / 'failed' + writing composedSegment.
     // Fire-and-forget — finalize returns immediately so the FE can show
     // the new recording without waiting on ffmpeg.
-    if (willComposeInBackground && Array.isArray(record.tracks) && record.tracks.length >= 2) {
+    if (willComposeInBackground && Array.isArray(record.tracks) && record.tracks.length >= 1) {
       // Emit recording.compose.queued so the FE can render a
       // "Composing…" badge immediately, before the ffmpeg job actually
       // starts. The event is also the first signal the recordings list
@@ -3278,12 +3331,15 @@ class RecordingManager {
    * rewrite). composeStatus is one of 'ok' | 'failed' | 'skipped' |
    * 'degraded'. Returns true on successful Redis update.
    */
-  async updateComposedSegment(arn, recordingId, composedSegment, composeStatus, report) {
+  async updateComposedSegment(arn, recordingId, composedSegment, composeStatus, report, segDirHint = null) {
     if (!recordingId) return false;
     const valid = composeStatus === 'ok' || composeStatus === 'failed'
       || composeStatus === 'skipped' || composeStatus === 'degraded';
     if (!valid) return false;
     let updated = false;
+    // Track whether the Redis pass already rewrote record.json, so the
+    // disk fallback below doesn't do it twice.
+    let diskWritten = false;
     const redis = this.channelStore && this.channelStore.redis;
     if (redis && redis.connected) {
       try {
@@ -3303,7 +3359,10 @@ class RecordingManager {
               log.warn({ arn, recordingId, err: err.message }, 'composedSegment LSET failed');
             }
             if (rec.path) {
-              try { fs.writeFileSync(path.join(rec.path, 'record.json'), JSON.stringify(rec)); } catch (_) {}
+              try {
+                fs.writeFileSync(path.join(rec.path, 'record.json'), JSON.stringify(rec));
+                diskWritten = true;
+              } catch (_) {}
             }
             break;
           }
@@ -3312,7 +3371,38 @@ class RecordingManager {
         log.error({ arn, recordingId, err: err.message }, 'updateComposedSegment read failed');
       }
     }
+
+    // Filesystem fallback. Redis is a cache here, not the source of truth —
+    // it is capped (LVS_RECORDING_LIST_MAX_ENTRIES) and wiped by any Redis
+    // restart, while record.json on disk is permanent and is what
+    // listRecordings() falls back to. Without this, a compose that finished
+    // after the Redis entry aged out silently left composeStatus stuck at
+    // 'queued' on disk forever — exactly the stranded-queued symptom.
+    if (!diskWritten) {
+      const dir = segDirHint || this.recordingDir(arn, recordingId);
+      const jsonPath = path.join(dir, 'record.json');
+      try {
+        const rec = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+        if (rec && rec.recordingId === recordingId) {
+          if (composedSegment) rec.composedSegment = composedSegment;
+          rec.composeStatus = composeStatus;
+          if (report) rec.composeReport = report;
+          rec.composeUpdatedAt = new Date().toISOString();
+          fs.writeFileSync(jsonPath, JSON.stringify(rec));
+          updated = true;
+        }
+      } catch (_) { /* no on-disk record — nothing more we can do */ }
+    }
     return updated;
+  }
+
+  /**
+   * Absolute path to a recording's segment directory on this node.
+   * `<outputDir>/<arnSafe>/<recordingId>` — the same layout
+   * _startFfmpeg writes and the segment-serving route reads.
+   */
+  recordingDir(arn, recordingId) {
+    return path.join(this.outputDir, arnSafe(arn), recordingId);
   }
 
   // Probe the freshly-built composed.mp4 for its real duration. Used to
@@ -3507,6 +3597,14 @@ class RecordingManager {
       windowCount: windows.length,
       maxCols: maxLayout.cols,
       maxRows: maxLayout.rows,
+      // Sum of the presence windows we actually asked ffmpeg to render.
+      // This — NOT recordingDurationMs — is what the output should match.
+      // computePresenceWindows deliberately DROPS dead air (the gap before
+      // the first joiner, after the last leaver, and any interval with
+      // nobody publishing), so a perfectly good compose of a call where
+      // someone left early is legitimately shorter than the recording.
+      // Grading against recordingDurationMs marked those 'degraded'.
+      plannedDurationMs: windows.reduce((acc, w) => acc + (w.endMs - w.startMs), 0),
     };
   }
 
@@ -3638,8 +3736,14 @@ class RecordingManager {
       metricsMod.incComposeInputs('skipped', skipped.length);
     }
 
-    // 3. Need at least 2 to compose unless `force` (which permits 1 → degenerate copy).
-    if (kept.length === 0 || (kept.length < 2 && !force)) {
+    // 3. Need at least ONE viable input. A single leg composes onto a 1x1
+    //    canvas (layoutFor(1)) — that is a legitimate, playable output, and
+    //    it is the only thing that makes a solo call playable at all. It is
+    //    also strictly better than failing a 3-leg recording whose other two
+    //    legs were unrecoverable: one tile beats a 404.
+    //    `force` no longer gates leg count (it still forces a re-compose over
+    //    an existing composed.mp4); only "nothing viable" is fatal.
+    if (kept.length === 0) {
       const err = new Error('not enough viable inputs to compose');
       err.code = 'NoViableInputs';
       err.kept = kept.length;
@@ -3673,6 +3777,9 @@ class RecordingManager {
     let cols;
     let rows;
     let cleanupFn = () => {};
+    // Duration the chosen pipeline is EXPECTED to produce. Set by the
+    // windowed branch to the sum of the rendered presence windows.
+    let plannedDurationMs = null;
 
     if (canUseWindowed) {
       const built = this._buildWindowedComposePlan({
@@ -3681,6 +3788,7 @@ class RecordingManager {
       argv = built.finalArgv;
       cols = built.maxCols;
       rows = built.maxRows;
+      plannedDurationMs = built.plannedDurationMs;
       log.info({ arn, recordingId, jobId, nKept: kept.length,
                  nWindows: built.windowCount, maxCols: cols, maxRows: rows,
                  repairedLegIds }, 'compose started (windowed)');
@@ -3734,8 +3842,13 @@ class RecordingManager {
 
     const stderrTail = [];
     let progressPct = 0;
+    // The bar the output is graded against (progress % + the degraded
+    // check). For the windowed pipeline this is the sum of the presence
+    // windows actually planned, NOT the recording's wall duration —
+    // dead air is deliberately dropped, so grading against the wall clock
+    // labelled every call where somebody left early as 'degraded'.
     const expectedMaxMs = canUseWindowed
-      ? recordingDurationMs
+      ? Math.max(1, plannedDurationMs != null ? plannedDurationMs : recordingDurationMs)
       : Math.max(...kept.map((k) => k.durationMs || 0), 1);
     const spawnImpl = spawnFn || spawn;
 
@@ -3848,6 +3961,9 @@ class RecordingManager {
     let outputBytes = 0;
     try { outputBytes = fs.statSync(composedFinal).size; } catch (_) {}
 
+    // 'degraded' means ffmpeg claimed success but the muxed output is
+    // materially shorter than what the plan called for — a truncated tail.
+    // It does NOT mean "shorter than the recording": see expectedMaxMs.
     let composeStatus = 'ok';
     if (outputProbedDurationMs != null && outputProbedDurationMs < (expectedMaxMs * 0.9)) {
       composeStatus = 'degraded';
@@ -3885,11 +4001,15 @@ class RecordingManager {
       wallMs,
       outputBytes,
       outputProbedDurationMs,
+      // What the pipeline planned to render (sum of presence windows for
+      // the windowed path). outputProbedDurationMs is graded against this.
+      expectedDurationMs: expectedMaxMs,
+      recordingDurationMs,
       repairedLegIds,
     };
 
     // 9. Persist + emit telemetry.
-    await this.updateComposedSegment(arn, recordingId, composedSegment, composeStatus, report);
+    await this.updateComposedSegment(arn, recordingId, composedSegment, composeStatus, report, segDir);
     if (metricsMod) {
       metricsMod.incComposeTotal(composeStatus);
       metricsMod.observeComposeDuration(kept.length, wallMs / 1000);
@@ -4007,6 +4127,197 @@ class RecordingManager {
       }
     });
     return { composeJobId: jobId, status: 'queued', dedup: false };
+  }
+
+  /**
+   * Scan the recordings outputDir for records whose compose never
+   * completed, and return them as re-drivable work items.
+   *
+   * Why this exists: compose is deliberately fire-and-forget after
+   * _persistRecord so finalize doesn't block on ffmpeg. Nothing re-drove
+   * the job, so `composeStatus: 'queued'` was terminal in practice — any
+   * process restart between the persist and the ffmpeg exit stranded the
+   * recording permanently with no composed.mp4 and no error anywhere.
+   *
+   * A record is stranded when it has leg media on disk, no composed.mp4,
+   * and a non-terminal or never-attempted compose status:
+   *   'queued'    — enqueued, then the process died (or Redis lost the job)
+   *   'running'   — same, one step later
+   *   'skipped'   — pre-fix solo recordings that were never eligible
+   *   undefined   — composePerPeer was off for that session
+   *
+   * `statuses` selects which of those to include. Returns descriptors
+   * only; the caller decides whether to actually compose (so this is
+   * usable for dry-run auditing too).
+   *
+   * Synthetic fixture rows (`smoke-*` recording ids / `arn:smoke:*`) have
+   * no media on disk by construction and are always excluded — including
+   * them produces a permanent stream of false failures.
+   */
+  findStrandedComposeJobs({ rootDir = null, statuses = ['queued', 'running'] } = {}) {
+    const root = rootDir || this.outputDir;
+    const wanted = new Set(statuses);
+    const out = [];
+    const counts = { scanned: 0, alreadyComposed: 0, noRecordJson: 0, noMedia: 0, fixture: 0, otherStatus: 0, stranded: 0 };
+    let chanDirs;
+    try { chanDirs = fs.readdirSync(root); } catch (_) { return { jobs: out, counts }; }
+    for (const channel of chanDirs) {
+      if (/^arn_?smoke/i.test(channel)) { counts.fixture += 1; continue; }
+      let recDirs;
+      try { recDirs = fs.readdirSync(path.join(root, channel)); } catch (_) { continue; }
+      for (const rec of recDirs) {
+        const segDir = path.join(root, channel, rec);
+        let entries;
+        try { entries = fs.readdirSync(segDir); } catch (_) { continue; }
+        counts.scanned += 1;
+        if (/^smoke-/i.test(rec)) { counts.fixture += 1; continue; }
+        if (entries.includes('composed.mp4')) { counts.alreadyComposed += 1; continue; }
+        let record;
+        try { record = JSON.parse(fs.readFileSync(path.join(segDir, 'record.json'), 'utf8')); }
+        catch (_) { counts.noRecordJson += 1; continue; }
+        const status = record.composeStatus || '(unset)';
+        if (!wanted.has(status)) { counts.otherStatus += 1; continue; }
+
+        // Prefer tracks[] (multi-leg mode), fall back to whatever leg
+        // mp4s are actually on disk — a record written before the leg
+        // upload finished can have an empty tracks[] with real media.
+        let candidates = (Array.isArray(record.tracks) ? record.tracks : [])
+          .filter((t) => t && t.file)
+          .map((t) => ({ legId: t.legId || null, file: t.file, participantId: t.participantId || null, integrity: t.integrity || null }))
+          // record.file paths embed the ORIGINAL outputDir, which moves
+          // when the repo/mount is renamed. Re-anchor onto segDir.
+          .map((c) => ({ ...c, file: path.join(segDir, path.basename(c.file)) }))
+          .filter((c) => { try { return fs.statSync(c.file).size > 0; } catch (_) { return false; } });
+        if (candidates.length === 0) {
+          candidates = entries
+            .filter((f) => /^peer_leg-\d{3}\.mp4$/.test(f))
+            .sort()
+            .map((f) => ({ legId: f.replace(/^peer_|\.mp4$/g, ''), file: path.join(segDir, f), participantId: null, integrity: null }))
+            .filter((c) => { try { return fs.statSync(c.file).size > 0; } catch (_) { return false; } });
+        }
+        if (candidates.length === 0) { counts.noMedia += 1; continue; }
+
+        counts.stranded += 1;
+        out.push({
+          arn: record.arn || null,
+          channelDir: channel,
+          recordingId: record.recordingId || rec,
+          segDir,
+          status,
+          candidates,
+          tracks: Array.isArray(record.tracks) && record.tracks.length > 0 ? record.tracks : null,
+          recordingDurationMs: (record.timeline && record.timeline.durationMs) || record.durationMs || null,
+          record,
+        });
+      }
+    }
+    return { jobs: out, counts };
+  }
+
+  /**
+   * Re-drive stranded compose jobs found by findStrandedComposeJobs.
+   * Runs them SEQUENTIALLY through runComposeJob (not enqueueComposeJob)
+   * so the sweep never contends with live recordings for the compose
+   * semaphore, and so it works with no Redis at all — the on-disk
+   * record.json fallback in updateComposedSegment carries the result.
+   *
+   * Idempotent: a job whose composed.mp4 now exists is skipped on the
+   * next pass, and a permanently unrecoverable one is stamped
+   * 'failed' so it stops being re-tried forever.
+   *
+   * @param {object}   opts
+   * @param {string}   [opts.rootDir]
+   * @param {string[]} [opts.statuses]
+   * @param {number}   [opts.limit]     max jobs per invocation (default 25)
+   * @param {boolean}  [opts.dryRun]
+   * @param {function} [opts.onProgress] called with each result
+   */
+  async resumeStrandedComposeJobs({
+    rootDir = null,
+    statuses = ['queued', 'running'],
+    limit = 25,
+    dryRun = false,
+    onProgress = null,
+  } = {}) {
+    const { jobs, counts } = this.findStrandedComposeJobs({ rootDir, statuses });
+    const summary = { ...counts, attempted: 0, recovered: 0, degraded: 0, failed: 0, dryRun };
+    const results = [];
+    for (const job of jobs.slice(0, limit)) {
+      if (dryRun) {
+        results.push({ ...job, record: undefined, outcome: 'would-compose' });
+        continue;
+      }
+      summary.attempted += 1;
+      const arn = job.arn || _arnFromSafeDir(job.channelDir);
+      let outcome;
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        const r = await this.runComposeJob({
+          arn,
+          recordingId: job.recordingId,
+          segDir: job.segDir,
+          candidates: job.candidates,
+          tracks: job.tracks,
+          recordingDurationMs: job.recordingDurationMs,
+          force: true,
+          minLegDurationMs: 500,
+          jobId: `resume-${crypto.randomBytes(4).toString('hex')}`,
+          backend: null,
+        });
+        outcome = r.composeStatus;
+        if (r.composeStatus === 'degraded') summary.degraded += 1;
+        else summary.recovered += 1;
+      } catch (err) {
+        summary.failed += 1;
+        outcome = `failed: ${err.message}`;
+        // Stamp terminal-failed so the next sweep doesn't retry a
+        // recording whose media is genuinely unrecoverable. Without this
+        // the sweep would burn ffmpeg on the same dead legs every boot.
+        // eslint-disable-next-line no-await-in-loop
+        await this.updateComposedSegment(arn, job.recordingId, null, 'failed',
+          { reason: err.code || 'ComposeFailed', message: err.message }, job.segDir).catch(() => {});
+      }
+      results.push({ arn, recordingId: job.recordingId, segDir: job.segDir, was: job.status, outcome });
+      if (onProgress) { try { onProgress(results[results.length - 1], summary); } catch (_) {} }
+    }
+    summary.remaining = Math.max(0, jobs.length - (dryRun ? 0 : summary.attempted));
+    return { summary, results };
+  }
+
+  /**
+   * Boot hook + periodic reaper for stranded compose jobs. Idempotent and
+   * self-throttling: one pass at a time, `limit` jobs per pass, so a
+   * 200-deep backlog drains over several ticks instead of pinning every
+   * core on ffmpeg at startup.
+   */
+  startComposeReaper({ intervalMs = 300000, limit = 5, statuses = ['queued', 'running', 'skipped'] } = {}) {
+    if (this._composeReaperTimer) return;
+    const pass = async () => {
+      if (this._composeReaperRunning) return;
+      this._composeReaperRunning = true;
+      try {
+        const { summary } = await this.resumeStrandedComposeJobs({ statuses, limit });
+        if (summary.attempted > 0) {
+          log.info({ ...summary }, 'compose reaper pass');
+        }
+      } catch (err) {
+        log.warn({ err: err && err.message }, 'compose reaper pass failed');
+      } finally {
+        this._composeReaperRunning = false;
+      }
+    };
+    this._composeReaperTimer = setInterval(() => { pass().catch(() => {}); }, intervalMs);
+    if (this._composeReaperTimer.unref) this._composeReaperTimer.unref();
+    // Kick one pass immediately — the boot-time backlog is the whole point.
+    setImmediate(() => { pass().catch(() => {}); });
+    return this._composeReaperTimer;
+  }
+
+  stopComposeReaper() {
+    if (this._composeReaperTimer) {
+      clearInterval(this._composeReaperTimer);
+      this._composeReaperTimer = null;
+    }
   }
 
   /**
@@ -4208,6 +4519,7 @@ class RecordingManager {
 
   async stopAll() {
     if (this._tickTimer) { clearInterval(this._tickTimer); this._tickTimer = null; }
+    this.stopComposeReaper();
     for (const arn of [...this.activeRecordings.keys()]) {
       await this.stopRecording(arn).catch(() => {});
     }

@@ -401,7 +401,9 @@ describe('runComposeJob — happy path + degraded + failed', () => {
     }
   });
 
-  it('throws NoViableInputs when kept.length < 2 (and !force)', async () => {
+  // A single viable leg is now composable (1x1 canvas) — that is what makes
+  // solo recordings playable. Only "nothing viable at all" is fatal.
+  it('throws NoViableInputs when kept.length === 0', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'compose-nvi-'));
     try {
       const mgr = makeManager({ tmpDir: tmp, redis: makeMockRedis() });
