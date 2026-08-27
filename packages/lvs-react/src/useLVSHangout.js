@@ -1062,15 +1062,46 @@ export function useLVSHangout(opts) {
     }
   }, [disableCamera, enableCamera, refreshParticipants, stopPublishedTransformedTrack, ctx]);
 
-  const startScreenShare = useCallback(async () => {
+  /**
+   * Publish a second video alongside the camera.
+   *
+   * With no argument this is the classic screen share: getDisplayMedia, with
+   * the browser's own source picker and its user-gesture requirement, exactly
+   * as before.
+   *
+   * Pass a track and that track is published in the screen slot instead. The
+   * motivating case is a page capturing its OWN canvas — a whiteboard, a
+   * chart, a game board — via `canvas.captureStream()`, which needs no
+   * permission prompt because nothing of the user's screen is being read. The
+   * caller already holds a legitimate track; forcing it through
+   * getDisplayMedia would prompt for something we do not want and do not need.
+   *
+   * Everything downstream is identical either way: the track publishes under
+   * the `<pid>:screen` sub-identity, so the SFU registers it as its own
+   * producer, WHEP fans it out as its own target, and the recorder spawns it
+   * as its own leg via the `:screen` fast path instead of holding it in the
+   * pair-debounce window.
+   *
+   * @param {MediaStreamTrack} [track] Caller-supplied video track. When
+   *   omitted, getDisplayMedia is used.
+   */
+  const startScreenShare = useCallback(async (track) => {
     const client = clientRef.current;
     if (!client) return;
-    const screen = await navigator.mediaDevices.getDisplayMedia({ video: true });
-    const videoTrack = screen.getVideoTracks()[0];
+
+    // A caller-supplied track is wrapped in a stream purely so the teardown
+    // path below is identical for both sources — `stopScreenShare` stops every
+    // track on `localScreenStreamRef`, and we want that to hold here too.
+    const supplied = track && typeof track === 'object' && 'kind' in track ? track : null;
+    const screen = supplied
+      ? new MediaStream([supplied])
+      : await navigator.mediaDevices.getDisplayMedia({ video: true });
+
+    const videoTrack = supplied ?? screen.getVideoTracks()[0];
     if (!videoTrack) return;
     localScreenStreamRef.current = screen;
     videoTrack.addEventListener?.('ended', () => {
-      // Browser-chrome "Stop sharing" — tear down.
+      // Browser-chrome "Stop sharing", or the caller stopping their own track.
       if (localScreenStreamRef.current === screen) {
         client.unpublishScreenShare().catch(() => undefined);
         localScreenStreamRef.current = null;

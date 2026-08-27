@@ -163,7 +163,16 @@ export interface UseLVSHangoutResult {
   enableCamera: () => Promise<void>;
   disableCamera: () => Promise<void>;
   setCameraEnabled: (on: boolean) => Promise<void>;
-  startScreenShare: () => Promise<void>;
+  /**
+   * Publish a second video alongside the camera.
+   *
+   * No argument → classic screen share via getDisplayMedia (picker + gesture).
+   * With a track → that track is published in the screen slot instead, for
+   * sources the page already legitimately holds, such as a
+   * `canvas.captureStream()` of its own whiteboard. Both paths publish under
+   * the `<pid>:screen` sub-identity and are indistinguishable downstream.
+   */
+  startScreenShare: (track?: MediaStreamTrack) => Promise<void>;
   stopScreenShare: () => void;
   leave: () => void;
   /**
