@@ -18,7 +18,9 @@ Run host-mode:  python -m src.server   (from services/live-captions/)
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import threading
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,6 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import config as config_mod
 from .accumulator import AccumulatorSet, Window
 from .captions import CaptionEmitter, RedisPublisher
+from .dictation import DictationRegistry, SerializedTranscriber
 from .queueing import DropOldestQueue
 
 log = logging.getLogger("live-captions")
@@ -34,6 +37,15 @@ DEFAULT_SAMPLE_RATE = 16000
 # Hard cap on a single POST body — a tap chunk is ~6.4 KB at 200 ms/16 kHz,
 # so 1 MB is already ~30 s of audio in one request. Reject anything bigger.
 MAX_BODY_BYTES = 1 << 20
+
+# A dictation id becomes an in-memory session key. Keep it to the same boring
+# charset platform-api already enforces on capture/utterance ids, so a caller
+# cannot smuggle anything interesting through it.
+DICTATION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def _valid_dictation_id(value: str) -> bool:
+    return bool(DICTATION_ID_PATTERN.match(value))
 
 
 @dataclass(frozen=True)
@@ -148,26 +160,34 @@ class CaptionService:
             )
 
 
-def build_server(cfg, transcriber, emitter: CaptionEmitter) -> tuple[ThreadingHTTPServer, CaptionService]:
+def build_server(
+    cfg, transcriber, emitter: CaptionEmitter, dictation: DictationRegistry | None = None
+) -> tuple[ThreadingHTTPServer, CaptionService]:
     """Build (but do not start) the HTTP server + service. Injectable
-    transcriber/emitter keep this testable without faster-whisper or redis."""
+    transcriber/emitter/dictation keep this testable without faster-whisper or
+    redis."""
     service = CaptionService(cfg, transcriber, emitter)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def do_POST(self):  # noqa: N802 — BaseHTTPRequestHandler API
-            if self.path.split("?", 1)[0] != "/pcm":
+            path = self.path.split("?", 1)[0]
+            if path == "/pcm":
+                self._do_pcm()
+            elif path.startswith("/dictate/"):
+                self._do_dictate(path)
+            else:
                 self._respond(404, b"not found")
+
+        # -- live captions (call path) --------------------------------------
+        def _do_pcm(self) -> None:
+            body = self._read_body()
+            if body is None:
                 return
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                length = 0
-            if length <= 0 or length > MAX_BODY_BYTES:
+            if not body:
                 self._respond(400, b"bad content-length")
                 return
-            body = self.rfile.read(length)
             req = parse_tap_headers(self.headers)
             if not req.channel_arn:
                 self._respond(400, b"missing X-Channel-Arn")
@@ -176,6 +196,66 @@ def build_server(cfg, transcriber, emitter: CaptionEmitter) -> tuple[ThreadingHT
             # worker thread, never on this socket.
             service.ingest(req, body)
             self._respond(200, b"ok")
+
+        # -- push-to-talk dictation -----------------------------------------
+        def _do_dictate(self, path: str) -> None:
+            """`/dictate/pcm` | `/dictate/end` | `/dictate/cancel`.
+
+            Unlike /pcm these are keyed by X-Dictation-Id and never windowed:
+            the human's key release is the utterance boundary, so /end returns
+            the whole transcript in the HTTP response.
+            """
+            if dictation is None:
+                self._respond(503, b"dictation not enabled")
+                return
+            did = (self.headers.get("X-Dictation-Id") or "").strip()
+            if not _valid_dictation_id(did):
+                self._respond(400, b"missing or malformed X-Dictation-Id")
+                return
+            action = path[len("/dictate/") :]
+
+            if action == "cancel":
+                dictation.cancel(did)
+                self._respond_json(200, {"id": did, "cancelled": True})
+                return
+
+            body = self._read_body()
+            if body is None:
+                return
+
+            req = parse_tap_headers(self.headers)
+            if action == "pcm":
+                if not body:
+                    self._respond(400, b"empty chunk")
+                    return
+                # Append only. No ASR on this socket — the hold streams here at
+                # 5 POSTs/s and must never block on inference.
+                dictation.append(did, req.sample_rate, body)
+                self._respond_json(202, {"id": did, "accepted": len(body)})
+                return
+
+            if action == "end":
+                # SYNCHRONOUS inference. The response body IS the transport for
+                # the transcript — see dictation.py for why this does not go
+                # back through Redis and the caption fan-out.
+                payload = dictation.end(did, body)
+                self._respond_json(200, payload)
+                return
+
+            self._respond(404, b"not found")
+
+        # -- plumbing --------------------------------------------------------
+        def _read_body(self) -> bytes | None:
+            """Read the request body, or None when it was rejected (response
+            already sent). An empty body is b'' and is the caller's problem."""
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_BODY_BYTES:
+                self._respond(400, b"bad content-length")
+                return None
+            return self.rfile.read(length) if length else b""
 
         def do_GET(self):  # noqa: N802
             if self.path == "/healthz":
@@ -186,6 +266,14 @@ def build_server(cfg, transcriber, emitter: CaptionEmitter) -> tuple[ThreadingHT
         def _respond(self, code: int, body: bytes) -> None:
             self.send_response(code)
             self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _respond_json(self, code: int, payload: dict) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -220,11 +308,19 @@ def main() -> None:
     transcriber.load()  # resident: loaded ONCE at boot
     log.info("ASR model loaded")
 
+    # Both paths share ONE model through a lock. The caption worker used to be
+    # the only caller and honoured LiveTranscriber's single-thread contract by
+    # convention; dictation adds an HTTP-thread caller, so the contract needs a
+    # real lock. See dictation.SerializedTranscriber.
+    shared = SerializedTranscriber(transcriber)
+    dictation = DictationRegistry(shared)
+
     emitter = CaptionEmitter(RedisPublisher(cfg.redis_url))
-    server, service = build_server(cfg, transcriber, emitter)
+    server, service = build_server(cfg, shared, emitter, dictation)
     service.start_worker()
     log.info(
-        "live-captions listening on :%d (window=%.1fs silence_rms=%d redis=%s)",
+        "live-captions listening on :%d (window=%.1fs silence_rms=%d redis=%s) "
+        "+ /dictate/{pcm,end,cancel}",
         cfg.port,
         cfg.window_seconds,
         cfg.silence_rms,
