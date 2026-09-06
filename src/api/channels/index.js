@@ -654,7 +654,13 @@ function makeWhipHandler(deps) {
       if (deps.recordingManager) {
         deps.recordingManager.requestChannel(arn);
         deps.recordingManager.startRecording(arn)
-          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') req.log.error({ err: err.message }, 'WHIP recording start failed'); });
+          .catch(err => {
+            // Expected, self-resolving: DTLS still handshaking, or a
+            // conversation channel waiting for its second participant. The
+            // K14 tick re-drives both.
+            const expected = err && (err.code === 'NO_PRODUCERS' || err.code === 'AWAITING_PARTICIPANTS');
+            if (!expected) req.log.error({ err: err.message }, 'WHIP recording start failed');
+          });
       }
       // hub#1236 — refresh per-arn fan-out gauge now that the producer
       // count has grown. WHEP-side refresh (after consumer-create) lands
@@ -1860,7 +1866,10 @@ module.exports = (deps) => {
       // stream may be live on a different pod, which will pick up the config via Redis).
       if (enabled && recordingManager) {
         recordingManager.startRecording(arn)
-          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') log.error({ err: err.message }, 'recording config-triggered start failed'); });
+          .catch(err => {
+            const expected = err && (err.code === 'NO_PRODUCERS' || err.code === 'AWAITING_PARTICIPANTS');
+            if (!expected) log.error({ err: err.message }, 'recording config-triggered start failed');
+          });
       } else if (!enabled && recordingManager) {
         recordingManager.stopRecording(arn).catch(() => {});
       }

@@ -372,6 +372,43 @@ async function testDisconnectedRedis() {
   assert.strictEqual(resolved, null, 'resolveByKey should return null when disconnected');
 }
 
+/**
+ * decodeRecordingConfig copies only ALLOWED_RECORDING_KEYS, so a config field
+ * that is not listed is dropped on write WITHOUT ERROR. That is how a policy
+ * can look wired end to end — set by the caller, unit-tested in the consumer —
+ * and still never arrive.
+ *
+ * `startWhenParticipants` is what makes a 1:1 call wait for the callee instead
+ * of recording the ringing, so losing it silently is the whole bug coming back.
+ */
+async function testStartWhenParticipantsPersists() {
+  const ChannelStore = require('../src/services/channelStore');
+  const store = new ChannelStore({
+    redisMesh: mockRedisMesh(),
+    ingestEndpoint: 'http://ingest.example:1935',
+    playbackBase: 'http://playback.example',
+  });
+
+  const ch = await store.create({
+    name: 'dm-channel',
+    recordingConfiguration: { enabled: true, destination: 'local', startWhenParticipants: 2 },
+  });
+  assert.strictEqual(ch.recordingConfiguration.startWhenParticipants, 2,
+    'startWhenParticipants must survive create()');
+
+  const read = await store.get(ch.arn);
+  assert.strictEqual(read.recordingConfiguration.startWhenParticipants, 2,
+    'startWhenParticipants must survive a round-trip through Redis');
+
+  // Absent stays absent — a broadcast must not inherit a threshold.
+  const plain = await store.create({
+    name: 'broadcast-channel',
+    recordingConfiguration: { enabled: true, destination: 'local' },
+  });
+  assert.strictEqual(plain.recordingConfiguration.startWhenParticipants, undefined,
+    'channels that did not ask for a threshold must not get one');
+}
+
 async function main() {
   console.log('\n=== ChannelStore tests (hub#492, self-driven) ===');
   const results = [];
@@ -382,6 +419,7 @@ async function main() {
   results.push(await runTest('rotateKey generates new streamKey', testRotateKey));
   results.push(await runTest('resolveByKey reverse lookup', testResolveByKey));
   results.push(await runTest('setWebhookUrl updates webhook', testSetWebhookUrl));
+  results.push(await runTest('startWhenParticipants survives the recording-config allow-list', testStartWhenParticipantsPersists));
   results.push(await runTest('setRecordingConfiguration updates recording config', testSetRecordingConfiguration));
   results.push(await runTest('setThumbnailConfig updates thumbnail config', testSetThumbnailConfig));
   results.push(await runTest('configuration encoding edge cases (invalid JSON)', testConfigurationEncodingEdgeCases));

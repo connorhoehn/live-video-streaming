@@ -1203,6 +1203,99 @@ async function testTranscriptionEnqueueNoopWhenEnqueuerAbsent() {
 // pruning. A session with segments[] populated is persisted even if tracks[]
 // is absent (single-publisher path).
 
+/**
+ * A conversation channel must not start recording while the callee is still
+ * ringing.
+ *
+ * Recording fires on producer-create — the instant the FIRST person publishes.
+ * For a broadcast that is correct; one publisher is the whole event. For a 1:1
+ * call it meant every DM recording opened with the caller alone in dead air.
+ * LVS cannot tell the two apart, so the channel says which it is via
+ * `recordingConfiguration.startWhenParticipants`.
+ */
+function twoParticipantRoomManager() {
+  const rooms = new Map();
+  return {
+    getRoom(arn) { return rooms.get(arn) || null; },
+    /** @param people Array<Array<{id,kind}>> — one producer list per person. */
+    setPeople(arn, people) {
+      const participants = new Map();
+      people.forEach((producers, i) => {
+        participants.set(`participant-${i + 1}`, {
+          producers: new Map(producers.map(p => [p.id, p])),
+        });
+      });
+      rooms.set(arn, { participants });
+    },
+  };
+}
+
+function awaitingParticipantsFixture(startWhenParticipants) {
+  const RecordingManager = require('../src/recording/RecordingManager');
+  const roomManager = twoParticipantRoomManager();
+  const channelStore = mockChannelStore();
+  const mgr = new RecordingManager({
+    router: mockRouter(),
+    transportManager: mockTransportManager(),
+    channelStore,
+    roomManager,
+    meshPipeManager: mockMeshPipeManager(),
+    webhookDispatcher: mockWebhookDispatcher(),
+    outputDir: path.join(__dirname, '../.tmp/test-recordings-awaiting'),
+  });
+  const arn = 'arn:test:channel:awaiting';
+  channelStore.set(arn, {
+    recordingConfiguration: {
+      enabled: true,
+      destination: 'local',
+      ...(startWhenParticipants ? { startWhenParticipants } : {}),
+    },
+  });
+  return { mgr, arn, roomManager };
+}
+
+const AV = (n) => [{ id: `video-${n}`, kind: 'video' }, { id: `audio-${n}`, kind: 'audio' }];
+
+async function testAwaitingParticipantsDefersSoloStart() {
+  const { mgr, arn, roomManager } = awaitingParticipantsFixture(2);
+  roomManager.setPeople(arn, [AV(1)]);            // caller only — callee ringing
+
+  let code = null;
+  try { await mgr.startRecording(arn); } catch (err) { code = err && err.code; }
+  assert.strictEqual(code, 'AWAITING_PARTICIPANTS', 'solo start must be deferred, not recorded');
+  assert.strictEqual(mgr.isRunning(arn), false, 'nothing should be recording yet');
+}
+
+async function testAwaitingParticipantsStartsOnSecondPerson() {
+  const { mgr, arn, roomManager } = awaitingParticipantsFixture(2);
+  roomManager.setPeople(arn, [AV(1)]);
+  await mgr.startRecording(arn).catch(() => {});   // deferred
+
+  roomManager.setPeople(arn, [AV(1), AV(2)]);      // callee answers
+  const session = await mgr.startRecording(arn);
+  assert.ok(session, 'recording should start once the call is a call');
+  assert.strictEqual(mgr.isRunning(arn), true, 'isRunning should be true');
+  await mgr.stopRecording(arn).catch(() => {});
+}
+
+// Back-compat: a broadcast has ONE publisher and must keep recording.
+async function testSinglePublisherStillRecordsByDefault() {
+  const { mgr, arn, roomManager } = awaitingParticipantsFixture(null);
+  roomManager.setPeople(arn, [AV(1)]);
+  const session = await mgr.startRecording(arn);
+  assert.ok(session, 'a broadcast with one publisher must still record');
+  await mgr.stopRecording(arn).catch(() => {});
+}
+
+// One person publishing audio AND video is one PERSON, not two.
+async function testParticipantCountIsPeopleNotProducers() {
+  const { mgr, arn, roomManager } = awaitingParticipantsFixture(2);
+  roomManager.setPeople(arn, [[...AV(1), { id: 'screen-1', kind: 'video' }]]);
+  let code = null;
+  try { await mgr.startRecording(arn); } catch (err) { code = err && err.code; }
+  assert.strictEqual(code, 'AWAITING_PARTICIPANTS', 'three producers from one person is still one person');
+}
+
 async function testSinglePublisherPersistsWithSegments() {
   // Inject a session that simulates a completed single-publisher recording:
   //   - segments[] has one entry (the recording_00000.mp4 was uploaded)
@@ -1311,6 +1404,13 @@ async function run() {
     ['transcription enqueue no-op when transcribe=false', testTranscriptionEnqueueNoopWhenTranscribeFalse],
     ['transcription enqueue no-op when enqueuer absent (back-compat)', testTranscriptionEnqueueNoopWhenEnqueuerAbsent],
     ['single-publisher recording persisted when segments[] present (regression)', testSinglePublisherPersistsWithSegments],
+    // Registered LAST on purpose: these spawn and kill real ffmpeg processes,
+    // and 'ffmpegSnapshot() returns running processes' fails if they run
+    // before it. Do not reorder without checking that test.
+    ['recording defers while the callee is still ringing', testAwaitingParticipantsDefersSoloStart],
+    ['recording starts when the second person publishes', testAwaitingParticipantsStartsOnSecondPerson],
+    ['a single publisher still records by default (broadcast)', testSinglePublisherStillRecordsByDefault],
+    ['participant threshold counts people, not producers', testParticipantCountIsPeopleNotProducers],
   ];
 
   let passed = 0;

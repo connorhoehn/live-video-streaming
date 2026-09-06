@@ -138,7 +138,16 @@ module.exports = (deps) => {
         // resolveRecordingProfile applies it, the webhook's denormalized
         // `transcribe` field carries it, and platform-api's lvs-webhook
         // honors it as an override when enqueueing transcription jobs.
-        if (isDm && process.env.LVS_DM_TRANSCRIBE === 'true') {
+        // Default ON outside production. The flag is set by the dev Tiltfile,
+        // but a local stack started any other way (plain `node src/server.js`)
+        // silently had DM transcription off and every DM call produced no
+        // transcript — indistinguishable from a broken transcription pipeline,
+        // and diagnosed as one more than once. Production still opts in
+        // explicitly; only the dev default changes.
+        const dmTranscribe = process.env.LVS_DM_TRANSCRIBE !== undefined
+          ? process.env.LVS_DM_TRANSCRIBE === 'true'
+          : process.env.NODE_ENV !== 'production';
+        if (isDm && dmTranscribe) {
           recordingConfiguration.overrides = {
             ...(recordingConfiguration.overrides || {}),
             transcribe: true,

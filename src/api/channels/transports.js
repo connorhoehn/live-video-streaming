@@ -120,7 +120,14 @@ module.exports = (deps) => {
       }
       if (deps.recordingManager) {
         deps.recordingManager.startRecording(arn)
-          .catch(err => { if (err && err.code !== 'NO_PRODUCERS') log.error({ err: err.message }, 'channel recording start failed'); });
+          .catch(err => {
+            // Both are expected, self-resolving states rather than failures:
+            // NO_PRODUCERS = DTLS still handshaking; AWAITING_PARTICIPANTS =
+            // a conversation channel with only one person publishing so far.
+            // The K14 tick re-drives both.
+            const expected = err && (err.code === 'NO_PRODUCERS' || err.code === 'AWAITING_PARTICIPANTS');
+            if (!expected) log.error({ err: err.message }, 'channel recording start failed');
+          });
       }
       if (deps.thumbnailManager && producer.kind === 'video') {
         deps.thumbnailManager.ensureChannel(arn)

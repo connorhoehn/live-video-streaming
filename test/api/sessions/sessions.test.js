@@ -525,6 +525,54 @@ async function main() {
     assert.strictEqual(second.body.sessionFound, true);
   });
 
+  // A DM's recording profile ships transcribe:false, so DM transcription is an
+  // opt-in override. The flag is set by the dev Tiltfile — and by nothing else,
+  // so a local stack started any other way had it off and every DM call
+  // produced no transcript at all. That reads as a broken transcription
+  // pipeline rather than as an unset variable, and was diagnosed as one.
+  await test('DM sessions request transcription by default outside production', async () => {
+    const prevFlag = process.env.LVS_DM_TRANSCRIBE;
+    const prevEnv = process.env.NODE_ENV;
+    delete process.env.LVS_DM_TRANSCRIBE;
+    process.env.NODE_ENV = 'development';
+    try {
+      // The shared mock's create() keeps only {name, type}, so assert on what
+      // the route SENDS — which is the behaviour under test anyway.
+      const channelStore = makeChannelStore();
+      let created = null;
+      const origCreate = channelStore.create;
+      channelStore.create = async (args) => { created = args; return origCreate(args); };
+      const app = buildDispatcher({ channelStore, sessionStore: new SessionStore({ redisMesh: makeFakeRedisMesh() }) });
+      const res = await request(app, 'POST', '/sessions', { creatorId: 'a', lobbyName: 'dm:a-b' });
+      assert.strictEqual(res.status, 201);
+      assert.strictEqual(created.recordingConfiguration.overrides?.transcribe, true,
+        'a dev DM session should ask for transcription');
+    } finally {
+      if (prevFlag === undefined) delete process.env.LVS_DM_TRANSCRIBE; else process.env.LVS_DM_TRANSCRIBE = prevFlag;
+      if (prevEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prevEnv;
+    }
+  });
+
+  // Production keeps the registry default: opt in explicitly or not at all.
+  await test('production DM sessions do not silently enable transcription', async () => {
+    const prevFlag = process.env.LVS_DM_TRANSCRIBE;
+    const prevEnv = process.env.NODE_ENV;
+    delete process.env.LVS_DM_TRANSCRIBE;
+    process.env.NODE_ENV = 'production';
+    try {
+      const channelStore = makeChannelStore();
+      let created = null;
+      const origCreate = channelStore.create;
+      channelStore.create = async (args) => { created = args; return origCreate(args); };
+      const app = buildDispatcher({ channelStore, sessionStore: new SessionStore({ redisMesh: makeFakeRedisMesh() }) });
+      await request(app, 'POST', '/sessions', { creatorId: 'a', lobbyName: 'dm:a-b' });
+      assert.notStrictEqual(created.recordingConfiguration.overrides?.transcribe, true);
+    } finally {
+      if (prevFlag === undefined) delete process.env.LVS_DM_TRANSCRIBE; else process.env.LVS_DM_TRANSCRIBE = prevFlag;
+      if (prevEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prevEnv;
+    }
+  });
+
   await test('GET /sessions/by-lobby/:name returns session record', async () => {
     const channelStore = makeChannelStore();
     const sessionStore = new SessionStore({ redisMesh: makeFakeRedisMesh() });

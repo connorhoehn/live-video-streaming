@@ -184,6 +184,43 @@ function findAllProducersForChannel({ roomManager, meshPipeManager, transportMan
   return { videos, audios };
 }
 
+/**
+ * How many distinct PARTICIPANTS are publishing into a channel.
+ *
+ * Distinct from countProducersForChannel, which counts producers: one person
+ * publishing audio+video is 2 producers but 1 participant. Recording policy
+ * cares about people ("is this a conversation yet?"), not track count.
+ *
+ * Piped producers from peer pods count as one participant each — a remote
+ * publisher is a person we cannot see the participant record for, and calling
+ * them zero would let a two-pod call record as if it were solo.
+ */
+function countPublishingParticipants({ roomManager, meshPipeManager }, arn) {
+  let n = 0;
+  const room = roomManager && roomManager.getRoom(arn);
+  if (room) {
+    for (const part of room.participants.values()) {
+      if (part.producers && part.producers.size > 0) n += 1;
+    }
+  }
+  if (meshPipeManager) {
+    const seen = new Set();
+    if (typeof meshPipeManager.pipedProducersForArn === 'function') {
+      for (const info of meshPipeManager.pipedProducersForArn(arn)) {
+        const who = (info && (info.participantId || info.producerId)) || null;
+        if (who && !seen.has(who)) { seen.add(who); n += 1; }
+      }
+    } else if (meshPipeManager.pipedProducers) {
+      for (const [pid, info] of meshPipeManager.pipedProducers) {
+        if (info.roomId !== arn) continue;
+        const who = (info && info.participantId) || pid;
+        if (who && !seen.has(who)) { seen.add(who); n += 1; }
+      }
+    }
+  }
+  return n;
+}
+
 function countProducersForChannel({ roomManager, meshPipeManager }, arn) {
   let n = 0;
   const room = roomManager.getRoom(arn);
@@ -586,6 +623,33 @@ class RecordingManager {
         const err = new Error('no producers in channel');
         err.code = 'NO_PRODUCERS';
         throw err;
+      }
+
+      // Wait for the call to actually BE a call.
+      //
+      // Recording starts on producer-create — the instant the FIRST person
+      // publishes. For a broadcast that is exactly right: one publisher is the
+      // whole event. For a 1:1 call it means recording begins while the callee
+      // is still ringing, so every DM recording opened with the caller sitting
+      // in dead air (and, on one machine, the ringback tone bleeding back in
+      // through the mic).
+      //
+      // LVS cannot tell a call from a broadcast, so the caller says: channels
+      // created for a conversation set `startWhenParticipants: 2`. Default 1 —
+      // unset behaves exactly as before, which is what every stream wants.
+      //
+      // Retryable on purpose: the K14 tick re-drives wanted channels, so the
+      // recording starts the moment the second person publishes rather than
+      // being abandoned.
+      const wantParticipants = Number(cfg.startWhenParticipants) || 1;
+      if (wantParticipants > 1) {
+        const present = countPublishingParticipants(this, arn);
+        if (present < wantParticipants) {
+          log.info({ arn, present, wantParticipants }, 'recording start deferred — AWAITING_PARTICIPANTS');
+          const err = new Error(`awaiting participants: ${present}/${wantParticipants}`);
+          err.code = 'AWAITING_PARTICIPANTS';
+          throw err;
+        }
       }
 
       // Disk-space pre-check. Probe the recording parent dir (which exists,
@@ -4487,7 +4551,11 @@ class RecordingManager {
         // Anything else is non-retryable — clear wanted to avoid looping
         // forever (e.g., recording disabled, INSUFFICIENT_DISK, missing
         // channel record).
-        if (!err || err.code !== 'NO_PRODUCERS') {
+        // AWAITING_PARTICIPANTS is retryable for the same reason NO_PRODUCERS
+        // is: the condition is expected to change on its own, when the other
+        // person joins.
+        const retryable = err && (err.code === 'NO_PRODUCERS' || err.code === 'AWAITING_PARTICIPANTS');
+        if (!retryable) {
           log.warn({ arn, err: err && err.message }, 'recording tick — clearing wanted (non-retryable)');
           this._wantedChannels.delete(arn);
         } else {

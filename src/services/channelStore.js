@@ -73,6 +73,12 @@ const DEFAULT_RECORDING_CONFIG = { enabled: true, destination: 'local' };
 const ALLOWED_RECORDING_KEYS = [
   'enabled', 'destination', 's3', 'gcs', 'azure',
   'recordingProfile', 'overrides',
+  // How many publishing participants a channel waits for before recording
+  // starts. Default 1 (RecordingManager) = record the first publisher, which
+  // is what a broadcast wants. A conversation channel sets 2 so a 1:1 call
+  // does not record the callee's ringing. Must be listed HERE or it is
+  // silently dropped on write and the policy never reaches RecordingManager.
+  'startWhenParticipants',
   // legacy — accepted on write for one release window, then strip
   'composePerPeer', 'transcribe',
 ];
