@@ -1279,6 +1279,42 @@ async function testAwaitingParticipantsStartsOnSecondPerson() {
 }
 
 // Back-compat: a broadcast has ONE publisher and must keep recording.
+// THE MISS THIS PINS. The `dm` profile sets composePerPeer, and that branch
+// returns from _startPerPeerRecording BEFORE the participant gate ran — so the
+// gate guarded only the broadcast path, which never needed it, and every real
+// DM call still recorded the ringing. Verified end to end: the call produced
+// "per-peer recording started" with one participant present.
+async function testAwaitingParticipantsAppliesToPerPeerProfile() {
+  const RecordingManager = require('../src/recording/RecordingManager');
+  const roomManager = twoParticipantRoomManager();
+  const channelStore = mockChannelStore();
+  const mgr = new RecordingManager({
+    router: mockRouter(),
+    transportManager: mockTransportManager(),
+    channelStore,
+    roomManager,
+    meshPipeManager: mockMeshPipeManager(),
+    webhookDispatcher: mockWebhookDispatcher(),
+    outputDir: path.join(__dirname, '../.tmp/test-recordings-perpeer-await'),
+  });
+  const arn = 'arn:test:channel:perpeer-await';
+  channelStore.set(arn, {
+    recordingConfiguration: {
+      enabled: true,
+      destination: 'local',
+      recordingProfile: 'dm',        // → composePerPeer
+      startWhenParticipants: 2,
+    },
+  });
+
+  roomManager.setPeople(arn, [AV(1)]);           // caller only
+  let code = null;
+  try { await mgr.startRecording(arn); } catch (err) { code = err && err.code; }
+  assert.strictEqual(code, 'AWAITING_PARTICIPANTS',
+    'a per-peer (dm) channel must defer too — this is the path real calls take');
+  assert.strictEqual(mgr.isRunning(arn), false, 'nothing should be recording while it rings');
+}
+
 async function testSinglePublisherStillRecordsByDefault() {
   const { mgr, arn, roomManager } = awaitingParticipantsFixture(null);
   roomManager.setPeople(arn, [AV(1)]);
@@ -1409,6 +1445,7 @@ async function run() {
     // before it. Do not reorder without checking that test.
     ['recording defers while the callee is still ringing', testAwaitingParticipantsDefersSoloStart],
     ['recording starts when the second person publishes', testAwaitingParticipantsStartsOnSecondPerson],
+    ['per-peer (dm) channels defer too — the path real calls take', testAwaitingParticipantsAppliesToPerPeerProfile],
     ['a single publisher still records by default (broadcast)', testSinglePublisherStillRecordsByDefault],
     ['participant threshold counts people, not producers', testParticipantCountIsPeopleNotProducers],
   ];

@@ -598,33 +598,6 @@ class RecordingManager {
       // expands the channel's recordingProfile (or legacy composePerPeer
       // flag) into a materialized config. `resolved.composePerPeer` is the
       // source of truth — direct flag reads were removed.
-      const resolvedProfile = resolveRecordingProfile(cfg);
-      if (resolvedProfile.composePerPeer) {
-        return await this._startPerPeerRecording(arn, ch, cfg);
-      }
-
-      const producers = findProducersForChannel(this, arn);
-      if (!producers.video && !producers.audio) {
-        // W5 — include room snapshot so the operator can tell whether DTLS
-        // hasn't finished yet (room has participants but no producers) vs
-        // the publisher silently dropped off (no participants at all).
-        let roomParticipantCount = 0;
-        const kinds = new Set();
-        const room = this.roomManager && this.roomManager.getRoom(arn);
-        if (room) {
-          roomParticipantCount = room.participants.size;
-          for (const part of room.participants.values()) {
-            for (const p of part.producers.values()) kinds.add(p.kind);
-          }
-        }
-        log.warn({
-          arn, roomParticipantCount, producerKinds: [...kinds],
-        }, 'recording start — NO_PRODUCERS');
-        const err = new Error('no producers in channel');
-        err.code = 'NO_PRODUCERS';
-        throw err;
-      }
-
       // Wait for the call to actually BE a call.
       //
       // Recording starts on producer-create — the instant the FIRST person
@@ -650,6 +623,33 @@ class RecordingManager {
           err.code = 'AWAITING_PARTICIPANTS';
           throw err;
         }
+      }
+
+      const resolvedProfile = resolveRecordingProfile(cfg);
+      if (resolvedProfile.composePerPeer) {
+        return await this._startPerPeerRecording(arn, ch, cfg);
+      }
+
+      const producers = findProducersForChannel(this, arn);
+      if (!producers.video && !producers.audio) {
+        // W5 — include room snapshot so the operator can tell whether DTLS
+        // hasn't finished yet (room has participants but no producers) vs
+        // the publisher silently dropped off (no participants at all).
+        let roomParticipantCount = 0;
+        const kinds = new Set();
+        const room = this.roomManager && this.roomManager.getRoom(arn);
+        if (room) {
+          roomParticipantCount = room.participants.size;
+          for (const part of room.participants.values()) {
+            for (const p of part.producers.values()) kinds.add(p.kind);
+          }
+        }
+        log.warn({
+          arn, roomParticipantCount, producerKinds: [...kinds],
+        }, 'recording start — NO_PRODUCERS');
+        const err = new Error('no producers in channel');
+        err.code = 'NO_PRODUCERS';
+        throw err;
       }
 
       // Disk-space pre-check. Probe the recording parent dir (which exists,
