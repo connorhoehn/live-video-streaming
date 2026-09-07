@@ -155,8 +155,47 @@ class SessionStore {
    * participantCount. Idempotent — re-adding the same participantId
    * increments only once.
    */
+  /**
+   * Remove this identity's OTHER rows, so one person holds one place.
+   *
+   * Reads each row rather than trusting the id's shape: participantIds are
+   * `${userId}-${suffix}` today, but a userId can contain a hyphen, so
+   * splitting the id is a guess where the stored `identity` is a fact.
+   */
+  async _dropOtherRowsFor(sid, identity, keepParticipantId) {
+    const ids = await this.client.sMembers(`session:${sid}:participants`);
+    for (const id of ids) {
+      if (id === keepParticipantId) continue;
+      const row = await this.client.hGetAll(`session:${sid}:p:${id}`);
+      if (!row || row.identity !== identity) continue;
+      const removed = await this.client.sRem(`session:${sid}:participants`, id);
+      if (removed > 0) await this.client.hIncrBy(`session:${sid}`, 'participantCount', -1);
+      await this.client.del(`session:${sid}:p:${id}`);
+    }
+  }
+
+  /**
+   * Register a participant, replacing any earlier row for the same person.
+   *
+   * participantIds are minted per CALL — `${userId}-${Date.now()}` — so every
+   * token request produced a new roster row while a hang-up removed exactly
+   * one. A room call joins twice (the room bridge and the call widget) and
+   * hangs up once, so each call netted a participant and `participantCount`
+   * only ever climbed. Measured across one testing session: remaining went
+   * 3 → 4 → 5 on successive hang-ups, and past about a dozen cycles the room
+   * became uncallable — the count never reaches zero, so the session never
+   * ends and the client believes it is still in a call.
+   *
+   * The roster is supposed to count PEOPLE: `participantsRemaining === 0` is
+   * what ends a session, and the media layer already treats one userId as one
+   * member (`mid` = uuidv5(arn#userId), per the note where the id is minted).
+   * So a new row for an identity replaces that identity's old row rather than
+   * joining it. Per-call ids survive for audit and for reaping the right
+   * transport; only the count changes meaning, to the one it always needed.
+   */
   async addParticipant(sid, { participantId, identity, role, displayName }) {
     if (!this.connected || !sid || !participantId) return null;
+    if (identity) await this._dropOtherRowsFor(sid, identity, participantId);
     const added = await this.client.sAdd(`session:${sid}:participants`, participantId);
     if (added > 0) {
       await this.client.hIncrBy(`session:${sid}`, 'participantCount', 1);

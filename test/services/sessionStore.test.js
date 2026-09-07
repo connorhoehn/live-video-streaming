@@ -305,6 +305,42 @@ async function testOwnerClaimFallbackWhenNotConnected() {
   assert.equal(out.acquired, true, 'no-redis path defaults to acquired=true');
 }
 
+async function testRejoinDoesNotLeakAParticipant() {
+  // participantIds are minted per call — `${userId}-${Date.now()}` — so every
+  // token request used to add a roster row while a hang-up removed exactly
+  // one. A room call joins twice (room bridge + call widget) and hangs up
+  // once, so each call netted a participant and the count only climbed:
+  // measured 3 → 4 → 5 across one testing session, after which the room
+  // became uncallable because the count never reached zero.
+  const s = makeStore();
+  await s.create({ sid: 'arn:test:leak', creatorId: 'alice' });
+
+  await s.addParticipant('arn:test:leak', { participantId: 'alice-aaa', identity: 'alice' });
+  const afterSecondJoin = await s.addParticipant('arn:test:leak', { participantId: 'alice-bbb', identity: 'alice' });
+  assert.equal(afterSecondJoin, 1, 'one person holds one place, however many times they join');
+
+  // And the stale row is gone, not merely uncounted.
+  assert.equal(await s.hasParticipant('arn:test:leak', 'alice-aaa'), false);
+  assert.equal(await s.hasParticipant('arn:test:leak', 'alice-bbb'), true);
+
+  // The decisive part: ONE hang-up now empties the room, so the session ends.
+  const remaining = await s.removeParticipant('arn:test:leak', 'alice-bbb');
+  assert.equal(remaining, 0, 'a single leave ends a call the same person joined twice');
+}
+
+async function testDistinctPeopleStillEachHoldAPlace() {
+  const s = makeStore();
+  await s.create({ sid: 'arn:test:two', creatorId: 'alice' });
+  await s.addParticipant('arn:test:two', { participantId: 'alice-1', identity: 'alice' });
+  const two = await s.addParticipant('arn:test:two', { participantId: 'bob-1', identity: 'bob' });
+  assert.equal(two, 2, 'deduping is per identity, not per session');
+
+  // A userId containing a hyphen must not be mistaken for someone else: the
+  // stored identity is a fact, the id's shape is a guess.
+  const three = await s.addParticipant('arn:test:two', { participantId: 'alice-smith-1', identity: 'alice-smith' });
+  assert.equal(three, 3);
+}
+
 async function main() {
   console.log('sessionStore (Wave 4 — canonical session-owner primitive):');
   const cases = [
@@ -313,6 +349,8 @@ async function main() {
     ['findOrCreateByLobby returns existing on second call',    testFindOrCreateByLobby],
     ['findOrCreateByLobby recovers from stale index',          testFindOrCreateRecoversFromStaleIndex],
     ['participant add/remove counts + idle flip',              testParticipantLifecycle],
+    ['re-joining does not leak a participant',                 testRejoinDoesNotLeakAParticipant],
+    ['distinct people still each hold a place',                testDistinctPeopleStillEachHoldAPlace],
     ['recordRefresh updates lastRefreshAt',                    testRefreshRecord],
     ['end() removes session + lobby index + per-pid hashes',   testEndRemovesAllKeys],
     ['isReapable: false with live participants; true on idle', testIsReapable],
