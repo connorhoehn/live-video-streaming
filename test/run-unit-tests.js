@@ -169,6 +169,9 @@ const UNIT_TESTS = [
   'channel-router-proxy.test.js',
   'idempotency-middleware.test.js',
   'event-declarations.test.js',
+  // Producer/schema drift guard — validates a fixture per EMIT SITE
+  // against src/event-declarations.js (audit 2026-09-07).
+  'event-declaration-payloads.test.js',
   'loop-parser.test.js',
   'loop-escalator.test.js',
   'lvs-client.test.js',

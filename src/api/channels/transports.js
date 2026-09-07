@@ -94,7 +94,33 @@ module.exports = (deps) => {
   r.post('/transports/:tid/produce', producerAuth, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
-      const { kind, rtpParameters, participantId } = req.body;
+      const { kind, rtpParameters } = req.body;
+      // participantId: the body is the client's *stated* identity, but the
+      // transport already knows whose it is — POST /transports resolved it
+      // (defaulting to `anon-…`), called ensureRoomParticipant with it, and
+      // returned it to this same caller. Falling back to the transport's copy
+      // is what keeps `stream.started` / `stream.ended` / `producer.added` /
+      // `producer.removed` carrying a participant at all when the client
+      // omits it from the produce body.
+      //
+      // Deliberately NOT a freshly-minted id the way the WHIP path defaults
+      // to `whip-<Date.now()>` (index.js:348). WHIP is one request per
+      // publisher, so a per-request id IS the publisher; this route is called
+      // once per TRACK, so a per-request id would file a peer's audio and
+      // video under two different phantom participants — splitting the
+      // per-peer recording legs and the roster. The transport is the correct
+      // identity scope here.
+      const transportInfo = transportManager.getTransport(req.params.tid);
+      const participantId = req.body.participantId
+        || (transportInfo && transportInfo.participantId)
+        || undefined;
+      if (!participantId) {
+        // Unreachable through POST /transports (which always assigns one).
+        // Logged rather than rejected so an oddly-created transport still
+        // produces media — the declared schema marks participantId optional.
+        log.warn({ arn, transportId: req.params.tid },
+          'produce: no participantId on body or transport — emitting unattributed producer events');
+      }
       const displayName = (req.token && typeof req.token.displayName === 'string' && req.token.displayName)
         || undefined;
       const producer = await transportManager.createProducer(req.params.tid, { kind, rtpParameters });

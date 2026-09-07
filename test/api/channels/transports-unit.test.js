@@ -122,6 +122,11 @@ function makeDeps(overrides = {}) {
       const observer = new EventEmitter();
       return { id, kind: 'video', observer };
     },
+    // The produce route recovers participantId from the transport when the
+    // request body omits it. Default to "unknown transport" so the existing
+    // no-participantId cases still see it absent; tests that exercise the
+    // fallback override this.
+    getTransport() { return null; },
     canConsume() { return true; },
     async createConsumer() {
       return {
@@ -477,6 +482,86 @@ describe('POST /transports/:tid/produce', () => {
     const req = authedReq({ kind: 'video', rtpParameters: {} });
     await runRoute(router, 'POST', '/transports/:tid/produce', req, makeRes());
     assert.equal(called, false);
+  });
+
+  // ── participantId recovery from the transport ───────────────────────────
+  //
+  // The produce body used to be the ONLY source of participantId: it was
+  // destructured straight off req.body with no fallback, so a client that
+  // omitted it (the WHIP path never does — it defaults to `whip-<ts>`) got
+  // stream.started / stream.ended / producer.added / producer.removed with
+  // no participant at all, and roomManager was never told the producer
+  // belonged to anyone.
+  //
+  // The fallback is the TRANSPORT's participantId, not a freshly-minted id:
+  // POST /transports already resolved one (defaulting to `anon-…`) and
+  // returned it to this same caller. Minting per-request the way WHIP does
+  // would be wrong here because this route is called once per TRACK — a
+  // peer's audio and video would land under two different participants.
+
+  it('recovers participantId from the transport when the body omits it', async () => {
+    const deps = authedDeps();
+    const roomCalls = [];
+    const events = [];
+    const webhookEvents = [];
+    deps.roomManager.addProducerToParticipant = async (arn, pid, prodId, opts) => {
+      roomCalls.push({ arn, pid, prodId, opts });
+    };
+    deps.streamEventsHub = { emit(arn, name, payload) { events.push({ name, payload }); } };
+    deps.webhookDispatcher = {
+      emit(arn, name, payload) { webhookEvents.push({ name, payload }); return Promise.resolve(); },
+    };
+    deps.transportManager.getTransport = (tid) => (
+      tid === 't-1' ? { participantId: 'anon-1757000000000-42', roomId: 'arn:x' } : null
+    );
+    const observer = new EventEmitter();
+    deps.transportManager.createProducer = async () => ({ id: 'prod-1', kind: 'audio', observer });
+    deps.transportManager.getProducer = (id) => ({ id, kind: 'audio', observer });
+
+    const router = transportsFactory(deps);
+    // No participantId in the body — the only source is the transport.
+    const req = authedReq({ kind: 'audio', rtpParameters: {} });
+    await runRoute(router, 'POST', '/transports/:tid/produce', req, makeRes());
+
+    assert.equal(roomCalls.length, 1, 'producer must be attached to the transport participant');
+    assert.equal(roomCalls[0].pid, 'anon-1757000000000-42');
+    assert.equal(events[0].name, 'producer.added');
+    assert.equal(events[0].payload.participantId, 'anon-1757000000000-42');
+    assert.equal(webhookEvents[0].name, 'stream.started');
+    assert.equal(webhookEvents[0].payload.participantId, 'anon-1757000000000-42');
+
+    observer.emit('close');
+    assert.equal(events[1].name, 'producer.removed');
+    assert.equal(events[1].payload.participantId, 'anon-1757000000000-42');
+    assert.equal(webhookEvents[1].name, 'stream.ended');
+    assert.equal(webhookEvents[1].payload.participantId, 'anon-1757000000000-42');
+  });
+
+  it('an explicit body participantId still wins over the transport', async () => {
+    const deps = authedDeps();
+    const roomCalls = [];
+    deps.roomManager.addProducerToParticipant = async (arn, pid) => { roomCalls.push(pid); };
+    deps.transportManager.getTransport = () => ({ participantId: 'anon-fallback' });
+    deps.transportManager.createProducer = async () => ({ id: 'prod-1', kind: 'video', observer: new EventEmitter() });
+    const router = transportsFactory(deps);
+    const req = authedReq({ kind: 'video', rtpParameters: {}, participantId: 'member-1' });
+    await runRoute(router, 'POST', '/transports/:tid/produce', req, makeRes());
+    assert.deepEqual(roomCalls, ['member-1']);
+  });
+
+  it('a transport with no participantId leaves the events unattributed rather than inventing one', async () => {
+    const deps = authedDeps();
+    const events = [];
+    deps.streamEventsHub = { emit(arn, name, payload) { events.push({ name, payload }); } };
+    deps.transportManager.getTransport = () => ({ roomId: 'arn:x' });
+    deps.transportManager.createProducer = async () => ({ id: 'prod-1', kind: 'video', observer: new EventEmitter() });
+    const router = transportsFactory(deps);
+    const res = makeRes();
+    await runRoute(router, 'POST', '/transports/:tid/produce',
+      authedReq({ kind: 'video', rtpParameters: {} }), res);
+    assert.equal(res.body.id, 'prod-1', 'media must still be produced');
+    assert.equal(events[0].payload.participantId, undefined,
+      'no synthetic per-request id: a fresh one per produce call would split a peer across participants');
   });
 
   it('fires meshPipeManager.fanOutProducer when configured (errors swallowed)', async () => {

@@ -26,6 +26,14 @@ const SFU_PRODUCER = 'sfu-cluster';
 // `{ id, type, channelArn, occurredAt, data }`. Schemas describe the
 // LOGICAL payload that a `catalog.publish()` caller would supply if
 // migration happens — `channelArn` joins the per-event `data` fields.
+//
+// `required` discipline (audited 2026-09-07 against every emit site):
+// a field is `required` ONLY when EVERY emit site sets it
+// unconditionally. Anything a site can leave `undefined` is optional,
+// because both transports serialize with JSON.stringify and undefined
+// keys vanish off the wire. `test/event-declaration-payloads.test.js`
+// pins representative payloads from each emit site against these
+// schemas so producer/schema drift fails loudly.
 
 /** @type {Array<Record<string, unknown>>} */
 const declarations = [
@@ -34,7 +42,7 @@ const declarations = [
     name: 'sfu.session.created',
     transport: 'durable',
     producer: SFU_PRODUCER,
-    description: 'A WebRTC transport session has been established for a participant on a channel. Emitted once per participant per session join. Source: src/api/channels/index.js:94.',
+    description: 'A WebRTC transport session has been established for a participant on a channel. Emitted once per participant per session join. Source: src/api/channels/index.js:412 (WHIP POST handler).',
     tags: ['sfu', 'webhook', 'session', 'lifecycle'],
     queue: 'sfu-session-events',
     retention: 7 * 86400,
@@ -54,7 +62,7 @@ const declarations = [
     name: 'sfu.session.ended',
     transport: 'durable',
     producer: SFU_PRODUCER,
-    description: 'A WebRTC transport session has closed (transport observer "close" fired). Carries the total session duration in ms. Source: src/api/channels/index.js:99.',
+    description: 'A WebRTC transport session has closed (transport observer "close" fired). Carries the total session duration in ms. Source: src/api/channels/index.js:434.',
     tags: ['sfu', 'webhook', 'session', 'lifecycle'],
     queue: 'sfu-session-events',
     retention: 7 * 86400,
@@ -75,7 +83,7 @@ const declarations = [
     name: 'sfu.stream.started',
     transport: 'durable',
     producer: SFU_PRODUCER,
-    description: 'A producer (audio or video track) was added on a channel — the first track of a live stream going online. Emitted from src/api/channels/transports.js:122 and src/api/channels/index.js:149.',
+    description: 'A producer (audio or video track) was added on a channel — the first track of a live stream going online. Emitted from src/api/channels/transports.js and src/api/channels/index.js:641. `participantId` is present on both paths but is left OPTIONAL here: the WHIP path defaults it to `whip-<ts>` (index.js:348), and the transports produce path takes the request body value or falls back to the identity the transport was created with (transports.js:69). That fallback covers every transport made through POST /transports; a transport created some other way would still emit unattributed, which is why this is not `required`.',
     tags: ['sfu', 'webhook', 'stream', 'lifecycle'],
     queue: 'sfu-stream-events',
     retention: 30 * 86400,
@@ -88,7 +96,11 @@ const declarations = [
         kind: { type: 'string', enum: ['audio', 'video'] },
         producerId: { type: 'string' },
       },
-      required: ['channelArn', 'participantId', 'kind', 'producerId'],
+      // participantId is optional defensively, not because a normal
+      // emit omits it: since 2026-09-07 the transports produce path
+      // falls back to the transport's own participantId instead of
+      // reading req.body and stopping there.
+      required: ['channelArn', 'kind', 'producerId'],
       additionalProperties: false,
     },
   },
@@ -97,7 +109,7 @@ const declarations = [
     name: 'sfu.stream.ended',
     transport: 'durable',
     producer: SFU_PRODUCER,
-    description: 'A producer track was removed (transport observer "close" fired on the live transport). Source: src/api/channels/transports.js:127 and src/api/channels/index.js:152.',
+    description: 'A producer track was removed (transport observer "close" fired on the live transport). Source: src/api/channels/transports.js and src/api/channels/index.js:644. Same `participantId` note as sfu.stream.started.',
     tags: ['sfu', 'webhook', 'stream', 'lifecycle'],
     queue: 'sfu-stream-events',
     retention: 30 * 86400,
@@ -110,7 +122,8 @@ const declarations = [
         kind: { type: 'string', enum: ['audio', 'video'] },
         producerId: { type: 'string' },
       },
-      required: ['channelArn', 'participantId', 'kind', 'producerId'],
+      // See sfu.stream.started — participantId can be absent.
+      required: ['channelArn', 'kind', 'producerId'],
       additionalProperties: false,
     },
   },
@@ -132,7 +145,9 @@ const declarations = [
         fps: { type: ['number', 'null'] },
         keyframeGapSec: { type: ['number', 'null'] },
       },
-      required: ['channelArn', 'reasons', 'bitrateBps'],
+      // fps / keyframeGapSec are always written by the emitter — `null`
+      // is the "not observable" value, not an omission.
+      required: ['channelArn', 'reasons', 'bitrateBps', 'fps', 'keyframeGapSec'],
       additionalProperties: false,
     },
   },
@@ -152,7 +167,7 @@ const declarations = [
         bitrateBps: { type: 'integer', minimum: 0 },
         fps: { type: ['number', 'null'] },
       },
-      required: ['channelArn', 'bitrateBps'],
+      required: ['channelArn', 'bitrateBps', 'fps'],
       additionalProperties: false,
     },
   },
@@ -161,7 +176,7 @@ const declarations = [
     name: 'sfu.stream.thumbnail.updated',
     transport: 'durable',
     producer: SFU_PRODUCER,
-    description: 'A new thumbnail snapshot was written to disk. Path is the storage-relative key; sizeBytes is the encoded JPEG/PNG size. Source: src/thumbnails/ThumbnailManager.js:254.',
+    description: 'A new thumbnail snapshot was written to disk. Path is the storage-relative key; sizeBytes is the encoded JPEG/PNG size. Source: src/thumbnails/ThumbnailManager.js:266.',
     tags: ['sfu', 'webhook', 'stream', 'thumbnail'],
     queue: 'sfu-stream-events',
     retention: 7 * 86400,
@@ -181,7 +196,7 @@ const declarations = [
     name: 'sfu.recording.started',
     transport: 'durable',
     producer: SFU_PRODUCER,
-    description: 'A recording session opened on a live stream. destination is the configured backend (local | s3 | etc.). Source: src/recording/RecordingManager.js:445.',
+    description: 'A recording session opened on a live stream. destination is the configured backend (local | s3 | etc.). Emitted from BOTH the single-file path (src/recording/RecordingManager.js:943) and the per-peer/multi-leg path (:2426); only the latter carries legCount.',
     tags: ['sfu', 'webhook', 'recording', 'lifecycle'],
     queue: 'sfu-recording-events',
     retention: 90 * 86400,
@@ -193,6 +208,9 @@ const declarations = [
         recordingId: { type: 'string' },
         startedAt: { type: 'string', format: 'date-time' },
         destination: { type: 'string' },
+        // Per-peer path only (:2426) — the number of ffmpeg legs the
+        // session opened. Absent on the single-file path (:943).
+        legCount: { type: 'integer', minimum: 0 },
       },
       required: ['channelArn', 'recordingId', 'startedAt', 'destination'],
       additionalProperties: false,
@@ -203,7 +221,7 @@ const declarations = [
     name: 'sfu.recording.completed',
     transport: 'durable',
     producer: SFU_PRODUCER,
-    description: 'A recording session finalized. Carries the segment manifest, total encoded size, and total duration. Source: src/recording/RecordingManager.js:633.',
+    description: 'A recording session finalized. Carries the segment manifest, the per-participant track manifest, total encoded size, total duration and the recording profile the run began under. Drained by platform-api routes/lvsWebhooks.ts into video-call-recordings. Source: src/recording/RecordingManager.js:1756.',
     tags: ['sfu', 'webhook', 'recording', 'lifecycle'],
     queue: 'sfu-recording-events',
     retention: 90 * 86400,
@@ -213,15 +231,84 @@ const declarations = [
       properties: {
         channelArn: { type: 'string' },
         recordingId: { type: 'string' },
+        // Built at :1305 as `{ key, url, size }` — exactly three fields.
+        // Always an array; EMPTY in multi-leg mode (see the segments[]
+        // note at RecordingManager.js:1528) — tracks[] is the manifest
+        // there.
         segments: {
           type: 'array',
-          items: { type: 'object', additionalProperties: true },
+          items: {
+            type: 'object',
+            properties: {
+              key: { type: 'string' },
+              url: { type: 'string' },
+              size: { type: 'integer', minimum: 0 },
+            },
+            required: ['key', 'url', 'size'],
+            additionalProperties: false,
+          },
         },
         totalSize: { type: 'integer', minimum: 0 },
         durationMs: { type: 'integer', minimum: 0 },
         destination: { type: 'string' },
+        // W8 — only set when the post-finalize ffmpeg thumbnail actually
+        // produced a file (RecordingManager.js:1349-1377). Absent otherwise.
+        thumbnailUrl: { type: 'string' },
+        // NO composedUrl. The emit site used to send `record.composedUrl`,
+        // a property nothing ever assigns, so the key never reached the
+        // wire; it was removed from RecordingManager.js:1756 on
+        // 2026-09-07 rather than left as an advertised field that could
+        // not be populated. Compose finishes after this webhook and
+        // reports itself on `sfu.recording.compose.completed`
+        // (streamEventsHub) or via
+        // GET /api/channels/:arn/recordings/:id/composed-url-current.
+        // NOTE for the catalog side: event-catalog's own
+        // sfu.recording.completed still lists composedUrl as an OPTIONAL
+        // property, so dropping it here stays compatible — but that
+        // declaration and platform-api's lvsWebhooks.ts read of it are
+        // both describing a field that has never existed on the wire.
+        // R3 — per-leg track manifest. Only present when the session ran
+        // in multi-leg mode (:1523); absent for single-file recordings.
+        // `key` / `url` are null when the leg produced no uploadable file.
+        tracks: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              legId: { type: 'string' },
+              participantId: { type: ['string', 'null'] },
+              videoProducerId: { type: ['string', 'null'] },
+              audioProducerId: { type: ['string', 'null'] },
+              file: { type: ['string', 'null'] },
+              key: { type: ['string', 'null'] },
+              url: { type: ['string', 'null'] },
+              size: { type: 'integer', minimum: 0 },
+              startedAtMs: { type: 'integer', minimum: 0 },
+              endedAtMs: { type: 'integer', minimum: 0 },
+              endReason: { type: 'string' },
+              durationMs: { type: 'integer', minimum: 0 },
+              kind: { type: 'string', enum: ['av', 'video', 'audio'] },
+            },
+            required: ['kind'],
+            additionalProperties: true,
+          },
+        },
+        // Wave 3 / ADR-002 — canonical recording-shape identifier plus the
+        // registry version snapshotted at recording-start. Both are
+        // resolved unconditionally at :1755 (resolveRecordingProfile
+        // always returns a concrete profile).
+        recordingProfile: { type: 'string' },
+        profileVersion: { type: 'integer', minimum: 0 },
+        // Denormalized legacy flags — kept for one release window so older
+        // lvsWebhooks consumers keep working. Coerced with `=== true`, so
+        // always a boolean.
+        composePerPeer: { type: 'boolean' },
+        transcribe: { type: 'boolean' },
       },
-      required: ['channelArn', 'recordingId', 'segments', 'totalSize', 'durationMs', 'destination'],
+      required: [
+        'channelArn', 'recordingId', 'segments', 'totalSize', 'durationMs', 'destination',
+        'recordingProfile', 'profileVersion', 'composePerPeer', 'transcribe',
+      ],
       additionalProperties: false,
     },
   },
@@ -301,7 +388,7 @@ const declarations = [
     name: 'sfu.producer.added',
     transport: 'signal',
     producer: SFU_PRODUCER,
-    description: 'A mediasoup Producer was created on the cluster — either locally (isPiped=false) or by accepting a pipe from another pod (isPiped=true). Emitted from src/api/channels/index.js + src/api/channels/transports.js; cross-pod pipes are accepted via MeshPipeManager.handleRemoteProduce (PeerMessaging dispatcher).',
+    description: 'A mediasoup Producer was created on the cluster. Emitted from the WHIP path (src/api/channels/index.js:617), which also stamps displayName / userId / initial producer state, and from the transports produce path (src/api/channels/transports.js:110), which stamps displayName only. Both set isPiped:false — cross-pod pipes are NOT published on this bus: MeshPipeManager emits `producerPiped` / `producerUnpiped` on its own in-process EventEmitter (src/mesh/MeshPipeManager.js:829, :846) with `sourceNodeId` + `originalProducerId`, and those never reach streamEventsHub.',
     tags: ['sfu', 'control-plane', 'producer'],
     channel: 'stream-events',
     schema: {
@@ -310,12 +397,29 @@ const declarations = [
         channelArn: { type: 'string' },
         producerId: { type: 'string' },
         kind: { type: 'string', enum: ['audio', 'video'] },
+        // Optional defensively — see sfu.stream.started. Both emit sites
+        // resolve it (WHIP from the query/`whip-<ts>`, the transports
+        // path from the body or the transport it was created on).
         participantId: { type: 'string' },
+        // JWT `displayName` claim — undefined when the publisher token
+        // carries no name (both emit sites).
+        displayName: { type: 'string' },
+        // JWT `sub` (app user id) — WHIP path only, and only when the
+        // token carries it.
+        userId: { type: 'string' },
+        // Always false today; both emit sites hardcode it.
         isPiped: { type: 'boolean' },
-        sourceNode: { type: 'string' },
-        originalProducerId: { type: 'string' },
+        // Producer-state envelope replayed alongside the add so
+        // late-joiners see current mute without waiting for a PATCH.
+        // WHIP path only (index.js:620, defaults to { muted: false }).
+        state: {
+          type: 'object',
+          properties: { muted: { type: 'boolean' } },
+          required: ['muted'],
+          additionalProperties: true,
+        },
       },
-      required: ['channelArn', 'producerId', 'kind', 'participantId'],
+      required: ['channelArn', 'producerId', 'kind', 'isPiped'],
       additionalProperties: false,
     },
   },
@@ -324,7 +428,7 @@ const declarations = [
     name: 'sfu.producer.removed',
     transport: 'signal',
     producer: SFU_PRODUCER,
-    description: 'A mediasoup Producer was closed. Emitted when the underlying transport observer fires "close". Source: src/api/channels/index.js + src/api/channels/transports.js + MeshPipeManager.handleRemoteProduce for cross-pod pipes.',
+    description: 'A mediasoup Producer was closed — the underlying producer observer fired "close". Emitted from src/api/channels/index.js:624 and src/api/channels/transports.js:115. Both carry exactly { producerId, kind, participantId }: no isPiped and no sourceNode. Cross-pod pipe teardown is the in-process `producerUnpiped` EventEmitter signal (MeshPipeManager.js:846), not this event.',
     tags: ['sfu', 'control-plane', 'producer'],
     channel: 'stream-events',
     schema: {
@@ -333,11 +437,10 @@ const declarations = [
         channelArn: { type: 'string' },
         producerId: { type: 'string' },
         kind: { type: 'string', enum: ['audio', 'video'] },
+        // See sfu.producer.added — can be absent on the transports path.
         participantId: { type: 'string' },
-        isPiped: { type: 'boolean' },
-        sourceNode: { type: 'string' },
       },
-      required: ['channelArn', 'producerId', 'kind', 'participantId'],
+      required: ['channelArn', 'producerId', 'kind'],
       additionalProperties: false,
     },
   },
@@ -346,7 +449,7 @@ const declarations = [
     name: 'sfu.recording.state.changed',
     transport: 'signal',
     producer: SFU_PRODUCER,
-    description: 'Recording started or stopped for a channel. Pushed onto the per-channel stream-events bus so stage-WS subscribers (gateway HangoutOverlay) can drop their GET /:arn/recording poll. Source: src/recording/RecordingManager.js startRecording (isRecording=true) + stopRecording (isRecording=false).',
+    description: 'Recording started or stopped for a channel. Pushed onto the per-channel stream-events bus so stage-WS subscribers (gateway HangoutOverlay) can drop their GET /:arn/recording poll. All four emit sites go through _emitStateChange (src/recording/RecordingManager.js:501): single-file start (:948), per-peer start (:2433), finalize (:1837) and the zero-track prune (:1644). Only the prune carries pruned + reason.',
     tags: ['sfu', 'control-plane', 'recording'],
     channel: 'stream-events',
     schema: {
@@ -356,8 +459,13 @@ const declarations = [
         isRecording: { type: 'boolean' },
         recordingId: { type: 'string' },
         startedAt: { type: 'string', format: 'date-time' },
+        // Prune path only (:1644): the recording captured nothing
+        // playable, was deleted, and no completion webhook will follow.
+        pruned: { type: 'boolean' },
+        reason: { type: 'string' },
       },
-      required: ['channelArn', 'isRecording'],
+      // recordingId + startedAt are set by all four emit sites.
+      required: ['channelArn', 'isRecording', 'recordingId', 'startedAt'],
       additionalProperties: false,
     },
   },
@@ -383,18 +491,31 @@ const declarations = [
   // docs/handoffs/<date>-chat-bus-architecture.md (in event-catalog) for
   // the open architectural question on whether ban events should move
   // to a separate internal channel rather than sharing chat-bus:*.
+  //
+  // DISCRIMINATORS USE `enum`, NOT `const` (fixed 2026-09-07). Every
+  // frame below is pinned to one literal `Type` / `type`. That was
+  // written as `const: 'MESSAGE'`, which reads correctly but enforces
+  // nothing: the validator these declarations are graded by —
+  // distributed-core's JsonSchemaValidator, the one the event-catalog
+  // server runs on ingest — implements `enum` and has no `const`
+  // keyword at all (JsonSchemaValidator.js:164). A frame with
+  // `Type: 'ANYTHING'` validated clean. event-catalog's own copy of
+  // these events declares `enum: ['MESSAGE']`, so the two sides also
+  // fingerprinted differently for the same wire shape.
+
+
 
   {
     namespace: 'sfu',
     name: 'sfu.chat.message',
     transport: 'signal',
     producer: SFU_PRODUCER,
-    description: 'A chat message was sent by a participant. IVS Chat wire-protocol shape (PascalCase keys). Persisted by ChatHub before fanout. Source: src/chat/ChatHub.js:208.',
+    description: 'A chat message was sent by a participant. IVS Chat wire-protocol shape (PascalCase keys). Persisted by ChatHub before fanout. Source: src/chat/ChatHub.js:207-217.',
     tags: ['sfu', 'chat', 'ivs-parity'],
     schema: {
       type: 'object',
       properties: {
-        Type: { type: 'string', const: 'MESSAGE' },
+        Type: { type: 'string', enum: ['MESSAGE'] },
         Id: { type: 'string' },
         RequestId: { type: 'string' },
         Sender: {
@@ -403,13 +524,19 @@ const declarations = [
             UserId: { type: 'string' },
             Attributes: { type: 'object', additionalProperties: true },
           },
-          required: ['UserId'],
+          required: ['UserId', 'Attributes'],
+          // Loose like the parent object — this is the IVS Chat wire
+          // shape and is republished verbatim from peer pods.
+          additionalProperties: true,
         },
         Content: { type: 'string' },
         Attributes: { type: 'object', additionalProperties: true },
         SendTime: { type: 'string', format: 'date-time' },
       },
-      required: ['Type', 'Id', 'Sender', 'Content', 'SendTime'],
+      // Attributes / Sender.Attributes are always written (`|| {}` at
+      // ChatHub.js:212-216). RequestId is the only optional key — it is
+      // undefined unless the client supplied one.
+      required: ['Type', 'Id', 'Sender', 'Content', 'Attributes', 'SendTime'],
       additionalProperties: true,
     },
   },
@@ -423,12 +550,13 @@ const declarations = [
     schema: {
       type: 'object',
       properties: {
-        Type: { type: 'string', const: 'MESSAGE_DELETED' },
+        Type: { type: 'string', enum: ['MESSAGE_DELETED'] },
         Id: { type: 'string' },
         Reason: { type: 'string' },
         DeleteTime: { type: 'string', format: 'date-time' },
       },
-      required: ['Type', 'Id', 'DeleteTime'],
+      // Reason is always present — the emitter coerces with `reason || ''`.
+      required: ['Type', 'Id', 'Reason', 'DeleteTime'],
       additionalProperties: true,
     },
   },
@@ -442,12 +570,13 @@ const declarations = [
     schema: {
       type: 'object',
       properties: {
-        Type: { type: 'string', const: 'USER_DISCONNECTED' },
+        Type: { type: 'string', enum: ['USER_DISCONNECTED'] },
         UserId: { type: 'string' },
         Reason: { type: 'string' },
         DisconnectTime: { type: 'string', format: 'date-time' },
       },
-      required: ['Type', 'UserId', 'DisconnectTime'],
+      // Reason is always present — coerced with `reason || ''`.
+      required: ['Type', 'UserId', 'Reason', 'DisconnectTime'],
       additionalProperties: true,
     },
   },
@@ -461,12 +590,14 @@ const declarations = [
     schema: {
       type: 'object',
       properties: {
-        type: { type: 'string', const: 'user.banned' },
+        type: { type: 'string', enum: ['user.banned'] },
         userId: { type: 'string' },
         reason: { type: 'string' },
         durationSeconds: { type: ['integer', 'null'], minimum: 0 },
       },
-      required: ['type', 'userId'],
+      // Both are always written by chatBans.js:44 — `reason || ''` and
+      // `durationSeconds || null`.
+      required: ['type', 'userId', 'reason', 'durationSeconds'],
       additionalProperties: false,
     },
   },
@@ -480,7 +611,7 @@ const declarations = [
     schema: {
       type: 'object',
       properties: {
-        type: { type: 'string', const: 'user.unbanned' },
+        type: { type: 'string', enum: ['user.unbanned'] },
         userId: { type: 'string' },
       },
       required: ['type', 'userId'],
