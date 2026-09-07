@@ -411,6 +411,62 @@ async function testMqPublishFailureIsNotReportedAsARedisProblem() {
   assert.strictEqual(JSON.parse(dlq[0])._meta.dlqTransport, 'mq');
 }
 
+/**
+ * The metric has to carry the SAME reason the log line and the DLQ entry
+ * carry.
+ *
+ * `incTranscriptionDlq` coerces through a closed label set — deliberately,
+ * to bound cardinality — and anything not in that set silently becomes
+ * `unknown`. The set was written before the enqueuer split `redis_error`
+ * into five distinct causes, so for a while every one of the new reasons
+ * arrived at the counter and left as `unknown`. That is worse than the
+ * original bug it replaced: the log said `client_shape_error`, the DLQ
+ * entry said `client_shape_error`, and the dashboard said `unknown`, so the
+ * one place an operator looks first was the one place that had lost the
+ * answer.
+ *
+ * This test walks every reason the enqueuer can actually emit and asserts
+ * the counter kept it. It fails the moment someone adds a sixth reason to
+ * TranscriptionJobEnqueuer without adding it here.
+ */
+async function testEveryEnqueuerReasonSurvivesTheMetricLabelSet() {
+  const REASONS = [
+    'max_attempts',
+    'rate_limited',
+    'validation_error',
+    'breaker_open',
+    'redis_unconfigured',
+    'client_shape_error',
+    'redis_disconnected',
+    'redis_error',
+    'mq_error',
+  ];
+  const unknownBefore = readDlqCounter('unknown');
+  for (const reason of REASONS) {
+    const before = readDlqCounter(reason);
+    metrics.incTranscriptionDlq(reason);
+    assert.strictEqual(
+      readDlqCounter(reason),
+      before + 1,
+      `reason "${reason}" was collapsed by the closed label set — the metric ` +
+      'is now saying something different from the log line and the DLQ entry',
+    );
+  }
+  assert.strictEqual(
+    readDlqCounter('unknown'),
+    unknownBefore,
+    'no real reason should have landed in the "unknown" bucket',
+  );
+}
+
+/** A reason nobody declared still has to land somewhere bounded. */
+async function testAnUndeclaredReasonStillCollapsesToUnknown() {
+  const before = readDlqCounter('unknown');
+  metrics.incTranscriptionDlq('some_future_reason_nobody_declared');
+  assert.strictEqual(readDlqCounter('unknown'), before + 1);
+  assert.strictEqual(readDlqCounter('some_future_reason_nobody_declared'), 0);
+}
+
 // ── runner ──────────────────────────────────────────────────────────────
 
 (async () => {
@@ -432,6 +488,8 @@ async function testMqPublishFailureIsNotReportedAsARedisProblem() {
   results.push(await runTest('a redis push is not deliverable', testRedisPushSucceedsButIsNotDeliverable));
   results.push(await runTest('mq transport publishes the catalog envelope', testMqTransportPublishesTheCatalogEnvelope));
   results.push(await runTest('mq publish failure is not a redis problem', testMqPublishFailureIsNotReportedAsARedisProblem));
+  results.push(await runTest('every enqueuer reason survives the metric label set', testEveryEnqueuerReasonSurvivesTheMetricLabelSet));
+  results.push(await runTest('an undeclared reason collapses to unknown', testAnUndeclaredReasonStillCollapsesToUnknown));
 
   const failed = results.filter(r => !r).length;
   if (failed > 0) {

@@ -518,8 +518,26 @@ const recordingUploadSeconds = new promClient.Histogram({
   registers: [register],
 });
 
+// Keep this list in sync with the reason table in
+// src/recording/TranscriptionJobEnqueuer.js. It is the whole point of that
+// split: every enqueue failure used to be reported as `redis_error`, and
+// when the real cause was `client.rPush is not a function` the metric sent
+// an operator to look at a Redis that was perfectly healthy. If a reason
+// the enqueuer emits is missing here, closedSet silently coerces it to
+// `unknown` and the dashboard goes back to lying — quieter than before,
+// because the log line and the DLQ entry now disagree with the graph.
 const _TRANSCRIPTION_DLQ_REASONS = closedSet(
-  ['max_attempts', 'rate_limited', 'validation_error', 'redis_error', 'breaker_open', 'unknown'],
+  [
+    // Retry/backpressure outcomes.
+    'max_attempts', 'rate_limited', 'validation_error', 'breaker_open',
+    // Enqueue-transport outcomes — see TranscriptionJobEnqueuer header.
+    'redis_unconfigured',  // no redis handle was supplied at all
+    'client_shape_error',  // handle isn't a node-redis client (rPush missing)
+    'redis_disconnected',  // real client reporting itself not open
+    'redis_error',         // genuine rPush failure
+    'mq_error',            // message-queue transport refused/unreachable
+    'unknown',
+  ],
   { fallback: 'unknown' }
 );
 function incTranscriptionDlq(reason) {

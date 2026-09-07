@@ -71,6 +71,83 @@ to attribute. Either:
 
 ## Local dev
 
+### Running without Tilt (the usual laptop case)
+
+Neither this worker nor the message-queue it consumes from starts with a
+plain `node src/server.js` — both are Tilt resources. That is why a local
+recording that opts into transcription sits on "Generating summary": the
+job is published to a queue nothing is listening on, and the recording
+stays there until the transcript endpoint's stall timer gives up roughly
+twenty minutes later. Every other part of the chain already works.
+
+```bash
+cd services/transcription-worker
+./scripts/run-local.sh --with-mq
+```
+
+That starts the message-queue on port 3004 if nothing is answering there,
+waits for it, and then runs the worker as a host process. Drop `--with-mq`
+if you already have a message-queue up. Add `--once` to drain a single job
+and exit. `--help` lists the environment overrides.
+
+**The port is load-bearing.** platform-api publishes to
+`MESSAGE_QUEUE_URL`, which defaults to `http://localhost:3004`. A worker
+pointed anywhere else is a worker on a different queue, and the recording
+still stalls — with no error on either side, because both processes are
+individually healthy.
+
+Doing it by hand is three commands:
+
+```bash
+# 1. message-queue, on the port platform-api already publishes to.
+#    The default store is in-memory, so no DynamoDB is needed. `npm run dev`
+#    (tsx) rather than `npm start`: the committed dist/ goes stale on
+#    src-only commits.
+cd ~/Projects/message-queue && PORT=3004 SCHEMA_VALIDATION_ENABLED=false npm run dev
+
+# 2. the ASR worker. OpenSuperWhisper is the macOS host engine; faster-whisper
+#    is the in-container one and wants a multi-GB model cache.
+cd ~/Projects/live-video-streaming/services/transcription-worker
+MQ_URL=http://127.0.0.1:3004 \
+TRANSCRIPTION_ENGINE=opensuperwhisper \
+RECORDING_DESTINATION=local \
+RECORDING_DIR=/tmp/recordings \
+LVS_BASE_URL=http://127.0.0.1:3901 \
+./.venv/bin/python -m src.worker
+
+# 3. nothing. platform-api's lvs-webhook is already the producer, and its
+#    transcription-summary-consumer is already subscribed to the result.
+```
+
+Ordering does not matter: the worker creates both queues at startup, and
+re-creates them on any 404 (the in-memory store loses them on an MQ
+restart).
+
+#### Verified chain, and where it stops
+
+End-to-end on a laptop, from `recording.completed` to a served transcript,
+takes about 1.5s for a 40-second single-leg recording:
+
+```
+LVS recording.completed
+  → platform-api /hooks/lvs/recording   (row → transcriptStatus=pending)
+  → MQ transcription-job-queued
+  → this worker (OpenSuperWhisper)      (writes transcript.json beside the mp4s)
+  → MQ transcription-transcript-ready
+  → platform-api transcription-summary-consumer
+  → GET /api/recordings/:id/transcript  → 200 with the transcript
+```
+
+The last step is where it stops on a machine with no Anthropic
+credentials: the summary consumer calls an LLM to write the markdown
+summary, and when that throws it marks the row `failed` — even though the
+transcript itself was produced and is servable. The UI then reports the
+LLM error for both panels. If you see
+`Could not resolve authentication method`, the transcript is fine and only
+the summary is missing.
+
+### Under Tilt
+
 Tiltfile mounts this directory as the docker_build context. The image
 pre-caches the Whisper model at build time so cold-start is ~5s rather
 than ~30s. Rebuild on requirements.txt or Dockerfile change; src/*.py
