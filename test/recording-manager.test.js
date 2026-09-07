@@ -931,15 +931,45 @@ function mockTranscriptionEnqueuer() {
   };
 }
 
+// Minimal multi-leg fixture: one finalized participant leg with no ffmpeg
+// process and no output file.
+//
+// This replaces the `perPeerUploads` shortcut these tests used to take.
+// `session.perPeerUploads` was read by RecordingManager's finalize but
+// assigned by nothing in src/ — a branch only these tests ever reached — so
+// it was removed on 2026-09-07. `legSessions` is the real (and only) way
+// record.tracks[] gets populated, which is what bypasses the zero-track
+// prune gate and lets finalize reach _persistRecord + the transcription
+// enqueue decision.
+//
+// `outFile: null` keeps the leg file-less: the R3 block then leaves key/url
+// null and size 0 without touching the filesystem or a storage backend.
+// `proc` absent means the leg-shutdown await resolves immediately.
+function fakeLegSession(participantId, legId = 'leg-001') {
+  const now = Date.now();
+  return {
+    leg: {
+      legId,
+      participantId,
+      videoProducerId: `${participantId}-v`,
+      audioProducerId: `${participantId}-a`,
+    },
+    outFile: null,
+    startedAt: now - 2000,
+    endedAt: now,
+    endReason: 'recording-stopped',
+  };
+}
+
 async function testTranscriptionEnqueueFiresWhenTranscribeTrue() {
   // Verify: when recordingConfiguration.transcribe=true, finalize calls
   // transcriptionEnqueuer.enqueue() with recordingId + channelArn + tracks.
   //
   // Strategy: inject a minimal fake session into activeRecordings that has
-  // perPeerUploads populated (so the zero-tracks prune gate is bypassed) and
-  // a mock ffmpegProc that is already exited (so stopRecording flows straight
-  // to finalize without waiting on SIGTERM). This is the same pattern the
-  // real multi-leg path uses — perPeerUploads → tracks[].
+  // one legSession (so record.tracks[] is populated and the zero-tracks prune
+  // gate is bypassed) and a mock ffmpegProc that is already exited (so
+  // stopRecording flows straight to finalize without waiting on SIGTERM).
+  // legSessions → tracks[] is the real multi-leg path.
   const RecordingManager = require('../src/recording/RecordingManager');
   const outputDir = path.join(__dirname, '../.tmp/test-recordings-tx-true');
   const txEnqueuer = mockTranscriptionEnqueuer();
@@ -984,7 +1014,7 @@ async function testTranscriptionEnqueueFiresWhenTranscribeTrue() {
     outputDir,
   });
 
-  // Inject a minimal fake session. perPeerUploads gives us one track entry
+  // Inject a minimal fake session. One legSession gives us one track entry
   // so the zero-track prune gate is bypassed and finalize proceeds to
   // _persistRecord + enqueue.
   const fakeExitedProc = new (require('events').EventEmitter)();
@@ -1004,10 +1034,8 @@ async function testTranscriptionEnqueueFiresWhenTranscribeTrue() {
     sdpPath: path.join(outputDir, 'fake-seg-dir', 'input.sdp'),
     _stopping: false,
     ffmpegProc: fakeExitedProc,
-    // perPeerUploads → record.tracks (bypasses zero-track prune).
-    perPeerUploads: [
-      { participantId: 'p1', key: 'key/a.mp4', url: 'https://example.com/a.mp4', size: 1024 },
-    ],
+    // legSessions → record.tracks (bypasses zero-track prune).
+    legSessions: [fakeLegSession('p1')],
   };
 
   // Create the segDir so _persistRecord's fs.mkdirSync doesn't throw.
@@ -1025,13 +1053,18 @@ async function testTranscriptionEnqueueFiresWhenTranscribeTrue() {
     'recordingId must be a non-empty string');
   assert.strictEqual(job.channelArn, arn, 'channelArn must match the channel arn');
   assert.ok(Array.isArray(job.tracks), 'tracks must be an array');
-  assert.strictEqual(job.tracks.length, 1, 'one track entry expected from perPeerUploads');
+  assert.strictEqual(job.tracks.length, 1, 'one track entry expected from legSessions');
+  assert.strictEqual(job.tracks[0].participantId, 'p1',
+    'the track must carry the leg participantId so the transcript can be attributed');
+  assert.ok(!Object.prototype.hasOwnProperty.call(job, 'composedUrl'),
+    'composedUrl must not be on the transcription job — record.composedUrl is never assigned, '
+    + 'and compose has not even run at enqueue time');
 }
 
 async function testTranscriptionEnqueueNoopWhenTranscribeFalse() {
   // Verify: when transcribe is absent/false, enqueuer.enqueue() is NOT called
   // even when the recording has valid tracks and reaches the enqueue decision
-  // point. Uses the same fake-session approach as the transcribe=true test so
+  // point. Uses the same legSession fake-session approach as the transcribe=true test so
   // the assertion validates the actual branch, not the prune short-circuit.
   const RecordingManager = require('../src/recording/RecordingManager');
   const outputDir = path.join(__dirname, '../.tmp/test-recordings-tx-false');
@@ -1092,9 +1125,7 @@ async function testTranscriptionEnqueueNoopWhenTranscribeFalse() {
     sdpPath: path.join(outputDir, 'fake-seg-dir', 'input.sdp'),
     _stopping: false,
     ffmpegProc: fakeExitedProc,
-    perPeerUploads: [
-      { participantId: 'p2', key: 'key/b.mp4', url: 'https://example.com/b.mp4', size: 512 },
-    ],
+    legSessions: [fakeLegSession('p2')],
   };
 
   require('fs').mkdirSync(fakeSession.segDir, { recursive: true });
@@ -1172,9 +1203,7 @@ async function testTranscriptionEnqueueNoopWhenEnqueuerAbsent() {
     sdpPath: path.join(outputDir, 'fake-seg-dir', 'input.sdp'),
     _stopping: false,
     ffmpegProc: fakeExitedProc,
-    perPeerUploads: [
-      { participantId: 'p3', key: 'key/c.mp4', url: 'https://example.com/c.mp4', size: 768 },
-    ],
+    legSessions: [fakeLegSession('p3')],
   };
 
   require('fs').mkdirSync(fakeSession.segDir, { recursive: true });
@@ -1336,7 +1365,6 @@ async function testSinglePublisherPersistsWithSegments() {
   // Inject a session that simulates a completed single-publisher recording:
   //   - segments[] has one entry (the recording_00000.mp4 was uploaded)
   //   - legSessions is absent (not multi-leg)
-  //   - perPeerUploads is absent
   // This is the exact shape that triggered the bug.
 
   const RecordingManager = require('../src/recording/RecordingManager');
@@ -1398,7 +1426,7 @@ async function testSinglePublisherPersistsWithSegments() {
     sdpPath: path.join(segDir, 'input.sdp'),
     _stopping: false,
     ffmpegProc: fakeExitedProc,
-    // No perPeerUploads, no legSessions — this is the single-publisher shape.
+    // No legSessions — this is the single-publisher shape.
   };
 
   mgr.activeRecordings.set(arn, fakeSession);

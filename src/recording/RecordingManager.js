@@ -1438,20 +1438,13 @@ class RecordingManager {
     stageComposeMs = Date.now() - stageComposeStart;
     if (composeRan) _emitStage('compose', stageComposeMs, composeStageOutcome);
 
-    // R2 — populate tracks[] from per-peer outputs (with their uploaded
-    // segment URLs). tracks[] is the raw-download / transcription view;
-    // composed.mp4 is the playback target. See the segments[] note below
-    // for why segments[] is NOT used as a playback fallback here.
-    if (Array.isArray(s.perPeerUploads) && s.perPeerUploads.length > 0) {
-      record.tracks = s.perPeerUploads.map((t) => ({
-        participantId: t.participantId,
-        userId: t.userId,
-        key: t.key,
-        url: t.url,
-        size: t.size,
-        kind: t.kind || 'av',
-      }));
-    }
+    // (An `s.perPeerUploads` branch used to sit here, mapping a
+    // pre-uploaded per-peer list onto record.tracks. Nothing in this
+    // codebase ever assigned `session.perPeerUploads` — the multi-leg
+    // path builds and uploads its tracks in the R3 block below — so the
+    // branch was unreachable in production and only ever exercised by
+    // tests that set the field themselves. Removed 2026-09-07; the R3
+    // block is the one and only writer of record.tracks.)
 
     // R3 — when the recording ran in multi-leg mode, finalize each leg:
     // upload the peer mp4 + emit a transcription-ready tracks[] entry per
@@ -1762,9 +1755,30 @@ class RecordingManager {
         // W8 — thumbnail surfaced to webhook consumers (platform-api
         // persists into video-call-recordings.thumbnailUrl).
         thumbnailUrl: record.thumbnailUrl,
-        // R2 — composed playback URL + per-peer raw tracks. Empty when
-        // single-producer / compose disabled / compose failed.
-        composedUrl: record.composedUrl,
+        // NO composedUrl here — deliberately. It used to be sent as
+        // `record.composedUrl`, a property nothing in this file ever
+        // assigns, so the key was `undefined` at every emit and vanished
+        // in JSON.stringify: platform-api (routes/lvsWebhooks.ts) has been
+        // reading a field that could never arrive.
+        //
+        // It cannot be populated from here either. Compose is a
+        // fire-and-forget background job kicked off AFTER this webhook
+        // (:1656), and it writes `composedSegment` — not `composedUrl` —
+        // via updateComposedSegment(). By the time a composed render
+        // exists, this webhook has long since fired and never fires again.
+        //
+        // The composed URL is published two other ways, and those are the
+        // supported ones:
+        //   * signal `recording.compose.completed` on streamEventsHub
+        //     (:4093), carrying composedSegment.url — declared upstream as
+        //     sfu.recording.compose.completed;
+        //   * pull: GET /api/channels/:arn/recordings/:id/composed-url-current
+        //     (api/recordings/composed-url.js), which re-derives it live.
+        //
+        // Do NOT "fix" this by emitting a compose webhook: platform-api
+        // routes webhooks by substring, and a type containing both
+        // "recording" and "completed" would be mistaken for a finished
+        // recording.
         tracks: record.tracks,
         // Wave 3 / ADR-002 — canonical recording-shape identifier.
         // Platform-api lvsWebhooks reads this to decide whether to
@@ -1803,12 +1817,26 @@ class RecordingManager {
         tracks: txTracks,
         durationMs: record.durationMs,
         destination: record.destination,
-        composedUrl: record.composedUrl || null,
+        // (no composedUrl — see the webhook block above: it was always
+        // null here for the same reason, and compose has not run yet
+        // anyway. Transcription reads tracks[], not the composed grid.)
         recordingProfile: webhookProfile.profile,
       }).then(
         (r) => {
-          if (r.ok) {
-            log.info({ arn, recordingId: record.recordingId, entryId: r.entryId },
+          if (r.ok && r.deliverable === false) {
+            // Stored, and nobody is watching where it was stored. Saying
+            // "enqueued" here is the log-line half of the same false promise
+            // the UI makes when it shows "Generating summary" forever: the
+            // Redis list this landed on has no consumer anywhere in the
+            // stack (the Python worker reads the message-queue service).
+            // Set LVS_TRANSCRIPTION_MQ_URL, or leave it to platform-api's
+            // lvs-webhook, which publishes to the transport that is read.
+            log.warn({
+              arn, recordingId: record.recordingId, entryId: r.entryId,
+              transport: r.transport, queue: r.queue,
+            }, 'transcription job stored on a queue with no consumer — no transcript will be produced from this path');
+          } else if (r.ok) {
+            log.info({ arn, recordingId: record.recordingId, entryId: r.entryId, transport: r.transport },
               'transcription job enqueued');
           } else {
             log.warn({ arn, recordingId: record.recordingId, reason: r.reason, entryId: r.entryId },

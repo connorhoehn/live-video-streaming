@@ -118,7 +118,7 @@ async function testWrapperReportingDisconnectedIsTreatedAsDown() {
   const q = new TranscriptionJobEnqueuer({ redis: wrapper });
   const result = await q.enqueue(VALID_PAYLOAD);
   assert.strictEqual(result.ok, false, 'a disconnected wrapper is not usable');
-  assert.strictEqual(result.reason, 'redis_error');
+  assert.strictEqual(result.reason, 'redis_disconnected');
 }
 
 
@@ -271,11 +271,144 @@ async function testRedisErrorRoutesToDlq() {
 }
 
 async function testRedisDisconnectedRoutesToDlq() {
-  const redis = { isOpen: false };
+  const redis = mockRedis();
+  redis.isOpen = false;
   const q = new TranscriptionJobEnqueuer({ redis });
   const result = await q.enqueue(VALID_PAYLOAD);
   assert.strictEqual(result.ok, false);
-  assert.strictEqual(result.reason, 'redis_error');
+  // Not `redis_error`: a real client that reports itself closed is a
+  // different investigation from a command that blew up mid-flight.
+  assert.strictEqual(result.reason, 'redis_disconnected');
+}
+
+// ── DLQ reasons must name the actual defect ─────────────────────────────
+//
+// Everything used to be filed as `redis_error`. The one that cost the most
+// was `client.rPush is not a function` — a wrapper passed where a client was
+// expected — because the DLQ entry and the log line both accused Redis, and
+// Redis was healthy. These tests pin each cause to its own reason so the
+// next reader is sent to the right system.
+
+async function testNoRedisHandleIsNotAnOutage() {
+  const q = new TranscriptionJobEnqueuer({ redis: null });
+  const result = await q.enqueue(VALID_PAYLOAD);
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.reason, 'redis_unconfigured',
+    'never configured is not the same as unreachable');
+}
+
+async function testNonClientHandleReportsShapeNotOutage() {
+  // Exactly the historical bug: a RedisMeshState-shaped wrapper that holds
+  // no usable client. Reporting this as `redis_error` sent every
+  // investigation to Redis, which was fine the whole time.
+  const wrapper = { connected: true, registerStream() {}, getActiveStreams() {} };
+  const q = new TranscriptionJobEnqueuer({ redis: wrapper });
+  const result = await q.enqueue(VALID_PAYLOAD);
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.reason, 'client_shape_error');
+}
+
+async function testNotAFunctionThrowIsClassifiedAsShapeError() {
+  // A client that passes the rPush existence check and then throws a
+  // TypeError anyway — still a code defect, still not an outage.
+  const redis = {
+    isOpen: true,
+    rPush() { throw new TypeError('client.rPush is not a function'); },
+  };
+  const q = new TranscriptionJobEnqueuer({ redis });
+  const result = await q.enqueue(VALID_PAYLOAD);
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.reason, 'client_shape_error');
+}
+
+async function testDlqEntryCarriesTheErrorName() {
+  const redis = mockRedis({ failingRPush: true });
+  // A working handle for the DLQ push itself, so the entry is readable.
+  const dlqStore = mockRedis();
+  const q = new TranscriptionJobEnqueuer({ redis });
+  q._resolveClient = ((orig) => function () {
+    // First call (the enqueue) gets the failing client; the DLQ push gets a
+    // working one, which is what a real deployment has (the same client,
+    // one bad command).
+    return this._used ? { client: dlqStore, reason: null, detail: null }
+      : (this._used = true, orig.call(this));
+  })(TranscriptionJobEnqueuer.prototype._resolveClient);
+  await q.enqueue(VALID_PAYLOAD);
+  const dlq = dlqStore._lists['transcription-job-queued:dlq'] || [];
+  assert.strictEqual(dlq.length, 1, 'the failure was filed');
+  const stored = JSON.parse(dlq[0]);
+  assert.strictEqual(stored._meta.dlqReason, 'redis_error');
+  assert.strictEqual(stored._meta.dlqErrorName, 'Error',
+    'the thrown constructor name is preserved — a TypeError here would mean a wiring bug');
+  assert.strictEqual(stored._meta.dlqTransport, 'redis');
+}
+
+// ── transports: which one has a consumer ────────────────────────────────
+
+async function testRedisPushSucceedsButIsNotDeliverable() {
+  // The push works. Nothing reads that list — the Python worker long-polls
+  // the message-queue HTTP service. `ok` alone would let the caller log
+  // "transcription job enqueued" for a job that will never be processed.
+  const redis = mockRedis();
+  const q = new TranscriptionJobEnqueuer({ redis, mqUrl: null });
+  const result = await q.enqueue(VALID_PAYLOAD);
+  assert.strictEqual(result.ok, true, 'the push itself succeeded');
+  assert.strictEqual(result.transport, 'redis');
+  assert.strictEqual(result.deliverable, false,
+    'a Redis-only enqueue must not claim a consumer it does not have');
+}
+
+async function testMqTransportPublishesTheCatalogEnvelope() {
+  // The worker reads job fields out of `payload` (worker.py _unwrap_envelope).
+  // A bare payload would be accepted by the queue and then classified
+  // malformed and DELETED, which looks identical to "no job was ever sent".
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    calls.push({ url, body: init && init.body ? JSON.parse(init.body) : null });
+    return { ok: true, status: 200 };
+  };
+  const q = new TranscriptionJobEnqueuer({
+    redis: mockRedis(), mqUrl: 'http://localhost:3004/', fetch: fakeFetch,
+  });
+  const result = await q.enqueue(VALID_PAYLOAD);
+
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(result.transport, 'mq');
+  assert.strictEqual(result.deliverable, true, 'the MQ transport has a consumer');
+
+  const ensure = calls.find(c => c.url.endsWith('/api/v1/queues'));
+  assert.ok(ensure, 'ensures the queue exists — MQ does not auto-create on receive');
+  assert.strictEqual(ensure.body.queue_name, 'transcription-job-queued');
+
+  const publish = calls.find(c => c.url.includes('/messages'));
+  assert.ok(publish, 'publishes onto the jobs queue');
+  assert.strictEqual(
+    publish.url,
+    'http://localhost:3004/api/v1/queues/transcription-job-queued/messages',
+    'trailing slash on mqUrl must not double up',
+  );
+  const envelope = JSON.parse(publish.body.message_body);
+  assert.strictEqual(envelope.eventName, 'transcription:job.queued');
+  assert.strictEqual(envelope.payload.recordingId, 'rec-1');
+  assert.strictEqual(envelope.payload.channelArn, 'arn:test:transcribe');
+  assert.ok(Array.isArray(envelope.payload.tracks), 'tracks survive the envelope');
+  assert.ok(envelope.metadata && envelope.metadata.id, 'metadata carries the entry id');
+}
+
+async function testMqPublishFailureIsNotReportedAsARedisProblem() {
+  const fakeFetch = async (url) => url.endsWith('/messages')
+    ? { ok: false, status: 503 }
+    : { ok: true, status: 200 };
+  const redis = mockRedis();
+  const q = new TranscriptionJobEnqueuer({
+    redis, mqUrl: 'http://localhost:3004', fetch: fakeFetch,
+  });
+  const result = await q.enqueue(VALID_PAYLOAD);
+  assert.strictEqual(result.ok, false);
+  assert.strictEqual(result.reason, 'mq_error');
+  const dlq = redis._lists['transcription-job-queued:dlq'] || [];
+  assert.strictEqual(dlq.length, 1, 'still filed to the Redis DLQ');
+  assert.strictEqual(JSON.parse(dlq[0])._meta.dlqTransport, 'mq');
 }
 
 // ── runner ──────────────────────────────────────────────────────────────
@@ -292,6 +425,13 @@ async function testRedisDisconnectedRoutesToDlq() {
   results.push(await runTest('redis disconnected routes to DLQ', testRedisDisconnectedRoutesToDlq));
   results.push(await runTest('accepts a RedisMeshState wrapper', testAcceptsARedisMeshStateWrapper));
   results.push(await runTest('a disconnected wrapper is treated as down', testWrapperReportingDisconnectedIsTreatedAsDown));
+  results.push(await runTest('no redis handle is not an outage', testNoRedisHandleIsNotAnOutage));
+  results.push(await runTest('a non-client handle reports a shape error', testNonClientHandleReportsShapeNotOutage));
+  results.push(await runTest('a not-a-function throw is a shape error', testNotAFunctionThrowIsClassifiedAsShapeError));
+  results.push(await runTest('DLQ entries carry the thrown error name', testDlqEntryCarriesTheErrorName));
+  results.push(await runTest('a redis push is not deliverable', testRedisPushSucceedsButIsNotDeliverable));
+  results.push(await runTest('mq transport publishes the catalog envelope', testMqTransportPublishesTheCatalogEnvelope));
+  results.push(await runTest('mq publish failure is not a redis problem', testMqPublishFailureIsNotReportedAsARedisProblem));
 
   const failed = results.filter(r => !r).length;
   if (failed > 0) {
