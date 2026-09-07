@@ -88,6 +88,41 @@ const VALID_PAYLOAD = {
 
 // ── tests ───────────────────────────────────────────────────────────────
 
+/**
+ * app.js hands this class `channelRedis`, which is a RedisMeshState — a domain
+ * wrapper with registerStream/getActiveStreams and no `rPush` on it, holding
+ * the real client on `.client`. The accessor used to return that wrapper
+ * as-is: `isOpen` is undefined on it, so the connected-check waved it through,
+ * and every enqueue died on `client.rPush is not a function`, was caught, and
+ * was filed to the DLQ as a `redis_error`. No recording was ever transcribed,
+ * while the logs blamed a Redis problem that did not exist.
+ */
+async function testAcceptsARedisMeshStateWrapper() {
+  const inner = mockRedis();
+  const wrapper = {
+    connected: true,
+    client: inner,
+    // The wrapper's own surface — none of it is what this class needs.
+    registerStream() {},
+    getActiveStreams() {},
+  };
+  const q = new TranscriptionJobEnqueuer({ redis: wrapper });
+  const result = await q.enqueue(VALID_PAYLOAD);
+
+  assert.strictEqual(result.ok, true, 'enqueue succeeds through the wrapper');
+  assert.strictEqual(inner._lists['transcription-job-queued'].length, 1, 'landed on the live queue');
+}
+
+async function testWrapperReportingDisconnectedIsTreatedAsDown() {
+  const wrapper = { connected: false, client: mockRedis() };
+  const q = new TranscriptionJobEnqueuer({ redis: wrapper });
+  const result = await q.enqueue(VALID_PAYLOAD);
+  assert.strictEqual(result.ok, false, 'a disconnected wrapper is not usable');
+  assert.strictEqual(result.reason, 'redis_error');
+}
+
+
+
 async function testHappyPathEnqueue() {
   const redis = mockRedis();
   const q = new TranscriptionJobEnqueuer({ redis });
@@ -255,6 +290,8 @@ async function testRedisDisconnectedRoutesToDlq() {
   results.push(await runTest('rate_limited DLQ entries trip the breaker', testRateLimitedReasonAlsoTripsBreaker));
   results.push(await runTest('redis push error routes to DLQ', testRedisErrorRoutesToDlq));
   results.push(await runTest('redis disconnected routes to DLQ', testRedisDisconnectedRoutesToDlq));
+  results.push(await runTest('accepts a RedisMeshState wrapper', testAcceptsARedisMeshStateWrapper));
+  results.push(await runTest('a disconnected wrapper is treated as down', testWrapperReportingDisconnectedIsTreatedAsDown));
 
   const failed = results.filter(r => !r).length;
   if (failed > 0) {

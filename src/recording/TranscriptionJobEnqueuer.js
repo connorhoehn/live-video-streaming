@@ -88,12 +88,41 @@ class TranscriptionJobEnqueuer {
 
   // Returns the redis client when usable, else null. Callers use the
   // null to short-circuit (push to in-memory DLQ for tests, etc.).
+  /**
+   * The raw node-redis client, whichever shape we were handed.
+   *
+   * app.js passes `channelRedis`, which is a RedisMeshState — a domain wrapper
+   * with registerStream/getActiveStreams and no `rPush` on it at all. This
+   * used to return that wrapper as-is: `isOpen` is undefined on it, so the
+   * connected-check waved it through, and every enqueue then died on
+   * `client.rPush is not a function`, was caught, and was filed to the DLQ as
+   * a `redis_error`. So NO recording was ever transcribed, while the logs
+   * described a Redis problem that did not exist.
+   *
+   * Verified from a real recording: `enqueue redis error —
+   * client.rPush is not a function`, followed by
+   * `transcription job routed to DLQ`, with Redis perfectly healthy.
+   *
+   * RecordingSessionRegistry, handed the same wrapper, already unwraps
+   * `_redis.client`. ViewerTracker had this identical bug and was fixed the
+   * same day — the wrapper is easy to mistake for a client because it holds
+   * one.
+   */
   _client() {
     const r = this.redis;
     if (!r) return null;
-    // node-redis v4 sets `.isOpen` true when connected.
-    if (typeof r.isOpen === 'boolean' && !r.isOpen) return null;
-    return r;
+    // Already a raw client: node-redis v4 sets `.isOpen` true when connected.
+    if (typeof r.rPush === 'function') {
+      return typeof r.isOpen === 'boolean' && !r.isOpen ? null : r;
+    }
+    // A wrapper holding one. `connected` is RedisMeshState's own flag.
+    const inner = r.client;
+    if (inner && typeof inner.rPush === 'function') {
+      if (typeof r.connected === 'boolean' && !r.connected) return null;
+      if (typeof inner.isOpen === 'boolean' && !inner.isOpen) return null;
+      return inner;
+    }
+    return null;
   }
 
   /**
