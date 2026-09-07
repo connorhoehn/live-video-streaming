@@ -413,6 +413,48 @@ export function buildParticipantView({
   return result;
 }
 
+/**
+ * Open the local camera and microphone, and do not let a busy camera cost you
+ * the call.
+ *
+ * Another app holding the webcam — a second tab, Zoom, Photo Booth — rejects
+ * the whole getUserMedia, so asking for video AND audio got you neither and
+ * the call ended before it started. Observed in the browser as
+ * NotReadableError "Could not start video source", after which the session
+ * goes to `failed` and HangoutOverlay tears it down: a call button that
+ * appears to do nothing, with the real reason never reaching the person.
+ *
+ * Audio is the part of a call that carries the meeting, so a camera that
+ * cannot be opened is reported and stepped over. Every other failure stays
+ * fatal — a refused permission or a machine with no devices leaves nothing to
+ * join with, and pretending otherwise would only move the confusion later.
+ *
+ * @param {MediaStreamConstraints} constraints
+ * @returns {Promise<{stream: MediaStream|null, videoUnavailable: string|null, error: string|null}>}
+ */
+export async function acquireLocalMedia(constraints) {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    return { stream, videoUnavailable: null, error: null };
+  } catch (e) {
+    const name = (e && e.name) || '';
+    // The camera exists and was granted, but something else is using it.
+    // TrackStartError is the older Chrome spelling; AbortError shows up when
+    // the OS hands back a device it cannot start.
+    const cameraBusy = name === 'NotReadableError' || name === 'TrackStartError' || name === 'AbortError';
+    const canDropVideo = Boolean(constraints.video) && Boolean(constraints.audio);
+    if (!cameraBusy || !canDropVideo) {
+      return { stream: null, videoUnavailable: null, error: (e && e.message) || String(e) };
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: constraints.audio, video: false });
+      return { stream, videoUnavailable: 'Camera unavailable — joined with audio only.', error: null };
+    } catch (audioErr) {
+      return { stream: null, videoUnavailable: null, error: (audioErr && audioErr.message) || String(audioErr) };
+    }
+  }
+}
+
 export function useLVSHangout(opts) {
   const {
     stageToken,
@@ -502,6 +544,11 @@ export function useLVSHangout(opts) {
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [isCameraEnabled, setIsCameraEnabled] = useState(false);
   const [error, setError] = useState(null);
+  // Set when the call is UP but the camera could not be opened. Deliberately
+  // NOT `error`: consumers treat that as fatal, and HangoutOverlay ends the
+  // whole session on it — which is how a busy webcam used to destroy a call
+  // that had perfectly good audio.
+  const [videoUnavailable, setVideoUnavailable] = useState(null);
   const [connectionState, setConnectionState] = useState('idle');
   const [, setNowTick] = useState(0);  // forces re-render for subscriberMs
 
@@ -852,7 +899,10 @@ export function useLVSHangout(opts) {
       try {
         // 1. Get user media (capture is hook-owned, per realtime-modules contract).
         const constraints = media ?? DEFAULT_MEDIA;
-        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        const acquired = await acquireLocalMedia(constraints);
+        if (!acquired.stream) throw new Error(`getUserMedia failed: ${acquired.error}`);
+        if (acquired.videoUnavailable) setVideoUnavailable(acquired.videoUnavailable);
+        const stream = acquired.stream;
         if (cancelled || effectEpochRef.current !== epoch) {
           stream.getTracks().forEach((t) => t.stop());
           return;
@@ -1322,6 +1372,8 @@ export function useLVSHangout(opts) {
     isScreenSharing,
     isCameraEnabled,
     error,
+    /** Set when the call is up but the camera could not be opened. */
+    videoUnavailable,
     connectionState,
     toggleMute,
     toggleCamera,
