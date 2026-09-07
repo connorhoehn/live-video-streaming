@@ -1943,7 +1943,19 @@ module.exports = (deps) => {
         return res.status(503).json({ error: 'Viewer tracker not available' });
       }
       const arn = decodeURIComponent(req.params.arn);
+      // A channel nobody has heard of has no audience to report. Answering
+      // 200 {concurrent_viewers: 0} for an unknown arn is a measured-looking
+      // zero for something that was never measured — verified: a request for
+      // "nonexistent-arn" returned a confident empty house.
+      const channel = await deps.channelStore.get(arn);
+      if (!channel) return res.status(404).json({ error: 'Channel not found' });
       const count = await deps.viewerTracker.getViewerCount(arn);
+      // null is "could not measure", which is the same condition as the
+      // tracker being absent above — and consumers already map a non-ok
+      // response to an unknown count rather than to zero.
+      if (count === null) {
+        return res.status(503).json({ error: 'Viewer count unavailable' });
+      }
       res.json({ concurrent_viewers: count });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });

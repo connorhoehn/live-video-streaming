@@ -69,12 +69,26 @@ async function run() {
     assert.strictEqual(await t.getViewerCount(ARN), 1, 'unwraps RedisMeshState');
   }
 
-  // ── No Redis at all is a quiet zero, not a throw on every call ─────────────
+  // ── No Redis at all is UNKNOWN, not zero — and still not a throw ──────────
+  //
+  // A quiet zero was the old contract and it was a lie: it reports a measured
+  // empty house for a channel nobody counted. That exact shape already shipped
+  // here — the tracker was handed a wrapper instead of a client, every call
+  // threw, and "N watching" read 0 everywhere while people were watching.
+  // `null` is the answer that cannot be mistaken for a measurement.
   {
     const t = new ViewerTracker({ redis: null });
     await t.addViewer(ARN, 'v1');
-    assert.strictEqual(await t.getViewerCount(ARN), 0);
+    assert.strictEqual(await t.getViewerCount(ARN), null);
     assert.deepStrictEqual([...(await t.getAllViewerCounts())], []);
+  }
+
+  // ── A read that throws is also unknown, not zero ──────────────────────────
+  {
+    const t = new ViewerTracker({ redis: { zCard: async () => { throw new Error('redis down'); },
+                                           zAdd: async () => {}, zRem: async () => {},
+                                           zRemRangeByScore: async () => {} } });
+    assert.strictEqual(await t.getViewerCount(ARN), null, 'a failed read is not an empty room');
   }
 
   // ── Announcing twice is one viewer ────────────────────────────────────────

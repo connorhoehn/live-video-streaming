@@ -132,18 +132,27 @@ class ViewerTracker {
   }
 
   /**
-   * Get concurrent viewer count for a channel
+   * Get concurrent viewer count for a channel.
+   *
+   * `null` and `0` are DIFFERENT CLAIMS and must stay different all the way to
+   * the badge: 0 is "counted, nobody is there"; null is "nobody counted". This
+   * returned 0 for both, which is the structural-zero failure that already
+   * shipped once here — the tracker was handed a RedisMeshState wrapper rather
+   * than a client, every call threw, and "N watching" read 0 on every channel
+   * while an audience was watching. A confident zero is worse than a blank,
+   * because it looks measured.
+   *
    * @param {string} arn - Channel ARN
-   * @returns {Promise<number>} Viewer count
+   * @returns {Promise<number|null>} Count, or null when it CANNOT be measured
    */
   async getViewerCount(arn) {
-    if (!this._redis) return 0;
+    if (!this._redis) return null;
     try {
       await this._prune(arn);
       return await this._redis.zCard(viewersKey(arn));
     } catch (err) {
       log.error({ err: err.message, arn }, 'failed to get viewer count');
-      return 0;
+      return null;
     }
   }
 

@@ -167,11 +167,16 @@ function getStream(deps) {
     const { live, startTime } = inspectLiveness(deps, arn);
 
     // Viewer count (best-effort).
-    let viewerCount = 0;
+    //
+    // `null` means never measured and must not become 0. `|| 0` flattened BOTH
+    // a null and a genuine 0 into the same answer, so a consumer could not tell
+    // "nobody is watching" from "nobody counted" — and a confident zero is the
+    // worse of the two, because it looks like a measurement.
+    let viewerCount = null;
     if (deps.viewerTracker && typeof deps.viewerTracker.getViewerCount === 'function') {
       try {
-        viewerCount = (await deps.viewerTracker.getViewerCount(arn)) || 0;
-      } catch (_) { /* best-effort */ }
+        viewerCount = await deps.viewerTracker.getViewerCount(arn);
+      } catch (_) { /* best-effort; stays null */ }
     }
 
     // IVS GetStream envelope shape: wrap stream fields in a `stream` object
