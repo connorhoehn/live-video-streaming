@@ -26,12 +26,36 @@ class ViewerTracker {
   }
 
   /**
+   * The raw node-redis client this class was written against.
+   *
+   * app.js hands us `channelRedis`, which is a RedisMeshState — a domain
+   * wrapper with registerStream/getActiveStreams and no `get` or `incr` on it
+   * at all. So every call in here threw "this.redis.get is not a function":
+   * the counter was never incremented on join, never decremented on leave,
+   * and never read. A live channel with an audience reported "0 watching",
+   * which for a broadcast feature is the one number that matters.
+   *
+   * Resolved per call rather than cached, because RedisMeshState replaces its
+   * `client` on reconnect and a captured reference would go stale.
+   *
+   * @returns {object|null} the client, or null when Redis is unavailable
+   */
+  get _redis() {
+    const r = this.redis;
+    if (!r) return null;
+    if (typeof r.incr === 'function') return r;      // already a raw client
+    if (r.client && typeof r.client.incr === 'function') return r.client;
+    return null;
+  }
+
+  /**
    * Track a new viewer
    * @param {string} arn - Channel ARN
    * @param {string} viewerId - Unique viewer ID (sessionId, consumerId, etc.)
    * @param {string} [type='whep'] - Viewer type: 'whep' or 'hls'
    */
   async addViewer(arn, viewerId, type = 'whep') {
+    if (!this._redis) return;
     try {
       // Add to local cache
       if (!this.localViewers.has(arn)) {
@@ -41,12 +65,12 @@ class ViewerTracker {
 
       // Increment Redis counter
       const key = `viewers:${arn}`;
-      await this.redis.incr(key);
-      await this.redis.expire(key, this.ttlSeconds);
+      await this._redis.incr(key);
+      await this._redis.expire(key, this.ttlSeconds);
 
       // Track individual viewer with TTL
       const viewerKey = `viewer:${arn}:${viewerId}`;
-      await this.redis.setEx(viewerKey, this.ttlSeconds, type);
+      await this._redis.setEx(viewerKey, this.ttlSeconds, type);
 
       log.debug({ arn, viewerId, type }, 'viewer added');
     } catch (err) {
@@ -60,6 +84,7 @@ class ViewerTracker {
    * @param {string} viewerId - Unique viewer ID
    */
   async removeViewer(arn, viewerId) {
+    if (!this._redis) return;
     try {
       // Remove from local cache
       const viewers = this.localViewers.get(arn);
@@ -72,17 +97,17 @@ class ViewerTracker {
 
       // Check if viewer exists before decrementing
       const viewerKey = `viewer:${arn}:${viewerId}`;
-      const exists = await this.redis.get(viewerKey);
+      const exists = await this._redis.get(viewerKey);
       if (exists) {
-        await this.redis.del(viewerKey);
+        await this._redis.del(viewerKey);
 
         // Decrement Redis counter
         const key = `viewers:${arn}`;
-        const count = await this.redis.decr(key);
+        const count = await this._redis.decr(key);
 
         // Clean up counter if it reaches 0
         if (count <= 0) {
-          await this.redis.del(key);
+          await this._redis.del(key);
         }
 
         log.debug({ arn, viewerId }, 'viewer removed');
@@ -98,9 +123,10 @@ class ViewerTracker {
    * @returns {Promise<number>} Viewer count
    */
   async getViewerCount(arn) {
+    if (!this._redis) return 0;
     try {
       const key = `viewers:${arn}`;
-      const count = await this.redis.get(key);
+      const count = await this._redis.get(key);
       return parseInt(count, 10) || 0;
     } catch (err) {
       log.error({ err: err.message, arn }, 'failed to get viewer count');
@@ -120,14 +146,15 @@ class ViewerTracker {
    */
   async getAllViewerCounts() {
     const counts = new Map();
+    if (!this._redis) return counts;
     try {
       // node-redis v4: scanIterator yields keys lazily.
-      const iter = this.redis.scanIterator({ MATCH: 'viewers:*', COUNT: 1000 });
+      const iter = this._redis.scanIterator({ MATCH: 'viewers:*', COUNT: 1000 });
       let batch = [];
       const flush = async () => {
         if (!batch.length) return;
         // node-redis MGET takes a list of keys, returns array of values.
-        const values = await this.redis.mGet(batch);
+        const values = await this._redis.mGet(batch);
         for (let i = 0; i < batch.length; i++) {
           const arn = batch[i].replace('viewers:', '');
           counts.set(arn, parseInt(values[i], 10) || 0);
@@ -159,9 +186,9 @@ class ViewerTracker {
    * value (0 = key didn't exist → drop locally; 1 = key existed → keep).
    */
   async refreshTTLs() {
-    if (this.localViewers.size === 0) return;
+    if (this.localViewers.size === 0 || !this._redis) return;
     try {
-      const pipe = this.redis.multi();
+      const pipe = this._redis.multi();
       // Build a parallel index so we can correlate each EXPIRE reply to
       // its (arn, viewerId) tuple after exec().
       const index = [];

@@ -1224,6 +1224,19 @@ module.exports = (deps) => {
   // HLS playback (per-channel ffmpeg muxer; idempotent ensure on first playlist hit)
   // Apply playback auth + viewer quota (hub#798) to protect authorized channels
   r.get('/:arn/hls/playlist.m3u8', playbackAuthMiddleware(deps), checkViewerQuota(deps), hlsPlaylist(deps));
+  // master.m3u8 is the ABR entry point every HLS client asks for first, and it
+  // has to go through the SAME handler: only the playlist handler calls
+  // hlsMuxer.ensureChannel, which is what starts the muxer that writes the
+  // playlist in the first place.
+  //
+  // hls.js documents this route in its header comment but it was never
+  // registered, so the request fell through to the ':segment' catch-all below
+  // — a static file read that never bootstraps anything. The file therefore
+  // never existed, and every viewer of a live channel got a permanent
+  // "segment not found" 404. Verified end to end: a call running in a room,
+  // the channel present in LVS, and the watch modal reporting "Nothing is
+  // being broadcast right now" for as long as anyone cared to wait.
+  r.get('/:arn/hls/master.m3u8', playbackAuthMiddleware(deps), checkViewerQuota(deps), hlsPlaylist(deps));
   r.get('/:arn/hls/:segment', playbackAuthMiddleware(deps), hlsSegment(deps));
 
   r.get('/:arn/hls/debug', async (req, res) => {
