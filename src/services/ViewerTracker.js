@@ -29,19 +29,46 @@ const log = require('../log').child({ subsystem: 'viewer-tracker' });
 const VIEWERS_PREFIX = 'viewers:z:';
 const viewersKey = (arn) => `${VIEWERS_PREFIX}${arn}`;
 
+/**
+ * The transports an audience can arrive on. A channel can be watched over HLS
+ * and over WHEP at the same time, and the two are not interchangeable: HLS
+ * presence is inferred from a manifest poll and lags reality by seconds, WHEP
+ * presence is a connection this node is holding. Collapsing them into one
+ * number is right for "N watching" and wrong for anyone asking whether the
+ * realtime path is carrying anybody.
+ *
+ * `viewers:z:<arn>` stays the union and stays the thing `getViewerCount` and
+ * `getAllViewerCounts` read — every existing consumer keeps its meaning. The
+ * per-kind sets sit under a DIFFERENT prefix on purpose: `getAllViewerCounts`
+ * SCANs `viewers:z:*` and would otherwise report `whep:<arn>` as a channel of
+ * its own.
+ */
+const KINDS = ['whep', 'hls'];
+const KIND_PREFIX = 'viewers:k:';
+const kindKey = (kind, arn) => `${KIND_PREFIX}${kind}:${arn}`;
+const normalizeKind = (type) => (KINDS.includes(type) ? type : 'whep');
+
 class ViewerTracker {
   /**
    * @param {object} config
    * @param {object} config.redis - Redis client
    * @param {object} [config.transportManager] - mediasoup transport manager
    * @param {number} [config.ttlSeconds=300] - TTL for viewer entries (5min default)
+   * @param {number} [config.refreshIntervalMs] - heartbeat cadence for
+   *   connection-backed viewers. Defaults to a third of the TTL so a viewer
+   *   survives two lost ticks.
    */
   constructor(config) {
     this.redis = config.redis;
     this.transportManager = config.transportManager;
     this.ttlSeconds = config.ttlSeconds || 300;
+    this.refreshIntervalMs = config.refreshIntervalMs
+      || Math.max(5000, Math.min(60000, Math.floor(this.ttlSeconds * 1000 / 3)));
 
-    // Local cache: arn -> Set<viewerId>
+    // Local cache: arn -> Map<viewerId, kind>. The kind is carried so the
+    // refresh loop can re-assert a viewer into the SAME per-kind set it was
+    // added to; a Map keeps `.has()`/`.size` working for anything that only
+    // cares about membership.
     this.localViewers = new Map();
   }
 
@@ -76,6 +103,7 @@ class ViewerTracker {
    */
   async addViewer(arn, viewerId, type = 'whep') {
     if (!this._redis) return;
+    const kind = normalizeKind(type);
     try {
       // Only connection-backed viewers go in the local cache, and only they
       // are re-asserted by the refresh loop — because only for them does this
@@ -85,18 +113,41 @@ class ViewerTracker {
       // called for one. Caching them here would make the refresh loop
       // resurrect everyone who ever watched, on every tick, forever — a count
       // that could only go up.
-      if (type !== 'hls') {
-        if (!this.localViewers.has(arn)) this.localViewers.set(arn, new Set());
-        this.localViewers.get(arn).add(viewerId);
+      if (kind !== 'hls') {
+        if (!this.localViewers.has(arn)) this.localViewers.set(arn, new Map());
+        this.localViewers.get(arn).set(String(viewerId), kind);
+        // Arm the heartbeat the moment there is something to heartbeat FOR.
+        //
+        // Nothing in app.js ever calls startTTLRefresh, and an HLS viewer did
+        // not need it — the manifest poll IS their heartbeat. A WHEP viewer
+        // has no poll: they open a transport and go quiet. Without this, a
+        // realtime viewer aged out of the count at `ttlSeconds` (60 in this
+        // deployment) while still watching, and the badge fell to 0 a minute
+        // into every broadcast — the exact structural-zero shape this whole
+        // change set exists to stop.
+        //
+        // Self-arming rather than wired from app.js so the loop cannot be
+        // forgotten again, and self-stopping (see refreshTTLs) so a node with
+        // no connection-backed viewers holds no timer.
+        this._ensureTTLRefresh();
       }
 
       const key = viewersKey(arn);
-      await this._redis.zAdd(key, { score: Date.now(), value: String(viewerId) });
+      const kKey = kindKey(kind, arn);
+      const entry = { score: Date.now(), value: String(viewerId) };
+      // One round trip for both sets. The union and the per-kind set are
+      // written together so a reader can never see a viewer in one and not
+      // the other for longer than the pipeline takes.
       // The whole set expires if every viewer stops heartbeating — a channel
       // nobody watched in `ttlSeconds` leaves no key behind at all.
-      await this._redis.expire(key, this.ttlSeconds);
+      await this._redis.multi()
+        .zAdd(key, entry)
+        .expire(key, this.ttlSeconds)
+        .zAdd(kKey, entry)
+        .expire(kKey, this.ttlSeconds)
+        .exec();
 
-      log.debug({ arn, viewerId, type }, 'viewer added');
+      log.debug({ arn, viewerId, type: kind }, 'viewer added');
     } catch (err) {
       log.error({ err: err.message, arn, viewerId }, 'failed to add viewer');
     }
@@ -106,19 +157,39 @@ class ViewerTracker {
    * Remove a viewer
    * @param {string} arn - Channel ARN
    * @param {string} viewerId - Unique viewer ID
+   * @param {string} [type] - Viewer type, when the caller knows it. Omitted,
+   *   the viewer is withdrawn from every kind — ZREM of an absent member is a
+   *   no-op, so guessing wrong costs nothing but a byte on the wire.
    */
-  async removeViewer(arn, viewerId) {
+  async removeViewer(arn, viewerId, type) {
     if (!this._redis) return;
     try {
       const viewers = this.localViewers.get(arn);
+      const cachedKind = viewers && viewers.get(String(viewerId));
       if (viewers) {
-        viewers.delete(viewerId);
+        viewers.delete(String(viewerId));
         if (viewers.size === 0) this.localViewers.delete(arn);
       }
 
+      const kinds = KINDS.includes(type)
+        ? [type]
+        : (cachedKind ? [cachedKind] : KINDS);
+
       const key = viewersKey(arn);
-      await this._redis.zRem(key, String(viewerId));
-      if ((await this._redis.zCard(key)) === 0) await this._redis.del(key);
+      const pipe = this._redis.multi();
+      pipe.zRem(key, String(viewerId));
+      for (const k of kinds) pipe.zRem(kindKey(k, arn), String(viewerId));
+      await pipe.exec();
+
+      // Last viewer out leaves nothing behind — including the per-kind sets,
+      // which would otherwise outlive the union key and hand a later reader a
+      // breakdown for a channel with no audience.
+      if ((await this._redis.zCard(key)) === 0) {
+        const cleanup = this._redis.multi();
+        cleanup.del(key);
+        for (const k of KINDS) cleanup.del(kindKey(k, arn));
+        await cleanup.exec();
+      }
 
       log.debug({ arn, viewerId }, 'viewer removed');
     } catch (err) {
@@ -126,9 +197,18 @@ class ViewerTracker {
     }
   }
 
-  /** Drop everyone whose last heartbeat is older than the TTL. */
+  /**
+   * Drop everyone whose last heartbeat is older than the TTL.
+   *
+   * The union and the per-kind sets are pruned with the same cutoff in one
+   * round trip, so a breakdown can never sum to more than the total.
+   */
   async _prune(arn) {
-    await this._redis.zRemRangeByScore(viewersKey(arn), 0, Date.now() - this.ttlSeconds * 1000);
+    const cutoff = Date.now() - this.ttlSeconds * 1000;
+    const pipe = this._redis.multi();
+    pipe.zRemRangeByScore(viewersKey(arn), 0, cutoff);
+    for (const k of KINDS) pipe.zRemRangeByScore(kindKey(k, arn), 0, cutoff);
+    await pipe.exec();
   }
 
   /**
@@ -152,6 +232,36 @@ class ViewerTracker {
       return await this._redis.zCard(viewersKey(arn));
     } catch (err) {
       log.error({ err: err.message, arn }, 'failed to get viewer count');
+      return null;
+    }
+  }
+
+  /**
+   * Get the audience split by transport.
+   *
+   * Same honesty rule as `getViewerCount`: `null` means nobody counted, not
+   * nobody watching. A channel with a live WHEP audience and no HLS session
+   * reports `{ total: 3, whep: 3, hls: 0 }` — the zero there IS measured.
+   *
+   * `total` is the union, not `whep + hls`: the same viewer could in principle
+   * be announced on both, and the union is what "N watching" has always meant.
+   *
+   * @param {string} arn - Channel ARN
+   * @returns {Promise<{total:number, whep:number, hls:number}|null>}
+   */
+  async getViewerCountsByKind(arn) {
+    if (!this._redis) return null;
+    try {
+      await this._prune(arn);
+      const pipe = this._redis.multi();
+      pipe.zCard(viewersKey(arn));
+      for (const k of KINDS) pipe.zCard(kindKey(k, arn));
+      const replies = await pipe.exec();
+      const out = { total: Number(replies[0]) || 0 };
+      KINDS.forEach((k, i) => { out[k] = Number(replies[i + 1]) || 0; });
+      return out;
+    } catch (err) {
+      log.error({ err: err.message, arn }, 'failed to get viewer counts by kind');
       return null;
     }
   }
@@ -206,22 +316,41 @@ class ViewerTracker {
    * into one round trip regardless of how many viewers this node holds.
    */
   async refreshTTLs() {
-    if (this.localViewers.size === 0 || !this._redis) return;
+    if (this.localViewers.size === 0) {
+      // Everyone this node was speaking for has left. Stand the timer down;
+      // the next addViewer re-arms it.
+      this.stopTTLRefresh();
+      return;
+    }
+    if (!this._redis) return;
     try {
       const now = Date.now();
       const pipe = this._redis.multi();
-      for (const [arn, viewerIds] of this.localViewers.entries()) {
-        if (viewerIds.size === 0) continue;
+      for (const [arn, viewers] of this.localViewers.entries()) {
+        if (viewers.size === 0) continue;
         const key = viewersKey(arn);
-        for (const viewerId of viewerIds) {
-          pipe.zAdd(key, { score: now, value: String(viewerId) });
+        const touchedKinds = new Set();
+        for (const [viewerId, kind] of viewers.entries()) {
+          const entry = { score: now, value: String(viewerId) };
+          pipe.zAdd(key, entry);
+          // Re-assert into the same per-kind set, or the breakdown ages out
+          // from under a viewer this node is still holding a transport for.
+          pipe.zAdd(kindKey(kind, arn), entry);
+          touchedKinds.add(kind);
         }
         pipe.expire(key, this.ttlSeconds);
+        for (const kind of touchedKinds) pipe.expire(kindKey(kind, arn), this.ttlSeconds);
       }
       await pipe.exec();
     } catch (err) {
       log.error({ err: err.message }, 'failed to refresh viewer heartbeats');
     }
+  }
+
+  /** Arm the refresh loop at the configured cadence if it isn't already. */
+  _ensureTTLRefresh() {
+    if (this._ttlInterval) return;
+    this.startTTLRefresh(this.refreshIntervalMs);
   }
 
   /**
@@ -235,6 +364,8 @@ class ViewerTracker {
         log.error({ err: err.message }, 'TTL refresh failed');
       });
     }, intervalMs);
+    // Bookkeeping must never be the reason a process refuses to exit.
+    if (typeof this._ttlInterval.unref === 'function') this._ttlInterval.unref();
     log.info({ intervalMs }, 'TTL refresh started');
   }
 
@@ -255,10 +386,14 @@ class ViewerTracker {
   async shutdown() {
     this.stopTTLRefresh();
 
-    // Remove all local viewers from Redis
-    for (const [arn, viewerIds] of this.localViewers.entries()) {
-      for (const viewerId of viewerIds) {
-        await this.removeViewer(arn, viewerId);
+    // Remove all local viewers from Redis. Snapshot first — removeViewer
+    // mutates localViewers as it drains, and deleting an arn's entry mid
+    // iteration would skip the next one.
+    const snapshot = [...this.localViewers.entries()]
+      .map(([arn, viewers]) => [arn, [...viewers.entries()]]);
+    for (const [arn, viewers] of snapshot) {
+      for (const [viewerId, kind] of viewers) {
+        await this.removeViewer(arn, viewerId, kind);
       }
     }
 

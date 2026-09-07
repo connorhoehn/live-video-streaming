@@ -1956,7 +1956,19 @@ module.exports = (deps) => {
       if (count === null) {
         return res.status(503).json({ error: 'Viewer count unavailable' });
       }
-      res.json({ concurrent_viewers: count });
+      // `by_transport` is additive: the only consumer today
+      // (realtime-modules' useLVSViewerCount) reads `concurrent_viewers` and
+      // maps anything else to null, so nobody asks for the split yet — but a
+      // surface running mode="realtime" needs to be able to tell "nobody is
+      // watching" from "nobody is watching THIS WAY", and the union alone
+      // cannot say which. Omitted rather than zero-filled when the breakdown
+      // itself can't be read: same rule as the count above.
+      const body = { concurrent_viewers: count };
+      if (typeof deps.viewerTracker.getViewerCountsByKind === 'function') {
+        const byKind = await deps.viewerTracker.getViewerCountsByKind(arn);
+        if (byKind) body.by_transport = { whep: byKind.whep, hls: byKind.hls };
+      }
+      res.json(body);
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 

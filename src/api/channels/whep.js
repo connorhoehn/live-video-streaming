@@ -1025,6 +1025,25 @@ module.exports = (deps) => {
       if (deps.transportManager) {
         deps.transportManager.transports.delete(tInfo.id);
       }
+      // Withdraw the realtime viewer (see the addViewer site below the 201).
+      //
+      // Chained onto the add rather than fired beside it: addViewer is async
+      // and this cleanup can run while it is still in flight (a DTLS failure
+      // during the Redis round trip). Removing first and adding second would
+      // leave the viewer in ViewerTracker's LOCAL cache, which the refresh
+      // loop re-asserts every tick — a count that could only ever go up, on a
+      // transport that is already gone.
+      //
+      // Best-effort throughout: nothing here can fail the teardown.
+      if (deps.viewerTracker && tInfo._viewerId) {
+        const viewerId = tInfo._viewerId;
+        Promise.resolve(tInfo._viewerAdd)
+          .catch(() => {})
+          .then(() => deps.viewerTracker.removeViewer(arn, viewerId, 'whep'))
+          .catch((err) => {
+            req.log.warn({ err: err && err.message }, 'WHEP viewer-tracker remove failed (best-effort)');
+          });
+      }
       // hub#1236 — refresh per-arn fan-out gauge to reflect dropped
       // consumers. If the room has fully drained, clear the series so
       // SfuConsumerWiringSkew doesn't latch on a closed channel. The
@@ -1334,6 +1353,40 @@ module.exports = (deps) => {
       .set('X-SFU-Node', whepHeaders['X-SFU-Node'])
       .set('ETag', whepHeaders['ETag'])
       .send(answerSdp);
+
+    // Count the realtime viewer.
+    //
+    // `addViewer` had exactly one caller — the HLS manifest poll — so a WHEP
+    // audience was structurally uncounted and a viewer surface on
+    // mode="realtime" reported the HLS number, which for a pure-WHEP
+    // broadcast is zero. Same failure class as the confident zero this
+    // module's viewer endpoint just stopped returning: a number that looks
+    // measured and is not.
+    //
+    // Identity is the transport id, not the playback token: one live consumer
+    // transport IS one realtime viewer, and it is unique per pod, so two tabs
+    // sharing a token count twice (they are two streams) and a reconnect's
+    // abandoned transport still decrements on its own reap rather than
+    // withdrawing the session that replaced it.
+    //
+    // Announced AFTER the answer is on the wire, deliberately. Everything
+    // that can throw in this handler has already run; a throw before this
+    // point takes the 500 path, which does NOT call cleanupSession — a viewer
+    // added earlier would then never be withdrawn and, being connection-
+    // backed, would be re-asserted by the refresh loop for the life of the
+    // pod. Counting costs the response nothing here.
+    //
+    // The `_cleanedUp` check closes the other end of that race: a transport
+    // that already died during negotiation must not be announced at all.
+    if (deps.viewerTracker && typeof deps.viewerTracker.addViewer === 'function' && !tInfo._cleanedUp) {
+      tInfo._viewerId = tInfo.id;
+      tInfo._viewerAdd = Promise.resolve(
+        deps.viewerTracker.addViewer(arn, tInfo._viewerId, 'whep')
+      ).catch((err) => {
+        req.log.warn({ err: err && err.message }, 'WHEP viewer-tracker add failed (best-effort)');
+      });
+    }
+
     // hub#1242 — promote the pending claim to a completed cache entry. A
     // retry arriving inside the TTL window replays this exact response —
     // including the ETag so the ICE-restart PATCH stays addressable —

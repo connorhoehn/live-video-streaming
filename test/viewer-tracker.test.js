@@ -45,6 +45,8 @@ function mockClient() {
       const self = this;
       const chain = {
         zAdd(k, v) { ops.push(() => self.zAdd(k, v)); return chain; },
+        zRem(k, v) { ops.push(() => self.zRem(k, v)); return chain; },
+        del(k) { ops.push(() => self.del(k)); return chain; },
         expire(k, t) { ops.push(() => self.expire(k, t)); return chain; },
         zRemRangeByScore(k, a, b) { ops.push(() => self.zRemRangeByScore(k, a, b)); return chain; },
         zCard(k) { ops.push(() => self.zCard(k)); return chain; },
@@ -210,10 +212,87 @@ async function run() {
     assert.ok(!t._ttlInterval, 'refresh loop not running');
   }
 
+  // ── The heartbeat arms itself for a connection-backed viewer ─────────────
+  {
+    // Nothing in app.js ever called startTTLRefresh. That was survivable while
+    // the only caller was the HLS manifest poll — the poll IS the heartbeat —
+    // but a WHEP viewer opens a transport and goes quiet, so with ttlSeconds
+    // at 60 they aged out of their own broadcast after a minute.
+    const t = new ViewerTracker({ redis: mockClient(), ttlSeconds: 60 });
+    assert.ok(!t._ttlInterval, 'no timer before anyone is watching');
+    assert.strictEqual(t.refreshIntervalMs, 20000, 'three heartbeats per TTL window');
+
+    await t.addViewer(ARN, 'hls-1', 'hls');
+    assert.ok(!t._ttlInterval, 'an hls viewer needs no heartbeat from us');
+
+    await t.addViewer(ARN, 'peer-1', 'whep');
+    assert.ok(t._ttlInterval, 'a whep viewer does');
+
+    // ...and it stands down once nobody is left to speak for.
+    await t.removeViewer(ARN, 'peer-1', 'whep');
+    await t.refreshTTLs();
+    assert.strictEqual(t._ttlInterval, null, 'no viewers, no timer');
+    t.stopTTLRefresh();
+  }
+
+  // ── The two transports are counted apart ─────────────────────────────────
+  {
+    // A viewer surface running mode="realtime" over a pure-WHEP broadcast used
+    // to read the HLS number, which is 0 — indistinguishable from an empty
+    // house. The union alone cannot tell those apart; the breakdown can.
+    const t = new ViewerTracker({ redis: mockClient() });
+    await t.addViewer(ARN, 'peer-1', 'whep');
+    await t.addViewer(ARN, 'peer-2', 'whep');
+    await t.addViewer(ARN, 'hls-1', 'hls');
+
+    assert.strictEqual(await t.getViewerCount(ARN), 3, 'union is still the headline number');
+    assert.deepStrictEqual(await t.getViewerCountsByKind(ARN), { total: 3, whep: 2, hls: 1 });
+
+    // A WHEP viewer leaving must not touch the HLS tally.
+    await t.removeViewer(ARN, 'peer-1', 'whep');
+    assert.deepStrictEqual(await t.getViewerCountsByKind(ARN), { total: 2, whep: 1, hls: 1 });
+
+    // ...and a caller that has forgotten the kind still withdraws them.
+    await t.removeViewer(ARN, 'peer-2');
+    assert.deepStrictEqual(await t.getViewerCountsByKind(ARN), { total: 1, whep: 0, hls: 1 });
+  }
+
+  // ── A stale whep entry ages out of the breakdown too ─────────────────────
+  {
+    // The per-kind set is pruned with the same cutoff as the union, so a
+    // breakdown can never sum to more than the total it is breaking down.
+    const client = mockClient();
+    const t = new ViewerTracker({ redis: client, ttlSeconds: 60 });
+    await t.addViewer(ARN, 'peer-1', 'whep');
+    t.localViewers.clear(); // simulate the holding node going away
+    client._zsets.get('viewers:z:' + ARN).set('peer-1', Date.now() - 61_000);
+    client._zsets.get('viewers:k:whep:' + ARN).set('peer-1', Date.now() - 61_000);
+
+    assert.deepStrictEqual(await t.getViewerCountsByKind(ARN), { total: 0, whep: 0, hls: 0 });
+  }
+
+  // ── An unmeasurable breakdown is null, never a confident zero ────────────
+  {
+    const t = new ViewerTracker({ redis: null });
+    assert.strictEqual(await t.getViewerCountsByKind(ARN), null);
+  }
+
+  // ── The last viewer out leaves no per-kind key behind ────────────────────
+  {
+    const client = mockClient();
+    const t = new ViewerTracker({ redis: client });
+    await t.addViewer(ARN, 'peer-1', 'whep');
+    await t.removeViewer(ARN, 'peer-1', 'whep');
+    assert.ok(!client._zsets.has('viewers:z:' + ARN), 'union key gone');
+    assert.ok(!client._zsets.has('viewers:k:whep:' + ARN), 'per-kind key gone with it');
+  }
+
   // ── Nothing recorded yet ─────────────────────────────────────────────────
   {
     const t = new ViewerTracker({ redis: mockClient() });
     assert.strictEqual(await t.getViewerCount(ARN), 0);
+    assert.deepStrictEqual(await t.getViewerCountsByKind(ARN), { total: 0, whep: 0, hls: 0 },
+      'measured, and measured empty');
     assert.strictEqual((await t.getAllViewerCounts()).size, 0);
     await t.refreshTTLs(); // must not throw with an empty cache
   }

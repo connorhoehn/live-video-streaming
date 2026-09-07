@@ -85,6 +85,7 @@ class MockRedis {
       zAdd(key, entry) { ops.push(() => self.zAdd(key, entry)); return builder; },
       zRem(key, value) { ops.push(() => self.zRem(key, value)); return builder; },
       zCard(key) { ops.push(() => self.zCard(key)); return builder; },
+      del(key) { ops.push(() => self.del(key)); return builder; },
       zRemRangeByScore(key, min, max) {
         ops.push(() => self.zRemRangeByScore(key, min, max));
         return builder;
