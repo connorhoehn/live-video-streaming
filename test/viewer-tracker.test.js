@@ -1,462 +1,210 @@
+'use strict';
 /**
- * Test: ViewerTracker service (hub#800)
+ * Unit tests for src/services/ViewerTracker.js.
  *
- * Verifies concurrent viewer tracking with Redis counters and TTL management.
- * Tests cover viewer lifecycle, counts, TTL refresh, shutdown, and Redis failures.
+ * The class had a full API and, until now, no callers at all: nothing ever
+ * announced a viewer, so "N watching" was structurally 0 on every channel.
+ * These cover the two things that made it unusable once wired up —
+ *   - it was handed a RedisMeshState wrapper and called raw client methods
+ *     on it, so every operation threw "this.redis.get is not a function"
+ *   - presence was an INCR counter beside per-viewer keys with independent
+ *     TTLs, so a repeated announcement double-counted and an expiry never
+ *     decremented
+ * plus the ordinary add / heartbeat / leave / expiry behaviour.
  */
 
 const assert = require('assert');
 const ViewerTracker = require('../src/services/ViewerTracker');
 
-// Mock Redis client with extended API for ViewerTracker
-function mockRedis({ connected = true, initialData = {}, failOperations = false } = {}) {
-  const data = { ...initialData };
-  const ttls = {}; // Track TTLs separately
+// ── Mock Redis (node-redis v4 sorted-set shape) ───────────────────────────────
 
+function mockClient() {
+  const zsets = new Map(); // key -> Map<member, score>
+  // Writes create the key; reads do not — real Redis does not materialise a
+  // key on ZCARD or ZREMRANGEBYSCORE, and a mock that does would hide the
+  // "last viewer out leaves nothing behind" behaviour under test.
+  const get = (k) => { if (!zsets.has(k)) zsets.set(k, new Map()); return zsets.get(k); };
+  const peek = (k) => zsets.get(k) || new Map();
   return {
-    connected,
-    async incr(key) {
-      if (failOperations) throw new Error('Redis unavailable');
-      const current = parseInt(data[key], 10) || 0;
-      const newVal = current + 1;
-      data[key] = String(newVal);
-      return newVal;
+    _zsets: zsets,
+    async zAdd(key, { score, value }) { get(key).set(value, score); },
+    async zRem(key, value) { peek(key).delete(value); },
+    async zCard(key) { return peek(key).size; },
+    async zRemRangeByScore(key, min, max) {
+      const s = peek(key);
+      for (const [m, score] of [...s]) if (score >= min && score <= max) s.delete(m);
     },
-    async decr(key) {
-      if (failOperations) throw new Error('Redis unavailable');
-      const current = parseInt(data[key], 10) || 0;
-      const newVal = current - 1;
-      data[key] = String(newVal);
-      return newVal;
+    async expire() { return 1; },
+    async del(key) { zsets.delete(key); },
+    async *scanIterator({ MATCH }) {
+      const prefix = MATCH.replace(/\*$/, '');
+      for (const k of zsets.keys()) if (k.startsWith(prefix)) yield k;
     },
-    async get(key) {
-      if (failOperations) throw new Error('Redis unavailable');
-      return data[key] || null;
-    },
-    async setEx(key, ttl, value) {
-      if (failOperations) throw new Error('Redis unavailable');
-      data[key] = String(value);
-      ttls[key] = ttl;
-      return 'OK';
-    },
-    async expire(key, ttl) {
-      if (failOperations) throw new Error('Redis unavailable');
-      if (data[key]) {
-        ttls[key] = ttl;
-        return 1;
-      }
-      return 0;
-    },
-    async del(...keys) {
-      if (failOperations) throw new Error('Redis unavailable');
-      let count = 0;
-      for (const key of keys) {
-        if (data[key]) {
-          delete data[key];
-          delete ttls[key];
-          count++;
-        }
-      }
-      return count;
-    },
-    async keys(pattern) {
-      if (failOperations) throw new Error('Redis unavailable');
-      return Object.keys(data).filter(k => {
-        if (pattern.endsWith('*')) {
-          const prefix = pattern.slice(0, -1);
-          return k.startsWith(prefix);
-        }
-        return k === pattern;
-      });
-    },
-    // node-redis v4 scanIterator surface used by getAllViewerCounts.
-    scanIterator({ MATCH, COUNT } = {}) {
-      if (failOperations) {
-        return (async function* () { throw new Error('Redis unavailable'); })();
-      }
-      const matches = Object.keys(data).filter(k => {
-        if (!MATCH || MATCH === '*') return true;
-        if (MATCH.endsWith('*')) return k.startsWith(MATCH.slice(0, -1));
-        return k === MATCH;
-      });
-      return (async function* () { for (const k of matches) yield k; })();
-    },
-    // MGET — returns array of values aligned with input keys, null for missing.
-    async mGet(keys) {
-      if (failOperations) throw new Error('Redis unavailable');
-      return keys.map(k => (k in data ? data[k] : null));
-    },
-    // multi() / exec() — minimal pipeline shim that just sequences the
-    // underlying ops. EXPIRE returns 1 if key exists, else 0 (matches the
-    // expire() above). Enough for refreshTTLs to round-trip.
     multi() {
       const ops = [];
-      const ctx = this;
-      const builder = {
-        expire(key, ttl) {
-          ops.push(async () => {
-            if (failOperations) throw new Error('Redis unavailable');
-            if (data[key]) { ttls[key] = ttl; return 1; }
-            return 0;
-          });
-          return builder;
-        },
-        exists(key) {
-          ops.push(async () => {
-            if (failOperations) throw new Error('Redis unavailable');
-            return data[key] ? 1 : 0;
-          });
-          return builder;
-        },
-        sRem(key, members) {
-          ops.push(async () => {
-            if (failOperations) throw new Error('Redis unavailable');
-            const set = data[key];
-            if (!set || !(set instanceof Set)) return 0;
-            const list = Array.isArray(members) ? members : [members];
-            let removed = 0;
-            for (const m of list) if (set.delete(m)) removed++;
-            return removed;
-          });
-          return builder;
-        },
-        del(key) {
-          ops.push(async () => {
-            if (failOperations) throw new Error('Redis unavailable');
-            if (data[key]) { delete data[key]; delete ttls[key]; return 1; }
-            return 0;
-          });
-          return builder;
-        },
-        async exec() {
-          const out = [];
-          for (const fn of ops) out.push(await fn());
-          return out;
-        }
+      const self = this;
+      const chain = {
+        zAdd(k, v) { ops.push(() => self.zAdd(k, v)); return chain; },
+        expire(k, t) { ops.push(() => self.expire(k, t)); return chain; },
+        zRemRangeByScore(k, a, b) { ops.push(() => self.zRemRangeByScore(k, a, b)); return chain; },
+        zCard(k) { ops.push(() => self.zCard(k)); return chain; },
+        async exec() { const out = []; for (const op of ops) out.push(await op()); return out; },
       };
-      return builder;
+      return chain;
     },
-    // Test helper to simulate TTL expiration
-    _expireKey(key) {
-      delete data[key];
-      delete ttls[key];
-    },
-    _getData() {
-      return { ...data };
-    },
-    _getTTL(key) {
-      return ttls[key];
-    }
   };
 }
 
-// Test: Add and remove viewers
-async function testViewerLifecycle() {
-  console.log('🔍 Testing: viewer lifecycle (add/remove)');
-
-  const redis = mockRedis();
-  const tracker = new ViewerTracker({ redis, ttlSeconds: 300 });
-
-  const arn = 'arn:test:channel:1';
-  const viewerId = 'viewer-123';
-
-  // Add viewer
-  await tracker.addViewer(arn, viewerId, 'whep');
-
-  // Verify Redis state
-  const count = await redis.get('viewers:arn:test:channel:1');
-  assert.strictEqual(count, '1', 'counter should be 1');
-
-  const viewerData = await redis.get('viewer:arn:test:channel:1:viewer-123');
-  assert.strictEqual(viewerData, 'whep', 'viewer type should be stored');
-
-  // Verify local cache
-  assert.ok(tracker.localViewers.has(arn), 'local cache should have arn');
-  assert.ok(tracker.localViewers.get(arn).has(viewerId), 'local cache should have viewer');
-
-  // Remove viewer
-  await tracker.removeViewer(arn, viewerId);
-
-  // Verify Redis state
-  const countAfter = await redis.get('viewers:arn:test:channel:1');
-  assert.strictEqual(countAfter, null, 'counter should be deleted when reaching 0');
-
-  const viewerDataAfter = await redis.get('viewer:arn:test:channel:1:viewer-123');
-  assert.strictEqual(viewerDataAfter, null, 'viewer key should be deleted');
-
-  // Verify local cache
-  assert.strictEqual(tracker.localViewers.has(arn), false, 'local cache should be cleaned up');
-
-  console.log('✅ viewer lifecycle works');
-}
-
-// Test: Multiple viewers
-async function testMultipleViewers() {
-  console.log('🔍 Testing: multiple viewers per channel');
-
-  const redis = mockRedis();
-  const tracker = new ViewerTracker({ redis });
-
-  const arn = 'arn:test:channel:2';
-
-  await tracker.addViewer(arn, 'viewer-1', 'whep');
-  await tracker.addViewer(arn, 'viewer-2', 'hls');
-  await tracker.addViewer(arn, 'viewer-3', 'whep');
-
-  const count = await tracker.getViewerCount(arn);
-  assert.strictEqual(count, 3, 'count should be 3');
-
-  // Remove one
-  await tracker.removeViewer(arn, 'viewer-2');
-
-  const countAfter = await tracker.getViewerCount(arn);
-  assert.strictEqual(countAfter, 2, 'count should be 2 after removal');
-
-  console.log('✅ multiple viewers work');
-}
-
-// Test: Remove non-existent viewer (no-op)
-async function testRemoveNonExistent() {
-  console.log('🔍 Testing: remove non-existent viewer (no-op)');
-
-  const redis = mockRedis({ initialData: { 'viewers:arn:test:channel:3': '5' } });
-  const tracker = new ViewerTracker({ redis });
-
-  const arn = 'arn:test:channel:3';
-
-  // Remove a viewer that was never added
-  await tracker.removeViewer(arn, 'ghost-viewer');
-
-  // Count should remain unchanged
-  const count = await tracker.getViewerCount(arn);
-  assert.strictEqual(count, 5, 'count should remain unchanged');
-
-  console.log('✅ remove non-existent viewer works (no-op)');
-}
-
-// Test: Duplicate add (idempotent in local cache, increments Redis)
-async function testDuplicateAdd() {
-  console.log('🔍 Testing: duplicate add (local cache idempotent, Redis increments)');
-
-  const redis = mockRedis();
-  const tracker = new ViewerTracker({ redis });
-
-  const arn = 'arn:test:channel:4';
-  const viewerId = 'viewer-duplicate';
-
-  await tracker.addViewer(arn, viewerId, 'whep');
-  await tracker.addViewer(arn, viewerId, 'whep');
-
-  // Local cache should only have one entry (Set deduplicates)
-  assert.strictEqual(tracker.localViewers.get(arn).size, 1, 'local cache should have 1 viewer');
-
-  // Redis counter increments both times (intentional, reflects API calls)
-  const count = await tracker.getViewerCount(arn);
-  assert.strictEqual(count, 2, 'Redis counter reflects both increments');
-
-  console.log('✅ duplicate add behavior validated');
-}
-
-// Test: Get all viewer counts
-async function testGetAllViewerCounts() {
-  console.log('🔍 Testing: get all viewer counts');
-
-  const redis = mockRedis({
-    initialData: {
-      'viewers:arn:ch1': '10',
-      'viewers:arn:ch2': '25',
-      'viewers:arn:ch3': '3'
-    }
-  });
-  const tracker = new ViewerTracker({ redis });
-
-  const counts = await tracker.getAllViewerCounts();
-
-  assert.strictEqual(counts.size, 3, 'should return 3 channels');
-  assert.strictEqual(counts.get('arn:ch1'), 10);
-  assert.strictEqual(counts.get('arn:ch2'), 25);
-  assert.strictEqual(counts.get('arn:ch3'), 3);
-
-  console.log('✅ get all viewer counts works');
-}
-
-// Test: TTL refresh
-async function testTTLRefresh() {
-  console.log('🔍 Testing: TTL refresh for active viewers');
-
-  const redis = mockRedis({
-    initialData: {
-      'viewer:arn:ch1:v1': 'whep',
-      'viewer:arn:ch1:v2': 'hls',
-      'viewers:arn:ch1': '2'
-    }
-  });
-  const tracker = new ViewerTracker({ redis, ttlSeconds: 300 });
-
-  // Simulate local cache (as if viewers were added locally)
-  tracker.localViewers.set('arn:ch1', new Set(['v1', 'v2']));
-
-  // Refresh TTLs
-  await tracker.refreshTTLs();
-
-  // Verify TTLs were updated
-  assert.strictEqual(redis._getTTL('viewer:arn:ch1:v1'), 300, 'viewer v1 TTL should be refreshed');
-  assert.strictEqual(redis._getTTL('viewer:arn:ch1:v2'), 300, 'viewer v2 TTL should be refreshed');
-  assert.strictEqual(redis._getTTL('viewers:arn:ch1'), 300, 'channel counter TTL should be refreshed');
-
-  console.log('✅ TTL refresh works');
-}
-
-// Test: TTL refresh removes expired viewers from local cache
-async function testTTLRefreshExpiredCleanup() {
-  console.log('🔍 Testing: TTL refresh removes expired viewers from local cache');
-
-  const redis = mockRedis({
-    initialData: {
-      'viewer:arn:ch1:v1': 'whep'
-      // v2 not in Redis (expired)
-    }
-  });
-  const tracker = new ViewerTracker({ redis, ttlSeconds: 300 });
-
-  // Simulate local cache with both viewers
-  tracker.localViewers.set('arn:ch1', new Set(['v1', 'v2']));
-
-  // Refresh TTLs
-  await tracker.refreshTTLs();
-
-  // v2 should be removed from local cache
-  const viewers = tracker.localViewers.get('arn:ch1');
-  assert.ok(viewers.has('v1'), 'v1 should remain in local cache');
-  assert.strictEqual(viewers.has('v2'), false, 'v2 should be removed from local cache');
-
-  console.log('✅ TTL refresh expired cleanup works');
-}
-
-// Test: Start and stop TTL refresh interval
-async function testTTLRefreshInterval() {
-  console.log('🔍 Testing: TTL refresh interval start/stop');
-
-  const redis = mockRedis();
-  const tracker = new ViewerTracker({ redis });
-
-  // Start refresh (short interval for testing)
-  tracker.startTTLRefresh(100);
-  assert.ok(tracker._ttlInterval, 'interval should be started');
-
-  // Double-start should be no-op
-  tracker.startTTLRefresh(100);
-  assert.ok(tracker._ttlInterval, 'interval should still be running');
-
-  // Stop refresh
-  tracker.stopTTLRefresh();
-  assert.strictEqual(tracker._ttlInterval, null, 'interval should be stopped');
-
-  console.log('✅ TTL refresh interval works');
-}
-
-// Test: Shutdown
-async function testShutdown() {
-  console.log('🔍 Testing: shutdown removes all viewers and stops TTL refresh');
-
-  const redis = mockRedis({
-    initialData: {
-      'viewer:arn:ch1:v1': 'whep',
-      'viewer:arn:ch1:v2': 'hls',
-      'viewers:arn:ch1': '2'
-    }
-  });
-  const tracker = new ViewerTracker({ redis });
-
-  // Simulate local viewers
-  tracker.localViewers.set('arn:ch1', new Set(['v1', 'v2']));
-
-  // Start TTL refresh
-  tracker.startTTLRefresh(100);
-
-  // Shutdown
-  await tracker.shutdown();
-
-  // Verify TTL refresh stopped
-  assert.strictEqual(tracker._ttlInterval, null, 'TTL refresh should be stopped');
-
-  // Verify local cache cleared
-  assert.strictEqual(tracker.localViewers.size, 0, 'local cache should be cleared');
-
-  // Verify Redis cleaned up
-  assert.strictEqual(await redis.get('viewer:arn:ch1:v1'), null, 'viewer v1 should be removed');
-  assert.strictEqual(await redis.get('viewer:arn:ch1:v2'), null, 'viewer v2 should be removed');
-  assert.strictEqual(await redis.get('viewers:arn:ch1'), null, 'counter should be deleted');
-
-  console.log('✅ shutdown works');
-}
-
-// Test: Redis unavailable (fail gracefully)
-async function testRedisUnavailable() {
-  console.log('🔍 Testing: Redis unavailable (operations fail gracefully)');
-
-  const redis = mockRedis({ failOperations: true });
-  const tracker = new ViewerTracker({ redis });
-
-  const arn = 'arn:test:channel:fail';
-  const viewerId = 'viewer-fail';
-
-  // addViewer should not throw
-  await tracker.addViewer(arn, viewerId, 'whep');
-
-  // removeViewer should not throw
-  await tracker.removeViewer(arn, viewerId);
-
-  // getViewerCount should return 0
-  const count = await tracker.getViewerCount(arn);
-  assert.strictEqual(count, 0, 'count should be 0 when Redis fails');
-
-  // getAllViewerCounts should return empty map
-  const counts = await tracker.getAllViewerCounts();
-  assert.strictEqual(counts.size, 0, 'should return empty map when Redis fails');
-
-  console.log('✅ Redis unavailable handling works');
-}
-
-// Test: Empty state
-async function testEmptyState() {
-  console.log('🔍 Testing: empty state (no viewers)');
-
-  const redis = mockRedis();
-  const tracker = new ViewerTracker({ redis });
-
-  const count = await tracker.getViewerCount('arn:empty');
-  assert.strictEqual(count, 0, 'count should be 0 for empty channel');
-
-  const allCounts = await tracker.getAllViewerCounts();
-  assert.strictEqual(allCounts.size, 0, 'should return empty map');
-
-  console.log('✅ empty state works');
-}
+const ARN = 'arn:local:ivs:channel/abc';
 
 async function run() {
-  console.log('🧪 ViewerTracker Tests\n');
-
-  try {
-    await testViewerLifecycle();
-    await testMultipleViewers();
-    await testRemoveNonExistent();
-    await testDuplicateAdd();
-    await testGetAllViewerCounts();
-    await testTTLRefresh();
-    await testTTLRefreshExpiredCleanup();
-    await testTTLRefreshInterval();
-    await testShutdown();
-    await testRedisUnavailable();
-    await testEmptyState();
-
-    console.log('\n📊 All tests passed');
-    process.exit(0);
-  } catch (err) {
-    console.error('\n❌ Test failed:', err.message);
-    console.error(err.stack);
-    process.exit(1);
+  // ── The wrapper app.js actually passes ─────────────────────────────────────
+  {
+    // RedisMeshState is a domain object — registerStream/getActiveStreams and
+    // no `get` or `zAdd` on it — that holds the real client on `.client`.
+    const client = mockClient();
+    const wrapper = { registerStream() {}, getActiveStreams() {}, client };
+    const t = new ViewerTracker({ redis: wrapper });
+    await t.addViewer(ARN, 'v1', 'hls');
+    assert.strictEqual(await t.getViewerCount(ARN), 1, 'unwraps RedisMeshState');
   }
+
+  // ── No Redis at all is a quiet zero, not a throw on every call ─────────────
+  {
+    const t = new ViewerTracker({ redis: null });
+    await t.addViewer(ARN, 'v1');
+    assert.strictEqual(await t.getViewerCount(ARN), 0);
+    assert.deepStrictEqual([...(await t.getAllViewerCounts())], []);
+  }
+
+  // ── Announcing twice is one viewer ────────────────────────────────────────
+  {
+    // An HLS player re-fetches its manifest every few seconds; that poll IS
+    // the heartbeat, and it must not add a body each time.
+    const t = new ViewerTracker({ redis: mockClient() });
+    await t.addViewer(ARN, 'v1', 'hls');
+    await t.addViewer(ARN, 'v1', 'hls');
+    await t.addViewer(ARN, 'v1', 'hls');
+    assert.strictEqual(await t.getViewerCount(ARN), 1, 'repeat announcements are one viewer');
+
+    await t.addViewer(ARN, 'v2', 'hls');
+    assert.strictEqual(await t.getViewerCount(ARN), 2);
+  }
+
+  // ── Leaving decrements; the last one out removes the key ──────────────────
+  {
+    const client = mockClient();
+    const t = new ViewerTracker({ redis: client });
+    await t.addViewer(ARN, 'v1');
+    await t.addViewer(ARN, 'v2');
+    await t.removeViewer(ARN, 'v1');
+    assert.strictEqual(await t.getViewerCount(ARN), 1);
+    await t.removeViewer(ARN, 'v2');
+    assert.strictEqual(await t.getViewerCount(ARN), 0);
+    assert.ok(!client._zsets.has('viewers:z:' + ARN), 'empty channel leaves no key');
+  }
+
+  // ── A viewer who stops watching ages out on their own ─────────────────────
+  {
+    const client = mockClient();
+    const t = new ViewerTracker({ redis: client, ttlSeconds: 60 });
+    await t.addViewer(ARN, 'gone');
+    await t.addViewer(ARN, 'here');
+    // Backdate one heartbeat past the window.
+    client._zsets.get('viewers:z:' + ARN).set('gone', Date.now() - 61_000);
+    assert.strictEqual(await t.getViewerCount(ARN), 1, 'stale viewer pruned on read');
+  }
+
+  // ── The heartbeat keeps a watching viewer alive ───────────────────────────
+  {
+    const client = mockClient();
+    const t = new ViewerTracker({ redis: client, ttlSeconds: 60 });
+    await t.addViewer(ARN, 'v1');
+    client._zsets.get('viewers:z:' + ARN).set('v1', Date.now() - 59_000);
+    await t.refreshTTLs();
+    assert.strictEqual(await t.getViewerCount(ARN), 1, 'refresh re-asserts presence');
+  }
+
+  // ── Counts across channels, pruned the same way ───────────────────────────
+  {
+    const client = mockClient();
+    const t = new ViewerTracker({ redis: client, ttlSeconds: 60 });
+    await t.addViewer(ARN, 'v1');
+    await t.addViewer(ARN + '2', 'v2');
+    await t.addViewer(ARN + '2', 'v3');
+    const all = await t.getAllViewerCounts();
+    assert.strictEqual(all.get(ARN), 1);
+    assert.strictEqual(all.get(ARN + '2'), 2);
+  }
+
+  // ── Removing someone who was never there changes nothing ──────────────────
+  {
+    const t = new ViewerTracker({ redis: mockClient() });
+    for (const id of ['v1', 'v2', 'v3']) await t.addViewer(ARN, id);
+    await t.removeViewer(ARN, 'never-here');
+    assert.strictEqual(await t.getViewerCount(ARN), 3, 'no-op for an unknown viewer');
+  }
+
+  // ── HLS viewers stay OUT of the refresh loop ──────────────────────────────
+  {
+    // There is no close event for an HLS viewer, so removeViewer is never
+    // called for one — and if the refresh loop re-asserted them, everyone who
+    // ever watched would be resurrected on every tick and the count could
+    // only go up.
+    const client = mockClient();
+    const t = new ViewerTracker({ redis: client, ttlSeconds: 60 });
+    await t.addViewer(ARN, 'hls-1', 'hls');
+    assert.ok(!t.localViewers.has(ARN), 'hls viewer is not cached locally');
+
+    client._zsets.get('viewers:z:' + ARN).set('hls-1', Date.now() - 61_000);
+    await t.refreshTTLs();
+    assert.strictEqual(await t.getViewerCount(ARN), 0, 'a departed hls viewer stays gone');
+  }
+
+  // ── whep viewers ARE re-asserted: this node holds their transport ─────────
+  {
+    const client = mockClient();
+    const t = new ViewerTracker({ redis: client, ttlSeconds: 60 });
+    await t.addViewer(ARN, 'peer-1', 'whep');
+    assert.ok(t.localViewers.get(ARN).has('peer-1'), 'whep viewer is cached locally');
+    client._zsets.get('viewers:z:' + ARN).set('peer-1', Date.now() - 61_000);
+    await t.refreshTTLs();
+    assert.strictEqual(await t.getViewerCount(ARN), 1, 'still connected, so still counted');
+  }
+
+  // ── The refresh loop starts once and stops cleanly ───────────────────────
+  {
+    const t = new ViewerTracker({ redis: mockClient() });
+    t.startTTLRefresh(10_000);
+    const handle = t._ttlInterval;
+    assert.ok(handle, 'interval armed');
+    t.startTTLRefresh(10_000);
+    assert.strictEqual(t._ttlInterval, handle, 'starting twice does not arm a second loop');
+    t.stopTTLRefresh();
+    assert.strictEqual(t._ttlInterval, null, 'stopped');
+  }
+
+  // ── Shutdown withdraws this node's viewers ───────────────────────────────
+  {
+    const client = mockClient();
+    const t = new ViewerTracker({ redis: client });
+    await t.addViewer(ARN, 'peer-1', 'whep');
+    await t.addViewer(ARN, 'peer-2', 'whep');
+    await t.shutdown();
+    assert.strictEqual(await t.getViewerCount(ARN), 0, 'viewers withdrawn on shutdown');
+    assert.strictEqual(t.localViewers.size, 0, 'local cache cleared');
+    assert.ok(!t._ttlInterval, 'refresh loop not running');
+  }
+
+  // ── Nothing recorded yet ─────────────────────────────────────────────────
+  {
+    const t = new ViewerTracker({ redis: mockClient() });
+    assert.strictEqual(await t.getViewerCount(ARN), 0);
+    assert.strictEqual((await t.getAllViewerCounts()).size, 0);
+    await t.refreshTTLs(); // must not throw with an empty cache
+  }
+
+  console.log('viewer-tracker: all assertions passed');
 }
 
-run();
+run().catch((err) => { console.error(err); process.exit(1); });

@@ -666,6 +666,12 @@ class Application {
     this.dependencies.viewerTracker = new ViewerTracker({
       redis: this.dependencies.channelRedis,
       transportManager: this.dependencies.transportManager,
+      // A CONCURRENT count, so the window is "recently seen", not "seen at
+      // all today". The default 300s meant someone who closed the tab kept
+      // counting for five minutes; a player polls its manifest every few
+      // seconds, so a minute is many heartbeats of slack for a real viewer
+      // and a prompt exit for one who left.
+      ttlSeconds: 60,
     });
 
     // AccountLimitsService — per-tenant quota overrides stored in

@@ -9,6 +9,26 @@ const log = require('../log').child({ subsystem: 'viewer-tracker' });
  *
  * Exposes ConcurrentViews metric for Prometheus, CloudWatch, and API.
  */
+/**
+ * One sorted set per channel: member = viewerId, score = last heartbeat.
+ *
+ * This used to be an INCR counter plus one `viewer:<arn>:<id>` key per viewer,
+ * each with its own TTL — and the two could not stay in agreement. A viewer
+ * key expiring never decremented the counter, so the count only ever drifted
+ * upward, and `addViewer` incremented unconditionally, so any client that
+ * announces itself more than once (an HLS player polls its playlist every few
+ * seconds — the natural heartbeat) counted as a new viewer on every poll.
+ *
+ * A sorted set makes presence idempotent: re-announcing updates a score
+ * instead of adding a body, expiry is a range delete, and the count is a
+ * ZCARD of what remains. There is nothing to drift from.
+ *
+ * A new key prefix, deliberately: `viewers:<arn>` may still hold a string
+ * from the old shape, and ZADD onto that is a WRONGTYPE error.
+ */
+const VIEWERS_PREFIX = 'viewers:z:';
+const viewersKey = (arn) => `${VIEWERS_PREFIX}${arn}`;
+
 class ViewerTracker {
   /**
    * @param {object} config
@@ -43,8 +63,8 @@ class ViewerTracker {
   get _redis() {
     const r = this.redis;
     if (!r) return null;
-    if (typeof r.incr === 'function') return r;      // already a raw client
-    if (r.client && typeof r.client.incr === 'function') return r.client;
+    if (typeof r.zAdd === 'function') return r;      // already a raw client
+    if (r.client && typeof r.client.zAdd === 'function') return r.client;
     return null;
   }
 
@@ -57,20 +77,24 @@ class ViewerTracker {
   async addViewer(arn, viewerId, type = 'whep') {
     if (!this._redis) return;
     try {
-      // Add to local cache
-      if (!this.localViewers.has(arn)) {
-        this.localViewers.set(arn, new Set());
+      // Only connection-backed viewers go in the local cache, and only they
+      // are re-asserted by the refresh loop — because only for them does this
+      // node genuinely KNOW the viewer is still there (it is holding the
+      // transport). An HLS viewer's presence is the manifest poll itself and
+      // nothing else: there is no close event, so `removeViewer` is never
+      // called for one. Caching them here would make the refresh loop
+      // resurrect everyone who ever watched, on every tick, forever — a count
+      // that could only go up.
+      if (type !== 'hls') {
+        if (!this.localViewers.has(arn)) this.localViewers.set(arn, new Set());
+        this.localViewers.get(arn).add(viewerId);
       }
-      this.localViewers.get(arn).add(viewerId);
 
-      // Increment Redis counter
-      const key = `viewers:${arn}`;
-      await this._redis.incr(key);
+      const key = viewersKey(arn);
+      await this._redis.zAdd(key, { score: Date.now(), value: String(viewerId) });
+      // The whole set expires if every viewer stops heartbeating — a channel
+      // nobody watched in `ttlSeconds` leaves no key behind at all.
       await this._redis.expire(key, this.ttlSeconds);
-
-      // Track individual viewer with TTL
-      const viewerKey = `viewer:${arn}:${viewerId}`;
-      await this._redis.setEx(viewerKey, this.ttlSeconds, type);
 
       log.debug({ arn, viewerId, type }, 'viewer added');
     } catch (err) {
@@ -86,35 +110,25 @@ class ViewerTracker {
   async removeViewer(arn, viewerId) {
     if (!this._redis) return;
     try {
-      // Remove from local cache
       const viewers = this.localViewers.get(arn);
       if (viewers) {
         viewers.delete(viewerId);
-        if (viewers.size === 0) {
-          this.localViewers.delete(arn);
-        }
+        if (viewers.size === 0) this.localViewers.delete(arn);
       }
 
-      // Check if viewer exists before decrementing
-      const viewerKey = `viewer:${arn}:${viewerId}`;
-      const exists = await this._redis.get(viewerKey);
-      if (exists) {
-        await this._redis.del(viewerKey);
+      const key = viewersKey(arn);
+      await this._redis.zRem(key, String(viewerId));
+      if ((await this._redis.zCard(key)) === 0) await this._redis.del(key);
 
-        // Decrement Redis counter
-        const key = `viewers:${arn}`;
-        const count = await this._redis.decr(key);
-
-        // Clean up counter if it reaches 0
-        if (count <= 0) {
-          await this._redis.del(key);
-        }
-
-        log.debug({ arn, viewerId }, 'viewer removed');
-      }
+      log.debug({ arn, viewerId }, 'viewer removed');
     } catch (err) {
       log.error({ err: err.message, arn, viewerId }, 'failed to remove viewer');
     }
+  }
+
+  /** Drop everyone whose last heartbeat is older than the TTL. */
+  async _prune(arn) {
+    await this._redis.zRemRangeByScore(viewersKey(arn), 0, Date.now() - this.ttlSeconds * 1000);
   }
 
   /**
@@ -125,9 +139,8 @@ class ViewerTracker {
   async getViewerCount(arn) {
     if (!this._redis) return 0;
     try {
-      const key = `viewers:${arn}`;
-      const count = await this._redis.get(key);
-      return parseInt(count, 10) || 0;
+      await this._prune(arn);
+      return await this._redis.zCard(viewersKey(arn));
     } catch (err) {
       log.error({ err: err.message, arn }, 'failed to get viewer count');
       return 0;
@@ -137,10 +150,9 @@ class ViewerTracker {
   /**
    * Get viewer counts for all channels.
    *
-   * Uses SCAN + pipelined MGET instead of KEYS + N serial GETs. KEYS is
-   * O(total keyspace) and blocks Redis — at scale it becomes a sustained
-   * pod-killer. SCAN paginates with COUNT=1000 and pipelines the value
-   * lookups per page (1 RTT per page instead of N).
+   * SCAN rather than KEYS: KEYS is O(total keyspace) and blocks Redis, which
+   * at scale is a sustained pod-killer. Each page's prune+count pair is
+   * pipelined, so a page costs one round trip rather than 2N.
    *
    * @returns {Promise<Map<string, number>>} Map of arn -> count
    */
@@ -148,22 +160,27 @@ class ViewerTracker {
     const counts = new Map();
     if (!this._redis) return counts;
     try {
-      // node-redis v4: scanIterator yields keys lazily.
-      const iter = this._redis.scanIterator({ MATCH: 'viewers:*', COUNT: 1000 });
+      const iter = this._redis.scanIterator({ MATCH: `${VIEWERS_PREFIX}*`, COUNT: 1000 });
+      const cutoff = Date.now() - this.ttlSeconds * 1000;
       let batch = [];
       const flush = async () => {
         if (!batch.length) return;
-        // node-redis MGET takes a list of keys, returns array of values.
-        const values = await this._redis.mGet(batch);
+        const pipe = this._redis.multi();
+        for (const key of batch) {
+          pipe.zRemRangeByScore(key, 0, cutoff);
+          pipe.zCard(key);
+        }
+        const replies = await pipe.exec();
         for (let i = 0; i < batch.length; i++) {
-          const arn = batch[i].replace('viewers:', '');
-          counts.set(arn, parseInt(values[i], 10) || 0);
+          // Two replies per key; the count is the second of each pair.
+          const card = replies[i * 2 + 1];
+          counts.set(batch[i].slice(VIEWERS_PREFIX.length), Number(card) || 0);
         }
         batch = [];
       };
       for await (const key of iter) {
         batch.push(key);
-        if (batch.length >= 1000) await flush();
+        if (batch.length >= 500) await flush();
       }
       await flush();
     } catch (err) {
@@ -173,50 +190,28 @@ class ViewerTracker {
   }
 
   /**
-   * Refresh TTL for active viewers (called periodically).
+   * Re-assert this node's viewers (called periodically).
    *
-   * Pipelines all EXPIREs in a single multi() round-trip. Drops the
-   * per-viewer GET — TTLs are advisory; if a viewer has already expired
-   * in Redis the blind EXPIRE is a no-op (returns 0). At 100K viewers ×
-   * 10K arns the prior code did 1M serial round-trips every 60s; this
-   * collapses to ~1 RTT regardless of viewer count.
-   *
-   * NOTE: the previous loop also lazily-evicted stale viewers from
-   * `this.localViewers`. We preserve that by relying on EXPIRE's return
-   * value (0 = key didn't exist → drop locally; 1 = key existed → keep).
+   * A viewer's presence IS its last heartbeat, so refreshing is the same
+   * write as adding: bump the score, push the key's expiry out. Pipelined
+   * into one round trip regardless of how many viewers this node holds.
    */
   async refreshTTLs() {
     if (this.localViewers.size === 0 || !this._redis) return;
     try {
+      const now = Date.now();
       const pipe = this._redis.multi();
-      // Build a parallel index so we can correlate each EXPIRE reply to
-      // its (arn, viewerId) tuple after exec().
-      const index = [];
       for (const [arn, viewerIds] of this.localViewers.entries()) {
+        if (viewerIds.size === 0) continue;
+        const key = viewersKey(arn);
         for (const viewerId of viewerIds) {
-          pipe.expire(`viewer:${arn}:${viewerId}`, this.ttlSeconds);
-          index.push({ arn, viewerId, kind: 'viewer' });
+          pipe.zAdd(key, { score: now, value: String(viewerId) });
         }
-        if (viewerIds.size > 0) {
-          pipe.expire(`viewers:${arn}`, this.ttlSeconds);
-          index.push({ arn, viewerId: null, kind: 'counter' });
-        }
+        pipe.expire(key, this.ttlSeconds);
       }
-      const replies = await pipe.exec();
-      // Drop locally-cached viewers whose Redis key had already expired.
-      // node-redis v4 multi().exec() returns raw replies (0 or 1 for EXPIRE).
-      for (let i = 0; i < index.length; i++) {
-        const entry = index[i];
-        if (entry.kind !== 'viewer') continue;
-        const reply = replies[i];
-        const existed = typeof reply === 'number' ? reply : Number(reply) || 0;
-        if (!existed) {
-          const set = this.localViewers.get(entry.arn);
-          if (set) set.delete(entry.viewerId);
-        }
-      }
+      await pipe.exec();
     } catch (err) {
-      log.error({ err: err.message }, 'failed to refresh TTLs');
+      log.error({ err: err.message }, 'failed to refresh viewer heartbeats');
     }
   }
 

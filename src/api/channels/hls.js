@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const log = require('../../log').child({ subsystem: 'api-channels' });
 // GET /api/channels/:arn/hls/playlist.m3u8
 // GET /api/channels/:arn/hls/master.m3u8   (ABR; same as playlist.m3u8 when ABR enabled)
@@ -239,6 +240,57 @@ const segment = (deps) => async (req, res) => {
   }
 };
 
-module.exports = { playlist, segment };
+
+/**
+ * Count the viewer behind a playlist request.
+ *
+ * ViewerTracker had a full API — per-viewer keys, TTLs, a refresh loop — and
+ * not one caller anywhere in the codebase. Nothing ever announced a viewer, so
+ * "N watching" was structurally 0 for every channel, which for a broadcast is
+ * the one number the audience is there to see.
+ *
+ * The playlist poll IS the heartbeat: an HLS player re-fetches the manifest
+ * every few seconds for as long as it is watching, and stops the moment it is
+ * not. ViewerTracker's presence is a last-seen timestamp, so re-announcing on
+ * every poll is exactly right and a viewer who closes the tab ages out on
+ * their own.
+ *
+ * Identity comes from the playback token when the channel has one. A public
+ * channel has no token at all, so it falls back to the requester — coarse
+ * (everyone behind one NAT with the same browser counts once) but stable,
+ * which is what a concurrent count needs.
+ *
+ * Never blocks the response: the count is bookkeeping, the manifest is the
+ * product.
+ */
+function countViewer(deps) {
+  return function countViewerMiddleware(req, res, next) {
+    next();
+    try {
+      const tracker = deps.viewerTracker;
+      if (!tracker || typeof tracker.addViewer !== 'function') return;
+      // Manifests only. With ABR the player fetches master.m3u8 once and then
+      // polls a RENDITION playlist (1080p.m3u8), which reaches us through the
+      // ':segment' catch-all — so counting only the two named routes would see
+      // each viewer once and then let them age out mid-watch. Media segments
+      // are excluded because they say nothing a manifest poll has not already
+      // said, at ten times the write rate.
+      if (!/\.m3u8$/.test(req.path)) return;
+      const arn = decodeURIComponent(req.params.arn);
+      const tok = req.playbackToken || {};
+      const viewerId =
+        tok.sessionId || tok.jti || tok.sub ||
+        crypto.createHash('sha1')
+          .update(`${req.ip || ''}|${req.headers['user-agent'] || ''}`)
+          .digest('hex')
+          .slice(0, 16);
+      Promise.resolve(tracker.addViewer(arn, viewerId, 'hls')).catch(() => {});
+    } catch (_) {
+      // Bookkeeping must never take the stream down with it.
+    }
+  };
+}
+
+module.exports = { playlist, segment, countViewer };
 // Exposed for unit tests in test/api/channels/hls-unit.test.js — see hub#1433.
 module.exports._internal = { playlistHas, corsHeaders };

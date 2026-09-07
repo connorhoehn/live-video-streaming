@@ -2,34 +2,43 @@ const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const ViewerTracker = require('../src/services/ViewerTracker');
 
-// Mock Redis client
+// Mock Redis client.
+//
+// Presence is a sorted set per channel now — member = viewerId, score = last
+// heartbeat — so the counter/`setEx` surface this mock used to model is gone.
+// See the note on VIEWERS_PREFIX in the class: the counter and the per-viewer
+// keys had independent TTLs and could not stay in agreement.
 class MockRedis {
   constructor() {
-    this.store = new Map();
+    this.store = new Map();      // key -> Map<member, score>
     this.expirations = new Map();
   }
 
-  async incr(key) {
-    const current = parseInt(this.store.get(key) || '0', 10);
-    const newValue = current + 1;
-    this.store.set(key, String(newValue));
-    return newValue;
+  _zset(key) {
+    if (!this.store.has(key)) this.store.set(key, new Map());
+    return this.store.get(key);
   }
 
-  async decr(key) {
-    const current = parseInt(this.store.get(key) || '0', 10);
-    const newValue = current - 1;
-    this.store.set(key, String(newValue));
-    return newValue;
+  // Reads must not materialise a key: real Redis does not, and a mock that
+  // did would hide "the last viewer out leaves nothing behind".
+  _peek(key) { return this.store.get(key) || new Map(); }
+
+  async zAdd(key, { score, value }) { this._zset(key).set(value, score); return 1; }
+  async zRem(key, value) { return this._peek(key).delete(value) ? 1 : 0; }
+  async zCard(key) { return this._peek(key).size; }
+  async zRemRangeByScore(key, min, max) {
+    const set = this._peek(key);
+    let removed = 0;
+    for (const [member, score] of [...set]) {
+      if (score >= min && score <= max) { set.delete(member); removed++; }
+    }
+    return removed;
   }
 
-  async get(key) {
-    return this.store.get(key) || null;
-  }
-
-  async setEx(key, ttl, value) {
-    this.store.set(key, value);
-    this.expirations.set(key, Date.now() + ttl * 1000);
+  /** Test helper: age a viewer's heartbeat out of the window. */
+  backdate(key, member, ms) {
+    const set = this._peek(key);
+    if (set.has(member)) set.set(member, Date.now() - ms);
   }
 
   async expire(key, ttl) {
@@ -59,10 +68,6 @@ class MockRedis {
     return (async function* () { for (const k of keys) yield k; })();
   }
 
-  async mGet(keys) {
-    return keys.map(k => this.store.get(k) || null);
-  }
-
   multi() {
     const ops = [];
     const self = this;
@@ -75,6 +80,13 @@ class MockRedis {
           }
           return 0;
         });
+        return builder;
+      },
+      zAdd(key, entry) { ops.push(() => self.zAdd(key, entry)); return builder; },
+      zRem(key, value) { ops.push(() => self.zRem(key, value)); return builder; },
+      zCard(key) { ops.push(() => self.zCard(key)); return builder; },
+      zRemRangeByScore(key, min, max) {
+        ops.push(() => self.zRemRangeByScore(key, min, max));
         return builder;
       },
       async exec() {
@@ -114,127 +126,84 @@ describe('ViewerTracker', () => {
   });
 
   describe('addViewer', () => {
-    it('should add viewer to local cache and Redis', async () => {
-      const arn = 'arn:aws:ivs:us-west-2:123456789012:channel/abcd1234';
-      const viewerId = 'viewer-001';
+    const ARN = 'arn:aws:ivs:us-west-2:123456789012:channel/abcd1234';
+    const key = (arn) => `viewers:z:${arn}`;
 
-      await tracker.addViewer(arn, viewerId, 'whep');
+    it('records the viewer as present, and caches a connection-backed one locally', async () => {
+      await tracker.addViewer(ARN, 'viewer-001', 'whep');
 
-      // Check local cache
-      assert.ok(tracker.localViewers.has(arn));
-      assert.ok(tracker.localViewers.get(arn).has(viewerId));
-
-      // Check Redis
-      const count = await redis.get(`viewers:${arn}`);
-      assert.strictEqual(count, '1');
-
-      const viewerType = await redis.get(`viewer:${arn}:${viewerId}`);
-      assert.strictEqual(viewerType, 'whep');
+      assert.ok(tracker.localViewers.get(ARN).has('viewer-001'));
+      assert.strictEqual(await redis.zCard(key(ARN)), 1);
     });
 
-    it('should increment counter for multiple viewers on same channel', async () => {
-      const arn = 'arn:aws:ivs:us-west-2:123456789012:channel/abcd1234';
+    it('counts each viewer on a channel once', async () => {
+      await tracker.addViewer(ARN, 'viewer-001', 'whep');
+      await tracker.addViewer(ARN, 'viewer-002', 'hls');
+      await tracker.addViewer(ARN, 'viewer-003', 'whep');
 
-      await tracker.addViewer(arn, 'viewer-001', 'whep');
-      await tracker.addViewer(arn, 'viewer-002', 'hls');
-      await tracker.addViewer(arn, 'viewer-003', 'whep');
-
-      const count = await redis.get(`viewers:${arn}`);
-      assert.strictEqual(count, '3');
-
-      assert.strictEqual(tracker.localViewers.get(arn).size, 3);
+      assert.strictEqual(await redis.zCard(key(ARN)), 3);
+      // The hls viewer is deliberately not cached: nothing will ever tell us
+      // it left, so this node must not keep asserting it is here.
+      assert.strictEqual(tracker.localViewers.get(ARN).size, 2);
     });
 
-    it('should handle duplicate add gracefully', async () => {
-      const arn = 'arn:aws:ivs:us-west-2:123456789012:channel/abcd1234';
-      const viewerId = 'viewer-001';
+    it('treats a repeat announcement as a heartbeat, not a second viewer', async () => {
+      // This is the whole reason presence is a sorted set: an HLS player
+      // re-fetches its manifest every few seconds, and the old INCR counter
+      // added a body on every poll.
+      await tracker.addViewer(ARN, 'viewer-001', 'whep');
+      await tracker.addViewer(ARN, 'viewer-001', 'whep');
+      await tracker.addViewer(ARN, 'viewer-001', 'whep');
 
-      await tracker.addViewer(arn, viewerId, 'whep');
-      await tracker.addViewer(arn, viewerId, 'whep'); // duplicate
-
-      // Local cache should have only one entry (Set deduplication)
-      assert.strictEqual(tracker.localViewers.get(arn).size, 1);
-
-      // Redis counter incremented twice (no deduplication)
-      const count = await redis.get(`viewers:${arn}`);
-      assert.strictEqual(count, '2');
+      assert.strictEqual(tracker.localViewers.get(ARN).size, 1);
+      assert.strictEqual(await redis.zCard(key(ARN)), 1);
     });
 
-    it('should default to whep type when not specified', async () => {
-      const arn = 'arn:aws:ivs:us-west-2:123456789012:channel/abcd1234';
-      const viewerId = 'viewer-001';
-
-      await tracker.addViewer(arn, viewerId);
-
-      const viewerType = await redis.get(`viewer:${arn}:${viewerId}`);
-      assert.strictEqual(viewerType, 'whep');
+    it('defaults to a connection-backed viewer when no type is given', async () => {
+      await tracker.addViewer(ARN, 'viewer-001');
+      assert.ok(tracker.localViewers.get(ARN).has('viewer-001'), 'cached, so type defaulted to whep');
     });
   });
 
   describe('removeViewer', () => {
-    it('should remove viewer from local cache and Redis', async () => {
-      const arn = 'arn:aws:ivs:us-west-2:123456789012:channel/abcd1234';
-      const viewerId = 'viewer-001';
+    const ARN = 'arn:aws:ivs:us-west-2:123456789012:channel/abcd1234';
+    const key = (arn) => `viewers:z:${arn}`;
 
-      await tracker.addViewer(arn, viewerId, 'whep');
-      await tracker.removeViewer(arn, viewerId);
+    it('withdraws the viewer from the cache and from Redis', async () => {
+      await tracker.addViewer(ARN, 'viewer-001', 'whep');
+      await tracker.removeViewer(ARN, 'viewer-001');
 
-      // Check local cache
-      assert.ok(!tracker.localViewers.has(arn));
-
-      // Check Redis
-      const count = await redis.get(`viewers:${arn}`);
-      assert.strictEqual(count, null);
-
-      const viewerKey = await redis.get(`viewer:${arn}:${viewerId}`);
-      assert.strictEqual(viewerKey, null);
+      assert.ok(!tracker.localViewers.has(ARN));
+      assert.strictEqual(await redis.zCard(key(ARN)), 0);
     });
 
-    it('should decrement counter when removing one of multiple viewers', async () => {
-      const arn = 'arn:aws:ivs:us-west-2:123456789012:channel/abcd1234';
+    it('leaves the others counted', async () => {
+      await tracker.addViewer(ARN, 'viewer-001', 'whep');
+      await tracker.addViewer(ARN, 'viewer-002', 'whep');
+      await tracker.removeViewer(ARN, 'viewer-001');
 
-      await tracker.addViewer(arn, 'viewer-001', 'whep');
-      await tracker.addViewer(arn, 'viewer-002', 'hls');
-      await tracker.removeViewer(arn, 'viewer-001');
-
-      const count = await redis.get(`viewers:${arn}`);
-      assert.strictEqual(count, '1');
-
-      assert.strictEqual(tracker.localViewers.get(arn).size, 1);
-      assert.ok(!tracker.localViewers.get(arn).has('viewer-001'));
-      assert.ok(tracker.localViewers.get(arn).has('viewer-002'));
+      assert.strictEqual(await redis.zCard(key(ARN)), 1);
+      assert.strictEqual(tracker.localViewers.get(ARN).size, 1);
+      assert.ok(tracker.localViewers.get(ARN).has('viewer-002'));
     });
 
-    it('should clean up counter when reaching zero', async () => {
-      const arn = 'arn:aws:ivs:us-west-2:123456789012:channel/abcd1234';
-      const viewerId = 'viewer-001';
-
-      await tracker.addViewer(arn, viewerId, 'whep');
-      await tracker.removeViewer(arn, viewerId);
-
-      const count = await redis.get(`viewers:${arn}`);
-      assert.strictEqual(count, null);
+    it('leaves no key behind when the last viewer goes', async () => {
+      await tracker.addViewer(ARN, 'viewer-001', 'whep');
+      await tracker.removeViewer(ARN, 'viewer-001');
+      assert.ok(!redis.store.has(key(ARN)), 'an unwatched channel occupies nothing');
     });
 
-    it('should handle removing nonexistent viewer gracefully', async () => {
-      const arn = 'arn:aws:ivs:us-west-2:123456789012:channel/abcd1234';
-
-      // Should not throw
-      await tracker.removeViewer(arn, 'nonexistent-viewer');
-
-      const count = await redis.get(`viewers:${arn}`);
-      assert.strictEqual(count, null);
+    it('is a no-op for a viewer who was never here', async () => {
+      await tracker.removeViewer(ARN, 'nonexistent-viewer');
+      assert.strictEqual(await redis.zCard(key(ARN)), 0);
     });
 
     it('should clean up local cache when all viewers removed', async () => {
-      const arn = 'arn:aws:ivs:us-west-2:123456789012:channel/abcd1234';
-
-      await tracker.addViewer(arn, 'viewer-001', 'whep');
-      await tracker.addViewer(arn, 'viewer-002', 'hls');
-      await tracker.removeViewer(arn, 'viewer-001');
-      await tracker.removeViewer(arn, 'viewer-002');
-
-      assert.ok(!tracker.localViewers.has(arn));
+      await tracker.addViewer(ARN, 'viewer-001', 'whep');
+      await tracker.addViewer(ARN, 'viewer-002', 'whep');
+      await tracker.removeViewer(ARN, 'viewer-001');
+      await tracker.removeViewer(ARN, 'viewer-002');
+      assert.ok(!tracker.localViewers.has(ARN));
     });
   });
 
@@ -288,36 +257,32 @@ describe('ViewerTracker', () => {
   });
 
   describe('refreshTTLs', () => {
-    it('should extend TTL for active viewers', async () => {
-      const arn = 'arn:aws:ivs:us-west-2:123456789012:channel/abcd1234';
-      const viewerId = 'viewer-001';
+    const ARN = 'arn:aws:ivs:us-west-2:123456789012:channel/abcd1234';
+    const key = (arn) => `viewers:z:${arn}`;
 
-      await tracker.addViewer(arn, viewerId, 'whep');
+    it('re-asserts a connected viewer whose heartbeat has gone stale', async () => {
+      const tick = new ViewerTracker({ redis, ttlSeconds: 60 });
+      await tick.addViewer(ARN, 'viewer-001', 'whep');
+      redis.backdate(key(ARN), 'viewer-001', 59_000);
 
-      const initialExpiry = redis.expirations.get(`viewer:${arn}:${viewerId}`);
-      assert.ok(initialExpiry);
+      await tick.refreshTTLs();
 
-      // Wait a moment and refresh
-      await new Promise(resolve => setTimeout(resolve, 10));
-      await tracker.refreshTTLs();
-
-      const newExpiry = redis.expirations.get(`viewer:${arn}:${viewerId}`);
-      assert.ok(newExpiry >= initialExpiry);
+      // Still connected, so still counted — the node holding the transport is
+      // the authority on that.
+      assert.strictEqual(await tick.getViewerCount(ARN), 1);
     });
 
-    it('should prune expired viewers from local cache', async () => {
-      const arn = 'arn:aws:ivs:us-west-2:123456789012:channel/abcd1234';
-      const viewerId = 'viewer-001';
+    it('does not resurrect an hls viewer who stopped polling', async () => {
+      // Nothing will ever tell us an HLS viewer left, so they are not cached
+      // and the refresh loop must not speak for them. Otherwise the count
+      // could only ever go up.
+      const tick = new ViewerTracker({ redis, ttlSeconds: 60 });
+      await tick.addViewer(ARN, 'hls-1', 'hls');
+      redis.backdate(key(ARN), 'hls-1', 61_000);
 
-      await tracker.addViewer(arn, viewerId, 'whep');
+      await tick.refreshTTLs();
 
-      // Simulate Redis expiry
-      redis.simulateExpiry(`viewer:${arn}:${viewerId}`);
-
-      await tracker.refreshTTLs();
-
-      // Should be pruned from local cache
-      assert.ok(!tracker.localViewers.has(arn) || !tracker.localViewers.get(arn).has(viewerId));
+      assert.strictEqual(await tick.getViewerCount(ARN), 0);
     });
 
     it('should handle multiple channels', async () => {
@@ -325,13 +290,12 @@ describe('ViewerTracker', () => {
       const arn2 = 'arn:aws:ivs:us-west-2:123456789012:channel/channel2';
 
       await tracker.addViewer(arn1, 'viewer-001', 'whep');
-      await tracker.addViewer(arn2, 'viewer-002', 'hls');
+      await tracker.addViewer(arn2, 'viewer-002', 'whep');
 
       await tracker.refreshTTLs();
 
-      // Both should still be present
-      assert.ok(tracker.localViewers.has(arn1));
-      assert.ok(tracker.localViewers.has(arn2));
+      assert.strictEqual(await tracker.getViewerCount(arn1), 1);
+      assert.strictEqual(await tracker.getViewerCount(arn2), 1);
     });
   });
 
@@ -366,11 +330,10 @@ describe('ViewerTracker', () => {
 
       await tracker.shutdown();
 
-      // All viewers should be removed
-      const count1 = await redis.get(`viewers:${arn1}`);
-      const count2 = await redis.get(`viewers:${arn2}`);
-      assert.strictEqual(count1, null);
-      assert.strictEqual(count2, null);
+      // Everything this node was speaking for is withdrawn. The hls viewer is
+      // not: nobody told us they left, so their own heartbeat has to lapse.
+      assert.strictEqual(await tracker.getViewerCount(arn1), 1, 'only the hls viewer is left to age out');
+      assert.strictEqual(await tracker.getViewerCount(arn2), 0);
 
       // Local cache should be cleared
       assert.strictEqual(tracker.localViewers.size, 0);
