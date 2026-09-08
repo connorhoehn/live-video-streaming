@@ -550,6 +550,18 @@ export function useLVSHangout(opts) {
   // that had perfectly good audio.
   const [videoUnavailable, setVideoUnavailable] = useState(null);
   const [connectionState, setConnectionState] = useState('idle');
+  // The LOCAL publisher's transport quality — 'excellent' | 'good' | 'fair' |
+  // 'poor' | 'stalled' | 'unknown'. `stalled` is the one that is not a tier:
+  // it means our own media stopped leaving the machine, which the four rate-
+  // derived tiers structurally cannot say (when packets stop, loss/jitter/rtt
+  // freeze at their last healthy values instead of getting worse).
+  //
+  // This is deliberately separate from `connectionState`: signalling can be
+  // perfectly healthy — the WS up, the PC 'connected', isJoined true — while
+  // nothing at all reaches the audience. Before this, every consumer's only
+  // signal was isJoined, so a broadcaster with a dead uplink was still shown
+  // as live.
+  const [localConnectionQuality, setLocalConnectionQuality] = useState('unknown');
   const [, setNowTick] = useState(0);  // forces re-render for subscriberMs
 
   // ── refs ─────────────────────────────────────────────────────────────
@@ -865,6 +877,26 @@ export function useLVSHangout(opts) {
     client.on('trackPublished', onChange);
     client.on('trackUnpublished', onChange);
     client.on('error', onError);
+    // Connection quality. lvs-client has emitted this since the quality
+    // monitor shipped and NOTHING consumed it — the same shape of dead
+    // signal as the 'recovering' leg state above. Two distinct jobs here:
+    //
+    //   - local participant → our own upload's tier, surfaced as
+    //     `connectionQuality` / `mediaStalled` so a broadcaster can be told
+    //     their media stopped.
+    //   - remote participant → lvs-client has already written the new tier
+    //     onto the LvsParticipant; we only need to rebuild the member views
+    //     so `member.connectionQuality` stops being whatever it was at the
+    //     last unrelated refresh.
+    const onQuality = (e) => {
+      if (cancelled || effectEpochRef.current !== epoch) return;
+      if (e?.participant?.isLocal) {
+        setLocalConnectionQuality(e.connectionQuality ?? 'unknown');
+        return;
+      }
+      refreshParticipants();
+    };
+    client.on('connectionQualityChanged', onQuality);
 
     // Wave 6: member.owner.changed updates the remote isOwner map AND
     // (when the change refers to our own local member) the local ref.
@@ -974,6 +1006,8 @@ export function useLVSHangout(opts) {
       setIsScreenSharing(false);
       setIsCameraEnabled(false);
       setConnectionState('idle');
+      // A stall reading must not outlive the session it described.
+      setLocalConnectionQuality('unknown');
     };
   // We intentionally exclude refreshParticipants from deps — it's
   // ref-stable enough for our purposes via useCallback above.
@@ -1375,6 +1409,18 @@ export function useLVSHangout(opts) {
     /** Set when the call is up but the camera could not be opened. */
     videoUnavailable,
     connectionState,
+    /**
+     * The local publisher's transport quality tier. 'unknown' before the
+     * first poll and after leaving.
+     */
+    connectionQuality: localConnectionQuality,
+    /**
+     * True when our own media has stopped leaving the machine while the
+     * session is otherwise up. This is the signal a consumer should use to
+     * decide whether to keep telling the user they are live — `isJoined`
+     * means SIGNALLING joined and stays true through a dead uplink.
+     */
+    mediaStalled: localConnectionQuality === 'stalled',
     toggleMute,
     toggleCamera,
     enableCamera,

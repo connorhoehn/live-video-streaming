@@ -4,11 +4,21 @@
 //
 // Returns `{ phase, error, stream, stats }` matching the realtime-modules
 // surface. Single-producer WHEP via LvsClient.
+//
+// `stats` had the same never-updated `useState` as useLVSPublisher — a fixed
+// `lossPct: 0` that no code path could ever change. Same fix, same reason:
+// a reading that cannot go bad is a reading a consumer will trust wrongly.
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LvsClient } from '@connorhoehn/lvs-client';
 import { useSafeLVSContext } from './LVSProvider.js';
 import { decodeArn } from './jwt.js';
+import { reduceRtpReport, toSample } from './rtcStats.js';
+
+/** Poll interval for the inbound stats loop, ms. */
+export const SUBSCRIBER_STATS_INTERVAL_MS = 2000;
+
+const IDLE_STATS = { bitrateBps: null, lossPct: 0, fps: null };
 
 export function useLVSSubscriber(opts) {
   const {
@@ -28,10 +38,37 @@ export function useLVSSubscriber(opts) {
   const [phase, setPhase] = useState('idle');
   const [error, setError] = useState(null);
   const [stream, setStream] = useState(null);
-  const [stats] = useState({ bitrateBps: null, lossPct: 0, fps: null });
+  const [stats, setStats] = useState(IDLE_STATS);
 
   const clientRef = useRef(null);
   const arn = useMemo(() => decodeArn(stageToken), [stageToken]);
+  const lastSampleRef = useRef(null);
+  const statsTimerRef = useRef(null);
+
+  const stopStatsLoop = useCallback(() => {
+    if (statsTimerRef.current !== null) {
+      clearInterval(statsTimerRef.current);
+      statsTimerRef.current = null;
+    }
+    lastSampleRef.current = null;
+  }, []);
+
+  const sampleStats = useCallback(async (targetPid) => {
+    const client = clientRef.current;
+    let pc = null;
+    if (client?._subscribers) {
+      for (const entry of client._subscribers.values()) {
+        if (entry?.participant?.id === targetPid && entry.whep?.pc) { pc = entry.whep.pc; break; }
+      }
+    }
+    let report = null;
+    if (pc && typeof pc.getStats === 'function') {
+      try { report = await pc.getStats(); } catch { report = null; }
+    }
+    const sample = toSample(reduceRtpReport(report, 'inbound'), lastSampleRef.current, Date.now());
+    lastSampleRef.current = sample;
+    setStats({ bitrateBps: sample.bitrateBps, lossPct: sample.lossPct, fps: sample.fps });
+  }, []);
 
   useEffect(() => {
     if (!stageToken || !targetParticipantId || !arn) return undefined;
@@ -57,6 +94,14 @@ export function useLVSSubscriber(opts) {
         }
         setStream(merged);
         setPhase('live');
+        if (statsTimerRef.current === null) {
+          lastSampleRef.current = null;
+          void sampleStats(targetParticipantId);
+          statsTimerRef.current = setInterval(
+            () => { void sampleStats(targetParticipantId); },
+            SUBSCRIBER_STATS_INTERVAL_MS,
+          );
+        }
       }
     };
     client.on('trackPublished', onPublished);
@@ -76,11 +121,14 @@ export function useLVSSubscriber(opts) {
 
     return () => {
       cancelled = true;
+      stopStatsLoop();
       try { client.leave(); client.destroy(); } catch { /* */ }
       clientRef.current = null;
       setPhase('idle');
       setStream(null);
+      setStats(IDLE_STATS);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stageToken, targetParticipantId, excludeParticipantId, kinds, arn, baseUrl]);
 
   return { phase, error, stream, stats };

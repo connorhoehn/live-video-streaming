@@ -108,6 +108,11 @@ export class LvsClient extends TypedEmitter {
     this._connectionState = 'disconnected';
     this._cameraPublisher = null;   // WhipPublisher for camera+mic
     this._screenPublisher = null;   // WhipPublisher for screen share
+    // Quality monitor for the OUTBOUND leg. Until this existed the SDK
+    // watched every remote's transport and nothing at all on the one
+    // transport the local user is judged by — so a broadcaster whose upload
+    // had died was the last person in the room to find out.
+    this._publishQualityMonitor = null;
     this._publishedTracks = [];     // LvsTrack[] (local)
     this._subscribers = new Map();  // wireParticipantId -> { whep, tracks, stream, audioLevelTimer }
     this._participants = new Map(); // normalizedId -> LvsParticipant
@@ -245,7 +250,61 @@ export class LvsClient extends TypedEmitter {
       this._publishedTracks.push(t);
       this.emit('trackPublished', { participant: this._localParticipant, track: t });
     }
+    this._startPublishQualityMonitor(publisher.pc);
     return wrapped;
+  }
+
+  /**
+   * Watch the outbound leg and report its tier on `localParticipant`.
+   *
+   * Same monitor, same thresholds, same `connectionQualityChanged` event as
+   * the subscriber legs — the only difference is that `participant.isLocal`
+   * is true, which is how a consumer tells "my upload stopped" from "their
+   * download stopped". Both matter; only the first one can be acted on by
+   * the person seeing it.
+   *
+   * @param {RTCPeerConnection|null} pc
+   */
+  _startPublishQualityMonitor(pc) {
+    if (this._publishQualityMonitor) return;
+    if (!(this._qualityHz > 0) || !pc) return;
+    const monitor = new ConnectionQualityMonitor({
+      pc,
+      intervalMs: Math.round(1000 / this._qualityHz),
+      onChange: (quality, stats) => {
+        this._localParticipant.connectionQuality = quality;
+        this.emit('connectionQualityChanged', {
+          participant: this._localParticipant,
+          connectionQuality: quality,
+          stats,
+        });
+      },
+    });
+    this._publishQualityMonitor = monitor;
+    monitor.start();
+  }
+
+  /**
+   * Tear the outbound monitor down and reset the reading.
+   *
+   * The reset is the load-bearing half: leaving the last tier on
+   * `localParticipant` after unpublish means a consumer that renders a
+   * "stalled" warning keeps rendering it for a session that no longer has a
+   * publisher — the same class of stale-reading bug the stall state was
+   * added to kill.
+   */
+  _stopPublishQualityMonitor() {
+    if (!this._publishQualityMonitor) return;
+    this._publishQualityMonitor.stop();
+    this._publishQualityMonitor = null;
+    if (this._localParticipant.connectionQuality !== 'unknown') {
+      this._localParticipant.connectionQuality = 'unknown';
+      this.emit('connectionQualityChanged', {
+        participant: this._localParticipant,
+        connectionQuality: 'unknown',
+        stats: null,
+      });
+    }
   }
 
   /**
@@ -356,6 +415,7 @@ export class LvsClient extends TypedEmitter {
 
   async unpublishCamera() {
     if (!this._cameraPublisher) return;
+    this._stopPublishQualityMonitor();
     const tracksFromCamera = this._publishedTracks.filter(
       (t) => t.kind !== 'screen' && t.sourceParticipantId == null,
     );
@@ -418,6 +478,13 @@ export class LvsClient extends TypedEmitter {
   destroy() {
     if (this._connectionState !== 'disconnected') {
       this.leave().catch(() => {});
+    }
+    // leave() → unpublishCamera() already stops it, but leave() is async and
+    // destroy() is not; an interval left running past removeAllListeners()
+    // polls a dead PC forever.
+    if (this._publishQualityMonitor) {
+      this._publishQualityMonitor.stop();
+      this._publishQualityMonitor = null;
     }
     this.removeAllListeners();
   }

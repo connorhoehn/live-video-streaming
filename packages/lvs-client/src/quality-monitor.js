@@ -34,6 +34,15 @@
  * A single video inbound stream is used when available; audio is the
  * fallback. If no usable stats are available the tier stays at its last
  * known value (or 'unknown' on the first poll).
+ *
+ * BOTH DIRECTIONS. The extractor originally read `inbound-rtp` only, which
+ * meant it worked for a viewer and returned null for the person publishing.
+ * That is backwards for the failure this file exists to catch: the broadcaster
+ * is the one being told they are live. On a publisher PC the counters come
+ * from `outbound-rtp` (packetsSent / bytesSent) and the quality numbers come
+ * from the receiver's own report, `remote-inbound-rtp` (packetsLost, jitter,
+ * roundTripTime). Inbound still wins when both are present, so nothing about
+ * the viewer path changes.
  */
 
 /** @typedef {'excellent'|'good'|'fair'|'poor'|'stalled'} QualityTier */
@@ -89,16 +98,22 @@ export function computeQualityTier(stats) {
 export function extractQualityStats(statsReport) {
   if (!statsReport || typeof statsReport.forEach !== 'function') return null;
 
-  // Collect all inbound-rtp reports and remote-inbound-rtp reports.
+  // Collect all inbound-rtp / outbound-rtp reports and remote-inbound-rtp
+  // reports.
   const inboundByKind = { video: null, audio: null };
+  const outboundByKind = { video: null, audio: null };
   const remoteInboundById = new Map();
 
   statsReport.forEach((report) => {
     if (!report || !report.type) return;
+    const kind = report.kind || report.mediaType;
     if (report.type === 'inbound-rtp') {
-      const kind = report.kind || report.mediaType;
       if (kind === 'video' && !inboundByKind.video) inboundByKind.video = report;
       else if (kind === 'audio' && !inboundByKind.audio) inboundByKind.audio = report;
+    }
+    if (report.type === 'outbound-rtp') {
+      if (kind === 'video' && !outboundByKind.video) outboundByKind.video = report;
+      else if (kind === 'audio' && !outboundByKind.audio) outboundByKind.audio = report;
     }
     if (report.type === 'remote-inbound-rtp') {
       remoteInboundById.set(report.id, report);
@@ -109,7 +124,11 @@ export function extractQualityStats(statsReport) {
   });
 
   const inbound = inboundByKind.video || inboundByKind.audio;
-  if (!inbound) return null;
+  if (!inbound) {
+    const outbound = outboundByKind.video || outboundByKind.audio;
+    if (!outbound) return null;
+    return extractOutboundQualityStats(outbound, remoteInboundById);
+  }
 
   // Packet loss rate: packetsLost / total (clamped to [0, 1]).
   const lost = typeof inbound.packetsLost === 'number' ? Math.max(0, inbound.packetsLost) : 0;
@@ -135,7 +154,52 @@ export function extractQualityStats(statsReport) {
   // the monitor tells "healthy" from "stopped", which no rate can answer.
   const bytesReceived = typeof inbound.bytesReceived === 'number' ? inbound.bytesReceived : 0;
 
-  return { packetLossRate, jitter, rtt, packetsReceived: received, bytesReceived };
+  return { packetLossRate, jitter, rtt, packetsReceived: received, bytesReceived, direction: 'inbound' };
+}
+
+/**
+ * The publisher half of {@link extractQualityStats}.
+ *
+ * The shape returned is deliberately IDENTICAL to the inbound one — the
+ * monitor above must not care which direction it is watching — so the
+ * outbound counters are reported under the same `packetsReceived` /
+ * `bytesReceived` field names. They mean "packets this PC accounted for
+ * since the last poll", and the only question asked of them is whether they
+ * moved.
+ *
+ * @param {any} outbound  An `outbound-rtp` report.
+ * @param {Map<string, any>} remoteInboundById
+ * @returns {{ packetLossRate:number, jitter:number, rtt:number, packetsReceived:number, bytesReceived:number, direction:'outbound' }}
+ */
+function extractOutboundQualityStats(outbound, remoteInboundById) {
+  const sent = typeof outbound.packetsSent === 'number' ? Math.max(0, outbound.packetsSent) : 0;
+  const bytesSent = typeof outbound.bytesSent === 'number' ? Math.max(0, outbound.bytesSent) : 0;
+
+  // Everything about how the far end is FARING comes from the far end's own
+  // report. A publisher has no local view of its own loss or jitter.
+  const remoteReport = (outbound.remoteId && remoteInboundById.get(outbound.remoteId))
+    || (outbound.ssrc != null && remoteInboundById.get(String(outbound.ssrc)))
+    || null;
+
+  let packetLossRate = 0;
+  let jitter = 0;
+  let rtt = 0;
+  if (remoteReport) {
+    const lost = typeof remoteReport.packetsLost === 'number' ? Math.max(0, remoteReport.packetsLost) : 0;
+    const total = lost + sent;
+    packetLossRate = total > 0 ? lost / total : 0;
+    if (typeof remoteReport.jitter === 'number') jitter = remoteReport.jitter * 1000;
+    if (typeof remoteReport.roundTripTime === 'number') rtt = remoteReport.roundTripTime * 1000;
+  }
+
+  return {
+    packetLossRate,
+    jitter,
+    rtt,
+    packetsReceived: sent,
+    bytesReceived: bytesSent,
+    direction: 'outbound',
+  };
 }
 
 export class ConnectionQualityMonitor {

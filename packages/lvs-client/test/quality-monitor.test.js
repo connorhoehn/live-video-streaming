@@ -495,3 +495,184 @@ test('quality-monitor: getStats throwing counts toward a stall rather than holdi
   await drivePoll(monitor);
   assert.equal(events.at(-1), 'stalled');
 });
+
+// ---------------------------------------------------------------------------
+// The publisher's own leg
+// ---------------------------------------------------------------------------
+//
+// The stall state was worth nothing to a broadcaster while the extractor read
+// `inbound-rtp` only: on the PC that is UPLOADING there is no inbound report,
+// so extractQualityStats returned null and the monitor was never attached to
+// that PC in the first place. The whole point of the warning is to reach the
+// person whose upload died.
+
+/** An outbound-rtp report plus the receiver's own remote-inbound-rtp report. */
+function makeOutboundStatsReport({
+  lossPackets = 0, jitterMs = 0, rttMs = 0, kind = 'video', ssrc = 7, sent: sentOverride,
+} = {}) {
+  const sent = sentOverride ?? (cumulativePackets += 100);
+  return new FakeRTCStatsReport([
+    {
+      type: 'outbound-rtp',
+      kind,
+      ssrc,
+      packetsSent: sent,
+      bytesSent: sent * 1200,
+      remoteId: `remote-${ssrc}`,
+    },
+    {
+      type: 'remote-inbound-rtp',
+      id: `remote-${ssrc}`,
+      ssrc,
+      packetsLost: lossPackets,
+      jitter: jitterMs / 1000,     // spec: seconds
+      roundTripTime: rttMs / 1000, // spec: seconds
+    },
+  ]);
+}
+
+test('extractQualityStats: reads the publisher leg from outbound-rtp', () => {
+  const stats = extractQualityStats(
+    makeOutboundStatsReport({ lossPackets: 5, jitterMs: 40, rttMs: 120, sent: 95 }),
+  );
+  assert.ok(stats, 'a publisher PC must produce stats, not null');
+  assert.equal(stats.direction, 'outbound');
+  assert.ok(Math.abs(stats.packetLossRate - 0.05) < 0.001, `loss ~0.05, got ${stats.packetLossRate}`);
+  assert.ok(Math.abs(stats.jitter - 40) < 0.1, `jitter ~40ms, got ${stats.jitter}`);
+  assert.ok(Math.abs(stats.rtt - 120) < 0.1, `rtt ~120ms, got ${stats.rtt}`);
+  // The counter travels under the inbound field name so the monitor above
+  // stays direction-blind.
+  assert.equal(stats.packetsReceived, 95);
+});
+
+test('quality-monitor: a publisher whose upload freezes reports stalled', async () => {
+  const pc = new FakeRTCPeerConnection({});
+  const events = [];
+  const monitor = new ConnectionQualityMonitor({
+    pc, intervalMs: 60000, onChange: (quality) => events.push(quality),
+  });
+
+  // Counters are pinned rather than auto-incremented: this test is about
+  // whether they MOVE, so the numbers have to be the thing under control.
+  pc._setStats(makeOutboundStatsReport({ rttMs: 50, sent: 900 })._entries);
+  await drivePoll(monitor);
+  assert.equal(events.at(-1), 'excellent', 'a healthy upload is excellent');
+
+  // Upload dies. packetsSent stops moving; loss/jitter/rtt still read fine
+  // because they are rates and rates freeze.
+  const frozen = makeOutboundStatsReport({ rttMs: 50, sent: 900 })._entries;
+  pc._setStats(frozen); await drivePoll(monitor);
+  assert.equal(events.at(-1), 'excellent', 'one quiet poll must not cry stalled');
+  pc._setStats(frozen); await drivePoll(monitor);
+  assert.equal(events.at(-1), 'stalled');
+
+  // And it clears when the upload resumes — a warning that cannot clear is
+  // a warning nobody reads.
+  pc._setStats(makeOutboundStatsReport({ rttMs: 50, sent: 1000 })._entries);
+  await drivePoll(monitor);
+  assert.equal(events.at(-1), 'excellent');
+});
+
+test('quality-monitor: a live publisher is never called stalled', async () => {
+  // Negative control for the test above.
+  const pc = new FakeRTCPeerConnection({});
+  const events = [];
+  const monitor = new ConnectionQualityMonitor({
+    pc, intervalMs: 60000, onChange: (quality) => events.push(quality),
+  });
+  for (let i = 0; i < 6; i += 1) {
+    pc._setStats(makeOutboundStatsReport({ rttMs: 50 })._entries);
+    await drivePoll(monitor);
+  }
+  assert.ok(!events.includes('stalled'), `no stall on a flowing upload, got ${events.join(',')}`);
+});
+
+test('LvsClient: publishCamera attaches a quality monitor to the LOCAL participant', async () => {
+  FakeRTCPeerConnection.reset();
+  FakeWebSocket.reset();
+
+  const fetch = makeFetchMock([
+    {
+      url: /\/whip(\?|$)/,
+      method: 'POST',
+      status: 201,
+      body: fakeAnswerSdp(['audio', 'video']),
+      headers: { Location: '/api/channels/arn:c1/whip/pub-1' },
+    },
+    { url: /\/whip\//, method: 'DELETE', status: 204, body: '' },
+  ]);
+
+  const client = new LvsClient({
+    endpoint: 'https://lvs.example',
+    token: makeTestJwt({ participantId: 'alice', channelArn: 'arn:c1' }),
+    RTCPeerConnectionImpl: FakeRTCPeerConnection,
+    WebSocketImpl: FakeWebSocket,
+    fetchImpl: fetch,
+    audioLevelHz: 0,
+    qualityHz: 0.5,
+  });
+  await client.connect();
+
+  const events = [];
+  client.on('connectionQualityChanged', (e) => events.push(e));
+
+  await client.publishCamera({
+    audio: new FakeMediaStreamTrack('audio'),
+    video: new FakeMediaStreamTrack('video'),
+  });
+
+  const monitor = client._publishQualityMonitor;
+  assert.ok(monitor, 'publishCamera must start an outbound quality monitor');
+
+  const pubPc = client._cameraPublisher.pc;
+  pubPc._setStats(makeOutboundStatsReport({ rttMs: 50, sent: 4242 })._entries);
+  await monitor._poll();
+  assert.equal(events.length, 1);
+  assert.equal(events[0].connectionQuality, 'excellent');
+  assert.equal(events[0].participant.isLocal, true, 'the event must be attributed to the local participant');
+  assert.equal(client.localParticipant.connectionQuality, 'excellent');
+
+  // Now the upload freezes.
+  const frozen = makeOutboundStatsReport({ rttMs: 50, sent: 4242 })._entries;
+  pubPc._setStats(frozen); await monitor._poll();
+  pubPc._setStats(frozen); await monitor._poll();
+  assert.equal(client.localParticipant.connectionQuality, 'stalled');
+  assert.equal(events.at(-1).connectionQuality, 'stalled');
+
+  // Unpublishing resets the reading — otherwise the stall warning outlives
+  // the publisher it described.
+  await client.unpublishCamera();
+  assert.equal(client._publishQualityMonitor, null);
+  assert.equal(client.localParticipant.connectionQuality, 'unknown');
+  assert.equal(events.at(-1).connectionQuality, 'unknown');
+
+  await client.leave();
+});
+
+test('LvsClient: qualityHz:0 leaves the publisher leg unmonitored too', async () => {
+  FakeRTCPeerConnection.reset();
+  FakeWebSocket.reset();
+  const fetch = makeFetchMock([
+    {
+      url: /\/whip(\?|$)/,
+      method: 'POST',
+      status: 201,
+      body: fakeAnswerSdp(['audio']),
+      headers: { Location: '/api/channels/arn:c1/whip/pub-2' },
+    },
+    { url: /\/whip\//, method: 'DELETE', status: 204, body: '' },
+  ]);
+  const client = new LvsClient({
+    endpoint: 'https://lvs.example',
+    token: makeTestJwt({ participantId: 'alice', channelArn: 'arn:c1' }),
+    RTCPeerConnectionImpl: FakeRTCPeerConnection,
+    WebSocketImpl: FakeWebSocket,
+    fetchImpl: fetch,
+    audioLevelHz: 0,
+    qualityHz: 0,
+  });
+  await client.connect();
+  await client.publishCamera({ audio: new FakeMediaStreamTrack('audio') });
+  assert.equal(client._publishQualityMonitor, null);
+  await client.leave();
+});

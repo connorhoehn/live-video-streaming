@@ -158,6 +158,24 @@ export interface UseLVSHangoutResult {
   isCameraEnabled: boolean;
   error: string | null;
   connectionState: HangoutConnectionState;
+  /**
+   * The LOCAL publisher's transport quality, from lvs-client's
+   * ConnectionQualityMonitor on the outbound leg.
+   *
+   * The first four values are quality tiers computed from rates.
+   * `'stalled'` is not a tier — it means our own media has stopped leaving
+   * the machine, which no rate can express (when packets stop, loss, jitter
+   * and rtt freeze at their last healthy readings rather than worsening).
+   * `'unknown'` before the first poll and after leaving.
+   */
+  connectionQuality: 'excellent' | 'good' | 'fair' | 'poor' | 'stalled' | 'unknown';
+  /**
+   * True when media has stopped flowing out while the session is otherwise
+   * up. Use this — not `isJoined` — to decide whether the user is really
+   * live: `isJoined` means SIGNALLING joined and stays true through a
+   * completely dead uplink.
+   */
+  mediaStalled: boolean;
   toggleMute: (muted: boolean) => void;
   toggleCamera: (off: boolean) => void;
   enableCamera: () => Promise<void>;

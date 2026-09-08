@@ -11,7 +11,26 @@
 
 export type LvsTrackKind = 'audio' | 'video' | 'screen';
 
-export type LvsConnectionQuality = 'excellent' | 'good' | 'fair' | 'poor' | 'lost' | 'unknown';
+/**
+ * Connection-quality reading for one transport.
+ *
+ * The first four are quality TIERS, computed from rates (loss, jitter, rtt).
+ * `stalled` is not a tier — it means media has stopped arriving/leaving
+ * entirely, which no rate can express: when packets stop, the rates freeze
+ * at their last healthy values rather than getting worse. It is decided by
+ * whether the cumulative packet counters advance between polls.
+ *
+ * `lost` is legacy and is never emitted by the SDK; kept so existing
+ * consumer switch statements still compile.
+ */
+export type LvsConnectionQuality =
+  | 'excellent'
+  | 'good'
+  | 'fair'
+  | 'poor'
+  | 'stalled'
+  | 'lost'
+  | 'unknown';
 
 export type LvsConnectionState =
   | 'disconnected'
@@ -147,13 +166,32 @@ export interface LvsConnectionQualityStats {
   jitter: number;
   /** Round-trip time in milliseconds. */
   rtt: number;
+  /**
+   * Cumulative packet counter for the leg. Named for the inbound case for
+   * back-compat; on an outbound leg it carries `packetsSent`. Only its
+   * MOVEMENT between polls is meaningful — that is what separates `stalled`
+   * from a healthy tier.
+   */
+  packetsReceived?: number;
+  /** Cumulative byte counter; `bytesSent` on an outbound leg. */
+  bytesReceived?: number;
+  /** Which half of the PC this reading came from. */
+  direction?: 'inbound' | 'outbound';
 }
 
 export interface LvsConnectionQualityEvent {
+  /**
+   * The transport's owner. `participant.isLocal === true` means this is the
+   * OUTBOUND leg — your own upload — which is the reading a broadcaster
+   * needs; a false value is one remote's inbound leg.
+   */
   participant: LvsParticipant;
   connectionQuality: LvsConnectionQuality;
-  /** Raw stats snapshot used to compute the tier. */
-  stats: LvsConnectionQualityStats;
+  /**
+   * Raw stats snapshot used to compute the tier. Null when the monitor is
+   * torn down (unpublish), which resets the reading to 'unknown'.
+   */
+  stats: LvsConnectionQualityStats | null;
 }
 
 export interface LvsRecordingStateEvent {
