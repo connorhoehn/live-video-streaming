@@ -1748,6 +1748,28 @@ class RecordingManager {
     if (this.webhookDispatcher) {
       this.webhookDispatcher.emit(arn, 'recording.completed', {
         recordingId: record.recordingId,
+        // The recording's REAL clock, carried on the wire.
+        //
+        // These were never sent, and platform-api had no choice but to
+        // synthesize them: `startedAt = Date.now() - durationMs`,
+        // `endedAt = Date.now()`, both evaluated at webhook-HANDLING time
+        // (platform-api routes/lvsWebhooks.ts:493). That is a different
+        // value on every delivery — and platform-api's recording fan-out
+        // table keys its sort key on `${startedAt}#${recordingId}`, so a
+        // redelivery (retry, dual subscription, replay) of one identical
+        // event landed on a DIFFERENT key and produced a SECOND list row
+        // for the same call. Observed in live data: recordingId
+        // 2026-09-07T10-30-33-757Z-4b2365cf held two fan-out rows whose
+        // only difference was 30ms of `startedAt`, byte-identical
+        // otherwise. `putRecording`'s "idempotent — re-running the same
+        // webhook payload overwrites both tables" docblock was false for
+        // exactly this reason.
+        //
+        // We have both values here — they are on `record` already
+        // (:1299-1300) — so the honest fix is to send them and let the
+        // consumer's write be deterministic in its own payload.
+        startedAt: record.startedAt,
+        endedAt: record.endedAt,
         segments: record.segments,
         totalSize: record.totalSize,
         durationMs: record.durationMs,

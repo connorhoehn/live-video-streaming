@@ -231,6 +231,19 @@ const declarations = [
       properties: {
         channelArn: { type: 'string' },
         recordingId: { type: 'string' },
+        // The recording's own clock, ISO-8601. Added 2026-09-08. Declared
+        // but NOT required: events already sitting on the durable queue
+        // predate it, and failing their validation on drain would be a
+        // worse bug than the one this fixes.
+        //
+        // Consumers previously had to synthesize these from `durationMs`
+        // and their own wall clock, which made a redelivered event write a
+        // DIFFERENT timestamp each time — and platform-api's recording
+        // fan-out sort key is `${startedAt}#${recordingId}`, so one
+        // recording ended up with two list rows 30ms apart. Sending the
+        // real values makes the consumer's write idempotent in its payload.
+        startedAt: { type: 'string' },
+        endedAt: { type: 'string' },
         // Built at :1305 as `{ key, url, size }` — exactly three fields.
         // Always an array; EMPTY in multi-leg mode (see the segments[]
         // note at RecordingManager.js:1528) — tracks[] is the manifest
