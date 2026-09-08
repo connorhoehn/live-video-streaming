@@ -38,9 +38,24 @@ import {
 // ---------------------------------------------------------------------------
 
 /** Build a minimal RTCStatsReport with one inbound-rtp and one remote-inbound-rtp. */
-function makeStatsReport({ lossRate = 0, jitterMs = 0, rttMs = 0, kind = 'video', ssrc = 1 } = {}) {
+/**
+ * Cumulative packet counter, shared by every fixture in this file.
+ *
+ * `packetsReceived` in a real getStats report is CUMULATIVE and only ever
+ * grows. This fixture used to compute it as `100 - lost`, which made it shrink
+ * as loss rose — harmless while nothing read it, and wrong the moment the
+ * monitor started using counter movement to tell "flowing" from "stopped".
+ *
+ * Advancing it by default means every existing call site models a live stream.
+ * A test that wants a STALL passes an explicit `received` and repeats it.
+ */
+let cumulativePackets = 0;
+
+function makeStatsReport({
+  lossRate = 0, jitterMs = 0, rttMs = 0, kind = 'video', ssrc = 1, received: receivedOverride,
+} = {}) {
   const lost = Math.round(lossRate * 100);
-  const received = 100 - lost;
+  const received = receivedOverride ?? (cumulativePackets += 100);
   return new FakeRTCStatsReport([
     {
       type: 'inbound-rtp',
@@ -48,6 +63,7 @@ function makeStatsReport({ lossRate = 0, jitterMs = 0, rttMs = 0, kind = 'video'
       ssrc,
       packetsLost: lost,
       packetsReceived: received,
+      bytesReceived: received * 1200,
       jitter: jitterMs / 1000, // spec: seconds
       remoteId: `remote-${ssrc}`,
     },
@@ -240,7 +256,10 @@ test('computeQualityTier: all four tiers', () => {
 // ---------------------------------------------------------------------------
 
 test('extractQualityStats: derives RTT, jitter, loss correctly', () => {
-  const report = makeStatsReport({ lossRate: 0.05, jitterMs: 40, rttMs: 120 });
+  // `received` is pinned because this test is about the arithmetic, not about
+  // liveness: with the shared cumulative counter the denominator would be
+  // whatever earlier tests had run up to.
+  const report = makeStatsReport({ lossRate: 0.05, jitterMs: 40, rttMs: 120, received: 95 });
   const stats = extractQualityStats(report);
   assert.ok(stats, 'should return stats');
   // packetLossRate: 5/100 = 0.05
@@ -387,4 +406,92 @@ test('LvsClient: qualityHz:0 disables quality monitor', async () => {
   assert.equal(subEntry.qualityMonitor, null, 'qualityMonitor should be null when qualityHz:0');
 
   await client.leave();
+});
+
+// ---------------------------------------------------------------------------
+// Stall detection: telling "healthy" from "stopped"
+// ---------------------------------------------------------------------------
+//
+// The four quality tiers are computed from RATES — loss, jitter, rtt — and
+// when packets stop arriving those rates do not worsen, they FREEZE. So a
+// transport that dies mid-broadcast kept reporting `excellent`, and a
+// broadcaster was told their stream was healthy while nothing flowed.
+
+test('quality-monitor: a frozen counter reports stalled, not the last good tier', async () => {
+  const pc = new FakeRTCPeerConnection({});
+  const events = [];
+  const monitor = new ConnectionQualityMonitor({
+    pc, intervalMs: 60000, onChange: (quality) => events.push(quality),
+  });
+
+  // Healthy first, so there is a good tier to freeze at.
+  pc._setStats(makeStatsReport({ lossRate: 0, jitterMs: 20, rttMs: 100 })._entries);
+  await drivePoll(monitor);
+  assert.equal(events.at(-1), 'excellent');
+
+  // Media stops: identical report every poll. Loss, jitter and rtt all still
+  // say "excellent" — only the unmoving counter says otherwise.
+  const frozen = makeStatsReport({ lossRate: 0, jitterMs: 20, rttMs: 100, received: 500 })._entries;
+  pc._setStats(frozen);
+  await drivePoll(monitor);
+  assert.equal(events.at(-1), 'excellent', 'one quiet poll must not cry stalled');
+
+  pc._setStats(frozen);
+  await drivePoll(monitor);
+  assert.equal(events.at(-1), 'stalled');
+});
+
+test('quality-monitor: a live stream is never called stalled', async () => {
+  // The negative control. Without this the fix could be "always report
+  // stalled", which would pass the test above and be worthless.
+  const pc = new FakeRTCPeerConnection({});
+  const events = [];
+  const monitor = new ConnectionQualityMonitor({
+    pc, intervalMs: 60000, onChange: (quality) => events.push(quality),
+  });
+
+  for (let i = 0; i < 6; i += 1) {
+    pc._setStats(makeStatsReport({ lossRate: 0, jitterMs: 20, rttMs: 100 })._entries);
+    await drivePoll(monitor);
+  }
+  assert.ok(!events.includes('stalled'), `no stall on a flowing stream, got ${events.join(',')}`);
+  assert.equal(events.length, 1, 'and still only one event — the initial tier');
+});
+
+test('quality-monitor: recovers out of stalled when packets resume', async () => {
+  const pc = new FakeRTCPeerConnection({});
+  const events = [];
+  const monitor = new ConnectionQualityMonitor({
+    pc, intervalMs: 60000, onChange: (quality) => events.push(quality),
+  });
+
+  const frozen = makeStatsReport({ lossRate: 0, jitterMs: 20, rttMs: 100, received: 500 })._entries;
+  pc._setStats(frozen); await drivePoll(monitor);
+  pc._setStats(frozen); await drivePoll(monitor);
+  pc._setStats(frozen); await drivePoll(monitor);
+  assert.equal(events.at(-1), 'stalled');
+
+  // Packets resume. A stall that cannot clear is a stuck warning, which is
+  // how a warning stops being read.
+  pc._setStats(makeStatsReport({ lossRate: 0, jitterMs: 20, rttMs: 100 })._entries);
+  await drivePoll(monitor);
+  assert.equal(events.at(-1), 'excellent');
+});
+
+test('quality-monitor: getStats throwing counts toward a stall rather than holding a lie', async () => {
+  const pc = new FakeRTCPeerConnection({});
+  const events = [];
+  const monitor = new ConnectionQualityMonitor({
+    pc, intervalMs: 60000, onChange: (quality) => events.push(quality),
+  });
+
+  pc._setStats(makeStatsReport({ lossRate: 0, jitterMs: 20, rttMs: 100 })._entries);
+  await drivePoll(monitor);
+  assert.equal(events.at(-1), 'excellent');
+
+  // A connection that has gone away. This used to `return` and leave
+  // "excellent" standing indefinitely.
+  pc.getStats = async () => { throw new Error('connection closed'); };
+  await drivePoll(monitor);
+  assert.equal(events.at(-1), 'stalled');
 });

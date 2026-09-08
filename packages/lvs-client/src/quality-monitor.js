@@ -11,6 +11,21 @@
  *   fair:      packetLossRate < 8%  AND jitter < 100ms AND rtt < 500ms
  *   poor:      anything worse
  *
+ * And one state that is NOT a quality tier:
+ *
+ *   stalled:   media has stopped arriving entirely
+ *
+ * That distinction is the point. The four tiers above are computed from
+ * RATES — loss, jitter, rtt — and when packets stop arriving altogether those
+ * rates do not get worse, they FREEZE at whatever they last were. A transport
+ * that dies mid-broadcast therefore keeps reporting `excellent`, and the older
+ * version of this file made it worse by returning early whenever stats were
+ * unusable, holding the last tier indefinitely. Both paths told a broadcaster
+ * their stream was healthy while nothing was flowing.
+ *
+ * `stalled` is decided by whether the cumulative counters ADVANCE between
+ * polls, which is the only question that distinguishes "fine" from "stopped".
+ *
  * RTT is sourced from `RTCRemoteInboundRtpStreamStats.roundTripTime`
  * (seconds → ms). Jitter is sourced from `RTCInboundRtpStreamStats.jitter`
  * (seconds → ms). Packet loss is derived from `RTCInboundRtpStreamStats`
@@ -21,9 +36,18 @@
  * known value (or 'unknown' on the first poll).
  */
 
-/** @typedef {'excellent'|'good'|'fair'|'poor'} QualityTier */
+/** @typedef {'excellent'|'good'|'fair'|'poor'|'stalled'} QualityTier */
 
-const TIERS = /** @type {const} */ (['excellent', 'good', 'fair', 'poor']);
+/**
+ * How many consecutive polls with no counter movement before we call it.
+ *
+ * Two, not one: a single poll can legitimately land between packets on a
+ * low-bitrate audio-only stream, and crying "stalled" at the first quiet
+ * interval is how a warning stops being believed. At the default 2s interval
+ * that is a ~4s verdict, which is well inside the time a person takes to
+ * notice their own video has frozen.
+ */
+const STALL_POLLS = 2;
 
 const THRESHOLDS = {
   excellent: { lossRate: 0.01, jitterMs: 30, rttMs: 150 },
@@ -107,7 +131,11 @@ export function extractQualityStats(statsReport) {
     rtt = remoteReport.roundTripTime * 1000;
   }
 
-  return { packetLossRate, jitter, rtt };
+  // The cumulative counters come out too. They are not quality — they are how
+  // the monitor tells "healthy" from "stopped", which no rate can answer.
+  const bytesReceived = typeof inbound.bytesReceived === 'number' ? inbound.bytesReceived : 0;
+
+  return { packetLossRate, jitter, rtt, packetsReceived: received, bytesReceived };
 }
 
 export class ConnectionQualityMonitor {
@@ -130,6 +158,8 @@ export class ConnectionQualityMonitor {
 
     this._timer = null;
     this._lastTier = null; // null = no poll yet
+    this._lastCounters = null; // { packetsReceived, bytesReceived }
+    this._stillPolls = 0;      // consecutive polls with no counter movement
   }
 
   /** Start the polling loop. Idempotent — safe to call multiple times. */
@@ -164,18 +194,68 @@ export class ConnectionQualityMonitor {
     try {
       statsReport = await pc.getStats();
     } catch (_e) {
+      // A throwing getStats used to `return` and leave the last tier standing.
+      // On a connection that has gone away that is a lie held indefinitely, so
+      // it now counts toward a stall like any other poll that learned nothing.
+      this._noteStill();
+      this._emitIfChanged('stalled', this._lastRaw || ZERO_STATS);
       return;
     }
 
     const raw = extractQualityStats(statsReport);
-    if (!raw) return;
+    if (!raw) {
+      // Same reasoning: no usable inbound report is not evidence of health.
+      this._noteStill();
+      if (this._stillPolls >= STALL_POLLS) {
+        this._emitIfChanged('stalled', this._lastRaw || ZERO_STATS);
+      }
+      return;
+    }
+    this._lastRaw = raw;
+
+    // Stall beats every quality tier. A frozen `excellent` is the failure this
+    // whole branch exists to prevent.
+    if (this._advanced(raw)) {
+      this._stillPolls = 0;
+    } else {
+      this._noteStill();
+      if (this._stillPolls >= STALL_POLLS) {
+        this._emitIfChanged('stalled', raw);
+        return;
+      }
+      // Under the threshold: say nothing rather than downgrade on one quiet
+      // interval. The previous tier stands, which is correct HERE because we
+      // have fresh stats saying so.
+      return;
+    }
 
     const tier = computeQualityTier(raw);
 
-    // Only fire the callback when the tier transitions (not on every poll).
+    this._emitIfChanged(tier, raw);
+  }
+
+  /** Have the cumulative counters moved since the previous poll? */
+  _advanced(raw) {
+    const prev = this._lastCounters;
+    this._lastCounters = {
+      packetsReceived: raw.packetsReceived,
+      bytesReceived: raw.bytesReceived,
+    };
+    // The first poll has nothing to compare against, and "no history" is not
+    // evidence of a stall.
+    if (!prev) return true;
+    return raw.packetsReceived > prev.packetsReceived
+      || raw.bytesReceived > prev.bytesReceived;
+  }
+
+  _noteStill() {
+    this._stillPolls += 1;
+  }
+
+  /** Fire only on a transition, exactly as before. */
+  _emitIfChanged(tier, raw) {
     if (tier === this._lastTier) return;
     this._lastTier = tier;
-
     try {
       this._onChange(tier, raw);
     } catch (_e) {
@@ -183,3 +263,5 @@ export class ConnectionQualityMonitor {
     }
   }
 }
+
+const ZERO_STATS = { packetLossRate: 0, jitter: 0, rtt: 0, packetsReceived: 0, bytesReceived: 0 };
