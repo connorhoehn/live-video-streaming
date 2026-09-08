@@ -166,7 +166,18 @@ export function Channels({ channels, search, onSearch }: Props) {
               const haveKey = !!getKey(ch.arn);
               const cachedKey = getKey(ch.arn) || '';
               const isLive = s === 'live';
-              const viewers = (ch as any).concurrent_viewers ?? 0;
+              // Null is NOT zero. `GET /api/channels/:arn` sets
+              // `concurrent_viewers` from ViewerTracker.getViewerCount, which
+              // returns null whenever it could not measure — no redis client,
+              // or a throw. Defaulting that to 0 reported "nobody is watching"
+              // about a channel nobody had counted, which is the one thing an
+              // operator dashboard must never invent. The table already knows
+              // how to say "no answer": it renders an em dash when the channel
+              // is not live. Unknown gets the same treatment.
+              const rawViewers = (ch as any).concurrent_viewers;
+              const viewers = typeof rawViewers === 'number' && Number.isFinite(rawViewers)
+                ? rawViewers
+                : null;
               const arnParam = encodeURIComponent(ch.arn);
               return (
                 <tr key={ch.arn} className={ch._optimistic ? 'opacity-55' : ''}>
@@ -178,9 +189,12 @@ export function Channels({ channels, search, onSearch }: Props) {
                   <td><Link to={`/channels/${arnParam}`} className="no-underline hover:underline text-inherit"><strong>{ch.name}</strong><br /><span className="text-[var(--muted)] text-xs font-mono">{shortArn(ch.arn)}</span></Link></td>
                   <td><StatusBadge status={s} count={isLive ? prods.length : null} /></td>
                   <td>
-                    {isLive
+                    {isLive && viewers !== null
                       ? <span className="font-semibold tabular-nums">{viewers}</span>
-                      : <span className="text-[var(--muted)] text-xs">—</span>}
+                      : <span
+                          className="text-[var(--muted)] text-xs"
+                          title={isLive ? 'Viewer count unavailable — not measured' : undefined}
+                        >—</span>}
                   </td>
                   <td>
                     <div className="flex gap-1 flex-wrap">
