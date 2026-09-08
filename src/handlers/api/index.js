@@ -225,6 +225,18 @@ module.exports = (dependencies) => {
   // might not notice the flag was left on (audit finding #5 follow-up).
   if (process.env.LVS_AUTH_BYPASS === 'true') {
     log.warn('AUTH BYPASS ENABLED (LVS_AUTH_BYPASS=true) — never set in shared envs');
+    // LVS_AUTH_BYPASS is a genuine trap: it reads like "auth is off", but it
+    // is consulted ONLY by cognito-auth.js, which gates the sessions router.
+    // Every bearerAuth-guarded route (channels, playback-tokens, …) is
+    // untouched by it. With ADMIN_TOKEN also unset, the admin wildcard in
+    // bearerAuth.js:65 can never fire, so a service-to-service call falls
+    // through to RS256 verification and 403s with "invalid credentials" —
+    // which platform-api's playback-token proxy surfaced to the browser as
+    // a bare 502. GET /api/channels is louder about the same cause
+    // ("server misconfigured: ADMIN_TOKEN unset"). Say so at boot.
+    if (!process.env.ADMIN_TOKEN) {
+      log.warn('LVS_AUTH_BYPASS is set but ADMIN_TOKEN is NOT — the bypass does NOT cover bearerAuth routes; service-to-service calls (playback-tokens, /api/channels) will 403/500. Set ADMIN_TOKEN.');
+    }
   }
 
   // Channel routing surface — /api/route/:arn + /api/cluster/topology.

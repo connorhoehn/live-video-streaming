@@ -246,6 +246,11 @@ const UNIT_TESTS = [
   'recording-session-registry.test.js',
   'recording-sweeper.test.js',
   'recording-manager-crash-recovery.test.js',
+  // v3.2 — first-RTP reaper for the STATIC startup cohort. Fails if a
+  // recording started against an already-disconnected publisher's surviving
+  // producers is allowed to keep a header-only 796-byte leg in tracks[].
+  // Spawns real ffmpeg; ~20s.
+  'recording/first-rtp-static-cohort.test.js',
   // DTLS role-mapping regression contract (bug f161753, 2026-06-13).
   // Fails if dtlsRoleFromOffer is re-inverted (setup:actpass→'server' collision path).
   'integration/whip-dtls-role-contract.test.js',
@@ -327,6 +332,8 @@ const NODE_TEST_FILES = [
   'api/channels/auth-gate-browse.test.js',
   // Wave 9 Layer 1 — health/info/stats/producers auth gate (audit finding #5).
   'api/health-info-stats-auth-gate.test.js',
+  // v3.2 — first-RTP reaper for the static startup cohort.
+  'recording/first-rtp-static-cohort.test.js',
 ];
 
 async function runTest(file) {

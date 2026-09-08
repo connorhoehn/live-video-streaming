@@ -69,6 +69,39 @@ function buildStorageSnapshot(destination, cfg, localOutputDir) {
 
 const SEGMENT_TIME_SEC = parseInt(process.env.RECORDING_SEGMENT_SECONDS, 10) || 30;
 
+// How long a leg may sit admitted-but-silent before we call the publisher
+// dead. Was a local const inside _wireProducerLifecycle (the DYNAMIC,
+// mid-call cohort only); hoisted 2026-09-08 so the STATIC startup cohort
+// can share the same window, and so tests can shorten it.
+//
+// Why the static cohort needs it at all: mediasoup producers outlive their
+// publisher's socket by the ~20s ICE grace, so a recording that starts
+// within that window admits producers belonging to someone who has already
+// disconnected. `findAllProducersForChannel` sees them, the NO_PRODUCERS
+// guard passes, and ffmpeg is handed an SDP nothing will ever send to. The
+// result is a 796-byte header-only mp4 ("Could not find codec parameters
+// for stream 0 ... unspecified size" / "Error during demuxing: Operation
+// timed out" / "Output file is empty"), a phantom tracks[] entry carrying a
+// plausible wall-clock durationMs, and a compose that correctly refuses
+// with NoViableInputs. Observed on 3 of 7 local recordings 2026-09-08.
+const FIRST_RTP_TIMEOUT_MS = (() => {
+  const ms = parseInt(process.env.RECORDING_FIRST_RTP_TIMEOUT_MS, 10);
+  return Number.isFinite(ms) && ms > 0 ? ms : 8000;
+})();
+
+// Sum of RTP packets this leg's bridges have accepted from mediasoup since
+// they were started. The bridge is the canonical packet counter (ADR-001) —
+// disk-truth that a packet really arrived, not a control-plane event. Any
+// packet on ANY kind means the publisher is alive, so we sum rather than
+// picking a watch-kind.
+function _legRtpPushed(legOrAdmission) {
+  let n = 0;
+  for (const b of (legOrAdmission && legOrAdmission.bridges) || []) {
+    try { n += (b.stats().pushed || 0); } catch (_) { /* bridge torn down */ }
+  }
+  return n;
+}
+
 // Disk-space pre-check before starting a recording. ffmpeg will crash hours
 // in if the filesystem fills up — refusing to start when we're already under
 // the floor is much cheaper than discovering it mid-stream. Default 1 GiB.
@@ -1135,6 +1168,11 @@ class RecordingManager {
       if (typeof s._unwireProducerLifecycle === 'function') {
         try { s._unwireProducerLifecycle(); } catch (_) {}
       }
+      // v3.2 — and the startup-cohort first-RTP reaper, for the same
+      // reason: nothing may mutate legSessions once teardown has begun.
+      if (typeof s._cancelStaticFirstRtpReaper === 'function') {
+        try { s._cancelStaticFirstRtpReaper(); } catch (_) {}
+      }
       await Promise.all(s.legSessions.map((leg) => new Promise((resolve) => {
         const proc = leg.proc;
         // Only skip the wait when the process has actually EXITED
@@ -1454,6 +1492,7 @@ class RecordingManager {
     // tracks[] is what powers transcripts.
     if (Array.isArray(s.legSessions) && s.legSessions.length > 0) {
       const trackEntries = [];
+      const droppedLegIds = new Set();
       // v3 anchor: the recording-relative epoch all *Ms offsets are
       // measured from. session.startedAt is a Date object; capture once
       // up front so we don't re-call getTime() inside the per-leg loop.
@@ -1466,6 +1505,36 @@ class RecordingManager {
         const legOut = leg.outFile;
         let size = 0;
         try { if (legOut && fs.existsSync(legOut)) size = fs.statSync(legOut).size; } catch (_) {}
+        // v3.2 — drop phantom legs. The startup-cohort reaper catches these
+        // at FIRST_RTP_TIMEOUT_MS, but a recording STOPPED before that
+        // deadline never reaches it, so the same dead-publisher leg would
+        // still land in tracks[] carrying a plausible wall-clock durationMs
+        // — which is precisely why the hasZeroTracks prune below never
+        // fired for them and they persisted as permanently-failed cards.
+        //
+        // Two independent signals, both required, so we can never discard
+        // real content: the bridges accepted ZERO packets from mediasoup
+        // (ADR-001 packet-counter truth), AND the file is too small to hold
+        // a frame. A header-only mp4 is 796 bytes; the smallest genuine leg
+        // observed locally is 536 KB. A leg abandoned by the finalize hard
+        // ceiling can be a 28-byte stub but always has pushed > 0, so the
+        // first clause protects it.
+        const HEADER_ONLY_BYTES = 4096;
+        const hasBridges = Array.isArray(leg.bridges) && leg.bridges.length > 0;
+        if (hasBridges && _legRtpPushed(leg) === 0 && size < HEADER_ONLY_BYTES) {
+          log.warn({ arn, recordingId: s.recordingId, legId: leg.leg.legId,
+                     participantId: leg.leg.participantId, size },
+                   'finalize — leg never received RTP and holds no frames; excluding from tracks[]');
+          droppedLegIds.add(leg.leg.legId);
+          try {
+            const cm = require('../observability/cluster-metrics');
+            cm.incRecordingDeadProducer && cm.incRecordingDeadProducer('no_first_rtp');
+          } catch (_) {}
+          for (const f of [leg.outFile, leg.sdpPath, leg.stderrLogPath]) {
+            if (f) { try { fs.rmSync(f, { force: true }); } catch (_) {} }
+          }
+          continue;
+        }
         // Upload each per-peer leg to the same backend. Failure to upload
         // a leg is non-fatal — log + record a file:// URL so the local
         // record retains discoverability.
@@ -1542,8 +1611,14 @@ class RecordingManager {
         version: 1,
         epochMs: recordingEpochMs,
         durationMs: finalizeNowMs - recordingEpochMs,
+        // v3.2 — a leg excluded from tracks[] above (never received RTP,
+        // holds no frames) must not appear in the timeline either, or the
+        // dynamic-grid compose reserves a tile for a participant who was
+        // never actually present.
         participantEvents: Array.isArray(s.participantEvents)
-          ? [...s.participantEvents].sort((a, b) => a.tsMs - b.tsMs)
+          ? [...s.participantEvents]
+              .filter((e) => !droppedLegIds.has(e.legId))
+              .sort((a, b) => a.tsMs - b.tsMs)
           : [],
         stateEvents: [],
         audioActivity: null,
@@ -2445,7 +2520,7 @@ class RecordingManager {
     session._wireLegExitLogger = (ls) => {
       if (!ls || !ls.proc) return;
       ls.proc.on('exit', (code, sig) => {
-        if (!session._stopping) {
+        if (!session._stopping && !ls._reaped) {
           log.info({ arn, recordingId, legId: ls.leg.legId, exitCode: code, signal: sig },
                    'leg ffmpeg exited mid-recording');
         }
@@ -2474,12 +2549,83 @@ class RecordingManager {
       startedAt: startedAt.toISOString(),
     });
 
+    // v3.2 — first-RTP reaper for the STATIC startup cohort. The dynamic
+    // (mid-call) cohort has gated ffmpeg-spawn on first-RTP since v3.1;
+    // this path could not, because the legs must exist before the session
+    // object the gate closes over does. So instead of gating the START we
+    // reap AFTER: any startup leg that has received zero RTP by the same
+    // deadline is a dead publisher's leftover producer, and its ffmpeg is
+    // writing a file that will never contain a frame.
+    this._armStaticCohortFirstRtpReaper(session);
+
     // R3 — dynamic leg lifecycle. New producers joining mid-recording
     // get their own leg; closed producers get SIGINT'd but their files
     // stay in perPeerOutputs for the compose step.
     this._wireProducerLifecycle(session);
 
     return session;
+  }
+
+  /**
+   * v3.2 — reap startup-cohort legs that never received a packet.
+   *
+   * Sets `session._cancelStaticFirstRtpReaper`; stopRecording clears it
+   * alongside _unwireProducerLifecycle so the timer never outlives the
+   * session.
+   *
+   * Deliberately a REAP, not a pre-start gate: routing the startup cohort
+   * through armFirstRtpGate would delay every tracks[] entry by up to the
+   * full window even for healthy publishers, and would mean restructuring
+   * a closure that is built after the session exists. Reaping costs one
+   * doomed ffmpeg for the length of the window and nothing else — the leg
+   * it kills was producing a 796-byte file either way.
+   */
+  _armStaticCohortFirstRtpReaper(session) {
+    session._cancelStaticFirstRtpReaper = () => {};
+    if (!Array.isArray(session.legSessions) || session.legSessions.length === 0) return;
+    // Snapshot the startup cohort. Legs promoted later by the dynamic path
+    // already passed their own first-RTP gate and must not be re-judged.
+    const cohort = session.legSessions.slice();
+    const timer = setTimeout(() => {
+      if (session._stopping) return;
+      for (const ls of cohort) {
+        if (_legRtpPushed(ls) > 0) continue;               // publisher is alive
+        const idx = session.legSessions.indexOf(ls);
+        if (idx === -1) continue;                          // already gone
+        session.legSessions.splice(idx, 1);
+        const outIdx = session.perPeerOutputs.indexOf(ls.outFile);
+        if (outIdx !== -1) session.perPeerOutputs.splice(outIdx, 1);
+        if (Array.isArray(session.participantEvents)) {
+          session.participantEvents = session.participantEvents.filter(
+            (e) => e.legId !== ls.leg.legId);
+        }
+        ls._reaped = true;   // silences _wireLegExitLogger's mid-recording notice
+        // Kill hard. SIGINT would make ffmpeg sit through its ~10s demux
+        // timeout before flushing a moov onto a file with no frames — the
+        // gentle path exists to preserve content, and there is none.
+        try { ls.proc.kill('SIGKILL'); } catch (_) {}
+        this._releaseLegAdmission(ls);
+        for (const f of [ls.outFile, ls.sdpPath, ls.stderrLogPath]) {
+          if (f) { try { fs.rmSync(f, { force: true }); } catch (_) {} }
+        }
+        try {
+          const cm = require('../observability/cluster-metrics');
+          cm.incRecordingDeadProducer && cm.incRecordingDeadProducer('no_first_rtp');
+        } catch (_) {}
+        log.warn({ arn: session.arn, recordingId: session.recordingId,
+                   legId: ls.leg.legId, participantId: ls.leg.participantId,
+                   videoProducerId: ls.leg.videoProducerId,
+                   audioProducerId: ls.leg.audioProducerId,
+                   timeoutMs: FIRST_RTP_TIMEOUT_MS },
+                 'startup leg received no RTP within first-RTP window — reaping (publisher likely disconnected before recording started)');
+      }
+      if (session.legSessions.length === 0) {
+        log.warn({ arn: session.arn, recordingId: session.recordingId },
+                 'every startup leg reaped — recording will finalize with nothing playable');
+      }
+    }, FIRST_RTP_TIMEOUT_MS);
+    if (typeof timer.unref === 'function') timer.unref();
+    session._cancelStaticFirstRtpReaper = () => { try { clearTimeout(timer); } catch (_) {} };
   }
 
   /**
@@ -2535,7 +2681,8 @@ class RecordingManager {
     // spawn ffmpeg once the first packet is observed in transit. Dead
     // publishers reap after FIRST_RTP_TIMEOUT_MS — no mp4, no tracks[]
     // entry, no phantom presence in the v3 timeline.
-    const FIRST_RTP_TIMEOUT_MS = 8000;
+    // (FIRST_RTP_TIMEOUT_MS is now a module constant — the static startup
+    // cohort shares the same window. See its definition near the top.)
     // legId -> { admission, leg, timer, watchKind }
     // Distinct from pendingByParticipant — pair-debounce holds the
     // CONTROL-PLANE event for ~5s waiting for the matching kind; this
