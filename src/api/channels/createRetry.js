@@ -24,8 +24,7 @@ function isTransient(err) {
   // node-redis surfaces transient failures with these substrings;
   // matching message text catches the cases where the underlying
   // socket error didn't propagate as `code`.
-  if (msg.includes('redis not connected')
-      || msg.includes('connection is closed')
+  if (msg.includes('connection is closed')
       || msg.includes('socket closed unexpectedly')
       || msg.includes('client is closed')) {
     return true;
