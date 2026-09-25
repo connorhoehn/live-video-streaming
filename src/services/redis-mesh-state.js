@@ -48,16 +48,7 @@ class RedisMeshState {
 
   async connect() {
     try {
-      this.client = createClient({
-        url: this.redisUrl,
-        socket: {
-          connectTimeout: 3000,
-          reconnectStrategy: false
-        }
-      });
-
-      this.client.on('error', () => {});
-
+      this.client = this._createClient();
       await this.client.connect();
       this.connected = true;
       log.info({ nodeId: this.nodeId }, 'mesh state manager connected');
@@ -68,17 +59,42 @@ class RedisMeshState {
     }
   }
 
+  /**
+   * One client shape for the initial connect and the retry loop.
+   *
+   * The socket reconnects on its own after a mid-life drop (a Redis restart,
+   * a dev port-forward that came back) with a capped backoff. It used to be
+   * `reconnectStrategy: false`, which closes the client for good on the first
+   * socket error: every later call then failed with "The client is closed"
+   * until the whole SFU process was restarted, and `_retryConnect` never ran
+   * because it only covers a failed INITIAL connect.
+   */
+  _createClient() {
+    const c = createClient({
+      url: this.redisUrl,
+      socket: {
+        connectTimeout: 3000,
+        reconnectStrategy: (retries) => Math.min(250 * 2 ** Math.min(retries, 5), 5000)
+      }
+    });
+    c.on('error', (err) => {
+      if (this.connected) log.warn({ err: err?.message || String(err) }, 'redis socket error — reconnecting');
+      this.connected = false;
+    });
+    c.on('ready', () => {
+      if (!this.connected && this.client === c) log.info({ nodeId: this.nodeId }, 'mesh state manager reconnected');
+      this.connected = true;
+    });
+    return c;
+  }
+
   _retryConnect() {
     let attempts = 0;
     const timer = setInterval(async () => {
       attempts++;
       if (attempts > 30) { clearInterval(timer); log.error('gave up reconnecting to Redis'); return; }
       try {
-        const c = createClient({
-          url: this.redisUrl,
-          socket: { connectTimeout: 3000, reconnectStrategy: false }
-        });
-        c.on('error', () => {});
+        const c = this._createClient();
         await c.connect();
         this.client = c;
         this.connected = true;
