@@ -1178,6 +1178,11 @@ export function useLVSHangout(opts) {
     try {
       const client = clientRef.current;
       if (!client) return;
+      // join's publishCamera may still be negotiating (this is called
+      // ~15 ms after join in practice). Let it land first: the track is
+      // then live and this is a plain unmute, instead of "no track" →
+      // gUM → unpublish + republish on top of the join publisher.
+      await client.whenCameraIdle?.();
       const local = client.localParticipant;
       const videoTrack = local?.getTrack?.('video');
       const liveTrack = videoTrack?.mediaStreamTrack;
@@ -1367,6 +1372,15 @@ export function useLVSHangout(opts) {
   const replaceLocalVideoTrack = useCallback(async (track) => {
     const client = clientRef.current;
     if (!client || !track || !isJoined || leftRef.current) return false;
+    // Same as setCameraEnabled: swap on the publisher join is still
+    // starting, not into the void (which fell through to a republish).
+    await client.whenCameraIdle?.();
+    if (leftRef.current) return false;
+    // Already the published track (a re-render replaying the swap, or an
+    // effects engine whose first output IS the camera that joined): nothing
+    // to swap and nothing to republish. Its lifecycle bookkeeping was done
+    // when it was published.
+    if (client.localParticipant?.getTrack?.('video')?.mediaStreamTrack === track) return true;
     let swapped = false;
     // stopPrevious:false — effect pipelines swap canvas ↔ raw on the same
     // sender; the default stop-old-track semantics would END the raw

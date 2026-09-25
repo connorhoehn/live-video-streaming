@@ -311,6 +311,12 @@ export class LvsClient {
   publishScreenShare(opts: PublishScreenShareOptions): Promise<LvsTrack[]>;
   unpublishCamera(): Promise<void>;
   unpublishScreenShare(): Promise<void>;
+  /**
+   * Resolves once every camera publish / unpublish issued so far has
+   * settled (never rejects). Await before acting on the current camera
+   * publisher (replaceCameraTrack, a re-enable right after join).
+   */
+  whenCameraIdle(): Promise<void>;
   leave(): Promise<void>;
   destroy(): void;
 

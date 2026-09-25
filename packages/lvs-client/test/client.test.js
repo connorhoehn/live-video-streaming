@@ -9,12 +9,16 @@ import {
   makeFetchMock,
   makeTestJwt,
   fakeAnswerSdp,
+  makeResponse,
 } from './_mocks.js';
 
-function buildClient(extra = {}) {
+// `routeOverrides` go first, so a test can shadow a default route (e.g. a
+// WHIP POST that fails) without rebuilding the whole mock.
+function buildClient(extra = {}, routeOverrides = []) {
   FakeRTCPeerConnection.reset();
   FakeWebSocket.reset();
   const fetch = makeFetchMock([
+    ...routeOverrides,
     {
       url: /\/whip(\?|$)/,
       method: 'POST',
@@ -660,5 +664,134 @@ test('a REPLACED screen producer still re-subscribes the :screen pid', async () 
   const after = fetch.calls.filter((c) => /\/whep\?/.test(c.url)).length;
   assert.ok(after > before,
     `screen republish must resub (whep calls ${before} -> ${after})`);
+  await client.leave();
+});
+
+test('publishCamera/unpublishCamera are serialized: an unpublish+publish issued while a publish is starting leaves ONE publisher', async () => {
+  const { client } = buildClient();
+  await client.connect();
+  // join's publish, still negotiating…
+  const first = client.publishCamera({ video: new FakeMediaStreamTrack('video') });
+  // …when setCameraEnabled(true) falls back to enableCamera(): unpublish + publish.
+  const un = client.unpublishCamera();
+  const second = client.publishCamera({ video: new FakeMediaStreamTrack('video') });
+  await Promise.all([first, un, second]);
+  const pcs = FakeRTCPeerConnection.instances;
+  const open = pcs.filter((pc) => !pc._closed);
+  assert.equal(pcs.length >= 2, true, 'two publishes ran');
+  assert.equal(pcs[0]._closed, true, 'the first publisher was closed, not orphaned');
+  assert.equal(client._publishedTracks.filter((t) => t.kind === 'video').length, 1);
+  assert.equal(open.length, 1);
+  await client.leave();
+});
+
+test('a publishCamera that rejects mid-flight: the queued unpublish is clean, the error propagates, the failed pc is closed, and the next publish works', async () => {
+  let whipPosts = 0;
+  const { client } = buildClient({}, [
+    {
+      url: /\/whip(\?|$)/,
+      method: 'POST',
+      handler: () => {
+        whipPosts += 1;
+        if (whipPosts === 1) return makeResponse({ status: 503, statusText: 'busy' });
+        return makeResponse({
+          status: 201,
+          body: fakeAnswerSdp(['audio', 'video']),
+          headers: { Location: '/api/channels/arn:c1/whip/abc' },
+        });
+      },
+    },
+  ]);
+  const errors = [];
+  client.on('error', (e) => errors.push(e));
+  await client.connect();
+  const first = client.publishCamera({ video: new FakeMediaStreamTrack('video') });
+  const un = client.unpublishCamera();
+  await assert.rejects(first, /503/, 'the caller of the failed publish sees ITS error');
+  await un; // nothing to stop — resolves, does not inherit the rejection
+  assert.equal(errors.length, 1, 'one error event for the failed publish');
+  assert.equal(client._cameraPublisher, null);
+  assert.equal(client._publishedTracks.length, 0);
+  assert.equal(FakeRTCPeerConnection.instances.length, 1);
+  assert.equal(FakeRTCPeerConnection.instances[0]._closed, true, 'the failed publisher pc is closed, not leaked');
+  // The lane is not stuck: the next publish runs and succeeds.
+  const tracks = await client.publishCamera({ video: new FakeMediaStreamTrack('video') });
+  assert.equal(tracks.length, 1);
+  assert.equal(FakeRTCPeerConnection.instances.filter((pc) => !pc._closed).length, 1);
+  await client.leave();
+});
+
+test('whenCameraIdle() resolves after the in-flight publish (track then live), and after a rejected one', async () => {
+  let whipPosts = 0;
+  const { client } = buildClient({}, [
+    {
+      url: /\/whip(\?|$)/,
+      method: 'POST',
+      handler: () => {
+        whipPosts += 1;
+        if (whipPosts === 2) return makeResponse({ status: 500 });
+        return makeResponse({
+          status: 201,
+          body: fakeAnswerSdp(['audio', 'video']),
+          headers: { Location: '/api/channels/arn:c1/whip/abc' },
+        });
+      },
+    },
+  ]);
+  client.on('error', () => {});
+  await client.connect();
+  await client.whenCameraIdle(); // idle before anything was published
+  const first = client.publishCamera({ video: new FakeMediaStreamTrack('video') });
+  assert.equal(client.localParticipant.getTrack('video'), null, 'still negotiating');
+  await client.whenCameraIdle();
+  // This is what setCameraEnabled(true) ~15 ms after join sees now: the join
+  // publisher's track, so it unmutes instead of republishing.
+  assert.ok(client.localParticipant.getTrack('video'), 'publisher landed');
+  await first;
+  await client.unpublishCamera();
+  const failed = client.publishCamera({ video: new FakeMediaStreamTrack('video') });
+  await client.whenCameraIdle(); // never rejects
+  await assert.rejects(failed, /500/);
+  assert.equal(FakeRTCPeerConnection.instances.filter((pc) => !pc._closed).length, 0);
+  await client.leave();
+});
+
+test('publishScreenShare/unpublishScreenShare are serialized the same way (one screen publisher, first closed)', async () => {
+  const { client } = buildClient();
+  await client.connect();
+  const first = client.publishScreenShare({ video: new FakeMediaStreamTrack('video', 'screen') });
+  const un = client.unpublishScreenShare();
+  const second = client.publishScreenShare({ video: new FakeMediaStreamTrack('video', 'screen') });
+  await Promise.all([first, un, second]);
+  const pcs = FakeRTCPeerConnection.instances;
+  assert.equal(pcs.length, 2);
+  assert.equal(pcs[0]._closed, true, 'the first screen publisher was closed');
+  assert.equal(pcs.filter((pc) => !pc._closed).length, 1);
+  assert.equal(client._publishedTracks.filter((t) => t.kind === 'screen').length, 1);
+  await client.leave();
+});
+
+test('publishCamera with the SAME tracks while the first publish is in flight is a no-op: one pc, the same LvsTracks', async () => {
+  const { client, fetch } = buildClient();
+  await client.connect();
+  const audio = new FakeMediaStreamTrack('audio');
+  const video = new FakeMediaStreamTrack('video');
+  // join's publish, and a second caller replaying it before it settled
+  // (StrictMode re-run, a sibling effect keyed on the same state…).
+  const [first, second] = await Promise.all([
+    client.publishCamera({ audio, video }),
+    client.publishCamera({ audio, video }),
+  ]);
+  assert.equal(fetch.calls.filter((c) => /\/whip(\?|$)/.test(c.url)).length, 1, 'one WHIP negotiation');
+  assert.equal(FakeRTCPeerConnection.instances.length, 1, 'exactly one peer connection');
+  assert.equal(second.length, 2);
+  assert.deepEqual(second, first, 'the second caller gets the live LvsTracks, not new ones');
+  assert.equal(client._publishedTracks.length, 2);
+  // A DIFFERENT track is still a caller error (unpublish or replaceCameraTrack first).
+  await assert.rejects(
+    client.publishCamera({ video: new FakeMediaStreamTrack('video') }),
+    /already published/,
+  );
+  assert.equal(FakeRTCPeerConnection.instances.length, 1);
   await client.leave();
 });

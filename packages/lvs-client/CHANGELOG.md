@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.4.4 — 2026-09-25 (publish / unpublish are serialized; no second publisher)
+
+Fix. `_cameraPublisher` / `_screenPublisher` were only assigned once WHIP
+negotiation finished, so an `unpublishCamera()` + `publishCamera()` issued
+while a publish was still starting found nothing to stop and started a
+second publisher: two camera producers, the first never closed and never
+reached by `replaceCameraTrack`, so subscribers were stuck on whichever
+they picked and effects swaps looked ignored. Seen from document calls
+(realtime-examples, 2026-09-25) where the camera-state sync and the
+effects-output swap both fire on join and race each other.
+
+- **Publish / unpublish run one at a time per lane** (camera, screen).
+  An op issued during an in-flight publish waits for it, then acts on it.
+  A rejected op never blocks the lane; each caller sees its own result.
+- **`publishCamera()` with the tracks already published is a no-op** and
+  returns the live `LvsTrack`s (a re-render or a second join-time caller
+  replaying the publish). Different tracks still throw — unpublish first.
+- **A failed `WhipPublisher.start()` now closes its RTCPeerConnection**
+  (it was dropped open on every failed publish, camera and screen).
+- **New `whenCameraIdle()`**: resolves once every camera op issued so far
+  has settled (never rejects). Await it before acting on the current
+  publisher — lvs-react 0.6.2 does in `setCameraEnabled` and
+  `replaceLocalVideoTrack`.
+
+## 0.4.3 — 2026-09-25 (replaceCameraTrack stopPrevious opt-out)
+
+`replaceCameraTrack(kind, next, { stopPrevious: false })` keeps the
+previous track live for effect pipelines that swap canvas and raw on the
+same sender.
+
 ## 0.4.2 — 2026-06-10 (publishable to GitHub Packages, A4-prep)
 
 No runtime behavior changes.

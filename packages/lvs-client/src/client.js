@@ -108,6 +108,8 @@ export class LvsClient extends TypedEmitter {
     this._connectionState = 'disconnected';
     this._cameraPublisher = null;   // WhipPublisher for camera+mic
     this._screenPublisher = null;   // WhipPublisher for screen share
+    this._cameraOp = null;          // tail of the serialized camera lane (see _serialize)
+    this._screenOp = null;          // tail of the serialized screen lane
     // Quality monitor for the OUTBOUND leg. Until this existed the SDK
     // watched every remote's transport and nothing at all on the one
     // transport the local user is judged by — so a broadcaster whose upload
@@ -206,13 +208,65 @@ export class LvsClient extends TypedEmitter {
    * @param {MediaStreamTrack} [opts.video]
    * @param {MediaStreamTrack} [opts.audio]
    */
-  async publishCamera(opts) {
-    if (this._cameraPublisher) {
-      throw new Error('camera/mic already published; call unpublishCamera() first');
-    }
+  publishCamera(opts) {
+    return this._serialize('_cameraOp', () => this._publishCameraNow(opts));
+  }
+
+  /**
+   * Publish / unpublish run one at a time per lane (camera, screen).
+   * `_cameraPublisher` / `_screenPublisher` are only assigned once WHIP
+   * negotiation finishes, so without this an unpublish or a second publish
+   * issued while a publish was still starting found nothing to stop and
+   * started a second publisher: two producers, the first orphaned (never
+   * closed, never swapped by replaceCameraTrack), and subscribers stuck on
+   * whichever they picked. Seen from realtime-examples 2026-09-25:
+   * setCameraEnabled(true) ~15 ms after join's publishCamera; effects then
+   * reached only the new publisher.
+   *
+   * Each op runs after the previous one settles, success or failure; the
+   * caller gets that op's own result or rejection, and a rejected op never
+   * blocks the lane (the stored tail swallows it).
+   *
+   * @param {'_cameraOp'|'_screenOp'} lane
+   * @param {() => Promise<any>} op
+   */
+  _serialize(lane, op) {
+    const run = (this[lane] || Promise.resolve()).then(op, op);
+    this[lane] = run.catch(() => {});
+    return run;
+  }
+
+  /**
+   * Resolves once every camera publish / unpublish issued so far has
+   * settled (never rejects). Consumers that want to act on the CURRENT
+   * camera publisher — `setCameraEnabled(true)` right after join, an
+   * effects swap via replaceCameraTrack — await this first, so they see the
+   * publisher join is still negotiating instead of finding nothing and
+   * republishing on top of it.
+   *
+   * @returns {Promise<void>}
+   */
+  whenCameraIdle() {
+    return this._cameraOp || Promise.resolve();
+  }
+
+  async _publishCameraNow(opts) {
     const tracks = [];
     if (opts && opts.audio) tracks.push(opts.audio);
     if (opts && opts.video) tracks.push(opts.video);
+    if (this._cameraPublisher) {
+      // The same tracks again — a second join-time caller that queued
+      // behind the first publish, or a re-render replaying it — are
+      // already on the wire: hand back the live LvsTracks, no second
+      // publisher. Different tracks are still a caller error: unpublish
+      // first, or replaceCameraTrack.
+      const current = this._cameraTracks();
+      const live = current.map((t) => t.mediaStreamTrack);
+      if (tracks.length && tracks.length === live.length && tracks.every((t) => live.includes(t))) {
+        return current;
+      }
+      throw new Error('camera/mic already published; call unpublishCamera() first');
+    }
     if (!tracks.length) {
       throw new Error('publishCamera requires at least one of { audio, video }');
     }
@@ -234,6 +288,10 @@ export class LvsClient extends TypedEmitter {
     try {
       await publisher.start();
     } catch (err) {
+      // start() opens its RTCPeerConnection before it can fail (offer /
+      // ICE / POST); nobody else holds the publisher, so close it here or
+      // the pc leaks on every failed publish.
+      await publisher.stop().catch(() => {});
       this._emitError(err);
       throw err;
     }
@@ -317,7 +375,11 @@ export class LvsClient extends TypedEmitter {
    * @param {MediaStreamTrack} opts.video
    * @param {MediaStreamTrack} [opts.audio]  Browser-tab audio if shared.
    */
-  async publishScreenShare(opts) {
+  publishScreenShare(opts) {
+    return this._serialize('_screenOp', () => this._publishScreenShareNow(opts));
+  }
+
+  async _publishScreenShareNow(opts) {
     if (this._screenPublisher) {
       throw new Error('screen share already published; call unpublishScreenShare() first');
     }
@@ -361,6 +423,7 @@ export class LvsClient extends TypedEmitter {
     try {
       await publisher.start();
     } catch (err) {
+      await publisher.stop().catch(() => {}); // see _publishCameraNow
       this._emitError(err);
       throw err;
     }
@@ -413,12 +476,21 @@ export class LvsClient extends TypedEmitter {
     return true;
   }
 
-  async unpublishCamera() {
-    if (!this._cameraPublisher) return;
-    this._stopPublishQualityMonitor();
-    const tracksFromCamera = this._publishedTracks.filter(
+  unpublishCamera() {
+    return this._serialize('_cameraOp', () => this._unpublishCameraNow());
+  }
+
+  /** The local LvsTracks that belong to the camera/mic publisher. */
+  _cameraTracks() {
+    return this._publishedTracks.filter(
       (t) => t.kind !== 'screen' && t.sourceParticipantId == null,
     );
+  }
+
+  async _unpublishCameraNow() {
+    if (!this._cameraPublisher) return;
+    this._stopPublishQualityMonitor();
+    const tracksFromCamera = this._cameraTracks();
     await this._cameraPublisher.stop();
     this._cameraPublisher = null;
     for (const t of tracksFromCamera) {
@@ -429,7 +501,11 @@ export class LvsClient extends TypedEmitter {
     }
   }
 
-  async unpublishScreenShare() {
+  unpublishScreenShare() {
+    return this._serialize('_screenOp', () => this._unpublishScreenShareNow());
+  }
+
+  async _unpublishScreenShareNow() {
     if (!this._screenPublisher) return;
     const screenTracks = this._publishedTracks.filter(
       (t) => t.kind === 'screen' || (t.sourceParticipantId === this._participantId && t !== this._publishedTracks[0]),

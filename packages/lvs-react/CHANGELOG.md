@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.2 — 2026-09-25 (act on the publisher join is still starting)
+
+Fix, with lvs-client 0.4.4 (publish / unpublish serialized there).
+
+- **`setCameraEnabled` awaits `client.whenCameraIdle()`** before reading
+  the local video track. Called right after join (the calls surface does
+  it ~15 ms later) it found no track yet, re-acquired the camera and fell
+  through to `enableCamera()` — unpublish + republish on top of the join
+  publisher. Now it sees the join publisher's live track and just unmutes.
+- **`replaceLocalVideoTrack` awaits the same**, so an effects output swaps
+  into the join publisher instead of falling back to a republish, and
+  returns `true` without doing anything when the track is already the
+  published one.
+- Peer dependency `@connorhoehn/lvs-client` is now `^0.4.4`.
+
 ## 0.6.1 — 2026-09-25 (stop only the tracks the hook acquired)
 
 Fix. The hook now stops a local MediaStreamTrack ONLY when it acquired
