@@ -222,6 +222,77 @@ export function _applyVideoTransform(transform, track, reason, log) {
   }
 }
 
+/**
+ * Ownership ledger for local MediaStreamTracks.
+ *
+ * The hook stops a track ONLY when it acquired that track itself —
+ * getUserMedia / getDisplayMedia streams and the output of its own
+ * `transformVideoTrack` seam. Tracks the app hands in (a camera the app
+ * re-acquired after join, a canvas/effects track, a caller-supplied
+ * screen track) are the app's to stop; the hook swaps them out and
+ * leaves them running. Before this ledger, `replaceLocalVideoTrack`
+ * treated every non-raw published track as a transformed track it
+ * owned and stopped it on the next swap — an app-owned camera track
+ * replaced by an effects track went dead, and the effects went black.
+ *
+ * Exported for tests.
+ */
+export function _createTrackLedger() {
+  const owned = new Set();
+  const stopOne = (track) => {
+    if (!track || !owned.has(track)) return false;
+    owned.delete(track);
+    try { track.stop(); } catch { /* */ }
+    return true;
+  };
+  return {
+    /** Record `track` as hook-acquired. Returns it for chaining. */
+    adopt(track) {
+      if (track) owned.add(track);
+      return track;
+    },
+    /** Record every track of a hook-acquired stream. Returns the stream. */
+    adoptStream(stream) {
+      const tracks = stream?.getTracks?.() || [];
+      for (const t of tracks) owned.add(t);
+      return stream;
+    },
+    owns(track) { return owned.has(track); },
+    /** Stop `track` iff the hook owns it (and forget it). Returns whether it stopped. */
+    stop: stopOne,
+    /** Stop the hook-owned tracks of `stream`; caller tracks are skipped. */
+    stopStream(stream) {
+      const tracks = stream?.getTracks?.() || [];
+      let stopped = 0;
+      for (const t of tracks) if (stopOne(t)) stopped += 1;
+      return stopped;
+    },
+    /** Stop everything the hook still owns (leave / unmount). */
+    stopAll() {
+      let stopped = 0;
+      for (const t of Array.from(owned)) if (stopOne(t)) stopped += 1;
+      return stopped;
+    },
+    get size() { return owned.size; },
+  };
+}
+
+/**
+ * Bookkeeping for a published-video swap (`replaceLocalVideoTrack`).
+ * Stops the previously published non-raw track ONLY when the ledger
+ * owns it, then records `next` as the published non-raw track — unless
+ * `next` is one of the raw local-stream tracks (effects switched off),
+ * which the local-stream teardown already covers.
+ *
+ * Exported for tests.
+ */
+export function _retirePublishedVideoTrack(ledger, publishedRef, localStream, next) {
+  const prev = publishedRef.current;
+  if (prev && prev !== next) ledger.stop(prev);
+  const rawTracks = localStream?.getVideoTracks?.() || [];
+  publishedRef.current = rawTracks.includes(next) ? null : next;
+}
+
 function computeMediaFlags(streams) {
   let hasAudio = false;
   let hasVideo = false;
@@ -588,23 +659,32 @@ export function useLVSHangout(opts) {
   const transformVideoTrackRef = useRef(transformVideoTrack);
   useEffect(() => { transformVideoTrackRef.current = transformVideoTrack; }, [transformVideoTrack]);
 
-  // The transformed track currently published, ONLY when it differs from
-  // the raw gUM track (null otherwise). Ownership: the RAW stream stays
-  // in localStreamRef and is stopped on teardown (camera LED off); a
-  // DISTINCT transformed track is not part of that stream, so every
-  // path that stops/discards the raw published track must also stop
-  // this one — join-effect cleanup, leave(), and the enableCamera /
-  // setCameraEnabled / replaceLocalVideoTrack replacement paths.
+  // Ownership ledger: every track the hook acquires (gUM / getDisplayMedia
+  // streams, its own transform output) is adopted here, and every stop
+  // in this hook goes through it — so a track the APP handed in
+  // (replaceLocalVideoTrack, startScreenShare(track)) is never stopped
+  // by the hook. See _createTrackLedger.
+  const ledgerRef = useRef(null);
+  if (!ledgerRef.current) ledgerRef.current = _createTrackLedger();
+  const ledger = ledgerRef.current;
+
+  // The video track currently published when it is NOT one of the raw
+  // gUM tracks (null otherwise): either the hook's own distinct
+  // transform output or an app-supplied track from
+  // replaceLocalVideoTrack. Every path that discards the published
+  // video track (join-effect cleanup, leave(), enableCamera /
+  // setCameraEnabled / replaceLocalVideoTrack) retires it through the
+  // ledger, which stops it only when the hook acquired it.
   const publishedTransformedTrackRef = useRef(null);
 
-  // Stop + clear the currently-published DISTINCT transformed track (if
-  // any). Safe to call on every raw-track teardown path — a no-op when
-  // the transform was identity or absent.
+  // Retire the currently-published non-raw track (if any): stopped when
+  // hook-owned, merely forgotten when app-supplied. Safe to call on every
+  // teardown path — a no-op when the raw track is published.
   const stopPublishedTransformedTrack = useCallback(() => {
     const t = publishedTransformedTrackRef.current;
     publishedTransformedTrackRef.current = null;
-    if (t) { try { t.stop(); } catch { /* */ } }
-  }, []);
+    ledger.stop(t);
+  }, [ledger]);
 
   const arn = useMemo(() => decodeArn(stageToken), [stageToken]);
 
@@ -934,9 +1014,9 @@ export function useLVSHangout(opts) {
         const acquired = await acquireLocalMedia(constraints);
         if (!acquired.stream) throw new Error(`getUserMedia failed: ${acquired.error}`);
         if (acquired.videoUnavailable) setVideoUnavailable(acquired.videoUnavailable);
-        const stream = acquired.stream;
+        const stream = ledger.adoptStream(acquired.stream);
         if (cancelled || effectEpochRef.current !== epoch) {
-          stream.getTracks().forEach((t) => t.stop());
+          ledger.stopStream(stream);
           return;
         }
         localStreamRef.current = stream;
@@ -956,7 +1036,7 @@ export function useLVSHangout(opts) {
           transformVideoTrackRef.current, rawVideo, 'join', ctx?.log,
         );
         publishedTransformedTrackRef.current =
-          (video && video !== rawVideo) ? video : null;
+          (video && video !== rawVideo) ? ledger.adopt(video) : null;
         const pubOpts = {};
         if (audio) pubOpts.audio = audio;
         if (video) pubOpts.video = video;
@@ -991,13 +1071,11 @@ export function useLVSHangout(opts) {
       trackSubsRef.current.clear();
       try { client.leave(); } catch { /* */ }
       try { client.destroy(); } catch { /* */ }
-      const localStream = localStreamRef.current;
-      if (localStream) localStream.getTracks().forEach((t) => { try { t.stop(); } catch { /* */ } });
-      // A distinct transformed track is not part of the raw stream —
-      // stop it on the same path so effect pipelines don't keep running.
+      // Stop every track the hook acquired — the raw gUM stream, any
+      // re-acquired camera, its own transform output, its own
+      // getDisplayMedia share — and nothing the app handed in.
       stopPublishedTransformedTrack();
-      const screen = localScreenStreamRef.current;
-      if (screen) screen.getTracks().forEach((t) => { try { t.stop(); } catch { /* */ } });
+      ledger.stopAll();
       localStreamRef.current = null;
       localScreenStreamRef.current = null;
       firstSeenAtRef.current.clear();
@@ -1059,7 +1137,9 @@ export function useLVSHangout(opts) {
   const enableCamera = useCallback(async () => {
     const client = clientRef.current;
     if (!client) return;
-    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    const stream = ledger.adoptStream(
+      await navigator.mediaDevices.getUserMedia({ video: true }),
+    );
     const rawVideo = stream.getVideoTracks()[0];
     if (!rawVideo) return;
     const video = _applyVideoTransform(
@@ -1067,19 +1147,19 @@ export function useLVSHangout(opts) {
     );
     // Naive re-publish — full WHIP renegotiation.
     try { await client.unpublishCamera(); } catch { /* */ }
-    // The previously-published transformed track (if any) is being
-    // discarded along with the old raw track — stop it here, then
-    // record the new one.
+    // The previously-published non-raw track (if any) is being
+    // discarded along with the old raw track — retire it (stopped only
+    // when hook-owned), then record the new one.
     stopPublishedTransformedTrack();
     publishedTransformedTrackRef.current =
-      (video && video !== rawVideo) ? video : null;
+      (video && video !== rawVideo) ? ledger.adopt(video) : null;
     const audio = localStreamRef.current?.getAudioTracks?.()[0];
     const pubOpts = { video };
     if (audio) pubOpts.audio = audio;
     await client.publishCamera(pubOpts);
     setIsCameraEnabled(true);
     refreshParticipants();
-  }, [refreshParticipants, stopPublishedTransformedTrack, ctx]);
+  }, [refreshParticipants, stopPublishedTransformedTrack, ledger, ctx]);
 
   const disableCamera = useCallback(async () => {
     const client = clientRef.current;
@@ -1116,16 +1196,27 @@ export function useLVSHangout(opts) {
 
       if (on) {
         // Live track is dead or absent — re-acquire and swap via replaceTrack.
-        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        const stream = ledger.adoptStream(
+          await navigator.mediaDevices.getUserMedia({ video: true }),
+        );
         const rawFresh = stream.getVideoTracks()[0];
-        if (!rawFresh) return;
+        if (!rawFresh) { ledger.stopStream(stream); return; }
         const fresh = _applyVideoTransform(
           transformVideoTrackRef.current, rawFresh, 'reacquire', ctx?.log,
         );
-        const swapped = client.replaceCameraTrack?.('video', fresh);
+        // A distinct transform output is hook-acquired too — adopt it now
+        // so both the swap and the fallback path can release it.
+        if (fresh && fresh !== rawFresh) ledger.adopt(fresh);
+        // stopPrevious:false — the client would stop the old published
+        // track unconditionally; the hook releases it through the ledger
+        // instead, so an app-supplied track is left alone (it is dead or
+        // absent here anyway — that is why we are re-acquiring).
+        const swapped = client.replaceCameraTrack?.('video', fresh, { stopPrevious: false });
         if (swapped) {
-          // Old published transformed track (if distinct) is discarded
-          // by the swap — stop it, then record the new one.
+          // The old published track is discarded by the swap — retire
+          // the raw one and the non-raw one (each stopped only when
+          // hook-owned), then record the new one.
+          if (liveTrack) ledger.stop(liveTrack);
           stopPublishedTransformedTrack();
           publishedTransformedTrackRef.current =
             (fresh && fresh !== rawFresh) ? fresh : null;
@@ -1134,9 +1225,11 @@ export function useLVSHangout(opts) {
           return;
         }
         // Fallback: full re-publish. enableCamera() re-acquires and
-        // re-transforms; stop THIS attempt's distinct transformed track
-        // so an orphaned effects pipeline doesn't keep running.
-        if (fresh && fresh !== rawFresh) { try { fresh.stop(); } catch { /* */ } }
+        // re-transforms; release THIS attempt's stream and distinct
+        // transformed track so an orphaned camera/effects pipeline
+        // doesn't keep running.
+        if (fresh && fresh !== rawFresh) ledger.stop(fresh);
+        ledger.stopStream(stream);
         await enableCamera();
       } else {
         await disableCamera();
@@ -1144,7 +1237,7 @@ export function useLVSHangout(opts) {
     } finally {
       settingCameraRef.current = false;
     }
-  }, [disableCamera, enableCamera, refreshParticipants, stopPublishedTransformedTrack, ctx]);
+  }, [disableCamera, enableCamera, refreshParticipants, stopPublishedTransformedTrack, ledger, ctx]);
 
   /**
    * Publish a second video alongside the camera.
@@ -1174,12 +1267,14 @@ export function useLVSHangout(opts) {
     if (!client) return;
 
     // A caller-supplied track is wrapped in a stream purely so the teardown
-    // path below is identical for both sources — `stopScreenShare` stops every
-    // track on `localScreenStreamRef`, and we want that to hold here too.
+    // path is shaped the same for both sources. Ownership differs: a
+    // getDisplayMedia stream is hook-acquired and stopped by
+    // `stopScreenShare` / leave; a caller-supplied track is the caller's to
+    // stop — the hook only unpublishes it (and reacts to its 'ended').
     const supplied = track && typeof track === 'object' && 'kind' in track ? track : null;
     const screen = supplied
       ? new MediaStream([supplied])
-      : await navigator.mediaDevices.getDisplayMedia({ video: true });
+      : ledger.adoptStream(await navigator.mediaDevices.getDisplayMedia({ video: true }));
 
     const videoTrack = supplied ?? screen.getVideoTracks()[0];
     if (!videoTrack) return;
@@ -1196,18 +1291,18 @@ export function useLVSHangout(opts) {
     await client.publishScreenShare({ video: videoTrack });
     setIsScreenSharing(true);
     refreshParticipants();
-  }, [refreshParticipants]);
+  }, [refreshParticipants, ledger]);
 
   const stopScreenShare = useCallback(() => {
     const client = clientRef.current;
     if (!client) return;
     client.unpublishScreenShare().catch(() => undefined);
-    const screen = localScreenStreamRef.current;
-    if (screen) screen.getTracks().forEach((t) => { try { t.stop(); } catch { /* */ } });
+    // Stops a getDisplayMedia share; leaves a caller-supplied track running.
+    ledger.stopStream(localScreenStreamRef.current);
     localScreenStreamRef.current = null;
     setIsScreenSharing(false);
     refreshParticipants();
-  }, [refreshParticipants]);
+  }, [refreshParticipants, ledger]);
 
   const leave = useCallback(() => {
     if (leftRef.current) return;
@@ -1216,18 +1311,16 @@ export function useLVSHangout(opts) {
     if (client) {
       try { client.leave(); } catch { /* */ }
     }
-    const local = localStreamRef.current;
-    if (local) local.getTracks().forEach((t) => { try { t.stop(); } catch { /* */ } });
-    // Same teardown contract as the effect cleanup: a distinct
-    // transformed track rides along with the raw stop.
+    // Same teardown contract as the effect cleanup: stop everything the
+    // hook acquired (raw stream, re-acquired cameras, transform output,
+    // getDisplayMedia share) and nothing the app handed in.
     stopPublishedTransformedTrack();
-    const screen = localScreenStreamRef.current;
-    if (screen) screen.getTracks().forEach((t) => { try { t.stop(); } catch { /* */ } });
+    ledger.stopAll();
     setIsJoined(false);
     setIsScreenSharing(false);
     setIsCameraEnabled(false);
     setConnectionState('idle');
-  }, [stopPublishedTransformedTrack]);
+  }, [stopPublishedTransformedTrack, ledger]);
 
   /**
    * Drop a remote member's tile immediately, addressed by APPLICATION
@@ -1259,11 +1352,14 @@ export function useLVSHangout(opts) {
    * sender-level swap `setCameraEnabled` uses on re-acquire); when the
    * client can't (older build / no live sender), falls back to
    * unpublish + publish reusing the PROVIDED track — never re-acquires
-   * capture. The previously-published transformed track (if distinct
-   * from the raw camera track) is stopped; the new track is tracked in
-   * publishedTransformedTrackRef so hook teardown stops it too — unless
-   * it IS a raw localStreamRef track (i.e. the app switched effects
-   * off), which teardown already owns.
+   * capture. The previously-published non-raw track is retired: STOPPED
+   * only when the hook acquired it (its own transform output), left
+   * running when the app supplied it — an app-owned camera track swapped
+   * out for an effects track stays alive for the swap back. The new
+   * track is recorded in publishedTransformedTrackRef unless it IS a raw
+   * localStreamRef track (effects switched off), which teardown already
+   * owns. Tracks passed here are never stopped by the hook, on this
+   * path or on leave — stop them yourself.
    *
    * @param {MediaStreamTrack} track  the new outgoing video track
    * @returns {Promise<boolean>} whether the swap took effect
@@ -1296,16 +1392,15 @@ export function useLVSHangout(opts) {
         return false;
       }
     }
-    // Discard the old distinct transformed track, then record the new
-    // one — but only when it isn't one of the raw gUM tracks, whose
+    // Retire the old non-raw track (stopped only when hook-owned), then
+    // record the new one — unless it is one of the raw gUM tracks, whose
     // lifecycle localStreamRef teardown already owns.
-    const prev = publishedTransformedTrackRef.current;
-    if (prev && prev !== track) { try { prev.stop(); } catch { /* */ } }
-    const rawTracks = localStreamRef.current?.getVideoTracks?.() || [];
-    publishedTransformedTrackRef.current = rawTracks.includes(track) ? null : track;
+    _retirePublishedVideoTrack(
+      ledger, publishedTransformedTrackRef, localStreamRef.current, track,
+    );
     refreshParticipants();
     return true;
-  }, [isJoined, refreshParticipants, ctx]);
+  }, [isJoined, refreshParticipants, ledger, ctx]);
 
   // ── visibility recovery ──────────────────────────────────────────────
   // Browsers throttle backgrounded RTC streams and may decode-pause the

@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.6.1 — 2026-09-25 (stop only the tracks the hook acquired)
+
+Fix. The hook now stops a local MediaStreamTrack ONLY when it acquired
+that track itself; tracks the app hands in are the app's to stop.
+
+- **Bug:** `replaceLocalVideoTrack` treated every non-raw published
+  track as a transformed track it owned and stopped it on the next swap.
+  An app that re-acquired its own camera after join, published it via
+  `replaceLocalVideoTrack`, then swapped in a canvas/effects track had
+  that camera track stopped by the hook — dead camera, effects black
+  (seen in document calls; consumers had to clone the track they passed
+  in to survive it).
+- **Fix:** an ownership ledger (`_createTrackLedger`, exported for
+  tests) records every track the hook acquires — the join gUM stream,
+  enableCamera / setCameraEnabled re-acquisitions, its own
+  `transformVideoTrack` output, `getDisplayMedia` shares — and every
+  stop in the hook goes through it (`replaceLocalVideoTrack`,
+  `enableCamera`, `setCameraEnabled`, `stopScreenShare`, `leave()`,
+  unmount cleanup). Hook-acquired tracks are still released on
+  replace/leave exactly as before; app-supplied tracks are only
+  unpublished.
+- **Behavior change, same rule:** `startScreenShare(track)` with a
+  caller-supplied track — `stopScreenShare` / `leave` now unpublish it
+  but no longer call `stop()` on it. Stop your own canvas track.
+- `setCameraEnabled` re-acquire passes `stopPrevious:false` to
+  `replaceCameraTrack` and releases the previous track through the
+  ledger instead. Its re-publish fallback now also releases the
+  stream it just opened (previously leaked until leave).
+- Leave/unmount now sweep every hook-acquired track, including cameras
+  re-acquired by `enableCamera` / `setCameraEnabled` that were never
+  in `localStreamRef` (previously left running).
+- Tests: `test/trackOwnership.test.js` — LVS-acquired track replaced →
+  stopped; caller track replaced → not stopped; leave → only LVS-owned
+  tracks stopped.
+
 ## 0.6.0 — 2026-08-25 (camera-video transform seam)
 
 First-class hook-in for camera effects (filters, background blur) on the
