@@ -503,6 +503,21 @@ describe('api/debug/state', () => {
       assert.equal(res._body.consumers.closed, 2);
     });
 
+    it('names the producer each consumer forwards', async () => {
+      const transportManager = {
+        transports: mapOf([
+          ['t', { type: 'consumer', roomId: 'r', participantId: 'p1',
+                  transport: { appData: { consumers: mapOf([
+                    ['c1', { producerId: 'prod-v', kind: 'video', paused: false, producerPaused: false }],
+                  ]) } } }],
+        ]),
+        pipeTransports: mapOf([]),
+      };
+      const res = await invoke({ transportManager });
+      const t = res._body.transports.webrtc.find((x) => x.id === 't');
+      assert.equal(t.consumers[0].producerId, 'prod-v');
+    });
+
     it('silently skips transports without appData.consumers', async () => {
       const transportManager = {
         transports: mapOf([

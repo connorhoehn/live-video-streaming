@@ -99,6 +99,10 @@ module.exports = (deps) => async (req, res) => {
             } catch (_) { /* worker gone — leave stats null */ }
             consumers.push({
               id: cid,
+              // Which producer this consumer forwards — lets an audit count
+              // one consumer per (subscriber, remote track) and spot a
+              // duplicate subscription without a heap dump.
+              producerId: c.producerId,
               kind: c.kind,
               mid: c.rtpParameters && c.rtpParameters.mid,
               rtpParameters: c.rtpParameters,
