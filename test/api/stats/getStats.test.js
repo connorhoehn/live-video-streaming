@@ -71,7 +71,7 @@ async function main() {
     await h({}, res);
     assert.strictEqual(res.statusCode, 200);
     assert.deepStrictEqual(res.body.rooms, { rooms: 0, participants: 0, producers: 0, consumers: 0 });
-    assert.deepStrictEqual(res.body.transports, { webRtcTransports: 0, pipeTransports: 0, producers: 0, consumers: 0 });
+    assert.deepStrictEqual(res.body.transports, { webRtcTransports: 0, recordingTransports: 0, pipeTransports: 0, producers: 0, consumers: 0 });
     assert.strictEqual(res.body.load, 0);
   });
 
@@ -106,6 +106,20 @@ async function main() {
     const res = makeRes();
     await h({}, res);
     assert.strictEqual(res.body.load, 100);
+  });
+
+  await test('recording DirectTransports are counted apart from WebRTC transports', async () => {
+    const tm = makeTransportManager();
+    tm.transports.set('w1', { type: 'producer' });
+    tm.transports.set('w2', { type: 'consumer' });
+    tm.transports.set('d1', { type: 'direct-recording' });
+    tm.transports.set('d2', { type: 'direct-recording' });
+    const h = getStatsHandler({ transportManager: tm });
+    const res = makeRes();
+    await h({}, res);
+    assert.strictEqual(res.body.transports.webRtcTransports, 2);
+    assert.strictEqual(res.body.transports.recordingTransports, 2);
+    assert.deepStrictEqual(getStatsHandler.liveTransportStats(tm), res.body.transports);
   });
 
   await test('500 on unexpected error', async () => {

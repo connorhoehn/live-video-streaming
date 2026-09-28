@@ -1443,6 +1443,59 @@ async function testSinglePublisherPersistsWithSegments() {
     'persisted record must carry segments[]');
 }
 
+
+async function testStartOverDeadSessionFinalizesIt() {
+  // Every leg ffmpeg of the running session has exited (isRunning false) but
+  // the session is still in activeRecordings. A new start must finalize it —
+  // stop its bridges, close its DirectTransports and drop them from the
+  // TransportManager registry — instead of overwriting the map entry and
+  // orphaning them (six leaked `direct-recording` transports, live 2026-09-25).
+  setupFfmpegMock();
+  injectMockBackend(mockStorageBackend());
+  const RecordingManager = require('../src/recording/RecordingManager');
+  const outputDir = path.join(__dirname, '../.tmp/test-recordings-dead-session');
+  const transportManager = mockTransportManager();
+  const channelStore = mockChannelStore();
+  const roomManager = mockRoomManager();
+  const mgr = new RecordingManager({
+    router: mockRouter(), transportManager, channelStore, roomManager,
+    meshPipeManager: mockMeshPipeManager(), webhookDispatcher: mockWebhookDispatcher(), outputDir,
+  });
+  const arn = 'arn:test:channel:dead-session';
+  channelStore.set(arn, { recordingConfiguration: { enabled: true, destination: 'local' } });
+  roomManager.addRoom(arn, [{ id: 'video-producer-1', kind: 'video' }, { id: 'audio-producer-1', kind: 'audio' }]);
+
+  const exited = new EventEmitter();
+  exited.killed = false; exited.exitCode = 0; exited.signalCode = null; exited.kill = () => {};
+  const deadTransport = { id: 'dead-direct-1', closed: false, close() { this.closed = true; } };
+  const bridge = { stopped: false, async stop() { this.stopped = true; } };
+  transportManager.transports.set(deadTransport.id, { transport: deadTransport, type: 'direct-recording', roomId: arn });
+  const segDir = path.join(outputDir, 'dead-seg-dir');
+  fs.mkdirSync(segDir, { recursive: true });
+  const stale = {
+    arn, recordingId: 'rec-dead', startedAt: new Date(Date.now() - 30000), config: { destination: 'local' },
+    segDir, segments: [], uploadInFlight: new Map(), consumers: [], transports: [], ffmpegProc: null,
+    perPeerOutputs: [], participantEvents: [], _stopping: false,
+    legSessions: [{ leg: { legId: 'leg-001', participantId: 'p1' }, proc: exited, bridges: [bridge],
+                    consumers: [], transports: [deadTransport], sendSocket: null }],
+  };
+  mgr.activeRecordings.set(arn, stale);
+  assert.strictEqual(mgr.isRunning(arn), false, 'the dead session is not running');
+
+  const session = await mgr.startRecording(arn);
+  assert.ok(session && session !== stale, 'a new session starts');
+  assert.strictEqual(mgr.activeRecordings.get(arn), session, 'the new session owns the channel');
+  for (let i = 0; i < 50 && !deadTransport.closed; i++) await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(stale._stopping, true, 'the dead session was finalized');
+  assert.strictEqual(bridge.stopped, true, 'its bridge was stopped');
+  assert.strictEqual(deadTransport.closed, true, 'its DirectTransport was closed');
+  assert.strictEqual(transportManager.transports.has(deadTransport.id), false, 'and dropped from the registry');
+
+  await mgr.stopRecording(arn);
+  restoreSpawn();
+  restoreBackend();
+}
+
 // --- Run all tests ---
 
 async function run() {
@@ -1468,6 +1521,7 @@ async function run() {
     ['transcription enqueue no-op when transcribe=false', testTranscriptionEnqueueNoopWhenTranscribeFalse],
     ['transcription enqueue no-op when enqueuer absent (back-compat)', testTranscriptionEnqueueNoopWhenEnqueuerAbsent],
     ['single-publisher recording persisted when segments[] present (regression)', testSinglePublisherPersistsWithSegments],
+    ['a start over a session with no live legs finalizes it (no orphaned transports)', testStartOverDeadSessionFinalizesIt],
     // Registered LAST on purpose: these spawn and kill real ffmpeg processes,
     // and 'ffmpegSnapshot() returns running processes' fails if they run
     // before it. Do not reorder without checking that test.

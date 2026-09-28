@@ -595,6 +595,28 @@ class RecordingManager {
       if (this.isRunning(arn)) return this.activeRecordings.get(arn);
       if (this.pending.has(arn)) return this.pending.get(arn);
 
+      // A session whose every leg ffmpeg has exited is no longer "running"
+      // but is still in activeRecordings until something stops it (the tick
+      // only stops channels with zero producers; a publisher whose RTP
+      // stalled keeps its producer). Starting over it replaced the map entry
+      // and orphaned the old legs' DirectTransports and bridges for the life
+      // of the process — seen live as 6 `direct-recording` transports from
+      // two 2026-09-25 recordings on an idle SFU, each channel with a second
+      // session started 30 s after the first went quiet. Finalize the dead
+      // session first. With the lock already held, stopRecording takes it
+      // out of activeRecordings synchronously; the rest of its finalize
+      // (leg teardown, compose, manifest) runs on without delaying the new
+      // recording.
+      const stale = this.activeRecordings.get(arn);
+      if (stale && !stale._stopping) {
+        log.warn({ arn, recordingId: stale.recordingId },
+          'recording start over a session with no live legs — finalizing it first');
+        this.stopRecording(arn, { lockHeld: true }).catch((err) => {
+          log.error({ arn, recordingId: stale.recordingId, err: err && err.message },
+            'finalizing the dead session before restart failed');
+        });
+      }
+
       // ADR-001 cross-cutting #3 — per-pod leg cap. Caps the per-pod
       // concurrent recording count so a thundering-herd start (e.g.
       // 50 hangouts simultaneously) can't exhaust mediasoup transports,
@@ -1075,7 +1097,9 @@ class RecordingManager {
     return p;
   }
 
-  async stopRecording(arn) {
+  // `lockHeld`: the caller (startRecording finalizing a dead session) already
+  // holds `recording:<arn>`; taking it again would fail with CONFLICT.
+  async stopRecording(arn, { lockHeld = false } = {}) {
     // hub#1255 — finalize SLI. Wall-clock start; per-stage timers
     // accumulate below so the final `recording stopped` log carries
     // {composeMs, uploadMs, manifestMs, totalMs} and the
@@ -1100,7 +1124,7 @@ class RecordingManager {
 
     // Phase 5: distributed lock to prevent concurrent recording start/stop
     let lockHandle = null;
-    const useLock = this.coordination && this.coordination.lock && this.coordination.lock.isAvailable();
+    const useLock = !lockHeld && this.coordination && this.coordination.lock && this.coordination.lock.isAvailable();
 
     if (useLock) {
       try {

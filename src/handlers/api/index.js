@@ -538,9 +538,11 @@ module.exports = (dependencies) => {
     res.json(metrics.nodeStats);
   });
 
+  // Live counts, the same numbers /api/stats reports — MetricsManager's
+  // transportStats counters are never incremented, so this route used to
+  // answer 0 while transports were open.
   router.get('/stats/transport', adminAuth, (req, res) => {
-    const metrics = dependencies.metricsManager.getMetrics();
-    res.json(metrics.transportStats);
+    res.json(getStats.liveTransportStats(dependencies.transportManager));
   });
 
   router.get('/stats/router', adminAuth, (req, res) => {
