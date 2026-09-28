@@ -4,29 +4,37 @@ const log = require('../../log').child({ subsystem: 'api-stats' });
  * Live transport counts read from TransportManager's registry.
  *
  * `transportManager.transports` holds the WebRTC transports browsers
- * connect over AND the recorder's server-side DirectTransports
- * (RecordingManager registers each leg's as `type: 'direct-recording'`).
- * Counting the whole map as `webRtcTransports` made an idle SFU with a
- * recording in flight — or a leaked one — look like it still had peers
- * connected, so recording transports are reported on their own line.
+ * connect over (types 'producer' and 'consumer') AND the server's own
+ * transports into it: the recorder's DirectTransports ('direct-recording'),
+ * the HLS muxer's and thumbnailer's PlainTransports ('plain-hls',
+ * 'plain-thumbnail'), taps ('plain-tap'). Counting the whole map as
+ * `webRtcTransports` made an idle SFU with a recording in flight — or a
+ * leaked one — look like it still had peers connected, so the server-side
+ * ones are reported apart, by type.
  *
  * Also serves GET /api/stats/transport: that route used to read
  * MetricsManager.transportStats, whose addTransport/removeTransport are
  * never called, so it answered 0 while transports were open.
  */
+const WEBRTC_TYPES = new Set(['producer', 'consumer']);
+
 function liveTransportStats(transportManager) {
   if (!transportManager) {
-    return { webRtcTransports: 0, recordingTransports: 0, pipeTransports: 0, producers: 0, consumers: 0 };
+    return { webRtcTransports: 0, serverTransports: 0, serverTransportsByType: {}, pipeTransports: 0, producers: 0, consumers: 0 };
   }
   let webRtcTransports = 0;
-  let recordingTransports = 0;
+  let serverTransports = 0;
+  const serverTransportsByType = {};
   for (const info of transportManager.transports.values()) {
-    if (info && info.type === 'direct-recording') recordingTransports++;
-    else webRtcTransports++;
+    const type = (info && info.type) || 'unknown';
+    if (WEBRTC_TYPES.has(type)) { webRtcTransports++; continue; }
+    serverTransports++;
+    serverTransportsByType[type] = (serverTransportsByType[type] || 0) + 1;
   }
   return {
     webRtcTransports,
-    recordingTransports,
+    serverTransports,
+    serverTransportsByType,
     pipeTransports: transportManager.pipeTransports.size,
     producers: transportManager.getProducerCount(),
     consumers: transportManager.getConsumerCount(),
@@ -69,7 +77,8 @@ module.exports = (dependencies) => {
     
     // Calculate load
     const currentLoad = Math.min(100, 
-      (transportStats.webRtcTransports * 2) + 
+      // Every transport in the registry costs the worker, WebRTC or not.
+      ((transportStats.webRtcTransports + transportStats.serverTransports) * 2) + 
       (transportStats.producers * 5) +
       (transportStats.consumers * 1) +
       (roomStats.participants * 2)
