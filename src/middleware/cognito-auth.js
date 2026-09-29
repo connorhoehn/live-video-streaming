@@ -8,6 +8,17 @@
  *   COGNITO_USER_POOL_ID   required  — e.g. us-east-1_XXXXXXXXX
  *   COGNITO_REGION         optional  — default us-east-1
  *   COGNITO_CLIENT_ID      optional  — when set, `aud` claim is validated
+ *   LVS_SERVICE_TOKEN      optional  — a service credential. A caller that
+ *                          presents `Bearer <LVS_SERVICE_TOKEN>` (constant-time
+ *                          compare) passes as a SERVICE, not a user: sets
+ *                          req.serviceCaller = true, no cognito claims. This is
+ *                          how platform-api calls these routes without
+ *                          forwarding its user's bearer (the OrgIQ deployment
+ *                          mints it as `orgiq-social-sfu-service-token`).
+ *                          Unset → only Cognito tokens (unchanged). The
+ *                          identity these routes act on comes from the body
+ *                          (creatorId / userId), which the service fills from
+ *                          its own verified principal.
  *
  * Dev bypass:
  *   LVS_AUTH_BYPASS=true + NODE_ENV != production
@@ -16,6 +27,7 @@
  * On failure: 401 { error: 'auth_failed', reason: '...' }
  */
 
+const crypto = require('crypto');
 const { createRemoteJWKSet, jwtVerify } = require('jose');
 const log = require('../log').child({ subsystem: 'cognito-auth' });
 
@@ -37,6 +49,17 @@ function buildIssuer(region, userPoolId) {
   return `https://cognito-idp.${region}.amazonaws.com/${userPoolId}`;
 }
 
+// ── Service token (LVS_SERVICE_TOKEN) ───────────────────────────────────────
+
+/** Constant-time: does `presented` equal the configured service token? */
+function isServiceToken(presented) {
+  const expected = (process.env.LVS_SERVICE_TOKEN || '').trim();
+  if (!expected || !presented) return false;
+  const a = crypto.createHash('sha256').update(expected).digest();
+  const b = crypto.createHash('sha256').update(presented).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
 // ── Middleware factory (called once at mount time) ─────────────────────────
 
 function cognitoAuth(req, res, next) {
@@ -51,13 +74,22 @@ function cognitoAuth(req, res, next) {
     return next();
   }
 
+  const authHeader = req.headers.authorization || '';
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+
+  // Service path first: it needs no Cognito pool at all.
+  if (match && isServiceToken(match[1].trim())) {
+    req.serviceCaller = true;
+    req.authMode = 'service';
+    log.info({ path: req.path }, 'service token accepted (no user bearer)');
+    return next();
+  }
+
   if (!userPoolId) {
     log.error('COGNITO_USER_POOL_ID not configured');
     return res.status(500).json({ error: 'auth_config_error', reason: 'COGNITO_USER_POOL_ID not set' });
   }
 
-  const authHeader = req.headers.authorization || '';
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
   if (!match) {
     return res.status(401).json({ error: 'auth_failed', reason: 'missing Bearer token' });
   }
@@ -91,3 +123,4 @@ module.exports = cognitoAuth;
 
 // Expose for testing — allows resetting the JWKS cache between tests.
 cognitoAuth._resetJwksCache = function () { _jwks = null; };
+cognitoAuth.isServiceToken = isServiceToken;
