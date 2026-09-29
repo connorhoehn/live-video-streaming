@@ -270,6 +270,15 @@ export interface LvsClientOptions {
    * `connectionQualityChanged` only when the computed tier changes.
    */
   qualityHz?: number;
+  /**
+   * How long a mid-call outage may last before the session counts as lost
+   * (default 10000 ms). An outage is the stage socket dropping after the
+   * first `subscribed`, or the camera publisher's transport going
+   * `disconnected`/`failed`: the client reads `'reconnecting'` meanwhile,
+   * then `'failed'` with an `error` whose `code` is `'LVS_UNREACHABLE'` —
+   * rejoinable, not fatal (a restarted SFU has forgotten the session).
+   */
+  outageGraceMs?: number;
   /** Test injection: alternate RTCPeerConnection. */
   RTCPeerConnectionImpl?: typeof RTCPeerConnection;
   /** Test injection: alternate WebSocket. */

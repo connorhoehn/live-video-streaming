@@ -139,11 +139,14 @@ export function _reconcileTrackSubs(subsMap, seenTracks, scheduleRefresh) {
 /**
  * An lvs-client `error` that leaves the client 'failed' but is cured by a
  * rejoin, not a fatal session error: LVS refused the participant token
- * while a leg re-subscribed (lvs-client 0.4.5, `code: 'LVS_AUTH_REJECTED'`).
+ * while a leg re-subscribed (lvs-client 0.4.5, `code: 'LVS_AUTH_REJECTED'`),
+ * or the SFU stayed unreachable past the client's outage grace — it was
+ * restarted or went away mid-call (lvs-client 0.4.6, `'LVS_UNREACHABLE'`).
  * Exported for tests.
  */
 export function _isRejoinableClientError(err) {
-  return Boolean(err && typeof err === 'object' && err.code === 'LVS_AUTH_REJECTED');
+  return Boolean(err && typeof err === 'object'
+    && (err.code === 'LVS_AUTH_REJECTED' || err.code === 'LVS_UNREACHABLE'));
 }
 
 export function _pruneParticipantRefs(participantId, firstSeenAtRefMap, memberOwnerRefMap) {

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.6 — 2026-09-28 (an SFU outage is reconnecting, then a rejoinable failure — never a fatal error)
+
+Fix. When the SFU went away mid-call (restart, crash, SIGTERM), the stage
+socket's reconnect attempts were refused and every refusal was emitted as a
+client `error`. Apps treat `error` as fatal and end the call on it: in the
+realtime-examples chat shelf both sides hung up about 1 s after the SFU died
+and the other side logged "last peer hung up" (chat call shelf audit, A14).
+
+- `StageDiscovery`: after the first `subscribed` ack, a dropped socket emits
+  `transport` `'down'`, the re-subscribe that ends the outage emits `'up'`,
+  and the refused reconnects (or a failing token refresh) in between emit no
+  `error`; a failing token refresh keeps retrying. A close before the ack now
+  rejects `start()` instead of leaving it pending.
+- `LvsClient`: the stage socket being down, or the camera publisher's
+  transport going `disconnected`/`failed`, is an outage — `connectionState`
+  reads `'reconnecting'` while it lasts and returns to `'connected'` when both
+  are back. An outage longer than `outageGraceMs` (default 10 s) fails the
+  client with an `error` whose `code` is `'LVS_UNREACHABLE'`: rejoinable, as a
+  restarted SFU has forgotten every producer and transport.
+
 ## 0.4.5 — 2026-09-28 (a refused re-subscribe fails the call instead of going dark)
 
 Fix. When a WHEP leg's ICE recovery ladder ended with the re-POST refused

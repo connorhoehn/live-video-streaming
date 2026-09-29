@@ -13,3 +13,8 @@ test('every other client error still reaches `error`', () => {
   assert.equal(_isRejoinableClientError('Stage token expired before connect'), false);
   assert.equal(_isRejoinableClientError(null), false);
 });
+
+test('an SFU that stayed unreachable past the outage grace (LVS_UNREACHABLE) is rejoinable', () => {
+  const err = Object.assign(new Error('Lost the connection to LVS (stage socket closed) for 10s'), { code: 'LVS_UNREACHABLE' });
+  assert.equal(_isRejoinableClientError(err), true);
+});

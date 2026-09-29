@@ -13,6 +13,14 @@ import { TypedEmitter } from './emitter.js';
  *   error
  *
  * Reconnects automatically on transport close until `stop()` is called.
+ *
+ * Once the first `subscribed` ack has landed, the socket's own failures are
+ * a transport condition, not an error: a close emits `transport` with
+ * `'down'`, and the re-subscribe that ends the outage emits `'up'`. The
+ * reconnect attempts in between (refused while the SFU restarts, a token
+ * refresh that fails because platform-api is down with it) do not emit
+ * `error` — the client folds the outage into its connection state instead
+ * of apps reading a dropped socket as a fatal session error.
  */
 export class StageDiscovery extends TypedEmitter {
   /**
@@ -45,6 +53,10 @@ export class StageDiscovery extends TypedEmitter {
     this._ws = null;
     this._reconnectTimer = null;
     this._stopped = false;
+    // True once a `subscribed` ack has arrived: from then on a socket
+    // failure is an outage (`transport`), not a start-up error.
+    this._subscribedOnce = false;
+    this._transportDown = false;
     // Most recent server-assigned eventId we've successfully observed. Sent
     // back in subscribe-channel on reconnect so the server can replay any
     // frames we missed during the gap (hub#1245).
@@ -60,7 +72,7 @@ export class StageDiscovery extends TypedEmitter {
     try {
       resolvedToken = await this._resolveToken();
     } catch (err) {
-      this.emit('error', err);
+      if (!this._subscribedOnce) this.emit('error', err);
       throw err;
     }
     return new Promise((resolve, reject) => {
@@ -126,25 +138,47 @@ export class StageDiscovery extends TypedEmitter {
         // so callers see a complete view.
         if (msg && msg.type === 'subscribed' && !settled) {
           settled = true;
+          this._subscribedOnce = true;
+          if (this._transportDown) {
+            this._transportDown = false;
+            this.emit('transport', 'up');
+          }
           resolve(msg);
         }
         this._dispatch(msg);
       };
 
       ws.onerror = (err) => {
-        this.emit('error', err && err.error ? err.error : err);
+        if (!this._subscribedOnce) this.emit('error', err && err.error ? err.error : err);
         if (!settled) { settled = true; reject(err); }
       };
 
       ws.onclose = () => {
-        this._ws = null;
+        // A close that beat both the ack and an error (the server hung up
+        // mid-handshake) must still settle the start.
+        if (!settled) { settled = true; reject(new Error('stage socket closed before subscribed')); }
+        if (this._ws === ws) this._ws = null;
         if (this._stopped) return;
-        this._reconnectTimer = setTimeout(() => {
-          this._reconnectTimer = null;
-          this.start().catch((err) => this.emit('error', err));
-        }, this._reconnectMs);
+        if (this._subscribedOnce && !this._transportDown) {
+          this._transportDown = true;
+          this.emit('transport', 'down');
+        }
+        this._scheduleReconnect();
       };
     });
+  }
+
+  _scheduleReconnect() {
+    if (this._stopped || this._reconnectTimer) return;
+    this._reconnectTimer = setTimeout(() => {
+      this._reconnectTimer = null;
+      this.start().catch((err) => {
+        if (!this._subscribedOnce) { this.emit('error', err); return; }
+        // A failure before the socket even opened (the token refresh
+        // threw) has no onclose to retry from — keep trying from here.
+        if (!this._ws) this._scheduleReconnect();
+      });
+    }, this._reconnectMs);
   }
 
   stop() {

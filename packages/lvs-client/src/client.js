@@ -148,6 +148,19 @@ export class LvsClient extends TypedEmitter {
     this._orphanGraceMs = typeof opts.participantOrphanGraceMs === 'number'
       ? opts.participantOrphanGraceMs
       : 15000;
+    // Session outage (0.4.6): the stage socket dropped after the session
+    // was up, or the camera publisher's transport stopped connecting. The
+    // client reads 'reconnecting' while it lasts; if it is not over within
+    // this budget the session is treated as lost ('failed', error code
+    // LVS_UNREACHABLE) so the app can offer Rejoin — a restarted SFU has
+    // forgotten every producer and transport, so nothing short of a new
+    // session brings the call back.
+    this._outageGraceMs = typeof opts.outageGraceMs === 'number'
+      ? opts.outageGraceMs
+      : 10000;
+    this._stageDown = false;
+    this._outageTimer = null;
+    this._publisherPcDown = false;
     this._localProducerIds = new Map(); // kind -> producerId (for local mute)
     this._localMuteIntent = new Map();  // kind -> boolean (explicit user intent)
   }
@@ -296,6 +309,8 @@ export class LvsClient extends TypedEmitter {
       throw err;
     }
     this._cameraPublisher = publisher;
+    this._publisherPcDown = false;
+    this._watchPublisherPc(publisher.pc);
     const wrapped = [];
     if (opts.audio) {
       wrapped.push(this._wrapLocalTrack(opts.audio, 'audio', this._participantId, publisher.pc));
@@ -493,6 +508,10 @@ export class LvsClient extends TypedEmitter {
     const tracksFromCamera = this._cameraTracks();
     await this._cameraPublisher.stop();
     this._cameraPublisher = null;
+    if (this._publisherPcDown) {
+      this._publisherPcDown = false;
+      this._maybeRecovered();
+    }
     for (const t of tracksFromCamera) {
       this._localParticipant._removeTrack(t);
       const i = this._publishedTracks.indexOf(t);
@@ -544,6 +563,9 @@ export class LvsClient extends TypedEmitter {
     this._orphanTimers.clear();
     for (const timer of this._resubTimers.values()) clearTimeout(timer);
     this._resubTimers.clear();
+    if (this._outageTimer) { clearTimeout(this._outageTimer); this._outageTimer = null; }
+    this._stageDown = false;
+    this._publisherPcDown = false;
     this._setConnectionState('disconnected');
   }
 
@@ -586,6 +608,64 @@ export class LvsClient extends TypedEmitter {
     d.on('message', (msg) => this.emit('message', msg));
     d.on('producer.state-changed', (msg) => this._handleProducerStateChanged(msg));
     d.on('error', (err) => this._emitError(err));
+    d.on('transport', (state) => this._onStageTransport(state));
+  }
+
+  /**
+   * The stage socket dropped ('down') or re-subscribed ('up') after the
+   * session was established. See `_outageGraceMs`.
+   */
+  _onStageTransport(state) {
+    if (state === 'down') {
+      this._stageDown = true;
+      this._enterOutage('stage socket closed');
+      return;
+    }
+    this._stageDown = false;
+    this._maybeRecovered();
+  }
+
+  /** Watch the camera publisher's transport for the same outage. */
+  _watchPublisherPc(pc) {
+    if (!pc || typeof pc.addEventListener !== 'function') return;
+    const onState = () => {
+      if (!this._cameraPublisher || this._cameraPublisher.pc !== pc) return;
+      const st = pc.connectionState;
+      if (st === 'disconnected' || st === 'failed') {
+        this._publisherPcDown = true;
+        this._enterOutage(`publisher transport ${st}`);
+      } else if (st === 'connected') {
+        this._publisherPcDown = false;
+        this._maybeRecovered();
+      }
+    };
+    pc.addEventListener('connectionstatechange', onState);
+  }
+
+  _enterOutage(reason) {
+    if (this._connectionState !== 'connected' && this._connectionState !== 'reconnecting') return;
+    if (this._connectionState === 'connected') this._setConnectionState('reconnecting');
+    if (this._outageTimer) return;
+    this._outageTimer = setTimeout(() => {
+      this._outageTimer = null;
+      if (!this._stageDown && !this._publisherPcDown) return;
+      if (this._connectionState !== 'reconnecting' && this._connectionState !== 'connected') return;
+      const err = new Error(`Lost the connection to LVS (${reason}) for ${Math.round(this._outageGraceMs / 1000)}s`);
+      err.code = 'LVS_UNREACHABLE';
+      this._emitError(err);
+      this._setConnectionState('failed');
+    }, this._outageGraceMs);
+  }
+
+  _maybeRecovered() {
+    if (this._stageDown || this._publisherPcDown) return;
+    if (this._outageTimer) {
+      clearTimeout(this._outageTimer);
+      this._outageTimer = null;
+    }
+    if (this._recoveringLegs.size === 0 && this._connectionState === 'reconnecting') {
+      this._setConnectionState('connected');
+    }
   }
 
   async _handleProducerAdded(msg) {
@@ -1231,9 +1311,7 @@ export class LvsClient extends TypedEmitter {
       }
       return;
     }
-    if (this._recoveringLegs.size === 0 && this._connectionState === 'reconnecting') {
-      this._setConnectionState('connected');
-    }
+    this._maybeRecovered();
   }
 
   _setConnectionState(next) {

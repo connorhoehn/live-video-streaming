@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.5 — 2026-09-28 (an SFU outage is rejoinable)
+
+- lvs-client 0.4.6's `LVS_UNREACHABLE` (the SFU stayed unreachable past the
+  client's outage grace) is kept out of `error` like `LVS_AUTH_REJECTED`:
+  `connectionState` goes `'reconnecting'` during the outage and `'failed'`
+  after it, which is what apps render as Lost the call + Rejoin. Before,
+  the stage socket's refused reconnects reached `error` and apps ended the
+  call about 1 s into any SFU outage.
+
 ## 0.6.4 — 2026-09-28 (a refused re-subscribe is not a fatal error)
 
 `useLVSHangout` no longer copies lvs-client's `LVS_AUTH_REJECTED` error
