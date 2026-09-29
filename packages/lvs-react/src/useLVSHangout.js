@@ -136,6 +136,16 @@ export function _reconcileTrackSubs(subsMap, seenTracks, scheduleRefresh) {
  * @param {Map} firstSeenAtRefMap firstSeenAtRef.current
  * @param {Map} memberOwnerRefMap memberOwnerRef.current
  */
+/**
+ * An lvs-client `error` that leaves the client 'failed' but is cured by a
+ * rejoin, not a fatal session error: LVS refused the participant token
+ * while a leg re-subscribed (lvs-client 0.4.5, `code: 'LVS_AUTH_REJECTED'`).
+ * Exported for tests.
+ */
+export function _isRejoinableClientError(err) {
+  return Boolean(err && typeof err === 'object' && err.code === 'LVS_AUTH_REJECTED');
+}
+
 export function _pruneParticipantRefs(participantId, firstSeenAtRefMap, memberOwnerRefMap) {
   if (!participantId) return;
   if (firstSeenAtRefMap) firstSeenAtRefMap.delete(participantId);
@@ -936,6 +946,15 @@ export function useLVSHangout(opts) {
     };
     const onError = (err) => {
       if (cancelled || effectEpochRef.current !== epoch) return;
+      // LVS refused the token while a leg re-subscribed (lvs-client 0.4.5):
+      // the client is already 'failed', and a rejoin with a fresh token is
+      // the remedy. `error` means a fatal session error to apps (they end
+      // the call on it), so keep this one out of it — connectionState
+      // 'failed' alone is what drives their Rejoin surface.
+      if (_isRejoinableClientError(err)) {
+        ctx?.log?.(err.message, 'warn');
+        return;
+      }
       setError(typeof err === 'string' ? err : (err?.message ?? String(err)));
     };
 

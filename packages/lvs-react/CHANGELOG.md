@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.4 — 2026-09-28 (a refused re-subscribe is not a fatal error)
+
+`useLVSHangout` no longer copies lvs-client's `LVS_AUTH_REJECTED` error
+into `error`. Apps treat `error` as fatal and end the call on it (the
+realtime-examples overlay does), which hid the Rejoin surface that
+`connectionState: 'failed'` alone brings up. The message goes to
+`ctx.log` instead.
+
 ## 0.6.3 — 2026-09-28 (a refused re-subscribe surfaces as a failed call)
 
 With lvs-client 0.4.5. `useLVSHangout` maps the client's new `'failed'`
