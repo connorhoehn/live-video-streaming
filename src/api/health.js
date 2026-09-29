@@ -25,6 +25,8 @@
  *   - Fail closed: any unexpected exception → 503, never 200 or 500.
  */
 
+const { sampleProcessCpu: sampleCpuRate } = require('../utils/cpuRate');
+
 const PROBE_TIMEOUT_MS = 1000;
 const CACHE_BUCKET_MS = 2000;
 
@@ -249,9 +251,10 @@ function createHealthHandler(dependencies) {
     // that existing clients (WebServer.performHealthChecks, kubelet probe,
     // coordinator) expect.
     try {
-      const cpuUsage = process.cpuUsage();
+      // Percent of one core since the previous sample — not the cumulative
+      // CPU seconds ×100 it used to be (src/utils/cpuRate.js).
+      const cpuRate = sampleCpuRate();
       const memUsage = process.memoryUsage();
-      const cpuPercent = Math.min(100, (cpuUsage.user + cpuUsage.system) / 10000);
       const memPercent = (memUsage.heapUsed / memUsage.heapTotal) * 100;
 
       const connections = dependencies.peerManager
@@ -289,7 +292,8 @@ function createHealthHandler(dependencies) {
         status: 'healthy',
         timestamp: new Date().toISOString(),
         uptime: process.uptime(),
-        cpu: Math.round(cpuPercent * 100) / 100,
+        cpu: cpuRate.percent,
+        cpuWindowMs: cpuRate.windowMs,
         memory: Math.round(memPercent * 100) / 100,
         connections,
         router: routerInfo,

@@ -116,6 +116,7 @@ const UNIT_TESTS = [
   'api-chat-tokens.test.js',
   'api-cluster-snapshot.test.js',
   'api-health.test.js',
+  'cpu-rate.test.js',
   'api-proxy.test.js',
   'chat-hub.test.js',
   'cluster-snapshot.test.js',

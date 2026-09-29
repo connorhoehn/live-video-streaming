@@ -18,6 +18,7 @@ const adminAuth = require('../../auth/adminAuth');
 const opsAuth = require('../../auth/opsAuth');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const { LVS_OWNER_NODE_HEADER, LVS_LEASE_EXPIRES_HEADER } = require('../../utils/constants');
+const { sampleProcessCpu: sampleCpuRate } = require('../../utils/cpuRate');
 
 // Import individual API route handlers
 const createProducerTransport = require('../../api/transports/createProducerTransport');
@@ -403,9 +404,10 @@ module.exports = (dependencies) => {
   router.get('/health/detailed', adminAuth, (req, res) => {
     const nodeId = req.nodeId || process.env.NODE_ID || 'unknown';
     try {
-      const cpuUsage = process.cpuUsage();
+      // Percent of one core since the previous sample — not the cumulative
+      // CPU seconds ×100 it used to be (src/utils/cpuRate.js).
+      const cpuRate = sampleCpuRate();
       const memUsage = process.memoryUsage();
-      const cpuPercent = Math.min(100, (cpuUsage.user + cpuUsage.system) / 10000);
       const memPercent = (memUsage.heapUsed / memUsage.heapTotal) * 100;
       const connections = dependencies.peerManager
         ? dependencies.peerManager.getActivePeerCount()
@@ -425,7 +427,8 @@ module.exports = (dependencies) => {
         status: 'healthy',
         timestamp: new Date().toISOString(),
         uptime: process.uptime(),
-        cpu: Math.round(cpuPercent * 100) / 100,
+        cpu: cpuRate.percent,
+        cpuWindowMs: cpuRate.windowMs,
         memory: Math.round(memPercent * 100) / 100,
         connections,
         router: routerInfo,
