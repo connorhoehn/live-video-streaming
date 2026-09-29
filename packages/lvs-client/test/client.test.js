@@ -795,3 +795,33 @@ test('publishCamera with the SAME tracks while the first publish is in flight is
   assert.equal(FakeRTCPeerConnection.instances.length, 1);
   await client.leave();
 });
+
+test('LvsClient: a leg that fails re-subscribing with 401 fails the client (error + state); other failures do not', async () => {
+  const { client } = buildClient();
+  await client.connect();
+  const states = [];
+  const errors = [];
+  client.on('connectionStateChanged', (s) => states.push(s));
+  client.on('error', (e) => errors.push(e));
+
+  // A leg that fails for another reason (e.g. the publisher left) drops back to connected.
+  const gone = { failureStatus: 404 };
+  client._onLegState(gone, 'recovering');
+  client._onLegState(gone, 'failed');
+  assert.equal(client.connectionState, 'connected');
+  assert.equal(errors.length, 0);
+
+  // A 401 on the re-POST: LVS refused the token — the client goes failed.
+  const refused = { failureStatus: 401 };
+  client._onLegState(refused, 'recovering');
+  client._onLegState(refused, 'failed');
+  assert.equal(client.connectionState, 'failed');
+  assert.deepEqual(states, ['reconnecting', 'connected', 'reconnecting', 'failed']);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].status, 401);
+  assert.equal(errors[0].code, 'LVS_AUTH_REJECTED');
+
+  // leave() still tears down from 'failed'.
+  await client.leave();
+  assert.equal(client.connectionState, 'disconnected');
+});

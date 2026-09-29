@@ -203,7 +203,9 @@ export class WhepSubscriber {
     const res = await fetchWithRetry();
     if (!res.ok) {
       this.state = 'failed';
-      throw new Error(`WHEP: server returned ${res.status} ${res.statusText}`);
+      const err = new Error(`WHEP: server returned ${res.status} ${res.statusText}`);
+      err.status = res.status;
+      throw err;
     }
 
     const answerSdp = await res.text();
@@ -421,7 +423,11 @@ export class WhepSubscriber {
       await this.start();
       // start() sets state='open' on success.
       this._emitConnectionStateChange('open');
-    } catch (_e) {
+    } catch (e) {
+      // Keep the HTTP status of the re-POST that failed: a 401/403 means
+      // LVS no longer accepts this participant's token, which the client
+      // surfaces as a failed call instead of a leg that silently stays dark.
+      this.failureStatus = (e && typeof e.status === 'number') ? e.status : null;
       this.state = 'failed';
       this._emitConnectionStateChange('failed');
     }

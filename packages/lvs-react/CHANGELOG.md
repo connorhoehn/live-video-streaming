@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.3 — 2026-09-28 (a refused re-subscribe surfaces as a failed call)
+
+With lvs-client 0.4.5. `useLVSHangout` maps the client's new `'failed'`
+state to `connectionState: 'failed'` (and the client's `LVS_AUTH_REJECTED`
+error to `error`), so an app shows its error/Rejoin surface when LVS
+refuses the participant token mid-call instead of a dark tile.
+
 ## 0.6.2 — 2026-09-25 (act on the publisher join is still starting)
 
 Fix, with lvs-client 0.4.4 (publish / unpublish serialized there).

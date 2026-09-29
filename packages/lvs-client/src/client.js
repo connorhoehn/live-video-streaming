@@ -728,19 +728,7 @@ export class LvsClient extends TypedEmitter {
     // 'reconnecting' aggregate state never fired and consumers' banners
     // (ReconnectingBanner keyed on phase==='reconnecting') never showed
     // during a network drop; tiles just froze silently.
-    subscriber.onConnectionStateChange((legState) => {
-      if (legState === 'recovering') {
-        this._recoveringLegs.add(subscriber);
-        if (this._connectionState === 'connected') {
-          this._setConnectionState('reconnecting');
-        }
-      } else {
-        this._recoveringLegs.delete(subscriber);
-        if (this._recoveringLegs.size === 0 && this._connectionState === 'reconnecting') {
-          this._setConnectionState('connected');
-        }
-      }
-    });
+    subscriber.onConnectionStateChange((legState) => this._onLegState(subscriber, legState));
     const entry = {
       whep: subscriber,
       participant,
@@ -1211,6 +1199,41 @@ export class LvsClient extends TypedEmitter {
       sourceParticipantId: sourceParticipantId || null,
       pc,
     });
+  }
+
+  /**
+   * Fold one WHEP leg's recovery state into the client's connectionState.
+   *
+   * A leg whose recovery ended because LVS refused the participant token
+   * (the re-POST answered 401/403) cannot come back on its own: the client
+   * goes 'failed' and emits an error carrying the status, so the app can
+   * offer Rejoin. Before this the failed leg was simply dropped from the
+   * recovering set and the aggregate returned to 'connected' — a dark tile
+   * with nothing on screen saying why.
+   */
+  _onLegState(subscriber, legState) {
+    if (legState === 'recovering') {
+      this._recoveringLegs.add(subscriber);
+      if (this._connectionState === 'connected') {
+        this._setConnectionState('reconnecting');
+      }
+      return;
+    }
+    this._recoveringLegs.delete(subscriber);
+    const status = subscriber && subscriber.failureStatus;
+    if (legState === 'failed' && (status === 401 || status === 403)) {
+      if (this._connectionState === 'connected' || this._connectionState === 'reconnecting') {
+        const err = new Error(`LVS rejected the participant token (${status}) while re-subscribing`);
+        err.status = status;
+        err.code = 'LVS_AUTH_REJECTED';
+        this._emitError(err);
+        this._setConnectionState('failed');
+      }
+      return;
+    }
+    if (this._recoveringLegs.size === 0 && this._connectionState === 'reconnecting') {
+      this._setConnectionState('connected');
+    }
   }
 
   _setConnectionState(next) {

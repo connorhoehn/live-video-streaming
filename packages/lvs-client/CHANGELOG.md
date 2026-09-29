@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.5 — 2026-09-28 (a refused re-subscribe fails the call instead of going dark)
+
+Fix. When a WHEP leg's ICE recovery ladder ended with the re-POST refused
+(401/403 — LVS no longer accepts the participant token), the leg was
+dropped from the recovering set and the aggregate `connectionState` went
+back to `'connected'`: that person's tile stayed black with nothing on
+screen saying why (realtime-examples chat call shelf audit, row B8).
+
+- `WhepSubscriber` records the failed re-POST's HTTP status on
+  `failureStatus`; `start()` errors carry `status`.
+- A leg failing with 401/403 moves the client to the new `'failed'`
+  state and emits an `error` with `status` and `code: 'LVS_AUTH_REJECTED'`.
+  Other leg failures (e.g. the publisher left mid-recovery) keep the old
+  behaviour. `leave()` works from `'failed'`.
+- `LvsConnectionState` in the typings gains `'reconnecting'` and `'failed'`.
+
 ## 0.4.4 — 2026-09-25 (publish / unpublish are serialized; no second publisher)
 
 Fix. `_cameraPublisher` / `_screenPublisher` were only assigned once WHIP

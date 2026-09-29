@@ -924,6 +924,10 @@ export function useLVSHangout(opts) {
       // dropping it here left the documented aggregate state dead and
       // the ReconnectingBanner never fired on network hiccups.
       else if (state === 'reconnecting') setConnectionState('reconnecting');
+      // lvs-client 0.4.5: a leg whose re-subscribe LVS refused (401/403)
+      // fails the client — surface it so the app offers Rejoin instead of
+      // leaving that person's tile dark.
+      else if (state === 'failed') setConnectionState('failed');
       else if (state === 'disconnected') setConnectionState('failed');
     };
     const onChange = () => {

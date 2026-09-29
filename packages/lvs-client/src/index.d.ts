@@ -37,6 +37,10 @@ export type LvsConnectionState =
   | 'connecting'
   | 'connected'
   | 'recovering'
+  /** A WHEP leg is running its ICE recovery ladder. */
+  | 'reconnecting'
+  /** LVS refused the participant token while a leg re-subscribed (401/403); rejoin to recover. */
+  | 'failed'
   | 'disconnecting';
 
 export type LvsSubscribeKinds = 'audio' | 'video' | 'audio-video';

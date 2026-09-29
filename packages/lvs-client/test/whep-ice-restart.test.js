@@ -327,3 +327,37 @@ test('WhepSubscriber ICE: recover() callable directly — PATCH path', async (t)
   assert.equal(patches.length, 1, 'direct recover() call must issue PATCH');
   assert.equal(sub.state, 'open');
 });
+
+// ---------------------------------------------------------------------------
+// A 401 on the whole ladder leaves the leg failed with the status on record
+// ---------------------------------------------------------------------------
+test('WhepSubscriber ICE: PATCH + re-POST 401 → failed, failureStatus 401', async () => {
+  let posts = 0;
+  const routes = [
+    { url: /\/whep\/transport-abc/, method: 'PATCH', status: 401, body: 'unauthorized' },
+    { url: /\/whep\/transport-abc/, method: 'DELETE', status: 401, body: 'unauthorized' },
+    {
+      url: /\/whep\?/,
+      method: 'POST',
+      handler: () => {
+        posts++;
+        if (posts === 1) {
+          return {
+            ok: true, status: 201, statusText: 'Created',
+            headers: { get: (k) => (k.toLowerCase() === 'location' ? '/api/channels/arn:c1/whep/transport-abc' : null) },
+            text: async () => fakeAnswerSdp(['audio', 'video']),
+          };
+        }
+        return { ok: false, status: 401, statusText: 'Unauthorized', headers: { get: () => null }, text: async () => '' };
+      },
+    },
+  ];
+  const { sub, pc } = await makeStartedSub(routes);
+  const seen = [];
+  sub.onConnectionStateChange((s) => seen.push(s));
+  pc._emitIceConnectionStateChange('failed');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(sub.state, 'failed');
+  assert.equal(sub.failureStatus, 401);
+  assert.deepEqual(seen, ['recovering', 'failed']);
+});
