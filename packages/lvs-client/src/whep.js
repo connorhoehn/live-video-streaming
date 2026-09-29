@@ -46,6 +46,10 @@ export class WhepSubscriber {
     this._targetParticipantId = opts.targetParticipantId;
     this._excludeParticipantId = opts.excludeParticipantId || null;
     this._kinds = opts.kinds || 'audio-video';
+    // Simulcast layer to start on (0.5.0): sent as `Prefer-Layer` on the POST
+    // (and on a recovery re-POST); `setPreferredLayers()` changes it on the
+    // live subscription. null → the SFU's default, the highest layer.
+    this._preferLayer = normalizeLayers(opts.preferLayer);
     // SFU-architecture default: no STUN. The browser only ever dials the
     // SFU's announced IP, so there is no peer-to-peer hole-punching to
     // discover. A public STUN server forces srflx gathering against a
@@ -169,10 +173,7 @@ export class WhepSubscriber {
       try {
         attempt = await this._fetch(url, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/sdp',
-            'Authorization': `Bearer ${token}`,
-          },
+          headers: this._postHeaders(token),
           body: sdp,
         });
       } catch (err) {
@@ -187,10 +188,7 @@ export class WhepSubscriber {
         try {
           return await this._fetch(url, {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/sdp',
-              'Authorization': `Bearer ${token}`,
-            },
+            headers: this._postHeaders(token),
             body: sdp,
           });
         } catch (err) {
@@ -219,6 +217,48 @@ export class WhepSubscriber {
     this._wireIceRecovery(pc);
 
     return pc;
+  }
+
+  _postHeaders(token) {
+    const headers = {
+      'Content-Type': 'application/sdp',
+      'Authorization': `Bearer ${token}`,
+    };
+    const l = this._preferLayer;
+    if (l) {
+      headers['Prefer-Layer'] = [
+        typeof l.spatialLayer === 'number' ? `spatial=${l.spatialLayer}` : null,
+        typeof l.temporalLayer === 'number' ? `temporal=${l.temporalLayer}` : null,
+      ].filter(Boolean).join(',');
+    }
+    return headers;
+  }
+
+  /**
+   * Change the simulcast layer this live subscription receives (0.5.0) —
+   * `POST <resource>/layers` on LVS, no re-subscribe. Remembered for a
+   * recovery re-POST. Resolves true when LVS applied it to a consumer;
+   * false for a non-simulcast publisher, before start(), or on any error
+   * (a preference, never worth failing the call over).
+   * @param {{ spatialLayer?: number, temporalLayer?: number } | null} layers
+   */
+  async setPreferredLayers(layers) {
+    this._preferLayer = normalizeLayers(layers);
+    if (!this._preferLayer || !this.resourceUrl || this.state === 'closed') return false;
+    try {
+      const token = await this._resolveToken();
+      const res = await this._fetch(`${this.resourceUrl}/layers`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+        body: JSON.stringify(this._preferLayer),
+      });
+      if (!res.ok) return false;
+      let body = null;
+      try { body = JSON.parse(await res.text()); } catch (_e) { /* not JSON */ }
+      return Boolean(body && body.applied > 0);
+    } catch (_e) {
+      return false;
+    }
   }
 
   async stop() {
@@ -523,4 +563,12 @@ function _fetchWithTimeout(fetchFn, url, init, timeoutMs) {
       (err) => { clearTimeout(timer); reject(err); },
     );
   });
+}
+
+function normalizeLayers(l) {
+  if (!l || typeof l !== 'object') return null;
+  const out = {};
+  if (Number.isInteger(l.spatialLayer) && l.spatialLayer >= 0) out.spatialLayer = l.spatialLayer;
+  if (Number.isInteger(l.temporalLayer) && l.temporalLayer >= 0) out.temporalLayer = l.temporalLayer;
+  return Object.keys(out).length ? out : null;
 }

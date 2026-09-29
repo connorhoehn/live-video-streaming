@@ -447,6 +447,53 @@ async function testBuildAnswerSsrcPropagation() {
   assert.strictEqual(videoM.ssrcGroups[0].ssrcs, '90000 91000');
 }
 
+// B5 (chat call shelf audit) — a simulcast publisher only sends every layer
+// when the answer accepts the rids with `recv` lines.
+const SIMULCAST_VP8_OFFER = MINIMAL_VP8_OFFER
+  .replace(/a=ssrc:.*\n/g, '')
+  .replace(/a=ssrc-group:.*\n/g, '')
+  .replace('a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\n',
+    'a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\n'
+    + 'a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\n'
+    + 'a=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id\n'
+    + 'a=rid:q send\na=rid:h send\na=rid:f send\na=simulcast:send q;h;f\n');
+
+async function testParseOfferSimulcastEncodings() {
+  const { mediaPlans } = parseOffer(SIMULCAST_VP8_OFFER);
+  const enc = mediaPlans[0].rtpParameters.encodings;
+  assert.deepStrictEqual(enc.map((e) => e.rid), ['q', 'h', 'f'], 'one encoding per rid, lowest first');
+  const exts = mediaPlans[0].rtpParameters.headerExtensions.map((e) => e.uri);
+  assert.ok(exts.includes('urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id'), 'rtp-stream-id kept for rid demux');
+}
+
+async function testBuildAnswerEchoesSimulcastRids() {
+  const { parsed } = parseOffer(SIMULCAST_VP8_OFFER);
+  const transport = {
+    iceParameters: { usernameFragment: 'x', password: '12345678901234567890abcd' },
+    iceCandidates: [{ protocol: 'udp', ip: '1.2.3.4', port: 5000, type: 'host', priority: 500, component: 1 }],
+    dtlsParameters: { role: 'server', fingerprints: [{ algorithm: 'sha-256', value: '11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11' }] },
+  };
+  const producers = [{
+    rtpParameters: {
+      mid: '0',
+      codecs: [{ mimeType: 'video/VP8', payloadType: 96, clockRate: 90000, parameters: {}, rtcpFeedback: [] }],
+      encodings: [{ rid: 'q' }, { rid: 'h' }, { rid: 'f' }],
+      rtcp: { cname: 'c' },
+      headerExtensions: [{ uri: 'urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id', id: 10 }],
+    },
+  }];
+  const answerSdp = buildAnswer({ transport, producers, parsedOffer: parsed });
+  assert.ok(/a=rid:q recv/.test(answerSdp) && /a=rid:h recv/.test(answerSdp) && /a=rid:f recv/.test(answerSdp), 'every rid accepted');
+  assert.ok(/a=simulcast:recv q;h;f/.test(answerSdp), 'simulcast recv list in the offer\'s order');
+  const m = sdpTransform.parse(answerSdp).media[0];
+  assert.ok((m.ext || []).some((e) => e.uri === 'urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id' && e.value === 10), 'rtp-stream-id at the offer\'s id');
+
+  // A single-encoding producer answers exactly as before: no rid, no simulcast.
+  const { parsed: plain } = parseOffer(MINIMAL_VP8_OFFER);
+  const single = buildAnswer({ transport, producers: [{ rtpParameters: { ...producers[0].rtpParameters, encodings: [{ ssrc: 90000 }] } }], parsedOffer: plain });
+  assert.ok(!/a=rid:|a=simulcast/.test(single));
+}
+
 async function testBuildAnswerNoRtx() {
   const { parsed } = parseOffer(OPUS_AUDIO_OFFER);
 
@@ -808,6 +855,8 @@ async function testFmtpRoundTrip() {
     ['buildAnswer remaps extension IDs to offer', testBuildAnswerExtensionRemapping],
     ['buildAnswer propagates SSRCs and FID group', testBuildAnswerSsrcPropagation],
     ['buildAnswer handles no RTX gracefully', testBuildAnswerNoRtx],
+    ['parseOffer builds one encoding per simulcast rid (B5)', testParseOfferSimulcastEncodings],
+    ['buildAnswer echoes simulcast rids as recv (B5)', testBuildAnswerEchoesSimulcastRids],
     ['buildAnswer negotiates DTLS setup correctly', testBuildAnswerDtlsSetupNegotiation],
     ['buildAnswer picks fingerprint by priority order', testBuildAnswerFingerprintPriorityOrder],
     ['buildAnswer includes BUNDLE group', testBuildAnswerBundleGroup],

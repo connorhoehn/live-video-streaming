@@ -213,6 +213,13 @@ export interface UseLVSHangoutResult {
    * joined. Screen share is unaffected.
    */
   replaceLocalVideoTrack: (track: MediaStreamTrack) => Promise<boolean>;
+  /**
+   * The simulcast layer remote camera video arrives in (lvs-client 0.5.0):
+   * `{ spatialLayer: 0 }` for thumbnail tiles, `null` for the highest.
+   * Applies live to every camera subscription and to later ones; never to
+   * screen shares. Resolves to how many subscriptions LVS applied it to.
+   */
+  setPreferredVideoLayers: (layers: { spatialLayer?: number; temporalLayer?: number } | null) => Promise<number>;
 }
 
 export function useLVSHangout(opts: UseLVSHangoutOptions): UseLVSHangoutResult;

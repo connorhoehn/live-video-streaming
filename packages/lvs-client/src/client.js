@@ -91,6 +91,14 @@ export class LvsClient extends TypedEmitter {
     this._rtcConfig = opts.rtcConfig;
     this._autoSubscribe = opts.autoSubscribe !== false;
     this._subscribeKinds = opts.subscribeKinds || 'audio-video';
+    // Simulcast (0.5.0). The camera publishes DEFAULT_SIMULCAST_ENCODINGS
+    // unless `simulcast: false` (or an explicit encodings array); screen
+    // shares stay one full-resolution layer. `_preferredVideoLayers` is the
+    // layer remote CAMERA subscriptions ask for (null → the SFU's default,
+    // the highest); see setPreferredVideoLayers().
+    this._simulcast = opts.simulcast === undefined ? true : opts.simulcast;
+    this._preferredVideoLayers = opts.preferredVideoLayers && typeof opts.preferredVideoLayers === 'object'
+      ? { ...opts.preferredVideoLayers } : null;
     this._audioLevelHz = Math.max(0, opts.audioLevelHz ?? 1);
     // qualityHz: default 0.5 Hz → 2 s interval. 0 disables quality polling.
     this._qualityHz = Math.max(0, opts.qualityHz ?? 0.5);
@@ -294,6 +302,7 @@ export class LvsClient extends TypedEmitter {
       // the URL just omits the param and the SFU keys by participantId.
       memberId: this._memberId,
       tracks,
+      simulcast: this._simulcast,
       rtcConfig: this._rtcConfig,
       RTCPeerConnectionImpl: this._RTCPC,
       fetchImpl: this._fetch,
@@ -537,6 +546,32 @@ export class LvsClient extends TypedEmitter {
       if (i >= 0) this._publishedTracks.splice(i, 1);
       this.emit('trackUnpublished', { participant: this._localParticipant, track: t });
     }
+  }
+
+  /**
+   * Which simulcast layer remote CAMERA video should arrive in (0.5.0):
+   * `{ spatialLayer: 0 }` for thumbnail-sized tiles, a high layer (or
+   * `null`, the SFU's default: the highest) for a large view. Applies to
+   * every live camera subscription at once — LVS switches layers on the
+   * live consumer, no re-subscribe — and to every subscription made after.
+   * Screen shares are never downscaled. Resolves to how many subscriptions
+   * LVS applied it to.
+   * @param {{ spatialLayer?: number, temporalLayer?: number } | null} layers
+   * @returns {Promise<number>}
+   */
+  async setPreferredVideoLayers(layers) {
+    this._preferredVideoLayers = layers && typeof layers === 'object' ? { ...layers } : null;
+    // `null` means "the highest": LVS clamps a layer above the publisher's
+    // top one to its top one, so ask for a large one explicitly — a live
+    // consumer keeps the last preference it was given otherwise.
+    const target = this._preferredVideoLayers || { spatialLayer: 31 };
+    const jobs = [];
+    for (const [wireId, sub] of this._subscribers) {
+      if (String(wireId).endsWith(':screen') || !sub || !sub.whep) continue;
+      jobs.push(sub.whep.setPreferredLayers(target));
+    }
+    const results = await Promise.all(jobs);
+    return results.filter(Boolean).length;
   }
 
   /**
@@ -798,6 +833,9 @@ export class LvsClient extends TypedEmitter {
       targetParticipantId: wireId,
       excludeParticipantId: excludeId,
       kinds: this._subscribeKinds,
+      // A screen share is always full resolution; cameras start on the
+      // layer the app asked for.
+      preferLayer: String(wireId).endsWith(':screen') ? null : this._preferredVideoLayers,
       rtcConfig: this._rtcConfig,
       RTCPeerConnectionImpl: this._RTCPC,
       fetchImpl: this._fetch,

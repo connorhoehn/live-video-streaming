@@ -76,8 +76,14 @@ export class FakeRTCPeerConnection {
     FakeRTCPeerConnection.instances.push(this);
   }
 
-  addTransceiver(kind, init) {
-    const tr = { kind, direction: init && init.direction };
+  addTransceiver(kindOrTrack, init) {
+    const track = typeof kindOrTrack === 'string' ? null : kindOrTrack;
+    const kind = track ? track.kind : kindOrTrack;
+    const tr = { kind, direction: init && init.direction, sendEncodings: (init && init.sendEncodings) || null };
+    if (track) {
+      tr.sender = new FakeRTCSender(track);
+      this._senders.push(tr.sender);
+    }
     this._transceivers.push(tr);
     return tr;
   }
@@ -85,6 +91,10 @@ export class FakeRTCPeerConnection {
   addTrack(track) {
     const sender = new FakeRTCSender(track);
     this._senders.push(sender);
+    // A real addTrack creates a sendrecv transceiver too; keeping them in
+    // one list keeps the fake offer's m-lines in add order when a publisher
+    // mixes addTrack (audio) and addTransceiver (simulcast video).
+    this._transceivers.push({ kind: track && track.kind, direction: 'sendrecv', sender, sendEncodings: null });
     return sender;
   }
 

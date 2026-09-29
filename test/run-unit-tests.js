@@ -67,6 +67,7 @@ const UNIT_TESTS = [
   'api/channels/participantReap.test.js',
   'api/channels/whep.test.js',
   'api/channels/whep-simulcast.test.js',
+  'api/channels/whep-layers.test.js',
   'whep-patch.test.js',
   'whep-patch-integration.test.js',
   'whep-patch-edges.test.js',

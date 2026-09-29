@@ -1,6 +1,45 @@
 import { waitForIceGather, resolveResourceUrl } from './sdp.js';
 
 /**
+ * The camera's simulcast ladder, lowest layer first (mediasoup's spatial
+ * layer 0 is the first encoding): a quarter, a half and the full capture
+ * resolution. A 640×480 camera sends 160×120 / 320×240 / 640×480; a 720p one
+ * 320×180 / 640×360 / 1280×720. The bitrate caps keep the two small layers
+ * cheap — they exist so a thumbnail-sized tile is not fed full resolution.
+ */
+export const DEFAULT_SIMULCAST_ENCODINGS = Object.freeze([
+  Object.freeze({ rid: 'q', scaleResolutionDownBy: 4, maxBitrate: 150_000, scalabilityMode: 'L1T1' }),
+  Object.freeze({ rid: 'h', scaleResolutionDownBy: 2, maxBitrate: 500_000, scalabilityMode: 'L1T1' }),
+  Object.freeze({ rid: 'f', scaleResolutionDownBy: 1, maxBitrate: 1_500_000, scalabilityMode: 'L1T1' }),
+]);
+
+/**
+ * The part of the ladder a capture of `width`×`height` can carry. Chrome
+ * sends at most 3 simulcast layers from 960×540 up, 2 from 480×270 and 1
+ * below — and when it has to drop one it drops the TOP encoding, so a
+ * 640×480 camera offered q/h/f sent only 160×120 and 320×240 and a large
+ * view never got full resolution. Ask only for the layers it will send:
+ * the top ones (full resolution always included). `scalabilityMode: 'L1T1'`
+ * keeps every frame in one temporal layer — LVS reads no scalability mode
+ * from the SDP, so with Chrome's default three temporal layers it forwarded
+ * only the base one (a quarter of the frames).
+ * @param {number} width
+ * @param {number} height
+ * @param {ReadonlyArray<RTCRtpEncodingParameters>} [ladder]
+ * @returns {RTCRtpEncodingParameters[] | null}  null → publish one encoding
+ */
+export function simulcastEncodingsFor(width, height, ladder = DEFAULT_SIMULCAST_ENCODINGS) {
+  const px = (Number(width) || 0) * (Number(height) || 0);
+  const layers = px >= 960 * 540 ? 3 : px >= 480 * 270 ? 2 : 1;
+  if (layers < 2 || ladder.length < 2) return null;
+  const top = ladder.slice(-layers);
+  // Re-base the scale so the top layer is full resolution and each one
+  // below keeps its ratio to it.
+  const topScale = top[top.length - 1].scaleResolutionDownBy || 1;
+  return top.map((e) => ({ ...e, scaleResolutionDownBy: (e.scaleResolutionDownBy || 1) / topScale }));
+}
+
+/**
  * WHIP publisher. Wraps one RTCPeerConnection that publishes a logical
  * stream (camera, mic, screen share) to the cluster. Each `WhipPublisher`
  * targets ONE producer identity — for screen-share, callers should create
@@ -36,6 +75,16 @@ export class WhipPublisher {
     // cross-tab identity. Falls back to participantId routing when absent.
     this._memberId = typeof opts.memberId === 'string' && opts.memberId ? opts.memberId : null;
     this._initialTracks = [...opts.tracks];
+    // Simulcast (0.5.0): send the video track as several spatial layers
+    // (RFC 8853 rids) so the SFU can forward each subscriber the layer its
+    // tile needs. `true` → DEFAULT_SIMULCAST_ENCODINGS; an array → those
+    // RTCRtpEncodingParameters (each needs a `rid`, lowest layer first).
+    this._simulcast = opts.simulcast === true
+      ? DEFAULT_SIMULCAST_ENCODINGS
+      : (Array.isArray(opts.simulcast) && opts.simulcast.length > 1 ? opts.simulcast : null);
+    // An explicit array is used as given; the default ladder is fitted to
+    // the capture size (simulcastEncodingsFor).
+    this._simulcastExplicit = Array.isArray(opts.simulcast);
     // SFU-architecture default: no STUN. See whep.js for full rationale —
     // public STUN starves the UDP host pair on loopback / private networks
     // and forces ICE to fall to TCP, where any packet loss head-of-line-
@@ -68,7 +117,18 @@ export class WhipPublisher {
     this.state = 'connecting';
 
     for (const track of this._initialTracks) {
-      pc.addTrack(track);
+      const settings = track.kind === 'video' && typeof track.getSettings === 'function' ? track.getSettings() : {};
+      const encodings = track.kind === 'video' && this._simulcast
+        ? (this._simulcastExplicit
+          ? this._simulcast.map((e) => ({ ...e }))
+          // Unknown size (no settings): assume a camera big enough for two.
+          : simulcastEncodingsFor(settings.width || 640, settings.height || 480, this._simulcast))
+        : null;
+      if (encodings && typeof pc.addTransceiver === 'function') {
+        pc.addTransceiver(track, { direction: 'sendonly', sendEncodings: encodings });
+      } else {
+        pc.addTrack(track);
+      }
     }
 
     const offer = await pc.createOffer();

@@ -22,7 +22,7 @@
 export { LvsClient } from './client.js';
 export { LvsParticipant, normalizeParticipantId, isScreenSuffix } from './participant.js';
 export { LvsTrack } from './track.js';
-export { WhipPublisher } from './whip.js';
+export { WhipPublisher, DEFAULT_SIMULCAST_ENCODINGS, simulcastEncodingsFor } from './whip.js';
 export { WhepSubscriber } from './whep.js';
 export { StageDiscovery } from './discovery.js';
 export { TypedEmitter } from './emitter.js';
@@ -30,4 +30,4 @@ export { decodeJwtClaims } from './jwt.js';
 export { normalizeHttpOrigin, httpToWs, resolveResourceUrl, waitForIceGather } from './sdp.js';
 export { ConnectionQualityMonitor, computeQualityTier, extractQualityStats } from './quality-monitor.js';
 
-export const VERSION = '0.4.4';
+export const VERSION = '0.5.0';

@@ -467,6 +467,22 @@ function buildAnswer({ transport, producers, parsedOffer }) {
       }
     }
 
+    // Simulcast (RFC 8853): a publisher that offers `a=rid:<id> send` layers
+    // and `a=simulcast:send <ids>` only sends them all when the answer
+    // accepts them with the matching `recv` lines. Without these Chrome
+    // falls back to a single encoding and every subscriber gets full
+    // resolution whatever their tile (the chat call shelf audit, B5).
+    // Echo exactly the rids the producer was built with, lowest first.
+    const encodingRids = (producer.rtpParameters.encodings || [])
+      .map((e) => e && e.rid)
+      .filter((r) => typeof r === 'string' && r.length > 0);
+    const simulcastAnswer = encodingRids.length > 1
+      ? {
+        rids: encodingRids.map((id) => ({ id, direction: 'recv' })),
+        simulcast: { dir1: 'recv', list1: encodingRids.join(';') },
+      }
+      : null;
+
     const mediaSection = {
       type: offerM.type,
       port: 9,
@@ -519,7 +535,8 @@ function buildAnswer({ transport, producers, parsedOffer }) {
       rtcpFb,
       ext,
       ssrcs: ssrcs.length ? ssrcs : undefined,
-      ssrcGroups: ssrcGroups.length ? ssrcGroups : undefined
+      ssrcGroups: ssrcGroups.length ? ssrcGroups : undefined,
+      ...(simulcastAnswer || {})
     };
     mediaSections.push(mediaSection);
     // Stash the msid line for post-write injection. participantId may

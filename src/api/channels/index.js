@@ -1168,6 +1168,16 @@ module.exports = (deps) => {
     whepPatchAuth,
     whepPatchHandler);
 
+  // WHEP layers — change the simulcast layer a live subscription receives
+  // (B5): a shelf tile asks for the lowest layer, a large window for the
+  // top one, with no re-subscribe. Same auth as PATCH / DELETE.
+  r.post('/:arn/whep/:transportId/layers',
+    whepRateLimit,
+    express.json({ limit: '1kb' }),
+    playbackAuthMiddleware(deps),
+    whepPatchAuth,
+    require('./whep-layers')(deps));
+
   // WHEP teardown — close consumer transport. Mirrors WHIP DELETE but only
   // permits teardown of consumer-side transports (type === 'consumer'); a WHEP
   // DELETE must not be able to close a WHIP (producer) transport.

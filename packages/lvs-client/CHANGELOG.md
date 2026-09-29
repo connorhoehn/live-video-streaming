@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.5.0 — 2026-09-28 (camera simulcast; subscribers pick the layer their tile needs)
+
+Feature. Every publisher sent one full-resolution encoding, so a 176×88 tile
+decoded the same 640×480 (or 720p) stream as a fullscreen view (realtime-
+examples chat call shelf audit, B5). LVS already ingested rid simulcast and
+honoured `Prefer-Layer`; nothing on the client used them.
+
+- `WhipPublisher` `simulcast` option: the video track goes out as one
+  sendonly transceiver with `sendEncodings`. `DEFAULT_SIMULCAST_ENCODINGS`
+  (exported) is ¼ / ½ / full resolution as rids q / h / f, lowest first,
+  capped at 150 kbps / 500 kbps / 1.5 Mbps, each `scalabilityMode: 'L1T1'`.
+  `simulcastEncodingsFor(w, h)` fits it to the capture the way Chrome will
+  send it — 3 layers from 960×540, 2 (h / f) from 480×270, none below — so
+  full resolution is always the top layer (offered q/h/f, a 640×480 camera
+  sent only 160×120 and 320×240: Chrome drops the TOP encoding). One
+  temporal layer because LVS reads no scalability mode from the SDP: with
+  Chrome's default three it forwarded a quarter of the frames. Audio stays
+  a plain track.
+- `LvsClient` publishes the camera with simulcast by default
+  (`simulcast: false` opts out; an array gives the encodings). Screen shares
+  stay one full-resolution encoding.
+- `WhepSubscriber` `preferLayer` → `Prefer-Layer` on the POST (and on a
+  recovery re-POST); `setPreferredLayers(layers)` changes the layer on the
+  live subscription (`POST <resource>/layers`, LVS 2026-09-28) — no
+  re-subscribe.
+- `LvsClient.setPreferredVideoLayers(layers | null)` applies a preference to
+  every live camera subscription and to later ones (never screen shares);
+  `null` asks for the highest. `preferredVideoLayers` sets it up front.
+- Needs an LVS that echoes `a=rid … recv` / `a=simulcast:recv` in the WHIP
+  answer; against an older one the browser falls back to one encoding.
+
 ## 0.4.6 — 2026-09-28 (an SFU outage is reconnecting, then a rejoinable failure — never a fatal error)
 
 Fix. When the SFU went away mid-call (restart, crash, SIGTERM), the stage

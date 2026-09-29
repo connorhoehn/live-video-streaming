@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0 — 2026-09-28 (simulcast layer preference)
+
+- `setPreferredVideoLayers(layers | null)` on the hook (and the shared
+  session): the simulcast layer remote camera video arrives in — e.g.
+  `{ spatialLayer: 0 }` while the call is drawn as thumbnails, `null` (the
+  highest) in a large view. Applied live through lvs-client 0.5.0 (no
+  re-subscribe) and remembered for a client created later. The camera
+  publishes simulcast by default from lvs-client 0.5.0.
+
 ## 0.6.5 — 2026-09-28 (an SFU outage is rejoinable)
 
 - lvs-client 0.4.6's `LVS_UNREACHABLE` (the SFU stayed unreachable past the

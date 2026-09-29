@@ -279,6 +279,15 @@ export interface LvsClientOptions {
    * rejoinable, not fatal (a restarted SFU has forgotten the session).
    */
   outageGraceMs?: number;
+  /**
+   * Camera simulcast (default `true` → DEFAULT_SIMULCAST_ENCODINGS: ¼, ½ and
+   * full resolution, lowest first). `false` publishes one encoding; an array
+   * gives the encodings (each with a `rid`). Screen shares are never
+   * simulcast.
+   */
+  simulcast?: boolean | RTCRtpEncodingParameters[];
+  /** Initial layer preference for remote camera video (see setPreferredVideoLayers). */
+  preferredVideoLayers?: LvsVideoLayers | null;
   /** Test injection: alternate RTCPeerConnection. */
   RTCPeerConnectionImpl?: typeof RTCPeerConnection;
   /** Test injection: alternate WebSocket. */
@@ -322,6 +331,13 @@ export class LvsClient {
   connect(): Promise<void>;
   publishCamera(opts: PublishCameraOptions): Promise<LvsTrack[]>;
   publishScreenShare(opts: PublishScreenShareOptions): Promise<LvsTrack[]>;
+  /**
+   * The simulcast layer remote camera video arrives in: `{ spatialLayer: 0 }`
+   * for small tiles, `null` for the highest. Applies to every live camera
+   * subscription (no re-subscribe) and to later ones; never to screen
+   * shares. Resolves to how many subscriptions LVS applied it to.
+   */
+  setPreferredVideoLayers(layers: LvsVideoLayers | null): Promise<number>;
   unpublishCamera(): Promise<void>;
   unpublishScreenShare(): Promise<void>;
   /**
@@ -397,6 +413,16 @@ export class LvsClient {
 // Lower-level building blocks (for embedders)
 // -----------------------------------------------------------------------------
 
+export interface LvsVideoLayers {
+  spatialLayer?: number;
+  temporalLayer?: number;
+}
+
+/** The camera's default simulcast ladder (rids q / h / f, lowest first). */
+export const DEFAULT_SIMULCAST_ENCODINGS: readonly RTCRtpEncodingParameters[];
+/** The top layers of `ladder` a width×height capture carries (3 ≥ 960×540, 2 ≥ 480×270, else null → one encoding). */
+export function simulcastEncodingsFor(width: number, height: number, ladder?: readonly RTCRtpEncodingParameters[]): RTCRtpEncodingParameters[] | null;
+
 export interface WhipPublisherOptions {
   httpOrigin: string;
   channelArn: string;
@@ -405,6 +431,8 @@ export interface WhipPublisherOptions {
   getAuthToken?: () => string | Promise<string>;
   participantId: string;
   tracks: Iterable<MediaStreamTrack>;
+  /** Send the video track as simulcast layers (`true` → the default ladder). */
+  simulcast?: boolean | RTCRtpEncodingParameters[];
   rtcConfig?: RTCConfiguration;
   RTCPeerConnectionImpl?: typeof RTCPeerConnection;
   fetchImpl?: typeof fetch;
@@ -429,6 +457,8 @@ export interface WhepSubscriberOptions {
   targetParticipantId: string;
   excludeParticipantId?: string;
   kinds?: LvsSubscribeKinds;
+  /** Simulcast layer to start on (sent as `Prefer-Layer`); omit for the highest. */
+  preferLayer?: LvsVideoLayers | null;
   rtcConfig?: RTCConfiguration;
   RTCPeerConnectionImpl?: typeof RTCPeerConnection;
   fetchImpl?: typeof fetch;
@@ -447,6 +477,8 @@ export class WhepSubscriber {
    * 'failed'     — unrecoverable.
    */
   state: 'idle' | 'connecting' | 'open' | 'recovering' | 'closed' | 'failed';
+  /** Change the simulcast layer this live subscription receives (LVS `POST <resource>/layers`). */
+  setPreferredLayers(layers: LvsVideoLayers | null): Promise<boolean>;
   start(): Promise<RTCPeerConnection>;
   stop(): Promise<void>;
   /**

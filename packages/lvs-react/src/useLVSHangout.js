@@ -650,6 +650,7 @@ export function useLVSHangout(opts) {
 
   // ── refs ─────────────────────────────────────────────────────────────
   const clientRef = useRef(null);
+  const preferredVideoLayersRef = useRef(null);
   const localStreamRef = useRef(null);
   const localScreenStreamRef = useRef(null);
   const firstSeenAtRef = useRef(new Map());  // wireParticipantId → ts
@@ -923,6 +924,9 @@ export function useLVSHangout(opts) {
       participantId,
       channelArn: arn,
       rtcConfig: resolvedRtcConfig,
+      // A layer preference made before this client existed (the app's
+      // chrome decided it while the session was still connecting).
+      preferredVideoLayers: preferredVideoLayersRef.current,
     });
     clientRef.current = client;
 
@@ -1395,6 +1399,22 @@ export function useLVSHangout(opts) {
    * @param {MediaStreamTrack} track  the new outgoing video track
    * @returns {Promise<boolean>} whether the swap took effect
    */
+  // Simulcast layer preference for remote camera video (0.7.0, lvs-client
+  // 0.5.0): a small tile asks for `{ spatialLayer: 0 }`, a large view for
+  // `null` (the highest). Remembered so a client created later starts on
+  // it; applied live — LVS switches the layer on each consumer, no
+  // re-subscribe. Screen shares are never downscaled.
+  const setPreferredVideoLayers = useCallback(async (layers) => {
+    preferredVideoLayersRef.current = layers && typeof layers === 'object' ? { ...layers } : null;
+    const client = clientRef.current;
+    if (!client || typeof client.setPreferredVideoLayers !== 'function') return 0;
+    try {
+      return await client.setPreferredVideoLayers(preferredVideoLayersRef.current);
+    } catch {
+      return 0;
+    }
+  }, []);
+
   const replaceLocalVideoTrack = useCallback(async (track) => {
     const client = clientRef.current;
     if (!client || !track || !isJoined || leftRef.current) return false;
@@ -1566,5 +1586,6 @@ export function useLVSHangout(opts) {
     leave,
     evictMemberByUserId,
     replaceLocalVideoTrack,
+    setPreferredVideoLayers,
   };
 }
