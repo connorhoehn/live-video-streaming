@@ -18,6 +18,7 @@ const playbackAuthMiddleware = require('../../auth/playbackAuth');
 const { createClip, listClips, getClip, downloadClip, deleteClip } = require('./clips');
 const DvrPlaylist = require('../../dvr/DvrPlaylist');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
+const { supersedeStalePublishers } = require('./supersedePublisher');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const adminAuth = require('../../auth/adminAuth');
 const opsAuth = require('../../auth/opsAuth');
@@ -646,6 +647,15 @@ function makeWhipHandler(deps) {
           }
         }
       }
+      // One member, one publisher: a republish by this participant retires
+      // its previous publisher on this channel (a tab killed without DELETE
+      // lingers until ICE consent expires, and WHEP would keep handing new
+      // subscribers its dead producer). After the loop, so the participant
+      // always holds the new producers and never leaves the room.
+      supersedeStalePublishers({
+        transportManager: deps.transportManager, arn, participantId,
+        keepTransportId: tInfo.id, log: req.log,
+      });
       // Start recording AFTER all producers are registered so both video and audio
       // are visible to findProducersForChannel in a single call.
       // K14: also requestChannel so the recording tick loop retries if

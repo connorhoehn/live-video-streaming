@@ -169,6 +169,7 @@ const UNIT_TESTS = [
   'whep.test.js',
   'whip-whep-idempotency.test.js',
   'whip-drain-guard.test.js',
+  'whip-supersede-publisher.test.js',
   'channel-router-proxy.test.js',
   'idempotency-middleware.test.js',
   'event-declarations.test.js',
