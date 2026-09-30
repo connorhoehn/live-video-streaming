@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.1 — 2026-09-30 (a peer who leaves mid-subscribe is not a session error)
+
+Fix. `_handleProducerAdded` starts a WHEP subscribe, but the POST only goes
+out after ICE gathering, which can take its full 4 s timeout headless. A peer
+who closed their tab inside that window was gone when it landed, LVS answered
+409, and the rejection was emitted as a client `error`. Apps treat `error` as
+fatal: in realtime-examples a three-person group call ended for both
+survivors about 4 s after the third tab was killed (e2e
+hangout/no-ghost-tiles, audit A10).
+
+- A subscribe that fails with 409, or whose target has no live producers
+  left by the time it fails, is not emitted. The leg stays `failed`, so the
+  next `producer.added` for that peer retries it. Any other subscribe
+  failure is still an `error`.
+
 ## 0.5.0 — 2026-09-28 (camera simulcast; subscribers pick the layer their tile needs)
 
 Feature. Every publisher sent one full-resolution encoding, so a 176×88 tile

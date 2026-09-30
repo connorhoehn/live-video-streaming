@@ -813,8 +813,25 @@ export class LvsClient extends TypedEmitter {
     try {
       await this._subscribeTo(rawId, participant, isScreen);
     } catch (err) {
+      // A subscribe to a peer who is no longer there is about that peer's
+      // media, not our session: LVS answers 409 when the target has no
+      // producers (it left while our POST waited on ICE gathering, up to
+      // 4 s), and the producer.removed may already have landed. Apps treat
+      // `error` as fatal and hang up — a three-person call ended for both
+      // survivors when the third tab was killed. The leg stays 'failed', so
+      // a later producer.added for the peer retries it.
+      if (this._isDepartedPeerSubscribeFailure(rawId, err)) return;
       this._emitError(err);
     }
+  }
+
+  /** The WHEP to `rawId` failed because the peer has gone: LVS said so
+   *  (409), or its producers were removed while the POST was in flight. */
+  _isDepartedPeerSubscribeFailure(rawId, err) {
+    if (err && err.status === 409) return true;
+    return isScreenSuffix(rawId)
+      ? !this._hasLiveProducersExact(rawId)
+      : !this._hasLiveProducers(normalizeParticipantId(rawId));
   }
 
   async _subscribeTo(wireId, participant, isScreen) {

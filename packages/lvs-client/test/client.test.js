@@ -825,3 +825,102 @@ test('LvsClient: a leg that fails re-subscribing with 401 fails the client (erro
   await client.leave();
   assert.equal(client.connectionState, 'disconnected');
 });
+
+// ─── A peer who leaves while our WHEP to them is in flight (2026-09-30) ────
+//
+// A subscribe starts on producer.added, but the POST only goes out after ICE
+// gathering (up to 4 s headless). A peer who closes their tab in that window
+// is gone by the time it lands: LVS answers 409. That failure is about ONE
+// remote's media, not our session — emitting it as a client `error` made apps
+// (which treat `error` as fatal) hang up: in realtime-examples a three-person
+// group call ended for BOTH survivors ~4 s after the third tab was killed
+// (e2e hangout/no-ghost-tiles, audit A10).
+
+function gatedWhep409() {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  return {
+    release: () => release(),
+    route: {
+      url: /\/whep\?/,
+      method: 'POST',
+      handler: async () => {
+        await gate;
+        return makeResponse({ status: 409, statusText: 'Conflict' });
+      },
+    },
+  };
+}
+
+test('a WHEP that 409s because the peer left mid-subscribe is not a client error', async () => {
+  const w = gatedWhep409();
+  const { client } = buildClient({}, [w.route]);
+  const errors = [];
+  client.on('error', (e) => errors.push(String(e?.message ?? e)));
+  await client.connect();
+  const ws = FakeWebSocket.instances[0];
+
+  ws._deliver({ type: 'producer.added', participantId: 'bob', producerId: 'p-bob-v', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 0));
+  // Bob's tab dies before the POST is answered.
+  ws._deliver({ type: 'producer.removed', participantId: 'bob', producerId: 'p-bob-v', kind: 'video' });
+  w.release();
+  await new Promise((r) => setTimeout(r, 400));
+
+  assert.deepEqual(errors, [], 'a subscribe to a departed peer must not surface as a session error');
+  assert.equal(client.connectionState, 'connected');
+  await client.leave();
+});
+
+test('a 409 that beats the producer.removed frame is not a client error either, and the next producer.added retries', async () => {
+  const w = gatedWhep409();
+  let posts = 0;
+  const { client, fetch } = buildClient({}, [{
+    url: /\/whep\?/,
+    method: 'POST',
+    handler: async (req) => {
+      posts += 1;
+      if (posts === 1) return w.route.handler(req);
+      return makeResponse({
+        status: 201,
+        body: fakeAnswerSdp(['audio', 'video']),
+        headers: { Location: '/api/channels/arn:c1/whep/sub-2' },
+      });
+    },
+  }]);
+  const errors = [];
+  client.on('error', (e) => errors.push(String(e?.message ?? e)));
+  await client.connect();
+  const ws = FakeWebSocket.instances[0];
+
+  ws._deliver({ type: 'producer.added', participantId: 'bob', producerId: 'p-bob-v', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 0));
+  w.release();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(errors, [], '409 on a remote leg is not a session error');
+
+  // Bob (re)announces: the failed leg is retried and opens.
+  ws._deliver({ type: 'producer.added', participantId: 'bob', producerId: 'p-bob-v2', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(fetch.calls.filter((c) => /\/whep\?/.test(c.url)).length, 2);
+  assert.equal(client._subscribers.get('bob')?.state, 'open');
+  assert.deepEqual(errors, []);
+  await client.leave();
+});
+
+test('other subscribe failures (a 500) are still emitted', async () => {
+  const { client } = buildClient({}, [{
+    url: /\/whep\?/,
+    method: 'POST',
+    status: 500,
+    statusText: 'Internal Server Error',
+  }]);
+  const errors = [];
+  client.on('error', (e) => errors.push(String(e?.message ?? e)));
+  await client.connect();
+  FakeWebSocket.instances[0]._deliver({ type: 'producer.added', participantId: 'bob', producerId: 'p1', kind: 'video' });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /500/);
+  await client.leave();
+});
