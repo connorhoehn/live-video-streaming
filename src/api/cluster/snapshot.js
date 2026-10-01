@@ -239,8 +239,9 @@ function _computeAdmissionGateUtilization(allMetrics) {
   if (!gauge || !Array.isArray(gauge.values) || gauge.values.length === 0) return 0;
   let podCount = 0;
   for (const v of gauge.values) podCount += Number(v.value) || 0;
-  const raw = parseInt(process.env.MAX_TRANSPORTS_PER_POD, 10);
-  const cap = Number.isFinite(raw) && raw > 0 ? raw : 1000;
+  // Same parsing as TransportManager: unset → 1000, 0/unlimited → no cap
+  // (utilization reads 0 rather than dividing by a fallback 1000).
+  const cap = require('../../config/caps').parseCapEnv('MAX_TRANSPORTS_PER_POD', 1000);
   return Math.max(0, podCount / cap);
 }
 

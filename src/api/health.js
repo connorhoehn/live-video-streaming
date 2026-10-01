@@ -265,6 +265,17 @@ function createHealthHandler(dependencies) {
         ? { id: dependencies.router.id, closed: dependencies.router.closed }
         : null;
 
+      let workerPlacement = null;
+      try {
+        const pool = dependencies.workerPool;
+        if (pool && typeof pool.getLoadSnapshot === 'function') {
+          workerPlacement = {
+            policy: typeof pool.getPlacementPolicy === 'function' ? pool.getPlacementPolicy() : null,
+            perWorker: pool.getLoadSnapshot(),
+          };
+        }
+      } catch (_) { workerPlacement = null; }
+
       const transportCounts = dependencies.transportManager
         ? {
             producers: dependencies.transportManager.getProducerCount(),
@@ -298,6 +309,9 @@ function createHealthHandler(dependencies) {
         connections,
         router: routerInfo,
         transports: transportCounts,
+        // Per-worker placement balance (rooms + transports per mediasoup
+        // worker) so an operator can see whether load is spread.
+        workers: workerPlacement,
         workers: probe.workers,
         redis: probe.redis || 'skipped',
         ffmpeg,

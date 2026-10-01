@@ -210,6 +210,29 @@ const mediasoupWorkerCpuPct = new Gauge({
   registers: [register]
 });
 
+// Per-worker placement balance (2026-10, room-affine placement). One series
+// per mediasoup worker index so an operator can see whether rooms and load
+// are actually spread: a pod where one worker holds every room is running
+// on one core. Cardinality: workers per pod (≤ vCPUs).
+const mediasoupWorkerRooms = new Gauge({
+  name: 'lvs_mediasoup_worker_rooms',
+  help: 'Rooms (channels) placed on each mediasoup worker',
+  labelNames: ['worker'],
+  registers: [register]
+});
+const mediasoupWorkerTransports = new Gauge({
+  name: 'lvs_mediasoup_worker_transports',
+  help: 'Live WebRTC transports on each mediasoup worker, by role (producer = WHIP, consumer = WHEP)',
+  labelNames: ['worker', 'role'],
+  registers: [register]
+});
+const mediasoupWorkerCpuRatio = new Gauge({
+  name: 'lvs_mediasoup_worker_cpu_ratio',
+  help: 'Per-worker CPU over the last sample interval, as a fraction of one core (worker.getResourceUsage)',
+  labelNames: ['worker'],
+  registers: [register]
+});
+
 // Mediasoup worker-died recovery. Increments every time restartWorker() in
 // src/app.js completes a successful swap onto a fresh worker + router.
 // Operators alert on a non-zero rate — a healthy pod restarts its worker
@@ -518,6 +541,19 @@ module.exports = {
   incMediasoupWorkerCpuSeconds: (deltaSeconds) => mediasoupWorkerCpuSecondsTotal.inc(deltaSeconds),
   setMediasoupWorkerCpuPct: (pct) => mediasoupWorkerCpuPct.set(pct),
   incWorkerRestart: () => workerRestartTotal.inc(),
+  // Per-worker placement balance. `snapshot` is WorkerPool.getLoadSnapshot().
+  setWorkerPlacement: (snapshot) => {
+    for (const w of snapshot || []) {
+      const worker = String(w.index);
+      mediasoupWorkerRooms.labels(worker).set(Number(w.rooms) || 0);
+      mediasoupWorkerTransports.labels(worker, 'producer').set(Number(w.producers) || 0);
+      mediasoupWorkerTransports.labels(worker, 'consumer').set(Number(w.consumers) || 0);
+    }
+  },
+  setWorkerCpuRatio: (index, ratio) => mediasoupWorkerCpuRatio.labels(String(index)).set(ratio),
+  mediasoupWorkerRooms,
+  mediasoupWorkerTransports,
+  mediasoupWorkerCpuRatio,
   // Re-export the shared register so callers can reach it without a second import.
   register
 };

@@ -12,6 +12,7 @@ const mediasoup = require('mediasoup');
 const os = require('os');
 const EventEmitter = require('events');
 const log = require('../log').child({ subsystem: 'worker-pool' });
+const { parseCapEnv } = require('../config/caps');
 
 class WorkerPool extends EventEmitter {
   constructor() {
@@ -32,9 +33,24 @@ class WorkerPool extends EventEmitter {
     this._producerCounts = [];
     this._consumerCounts = [];
     // Caps default to the operator guidance from hub#1253: 200 producers
-    // OR 800 consumers per worker. Env-tunable.
-    this._maxProducersPerWorker = parseInt(process.env.MEDIASOUP_WORKER_MAX_PRODUCERS, 10) || 200;
-    this._maxConsumersPerWorker = parseInt(process.env.MEDIASOUP_WORKER_MAX_CONSUMERS, 10) || 800;
+    // OR 800 consumers per worker. Env-tunable; 0 / `unlimited` = no cap
+    // (src/config/caps.js). These are SOFT: room placement prefers a worker
+    // under its caps but never refuses a room for them (the host-level
+    // refusal is MAX_TRANSPORTS_PER_POD in TransportManager).
+    this._maxProducersPerWorker = parseCapEnv('MEDIASOUP_WORKER_MAX_PRODUCERS', 200);
+    this._maxConsumersPerWorker = parseCapEnv('MEDIASOUP_WORKER_MAX_CONSUMERS', 800);
+
+    // Room placement (room-affine worker selection). A mediasoup router
+    // lives on one worker and routers do not share producers without
+    // pipeToRouter, so every transport of one room (channel arn) must be
+    // on the same router. roomKey -> { index, refs, routerId }.
+    //   - 'primary': every room on worker 0 (the pre-2026-10 behaviour).
+    //   - 'spread' : a NEW room goes to the least-loaded live worker and
+    //                stays there until its last transport closes.
+    // With one worker both policies are identical. See setPlacementPolicy
+    // and app.js for how the policy is chosen.
+    this._placementPolicy = 'primary';
+    this._roomPlacements = new Map();
   }
 
   setDependencies({ clusterEventStream, io, roomManager }) {
@@ -206,7 +222,7 @@ class WorkerPool extends EventEmitter {
         }
 
         try {
-          await this._restartWorker(index);
+          await this._restartWorker(index, { reason: 'died' });
           log.info({ workerIndex: index }, 'worker restarted successfully');
           if (this._clusterEventStream) {
             this._clusterEventStream._push(
@@ -313,7 +329,7 @@ class WorkerPool extends EventEmitter {
     }
   }
 
-  async _restartWorker(index) {
+  async _restartWorker(index, { reason = 'explicit' } = {}) {
     const oldWorker = this.workers[index];
     if (oldWorker && !oldWorker.closed) {
       try {
@@ -335,7 +351,148 @@ class WorkerPool extends EventEmitter {
     const deadRouterId = this.routers[index] && this.routers[index].id;
     this.emit('workerEvicted', { index, routerId: deadRouterId });
 
+    // Rooms placed on the dead worker lost their router with it. Forget
+    // those placements so the next transport for such a room is placed
+    // afresh (on the replacement or another worker) rather than pinned to
+    // a router id that no longer exists. Transport closes that arrive
+    // later for the old placement are ignored (releaseRoom matches on the
+    // placement record, not just the key).
+    const droppedRooms = this._dropPlacementsForWorker(index);
+    if (droppedRooms.length > 0) {
+      log.warn({ workerIndex: index, rooms: droppedRooms.length }, 'worker died — dropped its room placements');
+    }
+
     await this._createWorker(index);
+    this.emit('workerRestarted', {
+      index,
+      reason,
+      routerId: this.routers[index] && this.routers[index].id,
+      droppedRooms,
+    });
+  }
+
+  // ── Room placement ──────────────────────────────────────────────────
+
+  /**
+   * Choose the placement policy. 'spread' needs more than one worker to
+   * make any difference; anything other than 'spread' is 'primary'.
+   */
+  setPlacementPolicy(policy) {
+    this._placementPolicy = policy === 'spread' ? 'spread' : 'primary';
+  }
+
+  getPlacementPolicy() {
+    return this._placementPolicy;
+  }
+
+  _isLive(i) {
+    const w = this.workers[i];
+    return !!(w && !w.closed && this.routers[i] && !this.routers[i].closed);
+  }
+
+  _roomsPerWorker() {
+    const counts = this.workers.map(() => 0);
+    for (const p of this._roomPlacements.values()) {
+      if (p.index >= 0 && p.index < counts.length) counts[p.index]++;
+    }
+    return counts;
+  }
+
+  /**
+   * Pick the worker for a NEW room. Rule: among live workers, prefer
+   * those under their soft producer/consumer caps; then fewest rooms;
+   * then lowest weighted transport load (5×producers + consumers, the
+   * MediaSoupLoadPlacement weight); then lowest index. Room count leads
+   * because a call's transports arrive over the first second or two —
+   * transport counts lag a burst of call setups, room counts do not.
+   */
+  _pickWorkerForNewRoom() {
+    if (this._placementPolicy !== 'spread' || this.workers.length <= 1) return 0;
+    const rooms = this._roomsPerWorker();
+    let best = -1;
+    let bestKey = null;
+    for (let i = 0; i < this.workers.length; i++) {
+      if (!this._isLive(i)) continue;
+      const p = this._producerCounts[i] || 0;
+      const c = this._consumerCounts[i] || 0;
+      const full = (p >= this._maxProducersPerWorker || c >= this._maxConsumersPerWorker) ? 1 : 0;
+      const key = [full, rooms[i], 5 * p + c, i];
+      if (!bestKey || _lexLess(key, bestKey)) { best = i; bestKey = key; }
+    }
+    // No live worker (all mid-restart): fall back to the primary slot.
+    return best === -1 ? 0 : best;
+  }
+
+  /**
+   * Take a reference on `roomKey`'s placement, placing the room if it
+   * has none. Returns the worker tuple plus the placement record, which
+   * the caller hands back to releaseRoom(). A falsy roomKey (legacy
+   * transports created without a room) always gets worker 0 and holds no
+   * placement.
+   */
+  acquireRoom(roomKey) {
+    if (this.workers.length === 0) throw new Error('WorkerPool not initialized');
+    if (!roomKey) return { ...this.getWorker(0), placement: null };
+    let placement = this._roomPlacements.get(roomKey);
+    if (placement && !this._isLive(placement.index)) {
+      // Defensive: worker died between the eviction sweep and now.
+      this._roomPlacements.delete(roomKey);
+      placement = null;
+    }
+    if (!placement) {
+      const index = this._pickWorkerForNewRoom();
+      placement = { roomKey, index, refs: 0, routerId: this.routers[index] && this.routers[index].id };
+      this._roomPlacements.set(roomKey, placement);
+      if (this.workers.length > 1) {
+        log.info({ roomKey, workerIndex: index, policy: this._placementPolicy }, 'room placed on worker');
+      }
+    }
+    placement.refs++;
+    return { ...this.getWorker(placement.index), placement };
+  }
+
+  /**
+   * Drop one reference taken by acquireRoom(). When the last reference
+   * goes the room forgets its worker, so a later session on the same key
+   * is placed afresh. Ignores a stale record (the worker died and the
+   * room was re-placed since).
+   */
+  releaseRoom(roomKey, placement) {
+    if (!roomKey || !placement) return;
+    const current = this._roomPlacements.get(roomKey);
+    if (current !== placement) return;
+    current.refs = Math.max(0, current.refs - 1);
+    if (current.refs === 0) this._roomPlacements.delete(roomKey);
+  }
+
+  /**
+   * The router a room's media lives on, WITHOUT placing it. Returns the
+   * placed worker's router, else worker 0's (live) router. Used by the
+   * managers that attach to existing producers (recording, HLS, taps,
+   * thumbnails): a producer is always on its room's router.
+   */
+  routerForRoom(roomKey) {
+    if (this.workers.length === 0) return null;
+    const placement = roomKey ? this._roomPlacements.get(roomKey) : null;
+    if (placement && this._isLive(placement.index)) return this.routers[placement.index];
+    return this.routers[0];
+  }
+
+  /** Worker index a room is placed on, or null when unplaced. */
+  getRoomWorkerIndex(roomKey) {
+    const p = roomKey ? this._roomPlacements.get(roomKey) : null;
+    return p ? p.index : null;
+  }
+
+  _dropPlacementsForWorker(index) {
+    const dropped = [];
+    for (const [key, p] of this._roomPlacements) {
+      if (p.index === index) {
+        this._roomPlacements.delete(key);
+        dropped.push(key);
+      }
+    }
+    return dropped;
   }
 
   /**
@@ -424,22 +581,32 @@ class WorkerPool extends EventEmitter {
    * the counter is — a WHIP transport carries producers; a WHEP
    * transport carries consumers).
    */
-  incTransport(index, kind) {
+  incTransport(index, kind, routerId) {
     if (index < 0 || index >= this.workers.length) return;
+    if (routerId && this.routers[index] && this.routers[index].id !== routerId) return;
     if (kind === 'producer') this._producerCounts[index] = (this._producerCounts[index] || 0) + 1;
     else if (kind === 'consumer') this._consumerCounts[index] = (this._consumerCounts[index] || 0) + 1;
   }
 
-  decTransport(index, kind) {
+  decTransport(index, kind, routerId) {
     if (index < 0 || index >= this.workers.length) return;
+    // A close that belongs to a dead worker's router must not decrement
+    // the replacement worker's fresh (zeroed) counters.
+    if (routerId && this.routers[index] && this.routers[index].id !== routerId) return;
     if (kind === 'producer') this._producerCounts[index] = Math.max(0, (this._producerCounts[index] || 0) - 1);
     else if (kind === 'consumer') this._consumerCounts[index] = Math.max(0, (this._consumerCounts[index] || 0) - 1);
   }
 
   /** Read the current load snapshot — used by /api/health + observability. */
   getLoadSnapshot() {
-    return this.workers.map((_, i) => ({
+    const rooms = this._roomsPerWorker();
+    return this.workers.map((w, i) => ({
       index: i,
+      pid: w ? w.pid : null,
+      live: this._isLive(i),
+      rooms: rooms[i] || 0,
+      // Transport counts by role: a WHIP transport is a 'producer'
+      // transport, a WHEP transport a 'consumer' transport.
       producers: this._producerCounts[i] || 0,
       consumers: this._consumerCounts[i] || 0,
       weightedLoad: 5 * (this._producerCounts[i] || 0) + (this._consumerCounts[i] || 0),
@@ -510,7 +677,46 @@ class WorkerPool extends EventEmitter {
     this.workers = [];
     this.routers = [];
     this.webRtcServers = [];
+    this._roomPlacements.clear();
   }
+}
+
+/**
+ * Decide the room placement policy from MEDIASOUP_ROOM_PLACEMENT.
+ *   unset / 'auto' → 'spread' on a single-node pod, 'primary' when the pod
+ *                    is clustered (seed nodes configured)
+ *   'spread'       → 'spread', except on a clustered pod (refused, with a
+ *                    warning: mesh pipes live on worker 0's router)
+ *   'primary'      → every room on worker 0 (the pre-2026-10 behaviour)
+ * With MEDIASOUP_WORKERS=1 the policy makes no difference.
+ *
+ * @returns {{policy: 'spread'|'primary', reason: string, warning?: string}}
+ */
+WorkerPool.resolvePlacementPolicy = function resolvePlacementPolicy(value, { clustered = false } = {}) {
+  const v = String(value == null ? '' : value).trim().toLowerCase();
+  if (v === 'primary') return { policy: 'primary', reason: 'MEDIASOUP_ROOM_PLACEMENT=primary' };
+  let warning;
+  if (v !== '' && v !== 'auto' && v !== 'spread') {
+    warning = `MEDIASOUP_ROOM_PLACEMENT=${value} is not one of auto|spread|primary — using auto`;
+  }
+  if (clustered) {
+    if (v === 'spread') {
+      warning = 'MEDIASOUP_ROOM_PLACEMENT=spread refused on a clustered pod: cross-pod mesh pipes are bound to worker 0\'s router — using primary';
+    }
+    return { policy: 'primary', reason: 'clustered (seed nodes set)', ...(warning ? { warning } : {}) };
+  }
+  return {
+    policy: 'spread',
+    reason: v === 'spread' ? 'MEDIASOUP_ROOM_PLACEMENT=spread' : 'auto (single-node pod)',
+    ...(warning ? { warning } : {}),
+  };
+};
+
+function _lexLess(a, b) {
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return a[i] < b[i];
+  }
+  return false;
 }
 
 module.exports = WorkerPool;

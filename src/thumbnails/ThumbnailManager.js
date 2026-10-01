@@ -86,8 +86,10 @@ function arnSafe(arn) {
 }
 
 class ThumbnailManager {
-  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, outputDir = '/tmp/thumbnails' }) {
+  constructor({ router, routerFor, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, outputDir = '/tmp/thumbnails' }) {
     this.router = router;
+    // Optional per-channel router resolver (app.js: transportManager.routerForRoom).
+    this._routerResolver = routerFor || null;
     this.transportManager = transportManager;
     this.channelStore = channelStore;
     this.roomManager = roomManager;
@@ -99,6 +101,23 @@ class ThumbnailManager {
     this.pending = new Map();
     this._tickTimer = null;
     try { fs.mkdirSync(this.outputDir, { recursive: true }); } catch (_) {}
+  }
+
+  /**
+   * The router a channel's media lives on. With rooms spread across
+   * mediasoup workers (WorkerPool room placement) a producer exists only
+   * on its room's router, so a plain/direct transport that consumes it
+   * must be created there. Falls back to the static router when no
+   * resolver is wired (tests, single-router setups).
+   */
+  _routerFor(arn) {
+    if (typeof this._routerResolver === 'function') {
+      try {
+        const r = this._routerResolver(arn);
+        if (r) return r;
+      } catch (_) { /* fall through to the static router */ }
+    }
+    return this.router;
   }
 
   thumbnailPath(arn) {
@@ -135,7 +154,7 @@ class ThumbnailManager {
       let transport = null;
       let consumer = null;
       try {
-        transport = await this.router.createPlainTransport({
+        transport = await this._routerFor(arn).createPlainTransport({
           listenInfo: { protocol: 'udp', ip: '127.0.0.1', announcedAddress: '127.0.0.1' },
           rtcpMux: true,
           comedia: false
@@ -144,7 +163,7 @@ class ThumbnailManager {
         await transport.connect({ ip: '127.0.0.1', port: videoPort });
         consumer = await transport.consume({
           producerId,
-          rtpCapabilities: this.router.rtpCapabilities,
+          rtpCapabilities: this._routerFor(arn).rtpCapabilities,
           paused: false
         });
         this.transportManager.transports.set(transport.id, {

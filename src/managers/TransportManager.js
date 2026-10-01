@@ -7,6 +7,7 @@ const log = require('../log').child({ subsystem: 'transport' });
 const EventEmitter = require('events');
 const metrics = require('../observability/metrics');
 const ProducerReaper = require('./ProducerReaper');
+const { parseCapEnv } = require('../config/caps');
 
 // Grace window after ICE goes 'disconnected' before we force-close the transport.
 // Mediasoup's 'disconnected' is recoverable (consecutive STUN check failures); a
@@ -30,12 +31,16 @@ const ICE_DISCONNECT_GRACE_MS = parseInt(process.env.ICE_DISCONNECT_GRACE_MS, 10
 // that previously masqueraded as a dead publisher.
 const ICE_CONSENT_TIMEOUT_S = parseInt(process.env.ICE_CONSENT_TIMEOUT_S, 10) || 25;
 
-// Per-pod admission control. Read once at module load; tests that need to
-// bump the ceiling do so by setting MAX_TRANSPORTS_PER_POD before requiring
-// this module. We warn at 80% capacity and refuse new transports at 100%.
+// Per-pod admission control. Read on every admission so tests can bump the
+// ceiling by setting MAX_TRANSPORTS_PER_POD. We warn at 80% capacity and
+// refuse new transports at 100%. Unset → 1000; an explicit 0 / `unlimited`
+// means no cap (it used to fall back to 1000 — see src/config/caps.js).
+// The cap is host-level: it counts every entry in `transports` (WebRTC
+// plus the plain/direct recording + RTMP entries other managers register)
+// across ALL mediasoup workers, so spreading rooms over workers does not
+// raise or split it.
 function _maxTransportsPerPod() {
-  const raw = parseInt(process.env.MAX_TRANSPORTS_PER_POD, 10);
-  return Number.isFinite(raw) && raw > 0 ? raw : 1000;
+  return parseCapEnv('MAX_TRANSPORTS_PER_POD', 1000);
 }
 
 /**
@@ -307,6 +312,48 @@ class TransportManager extends EventEmitter {
     // lookups into O(per-arn-transports). Dual-written at every
     // transports.set/delete site below.
     this._transportsByArn = new Map();
+    // Optional WorkerPool (app.js wires it). When set, a transport created
+    // with a roomId lands on that room's worker (WorkerPool.acquireRoom),
+    // and holds a placement reference until it closes. Without a pool
+    // (unit tests, legacy callers) every transport uses this.router.
+    this.workerPool = null;
+  }
+
+  setWorkerPool(workerPool) {
+    this.workerPool = workerPool || null;
+  }
+
+  /**
+   * Resolve where a new WebRTC transport goes. Returns
+   * { router, webRtcServer, workerIndex, placement }. A roomless transport
+   * (legacy socket.io / /api/transports paths) keeps today's behaviour:
+   * this.router + the configured WebRtcServer.
+   */
+  _placeTransport(roomId) {
+    if (this.workerPool && roomId && typeof this.workerPool.acquireRoom === 'function') {
+      const t = this.workerPool.acquireRoom(roomId);
+      return {
+        router: t.router,
+        webRtcServer: t.webRtcServer || this.config.webRtcServer || null,
+        workerIndex: t.index,
+        placement: t.placement,
+      };
+    }
+    return { router: this.router, webRtcServer: this.config.webRtcServer || null, workerIndex: 0, placement: null };
+  }
+
+  _releasePlacement(roomId, placed) {
+    if (!placed || !placed.placement || !this.workerPool) return;
+    try { this.workerPool.releaseRoom(roomId, placed.placement); } catch (_) { /* never block close */ }
+  }
+
+  /** The router a room's transports live on (no placement side effects). */
+  routerForRoom(roomId) {
+    if (this.workerPool && typeof this.workerPool.routerForRoom === 'function') {
+      const r = this.workerPool.routerForRoom(roomId);
+      if (r) return r;
+    }
+    return this.router;
   }
 
   // ── Wave 6 Stream A6 secondary index helpers ──────────────────────────
@@ -374,10 +421,25 @@ class TransportManager extends EventEmitter {
       log.warn({ current, max }, 'admission control — pod >= 80% capacity');
     }
   }
+  _countTransport(placed, kind) {
+    if (!this.workerPool || !placed || typeof this.workerPool.incTransport !== 'function') return;
+    try { this.workerPool.incTransport(placed.workerIndex, kind, placed.router && placed.router.id); } catch (_) {}
+  }
+
+  _onTransportGone(roomId, placed, kind) {
+    if (!placed) return;
+    if (this.workerPool && typeof this.workerPool.decTransport === 'function') {
+      try { this.workerPool.decTransport(placed.workerIndex, kind, placed.router && placed.router.id); } catch (_) {}
+    }
+    this._releasePlacement(roomId, placed);
+  }
+
   /**
    * Create WebRTC Producer Transport
    */
   async createProducerTransport(options = {}) {
+    let placed = null;
+    let registered = false;
     try {
       // Admission gate: refuse if pod is at MAX_TRANSPORTS_PER_POD. Throws
       // POD_AT_CAPACITY which WHIP translates into 503 + Retry-After. Runs
@@ -399,10 +461,14 @@ class TransportManager extends EventEmitter {
       // Prefer a shared WebRtcServer (pinned ports) so all transports can be
       // reached through a single kubectl port-forward. Falls back to per-transport
       // listenIps if no server was provided (legacy path, non-k8s deploys).
-      if (this.config.webRtcServer) transportOptions.webRtcServer = this.config.webRtcServer;
-      else                           transportOptions.listenIps   = this.config.listenIps;
+      // Room-affine placement: the room's worker supplies both the router
+      // and its WebRtcServer (a WebRtcServer only serves transports of
+      // routers on its own worker).
+      placed = this._placeTransport(options.roomId);
+      if (placed.webRtcServer) transportOptions.webRtcServer = placed.webRtcServer;
+      else                     transportOptions.listenIps   = this.config.listenIps;
       if (this.iceServers) transportOptions.iceServers = this.iceServers;
-      const transport = await this.router.createWebRtcTransport(transportOptions);
+      const transport = await placed.router.createWebRtcTransport(transportOptions);
 
       // Set max incoming bitrate
       if (this.config.maxIncomingBitrate) {
@@ -422,8 +488,14 @@ class TransportManager extends EventEmitter {
         // H18: store the router id at create time so closeTransportsForWorker()
         // can filter transports belonging to a crashed worker's router without
         // requiring callers to pass a workerIndex through the call chain.
-        routerId: this.router && this.router.id,
+        routerId: placed.router && placed.router.id,
+        // The router itself + its worker slot: canConsume() asks the
+        // transport's own router, and the pool's per-worker counters are
+        // keyed by slot.
+        router: placed.router,
+        workerIndex: placed.workerIndex,
       });
+      registered = true;
       this._indexTransportByArn(options.roomId, transport.id);
       // W6 — auto-evict the entry on transport close. _attachAutoCleanup
       // closes the transport on ICE/DTLS failure but does NOT remove the
@@ -432,6 +504,7 @@ class TransportManager extends EventEmitter {
       transport.observer.once('close', () => {
         this.transports.delete(transport.id);
         this._unindexTransportByArn(options.roomId, transport.id);
+        this._onTransportGone(options.roomId, placed, 'producer');
         // Belt-and-braces sweep of the reverse indexes — producer/consumer
         // observers normally fire on transport close and self-clean, but
         // if mediasoup races them the next getProducer() would resolve to
@@ -446,6 +519,7 @@ class TransportManager extends EventEmitter {
         try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
       });
       try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
+      this._countTransport(placed, 'producer');
       _attachWebRtcMetrics(transport, { arn: options.roomId, type: 'producer' });
       _attachAutoCleanup(transport);
 
@@ -466,6 +540,9 @@ class TransportManager extends EventEmitter {
         transport
       };
     } catch (error) {
+      // A failure before the transport was registered never reaches the
+      // close observer, so give the placement reference back here.
+      if (!registered) this._releasePlacement(options.roomId, placed);
       log.error({ err: error }, 'failed to create producer transport');
       throw error;
     }
@@ -475,6 +552,8 @@ class TransportManager extends EventEmitter {
    * Create WebRTC Consumer Transport
    */
   async createConsumerTransport(options = {}) {
+    let placed = null;
+    let registered = false;
     try {
       // Admission gate: see createProducerTransport. WHEP translates the
       // thrown POD_AT_CAPACITY into 503 + Retry-After at the entry handler.
@@ -493,10 +572,14 @@ class TransportManager extends EventEmitter {
       // Prefer a shared WebRtcServer (pinned ports) so all transports can be
       // reached through a single kubectl port-forward. Falls back to per-transport
       // listenIps if no server was provided (legacy path, non-k8s deploys).
-      if (this.config.webRtcServer) transportOptions.webRtcServer = this.config.webRtcServer;
-      else                           transportOptions.listenIps   = this.config.listenIps;
+      // Room-affine placement: the room's worker supplies both the router
+      // and its WebRtcServer (a WebRtcServer only serves transports of
+      // routers on its own worker).
+      placed = this._placeTransport(options.roomId);
+      if (placed.webRtcServer) transportOptions.webRtcServer = placed.webRtcServer;
+      else                     transportOptions.listenIps   = this.config.listenIps;
       if (this.iceServers) transportOptions.iceServers = this.iceServers;
-      const transport = await this.router.createWebRtcTransport(transportOptions);
+      const transport = await placed.router.createWebRtcTransport(transportOptions);
 
       // Set max incoming bitrate (defensive — consumer transports don't
       // receive media, but mediasoup applies this to RTCP-FB feedback
@@ -546,14 +629,21 @@ class TransportManager extends EventEmitter {
         participantId: options.participantId,
         // H18: same router-id annotation as producer transports — lets
         // closeTransportsForWorker() filter without call-site changes.
-        routerId: this.router && this.router.id,
+        routerId: placed.router && placed.router.id,
+        // The router itself + its worker slot: canConsume() asks the
+        // transport's own router, and the pool's per-worker counters are
+        // keyed by slot.
+        router: placed.router,
+        workerIndex: placed.workerIndex,
       });
+      registered = true;
       this._indexTransportByArn(options.roomId, transport.id);
       // W6 — see createProducerTransport: auto-evict the Map entry on close
       // plus belt-and-braces reverse-index sweep.
       transport.observer.once('close', () => {
         this.transports.delete(transport.id);
         this._unindexTransportByArn(options.roomId, transport.id);
+        this._onTransportGone(options.roomId, placed, 'consumer');
         for (const [pid, tid] of this._producerIndex) {
           if (tid === transport.id) this._producerIndex.delete(pid);
         }
@@ -563,6 +653,7 @@ class TransportManager extends EventEmitter {
         try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
       });
       try { metrics.setPodTransportCount(this.transports.size); } catch (_) {}
+      this._countTransport(placed, 'consumer');
       _attachWebRtcMetrics(transport, { arn: options.roomId, type: 'consumer' });
       _attachAutoCleanup(transport);
 
@@ -583,6 +674,7 @@ class TransportManager extends EventEmitter {
         transport
       };
     } catch (error) {
+      if (!registered) this._releasePlacement(options.roomId, placed);
       log.error({ err: error }, 'failed to create consumer transport');
       throw error;
     }
@@ -1271,7 +1363,10 @@ class TransportManager extends EventEmitter {
     // Delegate directly to the router — it tracks all producers including
     // piped ones from MeshPipeManager that aren't in any transport.appData.
     try {
-      return this.router.canConsume({ producerId, rtpCapabilities });
+      // Ask the transport's own router: with rooms spread over workers a
+      // producer only exists on its room's router.
+      const router = transport.router || this.router;
+      return router.canConsume({ producerId, rtpCapabilities });
     } catch (error) {
       log.error({ err: error, transportId, producerId }, 'router canConsume check failed');
       return false;

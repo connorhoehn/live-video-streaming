@@ -272,6 +272,11 @@ const UNIT_TESTS = [
   'hls/hls-muxer-mux-loop.test.js',
   // Wave 9.4 / H18 — WorkerPool workerEvicted + TransportManager handle eviction
   'managers/worker-pool-eviction.test.js',
+  // 2026-10 — room-affine worker placement + honest cap env parsing
+  // (fake workers; the second file spawns 2 real mediasoup workers and
+  // skips itself if the worker binary is unavailable).
+  'managers/worker-placement.test.js',
+  'managers/worker-placement-mediasoup.test.js',
   // Wave 9.7 — distributed-core pin bump compat (arnHash hex, closedSet API, createGuardedHistogram, LeasedKVLock)
   'integration/dcore-bump-compat.test.js',
 ];
@@ -332,6 +337,11 @@ const NODE_TEST_FILES = [
   'hls/hls-muxer-mux-loop.test.js',
   // Wave 9.4 / H18 — WorkerPool workerEvicted + TransportManager handle eviction
   'managers/worker-pool-eviction.test.js',
+  // 2026-10 — room-affine worker placement + honest cap env parsing
+  // (fake workers; the second file spawns 2 real mediasoup workers and
+  // skips itself if the worker binary is unavailable).
+  'managers/worker-placement.test.js',
+  'managers/worker-placement-mediasoup.test.js',
   // Wave 9 Layer 1 — auth-gate GET /api/channels + GET /api/channels/:arn/ready
   'api/channels/auth-gate-browse.test.js',
   // Wave 9 Layer 1 — health/info/stats/producers auth gate (audit finding #5).

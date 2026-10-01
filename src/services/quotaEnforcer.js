@@ -5,10 +5,21 @@
 const crypto = require('crypto');
 const log = require('../log').child({ subsystem: 'quota-enforcer' });
 
+const { parseCapEnv } = require('../config/caps');
+
+// Internally 0 means "unlimited" (checkStreamLimit / tryIncrementViewers
+// short-circuit it). The env used to be read as `parseInt(v) || DEFAULT`,
+// so an explicit MAX_CONCURRENT_STREAMS=0 silently became 50. Now an
+// explicit 0 / `unlimited` means no cap; unset keeps the default.
+const _quotaEnv = (name, dflt) => {
+  const v = parseCapEnv(name, dflt);
+  return v === Infinity ? 0 : v;
+};
+
 const DEFAULT_QUOTAS = {
-  MAX_CONCURRENT_STREAMS: parseInt(process.env.MAX_CONCURRENT_STREAMS) || 50,
-  MAX_VIEWERS_PER_CHANNEL: parseInt(process.env.MAX_VIEWERS_PER_CHANNEL) || 10000,
-  MAX_INGEST_BITRATE: parseInt(process.env.MAX_INGEST_BITRATE) || 8500 // kbps
+  MAX_CONCURRENT_STREAMS: _quotaEnv('MAX_CONCURRENT_STREAMS', 50),
+  MAX_VIEWERS_PER_CHANNEL: _quotaEnv('MAX_VIEWERS_PER_CHANNEL', 10000),
+  MAX_INGEST_BITRATE: _quotaEnv('MAX_INGEST_BITRATE', 8500) // kbps
 };
 
 // TTL backstop applied on every increment. 6h is well above any legitimate

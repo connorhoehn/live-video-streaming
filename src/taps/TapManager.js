@@ -307,7 +307,7 @@ function defaultWhipDelete(locationUrl, bearer) {
 
 class TapManager {
   constructor({
-    router, transportManager, channelStore, roomManager, meshPipeManager, redisMesh,
+    router, routerFor, transportManager, channelStore, roomManager, meshPipeManager, redisMesh,
     defaultPcmSampleRate = 16000,
     // Injectable WHIP transport for tests. `whipPost(url, sdp, bearer)` returns
     // `{ answerSdp, locationUrl }`; `whipDelete(url, bearer)` returns boolean.
@@ -315,6 +315,8 @@ class TapManager {
     whipDelete = defaultWhipDelete,
   }) {
     this.router = router;
+    // Optional per-channel router resolver (app.js: transportManager.routerForRoom).
+    this._routerResolver = routerFor || null;
     this.transportManager = transportManager;
     this.channelStore = channelStore;
     this.roomManager = roomManager;
@@ -326,6 +328,23 @@ class TapManager {
     // tapId -> { tapId, arn, kinds, destination, transcode, createdAt,
     //            transports, consumers, ffmpegProc?, sdpPath?, whipLocation? }
     this.taps = new Map();
+  }
+
+  /**
+   * The router a channel's media lives on. With rooms spread across
+   * mediasoup workers (WorkerPool room placement) a producer exists only
+   * on its room's router, so a plain/direct transport that consumes it
+   * must be created there. Falls back to the static router when no
+   * resolver is wired (tests, single-router setups).
+   */
+  _routerFor(arn) {
+    if (typeof this._routerResolver === 'function') {
+      try {
+        const r = this._routerResolver(arn);
+        if (r) return r;
+      } catch (_) { /* fall through to the static router */ }
+    }
+    return this.router;
   }
 
   _newTapId() {
@@ -374,7 +393,7 @@ class TapManager {
       for (const kind of kinds) {
         const producerId = producers[kind];
         if (!producerId) continue;
-        const t = await this.router.createPlainTransport({
+        const t = await this._routerFor(arn).createPlainTransport({
           listenInfo: { protocol: 'udp', ip: '0.0.0.0', announcedAddress: ANNOUNCED_IP },
           rtcpMux: true,
           comedia: false
@@ -382,7 +401,7 @@ class TapManager {
         await t.connect({ ip: host, port });
         const c = await t.consume({
           producerId,
-          rtpCapabilities: this.router.rtpCapabilities,
+          rtpCapabilities: this._routerFor(arn).rtpCapabilities,
           paused: false
         });
         this.transportManager.transports.set(t.id, {
@@ -433,7 +452,7 @@ class TapManager {
     let ffmpegProc = null;
     let sdpPath = null;
     try {
-      const t = await this.router.createPlainTransport({
+      const t = await this._routerFor(arn).createPlainTransport({
         listenInfo: { protocol: 'udp', ip: '127.0.0.1', announcedAddress: '127.0.0.1' },
         rtcpMux: true,
         comedia: false
@@ -442,7 +461,7 @@ class TapManager {
       await t.connect({ ip: '127.0.0.1', port });
       const c = await t.consume({
         producerId: producers.audio,
-        rtpCapabilities: this.router.rtpCapabilities,
+        rtpCapabilities: this._routerFor(arn).rtpCapabilities,
         paused: false
       });
       this.transportManager.transports.set(t.id, {
@@ -596,7 +615,7 @@ class TapManager {
     let ffmpegProc = null;
     let sdpPath = null;
     try {
-      const t = await this.router.createPlainTransport({
+      const t = await this._routerFor(arn).createPlainTransport({
         listenInfo: { protocol: 'udp', ip: '127.0.0.1', announcedAddress: '127.0.0.1' },
         rtcpMux: true,
         comedia: false
@@ -605,7 +624,7 @@ class TapManager {
       await t.connect({ ip: '127.0.0.1', port });
       const c = await t.consume({
         producerId,
-        rtpCapabilities: this.router.rtpCapabilities,
+        rtpCapabilities: this._routerFor(arn).rtpCapabilities,
         paused: false
       });
       this.transportManager.transports.set(t.id, {
@@ -769,14 +788,14 @@ class TapManager {
       for (const kind of kinds) {
         const producerId = producers[kind];
         if (!producerId) continue;
-        const t = await this.router.createPlainTransport({
+        const t = await this._routerFor(arn).createPlainTransport({
           listenInfo: { protocol: 'udp', ip: '0.0.0.0', announcedAddress: ANNOUNCED_IP },
           rtcpMux: true,
           comedia: false,
         });
         const c = await t.consume({
           producerId,
-          rtpCapabilities: this.router.rtpCapabilities,
+          rtpCapabilities: this._routerFor(arn).rtpCapabilities,
           paused: true,
         });
         this.transportManager.transports.set(t.id, {

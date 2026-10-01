@@ -103,13 +103,22 @@ override.
 
 ### Capacity & limits
 
+Cap variables share one parsing rule (`src/config/caps.js`): **unset or
+empty keeps the default; `0` (or `unlimited` / `none` / `off`) means no
+cap; a positive integer is the cap.** Before 2026-10 an explicit `0` was
+read as `parseInt(v) || default` and silently became the default (so
+`MAX_CONCURRENT_STREAMS=0` meant 50).
+
 | Variable | Default | Required | Notes |
 |---|---|---|---|
-| `MAX_TRANSPORTS_PER_POD` | unbounded | recommended | Pod-level WHIP/WHEP transport ceiling. Triggers 503 + `Retry-After` when reached. |
-| `MAX_CONCURRENT_STREAMS` | unbounded | — | Per-account WHIP publisher cap |
-| `MAX_VIEWERS_PER_CHANNEL` | unbounded | — | Per-channel WHEP/HLS viewer cap |
-| `MAX_INGEST_BITRATE` | unbounded | — | bps; reject ingest above this |
-| `ADMISSION_GATE_CAPACITY` | `100` | — | In-flight WHIP/WHEP signaling negotiations; 503 + `Retry-After: 1` when saturated |
+| `MAX_TRANSPORTS_PER_POD` | `1000` | recommended | Host-level transport ceiling, summed over all mediasoup workers. Triggers 503 + `Retry-After` when reached. |
+| `MAX_CONCURRENT_STREAMS` | `50` | — | Per-account WHIP publisher cap (enforced only when Redis is connected) |
+| `MAX_VIEWERS_PER_CHANNEL` | `10000` | — | Per-channel WHEP/HLS viewer cap |
+| `MAX_INGEST_BITRATE` | `8500` | — | kbps; stored on the quota defaults, not enforced today |
+| `ADMISSION_GATE_CAPACITY` | `100` | — | In-flight WHIP/WHEP signaling negotiations; over capacity is refused at once (503 + `Retry-After` 1–3 s, or a 307 pickoff), never queued |
+| `MEDIASOUP_WORKERS` | CPU count | — | mediasoup workers per pod. Worker N binds UDP `MEDIASOUP_RTC_PORT+N` and TCP `MEDIASOUP_RTC_TCP_PORT+N`; open both ranges. |
+| `MEDIASOUP_ROOM_PLACEMENT` | `auto` | — | `auto`: `spread` on a single-node pod (no seed nodes), `primary` when clustered. `spread`: each new room (channel) goes to the least-loaded worker (fewest rooms, then fewest weighted transports) and all its transports stay there. `primary`: every room on worker 0 (pre-2026-10 behaviour). `spread` is refused on a clustered pod because the cross-pod mesh pipes are bound to worker 0's router. |
+| `MEDIASOUP_WORKER_MAX_PRODUCERS` / `MEDIASOUP_WORKER_MAX_CONSUMERS` | `200` / `800` | — | Soft per-worker transport caps: placement prefers a worker under them but never refuses a room for them. |
 | `DRAIN_TIMEOUT_MS` | `30000` | — | Grace period after `SIGTERM` before exit; WHEP returns 503 + `Retry-After: 5` immediately |
 | `ICE_DISCONNECT_GRACE_MS` | `5000` | — | How long to keep transports alive after ICE goes `disconnected` |
 

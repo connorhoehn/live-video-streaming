@@ -318,9 +318,25 @@ class Application {
 
     this.dependencies.mediasoupConfig = mediasoupConfig;
 
+    // Room placement across workers (2026-10). Until now every transport
+    // landed on worker 0 — the pool spawned N workers but only the primary
+    // router was ever used, so the SFU ran on one core. 'spread' puts each
+    // new room (channel arn) on the least-loaded worker and keeps all its
+    // transports there. Clustered pods stay on 'primary': the cross-pod
+    // mesh pipes (MeshPipeManager) are bound to worker 0's router, and a
+    // producer on another worker's router cannot be consumed through them
+    // without pipeToRouter, which this change does not build.
+    const placement = WorkerPool.resolvePlacementPolicy(process.env.MEDIASOUP_ROOM_PLACEMENT, {
+      clustered: Array.isArray(this.config.seedNodes) && this.config.seedNodes.length > 0,
+    });
+    this.dependencies.workerPool.setPlacementPolicy(placement.policy);
+    if (placement.warning) log.warn({ requested: process.env.MEDIASOUP_ROOM_PLACEMENT }, placement.warning);
+
     log.info({
       nodeId: this.config.nodeId,
       numWorkers: this.dependencies.workerPool.workers.length,
+      roomPlacement: placement.policy,
+      roomPlacementReason: placement.reason,
     }, 'MediaSoup worker pool initialized');
 
     // Boot-time ICE config dump. Surfaces announcedAddress / port / UDP-vs-TCP
@@ -448,6 +464,36 @@ class Application {
     }
   }
 
+  _refreshPrimaryWorkerAliases() {
+    const primary = this.dependencies.workerPool.getWorker(0);
+    if (!primary || !primary.router) return;
+    this.dependencies.worker = primary.worker;
+    this.dependencies.router = primary.router;
+    this.dependencies.webRtcServer = primary.webRtcServer;
+    if (this.dependencies.mediasoupConfig) {
+      this.dependencies.mediasoupConfig.webRtcServer = primary.webRtcServer;
+    }
+    const tm = this.dependencies.transportManager;
+    if (tm) {
+      tm.router = primary.router;
+      if (tm.config) tm.config.webRtcServer = primary.webRtcServer;
+    }
+    // Managers that captured the primary router at construction (the mesh
+    // pipes, and the static fallback of the per-room resolvers).
+    for (const name of ['meshPipeManager', 'tapManager', 'recordingManager', 'thumbnailManager', 'hlsMuxer']) {
+      const m = this.dependencies[name];
+      if (m && Object.prototype.hasOwnProperty.call(m, 'router')) m.router = primary.router;
+    }
+    const rec = this.dependencies.recordingManager;
+    if (rec && typeof rec._watchRouterClose === 'function') rec._watchRouterClose(primary.router, { primary: true });
+    const rm = this.dependencies.routerManager;
+    if (rm && typeof rm.addRouter === 'function') {
+      Promise.resolve(rm.addRouter(primary.router, { isDefault: true, workerId: primary.worker && primary.worker.pid }))
+        .catch(() => {});
+    }
+    log.info({ routerId: primary.router.id, pid: primary.worker && primary.worker.pid }, 'primary worker aliases refreshed');
+  }
+
   initializeManagers() {
     this.dependencies.peerManager = new PeerManager();
     this.dependencies.streams = new Map();
@@ -567,6 +613,10 @@ class Application {
       this.dependencies.router,
       this.dependencies.mediasoupConfig
     );
+    // Room-affine worker placement: transports created for a room (channel
+    // arn) go to that room's worker via the pool. Roomless legacy
+    // transports keep using the primary router above.
+    this.dependencies.transportManager.setWorkerPool(this.dependencies.workerPool);
 
     // Wave 9.4 / H18 — wire per-worker transport eviction. When a mediasoup
     // worker crashes, WorkerPool._restartWorker emits 'workerEvicted' with the
@@ -578,6 +628,27 @@ class Application {
       if (!this.dependencies.transportManager) return;
       const evicted = this.dependencies.transportManager.closeTransportsForWorker(routerId);
       log.info({ workerIndex: index, routerId, evicted }, 'H18: workerEvicted — stale transports closed');
+    });
+
+    // A worker that died and was replaced comes back with a NEW router and
+    // WebRtcServer. Rooms on it were already dropped by the pool (their
+    // transports closed via workerEvicted above). For worker 0, the
+    // legacy aliases (`router`, `webRtcServer`, `worker`, the
+    // TransportManager default) must follow the replacement, or every
+    // roomless transport — and, under 'primary' placement, every
+    // transport — would keep hitting the closed router until the process
+    // restarted. Only app.restartWorker() refreshed them before, and
+    // nothing called it on a crash.
+    this.dependencies.workerPool.on('workerRestarted', ({ index, reason }) => {
+      if (reason === 'died') {
+        try { require('./observability/cluster-metrics').incWorkerRestart(); } catch (_) {}
+      }
+      if (index !== 0) return;
+      try {
+        this._refreshPrimaryWorkerAliases();
+      } catch (err) {
+        log.error({ err: err.message }, 'failed to refresh primary worker aliases after restart');
+      }
     });
 
     this.dependencies.routerManager = new RouterManager(
@@ -601,7 +672,11 @@ class Application {
     // burst of session setups can't saturate the event loop. Sessions
     // themselves are bounded separately by QuotaEnforcer; this only gates
     // the HTTP handshake phase.
-    const admissionCapacity = parseInt(process.env.ADMISSION_GATE_CAPACITY, 10) || 100;
+    // Unset → 100. An explicit 0 / `unlimited` means no cap (it used to
+    // fall back to 100 — src/config/caps.js). Over-capacity requests are
+    // refused at once (503 + Retry-After 1–3 s, or a 307 pickoff), never
+    // queued.
+    const admissionCapacity = require('./config/caps').parseCapEnv('ADMISSION_GATE_CAPACITY', 100);
     this.dependencies.admissionGate = new AdmissionGate({ maxConcurrent: admissionCapacity });
 
     // Webhook dispatcher — delivers stream lifecycle events
@@ -655,6 +730,7 @@ class Application {
     // re-establishes them whenever a producer of the right kind reappears.
     this.dependencies.tapManager = new TapManager({
       router: this.dependencies.router,
+      routerFor: (arn) => this.dependencies.transportManager.routerForRoom(arn),
       transportManager: this.dependencies.transportManager,
       channelStore: this.dependencies.channelStore,
       roomManager: this.dependencies.roomManager,
@@ -747,6 +823,7 @@ class Application {
 
       this.dependencies.recordingManager = new RecordingManager({
         router: this.dependencies.router,
+        routerFor: (arn) => this.dependencies.transportManager.routerForRoom(arn),
         transportManager: this.dependencies.transportManager,
         channelStore: this.dependencies.channelStore,
         roomManager: this.dependencies.roomManager,
@@ -920,6 +997,7 @@ class Application {
     // ThumbnailManager — periodic JPEG snapshots per channel for dashboard previews
     this.dependencies.thumbnailManager = new ThumbnailManager({
       router: this.dependencies.router,
+      routerFor: (arn) => this.dependencies.transportManager.routerForRoom(arn),
       transportManager: this.dependencies.transportManager,
       channelStore: this.dependencies.channelStore,
       roomManager: this.dependencies.roomManager,
@@ -932,6 +1010,7 @@ class Application {
     // HlsMuxer — per-channel LL-HLS pipeline (PlainTransport → FFmpeg → .m3u8)
     this.dependencies.hlsMuxer = new HlsMuxer({
       router: this.dependencies.router,
+      routerFor: (arn) => this.dependencies.transportManager.routerForRoom(arn),
       transportManager: this.dependencies.transportManager,
       channelStore: this.dependencies.channelStore,
       roomManager: this.dependencies.roomManager,
@@ -1535,8 +1614,10 @@ class Application {
     // process_cpu_user_seconds_total only measures the Node.js process —
     // useless as a load signal because the heavy work happens in the C++
     // workers.
-    let _prevWorkerCpuSec = null;
-    let _prevWorkerCpuTs = null;
+    // Per worker: pid -> { cpuSec, ts }. Keyed by pid so a restarted
+    // worker (fresh cumulative counters) starts a fresh baseline instead of
+    // producing a negative delta.
+    const _prevWorkerCpu = new Map();
     setInterval(() => {
       try {
         // Keep MetricsManager aware of current cluster size so it can suppress
@@ -1556,7 +1637,7 @@ class Application {
         if (this.dependencies.admissionGate) {
           const stats = this.dependencies.admissionGate.getStats();
           clusterMetrics.setAdmissionGateInflight(stats.inFlight);
-          if (stats.maxConcurrent > 0) {
+          if (stats.maxConcurrent > 0 && Number.isFinite(stats.maxConcurrent)) {
             clusterMetrics.setAdmissionGateUtilization(stats.inFlight / stats.maxConcurrent);
           }
         }
@@ -1577,26 +1658,50 @@ class Application {
         // derive both a monotonic counter and an instantaneous gauge.
         // Wrapped in async-then so the metrics loop never awaits — if a
         // worker handle has died mid-sample we just skip this tick.
-        if (this.dependencies.worker && typeof this.dependencies.worker.getResourceUsage === 'function') {
-          this.dependencies.worker.getResourceUsage().then((usage) => {
-            const userSec = (Number(usage.ru_utime) || 0) / 1000; // mediasoup returns ms
-            const sysSec = (Number(usage.ru_stime) || 0) / 1000;
-            const totalCpuSec = userSec + sysSec;
-            const nowMs = Date.now();
-            if (_prevWorkerCpuSec !== null && _prevWorkerCpuTs !== null) {
-              const deltaCpuSec = Math.max(0, totalCpuSec - _prevWorkerCpuSec);
-              const deltaWallSec = (nowMs - _prevWorkerCpuTs) / 1000;
-              clusterMetrics.incMediasoupWorkerCpuSeconds(deltaCpuSec);
-              if (deltaWallSec > 0) {
-                // Fraction-of-one-core: 1.0 = one full core; >1.0 means
-                // multiple cores saturated (multi-worker configs).
-                clusterMetrics.setMediasoupWorkerCpuPct(deltaCpuSec / deltaWallSec);
+        //
+        // Every worker in the pool is sampled (this used to read worker 0
+        // only, while the gauge's help text claimed a sum across workers).
+        // The sum feeds the existing pod-level gauge/counter; each worker
+        // also gets its own lvs_mediasoup_worker_cpu_ratio{worker}.
+        const pool = this.dependencies.workerPool;
+        const poolWorkers = pool && Array.isArray(pool.workers) ? pool.workers : [];
+        if (pool && typeof pool.getLoadSnapshot === 'function') {
+          try { clusterMetrics.setWorkerPlacement(pool.getLoadSnapshot()); } catch (_) {}
+        }
+        const samples = poolWorkers.map((w, index) => {
+          if (!w || w.closed || typeof w.getResourceUsage !== 'function') return Promise.resolve(null);
+          return w.getResourceUsage().then((usage) => {
+            const cpuSec = ((Number(usage.ru_utime) || 0) + (Number(usage.ru_stime) || 0)) / 1000; // ms → s
+            return { index, pid: w.pid, cpuSec };
+          }).catch(() => null); // worker may be restarting; skip it this tick
+        });
+        Promise.all(samples).then((results) => {
+          const nowMs = Date.now();
+          let deltaSum = 0;
+          let wallSec = 0;
+          for (const r of results) {
+            if (!r) continue;
+            const prev = _prevWorkerCpu.get(r.pid);
+            if (prev) {
+              const d = Math.max(0, r.cpuSec - prev.cpuSec);
+              const dw = (nowMs - prev.ts) / 1000;
+              deltaSum += d;
+              if (dw > 0) {
+                wallSec = Math.max(wallSec, dw);
+                try { clusterMetrics.setWorkerCpuRatio(r.index, d / dw); } catch (_) {}
               }
             }
-            _prevWorkerCpuSec = totalCpuSec;
-            _prevWorkerCpuTs = nowMs;
-          }).catch(() => { /* worker may be restarting; skip this sample */ });
-        }
+            _prevWorkerCpu.set(r.pid, { cpuSec: r.cpuSec, ts: nowMs });
+          }
+          const livePids = new Set(results.filter(Boolean).map((r) => r.pid));
+          for (const pid of _prevWorkerCpu.keys()) if (!livePids.has(pid)) _prevWorkerCpu.delete(pid);
+          if (wallSec > 0) {
+            clusterMetrics.incMediasoupWorkerCpuSeconds(deltaSum);
+            // Fraction-of-one-core summed over workers: 1.0 = one core
+            // pegged; > 1.0 = more than one core's worth.
+            clusterMetrics.setMediasoupWorkerCpuPct(deltaSum / wallSec);
+          }
+        }).catch(() => {});
 
         // Drive dcore_cluster_size + dcore_failure_node_status + owned-locally
         // from the dcore kernel (or redis fallback). Without this call, those

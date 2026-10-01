@@ -322,8 +322,10 @@ function _arnFromSafeDir(dir) {
 }
 
 class RecordingManager {
-  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, coordination, uploadRetry, recordingRepair, transcriptionEnqueuer, sessionRegistry, streamEventsHub, outputDir = '/tmp/recordings' }) {
+  constructor({ router, routerFor, transportManager, channelStore, roomManager, meshPipeManager, webhookDispatcher, coordination, uploadRetry, recordingRepair, transcriptionEnqueuer, sessionRegistry, streamEventsHub, outputDir = '/tmp/recordings' }) {
     this.router = router;
+    // Optional per-channel router resolver (app.js: transportManager.routerForRoom).
+    this._routerResolver = routerFor || null;
     this.transportManager = transportManager;
     this.channelStore = channelStore;
     this.roomManager = roomManager;
@@ -404,18 +406,60 @@ class RecordingManager {
     // routerClosed signal here so each active recording can finalize
     // cleanly (SIGTERM → flush → upload tail) rather than dying on
     // ffmpeg's max-delay timer.
-    if (this.router && this.router.observer && typeof this.router.observer.on === 'function') {
-      this.router.observer.once('close', () => {
-        log.warn({ activeRecordings: this.activeRecordings.size }, 'mediasoup router closed — finalizing active recordings');
-        for (const arn of Array.from(this.activeRecordings.keys())) {
-          // Fire-and-forget — stopRecording is async but we want them
-          // all kicked off in parallel. Each handles its own errors.
-          this.stopRecording(arn).catch((err) => {
-            log.error({ arn, err: err && err.message }, 'stopRecording during routerClosed cascade failed');
-          });
-        }
-      });
+    //
+    // With rooms spread over several mediasoup workers, each recording is
+    // stamped with the id of the router its consumers live on and only
+    // that router's close finalizes it. A session with no stamp (legacy /
+    // test fixtures) belongs to the primary router, as before.
+    this._watchedRouters = new WeakSet();
+    this._watchRouterClose(this.router, { primary: true });
+  }
+
+  _watchRouterClose(router, { primary = false } = {}) {
+    if (!router || !router.observer || typeof router.observer.on !== 'function') return;
+    if (this._watchedRouters.has(router)) return;
+    this._watchedRouters.add(router);
+    const routerId = router.id;
+    router.observer.once('close', () => {
+      const arns = [];
+      for (const [arn, s] of this.activeRecordings) {
+        const owner = s && s.routerId;
+        if (owner ? owner === routerId : primary) arns.push(arn);
+      }
+      log.warn({ routerId, activeRecordings: this.activeRecordings.size, finalizing: arns.length }, 'mediasoup router closed — finalizing its active recordings');
+      for (const arn of arns) {
+        // Fire-and-forget — stopRecording is async but we want them
+        // all kicked off in parallel. Each handles its own errors.
+        this.stopRecording(arn).catch((err) => {
+          log.error({ arn, err: err && err.message }, 'stopRecording during routerClosed cascade failed');
+        });
+      }
+    });
+  }
+
+  /** Stamp a session with the router its consumers live on. */
+  _bindSessionRouter(arn, session) {
+    const router = this._routerFor(arn);
+    if (!router || !session) return;
+    session.routerId = router.id;
+    this._watchRouterClose(router, { primary: router === this.router });
+  }
+
+  /**
+   * The router a channel's media lives on. With rooms spread across
+   * mediasoup workers (WorkerPool room placement) a producer exists only
+   * on its room's router, so a plain/direct transport that consumes it
+   * must be created there. Falls back to the static router when no
+   * resolver is wired (tests, single-router setups).
+   */
+  _routerFor(arn) {
+    if (typeof this._routerResolver === 'function') {
+      try {
+        const r = this._routerResolver(arn);
+        if (r) return r;
+      } catch (_) { /* fall through to the static router */ }
     }
+    return this.router;
   }
 
   // compose-grid: try to grab a semaphore slot. Returns true on success.
@@ -755,7 +799,7 @@ class RecordingManager {
         // initial keyframe) is sent to a dead port and dropped, leaving
         // ffmpeg with only un-decodable P-frames → 0-byte MP4.
         if (producers.video) {
-          const t = await this.router.createPlainTransport({
+          const t = await this._routerFor(arn).createPlainTransport({
             listenInfo: { protocol: 'udp', ip: '127.0.0.1', announcedAddress: '127.0.0.1' },
             rtcpMux: true,
             comedia: false
@@ -766,7 +810,7 @@ class RecordingManager {
           await t.connect({ ip: '127.0.0.1', port: videoPort });
           const c = await t.consume({
             producerId: producers.video,
-            rtpCapabilities: this.router.rtpCapabilities,
+            rtpCapabilities: this._routerFor(arn).rtpCapabilities,
             paused: true  // K15: don't start RTP until ffmpeg is listening
           });
           this.transportManager.transports.set(t.id, {
@@ -777,7 +821,7 @@ class RecordingManager {
           videoConsumer = c;
         }
         if (producers.audio) {
-          const t = await this.router.createPlainTransport({
+          const t = await this._routerFor(arn).createPlainTransport({
             listenInfo: { protocol: 'udp', ip: '127.0.0.1', announcedAddress: '127.0.0.1' },
             rtcpMux: true,
             comedia: false
@@ -788,7 +832,7 @@ class RecordingManager {
           await t.connect({ ip: '127.0.0.1', port: audioPort });
           const c = await t.consume({
             producerId: producers.audio,
-            rtpCapabilities: this.router.rtpCapabilities,
+            rtpCapabilities: this._routerFor(arn).rtpCapabilities,
             paused: true  // K15: see video consumer
           });
           this.transportManager.transports.set(t.id, {
@@ -978,6 +1022,7 @@ class RecordingManager {
           }
         });
 
+        this._bindSessionRouter(arn, session);
         this.activeRecordings.set(arn, session);
         // Wave 8 Stream 8.7 — crash recovery: register the lease AFTER the
         // session is committed to activeRecordings so there is no window where
@@ -2181,13 +2226,13 @@ class RecordingManager {
         // consumer.on('rtp') as a Buffer. Eliminates the
         // mediasoup-worker→ffmpeg loopback that was the source of the
         // silent-empty-recording class of bug.
-        const t = await this.router.createDirectTransport();
+        const t = await this._routerFor(arn).createDirectTransport();
         const reservation = await reserveFreeUdpPort();
         videoPort = reservation.port;
         portReservations.push(reservation);
         const c = await t.consume({
           producerId: leg.videoProducerId,
-          rtpCapabilities: this.router.rtpCapabilities,
+          rtpCapabilities: this._routerFor(arn).rtpCapabilities,
           paused: true,
         });
         this.transportManager.transports.set(t.id, {
@@ -2205,13 +2250,13 @@ class RecordingManager {
         bridges.push(videoBridge);
       }
       if (leg.audioProducerId) {
-        const t = await this.router.createDirectTransport();
+        const t = await this._routerFor(arn).createDirectTransport();
         const reservation = await reserveFreeUdpPort();
         audioPort = reservation.port;
         portReservations.push(reservation);
         const c = await t.consume({
           producerId: leg.audioProducerId,
-          rtpCapabilities: this.router.rtpCapabilities,
+          rtpCapabilities: this._routerFor(arn).rtpCapabilities,
           paused: true,
         });
         this.transportManager.transports.set(t.id, {
@@ -2534,6 +2579,7 @@ class RecordingManager {
       ffmpegProc: null,
       _stopping: false,
     };
+    this._bindSessionRouter(arn, session);
     this.activeRecordings.set(arn, session);
 
     // Wire each leg's exit handler so a leg dying mid-recording doesn't

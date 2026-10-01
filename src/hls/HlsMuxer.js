@@ -243,9 +243,11 @@ function buildSdp({ videoConsumer, videoPort, audioConsumer, audioPort }) {
 }
 
 class HlsMuxer {
-  constructor({ router, transportManager, channelStore, roomManager, meshPipeManager, timedMetadataQueue = null, outputDir = '/tmp/hls' }) {
+  constructor({ router, routerFor, transportManager, channelStore, roomManager, meshPipeManager, timedMetadataQueue = null, outputDir = '/tmp/hls' }) {
     this.timedMetadataQueue = timedMetadataQueue;
     this.router = router;
+    // Optional per-channel router resolver (app.js: transportManager.routerForRoom).
+    this._routerResolver = routerFor || null;
     this.transportManager = transportManager;
     this.channelStore = channelStore;
     this.roomManager = roomManager;
@@ -265,6 +267,23 @@ class HlsMuxer {
     // storms where each 503 on playlist.m3u8 immediately triggers a new start.
     this._failedAt = new Map();
     try { fs.mkdirSync(this.outputDir, { recursive: true }); } catch (_) {}
+  }
+
+  /**
+   * The router a channel's media lives on. With rooms spread across
+   * mediasoup workers (WorkerPool room placement) a producer exists only
+   * on its room's router, so a plain/direct transport that consumes it
+   * must be created there. Falls back to the static router when no
+   * resolver is wired (tests, single-router setups).
+   */
+  _routerFor(arn) {
+    if (typeof this._routerResolver === 'function') {
+      try {
+        const r = this._routerResolver(arn);
+        if (r) return r;
+      } catch (_) { /* fall through to the static router */ }
+    }
+    return this.router;
   }
 
   isAbrEnabled() { return this.abrEnabled; }
@@ -333,7 +352,7 @@ class HlsMuxer {
 
       try {
         if (producers.video) {
-          const t = await this.router.createPlainTransport({
+          const t = await this._routerFor(arn).createPlainTransport({
             listenInfo: { protocol: 'udp', ip: '127.0.0.1', announcedAddress: '127.0.0.1' },
             rtcpMux: true,
             comedia: false
@@ -350,7 +369,7 @@ class HlsMuxer {
           // un-renderable. Consumer is resumed below after ffmpeg spawn.
           const c = await t.consume({
             producerId: producers.video,
-            rtpCapabilities: this.router.rtpCapabilities,
+            rtpCapabilities: this._routerFor(arn).rtpCapabilities,
             paused: true
           });
           log.info({ arn, consumerId: c.id, producerId: producers.video, kind: 'video', transportId: t.id }, 'HLS consumer created');
@@ -362,7 +381,7 @@ class HlsMuxer {
           videoConsumer = c;
         }
         if (producers.audio) {
-          const t = await this.router.createPlainTransport({
+          const t = await this._routerFor(arn).createPlainTransport({
             listenInfo: { protocol: 'udp', ip: '127.0.0.1', announcedAddress: '127.0.0.1' },
             rtcpMux: true,
             comedia: false
@@ -372,7 +391,7 @@ class HlsMuxer {
           await t.connect({ ip: '127.0.0.1', port: audioPort });
           const c = await t.consume({
             producerId: producers.audio,
-            rtpCapabilities: this.router.rtpCapabilities,
+            rtpCapabilities: this._routerFor(arn).rtpCapabilities,
             paused: true  // K15 — see video consumer above
           });
           log.info({ arn, consumerId: c.id, producerId: producers.audio, kind: 'audio', transportId: t.id }, 'HLS consumer created');
