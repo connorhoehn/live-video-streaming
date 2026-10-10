@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -98,7 +99,15 @@ def main(argv: list[str] | None = None) -> int:
                         os.environ["TMPDIR"] = previous_tmpdir
         # Strip/join formatting only; no substitutions, scripts or prompts.
         text = "\n".join(segment.text for segment in segments)
-        print(json.dumps({"file": str(media), "text": text}, ensure_ascii=False)
+        timed = []
+        for segment in segments:
+            if (not math.isfinite(segment.start) or not math.isfinite(segment.end)
+                    or segment.start < 0 or segment.end < segment.start):
+                raise ValueError("native engine returned invalid segment timestamps")
+            timed.append({"startMs": round(segment.start * 1000),
+                          "endMs": round(segment.end * 1000), "text": segment.text})
+        print(json.dumps({"file": str(media), "text": text, "segments": timed,
+                          "timestampGranularity": "segment"}, ensure_ascii=False)
               if args.as_json else text)
         return 0
     except Exception as error:

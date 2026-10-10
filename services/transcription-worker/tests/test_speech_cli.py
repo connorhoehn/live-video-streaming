@@ -84,16 +84,68 @@ class SpeechCliContract(unittest.TestCase):
                 calls["options"] = kwargs
             def transcribe(self, path, **kwargs):
                 calls["transcribe"] = kwargs
-                return [SimpleNamespace(text="Raw recognized words."), SimpleNamespace(text="Second line.")], {}
+                return [SimpleNamespace(start=1.25, end=2.34, text="Raw recognized words."),
+                        SimpleNamespace(start=7.125, end=8.875, text="Second line.")], {}
         code, stdout, stderr = self.invoke(modules={
             "src.audio": SimpleNamespace(extract_wav=extract), "src.transcribe": SimpleNamespace(Transcriber=Engine),
         })
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(stdout), {"file": str(self.media.resolve()), "text": "Raw recognized words.\nSecond line."})
+        self.assertEqual(json.loads(stdout), {
+            "file": str(self.media.resolve()), "text": "Raw recognized words.\nSecond line.",
+            "timestampGranularity": "segment", "segments": [
+                {"startMs": 1250, "endMs": 2340, "text": "Raw recognized words."},
+                {"startMs": 7125, "endMs": 8875, "text": "Second line."},
+            ],
+        })
         self.assertIn("native library log", stderr)
         self.assertEqual(calls["options"]["model_size"], str(self.model))
         self.assertEqual(calls["transcribe"], {"vad_filter": False, "suppress_low_confidence": False})
         self.assertFalse(calls["temp"].exists())
+
+    def test_empty_native_segments_are_explicit_and_plain_text_stays_compatible(self):
+        class Engine:
+            def __init__(self, **kwargs):
+                pass
+            def transcribe(self, path, **kwargs):
+                return [], {}
+        modules = {"src.audio": SimpleNamespace(extract_wav=lambda data: "native.wav"),
+                   "src.transcribe": SimpleNamespace(Transcriber=Engine)}
+        code, stdout, _stderr = self.invoke(modules=modules)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)["segments"], [])
+        self.assertEqual(json.loads(stdout)["timestampGranularity"], "segment")
+        code, stdout, _stderr = self.invoke(["transcribe", str(self.media)], modules=modules)
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout, "\n")
+
+    def test_plain_text_preserves_recognized_words_without_json_metadata(self):
+        class Engine:
+            def __init__(self, **kwargs):
+                pass
+            def transcribe(self, path, **kwargs):
+                return [SimpleNamespace(start=2.5, end=5.5, text="Unmodified recognized words.")], {}
+        code, stdout, _stderr = self.invoke(["transcribe", str(self.media)], modules={
+            "src.audio": SimpleNamespace(extract_wav=lambda data: "native.wav"),
+            "src.transcribe": SimpleNamespace(Transcriber=Engine),
+        })
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout, "Unmodified recognized words.\n")
+
+    def test_invalid_engine_timing_fails_without_success_json(self):
+        for start, end in [(float("nan"), 3), (0, float("inf")), (-1, 3), (3, 2)]:
+            with self.subTest(start=start, end=end):
+                class Engine:
+                    def __init__(self, **kwargs):
+                        pass
+                    def transcribe(self, path, **kwargs):
+                        return [SimpleNamespace(start=start, end=end, text="Raw words.")], {}
+                code, stdout, stderr = self.invoke(modules={
+                    "src.audio": SimpleNamespace(extract_wav=lambda data: "native.wav"),
+                    "src.transcribe": SimpleNamespace(Transcriber=Engine),
+                })
+                self.assertEqual(code, 1)
+                self.assertEqual(stdout, "")
+                self.assertIn("invalid segment timestamps", stderr)
 
     def test_engine_failure_cleans_up_without_success_json(self):
         calls = {}

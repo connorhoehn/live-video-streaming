@@ -35,7 +35,9 @@ the merge output is already diarized — no pyannote/ML diarization needed.
 
 These speaker labels and measured per-leg times apply to `worker.py`'s
 separate-track input. The composed-file CLI does not add speaker attribution;
-platform-api retains its current mixed **Call** label and synthesized times.
+platform-api retains its mixed **Call** label. The CLI preserves the engine's
+measured segment times; platform-api's text-only engine fallback remains an
+explicit estimate rather than per-person timing.
 
 ## Environment
 
@@ -89,7 +91,11 @@ Use a provisioned Python environment containing the worker dependencies and
 ffmpeg. The CLI requires a local model directory with `model.bin`, `config.json`
 and `tokenizer.json`; it never downloads a model, supplies script hints, repairs
 words, consumes jobs or writes transcript records. It emits the standard
-`{"file":"…","text":"…"}` result. `WHISPER_COMPUTE_TYPE` defaults to CPU `int8`
+`{"file":"…","text":"…","timestampGranularity":"segment","segments":[{"startMs":1250,"endMs":2340,"text":"…"}]}`
+result. Times are engine offsets into the composed media, rounded to whole
+milliseconds; recognized text and quiet gaps are preserved. `--json` retains
+the existing `file`/`text` fields, while plain-text output stays unchanged.
+`WHISPER_COMPUTE_TYPE` defaults to CPU `int8`
 and `WHISPER_BEAM_SIZE` to `5`. For composed speech, `WHISPER_VAD_FILTER` and
 `WHISPER_SUPPRESS_LOW_CONFIDENCE` default to `false`; these flags do not change
 the per-leg worker defaults.
@@ -98,7 +104,12 @@ When platform-api runs in a container, its existing `scripts/speech-server.mjs`
 can run on the host with `SPEECH_CLI` pointing to this executable and
 `SPEECH_URL` pointing to that server. Platform-api remains the sole transcript
 writer. This composed-file route keeps platform-api's current mixed **Call**
-attribution and synthesized segment timing; it does not add diarization.
+attribution and preserves measured segment timing; it does not add diarization.
+The HTTP bridge carries the CLI JSON through unchanged. Older text-only engines
+remain supported: platform-api labels their estimated line timing as
+`timestampSource: "text-only"` with `timestampGranularity: "text"` on the stored
+transcript. Malformed timed output is an engine failure, never an estimated
+replacement.
 
 Run the dependency-free CLI contract checks with:
 
