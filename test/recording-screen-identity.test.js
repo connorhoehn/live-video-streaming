@@ -183,3 +183,102 @@ test('dynamic screen suffix without signed identity does not invent an applicati
   assert.equal(f.session.legSessions[0].leg.userId, undefined);
   assert.equal(f.session.legSessions[0].leg.participantId, 'u-nora:screen');
 });
+
+test('static collection and pairing carry exact signed camera seat on a separate screen leg', () => {
+  const entries = actorEntries().map(([pid, producers]) => [pid, producers.map(p => ({
+    ...p, tokenParticipantId: p.userId === 'u-vera' ? 'camera-vera' : 'camera-nora',
+  }))]);
+  const { videos, audios } = findAllProducersForChannel(fixture(entries), arn);
+  const legs = manager()._pairProducersIntoLegs(videos, audios);
+  assert.deepEqual(legs.map(l => [l.participantId, l.tokenParticipantId, l.userId, l.audioProducerId]), [
+    ['camera-vera', 'camera-vera', 'u-vera', 'va'],
+    ['camera-nora', 'camera-nora', 'u-nora', 'na'],
+    ['camera-nora:screen', 'camera-nora', 'u-nora', null],
+  ]);
+});
+
+test('static mixed-token or mixed-user AV pairing preserves explicit unverified parent', () => {
+  for (const audio of [
+    { tokenParticipantId: 'other-seat', userId: 'signed-user' },
+    { tokenParticipantId: 'signed-seat', userId: 'other-user' },
+    { userId: 'signed-user' },
+  ]) {
+    const [leg] = manager()._pairProducersIntoLegs([
+      { participantId: 'routing-seat', producerId: 'camera', tokenParticipantId: 'signed-seat', userId: 'signed-user' },
+    ], [{ participantId: 'routing-seat', producerId: 'mic', ...audio }]);
+    assert.equal(leg.tokenParticipantId, null);
+    assert.equal(leg.userId, 'signed-user');
+  }
+});
+
+test('dynamic pairing and immediate screen capture retain verified seat; timeout retains audio seat', async t => {
+  const f = dynamicFixture(t);
+  const identity = { tokenParticipantId: 'native-seat', userId: 'signed-user' };
+  await f.add({ participantId: 'routing-seat', producerId: 'camera', kind: 'video', ...identity });
+  await f.add({ participantId: 'routing-seat', producerId: 'mic', kind: 'audio', ...identity });
+  await f.advance(50);
+  await f.add({ participantId: 'routing-seat:screen', producerId: 'screen', kind: 'video', ...identity });
+  await f.advance(50);
+  await f.add({ participantId: 'audio-route', producerId: 'audio', kind: 'audio', tokenParticipantId: 'audio-seat', userId: 'signed-audio-user' });
+  await f.advance(5000);
+  await f.advance(50);
+  assert.deepEqual(f.session.legSessions.map(ls => [ls.leg.participantId, ls.leg.tokenParticipantId, ls.leg.userId]), [
+    ['routing-seat', 'native-seat', 'signed-user'],
+    ['routing-seat:screen', 'native-seat', 'signed-user'],
+    ['audio-route', 'audio-seat', 'signed-audio-user'],
+  ]);
+});
+
+test('dynamic mixed-provenance AV pair cannot become an apparently verified parent', async t => {
+  const f = dynamicFixture(t);
+  await f.add({ participantId: 'routing-seat', producerId: 'camera', kind: 'video', tokenParticipantId: 'seat-a', userId: 'user-a' });
+  await f.add({ participantId: 'routing-seat', producerId: 'mic', kind: 'audio', tokenParticipantId: 'seat-b', userId: 'user-b' });
+  await f.advance(50);
+  assert.equal(f.session.legSessions.length, 1);
+  assert.equal(f.session.legSessions[0].leg.tokenParticipantId, null);
+});
+
+test('legacy routing ids and mesh inputs cannot manufacture a signed token seat', () => {
+  const { videos, audios } = findAllProducersForChannel(fixture(actorEntries()), arn);
+  const legs = manager()._pairProducersIntoLegs(videos, audios);
+  assert.ok(legs.every(leg => !Object.hasOwn(leg, 'tokenParticipantId')));
+  const meshLegs = manager()._pairProducersIntoLegs(
+    [{ participantId: null, producerId: 'mesh-video' }],
+    [{ participantId: null, producerId: 'mesh-audio' }],
+  );
+  assert.ok(meshLegs.every(leg => !Object.hasOwn(leg, 'tokenParticipantId')));
+});
+
+test('native finalization persists signed screen seat in tracks and completed webhook without suffix inference', async t => {
+  const outputDir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'lvs-token-seat-'));
+  t.after(() => fs.rmSync(outputDir, { recursive: true, force: true }));
+  const webhooks = [], jobs = [], persisted = [];
+  const instance = new RecordingManager({
+    outputDir, transportManager: { transports: new Map() },
+    webhookDispatcher: { async emit(channel, type, body) { webhooks.push({ channel, type, body }); } },
+    transcriptionEnqueuer: { async enqueue(body) { jobs.push(body); return { ok: true }; } },
+  });
+  instance._persistRecord = async (channel, record) => { persisted.push({ channel, record }); };
+  const now = Date.now();
+  const leg = (participantId, tokenParticipantId, userId) => ({
+    leg: { legId: participantId, participantId, tokenParticipantId, userId, videoProducerId: `${participantId}-video`, audioProducerId: null },
+    outFile: null, startedAt: now - 2000, endedAt: now,
+  });
+  instance.activeRecordings.set(arn, {
+    recordingId: 'fixture-token-seat', startedAt: new Date(now - 2000),
+    config: { destination: 'local', composePerPeer: false, transcribe: true },
+    segments: [], consumers: [], transports: [], uploadInFlight: new Map(),
+    segDir: outputDir, sdpPath: path.join(outputDir, 'missing-fixture.sdp'),
+    legSessions: [leg('seat-a', 'seat-a', 'user-a'), leg('seat-b', 'seat-b', 'user-b'), leg('seat-b:screen', 'seat-b', 'user-b'), leg('mixed-route', null, 'user-a')],
+  });
+  const record = await instance.stopRecording(arn);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(persisted.length, 1);
+  assert.deepEqual(record.tracks.map(track => [track.participantId, track.tokenParticipantId, track.userId]), [
+    ['seat-a', 'seat-a', 'user-a'], ['seat-b', 'seat-b', 'user-b'], ['seat-b:screen', 'seat-b', 'user-b'], ['mixed-route', null, 'user-a'],
+  ]);
+  const completed = webhooks.find(event => event.type === 'recording.completed');
+  assert.deepEqual(completed.body.tracks, record.tracks);
+  assert.equal(jobs.length, 1);
+  assert.deepEqual(jobs[0].tracks.map(track => track.tokenParticipantId), ['seat-a', 'seat-b', 'seat-b', null]);
+});

@@ -140,6 +140,7 @@ const UNIT_TESTS = [
   'recording-integrity-probe.test.js',
   'recording-manager.test.js',
   'recording-screen-identity.test.js',
+  'recording-token-seat.test.js',
   'recording-repair.test.js',
   'recording-state-push.test.js',
   'recording-upload-retry.test.js',

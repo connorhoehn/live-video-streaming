@@ -362,6 +362,13 @@ function makeWhipHandler(deps) {
       // measured locally). This claim is the mapping.
       const tokenUserId = (req.token && typeof req.token.sub === 'string' && req.token.sub)
         || undefined;
+      // Media routing ids (including :screen) are caller-controlled. Keep the
+      // verified token's exact seat separately so recording can bind each leg
+      // to accepted attendance without interpreting a query id or memberId.
+      const tokenParticipantId = req.authMode === 'jwt'
+        && req.token && req.token.arn === arn && tokenUserId && tokenUserId.trim()
+        && typeof req.token.participantId === 'string' && req.token.participantId.trim()
+        ? req.token.participantId : undefined;
       // hub#1249 admission-gate: reject the WHIP at entry if the
       // (arn, participantId) is denylisted. Without this gate, the
       // transport gets created and the watcher closes it ~1 RTT later —
@@ -503,7 +510,10 @@ function makeWhipHandler(deps) {
             // owner here so the endpoint's authz check has a direct hop
             // instead of walking roomManager (still walks today; keeping
             // the tag is forward-cheap and lets us tighten later).
-            appData: { participantId, kind: plan.kind, state: defaultProducerState() },
+            appData: {
+              participantId, kind: plan.kind, state: defaultProducerState(),
+              ...(tokenParticipantId ? { tokenParticipantId, userId: tokenUserId } : {}),
+            },
           });
         } catch (produceErr) {
           const msg = (produceErr && produceErr.message) || 'producer rejected';
@@ -525,6 +535,7 @@ function makeWhipHandler(deps) {
           kind: plan.kind,
           ...(displayName ? { displayName } : {}),
           ...(tokenUserId ? { userId: tokenUserId } : {}),
+          ...(tokenParticipantId ? { tokenParticipantId } : {}),
         });
         // hub#1236 — first-media SLI on the publisher side. Records
         // transport-create → first RTP via the producer trace event.
@@ -618,6 +629,7 @@ function makeWhipHandler(deps) {
           deps.streamEventsHub.emit(arn, 'producer.added', {
             producerId: p.id, kind: plan.kind, participantId, displayName,
             userId: tokenUserId, isPiped: false,
+            ...(tokenParticipantId ? { tokenParticipantId } : {}),
             state: (live && live.appData && live.appData.state) || defaultProducerState(),
           });
           if (live && live.observer) {

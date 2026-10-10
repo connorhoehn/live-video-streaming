@@ -180,6 +180,21 @@ function findProducersForChannel({ roomManager, meshPipeManager, transportManage
   return out;
 }
 
+// A paired leg is attributable only when both recorded producers carry the
+// same verified token seat and signed user. Explicit null retains a conflict
+// instead of disguising conflicting proof as missing legacy metadata.
+function recordingTokenIdentity(first, paired) {
+  const supplied = value => value && Object.prototype.hasOwnProperty.call(value, 'tokenParticipantId');
+  if (!supplied(first) && !supplied(paired)) return {};
+  const valid = value => value && typeof value.tokenParticipantId === 'string'
+    && value.tokenParticipantId.trim() && typeof value.userId === 'string' && value.userId.trim();
+  if (!valid(first) || (paired && (!valid(paired)
+    || first.tokenParticipantId !== paired.tokenParticipantId || first.userId !== paired.userId))) {
+    return { tokenParticipantId: null };
+  }
+  return { tokenParticipantId: first.tokenParticipantId };
+}
+
 // R2 — full per-producer enumeration. findProducersForChannel returns ONLY
 // the first usable video + first usable audio because the legacy single-
 // ffmpeg pipeline can mux at most one of each. The compose path needs the
@@ -195,8 +210,9 @@ function findAllProducersForChannel({ roomManager, meshPipeManager, transportMan
     for (const [participantId, part] of room.participants.entries()) {
       for (const p of part.producers.values()) {
         if (!_producerTransportUsable(transportManager, p.id)) continue;
-        if (p.kind === 'video') videos.push({ producerId: p.id, participantId, userId: p.userId });
-        else if (p.kind === 'audio') audios.push({ producerId: p.id, participantId, userId: p.userId });
+        const identity = recordingTokenIdentity(p);
+        if (p.kind === 'video') videos.push({ producerId: p.id, participantId, userId: p.userId, ...identity });
+        else if (p.kind === 'audio') audios.push({ producerId: p.id, participantId, userId: p.userId, ...identity });
       }
     }
   }
@@ -1638,6 +1654,7 @@ class RecordingManager {
           legId: leg.leg.legId,
           participantId: leg.leg.participantId,
           userId: leg.leg.userId,
+          ...recordingTokenIdentity(leg.leg),
           videoProducerId: leg.leg.videoProducerId || null,
           audioProducerId: leg.leg.audioProducerId || null,
           file: legOut,
@@ -1982,6 +1999,8 @@ class RecordingManager {
             legId: t.legId || null,
             url: t.url || t.file || null,
             participantId: t.participantId || null,
+            ...(Object.prototype.hasOwnProperty.call(t, 'tokenParticipantId')
+              ? { tokenParticipantId: t.tokenParticipantId } : {}),
           }))
         : [];
       this.transcriptionEnqueuer.enqueue({
@@ -2134,11 +2153,13 @@ class RecordingManager {
       const peerVideos = videosByParticipant.get(v.participantId) || [];
       const isFirstVideo = peerVideos[0] && peerVideos[0].producerId === v.producerId;
       let audioProducerId = null;
+      let pairedAudio = null;
       if (isFirstVideo) {
         const aList = audiosByParticipant.get(v.participantId) || [];
         const claim = aList.find((a) => !usedAudioProducerIds.has(a.producerId));
         if (claim) {
           audioProducerId = claim.producerId;
+          pairedAudio = claim;
           usedAudioProducerIds.add(claim.producerId);
         }
       }
@@ -2146,6 +2167,7 @@ class RecordingManager {
         legId: nextLegId(),
         participantId: v.participantId,
         userId: v.userId,
+        ...recordingTokenIdentity(v, pairedAudio),
         videoProducerId: v.producerId,
         audioProducerId,
       });
@@ -2159,6 +2181,7 @@ class RecordingManager {
           legId: nextLegId(),
           participantId,
           userId: a.userId,
+          ...recordingTokenIdentity(a),
           videoProducerId: null,
           audioProducerId: a.producerId,
         });
@@ -2178,6 +2201,7 @@ class RecordingManager {
         legId: nextLegId(),
         participantId: null,
         userId: v.userId,
+        ...recordingTokenIdentity(v, a),
         videoProducerId: v.producerId,
         audioProducerId: a ? a.producerId : null,
       });
@@ -2190,6 +2214,7 @@ class RecordingManager {
         legId: nextLegId(),
         participantId: null,
         userId: a.userId,
+        ...recordingTokenIdentity(a),
         videoProducerId: null,
         audioProducerId: a.producerId,
       });
@@ -2902,11 +2927,12 @@ class RecordingManager {
       admittedByLegId.set(legId, { admission, leg, timer, watchKind });
     };
 
-    const spawnAvLeg = async ({ participantId, userId, videoProducerId, audioProducerId }) => {
+    const spawnAvLeg = async ({ participantId, userId, tokenIdentity, videoProducerId, audioProducerId }) => {
       const leg = {
         legId: `leg-${String(session.legSessions.length + 1 + admittedByLegId.size).padStart(3, '0')}`,
         participantId: participantId || null,
         userId,
+        ...tokenIdentity,
         videoProducerId,
         audioProducerId,
       };
@@ -2989,6 +3015,7 @@ class RecordingManager {
           await spawnAvLeg({
             participantId: pid,
             userId: evt.userId,
+            tokenIdentity: recordingTokenIdentity(evt),
             videoProducerId: kind === 'video' ? evt.producerId : null,
             audioProducerId: kind === 'audio' ? evt.producerId : null,
           });
@@ -3007,6 +3034,7 @@ class RecordingManager {
           await spawnAvLeg({
             participantId: pid,
             userId: evt.userId,
+            tokenIdentity: recordingTokenIdentity(evt),
             videoProducerId: kind === 'video' ? evt.producerId : null,
             audioProducerId: kind === 'audio' ? evt.producerId : null,
           });
@@ -3024,6 +3052,7 @@ class RecordingManager {
           void spawnAvLeg({
             participantId: pid,
             userId: entry.userId,
+            tokenIdentity: recordingTokenIdentity(entry),
             videoProducerId: entry.firstKind === 'video' ? entry.firstProducerId : null,
             audioProducerId: entry.firstKind === 'audio' ? entry.firstProducerId : null,
           });
@@ -3031,6 +3060,7 @@ class RecordingManager {
         pendingByParticipant.set(pid, {
           firstKind: kind,
           userId: evt.userId,
+          ...recordingTokenIdentity(evt),
           firstProducerId: evt.producerId,
           timer,
         });
@@ -3050,6 +3080,7 @@ class RecordingManager {
       await spawnAvLeg({
         participantId: pid,
         userId: evt.userId || pending.userId,
+        tokenIdentity: recordingTokenIdentity(evt, pending),
         videoProducerId: kind === 'video' ? evt.producerId : pending.firstProducerId,
         audioProducerId: kind === 'audio' ? evt.producerId : pending.firstProducerId,
       });
