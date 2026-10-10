@@ -139,6 +139,7 @@ const UNIT_TESTS = [
   'recording-gc-resumable.test.js',
   'recording-integrity-probe.test.js',
   'recording-manager.test.js',
+  'recording-screen-identity.test.js',
   'recording-repair.test.js',
   'recording-state-push.test.js',
   'recording-upload-retry.test.js',

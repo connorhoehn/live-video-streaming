@@ -195,8 +195,8 @@ function findAllProducersForChannel({ roomManager, meshPipeManager, transportMan
     for (const [participantId, part] of room.participants.entries()) {
       for (const p of part.producers.values()) {
         if (!_producerTransportUsable(transportManager, p.id)) continue;
-        if (p.kind === 'video') videos.push({ producerId: p.id, participantId });
-        else if (p.kind === 'audio') audios.push({ producerId: p.id, participantId });
+        if (p.kind === 'video') videos.push({ producerId: p.id, participantId, userId: p.userId });
+        else if (p.kind === 'audio') audios.push({ producerId: p.id, participantId, userId: p.userId });
       }
     }
   }
@@ -232,9 +232,15 @@ function countPublishingParticipants({ roomManager, meshPipeManager }, arn) {
   let n = 0;
   const room = roomManager && roomManager.getRoom(arn);
   if (room) {
-    for (const part of room.participants.values()) {
-      if (part.producers && part.producers.size > 0) n += 1;
+    const people = new Set();
+    for (const [participantId, part] of room.participants.entries()) {
+      if (!part.producers || part.producers.size === 0) continue;
+      // WHIP metadata carries the authenticated JWT sub; camera and screen
+      // reuse it. Never derive an application identity from a pid suffix.
+      const producer = [...part.producers.values()].find(p => typeof p.userId === 'string' && p.userId);
+      people.add(producer ? `user:${producer.userId}` : `participant:${participantId}`);
     }
+    n += people.size;
   }
   if (meshPipeManager) {
     const seen = new Set();
@@ -1631,6 +1637,7 @@ class RecordingManager {
         trackEntries.push({
           legId: leg.leg.legId,
           participantId: leg.leg.participantId,
+          userId: leg.leg.userId,
           videoProducerId: leg.leg.videoProducerId || null,
           audioProducerId: leg.leg.audioProducerId || null,
           file: legOut,
@@ -2138,6 +2145,7 @@ class RecordingManager {
       legs.push({
         legId: nextLegId(),
         participantId: v.participantId,
+        userId: v.userId,
         videoProducerId: v.producerId,
         audioProducerId,
       });
@@ -2150,6 +2158,7 @@ class RecordingManager {
         legs.push({
           legId: nextLegId(),
           participantId,
+          userId: a.userId,
           videoProducerId: null,
           audioProducerId: a.producerId,
         });
@@ -2168,6 +2177,7 @@ class RecordingManager {
       legs.push({
         legId: nextLegId(),
         participantId: null,
+        userId: v.userId,
         videoProducerId: v.producerId,
         audioProducerId: a ? a.producerId : null,
       });
@@ -2179,6 +2189,7 @@ class RecordingManager {
       legs.push({
         legId: nextLegId(),
         participantId: null,
+        userId: a.userId,
         videoProducerId: null,
         audioProducerId: a.producerId,
       });
@@ -2891,10 +2902,11 @@ class RecordingManager {
       admittedByLegId.set(legId, { admission, leg, timer, watchKind });
     };
 
-    const spawnAvLeg = async ({ participantId, videoProducerId, audioProducerId }) => {
+    const spawnAvLeg = async ({ participantId, userId, videoProducerId, audioProducerId }) => {
       const leg = {
         legId: `leg-${String(session.legSessions.length + 1 + admittedByLegId.size).padStart(3, '0')}`,
         participantId: participantId || null,
+        userId,
         videoProducerId,
         audioProducerId,
       };
@@ -2976,6 +2988,7 @@ class RecordingManager {
           // No participantId — can't pair, spawn single-kind leg immediately.
           await spawnAvLeg({
             participantId: pid,
+            userId: evt.userId,
             videoProducerId: kind === 'video' ? evt.producerId : null,
             audioProducerId: kind === 'audio' ? evt.producerId : null,
           });
@@ -2993,6 +3006,7 @@ class RecordingManager {
         if (pid.endsWith(':screen')) {
           await spawnAvLeg({
             participantId: pid,
+            userId: evt.userId,
             videoProducerId: kind === 'video' ? evt.producerId : null,
             audioProducerId: kind === 'audio' ? evt.producerId : null,
           });
@@ -3009,12 +3023,14 @@ class RecordingManager {
                    'pair window expired — spawning single-kind leg');
           void spawnAvLeg({
             participantId: pid,
+            userId: entry.userId,
             videoProducerId: entry.firstKind === 'video' ? entry.firstProducerId : null,
             audioProducerId: entry.firstKind === 'audio' ? entry.firstProducerId : null,
           });
         }, PAIR_WINDOW_MS);
         pendingByParticipant.set(pid, {
           firstKind: kind,
+          userId: evt.userId,
           firstProducerId: evt.producerId,
           timer,
         });
@@ -3033,6 +3049,7 @@ class RecordingManager {
       pendingByParticipant.delete(pid);
       await spawnAvLeg({
         participantId: pid,
+        userId: evt.userId || pending.userId,
         videoProducerId: kind === 'video' ? evt.producerId : pending.firstProducerId,
         audioProducerId: kind === 'audio' ? evt.producerId : pending.firstProducerId,
       });

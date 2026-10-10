@@ -4,8 +4,10 @@ Python service that processes hangout-recording transcription jobs. Consumes
 `transcription-jobs` from the in-cluster message-queue, fetches per-peer
 mp4s from LVS, runs faster-whisper per leg, merges segments by speaker,
 writes `transcript.json` to blob storage, and publishes
-`transcription:transcript.ready` downstream so the platform-api summary
-worker can generate a markdown summary.
+`transcription:transcript.ready` downstream to its configured consumers.
+Platform-api's current `call-transcription` pipeline reuses the audio and
+recognition modules through the native CLI described below. That pipeline
+stores and summarizes its own transcript; it does not need this MQ consumer.
 
 ## Data flow
 
@@ -31,10 +33,9 @@ the earliest leg's `startedAtMs` (clock-skew correction across legs). Each
 segment is tagged with `userId` (durable) or `participantId` (per-call) so
 the merge output is already diarized — no pyannote/ML diarization needed.
 
-If a future recording uses mixed-audio compose, this worker won't be able
-to attribute. Either:
-- Add a separate code path that runs WhisperX over the composed file, or
-- Keep the per-peer compose path as the only supported transcription input.
+These speaker labels and measured per-leg times apply to `worker.py`'s
+separate-track input. The composed-file CLI does not add speaker attribution;
+platform-api retains its current mixed **Call** label and synthesized times.
 
 ## Environment
 
@@ -71,14 +72,47 @@ to attribute. Either:
 
 ## Local dev
 
-### Running without Tilt (the usual laptop case)
+### Native engine for platform-api's composed-recording pipeline
 
-Neither this worker nor the message-queue it consumes from starts with a
-plain `node src/server.js` — both are Tilt resources. That is why a local
-recording that opts into transcription sits on "Generating summary": the
-job is published to a queue nothing is listening on, and the recording
-stays there until the transcript endpoint's stall timer gives up roughly
-twenty minutes later. Every other part of the chain already works.
+Platform-api's native `call-transcription` pipeline can call this worker's
+existing `extract_wav` and `Transcriber` modules without running a second MQ
+consumer. Its supported `SPEECH_CLI` entrypoint is `scripts/speech-cli.py`:
+
+```bash
+cd ~/Projects/live-video-streaming/services/transcription-worker
+WHISPER_MODEL=/absolute/path/to/already-cached/CTranslate2-model \
+WHISPER_LANGUAGE=en \
+./scripts/speech-cli.py transcribe /absolute/path/to/composed.mp4 --json
+```
+
+Use a provisioned Python environment containing the worker dependencies and
+ffmpeg. The CLI requires a local model directory with `model.bin`, `config.json`
+and `tokenizer.json`; it never downloads a model, supplies script hints, repairs
+words, consumes jobs or writes transcript records. It emits the standard
+`{"file":"…","text":"…"}` result. `WHISPER_COMPUTE_TYPE` defaults to CPU `int8`
+and `WHISPER_BEAM_SIZE` to `5`. For composed speech, `WHISPER_VAD_FILTER` and
+`WHISPER_SUPPRESS_LOW_CONFIDENCE` default to `false`; these flags do not change
+the per-leg worker defaults.
+
+When platform-api runs in a container, its existing `scripts/speech-server.mjs`
+can run on the host with `SPEECH_CLI` pointing to this executable and
+`SPEECH_URL` pointing to that server. Platform-api remains the sole transcript
+writer. This composed-file route keeps platform-api's current mixed **Call**
+attribution and synthesized segment timing; it does not add diarization.
+
+Run the dependency-free CLI contract checks with:
+
+```bash
+python3 -m unittest discover -s tests -p test_speech_cli.py
+```
+
+### Standalone per-leg MQ worker
+
+For an integration that still publishes separate-track jobs, neither this
+worker nor its message queue starts with a plain `node src/server.js`. Start
+them explicitly or under Tilt. Platform-api's current composed-recording
+pipeline uses the CLI/HTTP engine above; it does not publish these MQ jobs.
+Keep one transcript writer per recording.
 
 ```bash
 cd services/transcription-worker
@@ -90,16 +124,14 @@ waits for it, and then runs the worker as a host process. Drop `--with-mq`
 if you already have a message-queue up. Add `--once` to drain a single job
 and exit. `--help` lists the environment overrides.
 
-**The port is load-bearing.** platform-api publishes to
-`MESSAGE_QUEUE_URL`, which defaults to `http://localhost:3004`. A worker
-pointed anywhere else is a worker on a different queue, and the recording
-still stalls — with no error on either side, because both processes are
-individually healthy.
+**The port is load-bearing.** The separate-track publisher and worker must
+use the same message queue. A worker pointed elsewhere cannot consume that
+publisher's jobs, even when both processes report healthy.
 
-Doing it by hand is three commands:
+Doing it by hand:
 
 ```bash
-# 1. message-queue, on the port platform-api already publishes to.
+# 1. message-queue, on the port your separate-track publisher uses.
 #    The default store is in-memory, so no DynamoDB is needed. `npm run dev`
 #    (tsx) rather than `npm start`: the committed dist/ goes stale on
 #    src-only commits.
@@ -115,18 +147,18 @@ RECORDING_DIR=/tmp/recordings \
 LVS_BASE_URL=http://127.0.0.1:3901 \
 ./.venv/bin/python -m src.worker
 
-# 3. nothing. platform-api's lvs-webhook is already the producer, and its
-#    transcription-summary-consumer is already subscribed to the result.
+# Your integration must publish jobs and consume the result. Platform-api's
+# current recording pipeline owns its own transcript and summary instead.
 ```
 
 Ordering does not matter: the worker creates both queues at startup, and
 re-creates them on any 404 (the in-memory store loses them on an MQ
 restart).
 
-#### Verified chain, and where it stops
+#### Historical MQ integration
 
-End-to-end on a laptop, from `recording.completed` to a served transcript,
-takes about 1.5s for a 40-second single-leg recording:
+Before platform-api adopted the in-process recording pipelines, this chain
+was verified on a laptop in about 1.5s for a 40-second single-leg recording:
 
 ```
 LVS recording.completed
@@ -138,13 +170,10 @@ LVS recording.completed
   → GET /api/recordings/:id/transcript  → 200 with the transcript
 ```
 
-The last step is where it stops on a machine with no Anthropic
-credentials: the summary consumer calls an LLM to write the markdown
-summary, and when that throws it marks the row `failed` — even though the
-transcript itself was produced and is servable. The UI then reports the
-LLM error for both panels. If you see
-`Could not resolve authentication method`, the transcript is fine and only
-the summary is missing.
+That summary consumer has been retired. The current native pipeline tracks
+transcription and summarization on separate status axes. Missing model
+credentials can prevent a summary while the successfully recognized
+transcript remains readable; a summary failure must not mark it failed.
 
 ### Under Tilt
 
