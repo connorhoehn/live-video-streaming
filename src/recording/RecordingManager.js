@@ -1211,6 +1211,10 @@ class RecordingManager {
       const s = this.activeRecordings.get(arn);
       if (!s) return null;
       if (s._stopping) return null;
+      // Stop the media clock before waiting for demuxers, uploads, or thumbnails.
+      // A blocked ffmpeg read can take ten seconds to exit after SIGINT; counting
+      // that drain as content falsely marks a healthy composition as truncated.
+      const captureStoppedAtMs = Math.max(s.startedAt.getTime(), Date.now());
       s._stopping = true;
       this.activeRecordings.delete(arn);
       // Wave 8 Stream 8.7 — crash recovery: unregister the lease on clean
@@ -1336,12 +1340,12 @@ class RecordingManager {
           try { t.close(); } catch (_) {}
         }
         // v3 timeline: any leg still without an endedAt (didn't get a
-        // producerRemoved before stopRecording) gets stamped now with
-        // `recording-stopped` as the reason. Without this, presence
+        // producerRemoved before stopRecording) gets the capture-stop boundary
+        // with `recording-stopped` as the reason. Without this, presence
         // windows treat the leg as open-ended and overlap with whatever
         // recording.durationMs ends up being.
         if (leg.endedAt == null) {
-          leg.endedAt = Date.now();
+          leg.endedAt = captureStoppedAtMs;
           leg.endReason = 'recording-stopped';
           if (Array.isArray(s.participantEvents)) {
             s.participantEvents.push({
@@ -1403,7 +1407,7 @@ class RecordingManager {
     }
     try { await Promise.all([...s.uploadInFlight.values()]); } catch (_) {}
 
-    const endedAt = new Date();
+    const endedAt = new Date(captureStoppedAtMs);
     const totalSize = s.segments.reduce((acc, seg) => acc + (seg.size || 0), 0);
     const durationMs = endedAt.getTime() - s.startedAt.getTime();
 
@@ -1588,10 +1592,9 @@ class RecordingManager {
       // measured from. session.startedAt is a Date object; capture once
       // up front so we don't re-call getTime() inside the per-leg loop.
       const recordingEpochMs = s.startedAt.getTime();
-      // Finalize-time wall clock. Used as the leave-time default for any
-      // leg whose endedAt was never stamped (defensive — by here every
-      // path through the stop-tear-down should have stamped it).
-      const finalizeNowMs = Date.now();
+      // The same capture boundary drives tracks, timeline, and webhook.
+      // Finalization and upload latency must never extend a presence window.
+      const captureEndMs = captureStoppedAtMs;
       for (const leg of s.legSessions) {
         const legOut = leg.outFile;
         let size = 0;
@@ -1648,7 +1651,7 @@ class RecordingManager {
         // endedAt was stamped by either producerRemoved (peer left) or
         // the stopRecording teardown (recording ended with peer still in).
         const startedAtMs = Math.max(0, leg.startedAt - recordingEpochMs);
-        const legEndedAt = leg.endedAt || finalizeNowMs;
+        const legEndedAt = leg.endedAt ?? captureEndMs;
         const endedAtMs = Math.max(startedAtMs, legEndedAt - recordingEpochMs);
         trackEntries.push({
           legId: leg.leg.legId,
@@ -1703,7 +1706,7 @@ class RecordingManager {
       record.timeline = {
         version: 1,
         epochMs: recordingEpochMs,
-        durationMs: finalizeNowMs - recordingEpochMs,
+        durationMs: captureEndMs - recordingEpochMs,
         // v3.2 — a leg excluded from tracks[] above (never received RTP,
         // holds no frames) must not appear in the timeline either, or the
         // dynamic-grid compose reserves a tile for a participant who was
