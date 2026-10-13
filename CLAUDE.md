@@ -1,95 +1,53 @@
 # live-video-streaming — agent context
 
-Mediasoup-based SFU. **Strategically positioned as the AWS-IVS
-replacement target** for `videonowandlater`. Treat this as
-infrastructure, not an app.
+Mediasoup-based SFU, positioned as the AWS IVS replacement target. Treat it as
+infrastructure, not an app. Read `.agent/CONSTITUTION.md` first (north star,
+phase, shipped IVS-parity checklist) and `ROADMAP.md`. The aws-agentcore
+workspace runs this SFU natively in its Tilt stack (:3902); its current
+handoff is `../aws-agentcore/docs/claude-code-handoff-2026-10-12.md`.
 
-**Read `.agent/CONSTITUTION.md` first** — agent's north star, current
-phase, backlog priorities. IVS-parity data-plane is complete
-(constitution lines 52–89). Current frame: real-world integration with
-the `websocket-gateway` hangout flow, driven by the Playwright e2e
-harness as the validation loop.
+The `agent-hub` coordination system was retired on 2026-08-16. `hub#<id>`
+references are historical breadcrumbs, not tickets.
 
-## Workflow conventions
+## Conventions
 
-- **Solo project, no PRs.** Stage, commit, push to `main` directly.
-  Reconcile divergence locally if it happens.
-- **No destructive ops without explicit ask.**
+- Solo project, no PRs: stage, commit, push to `main` directly.
+- No destructive ops without an explicit ask.
+- Dependencies (`distributed-core`, `event-catalog`) are pinned by git sha in
+  `package.json`; read it for versions. `distributed-core` is the
+  **connorhoehn** lineage.
 
-## Dependencies
+## Commands
 
-- **`distributed-core`** — pinned to a GitHub SHA in `package.json`
-  (`github:connorhoehn/distributed-core#<sha>`). Sibling clone at
-  `~/Projects/distributed-core` is still recommended for cross-repo
-  work, but not required for `npm install` to resolve.
+```bash
+npm start / npm run dev:single
+npm test                 # unit (test/*.test.js)
+npm run test:integration
+npm run test:e2e         # playwright; smoke:browser uses test/browser/playwright.config.js
+npm run lint
+```
 
-## Current focus
+## Scope
 
-IVS-parity data-plane is done — see `.agent/CONSTITUTION.md` for the
-shipped checklist (do not re-file shipped items as hub tasks).
+IVS-parity **data plane** is complete. IVS control-plane CRUD (channels,
+stream keys, recording configs, stages, playback key pairs) is not implemented
+and is new scope needing explicit sign-off. Current work is the integration
+loop with the gateway/hangout widgets and the OrgIQ huddle/recording flows:
+remote-peer black screen, screen-share fan-out, recording playback and
+finalization timing, pre-created join reliability.
 
-Active work is the **integration loop** with `websocket-gateway`'s
-hangout/call/recording widgets:
+## Subsystems that exist
 
-- Validation surface: `../realtime-examples/e2e/{calls,hangout,recordings}/`
-  — Playwright specs are the failure surface that drives SFU + gateway
-  fixes.
-- Bug classes the user is grinding on: remote-peer black-screen,
-  screen-share fan-out across tabs, intermittent recording playback,
-  pre-created hangout join reliability.
-- Open hub tasks for this work are owned by `live-video-streaming`
-  and/or `websocket-gateway` — check the hub for current IDs rather
-  than hardcoding them here.
-
-**Stretch goal (separate from the integration loop):** AWS IVS
-*control-plane* CRUD (CreateChannel, StreamKey CRUD, RecordingConfig
-CRUD, Stage APIs, PlaybackKeyPair, Tags, …) is NOT implemented — the
-constitution scoped parity to data-plane only. If `videonowandlater`
-needs control-plane endpoints to drop AWS, that's new scope; file as
-a hub task with explicit operator sign-off.
-
-## Subsystem state — post-parity reality
-
-Phase F/G primitives that exist in tree:
-
-- `src/taps/TapManager.js` — Tap subsystem with Redis persistence +
-  HTTP API shipped (ROADMAP F3). Production Whisper/Deepgram sinks
-  are H6 (hub#1184), separate scope.
-- `src/dvr/DvrPlaylist.js` — DVR playlist primitive.
-- `src/thumbnails/ThumbnailManager.js` — Thumbnail subsystem.
-- `ui/src/` — Admin UI (Cluster dashboard tab + Integration-health
-  panel shipped at commit `0fec34b`).
-- Recording subsystem: `GET /:arn/recording` polling endpoint
-  shipped (commit 9128778). **WS-push contract is also shipped on
-  the LVS side** — `recording.state.changed` and `recording.*`
-  lifecycle frames already reach stage-WS subscribers via
-  `streamEventsHub` (covered by `test/recording-state-push.test.js`).
-  Gateway HangoutOverlay just hasn't migrated off the poll yet.
-- Mesh-pipe RPC: Phase F shipped + flipped 2026-06-01.
-  `USE_DCORE_PEER_MESSAGING` flag deleted; legacy HTTP fan-out
-  routes (`/api/mesh/pipe/{handshake,produce,reset}`) removed.
-  `peerMessaging` + `peerDispatcher` are required deps of
-  `MeshPipeManager`. No flag to flip.
-- Singleton workers (`RecordingGc`, `ChannelReaper`,
-  `metrics-aggregator`, `room-membership-sweeper`): leader-elected
-  via dcore `LeasedKVLock` over `RedisLeaseStore` (see
-  `src/cluster/singletons.js`). The 2026-05-13 split-brain
-  recommended a Redis SETNX backstop (Path B); the actual fix
-  landed via LeasedKVLock instead — strictly better. The doc at
-  `.agent/SINGLETON-SPLIT-BRAIN-2026-05-13.md` is historical.
-- `RECORDING_GC_ENABLED` defaults `true` (see `src/config/flags.js`).
-  Recording-gc is now load-bearing — correctness depends on the
-  LeasedKVLock election holding.
-
-The hub is the source of truth for which of these have open
-sharpening / followup tasks — do not hardcode IDs here, they rot.
-
-## agent-hub retired (2026-08-16)
-
-This repo was previously coordinated through `agent-hub`. That system was
-retired on 2026-08-16: the server is gone, the MCP registration removed, and
-`~/.agent-hub` (task database, handoffs, blockers) deleted. Do not look for
-hub tasks, do not attempt to register/heartbeat, and do not call
-`mcp__agent-hub__*` tools — they no longer exist. `hub#<id>` references in
-docs and commit history are historical breadcrumbs, not live tickets.
-Current state and open work live in this repo (constitution/roadmap/CHANGELOG).
+- Recording: `GET /:arn/recording` polling plus `recording.state.changed` /
+  `recording.*` frames pushed to stage-WS subscribers via `streamEventsHub`.
+  `RECORDING_GC_ENABLED` defaults true (`src/config/flags.js`) and is
+  load-bearing.
+- Singleton workers (`RecordingGc`, `ChannelReaper`, metrics aggregator, room
+  membership sweeper) are leader-elected through dcore `LeasedKVLock` over
+  `RedisLeaseStore` (`src/cluster/singletons.js`); the 2026-05-13 split-brain
+  doc is historical.
+- Mesh-pipe RPC over dcore peer messaging (the HTTP fan-out routes and the
+  `USE_DCORE_PEER_MESSAGING` flag are gone).
+- `src/taps/TapManager.js` (Redis-persisted taps + HTTP API),
+  `src/dvr/DvrPlaylist.js`, `src/thumbnails/ThumbnailManager.js`, admin UI in
+  `ui/src/`.
