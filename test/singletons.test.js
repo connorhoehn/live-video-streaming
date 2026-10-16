@@ -3,11 +3,10 @@
  *
  * Drives the real `src/cluster/singletons.js` (no MockElection — the prior
  * version of this file mocked a ClusterLeaderElection class that no longer
- * exists). Backing primitive is the real `LeasedKVLock` from
- * distributed-core, wired against an in-memory fake `leaseStore` injected
- * through `deps.leaseStore`. The integration test for the dcore lock
- * itself lives in `test/cluster/leader-election-redis-regression.test.js`
- * (Redis-backed). What this file covers is the SingletonManager wrapper:
+ * exists). Backing primitive is the real `FencedLease` from
+ * distributed-core (lane V1), wired through a FencedLeaseStore over an
+ * in-memory Redis port (test/helpers/fake-lease-redis.js) injected through
+ * `deps.leaseStore`. What this file covers is the SingletonManager wrapper:
  * candidate filtering, claim timer setup, worker lifecycle on win/loss,
  * the lease-lost deposed handler, the gauge wiring on both the
  * cluster-metrics path AND the dcore clusterAdapter.metrics path, and the
@@ -58,44 +57,40 @@ const SingletonManager = require('../src/cluster/singletons');
 
 // ── helpers ──────────────────────────────────────────────────────────
 
-// Fake LeaseStore — node-redis-free, deterministic. Shared by all
+// Fenced lease store over an in-memory Redis port, shared by all
 // SingletonManager instances inside one test so they actually contend for
-// the same lock keys. Matches the dcore LeaseStore contract:
-//   tryClaim(key, {owner, expiresAt}) → true on claim, false on contention.
-//   renewIfOwner(key, owner, newExpiresAt) → throws on lost lease.
-//   releaseIfOwner(key, owner) → best-effort delete.
+// the same lock keys. `ops` records the lease scripts by key (ACQUIRE /
+// RENEW / RELEASE); `setRenewBehavior('throw')` makes every renewal reject;
+// `rows.delete(key)` drops a key as if its TTL had run out.
+const { FakeLeaseRedis } = require('./helpers/fake-lease-redis');
+const FencedLeaseStore = require('../src/cluster/FencedLeaseStore');
+
 function makeFakeStore() {
-  const rows = new Map(); // key → { owner, expiresAt }
+  const redis = new FakeLeaseRedis();
   const ops = { tryClaim: [], renewIfOwner: [], releaseIfOwner: [] };
-  let renewBehavior = 'ok'; // 'ok' | 'throw' | 'lostOwnership'
-  return {
-    rows,
-    ops,
-    setRenewBehavior(b) { renewBehavior = b; },
-    async tryClaim(key, { owner, expiresAt }) {
-      ops.tryClaim.push({ key, owner, expiresAt });
-      const cur = rows.get(key);
-      if (!cur || cur.expiresAt < Date.now()) {
-        rows.set(key, { owner, expiresAt });
-        return true;
+  let renewBehavior = 'ok'; // 'ok' | 'throw'
+  const port = {
+    async command(...args) {
+      if (args[0] === 'EVAL') {
+        const name = redis._scriptName(args[1]);
+        const key = args[3];
+        if (name === 'ACQUIRE') ops.tryClaim.push({ key, owner: args[5] });
+        if (name === 'RENEW') {
+          ops.renewIfOwner.push({ key, owner: args[3 + Number(args[2])] });
+          if (renewBehavior === 'throw') throw new Error('lease lost (forced)');
+        }
+        if (name === 'RELEASE') ops.releaseIfOwner.push({ key, owner: args[4] });
       }
-      return false;
-    },
-    async renewIfOwner(key, owner, newExpiresAt) {
-      ops.renewIfOwner.push({ key, owner, newExpiresAt });
-      if (renewBehavior === 'throw') throw new Error('lease lost (forced)');
-      const cur = rows.get(key);
-      if (!cur || cur.owner !== owner || renewBehavior === 'lostOwnership') {
-        throw new Error('lease lost');
-      }
-      rows.set(key, { owner, expiresAt: newExpiresAt });
-    },
-    async releaseIfOwner(key, owner) {
-      ops.releaseIfOwner.push({ key, owner });
-      const cur = rows.get(key);
-      if (cur && cur.owner === owner) rows.delete(key);
+      return redis.command(...args);
     },
   };
+  const store = new FencedLeaseStore({ redis: port });
+  store.redis = port;
+  store.fakeRedis = redis;
+  store.ops = ops;
+  store.rows = { delete: (key) => redis.expire(key), has: (key) => redis._get(key) != null };
+  store.setRenewBehavior = (b) => { renewBehavior = b; };
+  return store;
 }
 
 function makeWorker(name) {
@@ -400,7 +395,7 @@ describe('SingletonManager — claim semantics', () => {
     await mgr.start();
     await waitFor(() => recordingGc.running);
     const startCallsAfterFirst = recordingGc.startCalls;
-    // Manually re-enter _claim a few times — the lock.isLeader() short-circuit
+    // Manually re-enter _claim a few times — the live-lease short-circuit
     // means none of these should re-call worker.start.
     await mgr._claim('recording-gc');
     await mgr._claim('recording-gc');
@@ -523,18 +518,18 @@ describe('SingletonManager — deposed handler (_handleDeposed)', () => {
     await mgr.stop();
   });
 
-  it('triggers on real heartbeat failure (renewIfOwner throws)', async () => {
+  it('triggers on real heartbeat failure (renewal rejects → lease fences)', async () => {
     const store = makeFakeStore();
     const recordingGc = makeWorker('recording-gc');
-    // Short ttl so heartbeat fires fast. Default heartbeatIntervalMs=ttlMs/3 ≈ 30ms.
+    // FencedLease's floor is 300ms; renewals every 100ms.
     const mgr = new SingletonManager({
-      leaseStore: store, recordingGc, nodeId: 'sfu-A', ttlMs: 90,
+      leaseStore: store, recordingGc, nodeId: 'sfu-A', ttlMs: 300,
     });
     await mgr.start();
     await waitFor(() => recordingGc.running);
     // Flip the store into renewal-failure mode AFTER the initial claim succeeded.
     store.setRenewBehavior('throw');
-    // Heartbeat fires at ~30ms; deposed handler runs; worker.stop called.
+    // Next renewal (≤100ms) rejects → lease fences → deposed handler stops the worker.
     await waitFor(() => recordingGc.stopCalls > 0, { timeoutMs: 1000 });
     assert.equal(recordingGc.running, false);
     await mgr.stop();
@@ -677,15 +672,15 @@ describe('SingletonManager — _buildRedisStore fallback chain', () => {
     assert.equal(mgr._buildRedisStore(), null);
   });
 
-  it('returns a RedisLeaseStore when channelRedis is healthy', () => {
+  it('returns a FencedLeaseStore when channelRedis is healthy', () => {
     const mgr = new SingletonManager({
-      channelRedis: { client: { /* node-redis v4 stub */ }, connected: true },
+      channelRedis: { client: { sendCommand: async () => null }, connected: true },
     });
     const store = mgr._buildRedisStore();
-    assert.ok(store, 'must build a store');
-    // Three-method LeaseStore contract.
-    assert.equal(typeof store.tryClaim, 'function');
-    assert.equal(typeof store.renewIfOwner, 'function');
+    assert.ok(store instanceof FencedLeaseStore, 'must build a fenced lease store');
+    assert.equal(store.keyPrefix, 'singleton:');
+    assert.equal(typeof store.acquire, 'function');
+    assert.equal(typeof store.read, 'function');
     assert.equal(typeof store.releaseIfOwner, 'function');
   });
 });
@@ -757,17 +752,16 @@ describe('SingletonManager — SIGKILL-takeover chaos', () => {
 
   it('peer takes over within ttlMs when the holder is SIGKILL\'d (lease expires unrenewed)', async () => {
     // SIGKILL means: holder's local code stops executing immediately.
-    // No graceful onLeaseLost, no worker.stop, no lock.stop. From the
-    // store's perspective, renewIfOwner just never comes. We simulate
-    // this by removing the row from the store *before* the natural ttl
-    // elapses — equivalent to the store-side TTL expiring before the
-    // holder's heartbeat arrives — and clearing the holder's claim
-    // timer so its (now-dead-process) local lock state can't try to
-    // re-claim. The peer's claim timer then sees the empty key and wins.
+    // No graceful release, no worker.stop. From Redis's perspective the
+    // renewals just stop coming and the key expires. We simulate that by
+    // stopping A's claim timer and its lease's renewal timer (fence()
+    // stops timers WITHOUT deleting the key), then expiring the key as
+    // its TTL would. The peer's claim timer then sees the empty key and
+    // wins — with a strictly larger fencing token.
     const store = makeFakeStore();
     const gcA = makeWorker('recording-gc');
     const gcB = makeWorker('recording-gc');
-    const ttlMs = 60;
+    const ttlMs = 300;
     const a = new SingletonManager({
       leaseStore: store, recordingGc: gcA, nodeId: 'sfu-A', ttlMs,
     });
@@ -781,42 +775,31 @@ describe('SingletonManager — SIGKILL-takeover chaos', () => {
     await new Promise((r) => setTimeout(r, ttlMs / 2));
     assert.equal(gcB.startCalls, 0, 'B must lose the initial claim');
     assert.equal(gcA.running, true);
+    const tokenA = a._leases.get('recording-gc').token;
 
     // ── SIGKILL A ─────────────────────────────────────────────────────
-    // 1. Stop A's claim-poll timer (its event loop has died).
     const entry = a._leases.get('recording-gc');
     if (entry.claimTimer) {
       clearInterval(entry.claimTimer);
       entry.claimTimer = null;
     }
-    // 2. Neutralise A's LeasedKVLock so its internal heartbeat can't
-    //    re-write the row. We replace renewIfOwner with a no-op that
-    //    falsely reports success so the lock stays "leader" locally
-    //    but the row in the store expires naturally.
-    const realRenew = store.renewIfOwner.bind(store);
-    store.renewIfOwner = async (key, owner, newExpiresAt) => {
-      if (owner === entry.lock.ownerId) {
-        // Dead A: drop the row. The next refresh tick from anyone else
-        // tryClaims a fresh row.
-        store.rows.delete(key);
-        return;
-      }
-      return realRenew(key, owner, newExpiresAt);
-    };
-    // 3. Force-expire the row immediately so the next tryClaim wins
-    //    without waiting for the natural TTL — this is what makes the
-    //    "within ttlMs" assertion below tight.
+    // Dead process: its renewals stop, nothing else of it runs (detach
+    // the lease from A's entry first so no deposed handler fires).
+    const deadLease = entry.lease;
+    entry.lease = null;
+    deadLease.fence('manual', 'process killed (test)');
+    // The key's TTL runs out.
     store.rows.delete('recording-gc');
 
-    // B's claim timer fires at ttlMs/3 cadence. Wait for B's next
-    // attempt to win and start gcB.
+    // B's claim timer fires at ttlMs/3 cadence.
     const sigkillAt = Date.now();
-    await waitFor(() => gcB.running, { timeoutMs: ttlMs + 50 });
+    await waitFor(() => gcB.running, { timeoutMs: ttlMs + 100 });
     const elapsed = Date.now() - sigkillAt;
-    assert.ok(elapsed <= ttlMs + 30,
+    assert.ok(elapsed <= ttlMs,
       `peer takeover must complete within ttlMs (~${ttlMs}ms); took ${elapsed}ms`);
     assert.equal(gcB.startCalls, 1);
     assert.equal(b.isLeader('recording-gc'), true);
+    assert.ok(b._leases.get('recording-gc').token > tokenA, 'takeover carries a larger fencing token');
     // A's worker stays "running" in the simulation because we never
     // delivered a deposed signal — same as a real SIGKILL'd process.
     assert.equal(gcA.running, true, 'killed A appears still-running locally (no deposed signal)');
@@ -836,7 +819,7 @@ describe('SingletonManager — SIGKILL-takeover chaos', () => {
     const store = makeFakeStore();
     const gcA = makeWorker('recording-gc');
     const gcB = makeWorker('recording-gc');
-    const ttlMs = 60;
+    const ttlMs = 300;
     const a = new SingletonManager({
       leaseStore: store, recordingGc: gcA, nodeId: 'sfu-A', ttlMs,
     });

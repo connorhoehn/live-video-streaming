@@ -98,30 +98,9 @@ if (!placement || !ChannelRouter || !constants) {
 
 // ── mocks (parallel to test/cluster/channel-router.test.js) ────────────────
 
-// Minimal in-memory LeaseStore — the wire shape RedisLeaseStore implements.
-function makeMemoryLeaseStore() {
-  const store = new Map();
-  return {
-    _store: store,
-    async tryClaim(key, { owner, expiresAt }) {
-      const cur = store.get(key);
-      if (cur && cur.expiresAt > Date.now()) return false;
-      store.set(key, { owner, expiresAt });
-      return true;
-    },
-    async renewIfOwner(key, owner, newExpiresAt) {
-      const cur = store.get(key);
-      if (!cur || cur.owner !== owner) {
-        const err = new Error('lease lost'); err.code = 'LEASE_LOST'; throw err;
-      }
-      cur.expiresAt = newExpiresAt;
-    },
-    async releaseIfOwner(key, owner) {
-      const cur = store.get(key);
-      if (cur && cur.owner === owner) store.delete(key);
-    },
-  };
-}
+// Fenced lease store over an in-memory Redis port (lane V1: the
+// hand-rolled LeasedKVLock store this used to mimic is gone).
+const { makeMemoryLeaseStore } = require('../helpers/fake-lease-redis');
 
 // Stand-in for ResourceRouter (entity-registry router). Plain object, only
 // the methods ChannelRouter.claim()'s local path reads.
@@ -251,7 +230,7 @@ describe('ChannelRouter.claim() — load-aware (placement-aware)', () => {
     assert.equal(result.redirect, 'sfu3', 'must redirect to least-loaded peer');
     // Lease store should be untouched because we never attempted a local
     // claim — the placement step short-circuited before LeasedKVLock.
-    assert.equal(leaseStore._store.has('arn:heavy-self'), false,
+    assert.equal(await leaseStore.fakeRedis.command('GET', 'arn:heavy-self'), null,
       'no lease should be taken on a redirect');
   });
 

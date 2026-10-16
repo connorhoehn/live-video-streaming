@@ -672,7 +672,7 @@ module.exports = (dependencies) => {
   // Auth-gated: exposes internal placement strategy state.
   router.get('/debug/placement', adminAuth, debugPlacement(dependencies));
 
-  // Singleton leadership snapshot — shows current LeasedKVLock holder +
+  // Singleton leadership snapshot — shows current fenced-lease holder +
   // lease expiry for each singleton group (recording-gc, channel-reaper, etc.).
   // Auth-gated: exposes pod identity and lease state.
   router.get('/debug/singletons', adminAuth, debugSingletons(dependencies));
@@ -776,7 +776,7 @@ module.exports = (dependencies) => {
   // Cluster snapshot (dashboard Cluster tab) — read-only, requires ADMIN_TOKEN.
   router.get('/cluster/snapshot', adminAuth, clusterSnapshot(dependencies));
 
-  // Per-pod view of LeasedKVLock holders for each SingletonManager
+  // Per-pod view of fenced-lease holders for each SingletonManager
   // group. Lets an operator verify "exactly one pod" without redis-cli.
   // Read-only, requires ADMIN_TOKEN.
   router.get('/cluster/singletons', adminAuth, clusterSingletons(dependencies));

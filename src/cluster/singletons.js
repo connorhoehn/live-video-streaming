@@ -4,11 +4,13 @@
  * Leader-elects in-process singleton tasks (recording-gc, channel-reaper,
  * metrics-aggregator) so exactly one pod runs each across the cluster.
  *
- * Backing primitive: dcore `LeasedKVLock` over a Redis-backed `LeaseStore`
- * (src/cluster/RedisLeaseStore.js). Lighter than the prior
- * `ClusterLeaderElection` path — no dependency on `clusterAdapter.lock` /
- * `.router`, no entity-registry coupling. Operator can verify leadership
- * with a plain `redis-cli get singleton:recording-gc`.
+ * Backing primitive: distributed-core's `FencedLease` (via
+ * src/cluster/FencedLeaseStore.js, lane V1). A leader whose renewals stop
+ * landing fences itself by its own deadline and stops its worker, instead
+ * of running on until a failed heartbeat noticed (the unfenced
+ * LeasedKVLock + hand-rolled RedisLeaseStore it replaces). Operator can
+ * verify leadership with a plain `redis-cli get singleton:recording-gc`
+ * (the value is the owner string; `singleton:<group>:fence` is the token).
  *
  * Historical context: `.agent/SINGLETON-SPLIT-BRAIN-2026-05-13.md` flagged
  * a CRDT-mode split-brain that was fixed at the dcore layer via
@@ -24,8 +26,7 @@
 
 'use strict';
 
-const { LeasedKVLock } = require('distributed-core/cluster/locks');
-const RedisLeaseStore = require('./RedisLeaseStore');
+const FencedLeaseStore = require('./FencedLeaseStore');
 const log = require('../log').child({ subsystem: 'singletons' });
 
 // Lease TTL — long enough to survive a brief Redis hiccup, short enough that
@@ -58,13 +59,14 @@ class SingletonManager {
    *                                        by the LeasedKVLock path. Will go
    *                                        away once all callers migrate.
    * @param {number} [deps.ttlMs=DEFAULT_LEASE_TTL_MS]
-   * @param {object} [deps.leaseStore]   Inject a custom LeaseStore for tests.
+   * @param {object} [deps.leaseStore]   Inject a FencedLeaseStore for tests.
    */
   constructor(deps = {}) {
     this.deps = deps;
     this.nodeId = deps.nodeId || (deps.clusterAdapter && deps.clusterAdapter.nodeId) || `pod-${process.pid}`;
     this.ttlMs = deps.ttlMs || DEFAULT_LEASE_TTL_MS;
-    this._leases = new Map(); // groupId -> { lock, worker, claimTimer, running }
+    this._leases = new Map(); // groupId -> { owner, lease, token, worker, claimTimer, running, claiming }
+    this._store = null;
     this._started = false;
   }
 
@@ -73,9 +75,13 @@ class SingletonManager {
 
     const store = this.deps.leaseStore || this._buildRedisStore();
     if (!store) {
-      log.warn('no LeaseStore available (channelRedis not connected), singletons disabled');
+      log.warn('no lease store available (channelRedis not connected), singletons disabled');
       return;
     }
+    this._store = store;
+    // Mark started before the first claim so an acquire that lands is kept
+    // (_claimOnce releases a lease that lands after stop()).
+    this._started = true;
 
     const candidates = [
       ['recording-gc', this.deps.recordingGc],
@@ -96,27 +102,9 @@ class SingletonManager {
     for (const [groupId, worker] of candidates) {
       if (!worker) continue;
       const owner = `${this.nodeId}:${groupId}`;
-      const lock = new LeasedKVLock({
-        store,
-        lockKey: groupId,
-        ttlMs: this.ttlMs,
-        ownerId: owner,
-        // Override LeasedKVLock's default heartbeatIntervalMs which floors at
-        // max(1000, ttlMs/3). With short test ttlMs (e.g. 60ms) the floor
-        // would suppress every renew inside the test window, manifesting as
-        // a "split-brain" / "takeover-fairness" regression. Pinning the
-        // heartbeat to ttlMs/3 (no floor) keeps both the production case
-        // (ttlMs=10000 → heartbeat=3333ms) and the test case (ttlMs=60 →
-        // heartbeat=20ms) correct. See agent investigation 2026-06-09.
-        heartbeatIntervalMs: Math.max(1, Math.floor(this.ttlMs / 3)),
-        onLeaseLost: () => {
-          log.warn({ group: groupId }, 'lease lost — stopping worker');
-          this._handleDeposed(groupId).catch((err) =>
-            log.warn({ group: groupId, err: err.message }, 'deposed handler failed'),
-          );
-        },
-      });
-      const entry = { lock, worker, claimTimer: null, running: false };
+      const entry = {
+        owner, lease: null, token: null, worker, claimTimer: null, running: false, claiming: null,
+      };
       this._leases.set(groupId, entry);
       // Kick off an immediate claim attempt + start the poll loop.
       this._claim(groupId).catch((err) =>
@@ -129,7 +117,6 @@ class SingletonManager {
       if (entry.claimTimer.unref) entry.claimTimer.unref();
     }
 
-    this._started = true;
     log.info({ groups: [...this._leases.keys()], nodeId: this.nodeId }, 'singleton manager started');
   }
 
@@ -145,8 +132,12 @@ class SingletonManager {
         catch (err) { log.warn({ group: groupId, err: err.message }, 'worker.stop failed'); }
         entry.running = false;
       }
-      try { await entry.lock.stop(); }
-      catch (err) { log.warn({ group: groupId, err: err.message }, 'lease release failed'); }
+      const lease = entry.lease;
+      entry.lease = null;
+      if (lease) {
+        try { await lease.release(); }
+        catch (err) { log.warn({ group: groupId, err: err.message }, 'lease release failed'); }
+      }
       this._updateGauge(groupId, 0);
     }
     this._leases.clear();
@@ -156,7 +147,7 @@ class SingletonManager {
 
   isLeader(groupId) {
     const entry = this._leases.get(groupId);
-    return !!(entry && entry.lock.isLeader());
+    return !!(entry && entry.lease && entry.lease.isLive());
   }
 
   /**
@@ -167,7 +158,7 @@ class SingletonManager {
    *
    *   - `myOwnerId` is this pod's lease identity (`${nodeId}:${group}`).
    *     Constant for the pod's lifetime; doesn't change with leadership.
-   *   - `isLocalLeader` is the local LeasedKVLock's view: does THIS pod
+   *   - `isLocalLeader` is the local fenced lease's view: does THIS pod
    *     believe it holds the lease right now?
    *   - `workerRunning` reflects whether the underlying worker is
    *     actually started (true after a successful claim that started
@@ -187,27 +178,26 @@ class SingletonManager {
   async snapshot() {
     const groupIds = [...this._leases.keys()];
     const cr = this.deps.channelRedis;
-    const redisReady = !!(cr && cr.client && cr.connected);
+    const redisReady = !!this.deps.leaseStore || !!(cr && cr.client && cr.connected);
     const items = await Promise.all(groupIds.map(async (groupId) => {
       const entry = this._leases.get(groupId);
+      const isLocalLeader = this.isLeader(groupId);
       const item = {
         group: groupId,
-        myOwnerId: entry.lock.ownerId,
-        isLocalLeader: !!entry.lock.isLeader(),
+        myOwnerId: entry.owner,
+        isLocalLeader,
         workerRunning: !!entry.running,
+        fencingToken: isLocalLeader ? entry.token : null,
         currentOwner: null,
         leaseExpiresAt: null,
       };
-      if (!redisReady) return item;
+      if (!redisReady || !this._store) return item;
       try {
-        const raw = await cr.client.get(`singleton:${groupId}`);
-        if (!raw) return item;
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed.owner === 'string') {
-          item.currentOwner = parsed.owner;
-        }
-        if (parsed && Number.isFinite(parsed.expiresAt)) {
-          item.leaseExpiresAt = new Date(parsed.expiresAt).toISOString();
+        const row = await this._store.read(groupId);
+        if (!row) return item;
+        if (typeof row.owner === 'string') item.currentOwner = row.owner;
+        if (Number.isFinite(row.expiresAt) && row.expiresAt > 0) {
+          item.leaseExpiresAt = new Date(row.expiresAt).toISOString();
         }
       } catch (_) {
         // Best-effort — leave currentOwner/leaseExpiresAt as null.
@@ -226,7 +216,7 @@ class SingletonManager {
   _buildRedisStore() {
     const cr = this.deps.channelRedis;
     if (!cr || !cr.client || !cr.connected) return null;
-    return new RedisLeaseStore({ client: cr.client });
+    return new FencedLeaseStore({ client: cr.client, keyPrefix: 'singleton:', leaseMs: this.ttlMs, logger: log });
   }
 
   // Attempt to claim the lease for `groupId`. If we win and the worker isn't
@@ -235,27 +225,65 @@ class SingletonManager {
   // implement that contract — so a double-start here is harmless.
   async _claim(groupId) {
     const entry = this._leases.get(groupId);
-    if (!entry) return;
-    if (entry.lock.isLeader()) return; // already running
+    if (!entry || !this._store) return;
+    if (entry.lease && entry.lease.isLive()) return; // already leader
+    if (entry.claiming) return entry.claiming;
+    entry.claiming = this._claimOnce(groupId, entry)
+      .finally(() => { entry.claiming = null; });
+    return entry.claiming;
+  }
 
-    let acquired = false;
+  async _claimOnce(groupId, entry) {
+    let acquired = null;
     try {
-      acquired = await entry.lock.start();
+      acquired = await this._store.acquire(groupId, {
+        owner: entry.owner,
+        leaseMs: this.ttlMs,
+        onFence: (event) => this._onFence(groupId, acquired && acquired.lease, event),
+      });
     } catch (err) {
-      log.warn({ group: groupId, err: err.message }, 'lease start failed');
+      log.warn({ group: groupId, err: err.message }, 'lease acquire failed');
       return;
     }
     if (!acquired) return; // contention — another pod holds the lease
+    if (!this._leases.has(groupId) || !this._started) {
+      // stop() ran while the acquire was in flight.
+      try { await acquired.lease.release(); } catch (_) { /* */ }
+      return;
+    }
+    entry.lease = acquired.lease;
+    entry.token = acquired.token;
+    if (!acquired.lease.isLive()) { entry.lease = null; return; }
 
-    log.info({ group: groupId, ownerId: entry.lock.ownerId }, 'lease acquired — starting worker');
+    log.info({ group: groupId, ownerId: entry.owner, fencingToken: acquired.token }, 'lease acquired — starting worker');
     try {
       await Promise.resolve(entry.worker.start());
+      if (entry.lease !== acquired.lease || !acquired.lease.isLive()) {
+        // Fenced while the worker was starting: the deposed handler saw
+        // running=false, so stop it here.
+        try { await Promise.resolve(entry.worker.stop()); } catch (_) { /* */ }
+        return;
+      }
       entry.running = true;
       this._updateGauge(groupId, 1);
     } catch (err) {
       log.error({ group: groupId, err: err.message }, 'worker.start threw — releasing lease');
-      try { await entry.lock.stop(); } catch (_) { /* */ }
+      entry.lease = null;
+      try { await acquired.lease.release(); } catch (_) { /* */ }
     }
+  }
+
+  // The fenced lease stopped being live. It never revives; the claim timer
+  // takes a NEW lease (larger token) on a later tick if nobody else has.
+  _onFence(groupId, lease, event) {
+    const entry = this._leases.get(groupId);
+    if (!entry || !lease || entry.lease !== lease) return;
+    if (event && event.reason === 'released') return;
+    entry.lease = null;
+    log.warn({ group: groupId, reason: event && event.reason }, 'lease fenced — stopping worker');
+    this._handleDeposed(groupId).catch((err) =>
+      log.warn({ group: groupId, err: err.message }, 'deposed handler failed'),
+    );
   }
 
   // Stop the local worker copy when our lease expires. We do NOT need to

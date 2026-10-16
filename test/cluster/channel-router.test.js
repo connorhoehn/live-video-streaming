@@ -1,6 +1,6 @@
 /**
  * Unit tests for src/cluster/ChannelRouter.js — wraps dcore ResourceRouter +
- * RedisLeaseStore to expose IVS-parity channel-routing semantics.
+ * the fenced channel lease to expose IVS-parity channel-routing semantics.
  *
  * Covers:
  *   1. claim → we are owner; resolveRoute returns local URLs + iceTcpAddress.
@@ -27,31 +27,9 @@ const ChannelRouter = require('../../src/cluster/ChannelRouter');
 
 // ── mocks ───────────────────────────────────────────────────────────────────
 
-// Minimal in-memory LeaseStore — the wire shape RedisLeaseStore implements.
-// Map keys are raw lock keys (no prefix since ChannelRouter uses one store).
-function makeMemoryLeaseStore() {
-  const store = new Map();
-  return {
-    _store: store,
-    async tryClaim(key, { owner, expiresAt }) {
-      const cur = store.get(key);
-      if (cur && cur.expiresAt > Date.now()) return false;
-      store.set(key, { owner, expiresAt });
-      return true;
-    },
-    async renewIfOwner(key, owner, newExpiresAt) {
-      const cur = store.get(key);
-      if (!cur || cur.owner !== owner) {
-        const err = new Error('lease lost'); err.code = 'LEASE_LOST'; throw err;
-      }
-      cur.expiresAt = newExpiresAt;
-    },
-    async releaseIfOwner(key, owner) {
-      const cur = store.get(key);
-      if (cur && cur.owner === owner) store.delete(key);
-    },
-  };
-}
+// Fenced lease store over an in-memory Redis port (lane V1: the
+// hand-rolled LeasedKVLock store this used to mimic is gone).
+const { makeMemoryLeaseStore } = require('../helpers/fake-lease-redis');
 
 // Stand-in for ResourceRouter — implements the methods ChannelRouter reads
 // (isLocal, claim, release, route, getAllResources) AND extends EventEmitter
@@ -199,10 +177,7 @@ describe('ChannelRouter', () => {
 
     it('returns owned=false when a peer already holds the lease', async () => {
       // Pre-seed the lease store with a foreign owner whose lease is live.
-      leaseStore._store.set('arn:test:foreign', {
-        owner: 'sfu2:arn:test:foreign',
-        expiresAt: Date.now() + 60000,
-      });
+      await leaseStore.fakeRedis.command('SET', 'arn:test:foreign', 'sfu2:arn:test:foreign', 'PX', '60000');
       // Also pre-seed the entity registry so the resolveOwner branch works.
       cluster.router._injectForeignClaim('channels:arn:test:foreign', 'sfu2');
       const r = await cr.claim('arn:test:foreign');
@@ -268,7 +243,7 @@ describe('ChannelRouter', () => {
       await cr.claim('arn:round-trip');
       await cr.release('arn:round-trip');
       // Lease store should be empty for that key.
-      assert.equal(leaseStore._store.has('arn:round-trip'), false);
+      assert.equal(await leaseStore.fakeRedis.command('GET', 'arn:round-trip'), null);
       // The entity-registry should also be empty (router.release fired).
       const owner = await cr.getOwnerNodeId('arn:round-trip');
       assert.equal(owner, null);
@@ -345,14 +320,25 @@ describe('ChannelRouter', () => {
 
   describe('lease-lost teardown', () => {
     it('releases the entity-registry claim when the lease times out', async () => {
-      await cr.claim('arn:dying');
-      // Trigger the LeasedKVLock onLeaseLost callback directly via the
-      // internal entry — the lock fires it after a renewal failure.
-      cr._handleLeaseLost('arn:dying');
+      const claimed = await cr.claim('arn:dying');
+      assert.equal(claimed.owned, true);
+      assert.ok(claimed.fencingToken > 0, 'claim carries a fencing token');
+      const lost = [];
+      cr.on('ownershipLost', (e) => lost.push(e));
+      // A peer took the key (our lease expired in Redis and was re-acquired
+      // elsewhere): the next renewal is refused and the lease fences.
+      leaseStore.fakeRedis.steal('arn:dying', 'sfu2:arn:dying');
+      await cr._claims.get('arn:dying').lease.renewNow();
       // Entity-registry release should be fired (asynchronously) — wait a tick.
       await new Promise((r) => setImmediate(r));
       const owner = await cr.getOwnerNodeId('arn:dying');
       assert.equal(owner, null);
+      assert.equal(lost.length, 1);
+      assert.equal(lost[0].reason, 'renew-refused');
+      // A fenced owner refuses every further write for the channel.
+      assert.equal(cr.checkWrite('arn:dying').ok, false);
+      assert.equal(cr.checkWrite('arn:dying', claimed.fencingToken).ok, false);
+      assert.equal(cr.fencingToken('arn:dying'), null);
     });
   });
 });

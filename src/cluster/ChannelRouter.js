@@ -9,10 +9,16 @@ const http = require('http');
  *   1. `ResourceRouter` (over `CrdtEntityRegistry`) — the canonical "who owns
  *      channel ARN X" entity registry. Already used by ChannelOwnershipRouter
  *      and the AutoReclaimPolicy / failure-detector wiring in ClusterAdapter.
- *   2. `LeasedKVLock` over `RedisLeaseStore` — a per-channel ownership lease,
- *      same pattern as SingletonManager. The lease guards the entity-registry
- *      claim so a brief Redis blip doesn't lose ownership to a stomping peer
- *      and the operator can verify ownership with `redis-cli get channel:owner:<arn>`.
+ *   2. distributed-core's `FencedLease` (via `FencedLeaseStore`) — a
+ *      per-channel ownership lease with a monotonic fencing token. The lease
+ *      guards the entity-registry claim: this pod answers `owned: true` only
+ *      while it holds a LIVE lease, and every ownership-guarded write (local
+ *      producer creation, mesh pipe produce on peers) carries the token so a
+ *      stale owner's writes are rejected (`checkWrite`, `isCurrentToken`).
+ *      Operators can read the owner with
+ *      `redis-cli get lvs:lock:channel-owner:<arn>` and the token counter
+ *      at `…:<arn>:fence`. (lane V1, replaces the unfenced LeasedKVLock +
+ *      hand-rolled RedisLeaseStore.)
  *
  * Public consumers:
  *   - `GET /api/route/:arn`     — returns the WHIP/WHEP/WS URLs + ICE TCP
@@ -31,18 +37,20 @@ const http = require('http');
  * can format URLs without an extra HTTP probe — `resolveRoute(arn)` reads
  * them straight off the membership table.
  *
- * Lease lifecycle parallels SingletonManager: a `claim()` call attempts
- * `LeasedKVLock.start()`; on success we record the lock in the per-ARN
- * map. On `onLeaseLost` we tear down the router-side claim.
- * `release(arn)` and `releaseAll()` invert the bring-up symmetrically.
+ * Lease lifecycle: `claim()` acquires a FencedLease (single-flight per arn
+ * inside this process); on success the lease + its fencing token are
+ * recorded in the per-ARN map. When the lease fences (renewal refused or
+ * late, Redis gone) we drop the claim, release the registry handle and emit
+ * `ownershipLost` — the lease never revives; the next claim() takes a new
+ * lease with a larger token. `release(arn)` and `releaseAll()` invert the
+ * bring-up symmetrically.
  *
- * @see src/cluster/singletons.js for the matching SingletonManager pattern.
- * @see src/cluster/RedisLeaseStore.js for the LeaseStore implementation.
+ * @see src/cluster/FencedLeaseStore.js for the lease store.
  */
 
-const { LeasedKVLock } = require('distributed-core/cluster/locks');
+const { EventEmitter } = require('events');
 const { RedisRateLimitStore } = require('distributed-core');
-const RedisLeaseStore = require('./RedisLeaseStore');
+const FencedLeaseStore = require('./FencedLeaseStore');
 const { composeLoadScore, pickLeastLoadedPeer } = require('./placement');
 const buildPlacementRegistry = require('./strategies/registry');
 const { ownerString: roomOwnerString } = require('./strategies/room-affine');
@@ -159,15 +167,15 @@ const ROOM_LEASE_KEY_PREFIX = 'lvs:lock:room-owner:';
  * @property {string} etag
  */
 
-class ChannelRouter {
+class ChannelRouter extends EventEmitter {
   /**
    * @param {object} deps
    * @param {object} deps.cluster          - dcore Cluster facade
    *                                         (`clusterAdapter.cluster`).
-   * @param {object} [deps.leaseStore]     - pre-built LeaseStore; tests use this
+   * @param {object} [deps.leaseStore]     - pre-built FencedLeaseStore; tests use this
    *                                         to inject an in-memory fake.
    * @param {object} [deps.redisClient]    - node-redis v4 client used to build
-   *                                         the default RedisLeaseStore when
+   *                                         the default FencedLeaseStore when
    *                                         `leaseStore` is not provided.
    * @param {string} deps.nodeId           - local node identifier (matches
    *                                         clusterManager.localNodeId).
@@ -207,6 +215,7 @@ class ChannelRouter {
    *                                         doesn't carry one.
    */
   constructor(deps = {}) {
+    super();
     if (!deps.cluster) throw new Error('ChannelRouter requires a cluster');
     if (!deps.nodeId) throw new Error('ChannelRouter requires a nodeId');
 
@@ -240,12 +249,17 @@ class ChannelRouter {
     this._topologyCache = null;
     this._topologyCacheTtlMs = 5000;
 
+    // Fenced channel-owner lease store. Tests inject `deps.leaseStore`
+    // (a FencedLeaseStore over an in-memory Redis port); production builds
+    // one over the node-redis client.
     if (deps.leaseStore) {
       this._leaseStore = deps.leaseStore;
     } else if (deps.redisClient) {
-      this._leaseStore = new RedisLeaseStore({
+      this._leaseStore = new FencedLeaseStore({
         client: deps.redisClient,
         keyPrefix: LEASE_KEY_PREFIX,
+        leaseMs: this.ttlMs,
+        logger: this.logger,
       });
     } else {
       this._leaseStore = null;
@@ -254,13 +268,21 @@ class ChannelRouter {
     // (no _redisClient field — anti-stampede path uses _claimWindowStore)
 
     /**
-     * arn → { lock, claimedAt, leaseExpiresAt }
-     * @type {Map<string, { lock: object, claimedAt: number, leaseExpiresAt: number }>}
+     * arn → { lease, token, owner, claimedAt }. `lease`/`token` are null
+     * only when no lease store is configured (single-node dev rigs).
+     * @type {Map<string, { lease: object|null, token: number|null, owner: string|null, claimedAt: number }>}
      */
     this._claims = new Map();
+    // arn → in-flight claim promise (single-flight per arn in this process).
+    this._claiming = new Map();
+    // arn → token of a lease that FENCED while this pod held it. Until this
+    // pod claims the channel again (new lease, larger token) or releases it,
+    // checkWrite() refuses every write for the arn: a fenced owner must not
+    // keep acting just because its claim entry is gone.
+    this._fencedClaims = new Map();
 
     // ── ADR-003 Phase 2 — room-affinity lease + strategy pipeline ─────
-    // Second RedisLeaseStore instance uses the SAME redis client with a
+    // Second FencedLeaseStore instance uses the SAME redis client with a
     // different key prefix (per Phase-2 audit agent 2). Either passed
     // explicitly via deps.roomLeaseStore (tests), or auto-constructed
     // from deps.redisClient. When null, room-affine strategy is dropped
@@ -268,9 +290,11 @@ class ChannelRouter {
     if (deps.roomLeaseStore) {
       this._roomLeaseStore = deps.roomLeaseStore;
     } else if (deps.redisClient) {
-      this._roomLeaseStore = new RedisLeaseStore({
+      this._roomLeaseStore = new FencedLeaseStore({
         client: deps.redisClient,
         keyPrefix: ROOM_LEASE_KEY_PREFIX,
+        leaseMs: this.ttlMs,
+        logger: this.logger,
       });
     } else {
       this._roomLeaseStore = null;
@@ -304,11 +328,11 @@ class ChannelRouter {
     }
 
     /**
-     * arn → { lock, claimedAt } — the room-affinity lease this pod
+     * arn → { lease, claimedAt } — the room-affinity lease this pod
      * holds. Distinct from `_claims` which tracks the channel-owner
      * lease; the two coexist for the same arn during steady state but
      * are released independently (Phase-2 audit agent 4 / 10).
-     * @type {Map<string, { lock: object, claimedAt: number }>}
+     * @type {Map<string, { lease: object, claimedAt: number }>}
      */
     this._roomClaims = new Map();
 
@@ -370,23 +394,66 @@ class ChannelRouter {
    * (self), which refuses with 500. Self-owner is ALWAYS owned:true.
    */
   async _resolveNonOwned(arn) {
-    const ownerNodeId = await this.getOwnerNodeId(arn);
+    // Our own live lease is the only thing that makes this pod the owner.
+    const mine = this._liveClaim(arn);
+    if (mine) {
+      return { owned: true, ownerNodeId: this.nodeId, fencingToken: mine.token };
+    }
+    let ownerNodeId = await this.getOwnerNodeId(arn);
+    if (ownerNodeId === this.nodeId && this._leaseStore) {
+      // The registry still names us but we hold no live lease (it fenced,
+      // or a peer won the lease race). Acting on the registry here is the
+      // split-brain the fenced lease exists to prevent: drop the stale
+      // registry handle and point at whoever holds the lease.
+      const resourceId = this._resourceId(arn);
+      if (this.router && this.router.isLocal(resourceId)) {
+        try { await this.router.release(resourceId); } catch (_) { /* best-effort */ }
+      }
+      ownerNodeId = await this._leaseOwnerNodeId(arn);
+      if (ownerNodeId === this.nodeId) ownerNodeId = null;
+      this.logger.warn({ arn, leaseOwner: ownerNodeId }, 'registry names self without a live lease — not owner');
+      return { owned: false, ownerNodeId };
+    }
     if (ownerNodeId === this.nodeId) {
+      // No lease store (single-node dev rig): the registry is the authority.
       this.logger.info({ arn }, 'owner resolution: self — treating as owned');
-      return { owned: true, ownerNodeId: this.nodeId };
+      return { owned: true, ownerNodeId: this.nodeId, fencingToken: null };
+    }
+    if (!ownerNodeId && this._leaseStore) {
+      // Registry has not caught up yet — the lease names the owner.
+      const leaseOwner = await this._leaseOwnerNodeId(arn);
+      if (leaseOwner && leaseOwner !== this.nodeId) ownerNodeId = leaseOwner;
     }
     return { owned: false, ownerNodeId };
   }
 
-  async claim(arn, { hopCount = 0, req } = {}) {
+  /**
+   * Single-flight per arn: concurrent claims in this process share one
+   * attempt, so two WHIPs racing for the same new channel can never make
+   * this pod contend with itself for its own lease.
+   */
+  async claim(arn, opts = {}) {
     if (!arn || typeof arn !== 'string') {
       throw new Error('ChannelRouter.claim: arn must be a non-empty string');
     }
+    const inflight = this._claiming.get(arn);
+    if (inflight) return inflight;
+    const attempt = this._claimOnce(arn, opts)
+      .finally(() => { if (this._claiming.get(arn) === attempt) this._claiming.delete(arn); });
+    this._claiming.set(arn, attempt);
+    return attempt;
+  }
 
-    // Fast path: already own it.
+  async _claimOnce(arn, { hopCount = 0, req } = {}) {
     const resourceId = this._resourceId(arn);
-    if (this.router && this.router.isLocal(resourceId)) {
-      return { owned: true, ownerNodeId: this.nodeId };
+
+    // Fast path: already own it — with a live lease when leases are on.
+    const mine = this._liveClaim(arn);
+    if (mine) {
+      return { owned: true, ownerNodeId: this.nodeId, fencingToken: mine.token };
+    }
+    if (!this._leaseStore && this.router && this.router.isLocal(resourceId)) {
+      return { owned: true, ownerNodeId: this.nodeId, fencingToken: null };
     }
 
     // Placement-aware redirect (D1). Defensive throughout: any failure in
@@ -416,56 +483,48 @@ class ChannelRouter {
         );
       }
     }
+    void req;
 
-    // Step 1: acquire the Redis lease. If a peer holds a live lease we lose.
-    let leaseAcquired = false;
-    let lock = null;
+    // Step 1: acquire the fenced lease. If a peer holds a live lease we lose.
+    const owner = this._leaseOwner(arn);
+    let acquired = null;
     if (this._leaseStore) {
-      lock = new LeasedKVLock({
-        store: this._leaseStore,
-        lockKey: arn,
-        ttlMs: this.ttlMs,
-        ownerId: `${this.nodeId}:${arn}`,
-        onLeaseLost: () => this._handleLeaseLost(arn),
-      });
       try {
-        leaseAcquired = await lock.start();
+        acquired = await this._acquireChannelLease(arn, owner);
       } catch (err) {
-        this.logger.warn({ arn, err: err.message }, 'lease start failed');
+        this.logger.warn({ arn, err: err.message }, 'lease acquire failed');
         return this._resolveNonOwned(arn);
       }
-      if (!leaseAcquired) {
+      if (!acquired) {
         // Lease contention — either a peer holds it, or our own previous
         // incarnation died with the lease still in Redis (Tilt live-update
         // / SIGKILL). Distinguish by peeking at the current owner:
         //   - non-null ownerNodeId → real peer; back off, let WHIP proxy
-        //   - null ownerNodeId → lease held but registry empty → our own
-        //     zombie; releaseIfOwner is a compare-and-DEL that only
-        //     succeeds when the stored owner matches our nodeId+arn, so
-        //     it's a no-op for any other pod and safe to call.
+        //   - null ownerNodeId → lease held but nobody else claims it → if
+        //     the stored owner is OUR owner string it is our own zombie;
+        //     releaseIfOwner is a compare-and-DEL that only succeeds when
+        //     the stored owner matches our nodeId+arn, so it's a no-op for
+        //     any other pod and safe to call. The zombie's fencing token is
+        //     still spent: our re-acquire gets a strictly larger one.
         const contested = await this._resolveNonOwned(arn);
         if (contested.owned || contested.ownerNodeId) {
           return contested;
         }
         try {
-          await this._leaseStore.releaseIfOwner(arn, `${this.nodeId}:${arn}`);
+          await this._leaseStore.releaseIfOwner(arn, owner);
           this.logger.info({ arn }, 'reclaimed stale self-owned lease (previous incarnation)');
         } catch (err) {
           this.logger.warn({ arn, err: err.message }, 'stale-lease reclaim failed');
           return { owned: false, ownerNodeId: null };
         }
-        // Retry lease acquisition once; lock.start() rebuilds against the
-        // now-cleared key.
         try {
-          leaseAcquired = await lock.start();
+          acquired = await this._acquireChannelLease(arn, owner);
         } catch (err) {
-          this.logger.warn({ arn, err: err.message }, 'lease start retry failed after self-reclaim');
+          this.logger.warn({ arn, err: err.message }, 'lease acquire retry failed after self-reclaim');
           return { owned: false, ownerNodeId: null };
         }
-        if (!leaseAcquired) {
-          // Lost a race for the freed lease — usually to a CONCURRENT
-          // claim in this same process (two WHIPs racing), sometimes a
-          // peer. Self resolves to owned.
+        if (!acquired) {
+          // Lost the freed lease to a peer.
           return this._resolveNonOwned(arn);
         }
       }
@@ -474,14 +533,23 @@ class ChannelRouter {
     // Step 2: claim the entity-registry resource so peers observe ownership.
     let handle = null;
     try {
-      handle = await this.router.claim(resourceId, {
-        metadata: { nodeId: this.nodeId, claimedAt: Date.now() },
-      });
+      if (this.router && this.router.isLocal(resourceId)) {
+        // A handle left from an earlier (now fenced) tenure — keep it; the
+        // new lease and its larger token are what make it ours again.
+        const all = typeof this.router.getAllResources === 'function' ? this.router.getAllResources() : [];
+        handle = all.find((h) => (h.resourceId || h.entityId) === resourceId) || { version: 0 };
+      } else {
+        handle = await this.router.claim(resourceId, {
+          metadata: { nodeId: this.nodeId, claimedAt: Date.now(), fencingToken: acquired ? acquired.token : null },
+        });
+      }
     } catch (err) {
-      // Already-owned-by-someone: rare race where the lease said free but
-      // the registry says taken. Roll back the lease so we don't squat.
-      if (lock) {
-        try { await lock.stop(); } catch (_) { /* best-effort */ }
+      // Already-owned-by-someone: the lease said free but the registry
+      // still names a peer (a dead owner's handle not yet orphaned). The
+      // lease is the authority — but we cannot serve until the registry
+      // agrees, so roll back the lease so we don't squat.
+      if (acquired) {
+        try { await acquired.lease.release(); } catch (_) { /* best-effort */ }
       }
       const ownerNodeId = await this.getOwnerNodeId(arn);
       if (ownerNodeId && ownerNodeId !== this.nodeId) {
@@ -492,13 +560,21 @@ class ChannelRouter {
       return { owned: false, ownerNodeId: null };
     }
 
+    if (acquired && !acquired.lease.isLive()) {
+      // Fenced while the registry claim was in flight: not ours.
+      return this._resolveNonOwned(arn);
+    }
+
     const now = Date.now();
+    this._fencedClaims.delete(arn);
     this._claims.set(arn, {
-      lock,
+      lease: acquired ? acquired.lease : null,
+      token: acquired ? acquired.token : null,
+      owner: acquired ? owner : null,
       claimedAt: now,
-      leaseExpiresAt: now + this.ttlMs,
     });
-    this.logger.info({ arn, version: handle.version }, 'ownership gained');
+    this.logger.info({ arn, version: handle.version, fencingToken: acquired ? acquired.token : null }, 'ownership gained');
+    this.emit('ownershipGained', { arn, fencingToken: acquired ? acquired.token : null });
 
     // ADR-003 Phase 2 — also acquire the room-affinity lease so future
     // peers for this arn are directed here. Best-effort; failures here
@@ -506,7 +582,96 @@ class ChannelRouter {
     // response isn't delayed on the second Redis round-trip.
     void this._acquireRoomLease(arn);
 
-    return { owned: true, ownerNodeId: this.nodeId };
+    return { owned: true, ownerNodeId: this.nodeId, fencingToken: acquired ? acquired.token : null };
+  }
+
+  // ── fencing ──────────────────────────────────────────────────────────────
+
+  /** Lease owner string for `arn` (stable per nodeId so a restart can reclaim its zombie). */
+  _leaseOwner(arn) {
+    return `${this.nodeId}:${arn}`;
+  }
+
+  async _acquireChannelLease(arn, owner) {
+    let acquired = null;
+    acquired = await this._leaseStore.acquire(arn, {
+      owner,
+      leaseMs: this.ttlMs,
+      onFence: (event) => this._handleLeaseLost(arn, acquired && acquired.lease, event),
+    });
+    return acquired;
+  }
+
+  async _leaseOwnerNodeId(arn) {
+    if (!this._leaseStore) return null;
+    try {
+      const row = await this._leaseStore.read(arn);
+      if (!row || typeof row.owner !== 'string') return null;
+      const suffix = `:${arn}`;
+      return row.owner.endsWith(suffix) ? row.owner.slice(0, -suffix.length) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /** The claim entry for `arn` when this pod holds a live lease on it, else null. */
+  _liveClaim(arn) {
+    const entry = this._claims.get(arn);
+    if (!entry) return null;
+    if (!entry.lease) return this._leaseStore ? null : entry;
+    if (entry.lease.isLive()) return entry;
+    // isLive() fences a lease whose deadline passed; the onFence handler
+    // has (synchronously) dropped the entry.
+    return null;
+  }
+
+  /**
+   * The fencing token this pod holds for `arn`, or null when it is not the
+   * live owner (or leases are off).
+   */
+  fencingToken(arn) {
+    const entry = this._liveClaim(arn);
+    return entry ? entry.token : null;
+  }
+
+  /**
+   * Gate for an ownership-guarded write on THIS pod (router/producer
+   * creation, mesh fan-out). Refuses when this pod held the channel and its
+   * lease has since fenced, or when the caller presents a token that is not
+   * the one this pod's live lease carries.
+   *
+   * @param {string} arn
+   * @param {number|null} [token] token the caller obtained from claim()
+   * @returns {{ ok: boolean, token: number|null, reason: string }}
+   */
+  checkWrite(arn, token = null) {
+    if (!this._leaseStore) return { ok: true, token: null, reason: 'unfenced' };
+    const entry = this._liveClaim(arn);
+    if (!entry) {
+      if (this._fencedClaims.has(arn)) {
+        return { ok: false, token: null, reason: 'fenced' };
+      }
+      if (token != null) return { ok: false, token: null, reason: 'lease-lost' };
+      const resourceId = this._resourceId(arn);
+      if (this.router && this.router.isLocal(resourceId)) {
+        return { ok: false, token: null, reason: 'no-live-lease' };
+      }
+      return { ok: true, token: null, reason: 'not-owner' };
+    }
+    if (token != null && Number(token) !== entry.token) {
+      return { ok: false, token: entry.token, reason: 'stale-token' };
+    }
+    return { ok: true, token: entry.token, reason: 'live' };
+  }
+
+  /**
+   * Peer-side check: is `token` the newest fencing token Redis has handed
+   * out for `arn`? A stale owner's token is strictly smaller. True when
+   * leases are off (nothing to compare against).
+   */
+  async isCurrentToken(arn, token) {
+    if (!this._leaseStore) return true;
+    return this._leaseStore.isCurrentToken(arn, token);
   }
 
   /**
@@ -537,6 +702,7 @@ class ChannelRouter {
     const resourceId = this._resourceId(arn);
     const entry = this._claims.get(arn);
     this._claims.delete(arn);
+    this._fencedClaims.delete(arn);
 
     // Always release the registry claim if we hold it (defensive against
     // map drift from a missed onLeaseLost).
@@ -544,9 +710,10 @@ class ChannelRouter {
       try { await this.router.release(resourceId); }
       catch (err) { this.logger.warn({ arn, err: err.message }, 'router.release failed'); }
     }
-    if (entry && entry.lock) {
-      try { await entry.lock.stop(); }
-      catch (err) { this.logger.warn({ arn, err: err.message }, 'lease stop failed'); }
+    if (entry && entry.lease) {
+      // Compare-and-delete: only removes the key while it still names us.
+      try { await entry.lease.release(); }
+      catch (err) { this.logger.warn({ arn, err: err.message }, 'lease release failed'); }
     }
     // ADR-003 Phase 2 — also release the room-affinity lease. Run last
     // so the channel-owner release happens first (matches the order in
@@ -642,9 +809,9 @@ class ChannelRouter {
                             + `/api/channels/${encoded}/ws`;
     const localClaim = this._claims.get(arn);
     const claimedAtMs = localClaim ? localClaim.claimedAt : handle.claimedAt;
-    const leaseExpiresAtMs = localClaim
-      ? localClaim.leaseExpiresAt
-      : (handle.claimedAt || Date.now()) + this.ttlMs;
+    const leaseExpiresAtMs = localClaim && localClaim.lease
+      ? Date.now() + localClaim.lease.remainingMs()
+      : (localClaim ? localClaim.claimedAt : (handle.claimedAt || Date.now())) + this.ttlMs;
 
     return {
       arn,
@@ -1158,20 +1325,34 @@ class ChannelRouter {
   }
 
   /**
-   * LeasedKVLock lost the heartbeat — tear down our local handle so we
-   * stop claiming we own this channel, and let peers pick it up.
+   * The fenced lease stopped being live (renewal refused or late, Redis
+   * gone, deadline passed). It never revives: drop our claim so every
+   * ownership-guarded write on this pod refuses from now on, release the
+   * registry handle so peers can claim, and tell listeners (MeshPipeManager
+   * stops fanning this channel out). `released` is our own release() and
+   * is handled there.
    */
-  _handleLeaseLost(arn) {
+  _handleLeaseLost(arn, lease, event) {
     const entry = this._claims.get(arn);
-    if (!entry) return;
+    if (!entry || !lease || entry.lease !== lease) return;
+    if (event && event.reason === 'released') return;
     this._claims.delete(arn);
-    this.logger.warn({ arn }, 'lease lost — releasing entity claim');
+    this._fencedClaims.set(arn, entry.token);
+    this.logger.warn({ arn, fencingToken: entry.token, reason: event && event.reason },
+      'lease fenced — releasing entity claim');
+    try {
+      this.emit('ownershipLost', { arn, fencingToken: entry.token, reason: event ? event.reason : 'fenced' });
+    } catch (err) {
+      this.logger.warn({ arn, err: err.message }, 'ownershipLost listener threw');
+    }
     // Best-effort: release the entity-registry handle so peers can claim it.
     const resourceId = this._resourceId(arn);
     if (this.router && this.router.isLocal(resourceId)) {
       Promise.resolve(this.router.release(resourceId))
         .catch((err) => this.logger.warn({ arn, err: err.message }, 'post-leaseLost release failed'));
     }
+    // A fenced owner must not keep attracting the room's peers.
+    void this._releaseRoomLease(arn);
   }
 
   // Map an inbound Express request to the proxy "kind" label used in metrics.
@@ -1358,29 +1539,24 @@ class ChannelRouter {
       return;
     }
     const ownerStr = roomOwnerString(this.nodeId, arn);
-    const lock = new LeasedKVLock({
-      store: this._roomLeaseStore,
-      lockKey: arn,
-      ttlMs: this.ttlMs,
-      ownerId: ownerStr,
-      onLeaseLost: () => this._handleRoomLeaseLost(arn),
-    });
     try {
-      const acquired = await lock.start();
-      if (acquired) {
-        this._roomClaims.set(arn, { lock, claimedAt: Date.now() });
+      let acquired = null;
+      acquired = await this._roomLeaseStore.acquire(arn, {
+        owner: ownerStr,
+        leaseMs: this.ttlMs,
+        onFence: (event) => this._handleRoomLeaseLost(arn, acquired && acquired.lease, event),
+      });
+      if (acquired && acquired.lease.isLive()) {
+        this._roomClaims.set(arn, { lease: acquired.lease, claimedAt: Date.now() });
         this._updateRoomAffinityRegistrySize();
         this.logger.info({ arn, ownerStr }, 'room-affinity lease acquired');
       } else {
         // Another pod owns the room-affinity entry (re-home in flight,
-        // or our channel-claim won a stale lease race). Don't keep the
-        // half-built lock — drop it cleanly.
+        // or our channel-claim won a stale lease race).
         this.logger.info({ arn, ownerStr }, 'room-affinity lease not acquired (peer owns it)');
-        try { await lock.stop(); } catch (_) {}
       }
     } catch (err) {
       this.logger.warn({ arn, err: err && err.message, stack: err && err.stack }, 'room-affinity lease start failed');
-      try { await lock.stop(); } catch (_) {}
     }
   }
 
@@ -1408,9 +1584,10 @@ class ChannelRouter {
    * @param {string} arn
    * @returns {void}
    */
-  _handleRoomLeaseLost(arn) {
+  _handleRoomLeaseLost(arn, lease, event) {
     const entry = this._roomClaims.get(arn);
-    if (!entry) return;
+    if (!entry || (lease && entry.lease !== lease)) return;
+    if (event && event.reason === 'released') return;
     this._roomClaims.delete(arn);
     this._updateRoomAffinityRegistrySize();
     this.logger.warn({ arn }, 'room-affinity lease lost — relinquishing affinity ownership');
@@ -1428,9 +1605,9 @@ class ChannelRouter {
     if (!entry) return;
     this._roomClaims.delete(arn);
     this._updateRoomAffinityRegistrySize();
-    if (entry.lock) {
-      try { await entry.lock.stop(); }
-      catch (err) { this.logger.warn({ arn, err: err.message }, 'room-affinity lease stop failed'); }
+    if (entry.lease) {
+      try { await entry.lease.release(); }
+      catch (err) { this.logger.warn({ arn, err: err.message }, 'room-affinity lease release failed'); }
     }
   }
 }

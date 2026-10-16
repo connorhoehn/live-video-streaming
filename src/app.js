@@ -1131,7 +1131,10 @@ class Application {
         log.info({ arn, prevOwnerNodeId: handle.ownerNodeId }, 'channel orphaned — tearing down pipes');
         const mpm = this.dependencies.meshPipeManager;
         if (mpm && typeof mpm.teardownPipesForRoom === 'function') {
-          mpm.teardownPipesForRoom(arn).catch(err => {
+          // Only the orphaned owner's piped producers: if a new owner has
+          // already piped the room here (fenced takeover, lane V1), its
+          // producers must survive the old owner's orphan event.
+          mpm.teardownPipesForRoom(arn, { sourceNodeId: handle.ownerNodeId || undefined }).catch(err => {
             log.error({ arn, err: err.message }, 'failed to tear down pipes for orphaned channel');
           });
         }
@@ -1148,7 +1151,8 @@ class Application {
 
     // ChannelRouter — IVS-parity channel routing primitive.
     // Wraps ResourceRouter (entity registry of who owns each ARN) with a
-    // LeasedKVLock per channel so Redis sees `channel:owner:<arn>` and
+    // fenced lease per channel (distributed-core FencedLease, lane V1) so
+    // Redis sees `lvs:lock:channel-owner:<arn>` (+ its `:fence` token) and
     // operators can reason about ownership without poking the entity store.
     // Exposes the WHIP/WHEP/WS URL formatting and cluster topology view
     // consumed by /api/route/:arn + /api/cluster/topology.
@@ -1182,6 +1186,12 @@ class Application {
       iceTcpAddress,
     });
     this.dependencies.channelRouter = this._channelRouter;
+    // Fencing (lane V1): mesh fan-out stamps and checks the channel lease's
+    // fencing token through the router.
+    if (this.dependencies.meshPipeManager
+        && typeof this.dependencies.meshPipeManager.setOwnershipFence === 'function') {
+      this.dependencies.meshPipeManager.setOwnershipFence(this._channelRouter);
+    }
 
     // Build coordination façade — unified interface for all callers
     this.dependencies._clusterAdapter = clusterAdapter;
@@ -1381,7 +1391,7 @@ class Application {
     this.dependencies.roomMembershipSweeper = roomMembershipSweeper;
 
     this.dependencies.singletonManager = new SingletonManager({
-      // LeasedKVLock-backed election (replaces the ClusterLeaderElection
+      // FencedLease-backed election (replaces the ClusterLeaderElection
       // path). `channelRedis` carries the connected node-redis client and
       // is the same instance every singleton + channelStore + sessionStore
       // already share. `clusterAdapter` is kept for the metrics gauge hop

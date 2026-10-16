@@ -22,28 +22,9 @@ const MAX_INFLIGHT_CLAIMS = 8; // must match ChannelRouter.js line 56
 
 // ── Minimal fakes (same shape as channel-router-load-aware.test.js) ─────────
 
-function makeMemoryLeaseStore() {
-  const store = new Map();
-  return {
-    async tryClaim(key, { owner, expiresAt }) {
-      const cur = store.get(key);
-      if (cur && cur.expiresAt > Date.now()) return false;
-      store.set(key, { owner, expiresAt });
-      return true;
-    },
-    async renewIfOwner(key, owner, newExpiresAt) {
-      const cur = store.get(key);
-      if (!cur || cur.owner !== owner) {
-        const err = new Error('lease lost'); err.code = 'LEASE_LOST'; throw err;
-      }
-      cur.expiresAt = newExpiresAt;
-    },
-    async releaseIfOwner(key, owner) {
-      const cur = store.get(key);
-      if (cur && cur.owner === owner) store.delete(key);
-    },
-  };
-}
+// Fenced lease store over an in-memory Redis port (lane V1: the
+// hand-rolled LeasedKVLock store this used to mimic is gone).
+const { makeMemoryLeaseStore } = require('../helpers/fake-lease-redis');
 
 class FakeResourceRouter extends EventEmitter {
   constructor(localNodeId) {

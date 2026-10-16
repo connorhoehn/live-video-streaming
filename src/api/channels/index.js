@@ -64,6 +64,9 @@ function makeWhipHandler(deps) {
     let whipOutcome = 'fail';
     let gateAcquired = false;
     let idempotency = null;
+    // Fencing token from channelRouter.claim() (lane V1); null when this
+    // request is a proxy hop, leases are off, or the claim fell through.
+    let whipFenceToken = null;
     // hub#1233 — fall back to module log if upstream middleware didn't run
     // (older test rigs mount the router without the app's traceContext).
     if (!req.log) req.log = log;
@@ -167,6 +170,9 @@ function makeWhipHandler(deps) {
         // stamp the incremented hop header so the peer's own claim()
         // skips the placement step and goes straight to local claim.
         const claimResult = await channelRouter.claim(arnForClaim, { hopCount, req });
+        if (claimResult && claimResult.owned === true && claimResult.fencingToken != null) {
+          whipFenceToken = claimResult.fencingToken;
+        }
         if (claimResult && claimResult.owned === false) {
           const redirectTarget = claimResult.redirect || null;
           const ownerNodeId = claimResult.ownerNodeId || null;
@@ -387,6 +393,27 @@ function makeWhipHandler(deps) {
         } catch (err) {
           // Fail-open: don't block legitimate publishes if Redis blips
           req.log.warn({ err: err.message }, 'denylist check failed (fail-open)');
+        }
+      }
+      // Fencing (lane V1): router/producer creation is an ownership-guarded
+      // write. Refuse it when this pod's channel lease has fenced since the
+      // claim above (or the token it handed us is no longer the live one) —
+      // the client retries and lands on the current owner.
+      {
+        const fenceRouter = deps.channelRouter
+          || (deps.app && typeof deps.app.getChannelRouter === 'function' ? deps.app.getChannelRouter() : null);
+        const fence = fenceRouter && typeof fenceRouter.checkWrite === 'function'
+          ? fenceRouter.checkWrite(arn, whipFenceToken)
+          : { ok: true };
+        if (!fence.ok) {
+          req.log.warn({ arn, reason: fence.reason, whipFenceToken }, 'WHIP refused: channel lease fenced on this pod');
+          metrics.observeWhip('rejected', (Date.now() - whipStart) / 1000);
+          if (idempotency) {
+            releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
+          }
+          return res.status(503).set('Retry-After', '1')
+            .type('application/json')
+            .send(JSON.stringify({ error: 'channel ownership moved — retry', retryAfter: 1 }));
         }
       }
       const room = deps.roomManager.getRoom(arn) || await deps.roomManager.createRoom({ roomId: arn });

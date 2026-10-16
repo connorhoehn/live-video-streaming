@@ -116,6 +116,14 @@ const NOOP_LOGGER = {
 
 const ChannelRouter = require('../src/cluster/ChannelRouter');
 
+// Every key a fenced channel claim can leave behind (lane V1): the owner
+// key, its never-expiring fencing counter, and the room-affinity pair.
+function leaseKeysFor(arn) {
+  const ch = `lvs:lock:channel-owner:${arn}`;
+  const room = `lvs:lock:room-owner:${arn}`;
+  return [ch, `${ch}:fence`, room, `${room}:fence`];
+}
+
 // Build a ChannelRouter that uses the supplied redis client for BOTH the
 // lease store AND the anti-stampede counter (_redisClient).  We also pass
 // a minimal placement pipeline so _checkClaimWindow is actually exercised.
@@ -216,13 +224,20 @@ async function testDuplicateClaimExactlyOneWinner(client) {
     routers.flatMap(r => Array.from({ length: 10 }, () => r.claim(arn)))
   );
 
+  // Claims inside one pod are single-flight (lane V1), so the winning pod's
+  // ten calls all answer owned=true for the same lease; what must hold is
+  // that exactly ONE pod wins and the other four pods' 40 calls lose.
   const owners = results.filter(r => r.owned === true);
   const rejected = results.filter(r => r.owned === false);
+  const winningPods = new Set(owners.map(r => r.ownerNodeId));
 
-  assert.strictEqual(owners.length, 1,
-    `expected exactly 1 winner, got ${owners.length} (results snapshot: ${JSON.stringify(results.slice(0, 8))})`);
-  assert.strictEqual(rejected.length, 49,
-    `expected 49 non-owners, got ${rejected.length}`);
+  assert.strictEqual(winningPods.size, 1,
+    `expected exactly 1 winning pod, got ${winningPods.size} (results snapshot: ${JSON.stringify(results.slice(0, 8))})`);
+  assert.strictEqual(owners.length, 10, `the winning pod's 10 claims all own, got ${owners.length}`);
+  assert.strictEqual(rejected.length, 40,
+    `expected 40 non-owners, got ${rejected.length}`);
+  assert.ok(owners.every(r => r.fencingToken === owners[0].fencingToken && r.fencingToken > 0),
+    'every owned answer carries the one lease\'s fencing token');
 
   // All 49 rejected claims should agree on the same ownerNodeId (or null
   // if the router hasn't yet gossiped to the entity registry — acceptable).
@@ -237,7 +252,7 @@ async function testDuplicateClaimExactlyOneWinner(client) {
 
   // Cleanup.
   await Promise.all(routers.map(r => r.releaseAll().catch(() => {})));
-  await client.del(leaseKey);
+  await client.del(leaseKeysFor(arn));
 }
 
 /**
@@ -300,13 +315,14 @@ async function testSlotReuseAfterRelease(client) {
   assert.strictEqual(second.ownerNodeId, `sfu-0-t4-${RUN_ID}`, 'reclaim owner should be the same router');
 
   await router.release(arn);
-  await client.del(leaseKey);
+  await client.del(leaseKeysFor(arn));
 }
 
 /**
  * Test 5 — Cross-pod fencing token monotonicity: each router that
- * successfully claims a channel receives a version number (entity-registry
- * handle.version) that is strictly greater than the previous owner's.
+ * successfully claims a channel receives a fencing token (the FencedLease
+ * `INCR <key>:fence`, lane V1) that is strictly greater than the previous
+ * owner's — even when the previous owner's key was deleted out from under it.
  *
  * Validates that transfers observed by bystander routers carry ascending
  * versions, so a stale cached token from a prior owner cannot be confused
@@ -326,19 +342,15 @@ async function testFencingTokenMonotonicity(client) {
     const result = await router.claim(arn);
     assert.strictEqual(result.owned, true, `pod-${i} should own the channel`);
 
-    // Inspect the entity-registry version from the router's local handle.
     const claim = router._claims.get(arn);
     assert.ok(claim, `pod-${i}: _claims entry should exist`);
-
-    // Read the version directly off the FakeResourceRouter entry.
-    const resourceId = `channels:${arn}`;
-    const handle = router.cluster.router._byId.get(resourceId);
-    assert.ok(handle, `pod-${i}: resource handle should exist in registry`);
-    versions.push(handle.version);
+    assert.strictEqual(result.fencingToken, claim.token);
+    versions.push(result.fencingToken);
 
     await router.release(arn);
     await client.del(leaseKey); // force next pod to win the lease cleanly
   }
+  await client.del(leaseKeysFor(arn));
 
   // Each successive version must be strictly greater than the previous.
   for (let i = 1; i < versions.length; i++) {

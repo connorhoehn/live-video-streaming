@@ -160,6 +160,25 @@ ok('LeasedKVLock is a function/class', () => {
   assert.strictEqual(typeof d.LeasedKVLock, 'function');
 });
 
+// ── 6. Fenced leases (lane V1: channel ownership + singleton elections) ─────
+
+console.log('\n[6] distributed-core/cluster/leases (FencedLease, v0.48.0+)');
+
+ok('cluster/leases exports FencedLease, LeaseHeldError and the lease scripts', () => {
+  const leases = require('distributed-core/cluster/leases');
+  assert.strictEqual(typeof leases.FencedLease, 'function');
+  assert.strictEqual(typeof leases.LeaseHeldError, 'function');
+  assert.strictEqual(typeof leases.FENCED_LEASE_SCRIPTS.ACQUIRE, 'string');
+  assert.strictEqual(typeof leases.FENCED_LEASE_SCRIPTS.RENEW, 'string');
+  assert.strictEqual(typeof leases.FENCED_LEASE_SCRIPTS.RELEASE, 'string');
+});
+
+ok('installed distributed-core version is >=0.48.0', () => {
+  const pkg = require('distributed-core/package.json');
+  const [major, minor] = pkg.version.split('.').map(Number);
+  assert.ok(major > 0 || minor >= 48, `expected version >=0.48.0, got ${pkg.version}`);
+});
+
 // ── summary ──────────────────────────────────────────────────────────────────
 
 console.log(`\n  Passed: ${passed}  Failed: ${failed}\n`);

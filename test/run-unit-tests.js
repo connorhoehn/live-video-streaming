@@ -268,6 +268,9 @@ const UNIT_TESTS = [
   'api/health-info-stats-auth-gate.test.js',
   // F7 audit fix: pipe-produce must use producer.id (not pipeConsumer.id).
   'mesh/MeshPipeManager-pipe-produce-id.test.js',
+  // Lane V1 — fenced channel lease: owner killed, ownership moves once,
+  // pipes rebuilt idempotently, stale owner's writes rejected.
+  'channel-owner-failover-fenced.test.js',
   // Wave 9.5: sfu_pipe_orphan_targets gauge — silent-regression guard.
   'mesh/pipe-orphan-targets.test.js',
   // Wave 9.6: HlsMuxer mux loop — _tick state machine, cooldown, dedup, watchdog.
@@ -333,6 +336,9 @@ const NODE_TEST_FILES = [
   'managers/transport-manager.test.js',
   // F7 audit fix: pipe-produce must use producer.id (not pipeConsumer.id).
   'mesh/MeshPipeManager-pipe-produce-id.test.js',
+  // Lane V1 — fenced channel lease: owner killed, ownership moves once,
+  // pipes rebuilt idempotently, stale owner's writes rejected.
+  'channel-owner-failover-fenced.test.js',
   // Wave 9.5: sfu_pipe_orphan_targets gauge — silent-regression guard.
   'mesh/pipe-orphan-targets.test.js',
   // Wave 9.6: HlsMuxer mux loop — _tick state machine, cooldown, dedup, watchdog.

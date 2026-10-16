@@ -292,10 +292,12 @@ const egressBytes = new promClient.Counter({
 //                        race or genuine no-viewer state; degraded mode)
 //   membership_unknown — getViewerPodsForArn threw; defensive fan-to-all
 //   no_filter          — flag off or roomMembership null (legacy path)
+//   fenced             — fan-out refused: this pod's channel lease fenced
+//                        (lane V1); nothing was piped
 // 'other' included so closedSet can use it as fallback; incMeshPipeOpen
 // still bumps metricLabelDropped when coerce() falls back to 'other'.
 const _MESH_PIPE_OPEN_REASONS = closedSet(
-  ['viewer_bound', 'fallback_all', 'membership_unknown', 'no_filter', 'other'],
+  ['viewer_bound', 'fallback_all', 'membership_unknown', 'no_filter', 'fenced', 'other'],
   { fallback: 'other' }
 );
 const meshPipeOpenTotal = new promClient.Counter({

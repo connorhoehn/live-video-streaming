@@ -15,6 +15,18 @@
  *   - fanOutProducer() walks every remote and calls ensurePipe per peer;
  *     repeated calls for the same producer are no-ops on already-piped
  *     remotes.
+ *
+ * Fencing contract (lane V1 — distributed-core FencedLease):
+ *   - the room's owner stamps its channel-lease fencing token on every
+ *     mesh.pipe.produce it sends (`fenceToken`); a pod whose lease has
+ *     fenced refuses to fan out at all (`ownershipFence.checkWrite`).
+ *   - the receiving pod keeps a per-room high-water token and also asks
+ *     Redis (`ownershipFence.isCurrentToken`) whether the token is still
+ *     the newest; a stale owner's produce is rejected ("stale fencing
+ *     token"), so it can neither create producers nor rebuild pipes.
+ *   - the first produce under a NEW (larger) token retires every piped
+ *     producer of that room minted under an older token — the superseded
+ *     owner's orphans — so exactly one owner's media survives a failover.
  */
 const { EventEmitter } = require('events');
 const { withOperationTimeout, OperationTimeoutError } = require('distributed-core');
@@ -80,6 +92,10 @@ class MeshPipeManager extends EventEmitter {
     // by legacy single-node test rigs.
     roomMembership,
     pipeIdleTtlMs,
+    // Optional. ChannelRouter (or anything with checkWrite(arn) and
+    // isCurrentToken(arn, token)). Wired post-construction via
+    // setOwnershipFence() in app.js because the router is built later.
+    ownershipFence,
   }) {
     super();
     // Listener cap: RecordingManager and any future cross-pod consumers
@@ -119,6 +135,12 @@ class MeshPipeManager extends EventEmitter {
 
     // RoomMembership injection — see constructor doc above. May be null.
     this.roomMembership = roomMembership || null;
+
+    // Fencing (lane V1). roomId -> { token, sourceNodeId }: the highest
+    // channel-lease token this pod has accepted a produce under.
+    this.ownershipFence = null;
+    this._roomFence = new Map();
+    this.setOwnershipFence(ownershipFence || null);
 
     // Per-pipe last-activity timestamp (ms epoch). Updated on every
     // outbound mesh.pipe.produce send AND every inbound handleRemoteProduce
@@ -176,6 +198,86 @@ class MeshPipeManager extends EventEmitter {
       this._teardownPipesForNode(nodeId);
     };
     cm.on('member:left', this._onMemberLeft);
+  }
+
+  /**
+   * Wire the channel-ownership fence (ChannelRouter). When it emits
+   * `ownershipLost` for a room, this pod stops re-fanning that room's local
+   * producers (late-join recovery) — the new owner's media is the room's.
+   *
+   * @param {object|null} fence
+   */
+  setOwnershipFence(fence) {
+    if (this.ownershipFence && this._onOwnershipLost
+        && typeof this.ownershipFence.removeListener === 'function') {
+      try { this.ownershipFence.removeListener('ownershipLost', this._onOwnershipLost); } catch (_) {}
+    }
+    this.ownershipFence = fence || null;
+    this._onOwnershipLost = null;
+    if (fence && typeof fence.on === 'function') {
+      this._onOwnershipLost = ({ arn, fencingToken, reason } = {}) => {
+        if (!arn) return;
+        this._localArnProducers.delete(arn);
+        log.warn({ arn, fencingToken, reason }, 'channel lease fenced — this pod stops fanning the room out');
+      };
+      fence.on('ownershipLost', this._onOwnershipLost);
+    }
+  }
+
+  /**
+   * Outbound gate for an ownership-guarded write (fan-out). Returns the
+   * token to stamp, or ok:false when this pod's lease for the room fenced.
+   */
+  _outboundFence(roomId) {
+    const f = this.ownershipFence;
+    if (!f || typeof f.checkWrite !== 'function') return { ok: true, token: null, reason: 'unfenced' };
+    try {
+      return f.checkWrite(roomId);
+    } catch (err) {
+      log.warn({ arn: roomId, err: err.message }, 'ownership fence check threw — treating as unfenced');
+      return { ok: true, token: null, reason: 'check-failed' };
+    }
+  }
+
+  /**
+   * Inbound gate for mesh.pipe.produce. Throws a `FENCED` error when the
+   * token is older than one already accepted for the room, or older than
+   * the newest token Redis has handed out. On the first produce under a
+   * newer token, retires the room's piped producers minted under older
+   * tokens (the superseded owner's).
+   */
+  async _admitFencedProduce(roomId, sourceNodeId, token) {
+    const stale = (current) => {
+      const err = new Error(`stale fencing token ${token} for ${roomId} (current ${current})`);
+      err.code = 'FENCED';
+      return err;
+    };
+    const before = this._roomFence.get(roomId);
+    if (before && token < before.token) throw stale(before.token);
+    const f = this.ownershipFence;
+    if (f && typeof f.isCurrentToken === 'function') {
+      let current = true;
+      try {
+        current = await f.isCurrentToken(roomId, token);
+      } catch (err) {
+        // Redis unreachable: owners' leases fence on their own deadline, so
+        // the local high-water mark is the guard until Redis is back.
+        log.warn({ arn: roomId, err: err.message }, 'fence token check failed — using local high-water mark');
+      }
+      if (!current) throw stale('newer in Redis');
+    }
+    const hw = this._roomFence.get(roomId);
+    if (hw && token < hw.token) throw stale(hw.token);
+    if (!hw || token > hw.token) {
+      this._roomFence.set(roomId, { token, sourceNodeId });
+      if (hw) {
+        const closed = this._closePipedProducers(
+          (info) => info.roomId === roomId && (info.fenceToken == null || info.fenceToken < token),
+        );
+        log.info({ arn: roomId, token, previousToken: hw.token, previousOwner: hw.sourceNodeId, newOwner: sourceNodeId, closed },
+          'room ownership moved — retired the superseded owner\'s piped producers');
+      }
+    }
   }
 
   start() {
@@ -534,6 +636,17 @@ class MeshPipeManager extends EventEmitter {
    * tell each remote to call pipeTransport.produce on its end.
    */
   async fanOutProducer({ producer, roomId, participantId }) {
+    // Fencing (lane V1): a pod whose channel lease fenced must not pipe the
+    // room anywhere — its token is stale and the new owner's media wins.
+    const fence = this._outboundFence(roomId);
+    if (!fence.ok) {
+      log.warn({ arn: roomId, producerId: producer && producer.id, reason: fence.reason },
+        'fan-out refused: this pod no longer holds a live lease for the room');
+      _metricsIncOpen('fenced');
+      return;
+    }
+    const fenceToken = fence.token != null ? fence.token : undefined;
+
     // Track this producer for late-join recovery (CHANGE 3). Idempotent
     // — re-fanning the same producer just overwrites the map entry.
     if (producer && producer.id && roomId) {
@@ -595,7 +708,7 @@ class MeshPipeManager extends EventEmitter {
     // failures counter, per-peer _pipeActivity slot); the receive side's
     // _inflightProduces map already dedupes concurrent delivery.
     await Promise.allSettled(
-      nodes.map(remote => this._fanOutToOne({ remote, producer, roomId, participantId }))
+      nodes.map(remote => this._fanOutToOne({ remote, producer, roomId, participantId, fenceToken }))
     );
   }
 
@@ -612,7 +725,7 @@ class MeshPipeManager extends EventEmitter {
    * @param {string} args.roomId
    * @param {string} args.participantId
    */
-  async _fanOutToOne({ remote, producer, roomId, participantId }) {
+  async _fanOutToOne({ remote, producer, roomId, participantId, fenceToken }) {
     let pipe = this.pipes.get(remote.id);
     if (!pipe && this.nodeId < remote.id) {
       try {
@@ -669,6 +782,7 @@ class MeshPipeManager extends EventEmitter {
         paused: pipeConsumer.producerPaused,
         roomId,
         participantId,
+        fenceToken,
       });
 
       pipe.failures = 0;
@@ -686,6 +800,13 @@ class MeshPipeManager extends EventEmitter {
         durationMs: Date.now() - fanOutStart
       }, 'fanned out producer');
     } catch (err) {
+      if (/stale fencing token/.test(err.message)) {
+        // Not a pipe fault: the peer refused us because a newer owner holds
+        // the room. Never evict the (shared) pipe for this.
+        log.warn({ arn: roomId, remoteId: remote.id, producerId: producer.id, fenceToken, err: err.message },
+          'fan-out rejected by peer: stale fencing token');
+        return;
+      }
       pipe.failures = (pipe.failures || 0) + 1;
       log.error({ arn: roomId, remoteId: remote.id, failures: pipe.failures, maxFailures: MAX_PIPE_FAILURES, err: err.message }, 'fan-out failed');
       // "No pipe from <self>" means peer evicted their side; our pipe is
@@ -715,7 +836,7 @@ class MeshPipeManager extends EventEmitter {
                 sourceNodeId: this.nodeId, originalProducerId: producer.id,
                 id: producer.id, kind: pipeConsumer.kind,
                 rtpParameters: pipeConsumer.rtpParameters,
-                paused: pipeConsumer.producerPaused, roomId, participantId,
+                paused: pipeConsumer.producerPaused, roomId, participantId, fenceToken,
               });
               fresh.failures = 0;
               this._pipeActivity.set(remote.id, Date.now());
@@ -734,8 +855,16 @@ class MeshPipeManager extends EventEmitter {
    */
   async handleRemoteProduce({
     sourceNodeId, originalProducerId, id, kind, rtpParameters, paused,
-    roomId, participantId
+    roomId, participantId, fenceToken
   }) {
+    // Fencing (lane V1) runs before every other check, so a stale owner can
+    // neither create a producer here nor be answered "already exists".
+    // A produce without a token comes from a pre-V1 peer (rolling deploy)
+    // or a pod running without leases; it is admitted as before.
+    const token = fenceToken == null ? null : Number(fenceToken);
+    if (token != null && Number.isSafeInteger(token) && token > 0) {
+      await this._admitFencedProduce(roomId, sourceNodeId, token);
+    }
     // Idempotency guard: covers two duplicate-delivery shapes that hit
     // mediasoup's "Channel request handler with ID ... already exists"
     // error in dcore mode.
@@ -744,7 +873,8 @@ class MeshPipeManager extends EventEmitter {
     //     have the piped producer in our map. Return its id.
     if (this.pipedProducers.has(id)) {
       const existing = this.pipedProducers.get(id);
-      if (existing.sourceNodeId === sourceNodeId) {
+      if (existing.sourceNodeId === sourceNodeId
+          && (token == null || existing.fenceToken == null || existing.fenceToken === token)) {
         log.info({ producerId: id, sourceNodeId, roomId }, 'duplicate handleRemoteProduce (settled) — returning existing');
         return { id };
       }
@@ -803,8 +933,19 @@ class MeshPipeManager extends EventEmitter {
       this._inflightProduces.delete(id);
     }
 
+    // Re-check after the await: a newer owner may have taken the room while
+    // this produce was in flight. Close what we just made rather than let a
+    // stale owner's producer survive.
+    const hwNow = token != null ? this._roomFence.get(roomId) : null;
+    if (hwNow && token < hwNow.token) {
+      try { if (pipedProducer.close && !pipedProducer.closed) pipedProducer.close(); } catch (_) {}
+      const err = new Error(`stale fencing token ${token} for ${roomId} (current ${hwNow.token})`);
+      err.code = 'FENCED';
+      throw err;
+    }
     this.pipedProducers.set(pipedProducer.id, {
-      sourceNodeId, originalProducerId, kind, roomId, participantId
+      sourceNodeId, originalProducerId, kind, roomId, participantId,
+      fenceToken: token,
     });
     // Secondary-index dual-write.
     let arnSet = this._pipedByArn.get(roomId);
@@ -1000,34 +1141,55 @@ class MeshPipeManager extends EventEmitter {
     log.info({ nodeId, closedProducers }, 'member:left — outer-map cleanup done');
   }
 
-  async teardownPipesForRoom(roomId) {
+  /**
+   * @param {string} roomId
+   * @param {object} [opts]
+   * @param {string} [opts.sourceNodeId] only producers piped from this node
+   *   (the orphaned owner) — a new owner's freshly piped producers survive.
+   * @param {number} [opts.belowToken] only producers minted under an older
+   *   fencing token.
+   */
+  async teardownPipesForRoom(roomId, { sourceNodeId, belowToken } = {}) {
     if (!roomId) return 0;
+    const closed = this._closePipedProducers((info) => {
+      if (info.roomId !== roomId) return false;
+      if (sourceNodeId && info.sourceNodeId !== sourceNodeId) return false;
+      if (belowToken != null && info.fenceToken != null && info.fenceToken >= belowToken) return false;
+      return true;
+    });
+    if (closed > 0) {
+      log.info({ roomId, closed, sourceNodeId, belowToken }, 'tore down piped producers for orphaned channel');
+    }
+    return closed;
+  }
+
+  /**
+   * Close every piped producer whose info matches `predicate`, keeping
+   * `pipedProducers` and the `_pipedByArn` index in step. Returns the count.
+   */
+  _closePipedProducers(predicate) {
     let closed = 0;
     for (const [producerId, info] of this.pipedProducers) {
-      if (info && info.roomId === roomId) {
-        // Close the piped Producer via TransportManager so its observer
-        // fires and we get the same cleanup as a natural transport close.
-        const live = this.transportManager
-          && this.transportManager.getProducer
-          && this.transportManager.getProducer(producerId);
-        if (live && !live.closed) {
-          try { live.close(); } catch (_) {}
-        }
-        this.pipedProducers.delete(producerId);
-        // Bug #1 fix: maintain _pipedByArn secondary index. Without this,
-        // hasPipedProducerForArn(arn) returns true after teardown, causing
-        // WHEP fast-path to attempt consume() against a deleted producer →
-        // opaque mediasoup error → black screen.
-        const arnSet = this._pipedByArn.get(roomId);
-        if (arnSet) {
-          arnSet.delete(producerId);
-          if (arnSet.size === 0) this._pipedByArn.delete(roomId);
-        }
-        closed += 1;
+      if (!info || !predicate(info)) continue;
+      // Close the piped Producer via TransportManager so its observer
+      // fires and we get the same cleanup as a natural transport close.
+      const live = this.transportManager
+        && this.transportManager.getProducer
+        && this.transportManager.getProducer(producerId);
+      if (live && !live.closed) {
+        try { live.close(); } catch (_) {}
       }
-    }
-    if (closed > 0) {
-      log.info({ roomId, closed }, 'tore down piped producers for orphaned channel');
+      this.pipedProducers.delete(producerId);
+      // Bug #1 fix: maintain _pipedByArn secondary index. Without this,
+      // hasPipedProducerForArn(arn) returns true after teardown, causing
+      // WHEP fast-path to attempt consume() against a deleted producer →
+      // opaque mediasoup error → black screen.
+      const arnSet = this._pipedByArn.get(info.roomId);
+      if (arnSet) {
+        arnSet.delete(producerId);
+        if (arnSet.size === 0) this._pipedByArn.delete(info.roomId);
+      }
+      closed += 1;
     }
     return closed;
   }

@@ -43,9 +43,11 @@ finalization timing, pre-created join reliability.
   `RECORDING_GC_ENABLED` defaults true (`src/config/flags.js`) and is
   load-bearing.
 - Singleton workers (`RecordingGc`, `ChannelReaper`, metrics aggregator, room
-  membership sweeper) are leader-elected through dcore `LeasedKVLock` over
-  `RedisLeaseStore` (`src/cluster/singletons.js`); the 2026-05-13 split-brain
-  doc is historical.
+  membership sweeper) are leader-elected, and channel ownership is held,
+  through dcore's fenced lease (`FencedLease` via
+  `src/cluster/FencedLeaseStore.js`, lane V1 in `CHANGELOG.md`). Ownership
+  writes (WHIP producer creation, mesh pipe produce) carry the fencing token
+  and stale tokens are rejected; the 2026-05-13 split-brain doc is historical.
 - Mesh-pipe RPC over dcore peer messaging (the HTTP fan-out routes and the
   `USE_DCORE_PEER_MESSAGING` flag are gone).
 - `src/taps/TapManager.js` (Redis-persisted taps + HTTP API),

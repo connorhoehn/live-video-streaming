@@ -85,7 +85,7 @@ const handler = (deps) => async (req, res) => {
           : null,
         leaseExpiresAt: entry.leaseExpiresAt || null,
         isLocal: !!entry.isLocalLeader,
-        // Heartbeat timestamp is not exposed by LeasedKVLock; always null.
+        // Heartbeat timestamp is not exposed by FencedLease; always null.
         lastHeartbeat: null,
       };
     }

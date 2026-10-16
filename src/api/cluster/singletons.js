@@ -1,6 +1,6 @@
 // GET /api/cluster/singletons
 //
-// Operator-facing view of the SingletonManager's current LeasedKVLock
+// Operator-facing view of the SingletonManager's current fenced-lease
 // holders. Lets an operator confirm "exactly one pod holds each
 // election" without redis-cli, and distinguish split-brain risks
 // (isLocalLeader=true but Redis says someone else holds it) from
