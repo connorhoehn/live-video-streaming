@@ -8,7 +8,7 @@
  *
  * This module centralises the drain step: flip a `draining` flag (so HTTP
  * handlers can 503 new WHIP/WHEP traffic), explicitly release every
- * `channel:owner:<arn>` claim this pod holds, and wait briefly for active
+ * fenced channel-owner lease this pod holds, and wait briefly for active
  * recordings to finish flushing before the process exits.
  *
  * See: docs/proposals/distributed-core-integration/MIGRATION-READINESS.md §3

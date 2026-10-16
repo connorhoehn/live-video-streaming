@@ -1,9 +1,9 @@
 // Admin channel reaper: prune channels that no live pod has claimed
 // ownership of for longer than `olderThan`.
 //
-// Authoritative liveness signal is the `channel:owner:<arn>` Redis key
-// written by ChannelRouter (LeasedKVLock-backed). Absence of that key
-// means no pod is holding the lease — combined with `channel.createdAt
+// Authoritative liveness signal is the fenced channel-owner lease, read via
+// ChannelRouter.readLeaseOwner (FencedLeaseStore). No lease
+// means no pod is holding ownership — combined with `channel.createdAt
 // > olderThan` it's a strong "ghost" signal.
 //
 //   GET  /api/admin/channels/prune        → list candidates (no mutation)
@@ -34,7 +34,7 @@ async function findGhostChannels(deps, { olderThanSec, limit }) {
   if (!channelStore || !channelStore.redis || !channelStore.redis.client) {
     throw new Error('channelStore.redis not available');
   }
-  const redis = channelStore.redis.client;
+  const { channelRouter } = deps;
 
   const channels = await channelStore.list().catch(() => []);
   const cutoff = Date.now() - olderThanSec * 1000;
@@ -58,8 +58,12 @@ async function findGhostChannels(deps, { olderThanSec, limit }) {
     // owner, so we KEEP the channel rather than prune blind.
     let owner = null;
     let redisErr = null;
-    try { owner = await redis.get(`channel:owner:${arn}`); }
-    catch (e) { redisErr = e; }
+    try {
+      if (!channelRouter || typeof channelRouter.readLeaseOwner !== 'function') {
+        throw new Error('channelRouter not available');
+      }
+      owner = await channelRouter.readLeaseOwner(arn);
+    } catch (e) { redisErr = e; }
 
     if (redisErr) {
       kept.push({ arn, reason: 'redis-unavailable', error: redisErr.message });
@@ -67,7 +71,7 @@ async function findGhostChannels(deps, { olderThanSec, limit }) {
     }
 
     if (owner) {
-      kept.push({ arn, reason: 'has-owner', owner });
+      kept.push({ arn, reason: 'has-owner', owner: owner.nodeId || owner.owner });
       continue;
     }
 

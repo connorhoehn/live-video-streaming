@@ -26,7 +26,8 @@ const assert = require('assert');
 const { createClient } = require('redis');
 const { LeasedKVLock } = require('distributed-core');
 
-const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
+// Spare logical db (TEST_REDIS_DB, default 13); never the shared db 0.
+const REDIS_URL = require('../helpers/test-redis').testRedisUrl();
 
 // Per-run key so concurrent CI invocations don't collide.
 const LOCK_KEY = `test:lvs:election-regression:${process.pid}:${Date.now()}`;
@@ -149,6 +150,7 @@ async function main() {
   for (const l of locks) {
     try { await l.stop(); } catch { /* best effort */ }
   }
+  try { await client.del(LOCK_KEY); } catch { /* best effort */ }
   try { await client.quit(); } catch { /* best effort */ }
 
   console.log(failed === 0 ? '\nAll leader-election regression tests passed.' : `\n${failed} test(s) failed.`);

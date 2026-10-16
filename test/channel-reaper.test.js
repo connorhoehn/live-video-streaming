@@ -13,6 +13,27 @@
 
 const assert = require('assert');
 const ChannelReaper = require('../src/workers/channel-reaper');
+const ChannelRouter = require('../src/cluster/ChannelRouter');
+const FencedLeaseStore = require('../src/cluster/FencedLeaseStore');
+const { FakeLeaseRedis } = require('./helpers/fake-lease-redis');
+
+const LEASE_PREFIX = 'lvs:lock:channel-owner:';
+const QUIET = { info() {}, warn() {}, debug() {}, error() {} };
+
+// A real ChannelRouter over a real FencedLeaseStore on an in-memory Redis
+// port: ownership is read through the same API the cluster claims with.
+function makeRouterRig() {
+  const redis = new FakeLeaseRedis();
+  const store = new FencedLeaseStore({ redis, keyPrefix: LEASE_PREFIX, leaseMs: 30000 });
+  const router = new ChannelRouter({
+    cluster: { router: null, clusterManager: null },
+    nodeId: 'sfu-2',
+    leaseStore: store,
+    logger: QUIET,
+  });
+  const own = (arn) => store.acquire(arn, { owner: router._leaseOwner(arn) });
+  return { redis, store, router, own };
+}
 
 function runTest(name, fn) {
   return (async () => {
@@ -28,7 +49,7 @@ function runTest(name, fn) {
   })();
 }
 
-function makeChannelStore({ channels = [], owners = {}, onDelete } = {}) {
+function makeChannelStore({ channels = [], onDelete } = {}) {
   const deletions = [];
   return {
     deletions,
@@ -39,10 +60,9 @@ function makeChannelStore({ channels = [], owners = {}, onDelete } = {}) {
     },
     redis: {
       client: {
-        get: async (key) => {
-          const arn = key.replace(/^channel:owner:/, '');
-          return owners[arn] || null;
-        },
+        // The legacy `channel:owner:<arn>` key is never written; if the
+        // reaper reads it, this fails the test.
+        get: async (key) => { throw new Error(`reaper must not read raw redis key ${key}`); },
       },
     },
   };
@@ -56,7 +76,8 @@ async function testDeletesGhostChannel() {
   const channelStore = makeChannelStore({
     channels: [{ arn: 'arn:ghost', createdAt: longAgo }],
   });
-  const reaper = new ChannelReaper({ channelStore });
+  const { router } = makeRouterRig();
+  const reaper = new ChannelReaper({ channelStore, channelRouter: router });
   const delta = await reaper.runOnce();
   assert.strictEqual(delta.deleted, 1, 'should delete the ghost');
   assert.deepStrictEqual(channelStore.deletions, ['arn:ghost']);
@@ -68,7 +89,8 @@ async function testKeepsYoungChannel() {
   const channelStore = makeChannelStore({
     channels: [{ arn: 'arn:young', createdAt: recent }],
   });
-  const reaper = new ChannelReaper({ channelStore });
+  const { router } = makeRouterRig();
+  const reaper = new ChannelReaper({ channelStore, channelRouter: router });
   const delta = await reaper.runOnce();
   assert.strictEqual(delta.deleted, 0);
   assert.strictEqual(delta.kept, 1);
@@ -80,11 +102,24 @@ async function testKeepsChannelWithLiveOwner() {
   // someone's currently publishing. Keep.
   const longAgo = new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString();
   const channelStore = makeChannelStore({
-    channels: [{ arn: 'arn:owned', createdAt: longAgo }],
-    owners: { 'arn:owned': 'sfu-2' },
+    channels: [{ arn: 'arn:owned', createdAt: longAgo }, { arn: 'arn:expired', createdAt: longAgo }],
   });
-  const reaper = new ChannelReaper({ channelStore });
+  const { router, redis, own } = makeRouterRig();
+  await own('arn:owned');
+  await own('arn:expired');
+  redis.expire(`${LEASE_PREFIX}arn:expired`); // its TTL ran out
+  const reaper = new ChannelReaper({ channelStore, channelRouter: router });
   const delta = await reaper.runOnce();
+  assert.deepStrictEqual(channelStore.deletions, ['arn:expired'], 'only the expired lease is reaped');
+  assert.strictEqual(delta.deleted, 1);
+  assert.strictEqual(delta.kept, 1, 'the channel with a live fenced lease is kept');
+}
+
+async function testKeepsEverythingWithoutRouter() {
+  // Ownership cannot be confirmed without a router: never delete blind.
+  const longAgo = new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString();
+  const channelStore = makeChannelStore({ channels: [{ arn: 'arn:x', createdAt: longAgo }] });
+  const delta = await new ChannelReaper({ channelStore }).runOnce();
   assert.strictEqual(delta.deleted, 0);
   assert.strictEqual(delta.kept, 1);
 }
@@ -95,7 +130,7 @@ async function testRespectsLimit() {
   const channels = [];
   for (let i = 0; i < 10; i++) channels.push({ arn: `arn:ghost-${i}`, createdAt: longAgo });
   const channelStore = makeChannelStore({ channels });
-  const reaper = new ChannelReaper({ channelStore, limit: 3 });
+  const reaper = new ChannelReaper({ channelStore, channelRouter: makeRouterRig().router, limit: 3 });
   const delta = await reaper.runOnce();
   assert.strictEqual(delta.deleted, 3, 'should respect limit');
   assert.strictEqual(channelStore.deletions.length, 3);
@@ -108,8 +143,9 @@ async function testFailsSafeOnRedisFlap() {
   const channelStore = makeChannelStore({
     channels: [{ arn: 'arn:flap', createdAt: longAgo }],
   });
-  channelStore.redis.client.get = async () => { throw new Error('redis unreachable'); };
-  const reaper = new ChannelReaper({ channelStore });
+  const { router, redis } = makeRouterRig();
+  redis.failNext(5);
+  const reaper = new ChannelReaper({ channelStore, channelRouter: router });
   const delta = await reaper.runOnce();
   assert.strictEqual(delta.deleted, 0, 'must not delete when ownership cannot be checked');
   assert.strictEqual(delta.kept, 1);
@@ -122,7 +158,7 @@ async function testCountsErrorsOnDeleteFailure() {
     channels: [{ arn: 'arn:a', createdAt: longAgo }, { arn: 'arn:b', createdAt: longAgo }],
     onDelete: async (arn) => { if (arn === 'arn:a') throw new Error('boom'); },
   });
-  const reaper = new ChannelReaper({ channelStore });
+  const reaper = new ChannelReaper({ channelStore, channelRouter: makeRouterRig().router });
   const delta = await reaper.runOnce();
   assert.strictEqual(delta.deleted, 1, 'arn:b should still delete despite arn:a failing');
   assert.strictEqual(delta.errors, 1);
@@ -161,9 +197,10 @@ async function main() {
   const results = await Promise.all([
     runTest('deletes ghost channel (old + no owner)', testDeletesGhostChannel),
     runTest('keeps young channel', testKeepsYoungChannel),
-    runTest('keeps channel with live owner', testKeepsChannelWithLiveOwner),
+    runTest('keeps channel with live fenced lease, reaps the expired one', testKeepsChannelWithLiveOwner),
+    runTest('keeps everything when no router can confirm ownership', testKeepsEverythingWithoutRouter),
     runTest('respects per-tick limit', testRespectsLimit),
-    runTest('fails safe when redis.get throws', testFailsSafeOnRedisFlap),
+    runTest('fails safe when the lease read throws', testFailsSafeOnRedisFlap),
     runTest('counts errors on delete failure', testCountsErrorsOnDeleteFailure),
     runTest('no-op without redis', testNoopWithoutRedis),
     runTest('start() is no-op without redis', testStartIsNoopWithoutRedis),

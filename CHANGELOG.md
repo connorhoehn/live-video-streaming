@@ -1,5 +1,36 @@
 # Changelog
 
+## 2026-10-16 — channel reaper reads the fenced lease; spare Redis db for tests (lane V1 follow-up)
+
+- **Pre-existing bug fixed.** `ChannelReaper` and the admin prune path
+  (`src/api/admin/channels.js`) read `channel:owner:<arn>`, a key the lease
+  stopped using long before V1, so every channel looked unowned and any
+  channel older than the cutoff was reapable while a pod held it. Both now ask
+  `ChannelRouter.readLeaseOwner(arn)` (new; reads through `FencedLeaseStore`,
+  so there is one spelling of the key). It throws when ownership is
+  unknowable (Redis error, no router, no lease store) and both callers keep the
+  channel in that case. `src/app.js` already passed `channelRouter` to the
+  reaper; the admin router gets it from the shared dependencies bag.
+  Tests: `test/channel-reaper.test.js` and `test/api/admin/channels.test.js`
+  now run a real `ChannelRouter` over `FencedLeaseStore` on the in-memory
+  lease Redis and prove an owned channel is kept, an expired lease is reaped,
+  a Redis failure keeps, and the reaper never touches the legacy key.
+- **Tests no longer touch Redis db 0.** `test/helpers/test-redis.js` rewrites
+  `REDIS_URL` to logical db `TEST_REDIS_DB` (default 13, 1-15 only). Used by
+  `anti-stampede-multi-pod`, `cluster/leader-election-redis-regression` (now
+  also deletes its lock key) and `redis-pubsub-duplicate`.
+- **`anti-stampede-multi-pod` checks 3 and 6 fixed.** They still asserted the
+  pre-hub#68 `placement-claim-window:<node>` INCR key; the claim window is a
+  `RedisRateLimitStore` token-bucket hash at `lvs:rl:claim-window:<node>`.
+  Check 3 now ages the bucket's `lastRefillAt` and expects a refill; check 6
+  reads the hash (`tokens`, `lastRefillAt`) and its TTL.
+- **`createRetry` test fixed.** It still expected `Redis not connected` to be
+  transient; `712e5b1` deliberately made that fail fast. The test now asserts
+  the fail-fast behavior.
+- Not changed: `scripts/validate-channel-pinning.sh` and
+  `scripts/validate-mode-flip-safety.sh` still `redis-cli GET channel:owner:`;
+  they need a live cluster and were not run.
+
 ## 2026-10-16 — fenced channel ownership on distributed-core 0.49.0 (lane V1)
 
 Upstream refinement goal, phase U5 (`aws-agentcore/docs/upstream-refinement-goal.md`).

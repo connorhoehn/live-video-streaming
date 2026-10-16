@@ -5,9 +5,10 @@
 // src/api/admin/channels.js (which stays mounted for ad-hoc operator
 // invocation) — this is just the scheduled version.
 //
-// Ownership signal: `channel:owner:<arn>` Redis key written by
-// ChannelRouter (LeasedKVLock-backed). Absence ⇒ no pod is holding the
-// lease. Combined with `channel.createdAt > olderThan` it's a strong
+// Ownership signal: ChannelRouter.readLeaseOwner(arn), which reads the
+// fenced channel-owner lease (FencedLeaseStore). No lease ⇒ no pod owns
+// the channel. Without a channelRouter ownership cannot be confirmed, so
+// every channel is kept. Combined with `channel.createdAt > olderThan` it's a strong
 // "ghost" signal.
 //
 // Zombie-sweep (state-machine P0 / AUDIT-STATE-MACHINES-2026-06-13 #3):
@@ -94,6 +95,15 @@ class ChannelReaper {
     return Boolean(cs && cs.redis && cs.redis.client && typeof cs.list === 'function' && typeof cs.delete === 'function');
   }
 
+  /** Lease owner for `arn` through the router; throws when unknowable. */
+  async _readOwner(arn) {
+    const cr = this.channelRouter;
+    if (!cr || typeof cr.readLeaseOwner !== 'function') {
+      throw new Error('channel-reaper: no channelRouter to read ownership from');
+    }
+    return cr.readLeaseOwner(arn);
+  }
+
   /**
    * One sweep. Returns the per-tick delta. Idempotent: safe to call
    * concurrently across pods — SingletonManager guarantees only one
@@ -103,7 +113,6 @@ class ChannelReaper {
     const delta = { deleted: 0, kept: 0, errors: 0 };
     if (!this._isReady()) return delta;
 
-    const redis = this.channelStore.redis.client;
     const cutoff = this.now() - this.olderThanMs;
 
     let channels;
@@ -125,8 +134,8 @@ class ChannelReaper {
         continue;
       }
       let owner = null;
-      try { owner = await redis.get(`channel:owner:${arn}`); }
-      catch (_) { delta.kept += 1; continue; } // fail-safe: keep when redis flaps
+      try { owner = await this._readOwner(arn); }
+      catch (_) { delta.kept += 1; continue; } // fail-safe: keep when ownership is unknowable
       if (owner) { delta.kept += 1; continue; }
 
       // SessionStore gate (Wave 4): channels with a live session (any

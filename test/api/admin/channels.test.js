@@ -17,6 +17,23 @@ const express = require('express');
 const http = require('http');
 
 const channelsAdmin = require('../../../src/api/admin/channels');
+const ChannelRouter = require('../../../src/cluster/ChannelRouter');
+const FencedLeaseStore = require('../../../src/cluster/FencedLeaseStore');
+const { FakeLeaseRedis } = require('../../helpers/fake-lease-redis');
+
+// Real ChannelRouter + FencedLeaseStore over an in-memory Redis port, so the
+// prune path reads ownership through the cluster's own API.
+function makeRouterRig() {
+  const redis = new FakeLeaseRedis();
+  const store = new FencedLeaseStore({ redis, keyPrefix: 'lvs:lock:channel-owner:', leaseMs: 30000 });
+  const channelRouter = new ChannelRouter({
+    cluster: { router: null, clusterManager: null },
+    nodeId: 'sfu-2',
+    leaseStore: store,
+    logger: { info() {}, warn() {}, debug() {}, error() {} },
+  });
+  return { redis, channelRouter, own: (arn) => store.acquire(arn, { owner: channelRouter._leaseOwner(arn) }) };
+}
 
 // ── Test doubles ──────────────────────────────────────────────────────────────
 
@@ -35,7 +52,7 @@ function makeChannelStore({ channels = [], redisGet, redisAvailable = true, dele
 
 function makeApp(deps) {
   const app = express();
-  app.use('/api/admin/channels', channelsAdmin(deps));
+  app.use('/api/admin/channels', channelsAdmin({ channelRouter: makeRouterRig().channelRouter, ...deps }));
   return app;
 }
 
@@ -161,12 +178,23 @@ async function main() {
     await t('channel with live owner is kept (reason has-owner)', async () => {
       const store = makeChannelStore({
         channels: [{ arn: 'arn:ch:held', createdAt: ISO_OLD }],
-        redisGet: async (key) => key === 'channel:owner:arn:ch:held' ? 'sfu-2' : null,
       });
-      const res = await req(makeApp({ channelStore: store }),
+      const rig = makeRouterRig();
+      await rig.own('arn:ch:held');
+      const res = await req(makeApp({ channelStore: store, channelRouter: rig.channelRouter }),
         { method: 'GET', path: '/api/admin/channels/prune', token: TOKEN });
       assert.strictEqual(res.body.candidates.length, 0);
       assert.strictEqual(res.body.keptCount, 1);
+    });
+
+    await t('channel whose lease expired is a candidate', async () => {
+      const store = makeChannelStore({ channels: [{ arn: 'arn:ch:lapsed', createdAt: ISO_OLD }] });
+      const rig = makeRouterRig();
+      await rig.own('arn:ch:lapsed');
+      rig.redis.expire('lvs:lock:channel-owner:arn:ch:lapsed');
+      const res = await req(makeApp({ channelStore: store, channelRouter: rig.channelRouter }),
+        { method: 'GET', path: '/api/admin/channels/prune', token: TOKEN });
+      assert.strictEqual(res.body.candidates.length, 1);
     });
 
     await t('old + no-owner channel becomes a candidate with ageSec + name + createdAt', async () => {
@@ -187,9 +215,10 @@ async function main() {
     await t('redis.get throwing puts channel into kept (fail-safe, NOT pruned)', async () => {
       const store = makeChannelStore({
         channels: [{ arn: 'arn:ch:redisdown', createdAt: ISO_OLD }],
-        redisGet: async () => { throw new Error('ECONNREFUSED'); },
       });
-      const res = await req(makeApp({ channelStore: store }),
+      const rig = makeRouterRig();
+      rig.redis.failNext(5);
+      const res = await req(makeApp({ channelStore: store, channelRouter: rig.channelRouter }),
         { method: 'GET', path: '/api/admin/channels/prune', token: TOKEN });
       assert.strictEqual(res.body.candidates.length, 0,
         'redis-unavailable channels must NOT appear as deletion candidates');

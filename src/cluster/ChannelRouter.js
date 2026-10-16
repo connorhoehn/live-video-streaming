@@ -614,6 +614,26 @@ class ChannelRouter extends EventEmitter {
     }
   }
 
+  /**
+   * Who holds the channel lease for `arn`, per Redis. Unlike
+   * `_leaseOwnerNodeId` this THROWS when ownership cannot be determined
+   * (no lease store, Redis error), so callers that delete on absence (the
+   * channel reaper, admin prune) can fail safe instead of reading an error
+   * as "unowned".
+   *
+   * @param {string} arn
+   * @returns {Promise<{ owner: string, nodeId: string|null, expiresAt: number }|null>}
+   *   null when no live lease exists.
+   */
+  async readLeaseOwner(arn) {
+    if (!this._leaseStore) throw new Error('ChannelRouter.readLeaseOwner: no lease store configured');
+    const row = await this._leaseStore.read(arn);
+    if (!row) return null;
+    const suffix = `:${arn}`;
+    const nodeId = row.owner.endsWith(suffix) ? row.owner.slice(0, -suffix.length) : null;
+    return { owner: row.owner, nodeId, expiresAt: row.expiresAt };
+  }
+
   /** The claim entry for `arn` when this pod holds a live lease on it, else null. */
   _liveClaim(arn) {
     const entry = this._claims.get(arn);

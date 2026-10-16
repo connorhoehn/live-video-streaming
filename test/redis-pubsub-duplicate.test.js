@@ -17,7 +17,8 @@
 const assert = require('assert');
 const RedisMeshState = require('../src/services/redis-mesh-state');
 
-const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
+// Spare logical db (TEST_REDIS_DB, default 13); never the shared db 0.
+const REDIS_URL = require('./helpers/test-redis').testRedisUrl();
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

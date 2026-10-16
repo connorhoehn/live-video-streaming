@@ -44,12 +44,14 @@ function err(codeOrMsg) {
     assert.strictEqual(isTransient(wrapped), true, 'cause.code should be unwrapped');
 
     // Message-based matches.
-    assert.strictEqual(isTransient(new Error('Redis not connected')), true);
     assert.strictEqual(isTransient(new Error('Connection is closed')), true);
     assert.strictEqual(isTransient(new Error('Socket closed unexpectedly')), true);
     assert.strictEqual(isTransient(new Error('The client is closed')), true);
 
     // Non-transient errors — false.
+    // 'Redis not connected' fails fast (712e5b1): the store was never up, so
+    // retrying inside one request only adds latency.
+    assert.strictEqual(isTransient(new Error('Redis not connected')), false);
     assert.strictEqual(isTransient(new Error('validation: name required')), false);
     assert.strictEqual(isTransient(new Error('admin token missing')), false);
     const enoent = new Error('file gone'); enoent.code = 'ENOENT';

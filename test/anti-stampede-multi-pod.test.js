@@ -16,7 +16,8 @@
  *     signal: green on migration; red on regression.
  *
  * Requires a reachable Redis instance.  Skips cleanly when none is available
- * (REDIS_URL defaults to redis://localhost:6379).
+ * (REDIS_URL defaults to redis://localhost:6379; the suite always uses logical
+ * db TEST_REDIS_DB, default 13, never db 0).
  *
  * Run standalone:
  *   REDIS_URL=redis://localhost:6379 node test/anti-stampede-multi-pod.test.js
@@ -28,7 +29,8 @@ const assert = require('assert');
 const { createClient } = require('redis');
 const { EventEmitter } = require('events');
 
-const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
+// Spare logical db (TEST_REDIS_DB, default 13); never the shared db 0.
+const REDIS_URL = require('./helpers/test-redis').testRedisUrl();
 
 // Per-run namespace so parallel CI runs don't collide.
 const RUN_ID = `${process.pid}-${Date.now()}`;
@@ -116,6 +118,11 @@ const NOOP_LOGGER = {
 
 const ChannelRouter = require('../src/cluster/ChannelRouter');
 
+// The claim window is a RedisRateLimitStore token bucket (hub#68 landed):
+// one hash {tokens, lastRefillAt} per target node under this prefix.
+const BUCKET_PREFIX = 'lvs:rl:claim-window';
+const bucketKey = (targetNode) => `${BUCKET_PREFIX}:${targetNode}`;
+
 // Every key a fenced channel claim can leave behind (lane V1): the owner
 // key, its never-expiring fencing counter, and the room-affinity pair.
 function leaseKeysFor(arn) {
@@ -166,7 +173,7 @@ async function runTest(name, fn) {
  */
 async function testStampedeWindow50Concurrent(client) {
   const targetNode = `node-target-${RUN_ID}-t1`;
-  const counterKey = `placement-claim-window:${targetNode}`;
+  const counterKey = bucketKey(targetNode);
 
   // Clean slate.
   await client.del(counterKey);
@@ -256,30 +263,26 @@ async function testDuplicateClaimExactlyOneWinner(client) {
 }
 
 /**
- * Test 3 — TTL expiry: the counter resets naturally after WINDOW_SEC (10s).
- * We set the window key directly in Redis with a 1s TTL, then verify that
- * _checkClaimWindow allows redirects again after expiry.
- *
- * Uses a short manual-TTL trick instead of sleeping 10s: we inject a key
- * with TTL=1s, wait 1.1s, then verify the gate is open again.
+ * Test 3 — Bucket refill: an exhausted bucket (0 tokens) blocks, and refills
+ * with elapsed time (8 tokens per 10s window = 0.8/s).  Instead of sleeping,
+ * we age the bucket's `lastRefillAt` by 2s, which must restore ~1.6 tokens.
+ * (The pre-migration version of this test saturated an INCR key and waited
+ * for its TTL; the bucket has no such key.)
  */
 async function testCounterTtlExpiry(client) {
   const targetNode = `node-target-${RUN_ID}-t3`;
-  const counterKey = `placement-claim-window:${targetNode}`;
+  const counterKey = bucketKey(targetNode);
 
   const router = makeRouter(`sfu-0-t3-${RUN_ID}`, client);
 
-  // Saturate the window counter manually by setting it to MAX_INFLIGHT_CLAIMS+1.
-  await client.set(counterKey, '100', { EX: 1 }); // 1-second TTL
+  await client.hSet(counterKey, { tokens: '0', lastRefillAt: String(Date.now()) });
+  await client.expire(counterKey, 60);
   const blocked = await router._checkClaimWindow(targetNode);
-  assert.strictEqual(blocked, false, 'counter at 100 should block (return false)');
+  assert.strictEqual(blocked, false, 'an empty bucket should block (return false)');
 
-  // Wait for the short TTL to expire.
-  await new Promise(r => setTimeout(r, 1100));
-
-  // After TTL, the key is gone; the next INCR starts a new window from 1.
+  await client.hSet(counterKey, { tokens: '0', lastRefillAt: String(Date.now() - 2000) });
   const allowed = await router._checkClaimWindow(targetNode);
-  assert.strictEqual(allowed, true, 'after TTL expiry, counter should reset and allow');
+  assert.strictEqual(allowed, true, 'after 2s of refill the bucket should allow again');
 
   await client.del(counterKey);
 }
@@ -362,40 +365,32 @@ async function testFencingTokenMonotonicity(client) {
 }
 
 /**
- * Test 6 — Counter observability: the placement-claim-window Redis key is
- * a plain integer (SET via INCR), readable directly from Redis.  Confirms
- * the monitoring path works — any observability agent reading this key gets
- * the correct rejection count.
- *
- * POST-MIGRATION NOTE: once hub#68 lands, this counter will live in the
- * RedisRateLimitStore hash (`rl:<targetNode>` or similar).  If the key
- * structure changes, this test FAILS with a descriptive message so the
- * ops team knows to update dashboards / alerts.
+ * Test 6 — Bucket observability: the anti-stampede state is a Redis hash
+ * (`lvs:rl:claim-window:<targetNode>`: `tokens`, `lastRefillAt`) with a TTL,
+ * readable directly from Redis.  If the key shape changes this test fails so
+ * dashboards / alerts reading it get updated.
  */
 async function testCounterObservability(client) {
   const targetNode = `node-target-${RUN_ID}-t6`;
-  const counterKey = `placement-claim-window:${targetNode}`;
+  const counterKey = bucketKey(targetNode);
 
   await client.del(counterKey);
 
   const router = makeRouter(`sfu-0-t6-${RUN_ID}`, client);
 
-  // Fire 5 allowed calls.
   for (let i = 0; i < 5; i++) {
     await router._checkClaimWindow(targetNode);
   }
 
-  // The counter key must exist and hold an integer value.
-  const raw = await client.get(counterKey);
-  assert.ok(raw !== null, `counter key ${counterKey} should exist`);
-  const count = parseInt(raw, 10);
-  assert.ok(Number.isFinite(count) && count >= 5,
-    `counter value should be >= 5, got ${raw}`);
+  const bucket = await client.hGetAll(counterKey);
+  assert.ok(bucket.tokens !== undefined, `bucket hash ${counterKey} should exist with a tokens field`);
+  const tokens = parseFloat(bucket.tokens);
+  assert.ok(Number.isFinite(tokens) && tokens >= 2.9 && tokens < 4,
+    `5 takes from a full bucket of 8 should leave ~3 tokens, got ${bucket.tokens}`);
+  assert.ok(Number.isFinite(Number(bucket.lastRefillAt)), 'lastRefillAt should be a ms timestamp');
 
-  // Redis TTL must be set (EXPIRE is called on every INCR).
   const ttl = await client.ttl(counterKey);
-  assert.ok(ttl > 0 && ttl <= 10,
-    `counter TTL should be 1-10 seconds (WINDOW_SEC), got ${ttl}`);
+  assert.ok(ttl > 0 && ttl <= 60, `bucket TTL should be 1-60 seconds, got ${ttl}`);
 
   await client.del(counterKey);
 }
@@ -451,7 +446,7 @@ async function main() {
   if (!client) {
     console.log(
       `[SKIP] Redis at ${REDIS_URL} unreachable — start a local Redis to run this suite.\n` +
-      '       export REDIS_URL=redis://localhost:6379 or set REDIS_URL to your instance.'
+      '       set REDIS_URL to your instance (the suite uses db TEST_REDIS_DB, default 13).'
     );
     process.exit(0);
   }
@@ -467,7 +462,7 @@ async function main() {
     () => testDuplicateClaimExactlyOneWinner(client)
   ));
   results.push(await runTest(
-    '3. TTL expiry — counter resets after window expires',
+    '3. bucket refill — an exhausted window allows again after elapsed time',
     () => testCounterTtlExpiry(client)
   ));
   results.push(await runTest(
@@ -479,11 +474,11 @@ async function main() {
     () => testFencingTokenMonotonicity(client)
   ));
   results.push(await runTest(
-    '6. counter observability — INCR key exists + TTL set for dashboards',
+    '6. bucket observability — token-bucket hash exists + TTL set for dashboards',
     () => testCounterObservability(client)
   ));
   results.push(await runTest(
-    '7. RedisRateLimitStore migration gate [EXPECTED FAIL until hub#68 ships]',
+    '7. RedisRateLimitStore migration gate (hub#68, landed)',
     () => testRedisRateLimitStoreMigration()
   ));
 
