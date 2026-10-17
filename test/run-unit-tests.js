@@ -115,6 +115,7 @@ const UNIT_TESTS = [
   'admin-disconnect.test.js',
   'api-chat-bans.test.js',
   'api-chat-tokens.test.js',
+  'api-channel-read-streamkey.test.js',
   'api-cluster-snapshot.test.js',
   'api-health.test.js',
   'cpu-rate.test.js',

@@ -21,6 +21,22 @@ const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const { supersedeStalePublishers } = require('./supersedePublisher');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const adminAuth = require('../../auth/adminAuth');
+const { timingSafeEqual } = require('crypto');
+
+/** True when the request carries the admin bearer token (the same check adminAuth makes, without answering). */
+function presentsAdminToken(req) {
+  const expected = process.env.ADMIN_TOKEN;
+  const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
+  if (!expected || !m) return false;
+  const a = Buffer.from(m[1].trim()); const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/** A channel as anyone may read it: every field but its stream key. */
+function withoutStreamKey(ch) {
+  const { streamKey: _streamKey, stream_key: _streamKeySnake, ...rest } = ch;
+  return rest;
+}
 const opsAuth = require('../../auth/opsAuth');
 const metrics = require('../../observability/metrics');
 const clusterMetrics = require('../../observability/cluster-metrics');
@@ -1983,8 +1999,11 @@ module.exports = (deps) => {
   r.get('/:arn', async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
-      const ch = await channelStore.get(arn);
-      if (!ch) return res.status(404).json({ error: 'not found' });
+      const stored = await channelStore.get(arn);
+      if (!stored) return res.status(404).json({ error: 'not found' });
+      // The stream key mints publisher tokens (POST /:arn/participant-tokens accepts it as a
+      // bearer), so this unauthenticated read never returns it; only the admin token sees it.
+      const ch = presentsAdminToken(req) ? stored : withoutStreamKey(stored);
 
       // Add concurrent_viewers if viewerTracker is available (hub#800)
       if (deps.viewerTracker) {
