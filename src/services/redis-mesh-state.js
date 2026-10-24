@@ -68,15 +68,25 @@ class RedisMeshState {
    * socket error: every later call then failed with "The client is closed"
    * until the whole SFU process was restarted, and `_retryConnect` never ran
    * because it only covers a failed INITIAL connect.
+   *
+   * node-redis also applies the strategy to the first connect, so a backoff
+   * there made `connect()` retry forever and never reject when Redis was down:
+   * `_retryConnect` never ran and startup (and the pub/sub test) hung. Until
+   * the client has been ready once, the strategy gives up, `connect()`
+   * rejects, and `_retryConnect` owns the initial retries.
    */
   _createClient() {
+    let everReady = false;
     const c = createClient({
       url: this.redisUrl,
       socket: {
         connectTimeout: 3000,
-        reconnectStrategy: (retries) => Math.min(250 * 2 ** Math.min(retries, 5), 5000)
+        reconnectStrategy: (retries, cause) => everReady
+          ? Math.min(250 * 2 ** Math.min(retries, 5), 5000)
+          : (cause instanceof Error ? cause : new Error('Redis initial connect failed'))
       }
     });
+    c.on('ready', () => { everReady = true; });
     c.on('error', (err) => {
       if (this.connected) log.warn({ err: err?.message || String(err) }, 'redis socket error — reconnecting');
       this.connected = false;
