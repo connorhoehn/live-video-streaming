@@ -16,6 +16,8 @@
  *   6. legacy TURN_PUBLIC_URL still works when LVS_TURN_URL is unset
  *   7. STUN_PUBLIC_URL is appended in all branches
  *   8. handler reads req.user.id / req.user.sub for the username
+ *   9. TURN only for a verified stage token or req.user; the token's user
+ *      names the credential; LVS_TURN_ANONYMOUS restores the old answer
  */
 
 const assert = require('assert');
@@ -189,26 +191,104 @@ function makeRes() {
     }
   });
 
-  await test('handler falls back to "anon" when req.user is missing', async () => {
-    const prev = {
-      LVS_TURN_URL: process.env.LVS_TURN_URL,
-      LVS_TURN_STATIC_SECRET: process.env.LVS_TURN_STATIC_SECRET,
-    };
-    process.env.LVS_TURN_URL = 'turn:t.example:3478';
-    process.env.LVS_TURN_STATIC_SECRET = 'k';
-    try {
-      const handler = createIceServersHandler({});
-      const res = makeRes();
-      handler({}, res);
-      const s = res.body.iceServers[0];
-      assert.ok(s.username.endsWith(':anon'),
-        `expected username to end with :anon, got ${s.username}`);
-    } finally {
-      if (prev.LVS_TURN_URL === undefined) delete process.env.LVS_TURN_URL;
-      else process.env.LVS_TURN_URL = prev.LVS_TURN_URL;
-      if (prev.LVS_TURN_STATIC_SECRET === undefined) delete process.env.LVS_TURN_STATIC_SECRET;
-      else process.env.LVS_TURN_STATIC_SECRET = prev.LVS_TURN_STATIC_SECRET;
+  // Runs fn with TURN configured, restoring the env afterwards.
+  async function withTurnEnv(extra, fn) {
+    const keys = ['LVS_TURN_URL', 'LVS_TURN_STATIC_SECRET', 'LVS_TURN_ANONYMOUS', 'STUN_PUBLIC_URL'];
+    const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    Object.assign(process.env, { LVS_TURN_URL: 'turn:t.example:3478', LVS_TURN_STATIC_SECRET: 'k' }, extra);
+    try { await fn(); } finally {
+      for (const k of keys) {
+        if (prev[k] === undefined) delete process.env[k];
+        else process.env[k] = prev[k];
+      }
     }
+  }
+  const bearer = (tok) => ({ headers: { authorization: `Bearer ${tok}` } });
+  const tokens = {
+    pub: { arn: 'arn:x', role: 'publisher', sub: 'user-7', mid: 'm-1' },
+    sub: { arn: 'arn:x', role: 'subscriber', mid: 'm-2' },
+    chat: { arn: 'arn:x', sub: 'user-9', capabilities: ['SEND_MESSAGE'] },
+    odd: { arn: 'arn:x', role: 'publisher', sub: 'a:b c/d' },
+  };
+  const verifyToken = (tok) => {
+    if (!tokens[tok]) throw new Error('invalid signature');
+    return tokens[tok];
+  };
+
+  await test('a caller with no identity gets no TURN entry (no open relay)', async () => {
+    await withTurnEnv({ STUN_PUBLIC_URL: 'stun:s.example:3478' }, () => {
+      const res = makeRes();
+      createIceServersHandler({ verifyToken })({ headers: {} }, res);
+      assert.deepStrictEqual(res.body.iceServers, [{ urls: 'stun:s.example:3478' }]);
+      assert.strictEqual(res.statusCode, 200);
+    });
+  });
+
+  await test('an invalid or non-stage token gets no TURN entry', async () => {
+    await withTurnEnv({}, () => {
+      for (const tok of ['forged', 'chat']) {
+        const res = makeRes();
+        createIceServersHandler({ verifyToken })(bearer(tok), res);
+        assert.deepStrictEqual(res.body.iceServers, [], `token ${tok}`);
+      }
+    });
+  });
+
+  await test('a stage token gets TURN with its user in the username', async () => {
+    await withTurnEnv({}, () => {
+      const res = makeRes();
+      createIceServersHandler({ verifyToken })(bearer('pub'), res);
+      const s = res.body.iceServers[0];
+      assert.ok(s.username.endsWith(':user-7'), s.username);
+      const expected = crypto.createHmac('sha1', 'k').update(s.username).digest('base64');
+      assert.strictEqual(s.credential, expected);
+    });
+  });
+
+  await test('a token without sub falls back to its member id', async () => {
+    await withTurnEnv({}, () => {
+      const res = makeRes();
+      createIceServersHandler({ verifyToken })(bearer('sub'), res);
+      assert.ok(res.body.iceServers[0].username.endsWith(':m-2'));
+    });
+  });
+
+  await test('the user part keeps exactly one colon in the username', async () => {
+    await withTurnEnv({}, () => {
+      const res = makeRes();
+      createIceServersHandler({ verifyToken })(bearer('odd'), res);
+      const u = res.body.iceServers[0].username;
+      assert.strictEqual(u.split(':').length, 2, u);
+      assert.ok(u.endsWith(':a_b_c_d'), u);
+    });
+  });
+
+  await test('LVS_TURN_ANONYMOUS=true restores TURN for unidentified callers as "anon"', async () => {
+    await withTurnEnv({ LVS_TURN_ANONYMOUS: 'true' }, () => {
+      const res = makeRes();
+      createIceServersHandler({ verifyToken })({ headers: {} }, res);
+      assert.ok(res.body.iceServers[0].username.endsWith(':anon'));
+    });
+  });
+
+  await test('the answer is never cached', async () => {
+    await withTurnEnv({}, () => {
+      const res = makeRes();
+      const headers = {};
+      res.set = (k, v) => { headers[k] = v; return res; };
+      createIceServersHandler({ verifyToken })(bearer('pub'), res);
+      assert.strictEqual(headers['Cache-Control'], 'no-store');
+    });
+  });
+
+  await test('the default verifier is bearerAuth.verifyAny (a real RS256 stage token)', async () => {
+    const { sign } = require('../../src/auth/participantTokens');
+    const tok = sign({ arn: 'arn:aws:ivs:us-east-1:0:stage/x', role: 'publisher', userId: 'real-user' });
+    await withTurnEnv({}, () => {
+      const res = makeRes();
+      createIceServersHandler({})(bearer(tok), res);
+      assert.ok(res.body.iceServers[0].username.endsWith(':real-user'), JSON.stringify(res.body));
+    });
   });
 
   console.log(`\n${passed} passed, ${failed} failed`);

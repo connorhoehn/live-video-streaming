@@ -39,12 +39,17 @@ the values change. Set these via Secrets / sealed-secrets / SOPS in prod:
 | `LVS_TURN_TTL_SECONDS`   | SFU         | `7200`                          | `7200`                          |
 | `LVS_TURN_REALM`         | coturn      | `local-ivs.test`                | `streaming.example.com`         |
 | `ICE_TRANSPORT_POLICY`   | SFU + UI    | `all` (default)                 | `relay` for strict-NAT envs     |
+| `LVS_TURN_ANONYMOUS`     | SFU         | unset                           | unset (never `true` on a public relay) |
 | `EXTERNAL_IP`            | coturn      | unset (pod IP works on Colima)  | NLB / EIP IPv4                  |
 
 The SFU's `GET /api/ice-servers` reads `LVS_TURN_URL` +
 `LVS_TURN_STATIC_SECRET` and mints time-bound `use-auth-secret` credentials
 per browser fetch (see `src/api/ice-servers.js`). coturn validates with the
-same secret. Rotate by bumping the Secret and `kubectl rollout restart`
+same secret. Credentials go only to a caller with a valid stage token
+(`Authorization: Bearer <jwt>`, the WHIP/WHEP token), whose user is baked into
+the username; a caller without one gets the TURN-free list, so the endpoint is
+not an open relay. `LVS_TURN_ANONYMOUS=true` restores TURN for token-less
+clients. Rotate by bumping the Secret and `kubectl rollout restart`
 both `deployment/coturn` and `statefulset/sfu`.
 
 ## Local (Colima / Tilt)

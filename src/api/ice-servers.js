@@ -23,6 +23,15 @@
 //                             credential = base64(HMAC-SHA1(secret, username))
 //   LVS_TURN_TTL_SECONDS    credential lifetime; default 7200 (2h).
 //   ICE_TRANSPORT_POLICY    "all" (default) or "relay" (force-relay).
+//   LVS_TURN_ANONYMOUS      "true" hands TURN credentials to callers with no
+//                           token (local clusters whose clients send none).
+//
+// Who gets TURN: a TURN credential is a relay anyone holding it can use, so
+// the handler includes TURN entries only for a caller it can name — a valid
+// stage token (`Authorization: Bearer <jwt>`, the one WHIP/WHEP take) or a
+// `req.user` set upstream — and bakes that identity into the username.
+// Anyone else gets 200 with the TURN-free list (STUN, or empty), exactly what
+// an SFU without TURN answers, so an old client degrades instead of failing.
 //
 // Backward compat: legacy TURN_PUBLIC_URL / TURN_PUBLIC_USER /
 // TURN_PUBLIC_PASS still produce a static-cred entry when LVS_TURN_URL is
@@ -49,16 +58,20 @@ const crypto = require('crypto');
  * @param {number}            [opts.now]    epoch-ms; defaults to Date.now()
  * @param {string}            [opts.userId] identity to bake into the TURN
  *                                          username; default 'anon'
+ * @param {boolean}           [opts.turn]   false leaves every TURN entry out
+ *                                          (an unidentified caller)
  * @param {{warn: Function}}  [opts.log]    structured logger
  * @returns {{iceServers: Array<object>, iceTransportPolicy: string}}
  */
-function buildIceServersPayload({ env = process.env, now = Date.now(), userId = 'anon', log } = {}) {
+function buildIceServersPayload({ env = process.env, now = Date.now(), userId = 'anon', turn = true, log } = {}) {
   const servers = [];
   const turnUrl = env.LVS_TURN_URL || '';
   const turnSecret = env.LVS_TURN_STATIC_SECRET || '';
   const ttlSeconds = parseInt(env.LVS_TURN_TTL_SECONDS || '7200', 10);
 
-  if (turnUrl && turnSecret) {
+  if (!turn) {
+    // No identity, no relay: only the STUN entry below.
+  } else if (turnUrl && turnSecret) {
     // username encodes the expiry so coturn can validate stateless.
     const expiry = Math.floor(now / 1000) + ttlSeconds;
     const username = `${expiry}:${userId}`;
@@ -107,18 +120,49 @@ function buildIceServersPayload({ env = process.env, now = Date.now(), userId = 
   };
 }
 
+// A username is "<expiry>:<user>"; coturn reads the expiry up to the first
+// colon, and the user part is only an audit label, so keep it plain.
+function usernameLabel(id) {
+  return String(id).replace(/[^A-Za-z0-9._@-]/g, '_').slice(0, 128) || 'token';
+}
+
+const RELAY_ROLES = new Set(['publisher', 'subscriber', 'admin']);
+
+/**
+ * Who the caller is, or null. A stage token must verify and carry a stage
+ * role (a chat token does not open the relay).
+ */
+function callerIdentity(req, verifyToken) {
+  if (req.user && (req.user.id || req.user.sub)) return String(req.user.id || req.user.sub);
+  const m = ((req.headers && req.headers.authorization) || '').match(/^Bearer\s+(.+)$/);
+  if (!m) return null;
+  let decoded;
+  try { decoded = verifyToken(m[1].trim()); } catch (_) { return null; }
+  if (!decoded || !RELAY_ROLES.has(decoded.role)) return null;
+  return String(decoded.sub || decoded.mid || decoded.participantId || decoded.role);
+}
+
 /**
  * Express handler factory. Reads process.env at request time so a SIGHUP /
  * deployed env change is picked up without a process restart.
  *
- * @param {{log?: {warn: Function}}} [deps]
+ * @param {{log?: {warn: Function}, verifyToken?: (token: string) => object}} [deps]
+ *        verifyToken defaults to bearerAuth's verifyAny (RS256, HS256 fallback,
+ *        ADMIN_TOKEN wildcard).
  * @returns {import('express').RequestHandler}
  */
-function createIceServersHandler({ log } = {}) {
+function createIceServersHandler({ log, verifyToken } = {}) {
+  const verify = verifyToken || ((tok) => require('../auth/bearerAuth').verifyAny(tok));
   return function iceServersHandler(req, res) {
-    const userId =
-      (req.user && (req.user.id || req.user.sub)) || 'anon';
-    const payload = buildIceServersPayload({ userId, log });
+    const identity = callerIdentity(req, verify);
+    const anonymous = process.env.LVS_TURN_ANONYMOUS === 'true';
+    const payload = buildIceServersPayload({
+      userId: usernameLabel(identity || 'anon'),
+      turn: Boolean(identity) || anonymous,
+      log,
+    });
+    // Credentials: never cached by CloudFront or the browser.
+    if (typeof res.set === 'function') res.set('Cache-Control', 'no-store');
     res.json(payload);
   };
 }
