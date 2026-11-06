@@ -61,21 +61,17 @@ SFU repo's source. Tilt's existing rsync of `live-video-streaming/` to sibling w
 fresh across edits — no rebuild step. The direct `lvs-client` pin satisfies lvs-react's
 peer dependency without touching the registry.
 
-## Status — v0.1.0
+## What's included
 
 - `LVSProvider`, `useLVSContext`, `useSafeLVSContext` — full parity.
-- `useLVSHangout` — full parity; closes 9 React-specific gaps Agent-1 identified
-  (aggregate `connectionState`, `screenStream` MediaStream wrapper, `firstSeenAt`/`subscriberMs`
-  ghost-producer fields, `setCameraEnabled` survives stopped tracks, `'waiting-for-producer'`
-  distinct from network failure, exp-backoff stage-WS reconnect, JWT expiry preemption,
-  StrictMode epoch tagging, normalized stats stream).
-- `useLVSPublisher`, `useLVSSubscriber` — light-touch parity (zero gateway consumers today).
-- `useLVSRecordings`, `useLVSHlsPlayer`, `useLiveCaptions` — stubbed in v0.1; flesh out when a
-  consumer surfaces.
+- `useLVSHangout` — full parity, including aggregate `connectionState`, a `screenStream`
+  MediaStream wrapper, `firstSeenAt`/`subscriberMs` ghost-producer fields, `setCameraEnabled`
+  that survives stopped tracks, a `'waiting-for-producer'` state distinct from network failure,
+  exponential-backoff stage-WS reconnect, JWT expiry preemption, StrictMode epoch tagging and a
+  normalized stats stream.
+- `useLVSPublisher`, `useLVSSubscriber` — light-touch parity.
+- `useLVSRecordings`, `useLVSHlsPlayer`, `useLiveCaptions` — stubbed; to be filled in when a
+  consumer needs them.
 - Transport re-exports (`whipPublish`, `whepPublish`, `fetchIceServers`, `LVSApiError`,
   `waitForIceGather`, `formatBitrate`, `classifyNetQ`, `decodeJwt`, `decodeArn`) — proxy to
   `@connorhoehn/lvs-client` helpers (or thin local helpers where lvs-client doesn't cover).
-
-## Migration plan
-
-See `.agent/WAVE-PLAN-LVS-REACT-2026-06-01.md` for the full 7-wave plan across both tracks.

@@ -186,9 +186,12 @@ $JWT_KEY_DIR/
   private-rotation.pem   # next key (optional, rotation-in-progress state)
 ```
 
-The JWKS endpoint serves the public halves of both. Key rotation is a
-manual filesystem swap today; see `docs/auth-rs256-status.md` for the
-current state and the optional rotation-API enhancement.
+The JWKS endpoint serves the public halves of both. Rotate keys with
+`POST /api/admin/keys/rotate` (needs `OPS_TOKEN`, with `ADMIN_TOKEN` as the
+fallback). The new key becomes active and the previous one stays in the JWKS
+for `KEY_GRACE_PERIOD` seconds (default 3600) so already-issued tokens keep
+verifying. When `JWT_KEY_DIR` is writable the new key is saved there as
+`private-<kid>.pem` so it survives a pod restart.
 
 ---
 
@@ -295,8 +298,9 @@ The Grafana dashboard lives at `k8s/grafana.yaml`.
 
 `web-broadcast-shim/` still exists for back-compat with `@amazon-ivs/stage-sdk`
 consumers, but is **deprecated**. New code should use the LVS-native SDK at
-`packages/lvs-client/` (`@connorhoehn/lvs-client`). Shim deletion is tracked
-as hub#1190 (blocked on external consumer migration).
+`packages/lvs-client/` (`@connorhoehn/lvs-client`). See
+[`docs/migration/web-broadcast-shim-to-lvs-client.md`](./migration/web-broadcast-shim-to-lvs-client.md)
+for the side-by-side recipe.
 
 ### Player
 
@@ -358,9 +362,9 @@ can only increase responsiveness:
    the pod is at its signaling-handshake capacity wall and new WHIP/WHEP
    requests will start 503'ing.
 2. **`lvs_active_sessions`** (target `25` per pod) — producer+consumer
-   count. Tracks sustained media load. Calibrated from the
-   [`docs/load-baseline.md`](./load-baseline.md) measurement; raise to
-   100-200 on c5.xlarge-class hardware.
+   count. Tracks sustained media load. Calibrated from a
+   dev-cluster load measurement; raise to 100-200 on c5.xlarge-class
+   hardware.
 3. **`lvs_mediasoup_worker_cpu_pct`** (target `0.70`) — true SFU CPU,
    sourced from the C++ worker's `getResourceUsage()`. The HPA's
    `cpu` resource metric only measures the Node.js process and undercounts
@@ -417,8 +421,8 @@ denominator, RebalancePolicy moves the numerator.
 
 ## Capacity sizing
 
-A first measured baseline lives at [`docs/load-baseline.md`](./load-baseline.md):
-3-pod colima dev cluster, 7 publishers × ~23 visible consumers, 13 Mbps
+A first measured baseline came from a
+3-pod colima dev cluster: 7 publishers × ~23 visible consumers, 13 Mbps
 peak egress per pod, no 5xx, no CPU budget breach. **This is a dev-laptop
 number, not production sizing.** For real-hardware tuning, re-run
 `scripts/validate-sustained-load.sh` on your target node pool before

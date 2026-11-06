@@ -1,4 +1,4 @@
-# RUNBOOK — Recording Crash Recovery (Wave 8.7)
+# RUNBOOK — Recording Crash Recovery
 
 **Pages that land here:**
 - `RecordingCrashRateHigh` — `rate(lvs_recording_orphan_adopted_total[5m]) / clamp_min(rate(sfu_recording_started_total[5m]), 0.001) > 0.01` for 5m

@@ -1,8 +1,5 @@
 # Partition Canary
 
-**Hub:** #836 (constitution #11)  
-**Related:** DC integration Phase 2 (#793), chat fanout partition test (#287)
-
 ## Purpose
 
 Validates split-brain resistance after distributed-core integration Phase 2
@@ -141,7 +138,5 @@ If the test fails:
 
 ## See also
 
-- `docs/proposals/distributed-core-integration/MIGRATION-READINESS.md` §2
-  (Phase 2 ResourceRouter contract)
 - `src/cluster/coordination.js` (façade wrapping ResourceRouter)
 - `docker-compose.test.yml` (cluster topology)

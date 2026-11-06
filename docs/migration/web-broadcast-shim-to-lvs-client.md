@@ -4,8 +4,7 @@
 `web-broadcast-shim/`) is deprecated. New code should use the LVS-native
 `@connorhoehn/lvs-client` SDK under `packages/lvs-client/`.
 
-This guide is the side-by-side migration recipe. Removal of the old
-shim is tracked in hub#1190.
+This guide is the side-by-side migration recipe.
 
 ## TL;DR
 
@@ -183,11 +182,8 @@ it during a migration window:
 
 ## When the shim goes away
 
-Removal is tracked in hub#1190 and gated on:
-1. Gateway adoption of `@connorhoehn/lvs-client` (hub#1179 follow-up).
-2. OrgIQ adoption (separate follow-up).
-3. One full minor passing with the deprecation warning live, no new
-   issues filed.
-
-Once those are met, the `web-broadcast-shim/` directory and the
-`G1 Web Broadcast SDK shim` matrix row in ROADMAP.md are removed.
+The `web-broadcast-shim/` directory will be removed once:
+1. The gateway has adopted `@connorhoehn/lvs-client`.
+2. OrgIQ has adopted it.
+3. One full minor release has shipped with the deprecation warning live and
+   no new issues filed.
