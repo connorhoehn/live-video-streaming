@@ -80,6 +80,9 @@ override.
 | `JWT_KEY_DIR` | `./keys` | required for RS256 | Directory containing JWKS private/public keys (`private.pem`, `private-rotation.pem`, JWKS-served public keys) |
 | `JWT_SECRET` | — | required for HS256 fallback | Shared secret if RS256 not configured |
 | `WHEP_REQUIRE_AUTH` | `false` | — | Set to `true` to require a JWT for every WHEP request |
+| `LVS_SERVICE_TOKEN` | — | **required for `/api/sessions`** | The only credential `/api/sessions` (create, join, refresh-token, end, by-lobby) accepts; set to platform-api's `VIDEO_SERVICE_TOKEN`. User tokens are refused because LVS cannot apply platform-api's lobby rules. A hard end always needs it |
+| `LVS_AUTH_BYPASS` | `false` | — | Dev only, ignored when `NODE_ENV=production`: opens `/api/sessions` without the service token (never a hard end) |
+| `LVS_WEBHOOK_ALLOWED_HOSTS` | — | needed for internal receivers | Comma-separated exact hostnames that `/api/event-subscriptions` may target even though they resolve to private or loopback addresses (e.g. `social-platform-api`). Everything else must resolve to public addresses; link-local (169.254/16) is always refused |
 
 ### Recording & HLS
 

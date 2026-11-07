@@ -21,6 +21,7 @@ const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const { supersedeStalePublishers } = require('./supersedePublisher');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const adminAuth = require('../../auth/adminAuth');
+const recordingAuth = require('../../auth/recordingAuth');
 const { timingSafeEqual } = require('crypto');
 
 /** True when the request carries the admin bearer token (the same check adminAuth makes, without answering). */
@@ -1510,11 +1511,18 @@ module.exports = (deps) => {
     }
   });
 
+  // Recording artifacts need a credential scoped to the arn (security review
+  // 2026-11-06: they were public with `Access-Control-Allow-Origin: *`).
+  // Media routes also take a playback token in ?token= because <video src>
+  // and <img src> cannot send headers; the list takes Bearer only.
+  const recordingMediaAuth = recordingAuth(channelStore, { allowQueryToken: true });
+  const recordingListAuth = recordingAuth(channelStore);
+
   // GET /:arn/recordings/:recordingId/thumbnail.jpg — recording-specific
   // thumbnail (the first-frame poster generated post-recording). Different
   // from the live thumbnail above. Served from disk for LocalBackend; for
   // S3/etc the recording row's thumbnailUrl points directly at the backend.
-  r.get('/:arn/recordings/:recordingId/thumbnail.jpg', async (req, res) => {
+  r.get('/:arn/recordings/:recordingId/thumbnail.jpg', recordingMediaAuth, async (req, res) => {
     if (!req.log) req.log = log;
     try {
       const arn = decodeURIComponent(req.params.arn);
@@ -1526,8 +1534,7 @@ module.exports = (deps) => {
       const p = path.join(dir, arnSafe, recordingId, 'thumbnail.jpg');
       if (!fs.existsSync(p)) return res.status(404).type('text/plain').send('thumbnail not found');
       res.setHeader('Content-Type', 'image/jpeg');
-      res.setHeader('Cache-Control', 'public, max-age=86400');
-      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cache-Control', 'private, no-store');
       fs.createReadStream(p).pipe(res);
     } catch (e) {
       req.log.error({ err: e.message }, 'recording thumbnail serve failed');
@@ -1536,14 +1543,14 @@ module.exports = (deps) => {
   });
 
   // GET /:arn/recordings/:recordingId/segments/:filename — stream a recorded
-  // MP4 segment. Range-aware so the browser can seek. Public read (recording
-  // metadata already exposes the segment list to anyone who can hit
-  // /:arn/recordings); if you need stricter ACLs, add an auth check here
-  // matching whatever gates /:arn/recordings.
+  // MP4 segment or the transcript. Range-aware so the browser can seek.
+  // Auth: recordingAuth scoped to :arn (admin / stream key / participant JWT
+  // as Bearer, or a playback token in ?token= for <video src>). Responses are
+  // private and carry no wildcard CORS.
   //
   // Filename must match recording_NNNNN.mp4 exactly — guards against path
   // traversal (e.g. ../../../etc/passwd).
-  r.get('/:arn/recordings/:recordingId/segments/:filename', async (req, res) => {
+  r.get('/:arn/recordings/:recordingId/segments/:filename', recordingMediaAuth, async (req, res) => {
     if (!req.log) req.log = log;
     try {
       const arn = decodeURIComponent(req.params.arn);
@@ -1574,8 +1581,7 @@ module.exports = (deps) => {
       const contentType = filename.endsWith('.json') ? 'application/json' : 'video/mp4';
       res.setHeader('Content-Type', contentType);
       res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('Cache-Control', 'public, max-age=3600');
-      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cache-Control', 'private, no-store');
 
       if (range) {
         // Parse `bytes=START-END` — END is optional.
@@ -1624,8 +1630,8 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  // GET /:arn/recordings — list past recordings for channel
-  r.get('/:arn/recordings', async (req, res) => {
+  // GET /:arn/recordings — list past recordings for channel (Bearer scoped to :arn)
+  r.get('/:arn/recordings', recordingListAuth, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
       if (!recordingManager) return res.json([]);
@@ -1646,7 +1652,9 @@ module.exports = (deps) => {
   // Only events whose `type` starts with `recording.` are forwarded;
   // producer.added / participant.left etc are filtered out so dashboard
   // traffic stays linear in compose job count, not in producer churn.
-  r.get('/recordings/events', (req, res) => {
+  //
+  // Auth: ADMIN_TOKEN — the stream spans every channel.
+  r.get('/recordings/events', adminAuth, (req, res) => {
     if (!deps.streamEventsHub || typeof deps.streamEventsHub.subscribeAll !== 'function') {
       return res.status(503).type('text/plain').send('streamEventsHub unavailable');
     }

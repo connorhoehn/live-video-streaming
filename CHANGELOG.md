@@ -1,5 +1,33 @@
 # Changelog
 
+## 2026-11-07 — sessions, recordings and webhooks behind auth (security fix package 3)
+
+- **`/api/sessions` takes only the service token.** Create, join,
+  refresh-token, end and by-lobby accept `Bearer $LVS_SERVICE_TOKEN`
+  (platform-api's `VIDEO_SERVICE_TOKEN`) and nothing else; a Cognito user
+  token used to mint a publisher token for any session under a body-supplied
+  `userId`, skipping platform-api's lobby checks. `LVS_AUTH_BYPASS` (never in
+  production) still opens the participant routes for local stacks. A hard end
+  (`hard: true`, or no `participantId`) always needs the service token. The
+  reflective CORS on `/end` is gone.
+- **Recording artifacts need a credential for the arn.** `GET
+  /api/channels/:arn/recordings`, `/recordings/:id/segments/:file` (MP4s and
+  `transcript.json`) and `/recordings/:id/thumbnail.jpg` accept the admin
+  token, the stream key, a participant JWT or a playback token for the arn
+  (`src/auth/recordingAuth.js`). Only a playback token may ride in `?token=`
+  (for `<video src>`). No `Access-Control-Allow-Origin: *`; `Cache-Control:
+  private, no-store`. The cross-channel SSE `/api/channels/recordings/events`
+  is admin-only. The dashboard mints a playback token per channel
+  (`ui/src/hooks/usePlaybackToken.ts`) and reads the SSE stream with fetch
+  and its admin bearer.
+- **`/api/event-subscriptions` is ops-only** and refuses targets that resolve
+  to private, loopback, link-local, CGNAT or reserved addresses
+  (`src/utils/webhookTarget.js`); internal receivers go in
+  `LVS_WEBHOOK_ALLOWED_HOSTS`.
+- Tests: `test/api/sessions/sessions-service-auth.test.js`,
+  `test/api/channels/recordings-auth.test.js`,
+  `test/api/event-subscriptions-auth.test.js`.
+
 ## 2026-11-07 — legacy signalling surface removed (security fix package 2)
 
 - **Removed.** The socket.io room/webrtc/call signalling events

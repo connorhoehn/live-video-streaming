@@ -24,6 +24,7 @@
 
 const express = require('express');
 const { sign: signParticipantToken } = require('../../auth/participantTokens');
+const { isServiceToken } = require('../../middleware/cognito-auth');
 const log = require('../../log').child({ subsystem: 'api-sessions' });
 
 const crypto = require('crypto');
@@ -48,17 +49,50 @@ function mintParticipantId() {
     `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+// Dev escape hatch: LVS_AUTH_BYPASS=true outside production.
+function devBypassActive() {
+  return process.env.LVS_AUTH_BYPASS === 'true' && process.env.NODE_ENV !== 'production';
+}
+
+/**
+ * The lifecycle routes take only the service credential (LVS_SERVICE_TOKEN,
+ * constant-time compare). These routes mint publisher/subscriber tokens for
+ * an identity named in the body, and LVS has no lobby rules of its own — the
+ * caller (platform-api) decides who may join which lobby. Accepting a user's
+ * Cognito token here let any signed-in user mint a token for any session as
+ * anyone, bypassing those checks, so user tokens are refused.
+ *
+ * LVS_AUTH_BYPASS=true (never in production) still opens the routes for
+ * local stacks that run without a service token; `req.serviceCaller` stays
+ * false then, which keeps hard-end closed (see /:id/end).
+ */
+function requireServiceToken(req, res, next) {
+  const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
+  if (m && isServiceToken(m[1].trim())) {
+    req.serviceCaller = true;
+    req.authMode = 'service';
+    return next();
+  }
+  if (devBypassActive()) {
+    log.warn({ path: req.path }, 'LVS_AUTH_BYPASS active — /api/sessions without the service token');
+    return next();
+  }
+  return res.status(401).json({
+    error: 'auth_failed',
+    reason: m ? 'service token required' : 'missing Bearer token',
+  });
+}
+
 module.exports = (deps) => {
   const router = express.Router();
   const { channelStore, sessionStore } = deps;
 
-  // Cognito JWT validation is wired PER-ROUTE on the lifecycle endpoints
+  // The service gate is wired PER-ROUTE on the lifecycle endpoints
   // (POST /, /:id/join, /:id/end, /:id/refresh-token, GET /by-lobby/*).
-  // Mount-level cognito would also gate the /api/sessions/<arn>/* channels-router
-  // alias (mounted alongside this router at the same prefix), but those alias
-  // routes use participant tokens / stream keys — not Cognito — so the gates
-  // must be disjoint. Tests that don't pass cognitoAuth get a no-op pass-through.
-  const cognitoAuth = deps.cognitoAuth || ((_req, _res, next) => next());
+  // A mount-level gate would also catch the /api/sessions/<arn>/* channels-
+  // router alias mounted at the same prefix, which uses participant tokens /
+  // stream keys, so the gates must stay disjoint.
+  const serviceAuth = requireServiceToken;
 
   // Per-route body parser — there is no app-level express.json() (a global
   // parser would defeat route-level {limit} caps elsewhere), so the four
@@ -72,7 +106,7 @@ module.exports = (deps) => {
   // Body: { name?, type?, creatorId, metadata?, lobbyName?, findOrCreate?, expiresInSec? }
   // Returns: { sessionId, channelArn, createdAt, joinUrl, viewerUrl, hostToken,
   //            lobbyName?, sessionFound? }
-  router.post('/', cognitoAuth, jsonBody, async (req, res) => {
+  router.post('/', serviceAuth, jsonBody, async (req, res) => {
     try {
       const {
         name, type, creatorId, metadata,
@@ -218,7 +252,7 @@ module.exports = (deps) => {
   // 404 if no active session exists for that name.
   //
   // Replaces the gateway's CallStateStore lobby-name lookup for video calls.
-  router.get('/by-lobby/:lobbyName', cognitoAuth, async (req, res) => {
+  router.get('/by-lobby/:lobbyName', serviceAuth, async (req, res) => {
     try {
       if (!sessionStore || !sessionStore.connected) {
         return res.status(503).json({ error: 'sessionStore unavailable' });
@@ -249,7 +283,7 @@ module.exports = (deps) => {
   // ── POST /api/sessions/:id/join ────────────────────────────────────────────
   // Body: { userId, displayName, role? }
   // Returns: { token, websocketUrl, expiresAt, participantId, role, displayName }
-  router.post('/:id/join', cognitoAuth, jsonBody, async (req, res) => {
+  router.post('/:id/join', serviceAuth, jsonBody, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.id);
       const { userId, displayName, role } = req.body || {};
@@ -326,7 +360,7 @@ module.exports = (deps) => {
   // issuing the new token. Same TTL as initial join (1 hour). The caller
   // (lvs-react via getAuthToken hook) re-issues this just before the old
   // token's exp.
-  router.post('/:id/refresh-token', cognitoAuth, jsonBody, async (req, res) => {
+  router.post('/:id/refresh-token', serviceAuth, jsonBody, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.id);
       const { participantId, role } = req.body || {};
@@ -396,22 +430,21 @@ module.exports = (deps) => {
   // ── POST /api/sessions/:id/end ─────────────────────────────────────────────
   // Body: { reason?, participantId?, hard? }
   //   - participantId present + !hard → soft-end: decrement count; if 0 → hard-end
-  //   - hard=true OR no participantId → hard-end immediately
-  //   - sendBeacon text/plain bodies accepted (legacy gateway behavior)
+  //   - hard=true OR no participantId → hard-end immediately; needs the
+  //     service token even when the dev bypass is on (403 otherwise)
   // Returns: { sessionId, endedAt, durationMs, participantsRemaining? }
-  router.post('/:id/end', cognitoAuth, jsonBody, async (req, res) => {
-    // Reflective CORS so a sendBeacon from a third-party origin (gateway
-    // running on a different host than the SFU) is accepted regardless of
-    // the global cors() defaults.
-    const origin = req.headers.origin;
-    if (origin) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
-    }
+  router.post('/:id/end', serviceAuth, jsonBody, async (req, res) => {
+    // (No reflective CORS any more: a browser sendBeacon cannot carry the
+    // service token, so browser-direct calls are not a supported caller.)
     try {
       const arn = decodeURIComponent(req.params.id);
       const body = (req.body && typeof req.body === 'object') ? req.body : {};
       const { participantId, hard } = body;
+
+      // Ending the session for everyone is a service decision.
+      if ((hard || !participantId) && !req.serviceCaller) {
+        return res.status(403).json({ error: 'hard end requires the service token' });
+      }
 
       const channel = await channelStore.get(arn);
       if (!channel) {

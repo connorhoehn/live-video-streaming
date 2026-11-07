@@ -343,6 +343,13 @@ export const api = {
   listProducers:  ()             => call<Producer[]>('/api/producers'),
   listTaps:       (arn: string)  => call<Tap[]>(`/api/channels/${encodeURIComponent(arn)}/taps`),
   listRecordings: (arn: string)  => call<Recording[]>(`/api/channels/${encodeURIComponent(arn)}/recordings`),
+  // Short-lived playback token for one channel. Recording media URLs carry it
+  // as ?token= because <video src> / <img src> cannot send a Bearer header.
+  mintPlaybackToken: (arn: string) =>
+    call<{ token: string; expiresAt: string }>(
+      `/api/channels/${encodeURIComponent(arn)}/playback-tokens`,
+      { method: 'POST', body: { ttlSeconds: 3600 } },
+    ),
   // POST /compose — returns 202 with the new (or existing in-flight) job.
   // Callers poll `getComposeJob` on the returned jobId until status is
   // 'ok' or 'failed'. Optional body lets the caller force a recompose

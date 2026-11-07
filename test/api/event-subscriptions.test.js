@@ -8,6 +8,13 @@ const assert = require('assert');
 const express = require('express');
 const http = require('http');
 
+// The router is ops-only and resolves webhook hosts; these tests present the
+// admin token (opsAuth's fallback while OPS_TOKEN is unset) and stub DNS.
+// Auth and target validation are covered in event-subscriptions-auth.test.js.
+const ADMIN = 'event-subs-crud-admin';
+process.env.ADMIN_TOKEN = ADMIN;
+delete process.env.OPS_TOKEN;
+
 const subscriptionsRouter = require('../../src/api/event-subscriptions');
 
 // ── Test doubles ──────────────────────────────────────────────────────────────
@@ -36,7 +43,10 @@ function makeDispatcher(overrides = {}) {
 
 function makeApp(deps) {
   const app = express();
-  app.use('/', subscriptionsRouter(deps));
+  app.use('/', subscriptionsRouter({
+    webhookTargetLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    ...deps,
+  }));
   return app;
 }
 
@@ -47,7 +57,7 @@ function req(app, { method, path = '/', body = null }) {
       const port = server.address().port;
       const opts = {
         hostname: '127.0.0.1', port, path, method,
-        headers: { 'content-type': 'application/json', 'content-length': 0 },
+        headers: { 'content-type': 'application/json', 'content-length': 0, authorization: `Bearer ${ADMIN}` },
       };
       const payload = body ? JSON.stringify(body) : null;
       if (payload) opts.headers['content-length'] = Buffer.byteLength(payload);

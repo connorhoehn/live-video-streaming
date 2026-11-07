@@ -18,6 +18,7 @@ import { cn } from '../../lib/cn';
 import { useUI } from '../../components/UIProvider';
 import type { UseChannelsResult } from '../../hooks/useChannels';
 import { useRecordingEvents, type RecordingEvent } from '../../hooks/useRecordingEvents';
+import { usePlaybackToken, withPlaybackToken } from '../../hooks/usePlaybackToken';
 
 // ---------- shared shapes ----------
 
@@ -38,12 +39,14 @@ export interface RecordingWithChannel extends Recording {
 
 // ---------- shared helpers ----------
 
-// HTTP routes added in src/api/channels/index.js.
-function segmentUrl(arn: string, recordingId: string, filename: string): string {
-  return `/api/channels/${encodeURIComponent(arn)}/recordings/${encodeURIComponent(recordingId)}/segments/${encodeURIComponent(filename)}`;
+// HTTP routes added in src/api/channels/index.js. Both need a credential
+// scoped to the channel; <video>/<img> cannot send headers, so the URL
+// carries a playback token (see usePlaybackToken).
+function segmentUrl(arn: string, recordingId: string, filename: string, token: string | null): string {
+  return withPlaybackToken(`/api/channels/${encodeURIComponent(arn)}/recordings/${encodeURIComponent(recordingId)}/segments/${encodeURIComponent(filename)}`, token);
 }
-function thumbnailUrl(arn: string, recordingId: string): string {
-  return `/api/channels/${encodeURIComponent(arn)}/recordings/${encodeURIComponent(recordingId)}/thumbnail.jpg`;
+function thumbnailUrl(arn: string, recordingId: string, token: string | null): string {
+  return withPlaybackToken(`/api/channels/${encodeURIComponent(arn)}/recordings/${encodeURIComponent(recordingId)}/thumbnail.jpg`, token);
 }
 
 // segments[].key / tracks[].file look like "<arnSafe>/<recId>/<filename>.mp4".
@@ -436,6 +439,7 @@ function RecordingCard({
   onClick: () => void;
 }) {
   const id = rec.recordingId || rec.id || '';
+  const mediaToken = usePlaybackToken(rec.arn);
   const state = recordingCardState(rec);
   const legCount = nonEmptyTrackCount(rec);
   return (
@@ -446,7 +450,7 @@ function RecordingCard({
         endIso={rec.endedAt}
         durationSec={(rec.durationMs ?? 0) / 1000}
         participantCount={legCount || undefined}
-        thumbnailUrl={thumbnailUrl(rec.arn, id)}
+        thumbnailUrl={mediaToken ? thumbnailUrl(rec.arn, id, mediaToken) : undefined}
         label={rec.channelName}
         status="ready"
         onClick={onClick}
@@ -578,6 +582,7 @@ function RecordingPlayer({
   // selection.
   const [playerKey, setPlayerKey] = useState(0);
   const id = recording.recordingId || recording.id || '';
+  const mediaToken = usePlaybackToken(recording.arn);
 
   // Cancel any in-flight poll if the modal closes mid-compose.
   const pollTimerRef = useRef<number | null>(null);
@@ -599,7 +604,7 @@ function RecordingPlayer({
           ?? extractMp4Filename(t.url)
           ?? extractMp4Filename(t.key);
         if (!filename) return null;
-        const url = segmentUrl(recording.arn, id, filename);
+        const url = segmentUrl(recording.arn, id, filename, mediaToken);
         if (seen.has(url)) return null;
         seen.add(url);
         return {
@@ -611,7 +616,7 @@ function RecordingPlayer({
         };
       })
       .filter((s): s is VideoPlayerSource => s !== null);
-  }, [recording, id]);
+  }, [recording, id, mediaToken]);
 
   const sources = useMemo<VideoPlayerSource[]>(() => {
     // We surface everything that's playable so the user can switch
@@ -628,7 +633,7 @@ function RecordingPlayer({
         ?? extractMp4Filename(composedKey)
         ?? 'composed.mp4';
       out.push({
-        url: segmentUrl(recording.arn, id, fn),
+        url: segmentUrl(recording.arn, id, fn, mediaToken),
         label: 'Grid view',
         sizeBytes: recording.composedSegment?.size,
       });
@@ -637,14 +642,14 @@ function RecordingPlayer({
     for (const [i, s] of segs.entries()) {
       const filename = segmentFilename(s) ?? `recording_${i.toString().padStart(5, '0')}.mp4`;
       out.push({
-        url: segmentUrl(recording.arn, id, filename),
+        url: segmentUrl(recording.arn, id, filename, mediaToken),
         label: `Segment ${i + 1}`,
         sizeBytes: s.size,
       });
     }
     for (const t of trackSources) out.push(t);
     return out;
-  }, [recording.composedSegment, recording.segments, recording.arn, id, trackSources]);
+  }, [recording.composedSegment, recording.segments, recording.arn, id, trackSources, mediaToken]);
 
   // The "Compose grid" affordance only shows when there's something to
   // compose: ≥2 non-empty legs, and we don't already have a composed mp4.

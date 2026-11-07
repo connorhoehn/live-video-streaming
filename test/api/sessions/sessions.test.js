@@ -12,6 +12,11 @@
 
 const assert = require('assert');
 
+// The lifecycle routes take only the service token; every request below
+// carries it unless a test passes its own headers.
+const SERVICE_TOKEN = 'sessions-test-service-token';
+process.env.LVS_SERVICE_TOKEN = SERVICE_TOKEN;
+
 // ── Stub participantTokens.sign before loading the router ──────────────────
 
 let signShouldThrow = false;
@@ -98,7 +103,7 @@ function request(app, method, path, body, extraHeaders) {
         headers: Object.assign({
           'Content-Type': contentType,
           'Content-Length': Buffer.byteLength(bodyStr),
-        }, extraHeaders || {}),
+        }, extraHeaders === undefined ? { Authorization: `Bearer ${SERVICE_TOKEN}` } : extraHeaders),
       };
       const req = http.request(options, (res) => {
         let data = '';
@@ -310,23 +315,21 @@ async function main() {
 
   // ── hub#992 — sendBeacon + 404/410 stale-session UX ──────────────────────
 
-  await test('POST /sessions/:id/end — sendBeacon-shaped text/plain body works', async () => {
-    // navigator.sendBeacon() with a string payload sends Content-Type:
-    // text/plain. express.json() ignores non-JSON, leaving req.body
-    // undefined; the handler only reads req.params so this MUST succeed.
-    // The body content itself is irrelevant (browsers often send an empty
-    // string or a small "tab-closing" marker).
+  await test('POST /sessions/:id/end — text/plain body works for the service caller, no reflected CORS', async () => {
+    // A text/plain body leaves req.body unparsed; the handler then treats
+    // it as a hard end, which the service token may do. The old reflective
+    // CORS for browser sendBeacon is gone: a beacon cannot carry the token.
     const ch = { arn: BASE_ARN, createdAt: new Date(Date.now() - 1000).toISOString() };
     const app = buildDispatcher({ channelStore: makeChannelStore({ stored: ch }) });
     const { status, body, headers } = await request(
       app, 'POST', `/sessions/${encodeURIComponent(BASE_ARN)}/end`,
       'tab-closing', // raw text/plain string body
-      { Origin: 'https://gateway.example.com' },
+      { Origin: 'https://gateway.example.com', Authorization: `Bearer ${SERVICE_TOKEN}` },
     );
-    assert.strictEqual(status, 200, `sendBeacon-shaped POST should succeed, got ${status}`);
+    assert.strictEqual(status, 200, `service-token text/plain POST should succeed, got ${status}`);
     assert.strictEqual(body.sessionId, BASE_ARN);
-    assert.strictEqual(headers['access-control-allow-origin'], 'https://gateway.example.com',
-      'CORS Allow-Origin should reflect the request origin (sendBeacon cross-origin support)');
+    assert.strictEqual(headers['access-control-allow-origin'], undefined,
+      'the caller Origin must not be reflected');
   });
 
   await test('POST /sessions/:id/end — double-end is idempotent (2nd hit still 200)', async () => {
@@ -389,7 +392,7 @@ async function main() {
     app.use(express.json());
     app.use('/sessions', cognitoAuth, sessionsFactory({ channelStore: makeChannelStore() }));
 
-    const { status, body } = await request(app, 'POST', '/sessions', { creatorId: 'u1' });
+    const { status, body } = await request(app, 'POST', '/sessions', { creatorId: 'u1' }, {});
 
     process.env.LVS_AUTH_BYPASS = savedBypass !== undefined ? savedBypass : '';
     process.env.COGNITO_USER_POOL_ID = savedPoolId !== undefined ? savedPoolId : '';
@@ -416,7 +419,7 @@ async function main() {
     app.use(express.json());
     app.use('/sessions', cognitoAuth, sessionsFactory({ channelStore: makeChannelStore() }));
 
-    const { status } = await request(app, 'POST', '/sessions', { creatorId: 'bypass-user' });
+    const { status } = await request(app, 'POST', '/sessions', { creatorId: 'bypass-user' }, {});
 
     process.env.LVS_AUTH_BYPASS = savedBypass !== undefined ? savedBypass : '';
     process.env.COGNITO_USER_POOL_ID = savedPoolId !== undefined ? savedPoolId : '';
@@ -441,7 +444,7 @@ async function main() {
     app.use(express.json());
     app.use('/sessions', cognitoAuth, sessionsFactory({ channelStore: makeChannelStore() }));
 
-    const { status } = await request(app, 'POST', '/sessions', { creatorId: 'u1' });
+    const { status } = await request(app, 'POST', '/sessions', { creatorId: 'u1' }, {});
 
     process.env.LVS_AUTH_BYPASS = savedBypass !== undefined ? savedBypass : '';
     process.env.COGNITO_USER_POOL_ID = savedPoolId !== undefined ? savedPoolId : '';
@@ -467,7 +470,7 @@ async function main() {
     app.use(express.json());
     app.use('/sessions', cognitoAuth, sessionsFactory({ channelStore: makeChannelStore() }));
 
-    const { status, body } = await request(app, 'POST', '/sessions', { creatorId: 'u1' });
+    const { status, body } = await request(app, 'POST', '/sessions', { creatorId: 'u1' }, {});
 
     process.env.LVS_AUTH_BYPASS = savedBypass !== undefined ? savedBypass : '';
     process.env.COGNITO_USER_POOL_ID = savedPoolId !== undefined ? savedPoolId : '';

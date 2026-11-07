@@ -4,7 +4,7 @@
  * (hub#1003).
  *
  * Verifies the double-mount pattern from src/handlers/api/index.js:
- *   router.use('/sessions', sessionsRouter({ ...deps, cognitoAuth }));
+ *   router.use('/sessions', sessionsRouter(deps));
  *   router.use('/sessions', channelsRouterInstance);
  *
  * The acceptance is parity between /api/channels/<arn>/* and /api/sessions/<arn>/*
@@ -21,6 +21,10 @@
  */
 
 const assert = require('assert');
+
+// The sessions lifecycle routes take only the service token.
+const SERVICE_TOKEN = 'alias-test-service-token';
+process.env.LVS_SERVICE_TOKEN = SERVICE_TOKEN;
 
 // ── Stub log + participantTokens before loading the sessions router ────────
 
@@ -152,6 +156,7 @@ function request(app, method, path, body) {
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(bodyStr),
+          Authorization: `Bearer ${SERVICE_TOKEN}`,
         },
       };
       const req = http.request(options, (res) => {

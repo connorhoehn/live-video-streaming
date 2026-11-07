@@ -59,6 +59,7 @@ import type { UseChannelsResult } from '../../hooks/useChannels';
 //   - listRecordings: feeds the items grid
 //   - composeRecording: POST /compose entry
 //   - getComposeJob: poll status endpoint
+//   - mintPlaybackToken: media URLs carry a playback token
 //
 // Tests override per-test via vi.mocked().
 vi.mock('../../lib/api', async (importOriginal) => {
@@ -69,6 +70,7 @@ vi.mock('../../lib/api', async (importOriginal) => {
       listRecordings: vi.fn(),
       composeRecording: vi.fn(),
       getComposeJob: vi.fn(),
+      mintPlaybackToken: vi.fn(async () => ({ token: 'playback-tok', expiresAt: new Date(Date.now() + 3600_000).toISOString() })),
     },
   };
 });

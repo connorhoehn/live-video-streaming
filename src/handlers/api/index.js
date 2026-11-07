@@ -104,7 +104,6 @@ const composedUrlHandler = require('../../api/recordings/composed-url');
 // recording state, chat, clips, taps, …) using channels' native per-route
 // auth (stream key + admin token + playback) — NOT Cognito.
 const sessionsRouter = require('../../api/sessions/index');
-const cognitoAuth = require('../../middleware/cognito-auth');
 
 /**
  * Mount the channel-routing surface on the parent api router. Adds:
@@ -216,7 +215,7 @@ module.exports = (dependencies) => {
   if (process.env.LVS_AUTH_BYPASS === 'true') {
     log.warn('AUTH BYPASS ENABLED (LVS_AUTH_BYPASS=true) — never set in shared envs');
     // LVS_AUTH_BYPASS is a genuine trap: it reads like "auth is off", but it
-    // is consulted ONLY by cognito-auth.js, which gates the sessions router.
+    // is consulted ONLY by the /api/sessions service gate (api/sessions).
     // Every bearerAuth-guarded route (channels, playback-tokens, …) is
     // untouched by it. With ADMIN_TOKEN also unset, the admin wildcard in
     // bearerAuth.js:65 can never fire, so a service-to-service call falls
@@ -360,12 +359,12 @@ module.exports = (dependencies) => {
   router.get('/recordings/:id/composed-url-current', ...composedUrlHandler(dependencies));
 
   // Sessions lifecycle (Path B VNL→LVS gateway cutover) — POST /, /:id/join,
-  // /:id/end. Cognito JWT validation is wired per-route INSIDE this router
-  // via the `cognitoAuth` dep so only the lifecycle 3 are gated; the
-  // channel-shape alias mounted directly below uses its own per-route auth.
-  // LVS_AUTH_BYPASS=true bypasses Cognito validation in non-production
-  // environments for local development.
-  router.use('/sessions', sessionsRouter({ ...dependencies, cognitoAuth }));
+  // /:id/end, /:id/refresh-token, GET /by-lobby/:name. Each takes only the
+  // service token (LVS_SERVICE_TOKEN = platform-api's VIDEO_SERVICE_TOKEN),
+  // wired per-route inside the router; the channel-shape alias mounted
+  // directly below uses its own per-route auth. LVS_AUTH_BYPASS=true opens
+  // the participant routes (never hard-end) outside production.
+  router.use('/sessions', sessionsRouter(dependencies));
 
   // Channels alias under /sessions — same handler instance as /api/channels.
   // Lets platform-api consumers speak "session" vocabulary against IVS-shape

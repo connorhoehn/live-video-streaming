@@ -1,8 +1,10 @@
 'use strict';
 /**
  * Cognito JWT auth middleware — validates RS256 Bearer tokens issued by an
- * Amazon Cognito User Pool. Used on /api/sessions so gateway→LVS calls carry
- * a verifiable identity without passing raw credentials.
+ * Amazon Cognito User Pool. No route mounts it any more: /api/sessions takes
+ * only the service token (src/api/sessions/index.js uses `isServiceToken`
+ * from here), because a user token there bypassed platform-api's lobby
+ * rules. Kept for callers that need Cognito verification.
  *
  * Env config:
  *   COGNITO_USER_POOL_ID   required  — e.g. us-east-1_XXXXXXXXX

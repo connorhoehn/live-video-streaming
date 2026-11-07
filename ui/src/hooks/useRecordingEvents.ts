@@ -23,9 +23,13 @@ export interface RecordingEvent {
  * incoming `recording.*` event so the Recordings page can patch its
  * list in real time — no more poll-then-discover state transitions.
  *
+ * The stream spans every channel, so the SFU requires ADMIN_TOKEN. An
+ * EventSource cannot send headers, so this reads the stream with fetch and
+ * the dashboard's stored admin bearer, parsing `data:` frames itself.
+ *
  * Reconnects exponentially on disconnect (1s, 2s, 4s, 8s, capped). The
  * server emits an SSE comment heartbeat every 25s; if 60s passes with
- * no message at all, we proactively reconnect (covers proxies that
+ * no bytes at all, we proactively reconnect (covers proxies that
  * close idle connections silently).
  */
 export function useRecordingEvents(onEvent: (evt: RecordingEvent) => void) {
@@ -37,7 +41,7 @@ export function useRecordingEvents(onEvent: (evt: RecordingEvent) => void) {
   useEffect(() => {
     let stopped = false;
     let backoff = 1000;
-    let es: EventSource | null = null;
+    let ctrl: AbortController | null = null;
     let watchdog: ReturnType<typeof setTimeout> | null = null;
     const WATCHDOG_MS = 60000;
 
@@ -46,43 +50,72 @@ export function useRecordingEvents(onEvent: (evt: RecordingEvent) => void) {
       watchdog = setTimeout(() => {
         // Idle past server heartbeat interval — proxy probably dropped
         // the connection silently. Force-reconnect.
-        try { es?.close(); } catch (_) {}
-        connect();
+        try { ctrl?.abort(); } catch (_) {}
       }, WATCHDOG_MS);
     };
 
-    const connect = () => {
+    const retry = () => {
       if (stopped) return;
-      // jsdom (vitest) and SSR don't ship EventSource — bail rather than
+      setTimeout(connect, backoff);
+      backoff = Math.min(backoff * 2, 8000);
+    };
+
+    const dispatch = (frame: string) => {
+      const data = frame
+        .split('\n')
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.slice(5).trimStart())
+        .join('\n');
+      if (!data) return; // heartbeat comment
+      try {
+        cbRef.current(JSON.parse(data) as RecordingEvent);
+      } catch {
+        // Malformed frame — ignore.
+      }
+    };
+
+    const connect = async () => {
+      if (stopped) return;
+      // jsdom (vitest) and SSR may lack streaming fetch — bail rather than
       // throwing so the test environment can mount the component.
-      if (typeof EventSource === 'undefined') return;
-      es = new EventSource('/api/channels/recordings/events');
-      armWatchdog();
-      es.onopen = () => { backoff = 1000; };
-      es.onmessage = (msg) => {
+      if (typeof fetch === 'undefined' || typeof TextDecoder === 'undefined') return;
+      ctrl = new AbortController();
+      let token = '';
+      try { token = localStorage.getItem('admin-bearer') || ''; } catch { /* storage blocked */ }
+      try {
+        const res = await fetch('/api/channels/recordings/events', {
+          headers: { Accept: 'text/event-stream', Authorization: `Bearer ${token}` },
+          signal: ctrl.signal,
+        });
+        if (!res.ok || !res.body) throw new Error(`events ${res.status}`);
+        backoff = 1000;
         armWatchdog();
-        if (!msg.data) return;
-        try {
-          const parsed = JSON.parse(msg.data) as RecordingEvent;
-          cbRef.current(parsed);
-        } catch {
-          // Heartbeat comments + malformed frames — ignore.
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          armWatchdog();
+          buf += decoder.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf('\n\n')) !== -1) {
+            dispatch(buf.slice(0, idx));
+            buf = buf.slice(idx + 2);
+          }
         }
-      };
-      es.onerror = () => {
-        if (stopped) return;
-        try { es?.close(); } catch (_) {}
-        es = null;
-        setTimeout(connect, backoff);
-        backoff = Math.min(backoff * 2, 8000);
-      };
+      } catch (_) {
+        // aborted, network error or 401 — fall through to the retry below
+      }
+      if (watchdog) clearTimeout(watchdog);
+      retry();
     };
 
     connect();
     return () => {
       stopped = true;
       if (watchdog) clearTimeout(watchdog);
-      try { es?.close(); } catch (_) {}
+      try { ctrl?.abort(); } catch (_) {}
     };
   }, []);
 }
