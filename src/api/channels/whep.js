@@ -9,7 +9,6 @@ const tracing = require('../../observability/tracing');
 const crypto = require('crypto');
 const sdpTransform = require('sdp-transform');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
-const bearerAuthFactory = require('../../auth/bearerAuth');
 const lifecycle = require('../../cluster/lifecycle');
 const { proxySignalingRequest } = require('../../services/signaling-proxy');
 const flags = require('../../config/flags');
@@ -308,8 +307,10 @@ function findProducerOfKind(deps, arn, kind, participantId, opts) {
 
 module.exports = (deps) => {
   const requireAuth = flags.WHEP_REQUIRE_AUTH;
+  // Any credential for the arn: hangout peers watch each other holding
+  // publisher tokens, and playback tokens are the viewer credential.
   const auth = requireAuth
-    ? bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'subscriber' })
+    ? require('../../auth/channelAuth').channelAuth(deps.channelStore, { playback: true })
     : (req, res, next) => next();
   return [auth, async (req, res) => {
   const whepStart = Date.now();

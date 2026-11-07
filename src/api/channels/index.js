@@ -1089,6 +1089,9 @@ module.exports = (deps) => {
       // (DTLS drop) before the client's explicit teardown landed. 204 keeps
       // clients from logging cleanup-after-cleanup as a 4xx error.
       if (!entry) { req.log.info({}, 'WHIP DELETE already-gone'); return res.status(204).end(); }
+      // The transport must belong to :arn — a credential for channel A must
+      // not tear down a publisher in channel B (the admin wildcard included).
+      if (entry.roomId !== arn) return res.status(404).type('text/plain').send('transport not found');
       const { participantId } = entry;
       if (participantId) {
         const room = roomManager.getRoom(arn);
@@ -1291,7 +1294,8 @@ module.exports = (deps) => {
       if (!entry) { req.log.info({}, 'WHEP DELETE already-gone'); return res.status(204).end(); }
       // Security guard: refuse to close a publisher transport via a WHEP
       // resource URL. Keep as 404 — semantically "no WHEP consumer here".
-      if (entry.type !== 'consumer') return res.status(404).type('text/plain').send('transport not found');
+      // ...and refuse a transport that belongs to another channel.
+      if (entry.type !== 'consumer' || entry.roomId !== arn) return res.status(404).type('text/plain').send('transport not found');
       // Run the WHEP POST-installed cleanup (idempotent — won't double-
       // decrement viewers if the transport's observer already fired).
       // Falls back to manual close + decrement when cleanup wasn't

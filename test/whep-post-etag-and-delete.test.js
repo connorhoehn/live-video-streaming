@@ -289,7 +289,17 @@ function buildChannelsApp(deps) {
   const express = require('express');
   const channelsFactory = require('../src/api/channels');
   const app = express();
-  app.use('/api/channels', channelsFactory(deps));
+  // WHEP auth (on by default since 2026-11-07) is built at factory time and
+  // covered in test/api/channels/transport-channel-binding.test.js; these
+  // tests are about the DELETE semantics, so build the router with it off.
+  const f = require('../src/config/flags');
+  const orig = f.WHEP_REQUIRE_AUTH;
+  f.WHEP_REQUIRE_AUTH = false;
+  try {
+    app.use('/api/channels', channelsFactory(deps));
+  } finally {
+    f.WHEP_REQUIRE_AUTH = orig;
+  }
   return app;
 }
 

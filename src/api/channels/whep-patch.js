@@ -8,7 +8,6 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 
 const crypto = require('crypto');
 const flags = require('../../config/flags');
-const bearerAuthFactory = require('../../auth/bearerAuth');
 
 const CT = 'application/trickle-ice-sdpfrag';
 
@@ -45,8 +44,10 @@ function parseFragment(body) {
 
 module.exports = function whepPatch(deps) {
   const requireAuth = !!flags.WHEP_REQUIRE_AUTH;
+  // Any credential for the arn: hangout peers watch each other holding
+  // publisher tokens, and playback tokens are the viewer credential.
   const auth = requireAuth
-    ? bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'subscriber' })
+    ? require('../../auth/channelAuth').channelAuth(deps.channelStore, { playback: true })
     : (req, res, next) => next();
 
   return [auth, async (req, res) => {
@@ -68,7 +69,9 @@ module.exports = function whepPatch(deps) {
       }
 
       const entry = deps.transportManager.transports.get(transportId);
-      if (!entry || entry.type !== 'consumer') {
+      // The transport must be a consumer in THIS channel: a credential for
+      // channel A must not re-ICE a viewer of channel B.
+      if (!entry || entry.type !== 'consumer' || entry.roomId !== arn) {
         return res.status(404).type('text/plain').send('transport not found');
       }
 

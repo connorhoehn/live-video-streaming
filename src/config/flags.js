@@ -41,7 +41,10 @@ module.exports = {
   // Feature toggles
   HLS_INBAND_METADATA_ENABLED: flag('HLS_INBAND_METADATA_ENABLED', false),
   RECORDING_GC_ENABLED:        flag('RECORDING_GC_ENABLED', true),
-  WHEP_REQUIRE_AUTH:           flag('WHEP_REQUIRE_AUTH', false),
+  // WHEP (POST / PATCH / layers / DELETE) needs a credential for the arn —
+  // participant JWT of any role, stream key, admin or playback token. On by
+  // default since 2026-11-07; set false only for an anonymous public stage.
+  WHEP_REQUIRE_AUTH:           flag('WHEP_REQUIRE_AUTH', true),
 
   // Cluster-aware RoomMembership SREM sweep. Default flipped to ON
   // 2026-06-10 after Wave 6 cluster test #3 observed 43 cumulative

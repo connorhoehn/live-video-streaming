@@ -37,7 +37,11 @@ module.exports = function whepLayers(deps) {
       const layers = layerFromBody(req.body) || parsePreferLayer(req.headers && req.headers['prefer-layer']);
       if (!layers) return res.status(400).type('text/plain').send('spatialLayer / temporalLayer (0–31) required');
       const entry = deps.transportManager.transports.get(transportId);
-      if (!entry || entry.type !== 'consumer') return res.status(404).type('text/plain').send('transport not found');
+      // Only a consumer in THIS channel (:arn).
+      const arn = req.params.arn ? decodeURIComponent(req.params.arn) : null;
+      if (!entry || entry.type !== 'consumer' || (arn && entry.roomId !== arn)) {
+        return res.status(404).type('text/plain').send('transport not found');
+      }
       const consumers = (entry.transport && entry.transport.appData && entry.transport.appData.consumers) || new Map();
       const out = [];
       for (const c of consumers.values()) {
