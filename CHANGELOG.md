@@ -1,5 +1,42 @@
 # Changelog
 
+## 2.0.0 — 2026-11-07 — security review round 2
+
+Breaking: unauthenticated clients that relied on open routes, STANDARD call
+channels, anonymous WHEP or `?token=` on HLS/WHEP stop working.
+
+- **Every `/api/channels/:arn/*` route checks a credential for the arn**
+  (`src/auth/channelAuth.js`). Reads (GET `/:arn`, `/producers`, `/viewers`,
+  `/recording`, clips list/get, chat bans, `/stream`) take a participant JWT,
+  the stream key, the admin token or a playback token; media reads (live
+  `thumbnail.jpg`, DVR playlist/segments, clip download) also take a playback
+  token in `?token=`. Writes (WHIP DELETE, clip create/delete, chat
+  ban/unban, tap list, stream-key rotation — which returned the new key to
+  anyone) need the stream key, a publisher JWT or the admin token.
+  `DELETE /:arn` needs the ops or admin token. `GET /:arn/hls/debug` was
+  removed (shadowed by `/hls/:segment`, so unreachable, and unauthenticated).
+- **Call channels are PRIVATE.** `POST /api/sessions` defaults to `PRIVATE`
+  (`type: 'STANDARD'` opts a broadcast in); private-channel WHEP/HLS accept
+  any credential for the arn, so participants' stage tokens keep working.
+- **Webhook targets are checked everywhere**: `PUT /:arn/webhook`, `POST
+  /api/channels` `webhookUrl`, `POST /api/sessions` `metadata.webhookUrl`, and
+  again by `WebhookDispatcher` at every delivery, which pins the socket to
+  the validated address.
+- **Transport binding**: WHEP PATCH/layers/DELETE and WHIP DELETE answer 404
+  unless the transport belongs to `:arn`. `WHEP_REQUIRE_AUTH` defaults to
+  true and accepts either participant role or a playback token.
+- **Tokens**: `ADMIN_TOKEN` is not a stage token in production (still an
+  operator credential on HTTP routes); admin/ops token checks are constant
+  time (`src/auth/safeEqual.js`); `LVS_LEGACY_QUERY_TOKEN_ENABLED` defaults to
+  false — see "Playback credentials" in `docs/adopting-lvs.md`.
+- `test/loop-parser.test.js` no longer reads the deleted `.agent/` design doc;
+  `npm test` has no standing failure.
+- Tests: `test/api/channels/channel-routes-auth.test.js`,
+  `test/api/sessions/session-channels-private.test.js`,
+  `test/api/webhook-targets.test.js`,
+  `test/api/channels/transport-channel-binding.test.js`,
+  `test/auth/token-hardening.test.js`.
+
 ## 2026-11-07 — credentials out of the repo, fail-closed defaults (security fix package 4)
 
 - **coturn**: `use-auth-secret` only, secret from the `turn-shared-secret`
