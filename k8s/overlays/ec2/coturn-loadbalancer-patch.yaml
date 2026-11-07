@@ -64,10 +64,14 @@ spec:
             # SFU's LVS_TURN_URL).
             - name: LVS_TURN_REALM
               value: "k8s-livestre-coturn-472eb5e1ae-b8e2c26c228246bb.elb.us-east-1.amazonaws.com"
-            # If relayed media must reach SFU pods by private IP, list the VPC
-            # / pod CIDR here as coturn ranges (a-b), comma-separated:
-            # - name: LVS_TURN_ALLOWED_PEER_IPS
-            #   value: "10.0.0.0-10.0.255.255"
+            # VPC CIDR relayed media may reach (SFU pods by private IP). The
+            # value lives in coturn-peer.env (a generated ConfigMap); coturn
+            # refuses to start while it still says VPC_CIDR_REPLACE_ME.
+            - name: LVS_TURN_ALLOWED_PEER_IPS
+              valueFrom:
+                configMapKeyRef:
+                  name: coturn-peer
+                  key: LVS_TURN_ALLOWED_PEER_IPS
           volumeMounts:
             - name: coturn-shared
               mountPath: /shared

@@ -27,6 +27,13 @@ resources:
   # sfu-eip -n live-streaming eks.amazonaws.com/role-arn=arn:aws:iam::<ACCT>:role/sfu-eip-binder
   # - sfu-eip-serviceaccount.yaml
 
+# Peer CIDR coturn may relay to. Edit coturn-peer.env (placeholder
+# VPC_CIDR_REPLACE_ME makes coturn refuse to start until you do).
+configMapGenerator:
+  - name: coturn-peer
+    envs:
+      - coturn-peer.env
+
 images:
   - name: live-streaming/sfu
     newName: 123456789012.dkr.ecr.us-east-1.amazonaws.com/lvs-sfu

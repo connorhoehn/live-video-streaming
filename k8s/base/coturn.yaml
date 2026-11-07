@@ -79,8 +79,46 @@ spec:
               cp /config/turnserver.conf /tmp/turnserver.conf
               echo "realm=${LVS_TURN_REALM:-lvs.turn}"                  >> /tmp/turnserver.conf
               echo "static-auth-secret=${LVS_TURN_STATIC_SECRET}"        >> /tmp/turnserver.conf
+              # LVS_TURN_ALLOWED_PEER_IPS: comma-separated IPv4 CIDRs (a.b.c.d/n),
+              # ranges (a-b) or single addresses. allowed-peer-ip beats the
+              # denied-peer-ip list, so an entry is refused outright if it
+              # overlaps 0/8, 127/8 or 169.254/16 (loopback, metadata service),
+              # and a value still holding the REPLACE_ME placeholder stops boot.
+              ip2int() { set -- $(echo "$1" | tr '.' ' '); echo $(( ($1 << 24) + ($2 << 16) + ($3 << 8) + $4 )); }
+              int2ip() { echo "$(( ($1 >> 24) & 255 )).$(( ($1 >> 16) & 255 )).$(( ($1 >> 8) & 255 )).$(( $1 & 255 ))"; }
+              is_ip() { echo "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' && [ -z "$(echo "$1" | tr '.' '\n' | awk '$1 > 255')" ]; }
+              case "${LVS_TURN_ALLOWED_PEER_IPS:-}" in
+                *REPLACE_ME*)
+                  echo "FATAL: LVS_TURN_ALLOWED_PEER_IPS is still '${LVS_TURN_ALLOWED_PEER_IPS}'. Edit k8s/overlays/ec2/coturn-peer.env and set it to your VPC CIDR (e.g. 10.0.0.0/16), then re-apply the overlay." >&2
+                  exit 1 ;;
+              esac
               for ip in $(echo "${LVS_TURN_ALLOWED_PEER_IPS:-}" | tr ',' ' '); do
-                echo "allowed-peer-ip=${ip}"                             >> /tmp/turnserver.conf
+                case "$ip" in
+                  */*) base="${ip%/*}"; bits="${ip#*/}"; hi_ip="" ;;
+                  *-*) base="${ip%-*}"; hi_ip="${ip#*-}"; bits="" ;;
+                  *)   base="$ip"; hi_ip="$ip"; bits="" ;;
+                esac
+                if ! is_ip "$base" || { [ -n "$hi_ip" ] && ! is_ip "$hi_ip"; }; then
+                  echo "FATAL: LVS_TURN_ALLOWED_PEER_IPS entry '${ip}' is not an IPv4 CIDR, a-b range or address." >&2
+                  exit 1
+                fi
+                lo=$(ip2int "$base")
+                if [ -n "$bits" ]; then
+                  case "$bits" in ''|*[!0-9]*) echo "FATAL: bad prefix length in '${ip}'." >&2; exit 1 ;; esac
+                  if [ "$bits" -gt 32 ]; then echo "FATAL: bad prefix length in '${ip}'." >&2; exit 1; fi
+                  lo=$(( (lo >> (32 - bits)) << (32 - bits) ))
+                  hi=$(( lo + (1 << (32 - bits)) - 1 ))
+                else
+                  hi=$(ip2int "$hi_ip")
+                fi
+                for deny in "0 16777215" "2130706432 2147483647" "2851995648 2852061183"; do
+                  set -- $deny
+                  if [ "$lo" -le "$2" ] && [ "$hi" -ge "$1" ]; then
+                    echo "FATAL: LVS_TURN_ALLOWED_PEER_IPS entry '${ip}' overlaps 0/8, 127/8 or 169.254/16, which stay denied. Fix k8s/overlays/ec2/coturn-peer.env." >&2
+                    exit 1
+                  fi
+                done
+                echo "allowed-peer-ip=$(int2ip "$lo")-$(int2ip "$hi")"    >> /tmp/turnserver.conf
               done
               # EXTERNAL_IP_FILE lets an overlay resolve the public address
               # at boot (the ec2 overlay's init container writes it).

@@ -5,6 +5,7 @@
 Breaking: unauthenticated clients that relied on open routes, STANDARD call
 channels, anonymous WHEP or `?token=` on HLS/WHEP stop working.
 
+- **ec2 coturn peer CIDR is now explicit.** `k8s/overlays/ec2/coturn-peer.env` feeds `LVS_TURN_ALLOWED_PEER_IPS` (placeholder `VPC_CIDR_REPLACE_ME`); coturn refuses to start until it is set, and refuses entries overlapping 0/8, 127/8 or 169.254/16.
 - **Every `/api/channels/:arn/*` route checks a credential for the arn**
   (`src/auth/channelAuth.js`). Reads (GET `/:arn`, `/producers`, `/viewers`,
   `/recording`, clips list/get, chat bans, `/stream`) take a participant JWT,

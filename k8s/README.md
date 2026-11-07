@@ -61,6 +61,16 @@ loopback, NAT64, unique-local and link-local ranges, so the relay cannot be
 used to reach the VPC or the instance metadata service. An overlay that must
 relay into the pod network lists those ranges in `LVS_TURN_ALLOWED_PEER_IPS`.
 
+The ec2 overlay sets `LVS_TURN_ALLOWED_PEER_IPS` from the generated ConfigMap
+`coturn-peer`, whose source is `k8s/overlays/ec2/coturn-peer.env`. It ships with
+the placeholder `VPC_CIDR_REPLACE_ME`, and coturn exits at boot with a message
+naming that file until you replace it with your VPC CIDR (for example
+`10.0.0.0/16`; comma-separate several, or use `a-b` ranges). The entrypoint
+converts CIDRs to coturn ranges and also refuses any entry overlapping 0/8,
+127/8 or 169.254/16, because `allowed-peer-ip` would otherwise override the
+base denial: loopback and the metadata service stay unreachable whatever the
+value. Check the render with `kubectl kustomize k8s/overlays/ec2`.
+
 ### Secrets per environment
 
 None of these are committed; create them in each cluster before applying an
