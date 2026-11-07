@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1 — 2026-11-07
+
+- Bump distributed-core to 0.51.1 (security releases 0.51.0/0.51.1).
+
 ## 2.0.0 — 2026-11-07 — security review round 2
 
 Breaking: unauthenticated clients that relied on open routes, STANDARD call
