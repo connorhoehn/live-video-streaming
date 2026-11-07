@@ -7,6 +7,7 @@ import { getKey, deleteKey, saveKey } from '../../lib/storage';
 import type { UseChannelsResult } from '../../hooks/useChannels';
 import { useUI } from '../../components/UIProvider';
 import { NewChannelForm } from './NewChannelForm';
+import { usePlaybackToken, withPlaybackToken } from '../../hooks/usePlaybackToken';
 import { ChannelModal } from './ChannelModal';
 
 const shortArn = (a: string) => a.split('/').slice(-2).join('/');
@@ -262,11 +263,15 @@ function StatusBadge({ status, count }: { status: 'live' | 'idle' | 'pending' | 
 
 function ThumbCell({ arn, ts }: { arn: string; ts: number }) {
   const [broken, setBroken] = useState(false);
+  // The live thumbnail needs a credential for the channel; <img> cannot send
+  // a header, so it carries a playback token.
+  const token = usePlaybackToken(arn);
+  if (!token) return <span className="w-20 h-[45px] inline-block bg-black border border-[var(--border)] rounded-[3px]" />;
   if (broken) return <span className="w-20 h-[45px] inline-block text-[var(--muted)] text-center leading-[45px] text-[10px] border border-[var(--border)] rounded-[3px] bg-black">no preview</span>;
   return (
     <img
       className="w-20 h-[45px] object-cover bg-black border border-[var(--border)] rounded-[3px]"
-      src={`/api/channels/${encodeURIComponent(arn)}/thumbnail.jpg?t=${ts}`}
+      src={withPlaybackToken(`/api/channels/${encodeURIComponent(arn)}/thumbnail.jpg?t=${ts}`, token)}
       onError={() => setBroken(true)}
       alt=""
     />

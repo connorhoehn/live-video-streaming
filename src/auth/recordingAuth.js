@@ -17,19 +17,7 @@
  * No credential → 401; a credential for something else → 403.
  */
 
-const adminAuth = require('./adminAuth');
-const { verifyAny } = require('./bearerAuth');
-const { verifyPlaybackToken } = require('./playbackAuth');
-
-function bearer(req) {
-  const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
-  return m ? m[1].trim() : null;
-}
-
-function playbackTokenFor(tok, arn) {
-  const decoded = verifyPlaybackToken(tok);
-  return Boolean(decoded && decoded.channelArn === arn);
-}
+const { channelAuth } = require('./channelAuth');
 
 /**
  * @param {object} channelStore  needs resolveByKey(key) → channel | null
@@ -37,53 +25,7 @@ function playbackTokenFor(tok, arn) {
  * @param {boolean} [opts.allowQueryToken=false]  read a playback token from ?token=
  */
 function recordingAuth(channelStore, { allowQueryToken = false } = {}) {
-  return async function recordingAuthMiddleware(req, res, next) {
-    try {
-      const arn = decodeURIComponent(req.params.arn);
-      const tok = bearer(req);
-      const queryTok = allowQueryToken && req.query && typeof req.query.token === 'string'
-        ? req.query.token.trim()
-        : null;
-
-      if (!tok && !queryTok) {
-        return res.status(401).json({ error: 'missing bearer token' });
-      }
-
-      if (tok) {
-        if (adminAuth.isAuthorized(req)) {
-          req.authMode = 'admin';
-          return next();
-        }
-        if (channelStore && typeof channelStore.resolveByKey === 'function') {
-          const ch = await channelStore.resolveByKey(tok);
-          if (ch && ch.arn === arn) {
-            req.authMode = 'streamKey';
-            return next();
-          }
-        }
-        try {
-          const decoded = verifyAny(tok);
-          if (decoded && decoded.arn === arn) {
-            req.authMode = 'jwt';
-            return next();
-          }
-        } catch (_) { /* not a participant token — try playback below */ }
-        if (playbackTokenFor(tok, arn)) {
-          req.authMode = 'playback';
-          return next();
-        }
-      }
-
-      if (queryTok && playbackTokenFor(queryTok, arn)) {
-        req.authMode = 'playback';
-        return next();
-      }
-
-      return res.status(403).json({ error: 'invalid credentials' });
-    } catch (e) {
-      return res.status(500).json({ error: 'auth check failed' });
-    }
-  };
+  return channelAuth(channelStore, { playback: true, queryToken: allowQueryToken });
 }
 
 module.exports = recordingAuth;

@@ -22,6 +22,7 @@ const { supersedeStalePublishers } = require('./supersedePublisher');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const adminAuth = require('../../auth/adminAuth');
 const recordingAuth = require('../../auth/recordingAuth');
+const { channelAuth, opsOrAdmin } = require('../../auth/channelAuth');
 const { timingSafeEqual } = require('crypto');
 
 /** True when the request carries the admin bearer token (the same check adminAuth makes, without answering). */
@@ -1049,6 +1050,16 @@ module.exports = (deps) => {
     }
   });
 
+  // Channel-scoped auth tiers (src/auth/channelAuth.js). Every route below
+  // that did not already check a credential uses one of these (security
+  // review round 2, 2026-11-07).
+  //   readAuth      — any credential for the arn, incl. a playback token
+  //   mediaReadAuth — readAuth, plus a playback token in ?token= (media URLs)
+  //   publisherAuth — stream key, publisher JWT for the arn, or admin
+  const readAuth = channelAuth(channelStore, { playback: true });
+  const mediaReadAuth = channelAuth(channelStore, { playback: true, queryToken: true });
+  const publisherAuth = channelAuth(channelStore, { publisher: true });
+
   // WHIP: raw SDP body with quota check (hub#798) + rate limit (hub#1032)
   r.post('/:arn/whip', whipRateLimit, express.text({ type: ['application/sdp', 'text/plain'], limit: '128kb' }), checkStreamQuota(deps), makeWhipHandler(deps));
 
@@ -1061,7 +1072,7 @@ module.exports = (deps) => {
     patchProducerState(deps),
   );
   // WHIP teardown — close transport + remove participant so tick loop stops recording.
-  r.delete('/:arn/whip/:transportId', async (req, res) => {
+  r.delete('/:arn/whip/:transportId', publisherAuth, async (req, res) => {
     if (!req.log) req.log = log;
     try {
       const arn = decodeURIComponent(req.params.arn);
@@ -1317,21 +1328,9 @@ module.exports = (deps) => {
   // playlist, and it arrives here rather than on either named route.
   r.get('/:arn/hls/:segment', playbackAuthMiddleware(deps), hlsCountViewer(deps), hlsSegment(deps));
 
-  r.get('/:arn/hls/debug', async (req, res) => {
-    const arn = decodeURIComponent(req.params.arn);
-    const session = deps.hlsMuxer.sessions.get(arn);
-    if (!session) return res.json({ status: 'no session' });
-    const info = { status: 'active', dir: session.dir, startedAt: session.startedAt, videoPort: session.videoPort, audioPort: session.audioPort };
-    for (const c of session.consumers) {
-      const stats = await c.getStats().catch(() => []);
-      info[`consumer_${c.kind}`] = { id: c.id, paused: c.paused, producerPaused: c.producerPaused, score: c.score, stats };
-    }
-    for (const t of session.transports) {
-      const tuple = t.tuple;
-      info[`transport_${t.id.slice(0,8)}`] = { tuple, rtcpTuple: t.rtcpTuple };
-    }
-    res.json(info);
-  });
+  // (GET /:arn/hls/debug was removed: it was registered after
+  // /:arn/hls/:segment, so it never ran, and it exposed transport tuples
+  // with no auth. /api/debug/* covers that for operators.)
 
   // Timed-metadata injection (hub#141): payload appears as #EXT-X-DATERANGE on
   // the next playlist serve. Admin-token gated.
@@ -1343,7 +1342,7 @@ module.exports = (deps) => {
 
   // DVR / time-shifted playback (Phase F6) — synthesize HLS m3u8 from past
   // recordings overlapping [from, to]. Defaults: from = now-1h, to = now.
-  r.get('/:arn/dvr/playlist.m3u8', async (req, res) => {
+  r.get('/:arn/dvr/playlist.m3u8', mediaReadAuth, async (req, res) => {
     if (!req.log) req.log = log;
     dvrCors(res);
     try {
@@ -1379,7 +1378,7 @@ module.exports = (deps) => {
   });
 
   // DVR segment by index — re-synthesizes (cheap) to map idx -> path, then streams.
-  r.get('/:arn/dvr/segments/:idx', async (req, res) => {
+  r.get('/:arn/dvr/segments/:idx', mediaReadAuth, async (req, res) => {
     if (!req.log) req.log = log;
     dvrCors(res);
     try {
@@ -1476,7 +1475,7 @@ module.exports = (deps) => {
   });
 
   // GET /:arn/thumbnail.jpg — stream the most recent JPEG. Auto-starts pipeline.
-  r.get('/:arn/thumbnail.jpg', async (req, res) => {
+  r.get('/:arn/thumbnail.jpg', mediaReadAuth, async (req, res) => {
     if (!req.log) req.log = log;
     try {
       const arn = decodeURIComponent(req.params.arn);
@@ -1502,8 +1501,7 @@ module.exports = (deps) => {
         return res.status(503).type('text/plain').send('thumbnail not ready yet');
       }
       res.setHeader('Content-Type', 'image/jpeg');
-      res.setHeader('Cache-Control', 'public, max-age=2');
-      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cache-Control', 'private, max-age=2');
       fs.createReadStream(p).pipe(res);
     } catch (e) {
       req.log.error({ err: e.message }, 'thumbnail serve failed');
@@ -1909,7 +1907,7 @@ module.exports = (deps) => {
   // pod via OWNED_PATTERNS. Public read — payload is benign metadata
   // (no streamKey, no segment URLs), and the gateway FE polls this to
   // drive the in-call REC pill.
-  r.get('/:arn/recording', async (req, res) => {
+  r.get('/:arn/recording', readAuth, async (req, res) => {
     if (!req.log) req.log = log;
     try {
       const arn = decodeURIComponent(req.params.arn);
@@ -2004,13 +2002,13 @@ module.exports = (deps) => {
     catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  r.get('/:arn', async (req, res) => {
+  r.get('/:arn', readAuth, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
       const stored = await channelStore.get(arn);
       if (!stored) return res.status(404).json({ error: 'not found' });
       // The stream key mints publisher tokens (POST /:arn/participant-tokens accepts it as a
-      // bearer), so this unauthenticated read never returns it; only the admin token sees it.
+      // bearer), so this read never returns it to a participant; only the admin token sees it.
       const ch = presentsAdminToken(req) ? stored : withoutStreamKey(stored);
 
       // Add concurrent_viewers if viewerTracker is available (hub#800)
@@ -2023,7 +2021,7 @@ module.exports = (deps) => {
   });
 
   // GET /:arn/viewers — get concurrent viewer count (hub#800)
-  r.get('/:arn/viewers', async (req, res) => {
+  r.get('/:arn/viewers', readAuth, async (req, res) => {
     try {
       if (!deps.viewerTracker) {
         return res.status(503).json({ error: 'Viewer tracker not available' });
@@ -2067,7 +2065,8 @@ module.exports = (deps) => {
   // Designed so the operator never has to chase down stranded Redis keys or
   // pod-local files when nuking a room — the demo's "delete this room and
   // all of its history" button maps cleanly to this one endpoint.
-  r.delete('/:arn', async (req, res) => {
+  r.delete('/:arn', opsOrAdmin, async (req, res) => {
+    if (!req.log) req.log = log;
     try {
       const arn = decodeURIComponent(req.params.arn);
 
@@ -2178,7 +2177,8 @@ module.exports = (deps) => {
     }
   });
 
-  r.post('/:arn/keys/rotate', express.json({ limit: '4kb' }), async (req, res) => {
+  // Returns the new stream key, so only its current holder or an operator.
+  r.post('/:arn/keys/rotate', publisherAuth, express.json({ limit: '4kb' }), async (req, res) => {
     try {
       const ch = await channelStore.rotateKey(decodeURIComponent(req.params.arn));
       if (!ch) return res.status(404).json({ error: 'not found' });
@@ -2207,8 +2207,9 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  // GET /:arn/taps — list taps for this channel (in-process view).
-  r.get('/:arn/taps', async (req, res) => {
+  // GET /:arn/taps — list taps for this channel (in-process view). Tap
+  // destinations are sink addresses, so publisher-level, not any viewer.
+  r.get('/:arn/taps', publisherAuth, async (req, res) => {
     try {
       if (!tapManager) return res.json([]);
       const arn = decodeURIComponent(req.params.arn);
@@ -2224,6 +2225,8 @@ module.exports = (deps) => {
       if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
+      const own = (tapManager.listTaps(arn) || []).some((t) => t && t.id === req.params.id);
+      if (!own) return res.status(404).json({ error: 'not found' });
       const ok = await tapManager.deleteTap(req.params.id);
       if (!ok) return res.status(404).json({ error: 'not found' });
       res.status(204).end();
@@ -2231,17 +2234,17 @@ module.exports = (deps) => {
   });
 
   // Clips API (hub#791) — trim segments from live or recorded streams
-  r.post('/:arn/clips', express.json({ limit: '4kb' }), createClip(deps));
-  r.get('/:arn/clips', listClips(deps));
-  r.get('/:arn/clips/:clipId', getClip(deps));
-  r.get('/:arn/clips/:clipId/download', downloadClip(deps));
-  r.delete('/:arn/clips/:clipId', deleteClip(deps));
+  r.post('/:arn/clips', publisherAuth, express.json({ limit: '4kb' }), createClip(deps));
+  r.get('/:arn/clips', readAuth, listClips(deps));
+  r.get('/:arn/clips/:clipId', readAuth, getClip(deps));
+  r.get('/:arn/clips/:clipId/download', mediaReadAuth, downloadClip(deps));
+  r.delete('/:arn/clips/:clipId', publisherAuth, deleteClip(deps));
 
   // Chat bans API (hub#799) — ban/unban users, list bans
   const { banUser, unbanUser, listBans } = require('./chatBans');
-  r.post('/:arn/chat/ban', express.json({ limit: '4kb' }), banUser(deps));
-  r.delete('/:arn/chat/ban/:userId', unbanUser(deps));
-  r.get('/:arn/chat/bans', listBans(deps));
+  r.post('/:arn/chat/ban', publisherAuth, express.json({ limit: '4kb' }), banUser(deps));
+  r.delete('/:arn/chat/ban/:userId', publisherAuth, unbanUser(deps));
+  r.get('/:arn/chat/bans', readAuth, listBans(deps));
 
   // IVS SendEvent parity (G6 — Wave 7 Stream 4.2).
   // Publishes a typed `chat:event` frame to all stage-WS subscribers for the
@@ -2252,7 +2255,7 @@ module.exports = (deps) => {
 
   // Producers list API (hub#1063) — enumerate active producers for multi-stream WHEP
   const producersModule = require('./producers');
-  r.get('/:arn/producers', producersModule(deps));
+  r.get('/:arn/producers', readAuth, producersModule(deps));
   // v3.1 — readiness signal. Hangout join flow gates the Join button on
   // this so users don't drop into a half-ready room (publishers present
   // but DTLS not done → WHEPs 425 → tiles flicker). See producers.js

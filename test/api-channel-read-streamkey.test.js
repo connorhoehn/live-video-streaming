@@ -1,7 +1,8 @@
 /**
- * GET /api/channels/:arn never returns the channel's stream key to an unauthenticated
- * reader: the key mints publisher tokens (POST /:arn/participant-tokens accepts it as a
- * bearer). The admin token still sees the whole row.
+ * GET /api/channels/:arn needs a credential for the channel (2026-11-07) and never
+ * returns the stream key to a participant: the key mints publisher tokens
+ * (POST /:arn/participant-tokens accepts it as a bearer). The admin token still sees
+ * the whole row.
  */
 'use strict';
 
@@ -25,7 +26,7 @@ function request(server, path, headers = {}) {
 
 async function main() {
   process.env.ADMIN_TOKEN = 'admin-test-token';
-  const channelStore = { get: async (arn) => (arn === ARN ? { ...row } : null), list: async () => [row] };
+  const channelStore = { get: async (arn) => (arn === ARN ? { ...row } : null), list: async () => [row], resolveByKey: async () => null };
   const router = require('../src/api/channels/index.js')({ channelStore });
   const app = express();
   app.use(express.json());
@@ -37,17 +38,22 @@ async function main() {
     try { await fn(); console.log(`✔ ${name}`); } catch (err) { failed += 1; console.error(`✘ ${name}: ${err.message}`); }
   };
   const path = `/api/channels/${encodeURIComponent(ARN)}`;
-  await check('an unauthenticated read gets the channel without its stream key', async () => {
+  await check('an unauthenticated read is refused', async () => {
     const res = await request(server, path);
+    assert.strictEqual(res.status, 401);
+  });
+  await check('a wrong bearer is refused', async () => {
+    const res = await request(server, path, { authorization: 'Bearer nope' });
+    assert.strictEqual(res.status, 403);
+  });
+  await check('a participant reads the channel without its stream key', async () => {
+    const { sign } = require('../src/auth/participantTokens');
+    const tok = sign({ arn: ARN, role: 'subscriber', participantId: 'v' });
+    const res = await request(server, path, { authorization: `Bearer ${tok}` });
     assert.strictEqual(res.status, 200);
     assert.strictEqual(res.body.arn, ARN);
     assert.strictEqual(res.body.playbackUrl, 'http://p');
     assert.ok(!('streamKey' in res.body), 'streamKey must not be returned');
-  });
-  await check('a wrong bearer is treated as unauthenticated', async () => {
-    const res = await request(server, path, { authorization: 'Bearer nope' });
-    assert.strictEqual(res.status, 200);
-    assert.ok(!('streamKey' in res.body));
   });
   await check('the admin token sees the stream key', async () => {
     const res = await request(server, path, { authorization: 'Bearer admin-test-token' });
@@ -55,7 +61,7 @@ async function main() {
     assert.strictEqual(res.body.streamKey, 'sk_secret');
   });
   await check('a missing channel is 404', async () => {
-    const res = await request(server, `/api/channels/${encodeURIComponent('arn:local:ivs:channel/none')}`);
+    const res = await request(server, `/api/channels/${encodeURIComponent('arn:local:ivs:channel/none')}`, { authorization: 'Bearer admin-test-token' });
     assert.strictEqual(res.status, 404);
   });
   server.close();

@@ -234,6 +234,7 @@ const UNIT_TESTS = [
   'api/channels/recordings-auth.test.js',
   'api/event-subscriptions-auth.test.js',
   'security/committed-secrets.test.js',
+  'api/channels/channel-routes-auth.test.js',
   // Wave 8 Security P0 — JWT-in-query-param Bearer migration (AUDIT-SECURITY-2026-06-13 #1)
   'auth/query-token-playback.test.js',
   'auth/query-token-chat-ws.test.js',
@@ -335,6 +336,7 @@ const NODE_TEST_FILES = [
   'api/channels/recordings-auth.test.js',
   'api/event-subscriptions-auth.test.js',
   'security/committed-secrets.test.js',
+  'api/channels/channel-routes-auth.test.js',
   // Closes Audit-8 #1 gap (AUDIT-TEST-COVERAGE-2026-06-13): TransportManager public API
   'managers/transport-manager.test.js',
   // F7 audit fix: pipe-produce must use producer.id (not pipeConsumer.id).

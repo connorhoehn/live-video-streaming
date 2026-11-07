@@ -254,7 +254,10 @@ module.exports = (dependencies) => {
   // The :arn parameter here is URL-decoded inside the handler; these paths
   // are NOT in the OWNED_PATTERNS list in channels/index.js so they bypass
   // the per-WHIP redirect middleware.
-  router.get('/channels/:arn/stream', getStream(dependencies));
+  // Any credential for the arn (getStream's own check accepted any bearer).
+  router.get('/channels/:arn/stream',
+    require('../../auth/channelAuth').channelAuth(dependencies.channelStore, { playback: true }),
+    getStream(dependencies));
   router.post('/channels/:arn/stream/stop', express.json({ limit: '4kb' }), stopStream(dependencies));
 
   // Admin: channel reaper for ghost-channel cleanup
