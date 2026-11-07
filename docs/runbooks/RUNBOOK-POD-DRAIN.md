@@ -30,7 +30,7 @@ hook does two things:
 ```sh
 # From k8s/base/sfu.yaml spec.containers[0].lifecycle.preStop
 curl -sfX POST \
-  -H "Authorization: Bearer ${ADMIN_TOKEN:-admin}" \
+  -H "Authorization: Bearer ${ADMIN_TOKEN}" \
   http://localhost:3001/api/admin/lifecycle/drain
 sleep 5
 ```

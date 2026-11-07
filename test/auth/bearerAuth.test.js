@@ -5,8 +5,8 @@
  * including RS256/HS256 verification, role validation, and error cases.
  *
  * Wave 7 additions:
- *   - HS256 accepted when LVS_JWT_HS256_ALLOWED=true (default) — counter incremented + warning logged.
- *   - HS256 rejected when LVS_JWT_HS256_ALLOWED=false.
+ *   - HS256 accepted only when LVS_JWT_HS256_ALLOWED=true — counter incremented + warning logged.
+ *   - HS256 rejected when LVS_JWT_HS256_ALLOWED=false or unset (default off since 2026-11-06).
  *   - RS256 accepted regardless of LVS_JWT_HS256_ALLOWED.
  *   - Counter labels (caller, iss) populated from the token.
  *   - Rate-limit on warning logs (only one per 60s per (caller, iss) tuple).
@@ -171,8 +171,31 @@ describe('auth/bearerAuth', () => {
       assert.strictEqual(mockReq.token.role, 'publisher');
     });
 
-    it('should fall back to HS256 when JWT_SECRET is set and RS256 fails', async () => {
+    it('rejects HS256 by default (LVS_JWT_HS256_ALLOWED unset) even with JWT_SECRET set', async () => {
       process.env.JWT_SECRET = 'test-secret-key-123';
+      delete process.env.LVS_JWT_HS256_ALLOWED;
+      const jwt = require('jsonwebtoken');
+      const token = jwt.sign(
+        { arn: 'arn:aws:ivs:us-west-2:123:channel/abc', role: 'publisher' },
+        'test-secret-key-123',
+        { algorithm: 'HS256', expiresIn: 3600 }
+      );
+
+      delete require.cache[require.resolve('../../src/auth/bearerAuth')];
+      bearerAuth = require('../../src/auth/bearerAuth');
+
+      const middleware = bearerAuth(mockChannelStore)({ allowJwt: true });
+      mockReq.headers.authorization = `Bearer ${token}`;
+
+      await middleware(mockReq, mockRes, () => { nextCalled = true; });
+
+      assert.strictEqual(nextCalled, false);
+      assert.strictEqual(responseStatus, 403);
+    });
+
+    it('should fall back to HS256 when JWT_SECRET is set, LVS_JWT_HS256_ALLOWED=true and RS256 fails', async () => {
+      process.env.JWT_SECRET = 'test-secret-key-123';
+      process.env.LVS_JWT_HS256_ALLOWED = 'true';
       const jwt = require('jsonwebtoken');
       const token = jwt.sign(
         { arn: 'arn:aws:ivs:us-west-2:123:channel/abc', role: 'publisher' },

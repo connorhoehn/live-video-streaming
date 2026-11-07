@@ -1,4 +1,12 @@
+# syntax=docker/dockerfile:1
 FROM mwader/static-ffmpeg:7.1 AS ffmpeg
+
+# Building behind a TLS-intercepting proxy: pass its CA as a BuildKit secret,
+#   docker build --secret id=proxy_ca,src=/path/to/proxy-ca.pem .
+# It is off by default. When given, only the network steps (npm, mediasoup's
+# pip/meson build) see it, through a temporary bundle under /tmp; it is never
+# written into a layer or the system trust store, so the shipped image trusts
+# only the stock CAs. `with-proxy-ca` below is that wrapper.
 
 # ---------------------------------------------------------------------------
 # UI stage: build the React SPA (ui/) into static assets that the SFU's
@@ -6,10 +14,9 @@ FROM mwader/static-ffmpeg:7.1 AS ffmpeg
 # never make it into the runtime image.
 # ---------------------------------------------------------------------------
 FROM node:20-bookworm AS ui-build
-COPY proxy-ca.pem /usr/local/share/ca-certificates/proxy-ca.crt
-RUN update-ca-certificates
-ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
-RUN npm install -g npm@latest
+COPY hack/with-proxy-ca.sh /usr/local/bin/with-proxy-ca
+RUN --mount=type=secret,id=proxy_ca,required=false \
+    with-proxy-ca npm install -g npm@latest
 # ui-components is a sibling repo; .ui-components/ is a stripped copy placed
 # by the build system (Tiltfile local_resource) so the file: dep resolves.
 COPY .ui-components/ /ui-components/
@@ -22,9 +29,10 @@ RUN node -e "const p=require('/ui-components/package.json'); delete p.scripts; r
 WORKDIR /ui
 COPY ui/package*.json ./
 # Rewrite the file: dep to point at /ui-components inside the container.
-RUN sed -i 's|file:../../ui-components|file:/ui-components|' package.json \
+RUN --mount=type=secret,id=proxy_ca,required=false \
+    sed -i 's|file:../../ui-components|file:/ui-components|' package.json \
     && rm -f package-lock.json \
-    && npm install --no-audit --no-fund \
+    && with-proxy-ca npm install --no-audit --no-fund \
     && ln -s /ui/node_modules /ui-components/node_modules
 # Now copy the rest of the SPA source and build it. vite.config.ts pins
 # base: '/ui/' so all asset URLs are correctly prefixed.
@@ -33,13 +41,7 @@ RUN npm run build
 
 FROM node:20-bookworm
 
-# Trust the network's intercepting proxy CA so npm and mediasoup's
-# Python/meson build can reach GitHub and PyPI.
-COPY proxy-ca.pem /usr/local/share/ca-certificates/proxy-ca.crt
-RUN update-ca-certificates
-ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
-ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-ENV REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+COPY hack/with-proxy-ca.sh /usr/local/bin/with-proxy-ca
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-pip make g++ iptables \
@@ -66,7 +68,8 @@ COPY package*.json ./
 # npm 10.x SIGSEGVs preparing github: pinned deps under qemu (amd64 build on
 # arm64 host). Upgrading to npm 11 fixes the prepare-step crash. Safe upgrade
 # — only the install tool changes; the resolved package set is identical.
-RUN npm install -g npm@11
+RUN --mount=type=secret,id=proxy_ca,required=false \
+    with-proxy-ca npm install -g npm@11
 # npm normalizes `github:` deps to `git+ssh://git@github.com/...` in the
 # lockfile. The dcore + event-catalog deps are private repos so the
 # buildkit pod needs HTTPS + a PAT. Rewrite SSH→HTTPS at the git layer
@@ -81,8 +84,9 @@ RUN git config --global --add url."https://github.com/".insteadOf "ssh://git@git
 #  - distributed-core's `prepare` is guarded by `test -f dist/index.js` and
 #    short-circuits because the tag commits a built dist/, so no tsc needed.
 RUN --mount=type=secret,id=gh-token \
+    --mount=type=secret,id=proxy_ca,required=false \
     git config --global credential.helper '!f() { echo "username=x-access-token"; echo "password=$(cat /run/secrets/gh-token)"; }; f' \
- && npm ci --omit=dev --no-audit --no-fund \
+ && with-proxy-ca npm ci --omit=dev --no-audit --no-fund \
  && git config --global --unset credential.helper
 
 COPY config.json ./

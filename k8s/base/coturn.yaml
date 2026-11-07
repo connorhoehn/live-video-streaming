@@ -5,15 +5,15 @@ metadata:
   namespace: live-streaming
 data:
   turnserver.conf: |
-    # Neutral coturn config. Auth hardening is deferred; credentials
-    # (REPLACED:REPLACED) are hardcoded for now and rotated per environment
-    # via Secret overlay when needed.
+    # coturn with time-limited credentials only (TURN REST API). The SFU's
+    # GET /api/ice-servers mints HMAC credentials from the same shared secret
+    # (LVS_TURN_STATIC_SECRET, from the `turn-shared-secret` Secret); the
+    # entrypoint appends `static-auth-secret` and `realm` at start, so neither
+    # is in this ConfigMap. There are no static users.
     listening-port=3478
     tls-listening-port=5349
     fingerprint
-    lt-cred-mech
-    realm=local.ivs
-    user=REPLACED:REPLACED
+    use-auth-secret
     no-tls
     no-dtls
     min-port=49152
@@ -21,6 +21,25 @@ data:
     no-cli
     no-multicast-peers
     no-loopback-peers
+    stale-nonce=600
+    # Never relay into private, loopback or link-local space (the instance
+    # metadata service is 169.254.169.254). Overlays that must relay to
+    # in-cluster media (pod CIDRs) list those ranges in
+    # LVS_TURN_ALLOWED_PEER_IPS; allowed-peer-ip wins over denied-peer-ip.
+    denied-peer-ip=0.0.0.0-0.255.255.255
+    denied-peer-ip=10.0.0.0-10.255.255.255
+    denied-peer-ip=100.64.0.0-100.127.255.255
+    denied-peer-ip=127.0.0.0-127.255.255.255
+    denied-peer-ip=169.254.0.0-169.254.255.255
+    denied-peer-ip=172.16.0.0-172.31.255.255
+    denied-peer-ip=192.0.0.0-192.0.0.255
+    denied-peer-ip=192.168.0.0-192.168.255.255
+    denied-peer-ip=198.18.0.0-198.19.255.255
+    denied-peer-ip=240.0.0.0-255.255.255.255
+    denied-peer-ip=::1
+    denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
+    denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+    denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
     verbose
 ---
 apiVersion: apps/v1
@@ -53,24 +72,46 @@ spec:
           args:
             - |
               set -eu
+              if [ -z "${LVS_TURN_STATIC_SECRET:-}" ]; then
+                echo "FATAL: LVS_TURN_STATIC_SECRET is empty. Create the turn-shared-secret Secret (k8s/README.md, 'Secrets per environment')." >&2
+                exit 1
+              fi
               cp /config/turnserver.conf /tmp/turnserver.conf
+              echo "realm=${LVS_TURN_REALM:-lvs.turn}"                  >> /tmp/turnserver.conf
+              echo "static-auth-secret=${LVS_TURN_STATIC_SECRET}"        >> /tmp/turnserver.conf
+              for ip in $(echo "${LVS_TURN_ALLOWED_PEER_IPS:-}" | tr ',' ' '); do
+                echo "allowed-peer-ip=${ip}"                             >> /tmp/turnserver.conf
+              done
+              # EXTERNAL_IP_FILE lets an overlay resolve the public address
+              # at boot (the ec2 overlay's init container writes it).
+              if [ -n "${EXTERNAL_IP_FILE:-}" ]; then
+                EXTERNAL_IP="$(cat "${EXTERNAL_IP_FILE}")"
+              fi
               # By default bind on the pod IP (cluster-internal). Overlays may
               # add/override listening-ip / relay-ip / external-ip.
               if [ -n "${EXTERNAL_IP:-}" ]; then
-                echo "listening-ip=0.0.0.0"         >> /tmp/turnserver.conf
-                echo "relay-ip=${POD_IP}"           >> /tmp/turnserver.conf
-                echo "external-ip=${EXTERNAL_IP}"   >> /tmp/turnserver.conf
+                echo "listening-ip=0.0.0.0"                     >> /tmp/turnserver.conf
+                echo "relay-ip=${POD_IP}"                       >> /tmp/turnserver.conf
+                echo "external-ip=${EXTERNAL_IP}/${POD_IP}"     >> /tmp/turnserver.conf
               else
                 echo "listening-ip=${POD_IP}"       >> /tmp/turnserver.conf
                 echo "relay-ip=${POD_IP}"           >> /tmp/turnserver.conf
                 echo "external-ip=${POD_IP}"        >> /tmp/turnserver.conf
               fi
+              chmod 600 /tmp/turnserver.conf
               exec turnserver -c /tmp/turnserver.conf
           env:
             - name: POD_IP
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            # Shared HMAC secret, identical on the SFU (k8s/base/sfu.yaml).
+            # Never committed: create it per environment, see k8s/README.md.
+            - name: LVS_TURN_STATIC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: turn-shared-secret
+                  key: secret
           ports:
             - name: turn-udp
               containerPort: 3478

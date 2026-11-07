@@ -15,9 +15,8 @@
 # forwards 1:1 from the macOS host. This avoids both kubectl port-forward
 # (TCP-only) and Service NodePort (extra hop, ephemeral ports).
 #
-# Relay-port range: turnserver.conf in the ConfigMap pins 49152-49199 (50
-# ports → ~25 concurrent sessions). All in that range are bound on hostNetwork
-# too. EC2 overlay widens this to the full 49152-65535 range over an NLB.
+# Relay-port range: turnserver.conf in the ConfigMap pins 49152-49999; all
+# of it is bound on hostNetwork too.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -49,3 +48,8 @@ spec:
                 secretKeyRef:
                   name: turn-shared-secret
                   key: secret
+            # The base denies relaying to private ranges; the relay's whole
+            # job here is reaching the mediasoup pods on the cluster network
+            # (k3s default pod CIDR on Colima). Adjust to your pod CIDR.
+            - name: LVS_TURN_ALLOWED_PEER_IPS
+              value: "10.42.0.0-10.42.255.255"

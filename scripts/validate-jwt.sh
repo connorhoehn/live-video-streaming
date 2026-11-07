@@ -3,7 +3,9 @@
 set -euo pipefail
 
 NS=live-streaming
-ADMIN_TOKEN=${ADMIN_TOKEN:-admin}
+# No default token: use $ADMIN_TOKEN, else the cluster's admin-token Secret.
+ADMIN_TOKEN="${ADMIN_TOKEN:-$(kubectl -n live-streaming get secret admin-token -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null)}"
+: "${ADMIN_TOKEN:?set ADMIN_TOKEN, or create the admin-token Secret with hack/genadmin.sh}"
 # Delete test channel on exit so it does not pollute the admin UI.
 cleanup_channel() {
   if [ -n "${ARN:-}" ] && [ -n "${SFU0_IP:-}" ]; then

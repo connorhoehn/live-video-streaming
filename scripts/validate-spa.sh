@@ -11,7 +11,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 UI_DIR="$(cd "$SCRIPT_DIR/../ui" && pwd)"
-ADMIN_TOKEN="${ADMIN_TOKEN:-admin}"
+# No default token: use $ADMIN_TOKEN, else the cluster's admin-token Secret.
+ADMIN_TOKEN="${ADMIN_TOKEN:-$(kubectl -n live-streaming get secret admin-token -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null)}"
+: "${ADMIN_TOKEN:?set ADMIN_TOKEN, or create the admin-token Secret with hack/genadmin.sh}"
 VITE_BASE="${VITE_BASE:-http://localhost:5173}"
 
 SKIP_BUILD=0

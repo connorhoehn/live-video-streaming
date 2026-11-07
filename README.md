@@ -35,7 +35,8 @@ The cluster uses Redis for shared state and the `distributed-core` library for m
 
 ```bash
 npm install
-npm run dev:single     # one node with the dashboard on, port 3010, ADMIN_TOKEN=admin
+export ADMIN_TOKEN=$(openssl rand -hex 16)   # the dev scripts have no default token
+npm run dev:single     # one node with the dashboard on, port 3010
 npm start              # three local nodes on ports 3001-3003 (needs Redis)
 npm run stop           # kill any local `node ... server.js` process
 ```

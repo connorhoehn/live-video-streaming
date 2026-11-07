@@ -285,3 +285,6 @@ public/ui/
 
 # LLVM coverage artifacts emitted by instrumented test runs
 *.profraw
+
+# Optional build-time proxy CA (passed as a BuildKit secret, see Dockerfile)
+proxy-ca.pem

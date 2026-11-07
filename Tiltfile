@@ -62,6 +62,11 @@ local('rsync -a --delete --exclude node_modules --exclude .git ../ui-components/
 # `distributed-core/` was absent from the `ignore` list, shipping all of it
 # into the Docker build context on every build. Removed 2026-08-18.
 
+# Behind a TLS-intercepting proxy, drop its CA at ./proxy-ca.pem (gitignored)
+# and the build passes it as a BuildKit secret. The Dockerfile uses it only
+# for the npm/pip steps; it never lands in the image's trust store.
+_proxy_ca_secret = ['id=proxy_ca,src=proxy-ca.pem'] if os.path.exists('proxy-ca.pem') else []
+
 docker_build_with_restart(
     'live-streaming/sfu',
     '.',
@@ -70,6 +75,7 @@ docker_build_with_restart(
     # Forward the host SSH agent into the build so `npm ci` can clone the
     # github: pin for distributed-core (see commit 0053314).
     ssh='default',
+    secret=_proxy_ca_secret,
     # NOTE: 'ui' is intentionally NOT ignored — the Dockerfile's ui-build
     # stage needs ui/package*.json + ui/src to produce dist/. We do skip
     # ui/node_modules and ui/dist so a local `npm install` or stale build
@@ -124,6 +130,8 @@ k8s_resource('redis',    port_forwards='6377:6379',  labels=['infra'])
 # coturn is in the base manifest but unused locally (no TURN for local dev —
 # browser reaches mediasoup directly via the SFU port-forward). Kept in the
 # graph so the deployment runs / its readiness is observable in the Tilt UI.
+# It needs the `turn-shared-secret` Secret (no committed credentials):
+# run hack/genturnsecret.sh once per cluster or the pod will not start.
 k8s_resource('coturn', labels=['infra'])
 
 # ---------------------------------------------------------------------------

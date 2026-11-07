@@ -5,13 +5,16 @@ namespace: live-streaming
 # Environment-neutral base. Runnable standalone:
 #   kubectl apply -k k8s/base
 # Note: cert-issuer.yaml assumes cert-manager is installed in the cluster.
+# Secrets are never in this directory; create them per environment first
+# (k8s/README.md, "Secrets per environment"): `turn-shared-secret` (coturn
+# refuses to start without it), `admin-token`, optional `jwt-keys` and
+# `dtls-cert`.
 # ingress is intentionally NOT in the base; it is environment-specific and
 # provided by overlays/local (traefik, local-ivs.test) and overlays/ec2
 # (nginx + LetsEncrypt).
 resources:
   - namespace.yaml
   - redis.yaml
-  - dtls-cert.yaml
   - coturn.yaml
   - sfu.yaml
   - sfu-hpa.yaml

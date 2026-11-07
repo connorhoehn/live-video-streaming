@@ -63,7 +63,8 @@ async function main() {
   // Mint sender + receiver tokens.
   // chat-tokens endpoint requires Bearer ADMIN_TOKEN. Path is `chat-tokens`
   // (dash) — `chat/tokens` was a slash typo that never matched a route.
-  const adminToken = process.env.ADMIN_TOKEN || 'admin';
+  const adminToken = process.env.ADMIN_TOKEN;
+  if (!adminToken) throw new Error('set ADMIN_TOKEN (no default)');
   const authHeaders = { 'authorization': `Bearer ${adminToken}` };
 
   const senderTok = await httpJson('POST', `/api/channels/${encodeURIComponent(ARN)}/chat-tokens`, {

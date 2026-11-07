@@ -3,8 +3,7 @@
 # MEDIASOUP_ANNOUNCED_IP) — preferably by extending sfu-per-pod-eip.yaml.
 #
 # This patch ensures the local overlay's 127.0.0.1 value is not present and
-# bumps a few env defaults useful for public deployments (TURN_PUBLIC_URL is
-# supplied out-of-band via a Secret in real deploys).
+# bumps a few env defaults useful for public deployments.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -42,12 +41,12 @@ spec:
             # Rollback: set to "*" (or delete) to restore wildcard.
             - name: LVS_CORS_ORIGINS
               value: "https://sfu-dev.connorhoehn.com,http://localhost:15174,http://127.0.0.1:15174,http://localhost:5199,http://127.0.0.1:5199"
-            # Public TURN: override the cluster-internal default so
-            # /api/ice-servers returns a browser-routable address. Without
-            # this, clients receive `coturn.live-streaming.svc.cluster.local`
-            # which DNS-fails outside the cluster (Wave 6 cluster test #1).
-            - name: TURN_URL
-              value: "turn:k8s-livestre-coturn-472eb5e1ae-b8e2c26c228246bb.elb.us-east-1.amazonaws.com:3478?transport=udp"
+            # Public TURN: /api/ice-servers hands browsers this address with
+            # credentials minted from LVS_TURN_STATIC_SECRET (base sfu.yaml,
+            # `turn-shared-secret`). This was TURN_URL, a variable nothing in
+            # src/ reads, so browsers never received TURN here.
+            - name: LVS_TURN_URL
+              value: "turn:k8s-livestre-coturn-472eb5e1ae-b8e2c26c228246bb.elb.us-east-1.amazonaws.com:3478"
             # Multi-pod cluster discovery via headless StatefulSet DNS.
             # Each SFU pod's distributed-core seeds from every replica's
             # stable hostname (sfu-0.sfu / sfu-1.sfu / sfu-2.sfu inside the

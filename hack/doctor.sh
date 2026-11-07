@@ -20,7 +20,9 @@ SFU_HTTP_PORT=3901
 SFU_TCP_PORT=40001
 SFU_URL="http://localhost:${SFU_HTTP_PORT}"
 CURL_OPTS=""
-ADMIN_TOKEN="${ADMIN_TOKEN:-admin}"
+# No default token: use $ADMIN_TOKEN, else the cluster's admin-token Secret.
+ADMIN_TOKEN="${ADMIN_TOKEN:-$(kubectl -n live-streaming get secret admin-token -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null)}"
+: "${ADMIN_TOKEN:?set ADMIN_TOKEN, or create the admin-token Secret with hack/genadmin.sh}"
 
 # --- tiny tty helpers ---------------------------------------------------------
 if [ -t 1 ]; then

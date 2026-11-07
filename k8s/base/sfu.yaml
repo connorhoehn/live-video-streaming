@@ -73,7 +73,7 @@ spec:
                   - -c
                   - >-
                     curl -sfX POST
-                    -H "Authorization: Bearer ${ADMIN_TOKEN:-admin}"
+                    -H "Authorization: Bearer ${ADMIN_TOKEN}"
                     http://localhost:3001/api/admin/lifecycle/drain > /dev/null || true;
                     sleep 5
           env:
@@ -134,20 +134,26 @@ spec:
               value: http://coordinator:4000
             - name: REDIS_URL
               value: redis://redis:6377
-            # Cluster-internal coturn wired for server-side use (mesh pipes
-            # etc.). Public TURN for browsers is configured via TURN_PUBLIC_URL
-            # in overlays that need it.
-            - name: TURN_URL
-              value: turn:coturn.live-streaming.svc.cluster.local:3478?transport=udp
-            - name: TURN_USER
-              value: turnuser
-            - name: TURN_PASS
-              value: turnpass
+            # TURN: GET /api/ice-servers mints time-limited credentials from
+            # this shared secret (coturn `use-auth-secret`, same Secret as
+            # k8s/base/coturn.yaml) once an overlay sets LVS_TURN_URL to the
+            # browser-reachable TURN address. No static TURN user exists.
+            # optional: the SFU starts without TURN when the Secret is absent.
+            - name: LVS_TURN_STATIC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: turn-shared-secret
+                  key: secret
+                  optional: true
             # HLS ABR (Phase D5): transcodes the ladder via x264 when enabled.
             # Flip to "true" in cloud overlays (CPU is cheap); local dev keeps
             # it off to save the Colima VM. Per-channel UI toggle on roadmap.
             - name: HLS_ABR_ENABLED
               value: "false"
+            # Optional per-environment DTLS cert (mediasoup generates its own
+            # per worker otherwise; nothing in src/ reads these two yet).
+            # The key is never committed — see k8s/README.md, "Secrets per
+            # environment", for the command that creates `dtls-cert`.
             - name: MEDIASOUP_DTLS_CERTIFICATE_FILE
               value: /app/dtls/cert.pem
             - name: MEDIASOUP_DTLS_PRIVATE_KEY_FILE
@@ -219,6 +225,7 @@ spec:
         - name: dtls-cert
           secret:
             secretName: dtls-cert
+            optional: true  # created per environment, never committed
         - name: jwt-keys
           secret:
             secretName: jwt-keys

@@ -1,8 +1,8 @@
 # EC2 / EKS coturn: no hostNetwork. Exposed via the Service patch below
-# (type: LoadBalancer with UDP + TCP ports). The pod reads EXTERNAL_IP from
-# the downward-API-less env var set by the operator when the LB hostname is
-# known — for the simple single-replica case, set EXTERNAL_IP via a ConfigMap
-# or overlay-time patch once the NLB/ELB address is allocated.
+# (type: LoadBalancer with UDP + TCP ports, internet-facing). Auth is the
+# base's `use-auth-secret` with the `turn-shared-secret` Secret, which must
+# exist in the namespace before this rolls out (k8s/README.md, "Secrets per
+# environment"); relaying to private, loopback and link-local peers is denied.
 #
 # Note: for a fully automated setup, prefer an AWS NLB with an Elastic IP
 # attached (NLB ingress annotation), then set EXTERNAL_IP to that EIP. This
@@ -51,28 +51,23 @@ spec:
               mountPath: /shared
       containers:
         - name: coturn
-          # Override the upstream entrypoint to read EXTERNAL_IP from the
-          # shared volume the init container wrote. coturn's config template
-          # expands ${EXTERNAL_IP} at start time.
-          command: ["/bin/sh", "-c"]
-          args:
-            - |
-              export EXTERNAL_IP="$(cat /shared/external-ip)"
-              echo "[coturn] EXTERNAL_IP=$EXTERNAL_IP"
-              # Pass external-ip as CLI override since the ConfigMap'd
-              # config file doesn't interpolate env vars. Format `EIP/PRIVATE`
-              # tells coturn to advertise EIP externally while binding to
-              # the pod's private IP for relay sockets.
-              POD_IP="$(hostname -i)"
-              exec turnserver -c /etc/coturn/turnserver.conf \
-                --external-ip="${EXTERNAL_IP}/${POD_IP}" \
-                --relay-ip="${POD_IP}"
+          # The base entrypoint renders the hardened config (shared-secret
+          # auth, private-peer denial) and reads the public address from
+          # EXTERNAL_IP_FILE, advertising it as `external-ip=EIP/POD_IP`.
+          # This overlay used to replace the entrypoint and start coturn on
+          # the image default config file, which skipped
+          # all of that.
           env:
-            - name: EXTERNAL_IP_FALLBACK
-              # Empty — must be set by the init container above. Keeping the
-              # env key here so a kubectl describe shows where it would land
-              # if the init container ever short-circuited.
-              value: ""
+            - name: EXTERNAL_IP_FILE
+              value: /shared/external-ip
+            # Realm = the hostname browsers dial (must match the host in the
+            # SFU's LVS_TURN_URL).
+            - name: LVS_TURN_REALM
+              value: "k8s-livestre-coturn-472eb5e1ae-b8e2c26c228246bb.elb.us-east-1.amazonaws.com"
+            # If relayed media must reach SFU pods by private IP, list the VPC
+            # / pod CIDR here as coturn ranges (a-b), comma-separated:
+            # - name: LVS_TURN_ALLOWED_PEER_IPS
+            #   value: "10.0.0.0-10.0.255.255"
           volumeMounts:
             - name: coturn-shared
               mountPath: /shared

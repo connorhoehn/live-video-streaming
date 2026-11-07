@@ -54,12 +54,13 @@ module.exports = {
   RM_DEAD_POD_SWEEP_ENABLED:   flag('RM_DEAD_POD_SWEEP_ENABLED', true),
 
   // Wave 7 — HS256 deprecation gate.
-  // When false, HS256 JWT tokens are rejected at the bearerAuth verifyAny
-  // path and the caller must migrate to RS256/JWKS. Default true preserves
-  // backward compat during the migration window.  Flip to false once the
-  // lvs_auth_hs256_acceptance_total counter has been at zero for ≥1 week in
-  // prod (meaning all callers have migrated).
-  LVS_JWT_HS256_ALLOWED:       flag('LVS_JWT_HS256_ALLOWED', true),
+  // When false (the default since the 2026-11-06 security review), HS256
+  // JWTs signed with JWT_SECRET are rejected at the bearerAuth verifyAny path
+  // and callers must use RS256/JWKS participant tokens. The HS256 path checks
+  // no audience or issuer, so any token signed with the shared secret was a
+  // credential for whatever arn it named. Set LVS_JWT_HS256_ALLOWED=true only
+  // for a legacy caller during a migration window.
+  LVS_JWT_HS256_ALLOWED:       flag('LVS_JWT_HS256_ALLOWED', false),
 
   // Wave 8 Stream 8.1 — channel-store bucket index.
   // When true (default), channelStore.list() reads from the 64-bucket SET

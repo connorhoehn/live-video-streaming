@@ -39,7 +39,7 @@
 #
 # Env:
 #   NS=live-streaming
-#   ADMIN_TOKEN=admin
+#   ADMIN_TOKEN=<admin token> (default: the admin-token Secret)
 #   FLIP_DIRECTION=to-dcore | to-legacy           # for log labelling
 #   FLIP_CMD=""                                   # leave empty for manual flip
 #       Example automatic flip:
@@ -51,7 +51,9 @@
 set -uo pipefail
 
 NS=${NS:-live-streaming}
-ADMIN_TOKEN=${ADMIN_TOKEN:-admin}
+# No default token: use $ADMIN_TOKEN, else the cluster's admin-token Secret.
+ADMIN_TOKEN="${ADMIN_TOKEN:-$(kubectl -n live-streaming get secret admin-token -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null)}"
+: "${ADMIN_TOKEN:?set ADMIN_TOKEN, or create the admin-token Secret with hack/genadmin.sh}"
 FLIP_DIRECTION=${FLIP_DIRECTION:-unspecified}
 FLIP_CMD=${FLIP_CMD:-}
 ROLLOUT_TIMEOUT=${ROLLOUT_TIMEOUT:-300}

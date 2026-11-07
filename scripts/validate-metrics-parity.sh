@@ -40,7 +40,9 @@ NS=${NS:-live-streaming}
 POD_LABEL=${POD_LABEL:-app=sfu}
 PORT=${PORT:-3001}
 MODE=${MODE:-auto}
-ADMIN_TOKEN=${ADMIN_TOKEN:-admin}
+# No default token: use $ADMIN_TOKEN, else the cluster's admin-token Secret.
+ADMIN_TOKEN="${ADMIN_TOKEN:-$(kubectl -n live-streaming get secret admin-token -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null)}"
+: "${ADMIN_TOKEN:?set ADMIN_TOKEN, or create the admin-token Secret with hack/genadmin.sh}"
 
 if [ -t 1 ]; then
   G='\033[32m'; R='\033[31m'; Y='\033[33m'; B='\033[36m'; D='\033[2m'; N='\033[0m'

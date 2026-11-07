@@ -1,11 +1,11 @@
 // Unified Bearer auth — accepts streamKey and/or JWT participant token.
 // Sets req.channel + req.authMode='streamKey', or req.token + req.authMode='jwt'.
-// JWT verification: RS256 (via participantTokens.verify); HS256 fallback when
-// JWT_SECRET is set AND LVS_JWT_HS256_ALLOWED=true (default true).
+// JWT verification: RS256 (via participantTokens.verify); HS256 fallback only
+// when JWT_SECRET is set AND LVS_JWT_HS256_ALLOWED=true (default false).
 //
 // Wave 7 HS256 deprecation gate:
-//   LVS_JWT_HS256_ALLOWED=false  → HS256 tokens are rejected outright.
-//   LVS_JWT_HS256_ALLOWED=true   → HS256 tokens accepted; counter
+//   LVS_JWT_HS256_ALLOWED unset/false → HS256 tokens are rejected outright.
+//   LVS_JWT_HS256_ALLOWED=true        → HS256 tokens accepted; counter
 //     lvs_auth_hs256_acceptance_total{caller,iss} incremented + a
 //     rate-limited deprecation warning emitted (once per minute per
 //     (caller, iss) tuple).
@@ -72,13 +72,13 @@ function verifyAny(tok) {
     // Wave 7 — gate: reject HS256 when the flag is explicitly disabled.
     // flags.js reads env at require-time; re-require so tests that mutate
     // process.env and bust the cache see the updated value.
-    let hs256Allowed = true;
+    let hs256Allowed = false;
     try {
       // Bust the flags cache so env-mutation tests see the new value.
       const flagsPath = require.resolve('../config/flags');
       delete require.cache[flagsPath];
       hs256Allowed = require('../config/flags').LVS_JWT_HS256_ALLOWED;
-    } catch (_) { /* flags module absent in stubbed test environments — default allow */ }
+    } catch (_) { /* flags module absent in stubbed test environments — stay closed */ }
 
     if (!hs256Allowed) {
       log.warn('HS256 path disabled — caller must migrate to RS256/JWKS');

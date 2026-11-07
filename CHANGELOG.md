@@ -1,5 +1,37 @@
 # Changelog
 
+## 2026-11-07 — credentials out of the repo, fail-closed defaults (security fix package 4)
+
+- **coturn**: `use-auth-secret` only, secret from the `turn-shared-secret`
+  Kubernetes Secret (coturn refuses to start without it; create it with
+  `hack/genturnsecret.sh`). The static TURN user is gone. `denied-peer-ip`
+  covers 0/8, 10/8, 100.64/10, 127/8, 169.254/16, 172.16/12, 192.0.0/24,
+  192.168/16, 198.18/15, 240/4 and the IPv6 loopback, NAT64, ULA and
+  link-local ranges; `LVS_TURN_ALLOWED_PEER_IPS` re-allows a pod CIDR where
+  the relay must reach the cluster (the cloud-edge patch sets k3s's). The ec2
+  overlay no longer replaces the entrypoint (it was starting coturn on the
+  image's default config); it hands the public IP over via
+  `EXTERNAL_IP_FILE`. The SFU reads the same Secret; the ec2 SFU patch sets
+  `LVS_TURN_URL` (it set `TURN_URL`, which nothing reads).
+- **Removed**: the committed DTLS private key (`k8s/base/dtls-cert.yaml`,
+  plus the stale `k8s/dtls-cert.yaml` and `k8s/coturn.yaml` copies), the
+  committed TURN secret (`k8s/cloud-edge/turn-secret.yaml`) and
+  `proxy-ca.pem` from git (now gitignored). Treat the old DTLS key and TURN
+  credentials as burned. `k8s/README.md` documents per-environment secrets
+  and the DTLS cert command.
+- **Dockerfile**: no proxy CA in the trust store. Behind an intercepting
+  proxy, pass `--secret id=proxy_ca,src=proxy-ca.pem` (Tilt does when the
+  file exists); `hack/with-proxy-ca.sh` uses it for the npm/pip steps only.
+  `ENV NODE_ENV=production` stays in the runtime stage.
+- **`LVS_JWT_HS256_ALLOWED` defaults to false.**
+- **No `admin` default token**: npm dev scripts require `ADMIN_TOKEN`;
+  `hack/doctor.sh`, the `scripts/validate-*` harnesses and `validate-chat.js`
+  take `$ADMIN_TOKEN` or the cluster's `admin-token` Secret; the sfu preStop
+  hook has no fallback.
+- Test/CI gate: `test/security/committed-secrets.test.js` (plain and
+  base64-encoded private keys, TURN defaults, proxy CA, admin defaults, HS256
+  default, coturn config).
+
 ## 2026-11-07 — sessions, recordings and webhooks behind auth (security fix package 3)
 
 - **`/api/sessions` takes only the service token.** Create, join,

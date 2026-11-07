@@ -40,7 +40,8 @@ the values change. Set these via Secrets / sealed-secrets / SOPS in prod:
 | `LVS_TURN_REALM`         | coturn      | `local-ivs.test`                | `streaming.example.com`         |
 | `ICE_TRANSPORT_POLICY`   | SFU + UI    | `all` (default)                 | `relay` for strict-NAT envs     |
 | `LVS_TURN_ANONYMOUS`     | SFU         | unset                           | unset (never `true` on a public relay) |
-| `EXTERNAL_IP`            | coturn      | unset (pod IP works on Colima)  | NLB / EIP IPv4                  |
+| `EXTERNAL_IP` / `EXTERNAL_IP_FILE` | coturn | unset (pod IP works on Colima) | NLB / EIP IPv4 (ec2 resolves it into a file at boot) |
+| `LVS_TURN_ALLOWED_PEER_IPS` | coturn  | pod CIDR when relaying into the cluster | unset unless media is relayed to private IPs |
 
 The SFU's `GET /api/ice-servers` reads `LVS_TURN_URL` +
 `LVS_TURN_STATIC_SECRET` and mints time-bound `use-auth-secret` credentials
@@ -50,11 +51,45 @@ same secret. Credentials go only to a caller with a valid stage token
 the username; a caller without one gets the TURN-free list, so the endpoint is
 not an open relay. `LVS_TURN_ANONYMOUS=true` restores TURN for token-less
 clients. Rotate by bumping the Secret and `kubectl rollout restart`
-both `deployment/coturn` and `statefulset/sfu`.
+both `deployment/coturn` and `statefulset/sfu` (`hack/genturnsecret.sh
+--rotate` does both).
+
+coturn has no static users. The base config (`base/coturn.yaml`) uses
+`use-auth-secret` only and denies relaying to 0/8, 10/8, 100.64/10, 127/8,
+169.254/16, 172.16/12, 192.0.0/24, 192.168/16, 198.18/15, 240/4 and the IPv6
+loopback, NAT64, unique-local and link-local ranges, so the relay cannot be
+used to reach the VPC or the instance metadata service. An overlay that must
+relay into the pod network lists those ranges in `LVS_TURN_ALLOWED_PEER_IPS`.
+
+### Secrets per environment
+
+None of these are committed; create them in each cluster before applying an
+overlay.
+
+| Secret | Consumer | Create with |
+|---|---|---|
+| `turn-shared-secret` (key `secret`) | coturn (required — it refuses to start without it) + SFU | `hack/genturnsecret.sh` |
+| `admin-token` (key `token`) | SFU `ADMIN_TOKEN` | `hack/genadmin.sh` |
+| `jwt-keys` | SFU RS256 signing keys (optional; per-pod ephemeral keys otherwise) | `hack/genkeys.sh` |
+| `dtls-cert` (keys `cert.pem`, `key.pem`) | SFU (optional, mounted at `/app/dtls`; mediasoup generates its own cert when absent) | see below |
+
+DTLS certificate (small ECDSA P-256 cert keeps the ServerHello under the path
+MTU when relaying over TURN-TCP, mediasoup #1100). Generate it per
+environment, never commit `key.pem`:
+
+```
+openssl ecparam -name prime256v1 -genkey -noout -out key.pem
+openssl req -x509 -key key.pem -subj "/CN=mediasoup-dtls" -days 365 -out cert.pem
+kubectl create secret generic dtls-cert -n live-streaming \
+  --from-file=cert.pem --from-file=key.pem
+rm key.pem
+```
 
 ## Local (Colima / Tilt)
 
 ```
+hack/genadmin.sh          # once per cluster: admin-token
+hack/genturnsecret.sh     # once per cluster: turn-shared-secret (coturn needs it)
 tilt up
 ```
 
@@ -141,17 +176,14 @@ no ingress is created. This is mainly useful for CI and smoke testing.
 
 ## Caveats and deferred work
 
-- The local overlay's `turn-shared-secret` Secret ships a committed dev
-  value. Production overlays MUST replace this Secret out-of-band (sealed-
-  secrets / SOPS / external-secrets operator). coturn and the SFU consume
-  the same Secret, so rotation = bump the Secret + `kubectl rollout restart`
-  both `deployment/coturn` and `statefulset/sfu`.
-- The legacy static `REPLACED:REPLACED` mode is still supported in the base
-  ConfigMap as a fallback for environments that don't yet set
-  `LVS_TURN_STATIC_SECRET` (the entrypoint script picks the auth mode at
-  pod-start). Remove the fallback once every overlay has migrated.
-- The `dtls-cert` Secret in `base/dtls-cert.yaml` is a committed dev cert.
-  In prod, override it with a sealed/sops-encrypted Secret in the overlay.
+- `turn-shared-secret` is created per environment (`hack/genturnsecret.sh`,
+  or sealed-secrets / SOPS / external-secrets in prod). coturn and the SFU
+  consume the same Secret, so rotation = bump the Secret + `kubectl rollout
+  restart` both `deployment/coturn` and `statefulset/sfu`.
+- There is no static TURN user any more; the old fixed credential was
+  removed and should be treated as burned wherever it was deployed.
+- The DTLS key that used to sit in `base/dtls-cert.yaml` was committed and
+  must be treated as compromised; regenerate per environment (above).
 - The EC2 per-pod EIP binding assumes one SFU pod per EC2 node (enforced by
   pod anti-affinity). The node group must have at least `replicas` nodes.
 - Terraform / EKS bootstrap is intentionally not included — see the
