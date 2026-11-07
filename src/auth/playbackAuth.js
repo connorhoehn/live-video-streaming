@@ -122,13 +122,26 @@ function playbackAuthMiddleware(deps) {
         return next();
       }
 
-      // Channel is private — require token.
-      // Preferred: Authorization: Bearer <token> header.
-      // Legacy fallback: ?token= query param (AUDIT-SECURITY-2026-06-13 #1).
+      // Channel is private — require a credential for it.
+      // Preferred: Authorization: Bearer <token> header. Any credential for
+      // the arn works: a participant JWT (what lvs-client sends on WHEP),
+      // the stream key, the admin token, or a playback token.
+      // Legacy fallback: ?token= query param (AUDIT-SECURITY-2026-06-13 #1),
+      // playback tokens only.
       let token = null;
       const authHeader = req.headers && (req.headers['authorization'] || req.headers['Authorization']);
       if (authHeader && /^Bearer\s+/i.test(authHeader)) {
         token = authHeader.replace(/^Bearer\s+/i, '').trim() || null;
+      }
+      if (token) {
+        // Lazy require: channelAuth requires this module.
+        const { channelCredential } = require('./channelAuth');
+        // Playback tokens take the path below (it sets req.playbackToken).
+        const mode = await channelCredential(req, arn, deps.channelStore, { playback: false });
+        if (mode) {
+          req.playbackAuthMode = mode;
+          return next();
+        }
       }
 
       if (!token && req.query && req.query.token) {

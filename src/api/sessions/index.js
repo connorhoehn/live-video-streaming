@@ -103,7 +103,7 @@ module.exports = (deps) => {
   const jsonBody = express.json({ limit: '8kb' });
 
   // ── POST /api/sessions ─────────────────────────────────────────────────────
-  // Body: { name?, type?, creatorId, metadata?, lobbyName?, findOrCreate?, expiresInSec? }
+  // Body: { name?, type? ('PRIVATE' default | 'STANDARD'), creatorId, metadata?, lobbyName?, findOrCreate?, expiresInSec? }
   // Returns: { sessionId, channelArn, createdAt, joinUrl, viewerUrl, hostToken,
   //            lobbyName?, sessionFound? }
   router.post('/', serviceAuth, jsonBody, async (req, res) => {
@@ -145,7 +145,10 @@ module.exports = (deps) => {
         }
       }
 
-      const channelType = type === 'PRIVATE' ? 'PRIVATE' : 'STANDARD';
+      // Calls are PRIVATE unless the caller asks for a public broadcast:
+      // WHEP and HLS on a STANDARD channel need no credential, so a
+      // STANDARD call could be watched by anyone who learned its arn.
+      const channelType = type === 'STANDARD' ? 'STANDARD' : 'PRIVATE';
       // 2026-08-22 — pick a COMPOSING recording profile by lobby shape.
       // The channel default ({enabled, destination}) carries no profile,
       // so resolveRecordingProfile synthesized composePerPeer:false and
