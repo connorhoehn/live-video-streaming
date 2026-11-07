@@ -326,7 +326,7 @@ class TransportManager extends EventEmitter {
   /**
    * Resolve where a new WebRTC transport goes. Returns
    * { router, webRtcServer, workerIndex, placement }. A roomless transport
-   * (legacy socket.io / /api/transports paths) keeps today's behaviour:
+   * (no caller creates one since the legacy signalling paths were removed) keeps
    * this.router + the configured WebRtcServer.
    */
   _placeTransport(roomId) {

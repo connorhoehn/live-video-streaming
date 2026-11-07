@@ -1,7 +1,15 @@
 const log = require('../../log').child({ subsystem: 'api-channels' });
 // Channel-aware mediasoup transport API.
 // Mounts under /api/channels/:arn/* - delegates to TransportManager / MeshPipeManager.
-// Stream-key Bearer auth required on producer paths; consumer paths are open.
+//
+// Auth: every route except GET /rtpCapabilities needs a Bearer credential
+// scoped to :arn — the channel's stream key, a participant JWT minted for
+// this arn, or ADMIN_TOKEN. Producer paths additionally need the publisher
+// role. connect/produce/consume also refuse a transport that belongs to a
+// different channel, and consume refuses a producer that is not in this
+// channel, so neither a transport id nor a producer id is a credential.
+// (Consumer paths used to be open, which let anyone holding a producer id
+// receive that producer's media — security review 2026-11-06.)
 
 const express = require('express');
 const bearerAuthFactory = require('../../auth/bearerAuth');
@@ -25,12 +33,23 @@ module.exports = (deps) => {
   const r = express.Router({ mergeParams: true });
   const { router, transportManager, roomManager, meshPipeManager, channelStore, webhookDispatcher, streamEventsHub } = deps;
   const producerAuth = bearerAuthFactory(channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'publisher' });
+  const participantAuth = bearerAuthFactory(channelStore)({ allowStreamKey: true, allowJwt: true });
+
+  // The transport must exist and belong to :arn.
+  function transportInChannel(req, res, next) {
+    const arn = decodeURIComponent(req.params.arn);
+    const info = transportManager.getTransport ? transportManager.getTransport(req.params.tid) : null;
+    if (!info || info.roomId !== arn) {
+      return res.status(403).json({ error: 'transport does not belong to this channel' });
+    }
+    return next();
+  }
 
   r.get('/rtpCapabilities', (req, res) => {
     res.json(router.rtpCapabilities);
   });
 
-  r.get('/producers', (req, res) => {
+  r.get('/producers', participantAuth, (req, res) => {
     const arn = decodeURIComponent(req.params.arn);
     const out = [];
     const room = roomManager.getRoom(arn);
@@ -62,7 +81,7 @@ module.exports = (deps) => {
     if (role === 'producer') {
       return producerAuth(req, res, () => createTransport(req, res, role));
     }
-    return createTransport(req, res, role);
+    return participantAuth(req, res, () => createTransport(req, res, role));
   });
 
   async function createTransport(req, res, role) {
@@ -84,14 +103,14 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   }
 
-  r.post('/transports/:tid/connect', async (req, res) => {
+  r.post('/transports/:tid/connect', participantAuth, transportInChannel, async (req, res) => {
     try {
       await transportManager.connectTransport(req.params.tid, req.body.dtlsParameters);
       res.json({ ok: true });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  r.post('/transports/:tid/produce', producerAuth, async (req, res) => {
+  r.post('/transports/:tid/produce', producerAuth, transportInChannel, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
       const { kind, rtpParameters } = req.body;
@@ -175,9 +194,12 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  r.post('/transports/:tid/consume', async (req, res) => {
+  r.post('/transports/:tid/consume', participantAuth, transportInChannel, async (req, res) => {
     try {
       const { producerId, rtpCapabilities } = req.body;
+      if (!producerInChannel(deps, decodeURIComponent(req.params.arn), producerId)) {
+        return res.status(403).json({ error: 'producer does not belong to this channel' });
+      }
       if (!transportManager.canConsume(req.params.tid, { producerId, rtpCapabilities })) {
         return res.status(400).json({ error: 'cannot consume' });
       }
@@ -197,4 +219,22 @@ module.exports = (deps) => {
   return r;
 };
 
-module.exports._internal = { ensureRoomParticipant };
+// Is `producerId` one of :arn's producers — local (room roster) or piped in
+// from another pod (MeshPipeManager)?
+function producerInChannel(deps, arn, producerId) {
+  if (!producerId) return false;
+  const room = deps.roomManager && deps.roomManager.getRoom(arn);
+  if (room && room.participants) {
+    for (const part of room.participants.values()) {
+      if (part.producers && part.producers.has(producerId)) return true;
+    }
+  }
+  const piped = deps.meshPipeManager && deps.meshPipeManager.pipedProducers;
+  if (piped && typeof piped.get === 'function') {
+    const info = piped.get(producerId);
+    if (info && info.roomId === arn) return true;
+  }
+  return false;
+}
+
+module.exports._internal = { ensureRoomParticipant, producerInChannel };

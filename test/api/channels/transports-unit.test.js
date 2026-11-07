@@ -19,6 +19,9 @@
  *      auto-start, webhook). Observer-close → producer.removed + stream.ended.
  *   7. POST /transports/:tid/consume — canConsume gate + createConsumer.
  *
+ * Auth (channel-scoped token, transport/producer must belong to :arn) is
+ * covered over HTTP in test/api/legacy-surface-auth.test.js.
+ *
  * Run: node --test test/api/channels/transports-unit.test.js
  */
 
@@ -27,6 +30,12 @@
 const { describe, it, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('events');
+
+// Every route but GET /rtpCapabilities now needs a credential scoped to the
+// channel; requests carry the admin token by default (the arn wildcard), and
+// the auth-specific tests pass their own headers.
+const UNIT_ADMIN = 'transports-unit-admin';
+process.env.ADMIN_TOKEN = UNIT_ADMIN;
 
 const transportsFactory = require('../../../src/api/channels/transports');
 const { _internal } = require('../../../src/api/channels/transports');
@@ -46,7 +55,7 @@ function makeRes() {
   return res;
 }
 
-function makeReq({ params = {}, body = {}, query = {}, headers = {} } = {}) {
+function makeReq({ params = {}, body = {}, query = {}, headers = { authorization: `Bearer ${UNIT_ADMIN}` } } = {}) {
   return { params, body, query, headers };
 }
 
@@ -126,7 +135,8 @@ function makeDeps(overrides = {}) {
     // request body omits it. Default to "unknown transport" so the existing
     // no-participantId cases still see it absent; tests that exercise the
     // fallback override this.
-    getTransport() { return null; },
+    // Known to arn:x with no participantId; tests that need one override.
+    getTransport() { return { roomId: 'arn:x' }; },
     canConsume() { return true; },
     async createConsumer() {
       return {
@@ -155,6 +165,14 @@ function makeDeps(overrides = {}) {
     streamEventsHub: null,
     ...overrides,
   };
+}
+
+// consume only serves a producer that belongs to the channel.
+function withProducer(deps, arn, producerId) {
+  deps.roomManager._rooms.set(arn, {
+    roomId: arn,
+    participants: new Map([['pub', { id: 'pub', producers: new Map([[producerId, { kind: 'video' }]]) }]]),
+  });
 }
 
 // ── ensureRoomParticipant ─────────────────────────────────────────────────────
@@ -289,7 +307,7 @@ describe('GET /producers', () => {
 // ── POST /transports ──────────────────────────────────────────────────────────
 
 describe('POST /transports', () => {
-  it('default role is consumer (no auth, calls createConsumerTransport)', async () => {
+  it('default role is consumer (any channel-scoped token, calls createConsumerTransport)', async () => {
     const deps = makeDeps();
     let consumerCalled = false;
     deps.transportManager.createConsumerTransport = async ({ roomId, participantId }) => {
@@ -541,7 +559,7 @@ describe('POST /transports/:tid/produce', () => {
     const deps = authedDeps();
     const roomCalls = [];
     deps.roomManager.addProducerToParticipant = async (arn, pid) => { roomCalls.push(pid); };
-    deps.transportManager.getTransport = () => ({ participantId: 'anon-fallback' });
+    deps.transportManager.getTransport = () => ({ participantId: 'anon-fallback', roomId: 'arn:x' });
     deps.transportManager.createProducer = async () => ({ id: 'prod-1', kind: 'video', observer: new EventEmitter() });
     const router = transportsFactory(deps);
     const req = authedReq({ kind: 'video', rtpParameters: {}, participantId: 'member-1' });
@@ -696,6 +714,7 @@ describe('POST /transports/:tid/produce', () => {
 describe('POST /transports/:tid/consume', () => {
   it('returns 400 when transportManager.canConsume is false', async () => {
     const deps = makeDeps();
+    withProducer(deps, 'arn:x', 'prod-1');
     deps.transportManager.canConsume = () => false;
     let createCalled = false;
     deps.transportManager.createConsumer = async () => { createCalled = true; };
@@ -713,6 +732,7 @@ describe('POST /transports/:tid/consume', () => {
 
   it('creates consumer with paused:false and serializes the wire shape', async () => {
     const deps = makeDeps();
+    withProducer(deps, 'arn:x', 'prod-1');
     let createArgs = null;
     deps.transportManager.canConsume = (tid, { producerId, rtpCapabilities }) => {
       assert.equal(tid, 't-1');
@@ -749,6 +769,7 @@ describe('POST /transports/:tid/consume', () => {
 
   it('createConsumer throw → 500 with error message', async () => {
     const deps = makeDeps();
+    withProducer(deps, 'arn:x', 'prod-1');
     deps.transportManager.createConsumer = async () => { throw new Error('out of slots'); };
     const router = transportsFactory(deps);
     const req = makeReq({

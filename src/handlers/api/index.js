@@ -4,12 +4,10 @@ const router = express.Router();
 // Per-route body parsers. There is deliberately NO app-level express.json()
 // (a global parser consumes the body first and silently disables every
 // route-level {limit} cap — body-parser skips when req._body is set), so
-// every body-reading route/mount below attaches one of these explicitly.
-// jsonBody (32kb) is for mediasoup signaling payloads (rtpCapabilities /
-// rtpParameters run 10–20KB); jsonBodySmall (4kb) is for everything else.
+// every body-reading route/mount below attaches one explicitly (mediasoup
+// signalling bodies get their own 32kb parser in api/channels/transports.js).
 // Oversize → 413, malformed → 400, both classified + counted by the
 // bodyErrorHandler mounted last in src/app.js.
-const jsonBody = express.json({ limit: '32kb' });
 const jsonBodySmall = express.json({ limit: '4kb' });
 const path = require('path');
 const log = require('../../log').child({ subsystem: 'api' });
@@ -20,30 +18,21 @@ const bearerAuthFactory = require('../../auth/bearerAuth');
 const { LVS_OWNER_NODE_HEADER, LVS_LEASE_EXPIRES_HEADER } = require('../../utils/constants');
 const { sampleProcessCpu: sampleCpuRate } = require('../../utils/cpuRate');
 
-// Import individual API route handlers
-const createProducerTransport = require('../../api/transports/createProducerTransport');
-const createConsumerTransport = require('../../api/transports/createConsumerTransport');
-const connectTransport = require('../../api/transports/connectTransport');
-const consume = require('../../api/transports/consume');
-
-// Legacy /api/pipe-transports/* routes and /api/transports/produce were
-// pre-WHIP debug-era surfaces (mesh fan-out done by HTTP). Removed (hub#1007 +
-// followup cleanup). Cross-pod fan-out now rides MeshPipeManager + dcore
-// PeerMessaging exclusively; WHIP/WHEP own the producer/consumer surfaces.
+// The pre-WHIP HTTP signalling surface is gone: /api/pipe-transports/* and
+// /api/transports/produce (hub#1007), then /api/transports/producer|consumer|
+// connect|consume, /api/rooms/* and /api/streams/* (security review
+// 2026-11-06 — none of them took auth, and a producer id was enough to
+// receive anyone's media). Cross-pod fan-out rides MeshPipeManager + dcore
+// PeerMessaging; WHIP/WHEP and the token-gated /api/channels/:arn/transports
+// routes own the producer/consumer surfaces.
 
 const cleanupAdmin = require('../../api/admin/cleanup');
 const quotasAdmin = require('../../api/admin/quotas');
 const keysAdmin = require('../../api/admin/keys');
 
-const createRoom = require('../../api/rooms/createRoom');
-const joinRoom = require('../../api/rooms/joinRoom');
-const getRoomInfo = require('../../api/rooms/getRoomInfo');
-const deleteRoom = require('../../api/rooms/deleteRoom');
 
 const getStats = require('../../api/stats/getStats');
 
-const createStream = require('../../api/streams/createStream');
-const getStreams = require('../../api/streams/getStreams');
 
 // Admin: channel reaper (ghost-channel cleanup; complements the lifecycle
 // fix at TransportManager._attachAutoCleanup).
@@ -344,7 +333,9 @@ module.exports = (dependencies) => {
   router.use('/event-subscriptions', eventSubscriptionsRouter(dependencies));
 
   // Voice calling API
-  router.use('/calls', jsonBodySmall, callsRouter(dependencies));
+  // Legacy in-memory call registry. Its socket.io signalling half is gone;
+  // what is left creates and mutates call records, so it is ops-only.
+  router.use('/calls', opsAuth, jsonBodySmall, callsRouter(dependencies));
 
   // IVS CreateRoom stub (Wave 8 / audit finding #3).
   // VNL replenish-pool.ts calls CreateRoomCommand and reads response.arn.
@@ -501,37 +492,6 @@ module.exports = (dependencies) => {
     }
   });
 
-  // Deprecation middleware for legacy endpoints (hub#1044)
-  const deprecationWarning = (endpoint, replacement) => (req, res, next) => {
-    log.warn({ endpoint, replacement, ip: req.ip }, 'DEPRECATED: Legacy endpoint used');
-    res.set('Warning', `299 - "Deprecated: Use ${replacement} instead. This endpoint will be removed in a future release."`);
-    next();
-  };
-
-  // Modern transport endpoints
-  router.post('/transports/producer', jsonBody, createProducerTransport(dependencies));
-  router.post('/transports/consumer', jsonBody, createConsumerTransport(dependencies));
-  router.post('/transports/connect', jsonBody, connectTransport(dependencies));
-  router.post('/transports/consume', jsonBody, consume(dependencies));
-
-  // (Legacy /api/transports/produce and /api/pipe-transports/* routes removed
-  //  with the mesh-pipe HTTP fan-out path — see import block above.)
-
-  // Room management endpoints (DEPRECATED - hub#1044)
-  router.get('/rooms', deprecationWarning('/rooms', '/api/channels'), (req, res) => {
-    try {
-      const rooms = dependencies.roomManager.getAllRooms();
-      res.json(rooms);
-    } catch (error) {
-      console.error('Error getting rooms:', error);
-      res.status(500).json({ error: error.message });
-    }
-  });
-  router.post('/rooms/create', deprecationWarning('/rooms/create', 'POST /api/channels'), jsonBodySmall, createRoom(dependencies));
-  router.post('/rooms/join', deprecationWarning('/rooms/join', '/api/channels/:arn/whip or /whep'), jsonBodySmall, joinRoom(dependencies));
-  router.get('/rooms/:roomId', deprecationWarning('/rooms/:roomId', 'GET /api/channels/:arn'), getRoomInfo(dependencies));
-  router.delete('/rooms/:roomId', deprecationWarning('/rooms/:roomId', 'DELETE /api/channels/:arn'), deleteRoom(dependencies));
-
   // Statistics endpoints — auth-gated (adminAuth).
   // These expose per-metric counters (room count, transport count, producers,
   // consumers) which map directly to cluster topology state. Audit finding #5.
@@ -573,10 +533,6 @@ module.exports = (dependencies) => {
       timestamp: new Date().toISOString(),
     });
   });
-
-  // Stream management endpoints (DEPRECATED - hub#1044)
-  router.post('/streams/create', deprecationWarning('/streams/create', 'POST /api/channels/:arn/whip'), jsonBodySmall, createStream(dependencies.streams, dependencies.metricsManager));
-  router.get('/streams', deprecationWarning('/streams', 'GET /api/channels'), getStreams(dependencies));
 
   // Producer management endpoints — auth-gated (adminAuth).
   // Exposes active producer list with participantId + roomId + streamId.
@@ -748,15 +704,15 @@ module.exports = (dependencies) => {
     res.json({ webRtc, pipe });
   });
 
-  // WebSocket client count
-  router.get('/clients', (req, res) => {
+  // Dashboard socket client count — admin only.
+  router.get('/clients', adminAuth, (req, res) => {
     const clientCount = dependencies.webSocketHandler ? 
       dependencies.webSocketHandler.getClientCount() : 0;
     res.json({ count: clientCount });
   });
 
-  // Peer management endpoints
-  router.get('/peers', (req, res) => {
+  // Peer management endpoints — admin only (peer ids, rooms, addresses).
+  router.get('/peers', adminAuth, (req, res) => {
     const peers = dependencies.peerManager.getAllPeers();
     res.json(peers);
   });
@@ -767,8 +723,8 @@ module.exports = (dependencies) => {
     res.json(stats);
   });
 
-  // Stream mapping endpoints
-  router.get('/stream-mappings', (req, res) => {
+  // Stream mapping endpoints — admin only.
+  router.get('/stream-mappings', adminAuth, (req, res) => {
     const mappings = dependencies.peerManager.getAllStreamMappings();
     res.json(mappings);
   });

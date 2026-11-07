@@ -20,7 +20,6 @@ run() {
   if [ $rc -eq 0 ]; then echo "  ✅ PASS ($name)"; else echo "  ❌ FAIL ($name) exit=$rc — $LOG/$name.log"; fi
 }
 
-run fanout         validate-fanout.sh
 run pion           validate-pion.sh
 run rtmp           validate-rtmp.sh
 run hls            validate-hls.sh

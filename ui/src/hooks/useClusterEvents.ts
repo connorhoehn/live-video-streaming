@@ -21,7 +21,11 @@ export function useClusterEvents(opts?: UseClusterEventsOpts) {
   optsRef.current = opts;
 
   useEffect(() => {
-    const socket = io(window.location.origin, { transports: ['websocket'] });
+    // The SFU admits the dashboard socket only with ADMIN_TOKEN (checked at
+    // the handshake); same token the rest of the dashboard sends as Bearer.
+    let token = '';
+    try { token = localStorage.getItem('admin-bearer') || ''; } catch { /* storage blocked */ }
+    const socket = io(window.location.origin, { transports: ['websocket'], auth: { token } });
     socketRef.current = socket;
 
     socket.on('connect', () => {

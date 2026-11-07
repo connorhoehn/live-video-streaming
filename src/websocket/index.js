@@ -1,84 +1,76 @@
+'use strict';
+/**
+ * Socket.IO server for the operator dashboard's cluster event stream.
+ *
+ * This used to be the pre-WHIP signalling server: any origin, no auth, room /
+ * webrtc / call events that created transports and consumers for whoever
+ * asked, and a `dashboard:subscribe` that replayed every room's producer ids.
+ * Together that let anyone with no login listen to any call. All signalling
+ * now goes through WHIP/WHEP and the token-gated /api/channels routes, so the
+ * only thing left here is the dashboard feed, and it requires ADMIN_TOKEN.
+ *
+ * Clients pass the token at connect time, either as
+ *   io(url, { auth: { token } })                      (browser)
+ * or as an `Authorization: Bearer <token>` handshake header (server tools).
+ * Without a matching token the handshake is refused before any event runs.
+ *
+ * No CORS is configured: the dashboard is served from the SFU's own origin
+ * and connects over the websocket transport.
+ */
+
+const crypto = require('crypto');
 const socketIo = require('socket.io');
-const roomEvents = require('./events/roomEvents');
-const webrtcEvents = require('./events/webrtcEvents');
-const callEvents = require('./events/callEvents');
+const log = require('../log').child({ subsystem: 'dashboard-socket' });
+
+function sameSecret(presented, expected) {
+  if (!presented || !expected) return false;
+  const a = crypto.createHash('sha256').update(String(presented)).digest();
+  const b = crypto.createHash('sha256').update(String(expected)).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function handshakeToken(handshake) {
+  const fromAuth = handshake && handshake.auth && handshake.auth.token;
+  if (typeof fromAuth === 'string' && fromAuth.trim()) return fromAuth.trim();
+  const header = (handshake && handshake.headers && handshake.headers.authorization) || '';
+  const m = header.match(/^Bearer\s+(.+)$/i);
+  return m ? m[1].trim() : null;
+}
+
+/** Socket.IO middleware: admit only a caller presenting ADMIN_TOKEN. */
+function requireAdminToken(socket, next) {
+  const expected = process.env.ADMIN_TOKEN;
+  if (!expected) {
+    log.warn('dashboard socket refused: ADMIN_TOKEN is unset');
+    return next(new Error('server misconfigured: ADMIN_TOKEN unset'));
+  }
+  if (!sameSecret(handshakeToken(socket.handshake), expected)) {
+    return next(new Error('admin token required'));
+  }
+  socket.data.isAdmin = true;
+  return next();
+}
 
 class WebSocketHandler {
   constructor(server, dependencies) {
     this.server = server;
-    this.dependencies = dependencies;
+    this.dependencies = dependencies || {};
     this.io = null;
-    this.connectedClients = new Map();
-    
-    // Extract dependencies
-    this.roomManager = dependencies.roomManager;
-    this.transportManager = dependencies.transportManager;
-    this.routerManager = dependencies.routerManager;
-    this.peerManager = dependencies.peerManager;
-    this.metricsManager = dependencies.metricsManager;
-    this.meshCoordinator = dependencies.meshCoordinator;
-    this.router = dependencies.router;
   }
 
   initialize() {
-    this.io = socketIo(this.server, {
-      cors: {
-        origin: "*",
-        methods: ["GET", "POST"]
-      }
-    });
-
-    // Setup event handlers
+    this.io = socketIo(this.server);
+    this.io.use(requireAdminToken);
     this.setupEventHandlers();
-    
-    console.log('🔌 WebSocket server initialized');
+    log.info('dashboard socket initialized (admin token required)');
     return this.io;
   }
 
   setupEventHandlers() {
     this.io.on('connection', (socket) => {
-      console.log(`🔌 Client connected: ${socket.id}`);
-      
-      // Add to peer manager
-      this.peerManager.addConnection(socket.id, {
-        remoteAddress: socket.handshake.address,
-        userAgent: socket.handshake.headers['user-agent'],
-        connectedAt: new Date()
-      });
-
-      // Register room events
-      const roomEventHandlers = roomEvents(
-        this.roomManager,
-        this.routerManager,
-        this.router,
-        this.dependencies.nodeId
-      );
-      
-      // Register WebRTC events
-      const webrtcEventHandlers = webrtcEvents(
-        this.transportManager,
-        this.roomManager,
-        this.routerManager,
-        this.router,
-        this.peerManager,
-        this.dependencies
-      );
-
-      // Register all event handlers
-      this.registerEventHandlers(socket, roomEventHandlers);
-      this.registerEventHandlers(socket, webrtcEventHandlers);
-
-      // Register call events
-      const callEventHandlers = callEvents(
-        this.dependencies.callManager,
-        this.transportManager,
-        this.roomManager,
-        this.dependencies
-      );
-      this.registerEventHandlers(socket, callEventHandlers);
-
-      // Dashboard event stream subscription (supports scoped filtering)
+      // Dashboard event stream subscription (supports scoped filtering).
       socket.on('dashboard:subscribe', (opts) => {
+        if (!socket.data.isAdmin) return;
         opts = opts || {};
         socket.join('dashboard');
         if (opts.scope === 'channel' && opts.id) {
@@ -109,101 +101,20 @@ class WebSocketHandler {
         }
       });
 
-      // Handle disconnection
-      socket.on('disconnect', () => {
-        console.log(`🔌 Client disconnected: ${socket.id}`);
-        this.handleDisconnect(socket);
-      });
-
-      // Handle errors
       socket.on('error', (error) => {
-        console.error(`🔌 Socket error for ${socket.id}:`, error);
+        log.warn({ err: error && error.message, socketId: socket.id }, 'dashboard socket error');
       });
     });
-  }
-
-  registerEventHandlers(socket, handlers) {
-    Object.entries(handlers).forEach(([event, handler]) => {
-      socket.on(event, (...args) => {
-        // Extract callback if present
-        const callback = typeof args[args.length - 1] === 'function' ? args.pop() : null;
-        const data = args[0];
-        
-        try {
-          if (callback) {
-            handler(socket, data, callback);
-          } else {
-            handler(socket, data);
-          }
-        } catch (error) {
-          console.error(`❌ Error handling ${event}:`, error);
-          if (callback) {
-            callback({ error: error.message });
-          } else {
-            socket.emit('error', { message: error.message });
-          }
-        }
-      });
-    });
-  }
-
-  handleDisconnect(socket) {
-    const peer = this.peerManager.getPeer(socket.id);
-    if (peer) {
-      // Clean up peer resources (local transports/producers/consumers)
-      this.peerManager.cleanupPeerResources(
-        socket.id,
-        this.transportManager.transports,
-        this.transportManager.producers,
-        this.transportManager.consumers
-      );
-
-      // Remove from rooms
-      peer.rooms.forEach(roomId => {
-        this.roomManager.removeParticipant(roomId, socket.id);
-        socket.to(`room:${roomId}`).emit('participant-left', {
-          roomId,
-          participantId: socket.id
-        });
-      });
-
-      // Remove peer
-      this.peerManager.removePeer(socket.id);
-      this.peerManager.removeConnection(socket.id);
-
-      // Cross-pod pipe cleanup is handled by MeshPipeManager (producer-close
-      // observer auto-tears down the piped Consumer on every peer pod). The
-      // legacy HTTP cleanup loop that used to live here (POST
-      // /api/pipe-transports/cleanup against each remote) was removed
-      // alongside hub#1007.
-    }
-
-    this.connectedClients.delete(socket.id);
-  }
-
-  // Utility methods for broadcasting
-  broadcastToRoom(roomId, event, data) {
-    this.io.to(`room:${roomId}`).emit(event, data);
   }
 
   broadcastToAll(event, data) {
     this.io.emit(event, data);
   }
 
-  sendToClient(socketId, event, data) {
-    const socket = this.io.sockets.sockets.get(socketId);
-    if (socket) {
-      socket.emit(event, data);
-    }
-  }
-
-  getConnectedClients() {
-    return Array.from(this.connectedClients.values());
-  }
-
   getClientCount() {
-    return this.io.sockets.sockets.size;
+    return this.io ? this.io.sockets.sockets.size : 0;
   }
 }
 
 module.exports = WebSocketHandler;
+module.exports.requireAdminToken = requireAdminToken;

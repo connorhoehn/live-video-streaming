@@ -1,5 +1,29 @@
 # Changelog
 
+## 2026-11-07 — legacy signalling surface removed (security fix package 2)
+
+- **Removed.** The socket.io room/webrtc/call signalling events
+  (`src/websocket/events/{roomEvents,webrtcEvents,callEvents}.js`), the
+  unauthenticated HTTP routes `POST /api/transports/{producer,consumer,connect,consume}`
+  (`src/api/transports/*`), `GET|POST|DELETE /api/rooms*` (`src/api/rooms/*`)
+  and `GET /api/streams`, `POST /api/streams/create` (`src/api/streams/*`),
+  their tests, and the dead harnesses that drove them
+  (`scripts/test-mesh-fanout.js`, `scripts/full-test.js`,
+  `scripts/validate-fanout.sh` plus its Tilt and `validate-all.sh` entries).
+  No caller in `packages/`, `ui/` or platform-api used them.
+- **Kept, now admin-only.** The socket.io server carries only the dashboard's
+  cluster event stream. The handshake needs `ADMIN_TOKEN` (`auth.token` or a
+  Bearer header); no wildcard CORS. `ui/src/hooks/useClusterEvents.ts` sends
+  the dashboard's stored admin bearer.
+- **Channel transports need a scoped token.** `/api/channels/:arn/transports*`
+  and its `/producers` now need the stream key, a participant JWT for that
+  arn, or the admin token; connect/produce/consume refuse a transport from
+  another channel and consume refuses a producer from another channel.
+- `GET /api/peers`, `/api/stream-mappings`, `/api/clients` need the admin
+  token; `/api/calls` needs the ops token.
+- Tests: `test/websocket/dashboard-auth.test.js`,
+  `test/api/legacy-surface-auth.test.js`.
+
 ## 2026-10-16 — channel reaper reads the fenced lease; spare Redis db for tests (lane V1 follow-up)
 
 - **Pre-existing bug fixed.** `ChannelReaper` and the admin prune path

@@ -1045,7 +1045,7 @@ class Application {
     this.dependencies.clusterAdapter = clusterAdapter;
 
     // Wire EntityRegistryMeshAdapter as the redisMesh drop-in replacement.
-    // All consuming code (webrtcEvents, produce.js, websocket/index.js) reads
+    // All consuming code reads
     // dependencies.redisMesh — this adapter routes those calls through
     // distributed-core's EntityRegistry scopes instead of Redis.
     this.dependencies.redisMesh = new EntityRegistryMeshAdapter(clusterAdapter);
@@ -1515,7 +1515,9 @@ class Application {
       chatHub: this.dependencies.chatHub,
     });
 
-    // Initialize WebSocket handler
+    // Socket.IO — now only the operator dashboard's cluster event stream,
+    // admin-token gated at the handshake (see src/websocket/index.js). The
+    // legacy room/webrtc/call signalling events were removed.
     this.dependencies.webSocketHandler = new WebSocketHandler(
       this.servers.sfuServer,
       this.dependencies

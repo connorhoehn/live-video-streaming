@@ -192,7 +192,6 @@ local_resource(
     labels=['validate'],
 )
 
-local_resource('validate-fanout',    cmd='./scripts/validate-fanout.sh',    resource_deps=['sfu'],           auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
 local_resource('validate-abr',       cmd='./scripts/validate-abr.sh',       resource_deps=['sfu', 'wcli'],   auto_init=False, trigger_mode=TRIGGER_MODE_MANUAL, labels=['validate'])
 # Split-brain canary — requires ≥3-pod cluster + iptables CAP_NET_ADMIN in
 # the sfu container. Heavy (~30-60s); not part of auto-run.
