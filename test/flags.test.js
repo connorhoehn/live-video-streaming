@@ -20,6 +20,8 @@ const TOUCHED_VARS = [
   'HLS_INBAND_METADATA_ENABLED',
   'RECORDING_GC_ENABLED',
   'WHEP_REQUIRE_AUTH',
+  'LVS_JWT_HS256_ALLOWED',
+  'LVS_LEGACY_QUERY_TOKEN_ENABLED',
 ];
 const ORIGINAL_ENV = {};
 for (const k of TOUCHED_VARS) ORIGINAL_ENV[k] = process.env[k];
@@ -60,7 +62,9 @@ test('defaults when env is unset', () => {
   assert.strictEqual(flags.COORDINATION_RECORDINGS_S3, false);
   assert.strictEqual(flags.HLS_INBAND_METADATA_ENABLED, false);
   assert.strictEqual(flags.RECORDING_GC_ENABLED, true);
-  assert.strictEqual(flags.WHEP_REQUIRE_AUTH, false);
+  assert.strictEqual(flags.WHEP_REQUIRE_AUTH, true);
+  assert.strictEqual(flags.LVS_JWT_HS256_ALLOWED, false);
+  assert.strictEqual(flags.LVS_LEGACY_QUERY_TOKEN_ENABLED, false);
 });
 
 test('feature flags parse via the flag() helper', () => {

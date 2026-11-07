@@ -84,12 +84,16 @@ module.exports = {
 
   // Wave 8 Security P0 — JWT-in-query-param deprecation gate (AUDIT-SECURITY-2026-06-13 #1).
   //
-  // When true (default), playbackAuth and chatWsServer still accept ?token=
+  // When true, playbackAuth and chatWsServer still accept ?token=
   // query params for backwards compat. Each use bumps lvs_auth_query_token_total
   // and logs a rate-limited deprecation warning.
   //
   // When false, ?token= is rejected with 401 so operators can enforce
   // Bearer-header-only auth. Flip to false once clients have migrated
   // (confirm lvs_auth_query_token_total has been at zero for ≥1 week).
-  LVS_LEGACY_QUERY_TOKEN_ENABLED: flag('LVS_LEGACY_QUERY_TOKEN_ENABLED', true),
+  // Off by default since 2026-11-07: HLS/WHEP players send the credential as
+  // `Authorization: Bearer` (hls.js xhrSetup / fetch headers; WHEP is a
+  // fetch). Recording media GETs take a playback token in ?token= regardless
+  // (src/auth/channelAuth.js) because a <video src> cannot send headers.
+  LVS_LEGACY_QUERY_TOKEN_ENABLED: flag('LVS_LEGACY_QUERY_TOKEN_ENABLED', false),
 };

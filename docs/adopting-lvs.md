@@ -79,7 +79,8 @@ override.
 | `ADMIN_TOKEN` | — | **required for admin API** | Bearer token for `/api/admin/*` endpoints |
 | `JWT_KEY_DIR` | `./keys` | required for RS256 | Directory containing JWKS private/public keys (`private.pem`, `private-rotation.pem`, JWKS-served public keys) |
 | `JWT_SECRET` | — | only with `LVS_JWT_HS256_ALLOWED=true` | Shared secret for the legacy HS256 path |
-| `WHEP_REQUIRE_AUTH` | `false` | — | Set to `true` to require a JWT for every WHEP request |
+| `WHEP_REQUIRE_AUTH` | `true` | — | WHEP needs a credential for the arn (participant JWT of any role, stream key, admin or playback token). Set `false` only for an anonymous public stage |
+| `LVS_LEGACY_QUERY_TOKEN_ENABLED` | `false` | — | Accept `?token=` on HLS/WHEP playback and chat WS. Off: send `Authorization: Bearer` (see "Playback credentials"). Recording media GETs take a playback token in `?token=` regardless |
 | `LVS_SERVICE_TOKEN` | — | **required for `/api/sessions`** | The only credential `/api/sessions` (create, join, refresh-token, end, by-lobby) accepts; set to platform-api's `VIDEO_SERVICE_TOKEN`. User tokens are refused because LVS cannot apply platform-api's lobby rules. A hard end always needs it |
 | `LVS_AUTH_BYPASS` | `false` | — | Dev only, ignored when `NODE_ENV=production`: opens `/api/sessions` without the service token (never a hard end) |
 | `LVS_JWT_HS256_ALLOWED` | `false` | — | Accept HS256 participant tokens signed with `JWT_SECRET`. Off by default: that path checks no audience or issuer |
@@ -175,10 +176,35 @@ LVS supports three credential types:
    as `streamKey`. Used as the bearer token on `POST /api/channels/:arn/whip`.
    The shim/SDK consumer holds this; clients don't.
 
-3. **JWT** — RS256 (preferred) or HS256 (fallback). Issued by
-   `/api/channels/:arn/participant-tokens` and verified by both WHIP
-   (publisher role) and WHEP (subscriber role). Public keys are served
-   at `/.well-known/jwks.json`.
+3. **JWT** — RS256 (HS256 only with `LVS_JWT_HS256_ALLOWED=true`). Issued
+   by `/api/channels/:arn/participant-tokens` (and `/api/sessions/:id/join`)
+   and verified by WHIP (publisher role) and WHEP (either role). Public keys
+   are served at `/.well-known/jwks.json`. `ADMIN_TOKEN` is not accepted as a
+   stage token when `NODE_ENV=production`.
+
+4. **Playback token** — short-lived, per-channel, audience `playback`.
+   Minted by `POST /api/channels/:arn/playback-tokens`; the viewer
+   credential for WHEP, HLS, DVR and recording media.
+
+Every `/api/channels/:arn/*` route needs one of these for that arn: reads
+take any of them, writes need the stream key, a publisher JWT or the admin
+token, and `DELETE /api/channels/:arn` needs the ops or admin token.
+Session (call) channels are created `PRIVATE`.
+
+### Playback credentials
+
+Send the credential as `Authorization: Bearer <token>`:
+
+- **WHEP** is a `fetch`, so set the header on the POST, PATCH and DELETE
+  (`@connorhoehn/lvs-client` does).
+- **HLS** with hls.js:
+  `new Hls({ xhrSetup: (xhr) => xhr.setRequestHeader('Authorization', `Bearer ${token}`) })`
+  (or `fetchSetup` when using the fetch loader).
+- **Recording media** (`/recordings/:id/segments/*`, recording thumbnails,
+  DVR, clip download, live `thumbnail.jpg`) are loaded by `<video>`/`<img>`
+  elements, which cannot send headers, so those GETs also accept a playback
+  token as `?token=<playback token>`. Only playback tokens are read from the
+  query string.
 
 ### RS256 + JWKS
 
@@ -309,7 +335,8 @@ for the side-by-side recipe.
 ### Player
 
 LVS does not ship a player shim. Use `hls.js` directly against
-`/api/channels/:arn/hls/playlist.m3u8`. For consumers that previously bound
+`/api/channels/:arn/hls/playlist.m3u8`, sending the credential as a Bearer
+header (see "Playback credentials"). For consumers that previously bound
 to IVS Player's `TEXT_METADATA_CUE`, read DATERANGE tags via hls.js
 `frag-changed` events instead (`@amazon-ivs/player`'s `TEXT_METADATA_CUE`
 only fired on in-band ID3, not DATERANGE).

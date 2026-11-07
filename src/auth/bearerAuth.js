@@ -13,6 +13,7 @@
 const jwt = require('jsonwebtoken');
 const { verify } = require('./participantTokens');
 const log = require('../log').child({ subsystem: 'bearer-auth' });
+const { safeEqual } = require('./safeEqual');
 
 let _metrics;
 function metrics() {
@@ -62,7 +63,15 @@ function verifyAny(tok) {
   // local-dev hangout flow survives SFU restarts. Callers downstream that
   // enforce per-arn scoping accept the literal '*' as a wildcard match
   // (see middleware below + stageWsServer.js).
-  if (process.env.ADMIN_TOKEN && tok === process.env.ADMIN_TOKEN) {
+  //
+  // Refused in production (security review round 2, 2026-11-07): a stage
+  // token is a per-call participant credential, and the shared operator
+  // secret must not stand in for one there. HTTP routes still accept the
+  // admin token as an operator credential (see the middleware below).
+  if (process.env.ADMIN_TOKEN && safeEqual(tok, process.env.ADMIN_TOKEN)) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('ADMIN_TOKEN is not a stage token in production');
+    }
     return { arn: '*', role: 'admin', exp: Math.floor(Date.now() / 1000) + 3600 };
   }
   try { return verify(tok); } catch (e) {
@@ -118,6 +127,14 @@ module.exports = (channelStore) => ({ allowStreamKey, allowJwt, requireRole } = 
           req.authMode = 'streamKey';
           return next();
         }
+      }
+
+      // The admin token is an operator credential on every bearerAuth route,
+      // in production too (platform-api mints playback tokens with it).
+      if (allowJwt && process.env.ADMIN_TOKEN && safeEqual(tok, process.env.ADMIN_TOKEN)) {
+        req.token = { arn: '*', role: 'admin' };
+        req.authMode = 'admin';
+        return next();
       }
 
       if (allowJwt) {

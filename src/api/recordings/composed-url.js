@@ -34,6 +34,7 @@
 
 'use strict';
 
+const { safeEqual } = require('../../auth/safeEqual');
 const log = require('../../log').child({ subsystem: 'api-recordings-composed-url' });
 
 // Priority: LVS_BROWSER_URL env var → http://localhost:<PORT>.
@@ -71,7 +72,7 @@ function _isAdmin(req) {
   const expected = process.env.ADMIN_TOKEN;
   if (!expected) return false;
   const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
-  return Boolean(m && m[1].trim() === expected);
+  return Boolean(m && safeEqual(m[1].trim(), expected));
 }
 
 /**

@@ -35,6 +35,7 @@
 
 'use strict';
 
+const { safeEqual } = require('../../auth/safeEqual');
 const log = require('../../log').child({ subsystem: 'api-stream-actions' });
 const { isAuthorized } = require('../../auth/adminAuth');
 
@@ -128,7 +129,7 @@ function getStream(deps) {
       return res.status(401).json({ error: 'bearer token required' });
     }
     // Admin token shortcut.
-    const isAdmin = adminToken && bearerMatch[1].trim() === adminToken;
+    const isAdmin = adminToken && safeEqual(bearerMatch[1].trim(), adminToken);
     if (!isAdmin) {
       // Non-admin: validate via channelStore bearer auth (stream key or JWT).
       // We only need existence here — if the token is wrong, bearerAuth will

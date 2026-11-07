@@ -111,9 +111,9 @@ async function testWsRoundTripBroadcast() {
   const port = httpServer.address().port;
   const path = `/api/channels/${encodeURIComponent(arn)}/chat/socket`;
 
-  // Connect Bob first (will be the receiver). Use ?token= since the test
-  // ws client doesn't send Authorization headers cleanly through subprotocol.
-  const bob = new WebSocket(`ws://127.0.0.1:${port}${path}?token=${bobTok}`);
+  // Connect Bob first (will be the receiver). The node ws client can send
+  // the Bearer header (?token= is off by default since 2026-11-07).
+  const bob = new WebSocket(`ws://127.0.0.1:${port}${path}`, { headers: { Authorization: `Bearer ${bobTok}` } });
   await new Promise((resolve, reject) => {
     bob.once('open', resolve);
     bob.once('error', reject);
@@ -125,7 +125,7 @@ async function testWsRoundTripBroadcast() {
   });
 
   // Alice connects + sends.
-  const alice = new WebSocket(`ws://127.0.0.1:${port}${path}?token=${aliceTok}`);
+  const alice = new WebSocket(`ws://127.0.0.1:${port}${path}`, { headers: { Authorization: `Bearer ${aliceTok}` } });
   await new Promise((resolve, reject) => {
     alice.once('open', resolve);
     alice.once('error', reject);

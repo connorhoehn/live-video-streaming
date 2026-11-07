@@ -37,6 +37,7 @@
 'use strict';
 
 const log = require('../log').child({ subsystem: 'opsAuth' });
+const { safeEqual } = require('./safeEqual');
 
 function _extractBearer(req) {
   const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
@@ -55,14 +56,14 @@ function opsAuth(req, res, next) {
   const presented = _extractBearer(req);
 
   // Fast path: OPS_TOKEN is set and matches.
-  if (opsToken && presented === opsToken) {
+  if (opsToken && safeEqual(presented, opsToken)) {
     return next();
   }
 
   // Fallback: accept ADMIN_TOKEN when OPS_TOKEN is not configured.
   // Log a deprecation warning on every fallback use so operators know to
   // migrate callers to OPS_TOKEN.
-  if (!opsToken && adminToken && presented === adminToken) {
+  if (!opsToken && adminToken && safeEqual(presented, adminToken)) {
     log.warn(
       { path: req.path, method: req.method },
       'opsAuth: falling back to ADMIN_TOKEN because OPS_TOKEN is unset — ' +
@@ -86,8 +87,8 @@ function isOpsAuthorized(req) {
 
   if (!presented) return false;
 
-  if (opsToken && presented === opsToken) return true;
-  if (!opsToken && adminToken && presented === adminToken) return true;
+  if (opsToken && safeEqual(presented, opsToken)) return true;
+  if (!opsToken && adminToken && safeEqual(presented, adminToken)) return true;
   return false;
 }
 

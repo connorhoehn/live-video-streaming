@@ -1,3 +1,4 @@
+const { safeEqual } = require('../../auth/safeEqual');
 const log = require('../../log').child({ subsystem: 'api-channels' });
 // Wave 8.9 — OTLP tracing. Lazy-required so the module loads without error
 // when OTLP_ENABLED=0.
@@ -69,7 +70,7 @@ function makeWhipHandler(deps) {
     const adminToken = process.env.ADMIN_TOKEN;
     if (adminToken) {
       const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
-      if (m && m[1].trim() === adminToken) {
+      if (m && safeEqual(m[1].trim(), adminToken)) {
         const arn = decodeURIComponent(req.params.arn);
         req.channel = await deps.channelStore.get(arn);
         req.authMode = 'admin';
@@ -810,7 +811,7 @@ async function resolveChannelAuth(channelStore, arn, authHeader) {
   if (!m) return null;
   const tok = m[1].trim();
   const adminToken = process.env.ADMIN_TOKEN;
-  if (adminToken && tok === adminToken) {
+  if (adminToken && safeEqual(tok, adminToken)) {
     return channelStore.get(arn);
   }
   const ch = await channelStore.resolveByKey(tok);

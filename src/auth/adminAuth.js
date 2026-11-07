@@ -27,13 +27,15 @@
 
 'use strict';
 
+const { safeEqual } = require('./safeEqual');
+
 function adminAuth(req, res, next) {
   const expected = process.env.ADMIN_TOKEN;
   if (!expected) {
     return res.status(500).json({ error: 'server misconfigured: ADMIN_TOKEN unset' });
   }
   const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
-  if (!m || m[1].trim() !== expected) {
+  if (!m || !safeEqual(m[1].trim(), expected)) {
     return res.status(401).json({ error: 'admin token required' });
   }
   return next();
@@ -46,7 +48,7 @@ function isAuthorized(req) {
   const expected = process.env.ADMIN_TOKEN;
   if (!expected) return false;
   const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
-  return Boolean(m && m[1].trim() === expected);
+  return Boolean(m && safeEqual(m[1].trim(), expected));
 }
 
 module.exports = adminAuth;

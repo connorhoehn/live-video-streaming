@@ -1,4 +1,5 @@
 // Central API router that mounts all sub-routers
+const { safeEqual } = require('../../auth/safeEqual');
 const express = require('express');
 const router = express.Router();
 // Per-route body parsers. There is deliberately NO app-level express.json()
@@ -138,7 +139,7 @@ function mountRoutingHandlers(parentRouter, deps) {
     const adminToken = process.env.ADMIN_TOKEN;
     if (adminToken) {
       const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
-      if (m && m[1].trim() === adminToken) {
+      if (m && safeEqual(m[1].trim(), adminToken)) {
         req.authMode = 'admin';
         return next();
       }

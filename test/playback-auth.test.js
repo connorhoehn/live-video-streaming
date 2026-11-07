@@ -35,10 +35,14 @@ function makeMockChannelStore(channels = {}) {
   };
 }
 
-function makeMockRequest(arn, query = {}) {
+// A `token` is sent the way players send it now — Authorization: Bearer.
+// (?token= on HLS/WHEP is off by default since 2026-11-07; the query path is
+// covered in test/auth/query-token-playback.test.js.)
+function makeMockRequest(arn, { token, ...query } = {}) {
   return {
     params: { arn: encodeURIComponent(arn) },
     query,
+    headers: token ? { authorization: `Bearer ${token}` } : {},
   };
 }
 
