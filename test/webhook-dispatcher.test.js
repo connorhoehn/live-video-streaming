@@ -18,6 +18,11 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const WebhookDispatcher = require('../src/services/webhookDispatcher');
+
+// Delivery re-checks the target's DNS; the hosts below are fakes, so answer
+// with a public address (target validation is covered in
+// test/api/webhook-targets.test.js).
+const publicLookup = async () => [{ address: '93.184.216.34', family: 4 }];
 const { buildEventBridgePayload, RETRY_ZSET, LEGACY_KEY_PREFIX, DRAIN_BATCH_MAX } = WebhookDispatcher;
 
 // ── Test doubles ─────────────────────────────────────────────────────────────
@@ -195,7 +200,7 @@ async function testEmitNativeFormat() {
     channels: { 'test-arn': { arn: 'test-arn', webhookUrl: 'http://example.com/webhook' } },
   });
   const redisMesh = mockRedisMesh();
-  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost });
+  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost, targetLookup: publicLookup });
 
   await dispatcher.emit('test-arn', 'stream.started', { stream_id: 'live-123' });
 
@@ -248,7 +253,7 @@ async function testEmitNoWebhookUrl() {
     channels: { 'no-webhook': { arn: 'no-webhook' } },
   });
   const redisMesh = mockRedisMesh();
-  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost });
+  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost, targetLookup: publicLookup });
 
   await dispatcher.emit('no-webhook', 'stream.started', {});
 
@@ -265,7 +270,7 @@ async function testRetryQueueEnqueueOnFailure() {
     channels: { 'retry-arn': { arn: 'retry-arn', webhookUrl: 'http://fail.example.com' } },
   });
   const redisMesh = mockRedisMesh();
-  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost });
+  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost, targetLookup: publicLookup });
 
   await dispatcher.emit('retry-arn', 'stream.started', {});
 
@@ -294,7 +299,7 @@ async function testExponentialBackoffDelays() {
     channels: { 'backoff-arn': { arn: 'backoff-arn', webhookUrl: 'http://backoff.example.com' } },
   });
   const redisMesh = mockRedisMesh();
-  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost });
+  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost, targetLookup: publicLookup });
 
   for (let attempt = 1; attempt <= 4; attempt++) {
     await dispatcher._deliver('http://backoff.example.com', { type: 'test' }, attempt, 'backoff-arn');
@@ -324,7 +329,7 @@ async function testMaxAttemptsCutoff() {
     channels: { 'max-arn': { arn: 'max-arn', webhookUrl: 'http://max.example.com' } },
   });
   const redisMesh = mockRedisMesh();
-  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost });
+  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost, targetLookup: publicLookup });
 
   await dispatcher._deliver('http://max.example.com', { type: 'test' }, 5, 'max-arn');
 
@@ -340,7 +345,7 @@ async function testDrainOnlyTakesDueItems() {
   const httpPost = mockHttpPost(); // success
   const channelStore = mockChannelStore();
   const redisMesh = mockRedisMesh();
-  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost });
+  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost, targetLookup: publicLookup });
 
   // Stage 3 items: 2 due, 1 in the future.
   const now = Date.now();
@@ -378,7 +383,7 @@ async function testDrainBatchCap() {
   };
   const channelStore = mockChannelStore();
   const redisMesh = mockRedisMesh();
-  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost });
+  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost, targetLookup: publicLookup });
 
   // Enqueue more than the batch cap, all due now.
   const now = Date.now();
@@ -411,7 +416,7 @@ async function testDrainAtomicClaim() {
   const httpPost = mockHttpPost();
   const channelStore = mockChannelStore();
   const redisMesh = mockRedisMesh();
-  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost });
+  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost, targetLookup: publicLookup });
 
   const now = Date.now();
   const memberA = JSON.stringify({ url: 'http://r/a', event: { type: 'e' }, attempt: 2, channelArn: 'a', notBefore: now - 1 });
@@ -452,7 +457,7 @@ async function testMigrationMovesLegacyListsToZset() {
   const httpPost = mockHttpPost(); // success on every call
   const channelStore = mockChannelStore();
   const redisMesh = mockRedisMesh();
-  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost });
+  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost, targetLookup: publicLookup });
 
   // Stage 100 items in the OLD list format, spread across 5 channels.
   // All notBefore in the past so they'd be ready on first drain.
@@ -513,7 +518,7 @@ async function testMigrationIdempotent() {
   const httpPost = mockHttpPost();
   const channelStore = mockChannelStore();
   const redisMesh = mockRedisMesh();
-  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost });
+  const dispatcher = new WebhookDispatcher({ channelStore, redisMesh, httpPost, targetLookup: publicLookup });
 
   // First call with no legacy keys returns zeros.
   const first = await dispatcher._migrateLegacyKeys();
@@ -533,7 +538,7 @@ async function testMigrationIdempotent() {
   assert.strictEqual(second.lists, 0);
 
   // A fresh dispatcher (new process) DOES pick up the leftover.
-  const dispatcher2 = new WebhookDispatcher({ channelStore, redisMesh, httpPost });
+  const dispatcher2 = new WebhookDispatcher({ channelStore, redisMesh, httpPost, targetLookup: publicLookup });
   const third = await dispatcher2._migrateLegacyKeys();
   assert.strictEqual(third.migrated, 1, 'fresh process migrates pending key');
   assert.strictEqual(third.lists, 1);

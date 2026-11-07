@@ -20,6 +20,7 @@ const http = require('http');
 const https = require('https');
 const { URL } = require('url');
 const log = require('../log').child({ subsystem: 'webhook' });
+const { validateWebhookTarget } = require('../utils/webhookTarget');
 let metrics;
 try { metrics = require('../observability/metrics'); } catch (_) { metrics = null; }
 
@@ -30,10 +31,24 @@ try { metrics = require('../observability/metrics'); } catch (_) { metrics = nul
 // HMAC rejection or a 5xx receiver crash was indistinguishable from a 2xx
 // "we persisted it" and got logged as `delivered`. That's why platform-api
 // "never received" recordings while LVS said the webhook fired successfully.
-function postRaw({ protocol, hostname, port, path, headers, timeoutMs }, body) {
+//
+// `pinnedAddress` (from the delivery-time target check) replaces DNS for this
+// request, so the socket goes to the address that was validated — a second
+// lookup could otherwise return an internal address (DNS rebinding). TLS
+// still verifies the certificate against `hostname`.
+function postRaw({ protocol, hostname, port, path, headers, timeoutMs, pinnedAddress }, body) {
   return new Promise((resolve, reject) => {
     const mod = protocol === 'https:' ? https : http;
-    const req = mod.request({ hostname, port, path, method: 'POST', headers }, (res) => {
+    const opts = { hostname, port, path, method: 'POST', headers };
+    if (pinnedAddress) {
+      const family = pinnedAddress.includes(':') ? 6 : 4;
+      opts.lookup = (_host, lookupOpts, cb) => {
+        if (typeof lookupOpts === 'function') { cb = lookupOpts; lookupOpts = {}; }
+        if (lookupOpts && lookupOpts.all) return cb(null, [{ address: pinnedAddress, family }]);
+        return cb(null, pinnedAddress, family);
+      };
+    }
+    const req = mod.request(opts, (res) => {
       let data = '';
       res.setEncoding('utf8');
       res.on('data', (chunk) => { data += chunk; });
@@ -150,7 +165,7 @@ function buildEventBridgePayload(eventType, channelArn, channel, data) {
 }
 
 class WebhookDispatcher {
-  constructor({ channelStore, redisMesh, httpPost }) {
+  constructor({ channelStore, redisMesh, httpPost, targetLookup }) {
     this.channelStore = channelStore;
     this.redisMesh = redisMesh;
     this._workerTimer = null;
@@ -158,6 +173,8 @@ class WebhookDispatcher {
     // HTTP POST is injectable so tests don't need to round-trip a real
     // socket. Defaults to the file-level postRaw.
     this._httpPost = httpPost || postRaw;
+    // DNS for the delivery-time target check (tests inject a stub).
+    this._targetLookup = targetLookup || null;
     // Global subscriptions: consumers that receive events for ALL channels
     // matching their filter pattern (IVS EventBridge-style rules).
     // Array of { id, url, filter } where filter is a detail-type string or '*'.
@@ -243,6 +260,14 @@ class WebhookDispatcher {
   }
 
   async _deliver(url, event, attempt, channelArn) {
+    // Re-check the target every attempt: it was validated when registered,
+    // but its DNS can change since. A refused target is dropped, not retried.
+    const target = await validateWebhookTarget(url,
+      this._targetLookup ? { lookup: this._targetLookup } : {});
+    if (!target.ok) {
+      log.warn({ channelArn, eventType: event && event.type, reason: target.reason }, 'delivery refused — webhook target is not allowed');
+      return;
+    }
     try {
       const u = new URL(url);
       // Build the exact bytes once. HMAC must be computed over the SAME
@@ -278,6 +303,7 @@ class WebhookDispatcher {
         path: u.pathname + u.search,
         headers,
         timeoutMs: POST_TIMEOUT_MS,
+        pinnedAddress: target.addresses[0],
       }, bodyBuf);
       // Non-2xx is a delivery failure. Previously we logged `delivered` on
       // any response at all (incl. 401 from a bad HMAC, 404 from a wrong

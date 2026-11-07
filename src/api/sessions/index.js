@@ -25,6 +25,7 @@
 const express = require('express');
 const { sign: signParticipantToken } = require('../../auth/participantTokens');
 const { isServiceToken } = require('../../middleware/cognito-auth');
+const { validateWebhookTarget } = require('../../utils/webhookTarget');
 const log = require('../../log').child({ subsystem: 'api-sessions' });
 
 const crypto = require('crypto');
@@ -115,6 +116,14 @@ module.exports = (deps) => {
 
       if (!creatorId) {
         return res.status(400).json({ error: 'creatorId is required' });
+      }
+
+      // platform-api forwards `metadata` from its own client, so a webhook
+      // URL here is caller-chosen: refuse internal targets.
+      if (metadata && metadata.webhookUrl) {
+        const target = await validateWebhookTarget(String(metadata.webhookUrl),
+          deps.webhookTargetLookup ? { lookup: deps.webhookTargetLookup } : {});
+        if (!target.ok) return res.status(400).json({ error: target.reason });
       }
 
       // findOrCreate path: if lobbyName already has a live session, return it.

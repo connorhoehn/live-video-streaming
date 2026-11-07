@@ -23,6 +23,7 @@ const bearerAuthFactory = require('../../auth/bearerAuth');
 const adminAuth = require('../../auth/adminAuth');
 const recordingAuth = require('../../auth/recordingAuth');
 const { channelAuth, opsOrAdmin } = require('../../auth/channelAuth');
+const { validateWebhookTarget } = require('../../utils/webhookTarget');
 const { timingSafeEqual } = require('crypto');
 
 /** True when the request carries the admin bearer token (the same check adminAuth makes, without answering). */
@@ -1057,6 +1058,10 @@ module.exports = (deps) => {
   //   mediaReadAuth — readAuth, plus a playback token in ?token= (media URLs)
   //   publisherAuth — stream key, publisher JWT for the arn, or admin
   const readAuth = channelAuth(channelStore, { playback: true });
+  // Webhook targets: refuse internal addresses (deps.webhookTargetLookup
+  // overrides DNS in tests).
+  const webhookTargetCheck = (url) => validateWebhookTarget(url,
+    deps.webhookTargetLookup ? { lookup: deps.webhookTargetLookup } : {});
   const mediaReadAuth = channelAuth(channelStore, { playback: true, queryToken: true });
   const publisherAuth = channelAuth(channelStore, { publisher: true });
 
@@ -1434,6 +1439,10 @@ module.exports = (deps) => {
   r.post('/', opsAuth, express.json({ limit: '16kb' }), async (req, res) => {
     const body = req.body || {};
     try {
+      if (body.webhookUrl) {
+        const target = await webhookTargetCheck(body.webhookUrl);
+        if (!target.ok) return res.status(400).json({ error: target.reason });
+      }
       const channel = await createWithRetry(channelStore, {
         name: body.name,
         webhookUrl: body.webhookUrl,
@@ -1982,6 +1991,12 @@ module.exports = (deps) => {
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       const url = req.body && req.body.url;
       if (typeof url !== 'string') return res.status(400).json({ error: 'url required' });
+      // An empty string clears the webhook; anything else must be a public
+      // http(s) target (see utils/webhookTarget).
+      if (url !== '') {
+        const target = await webhookTargetCheck(url);
+        if (!target.ok) return res.status(400).json({ error: target.reason });
+      }
       const updated = await channelStore.setWebhookUrl(arn, url);
       if (!updated) return res.status(404).json({ error: 'not found' });
       if (deps.webhookDispatcher) {
