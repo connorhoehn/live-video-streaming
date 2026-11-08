@@ -82,7 +82,8 @@ override.
 | `WHEP_REQUIRE_AUTH` | `true` | — | WHEP needs a credential for the arn (participant JWT of any role, stream key, admin or playback token). Set `false` only for an anonymous public stage |
 | `LVS_LEGACY_QUERY_TOKEN_ENABLED` | `false` | — | Accept `?token=` on HLS/WHEP playback and chat WS. Off: send `Authorization: Bearer` (see "Playback credentials"). Recording media GETs take a playback token in `?token=` regardless |
 | `LVS_SERVICE_TOKEN` | — | **required for `/api/sessions`** | The only credential `/api/sessions` (create, join, refresh-token, end, by-lobby) accepts; set to platform-api's `VIDEO_SERVICE_TOKEN`. User tokens are refused because LVS cannot apply platform-api's lobby rules. A hard end always needs it |
-| `LVS_AUTH_BYPASS` | `false` | — | Dev only, ignored when `NODE_ENV=production`: opens `/api/sessions` without the service token (never a hard end) |
+| `LVS_AUTH_BYPASS` | `false` | — | Dev only; counts only with `INSECURE_DEV_MODE=true` (set without it, or in production, the process refuses to start): opens `/api/sessions` without the service token (never a hard end) |
+| `INSECURE_DEV_MODE` | unset | — | Local development only (ignored when `NODE_ENV=production`, which the image sets). The only thing that opens a security default: `LVS_AUTH_BYPASS`, admin token as stage token, `LVS_CORS_ORIGINS=*`, unauthenticated `/api/metrics`, DM transcription default. Reported on `/api/health` |
 | `LVS_JWT_HS256_ALLOWED` | `false` | — | Accept HS256 participant tokens signed with `JWT_SECRET`. Off by default: that path checks no audience or issuer |
 | `LVS_WEBHOOK_ALLOWED_HOSTS` | — | needed for internal receivers | Comma-separated exact hostnames that `/api/event-subscriptions` may target even though they resolve to private or loopback addresses (e.g. `social-platform-api`). Everything else must resolve to public addresses; link-local (169.254/16) is always refused |
 

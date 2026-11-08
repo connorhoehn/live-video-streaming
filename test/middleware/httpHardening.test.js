@@ -74,12 +74,37 @@ async function main() {
 
   // ── parseCorsOrigins ────────────────────────────────────────────────────
 
-  results.push(await runTest('parseCorsOrigins: unset/star/empty → wildcard', () => {
+  const DEV = { INSECURE_DEV_MODE: 'true', NODE_ENV: 'development' };
+  results.push(await runTest('parseCorsOrigins: unset/star/empty → wildcard only under INSECURE_DEV_MODE', () => {
     const log = fakeLog();
-    assert.strictEqual(parseCorsOrigins(undefined, log).wildcard, true);
-    assert.strictEqual(parseCorsOrigins('*', log).wildcard, true);
-    assert.strictEqual(parseCorsOrigins('  ', log).wildcard, true);
-    assert.strictEqual(parseCorsOrigins('*', log).allowlist, null);
+    assert.strictEqual(parseCorsOrigins(undefined, log, DEV).wildcard, true);
+    assert.strictEqual(parseCorsOrigins('*', log, DEV).wildcard, true);
+    assert.strictEqual(parseCorsOrigins('  ', log, DEV).wildcard, true);
+    assert.strictEqual(parseCorsOrigins('*', log, DEV).allowlist, null);
+  }));
+
+  results.push(await runTest('parseCorsOrigins: unset/star without the flag (or in production) → closed, empty allowlist', () => {
+    for (const env of [{ NODE_ENV: 'development' }, { INSECURE_DEV_MODE: 'true', NODE_ENV: 'production' }]) {
+      for (const v of [undefined, '*', '  ']) {
+        const cfg = parseCorsOrigins(v, fakeLog(), env);
+        assert.strictEqual(cfg.wildcard, false);
+        assert.strictEqual(cfg.allowlist.size, 0);
+      }
+    }
+  }));
+
+  results.push(await runTest('corsOriginGuard: empty allowlist still lets a same-origin request through, denies others', async () => {
+    const app = express();
+    app.use(corsOriginGuard(new Set(), fakeLog()));
+    app.get('/x', (req, res) => res.json({ ok: true }));
+    const { url, close } = await listen(app);
+    try {
+      const host = new URL(url).host;
+      const same = await fetch(`${url}/x`, { headers: { Origin: `http://${host}` } });
+      assert.strictEqual(same.status, 200);
+      const other = await fetch(`${url}/x`, { headers: { Origin: 'https://evil.example' } });
+      assert.strictEqual(other.status, 403);
+    } finally { await close(); }
   }));
 
   results.push(await runTest('parseCorsOrigins: list is trimmed + Set-ified', () => {
@@ -93,7 +118,7 @@ async function main() {
     const log = fakeLog();
     // Trailing slash, path suffix, missing scheme — all shapes an Origin
     // header never takes; each should produce a startup warn.
-    parseCorsOrigins('https://a.example/,https://b.example/app,c.example,https://ok.example', log);
+    parseCorsOrigins('https://a.example/,https://b.example/app,c.example,https://ok.example', log, DEV);
     assert.strictEqual(log.entries.warn.length, 3, `expected 3 warns, got ${log.entries.warn.length}`);
   }));
 

@@ -385,6 +385,7 @@ async function main() {
     const savedNodeEnv = process.env.NODE_ENV;
     process.env.LVS_AUTH_BYPASS = 'false';
     process.env.COGNITO_USER_POOL_ID = 'us-east-1_TESTPOOL';
+    process.env.COGNITO_CLIENT_ID = 'test-client';
     process.env.NODE_ENV = 'test';
 
     const express = require('express');
@@ -403,7 +404,7 @@ async function main() {
     assert.ok(body.reason);
   });
 
-  await test('cognitoAuth — LVS_AUTH_BYPASS=true allows request in non-prod', async () => {
+  await test('cognitoAuth — LVS_AUTH_BYPASS=true allows request with INSECURE_DEV_MODE', async () => {
     const cognitoAuth = require('../../../src/middleware/cognito-auth');
     cognitoAuth._resetJwksCache();
 
@@ -412,7 +413,9 @@ async function main() {
     const savedNodeEnv = process.env.NODE_ENV;
     process.env.LVS_AUTH_BYPASS = 'true';
     process.env.COGNITO_USER_POOL_ID = 'us-east-1_TESTPOOL';
+    process.env.COGNITO_CLIENT_ID = 'test-client';
     process.env.NODE_ENV = 'test'; // non-production
+    process.env.INSECURE_DEV_MODE = 'true';
 
     const express = require('express');
     const app = express();
@@ -428,6 +431,50 @@ async function main() {
     assert.strictEqual(status, 201, `expected 201 (bypass active), got ${status}`);
   });
 
+  await test('cognitoAuth — LVS_AUTH_BYPASS=true is ignored without INSECURE_DEV_MODE', async () => {
+    const cognitoAuth = require('../../../src/middleware/cognito-auth');
+    cognitoAuth._resetJwksCache();
+    const saved = ['LVS_AUTH_BYPASS', 'COGNITO_USER_POOL_ID', 'COGNITO_CLIENT_ID', 'NODE_ENV', 'INSECURE_DEV_MODE']
+      .map((k) => [k, process.env[k]]);
+    process.env.LVS_AUTH_BYPASS = 'true';
+    delete process.env.INSECURE_DEV_MODE;
+    process.env.COGNITO_USER_POOL_ID = 'us-east-1_TESTPOOL';
+    process.env.COGNITO_CLIENT_ID = 'test-client';
+    process.env.NODE_ENV = 'test';
+    try {
+      const express = require('express');
+      const app = express();
+      app.use(express.json());
+      app.use('/sessions', cognitoAuth, sessionsFactory({ channelStore: makeChannelStore() }));
+      const { status } = await request(app, 'POST', '/sessions', { creatorId: 'u1' }, {});
+      assert.strictEqual(status, 401);
+    } finally {
+      for (const [k, v] of saved) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+  });
+
+  await test('cognitoAuth — 503 without COGNITO_CLIENT_ID (no audience check, no acceptance)', async () => {
+    const cognitoAuth = require('../../../src/middleware/cognito-auth');
+    cognitoAuth._resetJwksCache();
+    const saved = ['LVS_AUTH_BYPASS', 'COGNITO_USER_POOL_ID', 'COGNITO_CLIENT_ID', 'NODE_ENV', 'INSECURE_DEV_MODE']
+      .map((k) => [k, process.env[k]]);
+    delete process.env.LVS_AUTH_BYPASS;
+    delete process.env.INSECURE_DEV_MODE;
+    delete process.env.COGNITO_CLIENT_ID;
+    process.env.COGNITO_USER_POOL_ID = 'us-east-1_TESTPOOL';
+    process.env.NODE_ENV = 'test';
+    try {
+      const express = require('express');
+      const app = express();
+      app.use(express.json());
+      app.use('/sessions', cognitoAuth, sessionsFactory({ channelStore: makeChannelStore() }));
+      const { status } = await request(app, 'POST', '/sessions', { creatorId: 'u1' }, { authorization: 'Bearer x.y.z' });
+      assert.strictEqual(status, 503);
+    } finally {
+      for (const [k, v] of saved) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+  });
+
   await test('cognitoAuth — bypass is refused when NODE_ENV=production', async () => {
     const cognitoAuth = require('../../../src/middleware/cognito-auth');
     cognitoAuth._resetJwksCache();
@@ -437,7 +484,9 @@ async function main() {
     const savedNodeEnv = process.env.NODE_ENV;
     process.env.LVS_AUTH_BYPASS = 'true';
     process.env.COGNITO_USER_POOL_ID = 'us-east-1_TESTPOOL';
+    process.env.COGNITO_CLIENT_ID = 'test-client';
     process.env.NODE_ENV = 'production';
+    process.env.INSECURE_DEV_MODE = 'true';
 
     const express = require('express');
     const app = express();
@@ -463,6 +512,7 @@ async function main() {
     const savedNodeEnv = process.env.NODE_ENV;
     process.env.LVS_AUTH_BYPASS = 'false';
     process.env.COGNITO_USER_POOL_ID = 'us-east-1_TESTPOOL';
+    process.env.COGNITO_CLIENT_ID = 'test-client';
     process.env.NODE_ENV = 'test';
 
     const express = require('express');
@@ -533,11 +583,13 @@ async function main() {
   // so a local stack started any other way had it off and every DM call
   // produced no transcript at all. That reads as a broken transcription
   // pipeline rather than as an unset variable, and was diagnosed as one.
-  await test('DM sessions request transcription by default outside production', async () => {
+  await test('DM sessions request transcription by default under INSECURE_DEV_MODE', async () => {
     const prevFlag = process.env.LVS_DM_TRANSCRIBE;
     const prevEnv = process.env.NODE_ENV;
+    const prevDev = process.env.INSECURE_DEV_MODE;
     delete process.env.LVS_DM_TRANSCRIBE;
     process.env.NODE_ENV = 'development';
+    process.env.INSECURE_DEV_MODE = 'true';
     try {
       // The shared mock's create() keeps only {name, type}, so assert on what
       // the route SENDS — which is the behaviour under test anyway.
@@ -553,6 +605,29 @@ async function main() {
     } finally {
       if (prevFlag === undefined) delete process.env.LVS_DM_TRANSCRIBE; else process.env.LVS_DM_TRANSCRIBE = prevFlag;
       if (prevEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prevEnv;
+      if (prevDev === undefined) delete process.env.INSECURE_DEV_MODE; else process.env.INSECURE_DEV_MODE = prevDev;
+    }
+  });
+
+  await test('DM sessions do not request transcription without INSECURE_DEV_MODE, even in development', async () => {
+    const prevFlag = process.env.LVS_DM_TRANSCRIBE;
+    const prevEnv = process.env.NODE_ENV;
+    const prevDev = process.env.INSECURE_DEV_MODE;
+    delete process.env.LVS_DM_TRANSCRIBE;
+    delete process.env.INSECURE_DEV_MODE;
+    process.env.NODE_ENV = 'development';
+    try {
+      const channelStore = makeChannelStore();
+      let created = null;
+      const origCreate = channelStore.create;
+      channelStore.create = async (args) => { created = args; return origCreate(args); };
+      const app = buildDispatcher({ channelStore, sessionStore: new SessionStore({ redisMesh: makeFakeRedisMesh() }) });
+      await request(app, 'POST', '/sessions', { creatorId: 'a', lobbyName: 'dm:a-b' });
+      assert.notStrictEqual(created.recordingConfiguration.overrides?.transcribe, true);
+    } finally {
+      if (prevFlag === undefined) delete process.env.LVS_DM_TRANSCRIBE; else process.env.LVS_DM_TRANSCRIBE = prevFlag;
+      if (prevEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prevEnv;
+      if (prevDev === undefined) delete process.env.INSECURE_DEV_MODE; else process.env.INSECURE_DEV_MODE = prevDev;
     }
   });
 

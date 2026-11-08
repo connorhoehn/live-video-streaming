@@ -34,12 +34,14 @@
 'use strict';
 
 const metrics = require('../observability/metrics');
+const { insecureDevMode } = require('../config/insecureDev');
 const defaultLog = require('../log').child({ subsystem: 'http-hardening' });
 
 /**
  * Parse LVS_CORS_ORIGINS into { wildcard, allowlist }.
  *
- * '*' (or empty/unset) → wildcard mode: { wildcard: true, allowlist: null }.
+ * '*' or unset → wildcard mode only under INSECURE_DEV_MODE=true; otherwise an
+ * empty allowlist (no cross-origin access; same-origin requests still pass).
  * Otherwise a comma-separated allowlist → { wildcard: false, allowlist: Set }.
  *
  * Startup visibility: logs the active mode, and warns per entry that does
@@ -48,11 +50,23 @@ const defaultLog = require('../log').child({ subsystem: 'http-hardening' });
  * better) but the warn makes the near-certain misconfiguration visible at
  * boot instead of at the first denied request.
  */
-function parseCorsOrigins(envVal, log = defaultLog) {
-  const raw = (envVal || '*').trim();
-  if (raw === '*' || raw === '') {
-    log.info('CORS: wildcard mode — any browser origin accepted (set LVS_CORS_ORIGINS to tighten)');
-    return { wildcard: true, allowlist: null };
+function parseCorsOrigins(envVal, log = defaultLog, env = process.env) {
+  const raw = (envVal || '').trim();
+  if (raw === '*') {
+    if (insecureDevMode(env)) {
+      log.info('CORS: wildcard mode — any browser origin accepted (INSECURE_DEV_MODE)');
+      return { wildcard: true, allowlist: null };
+    }
+    log.warn('CORS: LVS_CORS_ORIGINS=* is honoured only under INSECURE_DEV_MODE=true — cross-origin browser access is closed (same-origin still works)');
+    return { wildcard: false, allowlist: new Set() };
+  }
+  if (raw === '') {
+    if (insecureDevMode(env)) {
+      log.info('CORS: LVS_CORS_ORIGINS unset — wildcard mode (INSECURE_DEV_MODE)');
+      return { wildcard: true, allowlist: null };
+    }
+    log.info('CORS: LVS_CORS_ORIGINS unset — no cross-origin browser access (same-origin only)');
+    return { wildcard: false, allowlist: new Set() };
   }
   const entries = raw.split(',').map((s) => s.trim()).filter(Boolean);
   // An Origin header is scheme://host[:port] — never a path, never a
@@ -80,6 +94,9 @@ function corsOriginGuard(allowlist, log = defaultLog) {
   return function corsOriginGuardMiddleware(req, res, next) {
     const origin = req.headers.origin;
     if (!origin || allowlist.has(origin)) return next();
+    // Same-origin browsers (the dashboard UI served by this process) send an
+    // Origin header on POSTs too; its host equals the Host header.
+    try { if (req.headers.host && new URL(origin).host === req.headers.host) return next(); } catch (_) { /* malformed origin: denied below */ }
     metrics.incHttpCorsDenied();
     (req.log || log).warn({ origin, method: req.method, path: req.originalUrl }, 'CORS: origin denied (not in LVS_CORS_ORIGINS)');
     res.status(403).json({ error: 'origin not allowed' });

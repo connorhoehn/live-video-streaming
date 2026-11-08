@@ -57,6 +57,10 @@ function isRequestAuthorized(req, arn) {
     // HS256 fallback (same pattern as bearerAuth.js:34).
     const secret = process.env.JWT_SECRET;
     if (!secret) return false;
+    // Same gate as bearerAuth: HS256 only when LVS_JWT_HS256_ALLOWED=true.
+    let hs256Allowed = false;
+    try { hs256Allowed = require('../../config/flags').LVS_JWT_HS256_ALLOWED; } catch (_f) { /* stay closed */ }
+    if (!hs256Allowed) return false;
     try {
       const jwt = require('jsonwebtoken');
       const decoded = jwt.verify(tok, secret, { algorithms: ['HS256'] });

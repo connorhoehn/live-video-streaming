@@ -12,6 +12,9 @@ const router = express.Router();
 const jsonBodySmall = express.json({ limit: '4kb' });
 const path = require('path');
 const log = require('../../log').child({ subsystem: 'api' });
+const { insecureDevMode, assertDevShortcutAllowed, announceInsecureDevMode } = require('../../config/insecureDev');
+const { isAuthorized: isAdminAuthorized } = require('../../auth/adminAuth');
+const { isOpsAuthorized } = require('../../auth/opsAuth');
 const { createIceServersHandler } = require('../../api/ice-servers');
 const adminAuth = require('../../auth/adminAuth');
 const opsAuth = require('../../auth/opsAuth');
@@ -213,7 +216,10 @@ module.exports = (dependencies) => {
   // Auth-bypass startup warn — LVS_AUTH_BYPASS=true is dev-only.
   // Log at warn level so it appears in shared / staging envs where operators
   // might not notice the flag was left on (audit finding #5 follow-up).
-  if (process.env.LVS_AUTH_BYPASS === 'true') {
+  // A bypass without INSECURE_DEV_MODE=true (or in production) refuses to start.
+  assertDevShortcutAllowed('LVS_AUTH_BYPASS');
+  announceInsecureDevMode(process.env, (line) => log.warn(line));
+  if (process.env.LVS_AUTH_BYPASS === 'true' && insecureDevMode()) {
     log.warn('AUTH BYPASS ENABLED (LVS_AUTH_BYPASS=true) — never set in shared envs');
     // LVS_AUTH_BYPASS is a genuine trap: it reads like "auth is off", but it
     // is consulted ONLY by the /api/sessions service gate (api/sessions).
@@ -330,7 +336,12 @@ module.exports = (dependencies) => {
   // cluster-metrics.js). Default mode: no auth, no cache — identical
   // observable behavior to the previous inline handler.
   // See .agent/METRICS-ENGINE-PHASE2-2026-06-13.md § H2-C.
-  router.get('/metrics', metricsMiddleware({}));
+  // Requires the admin or ops token (Authorization: Bearer) unless
+  // INSECURE_DEV_MODE=true; Prometheus must send one (bearer_token).
+  router.get('/metrics', metricsMiddleware({
+    requireAuth: !insecureDevMode(),
+    authChecker: (req) => isAdminAuthorized(req) || isOpsAuthorized(req),
+  }));
 
   // Global event subscriptions (IVS EventBridge equivalent)
   router.use('/event-subscriptions', eventSubscriptionsRouter(dependencies));
@@ -389,7 +400,7 @@ module.exports = (dependencies) => {
   // Full system metrics are at GET /api/health/detailed (adminAuth required).
   router.get('/health', (req, res) => {
     const nodeId = req.nodeId || process.env.NODE_ID || 'unknown';
-    res.json({ nodeId, status: 'ok', timestamp: new Date().toISOString() });
+    res.json({ nodeId, status: 'ok', insecureDevMode: insecureDevMode(), timestamp: new Date().toISOString() });
   });
 
   // Detailed health — full system metrics behind adminAuth.

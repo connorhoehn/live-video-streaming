@@ -20,7 +20,7 @@ const ADMIN = 'token-hardening-admin';
 const saved = {};
 
 beforeEach(() => {
-  for (const k of ['ADMIN_TOKEN', 'OPS_TOKEN', 'NODE_ENV', 'LVS_LEGACY_QUERY_TOKEN_ENABLED']) saved[k] = process.env[k];
+  for (const k of ['ADMIN_TOKEN', 'OPS_TOKEN', 'NODE_ENV', 'INSECURE_DEV_MODE', 'LVS_LEGACY_QUERY_TOKEN_ENABLED']) saved[k] = process.env[k];
   process.env.ADMIN_TOKEN = ADMIN;
   delete process.env.OPS_TOKEN;
   delete process.env.LVS_LEGACY_QUERY_TOKEN_ENABLED;
@@ -50,8 +50,16 @@ describe('ADMIN_TOKEN stage-token wildcard', () => {
     assert.throws(() => verifyAny(ADMIN));
   });
 
-  it('still works outside production (local dev hangouts)', () => {
+  it('is refused outside production too without INSECURE_DEV_MODE', () => {
     process.env.NODE_ENV = 'development';
+    delete process.env.INSECURE_DEV_MODE;
+    const { verifyAny } = require('../../src/auth/bearerAuth');
+    assert.throws(() => verifyAny(ADMIN));
+  });
+
+  it('works under INSECURE_DEV_MODE (local dev hangouts)', () => {
+    process.env.NODE_ENV = 'development';
+    process.env.INSECURE_DEV_MODE = 'true';
     const { verifyAny } = require('../../src/auth/bearerAuth');
     assert.equal(verifyAny(ADMIN).arn, '*');
   });

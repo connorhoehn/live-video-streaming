@@ -60,7 +60,7 @@ async function call(method, path, { token, body, headers = {} } = {}) {
 }
 
 before(async () => {
-  for (const k of ['LVS_SERVICE_TOKEN', 'LVS_AUTH_BYPASS', 'NODE_ENV', 'ADMIN_TOKEN']) saved[k] = process.env[k];
+  for (const k of ['LVS_SERVICE_TOKEN', 'LVS_AUTH_BYPASS', 'INSECURE_DEV_MODE', 'NODE_ENV', 'ADMIN_TOKEN']) saved[k] = process.env[k];
   process.env.LVS_SERVICE_TOKEN = SERVICE;
   process.env.ADMIN_TOKEN = ADMIN;
   process.env.NODE_ENV = 'test';
@@ -81,6 +81,7 @@ after(async () => {
 
 beforeEach(async () => {
   delete process.env.LVS_AUTH_BYPASS;
+  delete process.env.INSECURE_DEV_MODE;
   process.env.NODE_ENV = 'test';
   await channelStore.create({ name: 'lobby' });
 });
@@ -136,12 +137,14 @@ describe('every /api/sessions lifecycle route needs the service token', () => {
 describe('dev bypass (LVS_AUTH_BYPASS, non-production)', () => {
   it('still opens join', async () => {
     process.env.LVS_AUTH_BYPASS = 'true';
+    process.env.INSECURE_DEV_MODE = 'true';
     const out = await call('POST', `/api/sessions/${enc(ARN)}/join`, { body: { userId: 'dev' } });
     assert.equal(out.status, 200);
   });
 
   it('never opens a hard end (explicit hard)', async () => {
     process.env.LVS_AUTH_BYPASS = 'true';
+    process.env.INSECURE_DEV_MODE = 'true';
     const out = await call('POST', `/api/sessions/${enc(ARN)}/end`, { body: { hard: true } });
     assert.equal(out.status, 403);
     assert.ok(channelStore._channels.has(ARN));
@@ -149,13 +152,21 @@ describe('dev bypass (LVS_AUTH_BYPASS, non-production)', () => {
 
   it('never opens a hard end (no participantId)', async () => {
     process.env.LVS_AUTH_BYPASS = 'true';
+    process.env.INSECURE_DEV_MODE = 'true';
     const out = await call('POST', `/api/sessions/${enc(ARN)}/end`, { body: {} });
     assert.equal(out.status, 403);
     assert.ok(channelStore._channels.has(ARN));
   });
 
+  it('is ignored without INSECURE_DEV_MODE', async () => {
+    process.env.LVS_AUTH_BYPASS = 'true';
+    const out = await call('POST', `/api/sessions/${enc(ARN)}/join`, { body: { userId: 'dev' } });
+    assert.equal(out.status, 401);
+  });
+
   it('is ignored in production', async () => {
     process.env.LVS_AUTH_BYPASS = 'true';
+    process.env.INSECURE_DEV_MODE = 'true';
     process.env.NODE_ENV = 'production';
     const out = await call('POST', `/api/sessions/${enc(ARN)}/join`, { body: { userId: 'dev' } });
     assert.equal(out.status, 401);

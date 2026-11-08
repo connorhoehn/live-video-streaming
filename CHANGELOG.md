@@ -1,5 +1,29 @@
 # Changelog
 
+## 2.0.3 — 2026-11-07 — INSECURE_DEV_MODE
+
+One flag opens local-development shortcuts: `INSECURE_DEV_MODE=true` with
+`NODE_ENV` not `production` (`src/config/insecureDev.js`, copied from
+service-runtime). Nothing else opens a security default.
+
+- `LVS_AUTH_BYPASS=true` counts only with the flag (sessions gate, Cognito
+  middleware). Set without it, or in production, the `/api` router refuses to
+  start. The start-up path announces dev mode once.
+- The admin token stands in for a stage token only under the flag.
+- `LVS_DM_TRANSCRIBE` unset: DM transcription on only under the flag (was: on
+  whenever not production). Set it to `true` to turn it on elsewhere.
+- `LVS_CORS_ORIGINS` unset or `*`: no cross-origin browser access unless the
+  flag is on; same-origin requests (the dashboard UI) still pass.
+- `/api/metrics` needs the admin or ops token unless the flag is on. Prometheus
+  scrapes must send a bearer token.
+- `/api/channels/:arn/chat/events` honours `LVS_JWT_HS256_ALLOWED` like
+  `bearerAuth`.
+- The Cognito middleware answers 503 without `COGNITO_CLIENT_ID` instead of
+  accepting any token from the pool.
+- `/api/health` reports `insecureDevMode`.
+- Local stacks that set `LVS_AUTH_BYPASS=true` must also set
+  `INSECURE_DEV_MODE=true`.
+
 ## 2.0.2 — 2026-11-07
 
 - Bump distributed-core to 0.51.2. No code changes needed.

@@ -15,7 +15,7 @@ const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('assert');
 
 const MOD = '../../src/middleware/cognito-auth';
-const KEYS = ['LVS_SERVICE_TOKEN', 'LVS_AUTH_BYPASS', 'COGNITO_USER_POOL_ID', 'NODE_ENV'];
+const KEYS = ['LVS_SERVICE_TOKEN', 'LVS_AUTH_BYPASS', 'COGNITO_USER_POOL_ID', 'COGNITO_CLIENT_ID', 'INSECURE_DEV_MODE', 'NODE_ENV'];
 
 function makeRes() {
   const res = { _status: null, _body: null };
@@ -69,6 +69,7 @@ describe('cognito-auth — LVS_SERVICE_TOKEN', () => {
     process.env.NODE_ENV = 'production';
     process.env.LVS_SERVICE_TOKEN = 'svc-secret-1';
     process.env.COGNITO_USER_POOL_ID = 'us-east-1_TESTPOOL';
+    process.env.COGNITO_CLIENT_ID = 'test-client';
     const { nextCalled } = await run(cognitoAuth, 'Bearer svc-secret-1');
     assert.strictEqual(nextCalled, true);
   });
@@ -76,6 +77,7 @@ describe('cognito-auth — LVS_SERVICE_TOKEN', () => {
   it('a wrong token falls through to Cognito and is refused', async () => {
     process.env.LVS_SERVICE_TOKEN = 'svc-secret-1';
     process.env.COGNITO_USER_POOL_ID = 'us-east-1_TESTPOOL';
+    process.env.COGNITO_CLIENT_ID = 'test-client';
     // Not a JWT at all, so jose rejects it before any JWKS fetch.
     const { res, nextCalled } = await run(cognitoAuth, 'Bearer svc-secret-2');
     assert.strictEqual(nextCalled, false);
@@ -85,6 +87,7 @@ describe('cognito-auth — LVS_SERVICE_TOKEN', () => {
 
   it('unset → no token is a service token (the Cognito path is unchanged)', async () => {
     process.env.COGNITO_USER_POOL_ID = 'us-east-1_TESTPOOL';
+    process.env.COGNITO_CLIENT_ID = 'test-client';
     assert.strictEqual(cognitoAuth.isServiceToken(''), false);
     assert.strictEqual(cognitoAuth.isServiceToken('anything'), false);
     const { res } = await run(cognitoAuth, 'Bearer anything');
@@ -102,5 +105,45 @@ describe('cognito-auth — LVS_SERVICE_TOKEN', () => {
     process.env.LVS_SERVICE_TOKEN = '  svc-secret-1\n';
     const { nextCalled } = await run(cognitoAuth, 'Bearer svc-secret-1');
     assert.strictEqual(nextCalled, true);
+  });
+});
+
+describe('cognito-auth — dev bypass and client id', () => {
+  let saved;
+  let cognitoAuth;
+  beforeEach(() => {
+    saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
+    for (const k of KEYS) delete process.env[k];
+    process.env.NODE_ENV = 'test';
+    process.env.COGNITO_USER_POOL_ID = 'us-east-1_TESTPOOL';
+    delete require.cache[require.resolve(MOD)];
+    cognitoAuth = require(MOD);
+  });
+  afterEach(() => {
+    for (const k of KEYS) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+
+  it('LVS_AUTH_BYPASS alone does not open the gate', async () => {
+    process.env.LVS_AUTH_BYPASS = 'true';
+    process.env.COGNITO_CLIENT_ID = 'c';
+    const { nextCalled, res } = await run(cognitoAuth, null);
+    assert.strictEqual(nextCalled, false);
+    assert.strictEqual(res._status, 401);
+  });
+
+  it('LVS_AUTH_BYPASS with INSECURE_DEV_MODE opens it', async () => {
+    process.env.LVS_AUTH_BYPASS = 'true';
+    process.env.INSECURE_DEV_MODE = 'true';
+    const { nextCalled } = await run(cognitoAuth, null);
+    assert.strictEqual(nextCalled, true);
+  });
+
+  it('a user token with no COGNITO_CLIENT_ID is a 503, not accepted', async () => {
+    const { nextCalled, res } = await run(cognitoAuth, 'Bearer a.b.c');
+    assert.strictEqual(nextCalled, false);
+    assert.strictEqual(res._status, 503);
   });
 });

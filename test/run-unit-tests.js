@@ -307,6 +307,8 @@ const INTEGRATION_TESTS = [
 // Invoked with `node --test <file>` instead of `node <file>` so describe/it
 // resolve from the test runner's globals + per-suite assertion reporting works.
 const NODE_TEST_FILES = [
+  'config/insecureDev.test.js',
+  'api/insecure-dev-mode.test.js',
   'observability/metricsMiddleware.test.js',
   'observability/qoe-histograms.test.js',
   'auth/opsAuth.test.js',

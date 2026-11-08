@@ -12,6 +12,7 @@
 
 const jwt = require('jsonwebtoken');
 const { verify } = require('./participantTokens');
+const { insecureDevMode } = require('../config/insecureDev');
 const log = require('../log').child({ subsystem: 'bearer-auth' });
 const { safeEqual } = require('./safeEqual');
 
@@ -64,13 +65,13 @@ function verifyAny(tok) {
   // enforce per-arn scoping accept the literal '*' as a wildcard match
   // (see middleware below + stageWsServer.js).
   //
-  // Refused in production (security review round 2, 2026-11-07): a stage
+  // Allowed only under INSECURE_DEV_MODE=true (security review round 2, 2026-11-07): a stage
   // token is a per-call participant credential, and the shared operator
   // secret must not stand in for one there. HTTP routes still accept the
   // admin token as an operator credential (see the middleware below).
   if (process.env.ADMIN_TOKEN && safeEqual(tok, process.env.ADMIN_TOKEN)) {
-    if (process.env.NODE_ENV === 'production') {
-      throw new Error('ADMIN_TOKEN is not a stage token in production');
+    if (!insecureDevMode()) {
+      throw new Error('ADMIN_TOKEN is not a stage token outside INSECURE_DEV_MODE');
     }
     return { arn: '*', role: 'admin', exp: Math.floor(Date.now() / 1000) + 3600 };
   }

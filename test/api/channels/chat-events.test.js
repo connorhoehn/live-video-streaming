@@ -404,6 +404,35 @@ function testValidateBodyUnit() {
 }
 
 // ── Runner ───────────────────────────────────────────────────────────────────
+async function testHs256TokenNeedsFlag() {
+  console.log('  3b. Auth: HS256 token refused unless LVS_JWT_HS256_ALLOWED=true');
+  const jwt = require('jsonwebtoken');
+  const saved = { s: process.env.JWT_SECRET, f: process.env.LVS_JWT_HS256_ALLOWED };
+  process.env.JWT_SECRET = 'hs256-test-secret';
+  const token = jwt.sign({ arn: TEST_ARN }, 'hs256-test-secret', { algorithm: 'HS256' });
+  const status = async () => {
+    delete require.cache[require.resolve('../../../src/config/flags')];
+    const hub = mockStreamEventsHub();
+    const handler = postChatEvent({
+      channelStore: mockChannelStore({ channels: { [TEST_ARN]: { arn: TEST_ARN } } }),
+      streamEventsHub: hub,
+    });
+    const res = makeRes();
+    await handler(makeReq({ arn: TEST_ARN, headers: { authorization: `Bearer ${token}` }, body: { eventName: 'x' } }), res);
+    return res.statusCode;
+  };
+  try {
+    delete process.env.LVS_JWT_HS256_ALLOWED;
+    assert.strictEqual(await status(), 401);
+    process.env.LVS_JWT_HS256_ALLOWED = 'true';
+    assert.strictEqual(await status(), 200);
+  } finally {
+    if (saved.s === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = saved.s;
+    if (saved.f === undefined) delete process.env.LVS_JWT_HS256_ALLOWED; else process.env.LVS_JWT_HS256_ALLOWED = saved.f;
+    delete require.cache[require.resolve('../../../src/config/flags')];
+  }
+}
+
 
 async function run() {
   console.log('\nRunning POST /api/channels/:arn/chat/events tests...');
@@ -411,6 +440,7 @@ async function run() {
   await testSuccessBasic();
   await testAuth401NoToken();
   await testAuth401WrongToken();
+  await testHs256TokenNeedsFlag();
   await testAuth200AdminToken();
   await testChannelNotFound();
   await testValidation400EmptyEventName();

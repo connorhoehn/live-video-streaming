@@ -23,6 +23,7 @@
  */
 
 const express = require('express');
+const { insecureDevMode } = require('../../config/insecureDev');
 const { sign: signParticipantToken } = require('../../auth/participantTokens');
 const { isServiceToken } = require('../../middleware/cognito-auth');
 const { validateWebhookTarget } = require('../../utils/webhookTarget');
@@ -50,9 +51,9 @@ function mintParticipantId() {
     `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-// Dev escape hatch: LVS_AUTH_BYPASS=true outside production.
+// Dev escape hatch: LVS_AUTH_BYPASS=true together with INSECURE_DEV_MODE=true.
 function devBypassActive() {
-  return process.env.LVS_AUTH_BYPASS === 'true' && process.env.NODE_ENV !== 'production';
+  return process.env.LVS_AUTH_BYPASS === 'true' && insecureDevMode();
 }
 
 /**
@@ -184,7 +185,7 @@ module.exports = (deps) => {
         // resolveRecordingProfile applies it, the webhook's denormalized
         // `transcribe` field carries it, and platform-api's lvs-webhook
         // honors it as an override when enqueueing transcription jobs.
-        // Default ON outside production. The flag is set by the dev Tiltfile,
+        // Default ON only under INSECURE_DEV_MODE (off everywhere else). The flag is set by the dev Tiltfile,
         // but a local stack started any other way (plain `node src/server.js`)
         // silently had DM transcription off and every DM call produced no
         // transcript — indistinguishable from a broken transcription pipeline,
@@ -192,7 +193,7 @@ module.exports = (deps) => {
         // explicitly; only the dev default changes.
         const dmTranscribe = process.env.LVS_DM_TRANSCRIBE !== undefined
           ? process.env.LVS_DM_TRANSCRIBE === 'true'
-          : process.env.NODE_ENV !== 'production';
+          : insecureDevMode();
         if (isDm && dmTranscribe) {
           recordingConfiguration.overrides = {
             ...(recordingConfiguration.overrides || {}),

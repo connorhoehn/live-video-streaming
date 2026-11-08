@@ -23,13 +23,14 @@
  *                          its own verified principal.
  *
  * Dev bypass:
- *   LVS_AUTH_BYPASS=true + NODE_ENV != production
+ *   LVS_AUTH_BYPASS=true + INSECURE_DEV_MODE=true (NODE_ENV != production)
  *   Logs a WARN on every bypassed request. Never active in production.
  *
  * On failure: 401 { error: 'auth_failed', reason: '...' }
  */
 
 const crypto = require('crypto');
+const { insecureDevMode } = require('../config/insecureDev');
 const { createRemoteJWKSet, jwtVerify } = require('jose');
 const log = require('../log').child({ subsystem: 'cognito-auth' });
 
@@ -68,7 +69,7 @@ function cognitoAuth(req, res, next) {
   const region = process.env.COGNITO_REGION || 'us-east-1';
   const userPoolId = process.env.COGNITO_USER_POOL_ID;
   const clientId = process.env.COGNITO_CLIENT_ID || null;
-  const bypass = process.env.LVS_AUTH_BYPASS === 'true' && process.env.NODE_ENV !== 'production';
+  const bypass = process.env.LVS_AUTH_BYPASS === 'true' && insecureDevMode();
 
   // Dev bypass path — never active in production.
   if (bypass) {
@@ -92,6 +93,12 @@ function cognitoAuth(req, res, next) {
     return res.status(500).json({ error: 'auth_config_error', reason: 'COGNITO_USER_POOL_ID not set' });
   }
 
+  if (!clientId) {
+    // Without an audience check any token from the pool would pass.
+    log.error('COGNITO_CLIENT_ID not configured — refusing user tokens');
+    return res.status(503).json({ error: 'auth_config_error', reason: 'COGNITO_CLIENT_ID not set' });
+  }
+
   if (!match) {
     return res.status(401).json({ error: 'auth_failed', reason: 'missing Bearer token' });
   }
@@ -104,9 +111,7 @@ function cognitoAuth(req, res, next) {
     issuer,
     algorithms: ['RS256'],
   };
-  if (clientId) {
-    verifyOptions.audience = clientId;
-  }
+  verifyOptions.audience = clientId;
 
   jwtVerify(token, jwks, verifyOptions)
     .then(({ payload }) => {
