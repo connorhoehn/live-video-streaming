@@ -23,7 +23,7 @@
     "@aws-sdk/client-cloudwatch": "^3.600.0",
     "@aws-sdk/client-s3": "^3.600.0",
     "@aws-sdk/lib-storage": "^3.1064.0",
-    "@connorhoehn/event-catalog": "github:connorhoehnslalom/event-catalog#474ed44",
+    "@connorhoehn/event-catalog": "github:connorhoehn/event-catalog#474ed44",
     "@opentelemetry/auto-instrumentations-node": "^0.77.0",
     "@opentelemetry/exporter-trace-otlp-http": "^0.219.0",
     "@opentelemetry/sdk-node": "^0.219.0",

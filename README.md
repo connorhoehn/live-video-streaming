@@ -88,9 +88,9 @@ The UI depends on sibling checkouts of `realtime-modules` and `ui-components` (s
 ## Related repositories
 
 - [`connorhoehn/distributed-core`](https://github.com/connorhoehn/distributed-core) - cluster membership, ownership and leader election used by the server.
-- [`connorhoehnslalom/event-catalog`](https://github.com/connorhoehnslalom/event-catalog) - event declarations the server depends on.
-- [`connorhoehn/realtime-modules`](https://github.com/connorhoehn/realtime-modules) and [`connorhoehnslalom/ui-components`](https://github.com/connorhoehnslalom/ui-components) - used by the admin UI.
-- [`connorhoehn/realtime-examples`](https://github.com/connorhoehn/realtime-examples) consumes this cluster, as do the social calls in [`connorhoehnslalom/aws-agentcore`](https://github.com/connorhoehnslalom/aws-agentcore).
+- [`connorhoehn/event-catalog`](https://github.com/connorhoehn/event-catalog) - event declarations the server depends on.
+- [`connorhoehn/realtime-modules`](https://github.com/connorhoehn/realtime-modules) and [`connorhoehn/ui-components`](https://github.com/connorhoehn/ui-components) - used by the admin UI.
+- [`connorhoehn/realtime-examples`](https://github.com/connorhoehn/realtime-examples) consumes this cluster, as do the social calls in [`connorhoehn/aws-agentcore`](https://github.com/connorhoehn/aws-agentcore).
 
 ## Documentation
 
