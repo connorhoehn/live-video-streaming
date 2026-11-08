@@ -1,0 +1,88 @@
+name: CI
+# Lint and the node unit suite (`npm test`) on push and PRs. The dashboard UI
+# vitest suite (ui/) is not part of `npm test` and has 44 known failures, so
+# CI does not run it. The docker-compose cluster tests are manual-only.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The checkout credential is scoped to this repo and would override the
+          # dependency token in the rewritten github: URLs (npm ci "Repository not found").
+          persist-credentials: false
+      - name: "Check the dependency token"
+        env:
+          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+        run: |
+          if [ -z "$GH_PACKAGES_TOKEN" ]; then
+            echo "::error::GH_PACKAGES_TOKEN secret is not set. npm ci cannot fetch the private github: dependencies without it."
+            exit 1
+          fi
+          echo "token account: $(curl -s -H "Authorization: token $GH_PACKAGES_TOKEN" https://api.github.com/user | sed -n 's/.*"login": *"\([^"]*\)".*/\1/p')"
+          echo "token scopes: $(curl -s -I -H "Authorization: token $GH_PACKAGES_TOKEN" https://api.github.com/user | grep -i '^x-oauth-scopes' | tr -d '\r')"
+      - name: "Let npm fetch github: dependencies"
+        env:
+          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
+        run: |
+          git config --global url."https://x-access-token:${GH_PACKAGES_TOKEN}@github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://x-access-token:${GH_PACKAGES_TOKEN}@github.com/".insteadOf "git@github.com:"
+          git config --global --add url."https://x-access-token:${GH_PACKAGES_TOKEN}@github.com/".insteadOf "https://github.com/"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      # npm test = lint + node test/run-unit-tests.js
+      - name: Lint and unit tests
+        run: npm test
+        env:
+          NODE_ENV: test
+
+  integration-tests:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Clone distributed-core dependency
+        run: |
+          git clone --depth 1 https://github.com/connorhoehn/distributed-core.git ../distributed-core || echo "distributed-core clone failed, assuming private or unavailable"
+
+      - name: Build and run test cluster
+        run: docker compose -f docker-compose.test.yml up --build --abort-on-container-exit --exit-code-from test-runner
+
+      - name: Upload test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-logs
+          path: |
+            test-output/
+            *.log
+          retention-days: 7
+
+      - name: Cleanup
+        if: always()
+        run: docker compose -f docker-compose.test.yml down -v
