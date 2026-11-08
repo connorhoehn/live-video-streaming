@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.4 — 2026-11-08 — event-catalog 0.10.7
+
+event-catalog pin moves from 0.3.59 to 0.10.7 (a045aca3), whose client signs audience-bound service auth. No code change.
+
 ## 2.0.3 — 2026-11-07 — INSECURE_DEV_MODE
 
 One flag opens local-development shortcuts: `INSECURE_DEV_MODE=true` with
