@@ -83,6 +83,13 @@ data:
           - source_labels: [__meta_kubernetes_namespace]
             target_label: namespace
         metrics_path: /api/metrics
+        # /api/metrics needs the admin or ops bearer token unless the API runs
+        # with INSECURE_DEV_MODE (2.0.3). The token is the SFU's ADMIN_TOKEN,
+        # read from the existing `admin-token` Secret (key `token`, see
+        # k8s/README.md) mounted below; no new Secret, nothing to fill here.
+        authorization:
+          type: Bearer
+          credentials_file: /etc/prometheus/secrets/admin-token/token
 
       # Static fallback for coordinator cluster API (no /api/metrics today, but
       # listed so adding one later is one-line). Commented out to avoid scrape
@@ -126,6 +133,9 @@ spec:
               mountPath: /etc/prometheus
             - name: rules
               mountPath: /etc/prometheus/rules
+            - name: admin-token
+              mountPath: /etc/prometheus/secrets/admin-token
+              readOnly: true
             - name: storage
               mountPath: /prometheus
           readinessProbe:
@@ -148,6 +158,12 @@ spec:
         - name: rules
           configMap:
             name: prometheus-rules
+        - name: admin-token
+          secret:
+            secretName: admin-token
+            items:
+              - key: token
+                path: token
         - name: storage
           emptyDir: {}
 ---

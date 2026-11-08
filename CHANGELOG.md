@@ -15,7 +15,8 @@ service-runtime). Nothing else opens a security default.
 - `LVS_CORS_ORIGINS` unset or `*`: no cross-origin browser access unless the
   flag is on; same-origin requests (the dashboard UI) still pass.
 - `/api/metrics` needs the admin or ops token unless the flag is on. Prometheus
-  scrapes must send a bearer token.
+  scrapes must send a bearer token. `k8s/base/prometheus.yaml` now sends the
+  `admin-token` Secret as `authorization: Bearer` (mounted read-only).
 - `/api/channels/:arn/chat/events` honours `LVS_JWT_HS256_ALLOWED` like
   `bearerAuth`.
 - The Cognito middleware answers 503 without `COGNITO_CLIENT_ID` instead of
