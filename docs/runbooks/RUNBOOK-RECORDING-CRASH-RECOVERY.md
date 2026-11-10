@@ -129,16 +129,16 @@ Look for:
 
 ```bash
 # List all active-session lease keys
-kubectl exec -n live-streaming redis-0 -- \
+kubectl exec -n live-streaming deploy/redis -- \
   redis-cli KEYS 'recording:active:*'
 
 # Inspect a specific session's lease payload
-kubectl exec -n live-streaming redis-0 -- \
+kubectl exec -n live-streaming deploy/redis -- \
   redis-cli GET 'recording:active:<sessionId>'
 # Returns: {"nodeId":"sfu-2","arn":"arn:...","startedAt":"...","leaseUntil":<ms>}
 
 # TTL remaining on the lease (0 means already expired / being swept)
-kubectl exec -n live-streaming redis-0 -- \
+kubectl exec -n live-streaming deploy/redis -- \
   redis-cli PTTL 'recording:active:<sessionId>'
 ```
 
@@ -149,7 +149,7 @@ the sweeper has not run yet (or the election is vacant).
 
 ```bash
 ARN="arn:lvs:..."   # replace with the channel ARN
-kubectl exec -n live-streaming redis-0 -- \
+kubectl exec -n live-streaming deploy/redis -- \
   redis-cli LRANGE "recordings:$ARN" 0 -1 \
   | jq -s '.[] | fromjson | select(.crashRecovery == true) | {recordingId, state, reason, lastKnownPodId, startedAt, endedAt}'
 ```
@@ -202,7 +202,7 @@ kubectl exec -n live-streaming redis-0 -- \
 2. Check for codec/bitrate issues in the recording configuration:
    ```bash
    # List recent recording configs on the affected channel
-   kubectl exec -n live-streaming redis-0 -- \
+   kubectl exec -n live-streaming deploy/redis -- \
      redis-cli HGETALL "channel:<arn>"
    ```
 3. If `composePerPeer` is enabled and the xstack layout is failing,
@@ -259,8 +259,8 @@ After taking remediation action, confirm the sweeper is healthy:
 
 ```bash
 # 1. Election is held
-kubectl exec -n live-streaming redis-0 -- \
-  redis-cli GET "lock:recording-sweeper"
+kubectl exec -n live-streaming deploy/redis -- \
+  redis-cli GET "singleton:recording-sweeper"
 # Should print a nodeId; empty means no leader.
 
 # 2. Sweeper log shows healthy ticks
@@ -269,7 +269,7 @@ kubectl logs -n live-streaming -l app=sfu --tail=2000 \
   | tail -10
 
 # 3. No stale recording:active:* keys older than TTL (30s)
-kubectl exec -n live-streaming redis-0 -- \
+kubectl exec -n live-streaming deploy/redis -- \
   redis-cli KEYS 'recording:active:*'
 # Should be empty (or only keys with PTTL > 0 whose pod is alive).
 

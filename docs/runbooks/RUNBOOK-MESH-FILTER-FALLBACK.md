@@ -4,7 +4,7 @@
 - `MeshFilterFallbackAll` (critical) — `sum(rate(sfu_mesh_pipe_open_total{reason="fallback_all"}[5m])) > 0` for 0m.
 - `MeshFilterMembershipUnknownRate` (warning) — `membership_unknown` reason share of `sfu_mesh_pipe_open_total` > 5% for 2m.
 
-**What it means**: The producer-side mesh pipe is supposed to fan out a new producer only to the pods that actually have a viewer for the arn. The decision is made by `RoomMembership.getViewerPodsForArn(arn)` when `MESH_FANOUT_FILTER_ENABLED=true`. When the filter cannot answer with confidence — feature flag off, membership read threw, or membership returned an empty set with no signal — `MeshPipeManager` opens the pipe to ALL peer pods and labels the metric with the reason. In user terms: the SFU is silently behaving like an unfiltered N×N mesh, which works but blows up bandwidth and per-pod transport count under fan-in.
+**What it means**: The producer-side mesh pipe is supposed to fan out a new producer only to the pods that actually have a viewer for the arn. The decision is made by `RoomMembership.getViewerPodsForArn(arn)` (always on when the pod has a RoomMembership). When the filter cannot answer with confidence — no RoomMembership, membership read threw, or membership returned an empty set with no signal — `MeshPipeManager` opens the pipe to ALL peer pods and labels the metric with the reason. In user terms: the SFU is silently behaving like an unfiltered N×N mesh, which works but blows up bandwidth and per-pod transport count under fan-in.
 
 The two alerts in this runbook share root-cause space and triage steps; the difference is whether the fallback is total (`fallback_all`) or correlated with Redis errors (`membership_unknown`).
 
@@ -32,28 +32,28 @@ sum by (reason) (rate(sfu_mesh_pipe_open_total[5m]))
 - `viewer_bound` only → filter is healthy, alert is stale. Skip to "Stale series."
 - `fallback_all` non-zero → critical path. Go to step 2.
 - `membership_unknown` >5% → step 3.
-- `no_filter` only → `MESH_FANOUT_FILTER_ENABLED=false`. Expected if the flag was intentionally off; alert should not fire in that case because `fallback_all` is a different reason.
+- `no_filter` only → the filter had nothing to decide with (no RoomMembership wired). The alert does not fire on this reason, because `fallback_all` is a different one. The `MESH_FANOUT_FILTER_ENABLED` env flag was deleted on 2026-06-09 (`src/mesh/MeshPipeManager.js`); the filter is always on and cannot be switched off by env.
 
 ### 2. For `fallback_all`: find the trigger
 
 `fallback_all` is emitted when `getViewerPodsForArn` returned an empty set AND the producer has no co-located viewer. Two common triggers:
 
-- **Flag flipped without RoomMembership wired.** Check `kubectl exec -n live-streaming sfu-0 -- printenv | grep -E 'MESH_FANOUT_FILTER|ROOM_MEMBERSHIP'`. If `MESH_FANOUT_FILTER_ENABLED=true` but no `ROOM_MEMBERSHIP_*` config is set, the writer side of membership isn't recording WHEP joins. **Mitigate**: set `MESH_FANOUT_FILTER_ENABLED=false` and roll, then re-enable after wiring is verified.
+- **RoomMembership not recording WHEP joins.** Check that viewer sets exist for the arn: `kubectl exec -n live-streaming deploy/redis -- redis-cli SMEMBERS "lvs:room-viewers:<arn>"`. An empty set while viewers are connected means the writer side is broken; file a defect. The `MESH_FANOUT_FILTER_ENABLED` env flag was deleted on 2026-06-09 (`src/mesh/MeshPipeManager.js`); the filter is always on and cannot be switched off by env.
 - **WHIP/WHEP race.** Producer arrives before any viewer has POSTed WHEP. Fix is for the gateway to admit viewers first, or for membership to seed on stage-join, not on WHEP. File a hub task with the WHIP/WHEP timing dump.
 
 ### 3. For `membership_unknown`: check Redis
 
 ```bash
-kubectl exec -n live-streaming sfu-0 -- redis-cli -h redis ping
-kubectl exec -n live-streaming sfu-0 -- redis-cli -h redis --latency -i 1
+kubectl exec -n live-streaming deploy/redis -- redis-cli ping
+kubectl exec -n live-streaming deploy/redis -- redis-cli --latency -i 1
 ```
 
 If Redis is up but `--latency` shows >50ms p99, the membership read is timing out. The filter is correctly failing safe (fan-to-all), but you should still chase the Redis health issue — it will hurt other subsystems too. Cross-check `sfu_redis_command_duration_seconds` if exported.
 
 ## Recovery actions
 
-- **Immediate (any reason)**: set `MESH_FANOUT_FILTER_ENABLED=false` and roll the deployment. The cluster reverts to unfiltered fan-out — safe, just expensive.
-- **`fallback_all` from flag misconfiguration**: deploy a build that wires `RoomMembership.markViewerJoined` from the WHEP admission path, verify membership keys appear in Redis, then re-enable the flag.
+- **Immediate (any reason)**: none by configuration. `fallback_all` already is the safe unfiltered fan-out (expensive, not broken); the old `MESH_FANOUT_FILTER_ENABLED=false` switch no longer exists.
+- **`fallback_all` from missing membership writes**: find why the WHEP admission path is not calling `RoomMembership.markPodHasViewerForArn` fix it, and verify `lvs:room-viewers:<arn>` keys appear in Redis.
 - **`membership_unknown` from Redis**: page Redis owner; the filter will self-recover when Redis health is restored. No SFU action needed beyond watching the rate.
 
 ## Escalation

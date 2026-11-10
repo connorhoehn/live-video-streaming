@@ -108,3 +108,23 @@ spec:
             # dashboard SSE consumer is connected.
             - name: STREAM_EVENTS_TRANSPORT
               value: "peer"
+            # Rate-limit client address (src/middleware/rateLimitProfiles/
+            # clientAddress.js). Without these every client behind the
+            # ingress shares one bucket (the ingress pod's address).
+            # One trusted X-Forwarded-For hop: ingress-nginx is the only HTTP
+            # proxy in front of the SFU (ingress.yaml); the AWS NLB in front
+            # of ingress-nginx is layer 4 and adds no header. A request
+            # relayed by a peer SFU pod gets one extra hop only when its
+            # inter-pod signature verifies (LVS_PICKOFF_SECRET).
+            - name: RATE_LIMIT_TRUSTED_HOPS
+              value: "1"
+            # Only trust that hop from VPC addresses (ingress-nginx and SFU
+            # pod IPs on the VPC CNI). Value from sfu-rate-limit.env (a
+            # generated ConfigMap). Its placeholder VPC_CIDR_REPLACE_ME is
+            # not a valid CIDR: the SFU logs an error and trusts no proxy,
+            # i.e. the same shared-bucket behaviour as leaving this unset.
+            - name: RATE_LIMIT_TRUSTED_PROXIES
+              valueFrom:
+                configMapKeyRef:
+                  name: sfu-rate-limit
+                  key: RATE_LIMIT_TRUSTED_PROXIES

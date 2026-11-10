@@ -18,7 +18,7 @@ This metric is **distinct** from:
 If the user has the recording ID from the gateway response, the fastest path is to grep the SFU logs for that recording ID + arn:
 
 ```bash
-kubectl logs -n sfu deploy/sfu --tail=10000 \
+kubectl logs -n live-streaming -l app=sfu --tail=10000 \
   | jq 'select(.recordingId=="<id>")'
 ```
 
@@ -39,7 +39,7 @@ If only one pod shows the slow tail, it's a node-level issue (disk/IO/network) â
 Filter the per-stage events for the affected pod over the alert window:
 
 ```bash
-kubectl logs -n sfu deploy/sfu --tail=20000 \
+kubectl logs -n live-streaming -l app=sfu --tail=20000 \
   | jq 'select(.msg=="recording.finalize.stage") | {arn, stage, durationMs, outcome}' \
   | jq -s 'group_by(.stage) | map({stage:.[0].stage, p95:(map(.durationMs) | sort | .[((length*95/100)|floor)]), count:length, fails:(map(select(.outcome=="fail")) | length)})'
 ```

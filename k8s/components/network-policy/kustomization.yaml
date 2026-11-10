@@ -1,0 +1,8 @@
+# Opt-in NetworkPolicies for the live-streaming namespace. No overlay
+# references this component; see README.md here for how to enable it and
+# what to check afterwards.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - redis-from-sfu-only.yaml
+  - sfu-cluster-port.yaml

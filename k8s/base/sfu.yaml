@@ -81,9 +81,9 @@ spec:
                 # gives the readiness probe and kube-proxy time to drop the
                 # pod from Endpoints before the actual shutdown.
                 #
-                # Auth uses ADMIN_TOKEN from the pod env (set via secret in
-                # production overlays) so an external caller can't drain
-                # the pod by accident.
+                # Auth uses OPS_TOKEN, else ADMIN_TOKEN, from the pod env
+                # (both from Secrets, see env below) so an external caller
+                # can't drain the pod by accident.
                 command:
                   - /bin/sh
                   - -c
@@ -142,6 +142,57 @@ spec:
                   name: admin-token
                   key: token
                   optional: false
+            # Further credentials, all from the one `sfu-secrets` Secret
+            # (k8s/README.md, "Secrets per environment"). Every reference is
+            # optional, so a cluster whose Secret lacks a key, or has no
+            # `sfu-secrets` at all, still starts; the behaviour without each
+            # key is noted beside it. Values must be identical on every pod.
+            #
+            # Signs inter-pod hops (src/cluster/interPodHop.js). Unset: hop
+            # markers are never trusted, a proxied request that lands on a
+            # non-owner pod gets 503, and load-aware placement redirects are
+            # skipped. Required if LVS_ADMISSION_PICKOFF_307=true.
+            - name: LVS_PICKOFF_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: sfu-secrets
+                  key: pickoff-secret
+                  optional: true
+            # Webhook signing. The image runs NODE_ENV=production, where no
+            # webhook is sent at all without it.
+            - name: LVS_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: sfu-secrets
+                  key: webhook-secret
+                  optional: true
+            # Credential for mutations (channel create/delete, drain, quotas,
+            # disconnects) and the preStop drain call above. Unset: the admin
+            # token is accepted instead.
+            - name: OPS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sfu-secrets
+                  key: ops-token
+                  optional: true
+            # The only credential /api/sessions accepts (platform-api's
+            # VIDEO_SERVICE_TOKEN). Unset: /api/sessions answers 401.
+            - name: LVS_SERVICE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sfu-secrets
+                  key: service-token
+                  optional: true
+            # Sent as X-Live-Captions-Secret on PCM taps to the live-captions
+            # sidecar; only takes effect when LIVE_CAPTIONS_ORIGIN (plain env,
+            # not set here: the sidecar is not deployed by these manifests)
+            # matches the tap's origin.
+            - name: LIVE_CAPTIONS_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: sfu-secrets
+                  key: live-captions-secret
+                  optional: true
             - name: REDIS_URL
               value: redis://redis:6377
             # TURN: GET /api/ice-servers mints time-limited credentials from

@@ -60,6 +60,14 @@
     name: MEDIASOUP_ANNOUNCED_IP_TCP
     value: "127.0.0.1"
 
+# ── 2 Mbps outgoing-bitrate floor: opt-in since MED-4, kept for local dev ─
+# because the loopback-TCP port-forward path under-estimates bandwidth.
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: LVS_MIN_OUTGOING_BITRATE
+    value: "2000000"
+
 # ── Promote /tmp/recordings from emptyDir → PVC so captures survive pod ──
 # rolls (Tilt restart_helper / kubectl apply -k / image rebuilds). Base
 # manifest declares `recordings` as volumes[1] (after jwt-keys); we replace

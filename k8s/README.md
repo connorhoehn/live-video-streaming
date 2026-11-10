@@ -8,6 +8,8 @@ k8s/
   overlays/
     local/               # Colima / Tilt (current local-dev flow)
     ec2/                 # EKS on AWS
+  components/
+    network-policy/      # opt-in, referenced by no overlay (see its README)
 ```
 
 `Tiltfile` deploys `overlays/local`; nothing applies the old flat copies of
@@ -106,8 +108,43 @@ overlay.
 | Secret | Consumer | Create with |
 |---|---|---|
 | `turn-shared-secret` (key `secret`) | coturn (required — it refuses to start without it) + SFU | `hack/genturnsecret.sh` |
-| `admin-token` (key `token`) | SFU `ADMIN_TOKEN` | `hack/genadmin.sh` |
+| `admin-token` (key `token`) | SFU `ADMIN_TOKEN` (required — the SFU does not start without it) + Prometheus scrape | `hack/genadmin.sh` |
 | `jwt-keys` | SFU RS256 signing keys (optional; per-pod ephemeral keys otherwise) | `hack/genkeys.sh` |
+| `sfu-secrets` (five keys, below) | SFU; every key is optional to the pod | `kubectl create secret`, below |
+
+Each Secret is referenced the same way: `secretKeyRef` per env var (no
+`envFrom`), `ADMIN_TOKEN` with `optional: false`, everything else
+`optional: true`. `sfu-secrets` keys and what is missing without them
+(`k8s/base/sfu.yaml` wires them; the pod starts with any subset):
+
+| Key | Env var | Without it | Needed for |
+|---|---|---|---|
+| `pickoff-secret` | `LVS_PICKOFF_SECRET` | inter-pod hop markers are never trusted: a proxied WHIP/WHEP that lands on a non-owner pod gets 503, and load-aware placement redirects and 307 pickoff never happen. Boot fails if `LVS_ADMISSION_PICKOFF_307=true` | **any cluster with more than one SFU pod** (ec2) |
+| `webhook-secret` | `LVS_WEBHOOK_SECRET` | the image runs `NODE_ENV=production`, where no webhook is sent at all | any environment that consumes webhooks (gateway, platform-api) — local too |
+| `ops-token` | `OPS_TOKEN` | mutations (channel create/delete, drain, quotas, disconnects) accept `ADMIN_TOKEN` instead; the preStop drain falls back to it too | separating the ops credential from the admin one (recommended, not required) |
+| `service-token` | `LVS_SERVICE_TOKEN` | `/api/sessions` answers 401 to everyone | platform-api (it must send the same value as its `VIDEO_SERVICE_TOKEN`) |
+| `live-captions-secret` | `LIVE_CAPTIONS_SHARED_SECRET` | PCM taps to live-captions carry no `X-Live-Captions-Secret` and are refused | live captions; also set `LIVE_CAPTIONS_ORIGIN` (plain env, not wired here because the sidecar is not deployed by these manifests) and give the sidecar the same value |
+
+Create it once per cluster; add only the keys you need (an absent key
+leaves the variable unset). Every SFU pod must see the same values:
+
+```
+kubectl -n live-streaming create secret generic sfu-secrets \
+  --from-literal=pickoff-secret="$(openssl rand -hex 32)" \
+  --from-literal=webhook-secret="$(openssl rand -hex 32)" \
+  --from-literal=ops-token="$(openssl rand -hex 32)" \
+  --from-literal=service-token='<platform-api VIDEO_SERVICE_TOKEN>' \
+  --from-literal=live-captions-secret='<live-captions LIVE_CAPTIONS_SHARED_SECRET>'
+kubectl -n live-streaming rollout restart statefulset/sfu
+```
+
+`webhook-secret` must also be given to every webhook receiver so it can
+verify `X-LVS-Signature(-V2)`. To change one key later without retyping the
+others: `kubectl -n live-streaming patch secret sfu-secrets --type=merge -p
+'{"stringData":{"ops-token":"<new>"}}'`, then restart the StatefulSet (env
+from Secrets is read only at pod start). Do not add these keys to
+`admin-token`: `hack/genadmin.sh` re-applies that Secret with only `token`
+and would delete them.
 
 No DTLS certificate is mounted: nothing in `src/` reads one, and mediasoup
 generates its own per worker. The old `dtls-cert` Secret mount and
@@ -121,6 +158,14 @@ hack/genadmin.sh          # once per cluster: admin-token
 hack/genturnsecret.sh     # once per cluster: turn-shared-secret (coturn needs it)
 tilt up
 ```
+
+`sfu-secrets` is optional locally (one pod, so `pickoff-secret` does not
+matter). Create it with `webhook-secret` if you test webhooks, or
+`service-token` if a local platform-api calls `/api/sessions`; the
+`kubectl create secret` command is under "Secrets per environment". The
+local overlay also sets `LVS_MIN_OUTGOING_BITRATE=2000000`: the 2 Mbps
+outgoing floor is off by default now, and local dev needs it because the
+loopback-TCP port-forward collapses the bandwidth estimate.
 
 Or apply the kustomize overlay directly:
 
@@ -198,6 +243,22 @@ Prerequisites (NOT installed by this overlay):
 7. Edit `overlays/ec2/coturn-loadbalancer-patch.yaml` to set `EXTERNAL_IP`
    to the public IPv4 of the coturn Service once AWS allocates the NLB.
 
+8. Edit `overlays/ec2/sfu-rate-limit.env`: replace `VPC_CIDR_REPLACE_ME`
+   with the VPC CIDR (CIDRs or plain addresses only, comma-separated;
+   unlike `coturn-peer.env`, `a-b` ranges are not accepted). The overlay
+   sets `RATE_LIMIT_TRUSTED_HOPS=1` (ingress-nginx is the only HTTP proxy;
+   the NLB in front of it is layer 4) and `RATE_LIMIT_TRUSTED_PROXIES` from
+   this file. While the placeholder is there the SFU logs
+   `RATE_LIMIT_TRUSTED_PROXIES: ignoring invalid address or CIDR` and trusts
+   no proxy, so every client behind the ingress shares one rate-limit
+   bucket (the behaviour before these variables existed); nothing is
+   over-trusted. The address ingress-nginx forwards is the client's only if
+   the NLB preserves client IPs (`externalTrafficPolicy: Local` or IP
+   targets on the ingress-nginx Service); otherwise it is a node address.
+
+9. Create `sfu-secrets` with at least `pickoff-secret` (multi-pod routing)
+   and `webhook-secret` ("Secrets per environment" above).
+
 ### What is exposed publicly
 
 - `https://streaming.example.com/` — Admin UI + all `/api/*` routes
@@ -228,3 +289,93 @@ no ingress is created. This is mainly useful for CI and smoke testing.
   the HPA's `maxReplicas` for a full scale-out.
 - Terraform / EKS bootstrap is intentionally not included — see the
   prerequisites list above.
+
+## Running as non-root (not yet enabled)
+
+Today the SFU runs as root with the default capability set: the
+`Dockerfile` has no `USER` and `base/sfu.yaml` has no `securityContext`.
+Nothing found in the code needs root, but this has not been built or run,
+so it is written down here instead of applied.
+
+**What was checked**
+
+- **Ports.** Every listener is above 1024: HTTP 3001, gossip TCP 4101,
+  WebRtcServer 40000/40001 (+ worker index), ec2 dual-announce 40030/40040,
+  per-transport RTC ports from 10000, RTMP containerPort 1935, `WEB_PORT`
+  2020. No `NET_BIND_SERVICE` needed.
+- **Writable paths.** Runtime writes go to `/tmp/recordings`
+  (`RECORDING_DIR`, an emptyDir in base: mode 0777, fine), and to
+  `/tmp/hls`, `/tmp/thumbnails`, `/tmp/taps` (in the image's `/tmp`, mode
+  1777, fine). Nothing writes under `/app` at runtime with one dormant
+  exception: `src/clips/ClipManager.js` creates `$(pwd)/tmp/clips` =
+  `/app/tmp/clips` in its constructor, which a non-root user cannot do
+  (`/app` is root-owned). Nothing constructs `ClipManager` today; if it is
+  wired up, give it a `tempDir` under `/tmp` or create the directory in the
+  image. `src/auth/keys.js` persists rotated keys into `/etc/jwt-keys`, a
+  read-only Secret mount; that already fails (logged, best-effort) as root.
+- **Read paths.** `/etc/jwt-keys` (Secret, default mode 0644), the ec2
+  `/eip-addrs` ConfigMap (0644) and `/app` (root-owned, world-readable) are
+  readable by any uid.
+- **Binaries.** `ffmpeg`/`ffprobe` are copied from the static image (0755).
+  The mediasoup worker is built by `npm ci` as root under
+  `/app/node_modules/mediasoup/worker/out/Release/` and should be 0755;
+  confirm (check 2 below).
+- **The ec2 `bind-eip` init container** only calls IMDS and
+  `aws ec2 associate-address`; it does not touch iptables. It runs the
+  `amazon/aws-cli` image as root. Keep it that way by putting the security
+  context on the `sfu` container, not the pod: a pod-level
+  `runAsNonRoot: true` would stop that init container from starting.
+- **iptables.** The image installs `iptables`, used only by
+  `scripts/validate-partition.sh`, which `kubectl exec`s `iptables` into
+  `sfu-0`. That needs root plus `NET_ADMIN`, which base never granted (the
+  script's iptables calls already fail silently against base); only
+  `k8s/partition-test.yaml` adds `NET_ADMIN`. Non-root ends that path for
+  base pods; leave `partition-test.yaml` as it is.
+- **Local recordings PVC.** `overlays/local` mounts the `sfu-recordings`
+  PVC (local-path). Files written there by the root-run pod are root-owned
+  0644, so a non-root SFU could not update `record.json`, garbage-collect
+  or overwrite them. local-path volumes ignore `fsGroup`; chown once (step
+  4 below).
+- **preStop** (`curl` + `sleep`) and the probes need nothing extra.
+
+**Changes to make**
+
+1. `Dockerfile`, final stage, after the last `COPY`/`RUN` and before
+   `CMD`: `USER node` (uid/gid 1000, present in `node:20-bookworm`, HOME
+   `/home/node`). Optionally drop `iptables` from the `apt-get install`.
+2. `base/sfu.yaml`, on the `sfu` container (not the pod spec):
+
+   ```yaml
+   securityContext:
+     runAsNonRoot: true
+     runAsUser: 1000
+     runAsGroup: 1000
+     allowPrivilegeEscalation: false
+     capabilities:
+       drop: ["ALL"]
+     seccompProfile:
+       type: RuntimeDefault
+   ```
+
+   and on the pod spec `securityContext: { fsGroup: 1000 }` (applies to the
+   emptyDir and Secret volumes; harmless to the root init container).
+   `readOnlyRootFilesystem: true` is a later step: it needs emptyDirs for
+   `/tmp` (HLS, thumbnails, taps live there today, outside the
+   `/tmp/recordings` mount) and counts against the ephemeral-storage limit
+   the same way.
+
+**Checks to run** (image built, before rolling to ec2)
+
+1. `docker run --rm --user 1000 <image> node -e "require('mediasoup').createWorker().then(w=>{console.log('ok',w.pid);w.close()})"`
+   prints `ok` (worker binary executable, no capability needed).
+2. `docker run --rm --user 1000 <image> sh -c 'ls -l node_modules/mediasoup/worker/out/Release/mediasoup-worker /usr/local/bin/ffmpeg; ffmpeg -version | head -1; touch /tmp/x && echo tmp-ok'`.
+3. Local cluster: the pod reaches Ready; `kubectl -n live-streaming exec
+   sfu-0 -- id` shows uid 1000; a WHIP publish with recording and HLS on
+   produces files under `/tmp/recordings` and `/tmp/hls`; a recording
+   finalizes; deleting the pod drains cleanly (preStop log line).
+4. Before the first non-root rollout on the local cluster, chown the PVC
+   once, as root, e.g. a throwaway pod mounting `sfu-recordings` running
+   `chown -R 1000:1000 /data` (scale `statefulset/sfu` to 0 first; the
+   PVC is ReadWriteOnce).
+5. ec2: `bind-eip` still completes (it stays root), and
+   `/api/debug/ice-config` shows the EIP announced.

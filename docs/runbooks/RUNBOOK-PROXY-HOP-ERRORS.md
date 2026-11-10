@@ -6,7 +6,7 @@
 
 This metric is **distinct** from:
 - `channel_claim_redirect_loop_avoided_total` — the loop circuit-breaker (placement decision layer, before proxy; see [RUNBOOK-CLAIM-REDIRECT-LOOPS.md](RUNBOOK-CLAIM-REDIRECT-LOOPS.md))
-- `sfu_whip_duration_seconds_count{outcome="not_owner"}` — the count of requests that triggered a proxy hop (the universe; this runbook is about failures within that universe)
+- `sfu_whip_duration_seconds_count{outcome="proxied"}` (and the `sfu_whep_` twin) — requests this pod forwarded to the owner (the universe; this runbook is about failures within that universe). A non-owner pod that may not forward answers 503 and records `outcome="unavailable"` instead: that is what happens to every proxied hop when `LVS_PICKOFF_SECRET` is unset, because unsigned hop markers are not trusted (Secret `sfu-secrets`, key `pickoff-secret`, see `k8s/README.md`)
 - `sfu_admission_gate_redirect_chain_length` — hop-depth for successful chains (see [RUNBOOK-ADMISSION-REDIRECT-CHAIN.md](RUNBOOK-ADMISSION-REDIRECT-CHAIN.md))
 
 ## Symptoms a user reports
@@ -46,7 +46,7 @@ SRC=<source-pod>
 TARGET_ADDR=<target pod's cluster-internal IP, from /api/debug/cluster-membership>
 
 kubectl exec -n live-streaming "$SRC" -- curl -sv --max-time 5 \
-  http://"$TARGET_ADDR":3001/healthz
+  http://"$TARGET_ADDR":3001/api/health/live
 ```
 
 A connection refused means the target pod is down or its service port changed. A timeout means a CNI or network policy is blocking. A 502/503 from the target means the target is alive but rejecting (admission gate saturated, draining, or mediasoup worker crashed).
@@ -89,8 +89,8 @@ sum by (statusCode) (rate(channel_forward_proxied_total{status="error"}[5m]))
 5. **Cluster coordination unavailable** — Redis is unreachable or the distributed-core gossip layer is partitioned. All placement and proxy decisions degrade. Check Redis health first:
 
    ```bash
-   kubectl exec -n live-streaming sfu-0 -- \
-     redis-cli -h redis -p 6379 ping
+   kubectl exec -n live-streaming deploy/redis -- \
+     redis-cli ping
    ```
 
 ## Mitigation
@@ -123,7 +123,7 @@ If the issue is a network policy, adding a rule that allows TCP 3001 between pod
 ```bash
 kubectl describe networkpolicy -n live-streaming
 kubectl exec -n live-streaming sfu-0 -- curl -sv --max-time 3 \
-  http://<target-pod-ip>:3001/healthz 2>&1
+  http://<target-pod-ip>:3001/api/health/live 2>&1
 ```
 
 **D — Target at capacity:**

@@ -23,7 +23,7 @@ This is **distinct** from:
 ```bash
 POD=<node_id from alert>
 kubectl exec -n live-streaming "$POD" -- curl -s \
-  -H 'Authorization: Bearer admin' \
+  -H 'Authorization: Bearer '"$ADMIN_TOKEN" \
   http://localhost:3001/api/debug/pipes \
   | jq '.[] | select(.localConsumers == 0) | {arn, producerId, sourceNodeId, openedAtMs}'
 ```
@@ -36,8 +36,8 @@ Each entry tells you which **source pod** sent the orphan pipe. That source pod 
 
 ```bash
 SOURCE=<sourceNodeId from step 1>
-kubectl exec -n live-streaming "$SOURCE" -- redis-cli -h redis \
-  ZRANGE "room:viewers:<arn>" 0 -1 WITHSCORES
+kubectl exec -n live-streaming deploy/redis -- redis-cli \
+  SMEMBERS "lvs:room-viewers:<arn>"
 ```
 
 Each entry is `<pod_id> <unix_ms_last_seen>`. The leak is whichever entry points at the *firing* pod (the orphan target). If the score is far in the past (>5 minutes), the entry was never tombstoned on viewer leave. If the entry's pod_id corresponds to a pod that no longer exists, dead-pod GC didn't run.
@@ -46,8 +46,8 @@ Each entry is `<pod_id> <unix_ms_last_seen>`. The leak is whichever entry points
 
 - **Mitigate (transient leak)**: delete the offending membership entry manually.
   ```bash
-  kubectl exec -n live-streaming "$SOURCE" -- redis-cli -h redis \
-    ZREM "room:viewers:<arn>" "<stale_pod_id>"
+  kubectl exec -n live-streaming deploy/redis -- redis-cli \
+    SREM "lvs:room-viewers:<arn>" "<stale_pod_id>"
   ```
   The next producer event will re-evaluate the membership set; orphan pipes already open will close on their next idle sweep (default 60s).
 - **Escalate (systemic)**: if multiple arns are leaking simultaneously, or the firing-pod gauge climbs back up within minutes of manual cleanup, the tombstone path is broken. File a hub task with the producer-side `WHEP session cleanup triggered` log search (its absence is the smoking gun) and page the SFU owner.

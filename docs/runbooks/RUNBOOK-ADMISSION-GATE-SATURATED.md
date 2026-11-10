@@ -5,7 +5,7 @@
 **What it means**: A pod has been carrying >90% of its transport capacity for 5 minutes. The admission gate at `src/managers/TransportManager.js:_admitTransport` rejects new WHIP/WHEP requests with `POD_AT_CAPACITY` once `transport_count >= cap`. In user terms: "new publishers + viewers see 503 Service Unavailable" — but existing sessions on this pod continue working fine.
 
 This metric is **distinct** from:
-- `sfu_whip_duration_seconds_count{outcome="pod_at_capacity"}` — counts the rejections this saturation causes (see [RUNBOOK-WHIP-SUCCESS-RATE-LOW.md](RUNBOOK-WHIP-SUCCESS-RATE-LOW.md))
+- `sfu_whip_duration_seconds_count{outcome="rejected_capacity"}` (and the `sfu_whep_` twin) — counts the rejections this saturation causes; `outcome="redirected"` counts the ones 307-pickoff sent to a peer instead (see [RUNBOOK-WHIP-SUCCESS-RATE-LOW.md](RUNBOOK-WHIP-SUCCESS-RATE-LOW.md))
 - Pod CPU — saturation can happen at low CPU (lots of audio-only viewers) or high CPU (one busy publisher pegging a worker)
 
 ## Symptoms a user reports
@@ -71,12 +71,12 @@ Look for `unable to fetch metrics`, `desired replicas > maxReplicas`, or `scalin
 
 ## Escalation
 
-- If `sfu_pod_transport_count` is the sole signal (no related `sfu_whip_duration_seconds_count{outcome="pod_at_capacity"}` increase), the metric may be wrong — see hub#1041 / hub#1334 for known counter-accounting bugs.
+- If `sfu_pod_transport_count` is the sole signal (no related `sfu_whip_duration_seconds_count{outcome="rejected_capacity"}` increase), the metric may be wrong — see hub#1041 / hub#1334 for known counter-accounting bugs.
 - If saturation + leak + HPA-stuck all align, you're in incident mode. Page the operator with the prometheus screenshot + `kubectl describe pod sfu-N`.
 
 ## Related runbooks
 
-- [RUNBOOK-WHIP-SUCCESS-RATE-LOW.md](RUNBOOK-WHIP-SUCCESS-RATE-LOW.md) — the downstream WHIP failure alert that saturation causes (`outcome="pod_at_capacity"`)
+- [RUNBOOK-WHIP-SUCCESS-RATE-LOW.md](RUNBOOK-WHIP-SUCCESS-RATE-LOW.md) — the downstream WHIP/WHEP failure alert that saturation causes (`outcome="rejected_capacity"`)
 - [RUNBOOK-PROXY-HOP-ERRORS.md](RUNBOOK-PROXY-HOP-ERRORS.md) — proxy hops returning 503 from a saturated target pod
 - [RUNBOOK-POD-DRAIN.md](RUNBOOK-POD-DRAIN.md) — draining a saturated pod without truncating recordings
 - [RUNBOOK-FANOUT-SKEW.md](RUNBOOK-FANOUT-SKEW.md) — consumer-wiring gaps that can follow an admission rejection on a hot pod

@@ -73,7 +73,7 @@ A stampede saver spike coinciding with the redirect-loop metric suggests a burst
 
 ## Likely causes
 
-1. **`LVS_AFFINITY_BONUS` too high relative to `REDIRECT_MARGIN`** — the bonus for routing to the existing owner pod outweighs the redirect-avoidance margin, so both pods keep bouncing requests. Lower `LVS_AFFINITY_BONUS` (env var on `sfu-env-patch.yaml`) or raise `REDIRECT_MARGIN`.
+1. **`LVS_AFFINITY_BONUS` too high relative to `REDIRECT_MARGIN`** — the bonus for routing to the existing owner pod outweighs the redirect-avoidance margin, so both pods keep bouncing requests. Lower the affinity bonus or raise `REDIRECT_MARGIN` (code constants, see mitigation A).
 
 2. **CRDT entity registry split-brain** — two pods both believe they own the ARN, each redirecting the other back. Caused by a gossip partition or a pod restart that re-claimed before the old entry expired. The CRDT should self-heal; if it doesn't, forcibly delete the stale entry (see mitigation B).
 
@@ -87,12 +87,7 @@ A stampede saver spike coinciding with the redirect-loop metric suggests a burst
 
 **A — Tuning (transient oscillation):**
 
-Lower `LVS_AFFINITY_BONUS` or raise `REDIRECT_MARGIN` in `k8s/overlays/ec2/sfu-env-patch.yaml`. A ratio of `AFFINITY_BONUS / REDIRECT_MARGIN` between 0.5 and 0.8 is generally stable. Apply with:
-
-```bash
-kubectl apply -k k8s/overlays/ec2/
-kubectl rollout restart deployment/sfu -n live-streaming
-```
+Lower the affinity bonus or raise `REDIRECT_MARGIN`. A ratio of `AFFINITY_BONUS / REDIRECT_MARGIN` between 0.5 and 0.8 is generally stable. These are not environment variables: `LVS_AFFINITY_BONUS`, `REDIRECT_MARGIN` and the anti-stampede gate were baked into the code on 2026-06-09 (`src/utils/constants.js`, `src/cluster/ChannelRouter.js`, `src/cluster/strategies/load-aware.js`), so setting them in `sfu-env-patch.yaml` does nothing. Changing them is a code change and a new image. Until then, scaling out (more headroom per pod) is the operational lever.
 
 **B — CRDT split-brain (ownership conflict):**
 

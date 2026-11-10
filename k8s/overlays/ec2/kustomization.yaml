@@ -33,6 +33,13 @@ configMapGenerator:
   - name: coturn-peer
     envs:
       - coturn-peer.env
+  # Proxies whose X-Forwarded-For the SFU rate limiter trusts. Edit
+  # sfu-rate-limit.env (CIDRs only, comma-separated; normally the same VPC
+  # CIDR as coturn-peer.env). The placeholder fails safe: the SFU logs an
+  # error and trusts no proxy, so all clients share the ingress's bucket.
+  - name: sfu-rate-limit
+    envs:
+      - sfu-rate-limit.env
 
 images:
   - name: live-streaming/sfu

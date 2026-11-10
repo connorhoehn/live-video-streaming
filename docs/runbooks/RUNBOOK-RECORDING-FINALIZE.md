@@ -115,7 +115,7 @@ flag if and only if the probe is stuck across multiple recordings.
 | Scope | Action |
 |---|---|
 | Single channel, one pod | File a defect; no page-out. Alert tracks p95 — individual long tails are normal. |
-| Multiple channels, one pod | Cordon the pod (`kubectl cordon <node>`), let active recordings drain. New recordings land on healthy pods via `routeChannel`. |
+| Multiple channels, one pod | Mark the pod draining (`POST /api/admin/lifecycle/drain`, RUNBOOK-POD-DRAIN.md step 2): new WHIP/WHEP go elsewhere while active recordings continue; delete the pod once they finish. `kubectl cordon <node>` only stops new pods landing on its node. New recordings land on healthy pods via `routeChannel`. |
 | All pods affected | Page storage owner (upload stage) or channel-store owner (manifest stage) based on step 2. Do NOT kill recording pods mid-session. |
 
 ---
@@ -133,8 +133,13 @@ sum by (destination, outcome) (rate(sfu_recording_upload_seconds_count[5m]))
 
 ```bash
 # From any SFU pod
-kubectl exec -n live-streaming deploy/sfu -- \
-  aws s3 ls s3://<RECORDING_BUCKET>/ --max-items 1
+# The SFU image has no AWS CLI; run one under the SFU's ServiceAccount
+# (ec2 overlay: sfu-eip, which carries the IRSA role) so it sees the same
+# credentials.
+kubectl run -n live-streaming s3-probe --rm -i --restart=Never \
+  --image=amazon/aws-cli:2.15.0 \
+  --overrides='{"spec":{"serviceAccountName":"sfu-eip"}}' \
+  -- s3 ls s3://<RECORDING_BUCKET>/ --page-size 1
 ```
 
 If this returns `AccessDenied`, the pod's IAM role has lost the S3 write
@@ -205,8 +210,8 @@ The LeasedKVLock uses Redis SETNX/GETEX for lease management. If Redis is
 unreachable, all pods fail their heartbeat and the lock expires.
 
 ```bash
-kubectl exec -n live-streaming deploy/sfu -- \
-  redis-cli -h redis -p 6379 ping
+kubectl exec -n live-streaming deploy/redis -- \
+  redis-cli ping
 ```
 
 If `PONG` is returned, Redis is reachable — the issue is in the election logic.
@@ -237,7 +242,9 @@ If Redis is healthy but the election is stuck, restart one SFU pod to force a
 new election attempt:
 
 ```bash
-kubectl rollout restart deployment/sfu -n live-streaming --replicas=1
+# rollout restart has no --replicas flag; delete one pod instead (its
+# preStop hook drains it first)
+kubectl delete pod -n live-streaming sfu-0
 # Wait for the pod to come up, then re-check
 sleep 15
 kubectl logs -n live-streaming -l app=sfu --tail=500 \

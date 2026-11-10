@@ -1,0 +1,45 @@
+# The distributed-core gossip/cluster transport listens on TCP 4101
+# (src/services/cluster-adapter.js; clusterPort = 4100 + PORT - 3000, and
+# PORT is 3001). A peer that can reach it can join the cluster and claim
+# channels, so only SFU pods may connect to it.
+#
+# Selecting the SFU pods makes their ingress default-deny, so everything
+# that is open today is re-allowed explicitly, from any source (no `from`):
+#   - every UDP port: WebRtcServer 40000(+worker), the ec2 dual-announce
+#     listeners 40030/40040(+worker), per-transport and mesh pipe ports in
+#     the 10000+ rtc range;
+#   - every TCP port except 4101: HTTP API 3001 (ingress controller,
+#     Prometheus, peer-pod proxy hops), RTMP 1935, ICE-TCP 40001 and the
+#     other TCP media listeners.
+# The TCP ranges need `endPort` (GA in Kubernetes 1.25). A CNI that ignores
+# endPort would treat each range as its first port only and block media TCP
+# and the HTTP API; see README.md, "Check before enabling".
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sfu-cluster-port-from-sfu-only
+  namespace: live-streaming
+spec:
+  podSelector:
+    matchLabels:
+      app: sfu
+  policyTypes:
+    - Ingress
+  ingress:
+    # Media, HTTP and RTMP: open to every source, as today.
+    - ports:
+        - protocol: UDP
+        - protocol: TCP
+          port: 1
+          endPort: 4100
+        - protocol: TCP
+          port: 4102
+          endPort: 65535
+    # Gossip / cluster transport: SFU pods only.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: sfu
+      ports:
+        - protocol: TCP
+          port: 4101

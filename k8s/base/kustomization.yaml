@@ -7,8 +7,9 @@ namespace: live-streaming
 # Note: cert-issuer.yaml assumes cert-manager is installed in the cluster.
 # Secrets are never in this directory; create them per environment first
 # (k8s/README.md, "Secrets per environment"): `turn-shared-secret` (coturn
-# refuses to start without it), `admin-token`, optional `jwt-keys` and
-# `dtls-cert`.
+# refuses to start without it), `admin-token` (the SFU does not start
+# without it), optional `jwt-keys` and optional `sfu-secrets` (pickoff,
+# webhook, ops, service and live-captions secrets).
 # ingress is intentionally NOT in the base; it is environment-specific and
 # provided by overlays/local (traefik, local-ivs.test) and overlays/ec2
 # (nginx + LetsEncrypt).

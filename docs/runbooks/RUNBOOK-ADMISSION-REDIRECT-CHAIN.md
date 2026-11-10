@@ -102,44 +102,32 @@ kubectl exec -n live-streaming sfu-0 -- curl -s \
 
 **B — Thundering herd on new ARN:**
 
-Wait 30–60 seconds. The anti-stampede gate should absorb the burst and the entity registry will converge on an owner. If it does not converge, check whether the anti-stampede saver is enabled (it is controlled by the `LVS_ANTI_STAMPEDE=true` env var in `sfu-env-patch.yaml`) and whether the CRDT entity registry is reaching Redis:
+Wait 30–60 seconds. The anti-stampede gate should absorb the burst and the entity registry will converge on an owner. If it does not converge, check whether the CRDT entity registry is reaching Redis (the anti-stampede gate is always on; there is no env var for it):
 
 ```bash
-kubectl exec -n live-streaming sfu-0 -- \
-  redis-cli -h redis -p 6379 ping
+kubectl exec -n live-streaming deploy/redis -- \
+  redis-cli ping
 ```
 
 **C — Load scoring oscillation (all pods near equal load):**
 
-Scale out the cluster to reduce average utilization, or widen `REDIRECT_MARGIN` to make pods less eager to redirect when load is close:
+Scale out the cluster to reduce average utilization:
 
 ```bash
 # Check current replica count and utilization
 kubectl get hpa -n live-streaming sfu
-kubectl get deployment -n live-streaming sfu
+kubectl get statefulset -n live-streaming sfu
 
 # Raise maxReplicas if HPA is at ceiling
 kubectl patch hpa sfu -n live-streaming --type=merge \
   -p '{"spec":{"maxReplicas":<new-max>}}'
 ```
 
-Alternatively, apply a `REDIRECT_MARGIN` increase to `k8s/overlays/ec2/sfu-env-patch.yaml` and roll:
-
-```bash
-kubectl apply -k k8s/overlays/ec2/
-kubectl rollout restart deployment/sfu -n live-streaming
-```
+Widening `REDIRECT_MARGIN` is the other lever. These are not environment variables: `LVS_AFFINITY_BONUS`, `REDIRECT_MARGIN` and the anti-stampede gate were baked into the code on 2026-06-09 (`src/utils/constants.js`, `src/cluster/ChannelRouter.js`, `src/cluster/strategies/load-aware.js`), so setting them in `sfu-env-patch.yaml` does nothing. Changing them is a code change and a new image.
 
 **D — Affinity bonus tuning:**
 
-If `LVS_AFFINITY_BONUS` is set too low, raise it so that the registered owner pod wins the placement competition even when its load is slightly above average. In `k8s/overlays/ec2/sfu-env-patch.yaml`:
-
-```yaml
-- name: LVS_AFFINITY_BONUS
-  value: "0.25"  # increase from current value
-```
-
-A value between 0.15 and 0.35 is typically stable. Apply and roll.
+If the affinity bonus is too low, raising it lets the registered owner pod win the placement competition even when its load is slightly above average. These are not environment variables: `LVS_AFFINITY_BONUS`, `REDIRECT_MARGIN` and the anti-stampede gate were baked into the code on 2026-06-09 (`src/utils/constants.js`, `src/cluster/ChannelRouter.js`, `src/cluster/strategies/load-aware.js`), so setting them in `sfu-env-patch.yaml` does nothing. Changing them is a code change and a new image.
 
 ## Escalation
 

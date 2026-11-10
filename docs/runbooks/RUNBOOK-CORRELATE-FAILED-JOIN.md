@@ -39,7 +39,7 @@ Across every SFU pod the join could have landed on (channel ownership
 can migrate mid-session — assume all of them):
 
 ```sh
-kubectl logs -n live-video-streaming -l app=lvs --tail=-1 --since=30m \
+kubectl logs -n live-streaming -l app=sfu --tail=-1 --since=30m \
   | jq -c 'select(.traceparent == "<paste traceparent here>")'
 ```
 
@@ -102,7 +102,7 @@ documented hangout failure classes (source of truth:
 alert label or resolve it from logs:
 
 ```sh
-kubectl logs -n live-video-streaming -l app=lvs --tail=2000 \
+kubectl logs -n live-streaming -l app=sfu --tail=2000 \
   | jq -r 'select(.msg=="session.first_media") | "\(.arn) \(.arn_hash // "N/A")"' \
   | sort -u
 ```
@@ -129,7 +129,7 @@ against the gateway's room-broadcast timestamp.
 **Log correlation:**
 
 ```sh
-kubectl logs -n live-video-streaming -l app=lvs --since=5m \
+kubectl logs -n live-streaming -l app=sfu --since=5m \
   | jq -c 'select(.arn == "<arn>") | select(.msg == "channel ready for join (first WHIP publisher DTLS-connected)" or .msg == "WHIP failed")'
 ```
 
@@ -144,7 +144,7 @@ Not directly inspectable for the race itself, but you can check
 whether RoomMembership already has the publisher's pod registered:
 
 ```sh
-redis-cli SMEMBERS "lvs:room-viewers:<arn>"
+kubectl exec -n live-streaming deploy/redis -- redis-cli SMEMBERS "lvs:room-viewers:<arn>"
 ```
 
 An empty set at the time of the failed join confirms the publisher
@@ -179,7 +179,7 @@ If `sfu_channel_ready` appears for a hash that doesn't match the FE's
 
 ```sh
 # Filter WHIP + WHEP requests to find the ARN the SFU actually saw
-kubectl logs -n live-video-streaming -l app=lvs --since=10m \
+kubectl logs -n live-streaming -l app=sfu --since=10m \
   | jq -c 'select(.msg | test("WHIP|WHEP")) | {arn, traceparent, msg, statusCode}'
 ```
 
@@ -191,7 +191,7 @@ mismatch in prefix / namespace format is the most common root cause
 
 ```sh
 # Check all active channel ownership keys
-redis-cli KEYS "channel:owner:*" | head -20
+kubectl exec -n live-streaming deploy/redis -- redis-cli KEYS "lvs:lock:channel-owner:*" | head -20
 ```
 
 If the key for the expected ARN is absent but a similar-looking key
@@ -221,14 +221,15 @@ sfu_session_fanout_actual_consumers{arn_hash="<hash>"}
   /
 sfu_session_fanout_expected_consumers{arn_hash="<hash>"}
 
-# WHEP rejections on this arn (viewer limit, pod capacity)
-rate(sfu_whip_duration_seconds_count{outcome="viewer_limit_exceeded"}[5m])
+# WHEP rejections per pod (no arn label): viewer limit is client_error
+# (429), pod/gate capacity is rejected_capacity (503)
+sum by (pod, outcome) (rate(sfu_whep_duration_seconds_count{outcome=~"client_error|rejected_capacity"}[5m]))
 ```
 
 **Log correlation:**
 
 ```sh
-kubectl logs -n live-video-streaming -l app=lvs --since=5m \
+kubectl logs -n live-streaming -l app=sfu --since=5m \
   | jq -c 'select(.arn == "<arn>") | select(.msg | test("WHEP rejected|viewer limit|capacity"))'
 ```
 
@@ -239,17 +240,17 @@ rejected — pod at capacity` (503).
 
 ```sh
 # Check how many viewer pods are registered for this arn
-redis-cli SMEMBERS "lvs:room-viewers:<arn>"
+kubectl exec -n live-streaming deploy/redis -- redis-cli SMEMBERS "lvs:room-viewers:<arn>"
 
 # Cross-check the tombstone for each registered pod
-redis-cli GET "lvs:room-viewer:<arn>:<podId>"
+kubectl exec -n live-streaming deploy/redis -- redis-cli GET "lvs:room-viewer:<arn>:<podId>"
 ```
 
 A pod ID in the viewer-set without a live tombstone is a stale entry.
 Run:
 
 ```sh
-redis-cli TTL "lvs:room-viewer:<arn>:<podId>"
+kubectl exec -n live-streaming deploy/redis -- redis-cli TTL "lvs:room-viewer:<arn>:<podId>"
 ```
 
 A `-2` (key does not exist) or very low TTL means the pod's presence
@@ -289,7 +290,7 @@ changes(sfu_channel_ready{arn_hash="<hash>"}[1h])
 
 ```sh
 # Find the room-close event
-kubectl logs -n live-video-streaming -l app=lvs --since=30m \
+kubectl logs -n live-streaming -l app=sfu --since=30m \
   | jq -c 'select(.arn == "<arn>") | select(.subsystem == "channel-router" or .msg | test("room.*clos|close.*room|GC|reap"))'
 ```
 
@@ -300,10 +301,10 @@ timestamp is the authoritative close time.
 
 ```sh
 # Viewer-set should be empty after GC
-redis-cli SMEMBERS "lvs:room-viewers:<arn>"
+kubectl exec -n live-streaming deploy/redis -- redis-cli SMEMBERS "lvs:room-viewers:<arn>"
 
 # Ownership key should be absent
-redis-cli GET "channel:owner:<arn>"
+kubectl exec -n live-streaming deploy/redis -- redis-cli GET "lvs:lock:channel-owner:<arn>"
 ```
 
 If both are empty but gateway presence still shows the channel, the
@@ -346,7 +347,7 @@ role, the producer transport is hanging after DTLS connect.
 
 ```sh
 # Find publisher DTLS state transitions for this arn
-kubectl logs -n live-video-streaming -l app=lvs --since=5m \
+kubectl logs -n live-streaming -l app=sfu --since=5m \
   | jq -c 'select(.arn == "<arn>") | select(.msg | test("DTLS|dtls|first_media|channel ready"))'
 ```
 
@@ -359,10 +360,10 @@ or ICE negotiation failure immediately before.
 
 ```sh
 # Viewer-set should be empty before the first join (not a bug, just expected state)
-redis-cli SMEMBERS "lvs:room-viewers:<arn>"
+kubectl exec -n live-streaming deploy/redis -- redis-cli SMEMBERS "lvs:room-viewers:<arn>"
 
 # Check for any stale ownership from a prior session
-redis-cli GET "channel:owner:<arn>"
+kubectl exec -n live-streaming deploy/redis -- redis-cli GET "lvs:lock:channel-owner:<arn>"
 ```
 
 A stale ownership key pointing at a dead pod means the channel router
@@ -372,15 +373,15 @@ in `ChannelRouter` should catch this, but a very recently dead pod
 
 ```sh
 # Check which pod owns the channel and whether it's alive
-redis-cli GET "channel:owner:<arn>"
-kubectl get pod <pod-name> -n live-video-streaming
+kubectl exec -n live-streaming deploy/redis -- redis-cli GET "lvs:lock:channel-owner:<arn>"
+kubectl get pod <pod-name> -n live-streaming
 ```
 
 **Mitigation:** If ownership is stale, delete the key to force
 re-claim on the next WHIP:
 
 ```sh
-redis-cli DEL "channel:owner:<arn>"
+kubectl exec -n live-streaming deploy/redis -- redis-cli DEL "lvs:lock:channel-owner:<arn>"
 ```
 
 Caution: only do this if you have confirmed the owning pod is dead.

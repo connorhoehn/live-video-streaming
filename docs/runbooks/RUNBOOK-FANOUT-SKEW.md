@@ -23,7 +23,7 @@ Grafana alert label gives you `node_id` and `arn_hash` (the first 8 hex of `sha2
 
 ```bash
 # On any SFU pod
-kubectl logs -n sfu deploy/sfu --tail=2000 \
+kubectl logs -n live-streaming -l app=sfu --tail=2000 \
   | jq -r 'select(.msg=="session.first_media") | "\(.arn) \(.traceparent)"' \
   | sort -u
 ```
@@ -53,7 +53,7 @@ Filter SFU logs for `WHEP transport created` on the missing peer's session. If a
 
 #### B. WHEP rejected (cap, auth, or pod-at-capacity)
 ```bash
-kubectl logs -n sfu deploy/sfu --tail=5000 \
+kubectl logs -n live-streaming -l app=sfu --tail=5000 \
   | jq 'select(.msg | startswith("WHEP")) | select(.arn=="<arn>")'
 ```
 Look for `WHEP rejected — viewer limit exceeded` (429), `WHEP rejected — pod at capacity` (503), or auth failures.
@@ -61,7 +61,7 @@ Look for `WHEP rejected — viewer limit exceeded` (429), `WHEP rejected — pod
 #### C. Producer never reached this pod (cross-pod fan-out broken)
 ```bash
 # Did MeshPipeManager fan out the producer to this pod?
-kubectl logs -n sfu deploy/sfu --tail=5000 \
+kubectl logs -n live-streaming -l app=sfu --tail=5000 \
   | jq 'select(.msg=="fanned out producer") | select(.arn=="<arn>")' \
   | jq -s 'group_by(.targetNodeId) | map({node:.[0].targetNodeId, count:length, p99:(map(.durationMs)|sort|.[length-1])})'
 ```
@@ -77,7 +77,7 @@ If p95 is > 5s or unbounded, consumers are being created but RTP is not arriving
 
 ### 4. Decide: mitigate or escalate
 
-- **Mitigate (transient)**: drain the affected pod (`kubectl drain`) so viewers re-bind to a healthy pod. The gateway will re-issue WHEPs via the LB. Acceptable if the skew is on a single pod and other pods serve the same arn healthily.
+- **Mitigate (transient)**: drain the affected pod (`kubectl delete pod -n live-streaming sfu-N`; the preStop hook drains it first, see [RUNBOOK-POD-DRAIN.md](RUNBOOK-POD-DRAIN.md); `kubectl drain` acts on a node, not a pod) so viewers re-bind to a healthy pod. The gateway will re-issue WHEPs via the LB. Acceptable if the skew is on a single pod and other pods serve the same arn healthily.
 - **Escalate (systemic)**: if the skew is across multiple pods or the producer pod itself is degraded, page the on-call infra owner. Common causes: mesh handshake regression (cross-check the last 2h of deploys), Redis flap (cross-check `sfu_node_total_*` from `cluster-metrics`), or NodePort mesh-listen-ip drift.
 
 ## Stale series

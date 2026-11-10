@@ -46,7 +46,7 @@ The hub#1354 fix (commit `f017ac9`) added a sustained `setInterval(2s)` PLI loop
 Check the consumer state:
 ```bash
 kubectl exec -n live-streaming "$POD" -- curl -s \
-  -H 'Authorization: Bearer admin' \
+  -H 'Authorization: Bearer '"$ADMIN_TOKEN" \
   "http://localhost:3001/api/channels/$ARN_ENC/diagnostics"
 ```
 
@@ -55,11 +55,11 @@ kubectl exec -n live-streaming "$POD" -- curl -s \
 ### 3. Decide: restart or escalate
 
 If the bug class matches hub#1354 and the fix is deployed but firing:
-- Restart the affected pod (`kubectl delete pod $POD`). Lose the in-flight session but recover the rest.
+- Restart the affected pod (`kubectl delete pod -n live-streaming $POD`). Lose the in-flight session but recover the rest.
 - File a new hub task with the consumer state from step 2 + the proc/$pid/io snapshot.
 
 If the bug is **NOT** matching hub#1354 (e.g. ffmpeg is hung waiting on a write, not on input):
-- Disk full? `kubectl exec $POD -- df -h /tmp`
+- Disk full? `kubectl exec -n live-streaming $POD -- df -h /tmp`
 - I/O errors? Check `dmesg` on the node.
 
 ## Common causes
@@ -67,7 +67,7 @@ If the bug is **NOT** matching hub#1354 (e.g. ffmpeg is hung waiting on a write,
 1. **hub#1354 — encoder back-off raised IDR interval past `-hls_time`**. The fix at commit `f017ac9` (sustained PLI loop) + `2109457` (K15 pause-spawn-resume dance) should prevent this. If alert fires despite both fixes deployed, the consumer's `requestKeyFrame()` is failing silently — check `mediasoup-worker` logs.
 2. **Disk full** — `/tmp/hls/` fills up; ffmpeg blocks on write. Symptom: `wchar` frozen but `df -h /tmp` shows 100% used.
 3. **ffmpeg process orphaned by pod restart** — parent SFU process gone, ffmpeg lives. Symptom: `ps` shows ffmpeg owned by PID 1 instead of the node process. Kill manually.
-4. **Mediasoup worker wedged** — PLI requests succeed at the JS layer but never reach the producer. Symptom: `sfu_whip_duration_seconds_count{outcome="produce_failed"}` is also rising. Restart pod.
+4. **Mediasoup worker wedged** — PLI requests succeed at the JS layer but never reach the producer. Symptom: `sfu_whip_duration_seconds_count{outcome="server_error"}` is also rising (a failed `produce()` is a 5xx) and `lvs_worker_restart_total` may be increasing. Restart pod.
 5. **HLS_LOW_LATENCY=true conflict** — LL-HLS partial segments have different mtime cadence; the watchdog threshold may be too aggressive. Lower the alert sensitivity or set `HLS_TIME_SEC=1` if running LL-HLS.
 
 ## Escalation
