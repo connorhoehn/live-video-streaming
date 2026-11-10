@@ -92,6 +92,7 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | API-6 | 1f5cdd6 | Ending a session now stops and finalizes the recording and closes transports and taps, through one teardown function shared with channel DELETE. Session end keeps the recording files; only channel DELETE removes them. |
 | IVS-6 (rest) | 1f5cdd6 | Timed metadata also reaches WebRTC viewers as a declared `timed.metadata` stage frame (works for stages with no HLS; lvs-client `timedMetadata` event), is routed to the owner pod, rate-limited, and injected into ABR playlists. |
 | (follow-ups) | 1f5cdd6 | `PUT recording-config` returns 503 when the coordination lock refuses a start; the proxy uses the shared forwarded-header list; a worker restart attempted during shutdown no longer retries; `docs/CONFIGURATION.md` covers tonight's new variables. |
+| HYG-4 | 16b8934 | ESLint 9 with rules chosen to find defects; `npm run lint` now runs it (0 errors, about 280 warnings left, mostly unused variables in tests). It surfaced three real bugs, each fixed with a test: `src/utils/http.js` sent `https://` URLs as plain HTTP unless the port was 443 (this hit the scaling webhooks); `GET /api/admin/cleanup/dry-run` deleted stale node keys; `/health` overwrote per-worker placement data. Floating promises are not detected (needs type-aware linting). |
 
 ## Skipped
 
