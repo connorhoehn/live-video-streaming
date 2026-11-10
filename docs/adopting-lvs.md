@@ -288,6 +288,62 @@ Metrics for each:
 - `POST /api/admin/disconnect-participant` — IVS-shaped admin disconnect
 - `POST /api/admin/disconnect-user` — disconnect a user from chat
 - `GET /api/admin/diagnose` — per-pod diagnostic (transports, producers, rooms)
+- `GET /api/admin/webhooks/dead-letters?limit=N` — webhook deliveries that
+  will not be retried any more (see "Webhooks" below)
+- `POST /api/admin/webhooks/dead-letters/:id/replay` — redeliver one; needs
+  `OPS_TOKEN` (or `ADMIN_TOKEN` while `OPS_TOKEN` is unset)
+
+### Webhooks
+
+LVS POSTs channel events to the channel's `webhookUrl` and to every global
+subscription registered through `POST /api/event-subscriptions`. Global
+subscriptions are stored in Redis, so every pod delivers to them and they
+survive restarts; a change made on one pod takes effect on the others within
+about 5 s. Without Redis they live in the registering pod's memory and are
+written to Redis when it comes back.
+
+**Body (native format):** `{ id, type, channelArn, occurredAt, data, sequence }`.
+`sequence` is a per-channel counter, shared by all event types and all pods,
+that increases by one per event. A jump means you missed an event (or your
+filter excludes some types); a lower number than one already seen means a
+retry arrived out of order — deduplicate on `id`. It is absent when LVS could
+not reach Redis, and restarts at 1 for a channel silent for 30 days. The same
+value is sent as the `X-LVS-Sequence` header.
+
+**Signatures.** Deliveries are signed with `LVS_WEBHOOK_SECRET` (or the legacy
+`WEBHOOK_HMAC_SECRET`). Two headers are sent:
+
+| Header | Value | Covers |
+|---|---|---|
+| `X-LVS-Signature` | `sha256=<hex HMAC-SHA256(secret, body)>` | the raw body only |
+| `X-LVS-Signature-V2` | `t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>." + body)>` | the timestamp and the raw body |
+| `X-Webhook-Timestamp` | ISO-8601 send time | nothing (informational) |
+
+`X-LVS-Signature` does not cover the timestamp, so a captured delivery can be
+replayed with a fresh `X-Webhook-Timestamp`. Verify V2 instead:
+
+```js
+const [, t, v1] = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(req.get('x-lvs-signature-v2')) || [];
+const expected = crypto.createHmac('sha256', secret).update(`${t}.`).update(rawBody).digest('hex');
+const fresh = Math.abs(Date.now() / 1000 - Number(t)) <= 300;
+const ok = v1 && fresh && crypto.timingSafeEqual(Buffer.from(v1, 'hex'), Buffer.from(expected, 'hex'));
+```
+
+Compute the HMAC over the raw request bytes, not re-serialized JSON. Both
+headers are sent for now; `X-LVS-Signature` will be removed only after every
+receiver verifies V2.
+
+With `NODE_ENV=production` and no signing secret, LVS refuses to send: each
+event is logged, counted and dead-lettered instead. Outside production it is
+sent unsigned.
+
+**Retries and dead letters.** A failed delivery (transport error or non-2xx)
+is retried after 5 s, 15 s, 60 s and 300 s (5 attempts in all). After the
+last attempt — or when the retry queue (Redis) is unavailable, or an unsigned
+send is refused — the delivery goes to a dead-letter list in Redis (newest
+1000 kept; held in pod memory while Redis is down). Each entry has the event,
+target URL, attempt count, last error, HTTP status and timestamps. Replay
+sends the same event (same `id` and `sequence`) with a fresh retry cycle.
 
 ### Cluster snapshot
 

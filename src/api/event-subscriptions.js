@@ -17,6 +17,11 @@ const { validateWebhookTarget } = require('../utils/webhookTarget');
  * subscription receives every channel's events, so registering one is an
  * operator action, and so is reading or deleting them.
  *
+ * Subscriptions are stored in Redis by the dispatcher, so every pod delivers
+ * to them and they survive restarts; POST returns { id } and GET lists { id, url, filter }
+ * (a subscription has no secret of its own — deliveries are signed with the
+ * process-wide LVS_WEBHOOK_SECRET).
+ *
  * Targets must be http(s) and resolve only to public addresses; internal
  * receivers are named in LVS_WEBHOOK_ALLOWED_HOSTS (see utils/webhookTarget).
  * `deps.webhookTargetLookup` overrides DNS resolution (tests).
@@ -38,18 +43,31 @@ module.exports = (deps) => {
     if (!target.ok) {
       return res.status(400).json({ error: target.reason });
     }
-    const sub = webhookDispatcher.subscribe(url, filter || '*');
-    res.status(201).json(sub);
+    try {
+      const sub = await webhookDispatcher.subscribe(url, filter || '*');
+      res.status(201).json(sub);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
   });
 
-  r.get('/', (req, res) => {
+  r.get('/', async (req, res) => {
     if (!webhookDispatcher) return res.json([]);
-    res.json(webhookDispatcher.getSubscriptions());
+    try {
+      res.json(await webhookDispatcher.getSubscriptions());
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
   });
 
-  r.delete('/:id', (req, res) => {
+  r.delete('/:id', async (req, res) => {
     if (!webhookDispatcher) return res.status(503).json({ error: 'webhooks not available' });
-    const ok = webhookDispatcher.unsubscribe(req.params.id);
+    let ok;
+    try {
+      ok = await webhookDispatcher.unsubscribe(req.params.id);
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
     if (!ok) return res.status(404).json({ error: 'subscription not found' });
     res.status(204).end();
   });
