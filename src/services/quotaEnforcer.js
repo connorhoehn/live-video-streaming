@@ -77,6 +77,82 @@ const CHECK_INCR_WITH_TTL_LUA = "local v = redis.call('INCR', KEYS[1])\n"
   + "redis.call('EXPIRE', KEYS[1], ARGV[2])\n"
   + "return v";
 
+// ── Concurrent streams as publisher slots ───────────────────────────────
+//
+// A bare counter cannot tell a re-publish of the same publisher from a new
+// publisher, so an encoder that reconnects while its old session is still
+// live is charged twice — at the limit, that is a 429 until the old session
+// times out. Slots fix that: one member per (channel, publisher identity),
+// `<arn>|<participantId>`, in a sorted set per account whose score is the
+// member's expiry (ms). Charging a slot already held adds nothing (ZADD
+// returns 0); the count is the number of live members; release is ZREM, so
+// a double release is a no-op. Each member expires unless the process that
+// holds it keeps refreshing it, so a pod that dies frees its slots within
+// STREAM_SLOT_TTL_MS instead of leaking a unit for the 6 h key TTL.
+//
+// Ownership: a re-publish supersedes the old session, and the old session's
+// release then runs AFTER the new session charged the same slot. Each charge
+// records its owner (the session's id) in a hash beside the set; a release
+// or refresh that names an owner only acts while it still owns the slot.
+//
+//   quota:stream-slots:<account>        ZSET  member -> expiry ms
+//   quota:stream-slot-owners:<account>  HASH  member -> owner
+//
+// Callers that pass no slot keep the legacy counter (quota:streams:<account>);
+// the limit check counts both.
+
+const STREAM_SLOT_TTL_MS = 90 * 1000;
+const STREAM_SLOT_REFRESH_MS = 30 * 1000;
+
+// Expired members are dropped (with their owner fields) before any read or
+// write. KEYS[1] = slot set, KEYS[2] = owner hash, ARGV[1] = now (ms).
+const SLOT_PRUNE_LUA = "local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])\n"
+  + "for _, m in ipairs(expired) do redis.call('HDEL', KEYS[2], m) end\n"
+  + "if #expired > 0 then redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1]) end\n";
+
+// ARGV: now, expiry, member, owner, key TTL (s). Returns {added, count}.
+const SLOT_ACQUIRE_LUA = SLOT_PRUNE_LUA
+  + "local added = redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])\n"
+  + "redis.call('HSET', KEYS[2], ARGV[3], ARGV[4])\n"
+  + "redis.call('EXPIRE', KEYS[1], ARGV[5])\n"
+  + "redis.call('EXPIRE', KEYS[2], ARGV[5])\n"
+  + "return {added, redis.call('ZCARD', KEYS[1])}";
+
+// ARGV: now, member, owner ('' = whoever holds it). Returns {removed, count}.
+const SLOT_RELEASE_LUA = SLOT_PRUNE_LUA
+  + "local cur = redis.call('HGET', KEYS[2], ARGV[2])\n"
+  + "local removed = 0\n"
+  + "if ARGV[3] == '' or not cur or cur == ARGV[3] then\n"
+  + "  removed = redis.call('ZREM', KEYS[1], ARGV[2])\n"
+  + "  redis.call('HDEL', KEYS[2], ARGV[2])\n"
+  + "end\n"
+  + "return {removed, redis.call('ZCARD', KEYS[1])}";
+
+// ARGV: now, member, owner, expiry, key TTL (s). Returns 1 while the owner
+// still holds the slot (its expiry pushed out), else 0.
+const SLOT_REFRESH_LUA = SLOT_PRUNE_LUA
+  + "if redis.call('HGET', KEYS[2], ARGV[2]) ~= ARGV[3] then return 0 end\n"
+  + "redis.call('ZADD', KEYS[1], ARGV[4], ARGV[2])\n"
+  + "redis.call('EXPIRE', KEYS[1], ARGV[5])\n"
+  + "redis.call('EXPIRE', KEYS[2], ARGV[5])\n"
+  + "return 1";
+
+// ARGV: now, member ('' = none). Returns {count, held}.
+const SLOT_COUNT_LUA = SLOT_PRUNE_LUA
+  + "local held = 0\n"
+  + "if ARGV[2] ~= '' and redis.call('ZSCORE', KEYS[1], ARGV[2]) then held = 1 end\n"
+  + "return {redis.call('ZCARD', KEYS[1]), held}";
+
+/** The slot member for one publisher identity on one channel. */
+function streamSlot(arn, participantId) {
+  if (!arn || participantId == null || participantId === '') return null;
+  return `${arn}|${participantId}`;
+}
+
+function streamSlotKeys(account) {
+  return [`quota:stream-slots:${account}`, `quota:stream-slot-owners:${account}`];
+}
+
 // SHA1 hashes of the Lua scripts, precomputed at module load. Used by
 // EVALSHA to avoid sending the script body on every call. The script body
 // is unchanged across the process lifetime so the hashes are constants.
@@ -99,6 +175,63 @@ class QuotaEnforcer {
     // single-tenant / no-Redis deployments — in that case only the in-memory
     // map and env defaults apply.
     this.accountLimits = accountLimits;
+    // Stream slots this process holds: `${account}\n${member}` ->
+    // { account, member, owner }. Refreshed every STREAM_SLOT_REFRESH_MS so
+    // they outlive their TTL only while this process is alive.
+    this._heldSlots = new Map();
+    this._slotRefreshTimer = null;
+    this.streamSlotTtlMs = STREAM_SLOT_TTL_MS;
+    this.streamSlotRefreshMs = STREAM_SLOT_REFRESH_MS;
+  }
+
+  /** Stop refreshing held stream slots (shutdown; tests). */
+  stop() {
+    if (this._slotRefreshTimer) { clearInterval(this._slotRefreshTimer); this._slotRefreshTimer = null; }
+  }
+
+  _ensureSlotRefresh() {
+    if (this._slotRefreshTimer || this._heldSlots.size === 0) return;
+    this._slotRefreshTimer = setInterval(() => { this._refreshHeldSlots().catch(() => {}); }, this.streamSlotRefreshMs);
+    if (typeof this._slotRefreshTimer.unref === 'function') this._slotRefreshTimer.unref();
+  }
+
+  /**
+   * Push out the expiry of every slot this process holds. A slot whose owner
+   * changed (another session took it over) or that already expired is
+   * dropped from the local set; its owner re-charges or it stays free.
+   */
+  async _refreshHeldSlots() {
+    if (!this.redis || !this.redis.connected) return;
+    const now = Date.now();
+    const ttlSec = String(Math.ceil(this.streamSlotTtlMs / 1000) * 2);
+    for (const [k, h] of [...this._heldSlots]) {
+      try {
+        const kept = await this._evalNumber(SLOT_REFRESH_LUA, streamSlotKeys(h.account),
+          [String(now), h.member, h.owner, String(now + this.streamSlotTtlMs), ttlSec]);
+        if (kept !== 1) this._heldSlots.delete(k);
+      } catch (err) {
+        log.warn({ err: err.message, account: h.account, slot: h.member }, 'stream slot refresh failed');
+      }
+    }
+    if (this._heldSlots.size === 0) this.stop();
+  }
+
+  /** Run a Lua script and return its array reply as numbers. @private */
+  async _evalNumbers(script, keys, args) {
+    const client = this.redis.client;
+    if (typeof client.eval !== 'function') throw new Error('redis client does not support eval');
+    let reply;
+    try {
+      reply = await client.eval(script, { keys, arguments: args });
+    } catch (_) {
+      // ioredis: client.eval(script, numkeys, key1, ..., arg1, ...)
+      reply = await client.eval(script, keys.length, ...keys, ...args);
+    }
+    if (!Array.isArray(reply)) throw new Error('unexpected script reply');
+    return reply.map((v) => {
+      const n = typeof v === 'number' ? v : parseInt(v, 10);
+      return Number.isFinite(n) ? n : 0;
+    });
   }
 
   /**
@@ -225,11 +358,36 @@ class QuotaEnforcer {
   }
 
   /**
+   * Live stream slots of an account, and whether `slot` is one of them.
+   * A failure counts no slots (logged): the legacy counter still applies,
+   * and the caller's fail-open policy covers Redis being away.
+   * @private
+   */
+  async _countStreamSlots(account, slot) {
+    try {
+      const [count, held] = await this._evalNumbers(SLOT_COUNT_LUA, streamSlotKeys(account),
+        [String(Date.now()), slot || '']);
+      return { count, held: held === 1 };
+    } catch (err) {
+      log.warn({ err: err.message, account }, 'stream slot count failed — counting the legacy counter only');
+      return { count: 0, held: false };
+    }
+  }
+
+  /**
    * Check if concurrent stream limit would be exceeded
    * @param {string} account - Account identifier (default 'default')
+   * @param {object} [opts]
+   * @param {string} [opts.slot] - The publisher slot (streamSlot(arn, participantId))
+   *   this publish will charge. A slot the account already holds is a
+   *   re-publish of the same publisher and is always allowed: it adds no unit.
+   * @param {number} [opts.supersedes] - Live sessions this publish will close
+   *   (a reconnecting publisher's previous session). They are not counted
+   *   against the limit. Pass only sessions charged through the legacy
+   *   counter; slot-charged ones are covered by `slot`.
    * @returns {Promise<{allowed: boolean, current: number, limit: number}>}
    */
-  async checkConcurrentStreams(account = 'default') {
+  async checkConcurrentStreams(account = 'default', { slot = null, supersedes = 0 } = {}) {
     try {
       const limit = await this.resolveQuota(account, 'MAX_CONCURRENT_STREAMS');
       if (limit === 0) return { allowed: true, current: 0, limit: 0 }; // unlimited
@@ -241,10 +399,16 @@ class QuotaEnforcer {
 
       const key = `quota:streams:${account}`;
       const current = await this.redis.client.get(key);
-      const count = parseInt(current, 10) || 0;
+      const slots = await this._countStreamSlots(account, slot);
+      const count = (parseInt(current, 10) || 0) + slots.count;
 
-      if (count >= limit) {
-        log.info({ account, current: count, limit }, 'concurrent stream limit exceeded');
+      if (slots.held) {
+        log.info({ account, slot, current: count, limit }, 'stream quota: re-publish of a held slot');
+        return { allowed: true, current: count, limit };
+      }
+      const replaced = Math.min(Math.max(0, Math.floor(Number(supersedes) || 0)), count);
+      if (count - replaced >= limit) {
+        log.info({ account, current: count, supersedes: replaced, limit }, 'concurrent stream limit exceeded');
         return { allowed: false, current: count, limit };
       }
 
@@ -261,12 +425,34 @@ class QuotaEnforcer {
    * increment — previously, an EXPIRE failure (Redis blip, command queue
    * drain on disconnect) could leave a freshly created key TTL-less, in
    * which case any decrement leak would persist forever.
+   *
+   * With `slot`, charges that publisher slot instead (see the slot notes at
+   * the top of this file): charging a slot the account already holds adds
+   * nothing, and `owner` (the session's id) becomes its holder, so the
+   * superseded session's later release leaves it alone. Returns the
+   * account's live slot count. The slot is refreshed while this process
+   * holds it and expires STREAM_SLOT_TTL_MS after it stops.
    * @param {string} account - Account identifier
+   * @param {object} [opts]
+   * @param {string} [opts.slot] - streamSlot(arn, participantId)
+   * @param {string} [opts.owner] - the charging session's id (required with slot)
    * @returns {Promise<number>} New count
    */
-  async incrementStreams(account = 'default') {
+  async incrementStreams(account = 'default', { slot = null, owner = null } = {}) {
     try {
       if (!this.redis || !this.redis.connected) return 0;
+      if (slot) {
+        if (!owner) throw new Error('incrementStreams: a slot charge needs an owner');
+        const now = Date.now();
+        const [added, count] = await this._evalNumbers(SLOT_ACQUIRE_LUA, streamSlotKeys(account), [
+          String(now), String(now + this.streamSlotTtlMs), slot, String(owner),
+          String(Math.ceil(this.streamSlotTtlMs / 1000) * 2),
+        ]);
+        this._heldSlots.set(`${account}\n${slot}`, { account, member: slot, owner: String(owner) });
+        this._ensureSlotRefresh();
+        log.debug({ account, slot, added, count }, 'stream slot charged');
+        return count;
+      }
       const key = `quota:streams:${account}`;
       const count = await this._evalNumber(INCR_WITH_TTL_LUA, [key], [String(QUOTA_KEY_TTL_SEC)]);
       log.debug({ account, count }, 'stream counter incremented');
@@ -289,12 +475,28 @@ class QuotaEnforcer {
    * If Redis throws mid-call (disconnect), we explicitly log at WARN so
    * operators see decrement-failure leaks instead of having them swallowed
    * silently by the catch block.
+   *
+   * With `slot`, releases that publisher slot: only while `owner` still
+   * holds it (any holder when owner is omitted), and a second release is a
+   * no-op. Returns the account's live slot count.
    * @param {string} account - Account identifier
+   * @param {object} [opts]
+   * @param {string} [opts.slot] - streamSlot(arn, participantId)
+   * @param {string} [opts.owner] - the releasing session's id
    * @returns {Promise<number>} New count
    */
-  async decrementStreams(account = 'default') {
+  async decrementStreams(account = 'default', { slot = null, owner = null } = {}) {
     try {
       if (!this.redis || !this.redis.connected) return 0;
+      if (slot) {
+        const local = this._heldSlots.get(`${account}\n${slot}`);
+        if (local && (!owner || local.owner === String(owner))) this._heldSlots.delete(`${account}\n${slot}`);
+        if (this._heldSlots.size === 0) this.stop();
+        const [removed, count] = await this._evalNumbers(SLOT_RELEASE_LUA, streamSlotKeys(account),
+          [String(Date.now()), slot, owner ? String(owner) : '']);
+        log.debug({ account, slot, removed, count }, 'stream slot released');
+        return count;
+      }
       const key = `quota:streams:${account}`;
       const count = await this._evalNumber(DECR_WITH_FLOOR_LUA, [key], []);
       log.debug({ account, count }, 'stream counter decremented');
@@ -478,10 +680,11 @@ class QuotaEnforcer {
         this.resolveQuota(account, 'MAX_CONCURRENT_STREAMS'),
         this.resolveQuota(account, 'MAX_VIEWERS_PER_CHANNEL'),
       ]);
+      const slots = await this._countStreamSlots(account, null);
       return {
         account,
         streams: {
-          current: parseInt(streamCount, 10) || 0,
+          current: (parseInt(streamCount, 10) || 0) + slots.count,
           limit: streamLimit
         },
         viewers: {
@@ -497,3 +700,10 @@ class QuotaEnforcer {
 }
 
 module.exports = QuotaEnforcer;
+module.exports.streamSlot = streamSlot;
+module.exports.STREAM_SLOT_TTL_MS = STREAM_SLOT_TTL_MS;
+// The Lua bodies, for test doubles of Redis that run them as plain JS.
+module.exports._scripts = {
+  INCR_WITH_TTL_LUA, DECR_WITH_FLOOR_LUA, CHECK_INCR_WITH_TTL_LUA,
+  SLOT_ACQUIRE_LUA, SLOT_RELEASE_LUA, SLOT_REFRESH_LUA, SLOT_COUNT_LUA,
+};

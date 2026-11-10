@@ -81,7 +81,11 @@ const SEGMENT_TIME_SEC = parseInt(process.env.RECORDING_SEGMENT_SECONDS, 10) || 
 // default 0 = finalize at once (the previous behaviour). Channel recording
 // config has no field for it (channelStore drops unknown keys). Single-file
 // recordings are not held: their ffmpeg reads one producer's RTP and exits on
-// its own a few seconds after that producer closes.
+// its own ~10 s after that producer closes, and playback (composed-url.js,
+// platform-api) plays one file per recording. A reconnect splits a
+// single-file broadcast into recordings linked by broadcastId /
+// previousRecordingId; the window decides whether one started after the
+// previous one already ended (no producers in between) still continues it.
 function recordingReconnectWindowMs() {
   const n = Number(process.env.RECORDING_RECONNECT_WINDOW_SECONDS);
   return Number.isFinite(n) && n > 0 ? Math.round(n * 1000) : 0;
@@ -430,6 +434,41 @@ function countPublishingParticipants({ roomManager, meshPipeManager }, arn) {
   return n;
 }
 
+// A single-file recording's input is gone when every producer it reads has
+// left the channel (no longer in the room or the mesh-pipe index) or closed
+// its consumer (mediasoup 'producerclose'). Its ffmpeg is then blocked on a
+// read that only times out ~10 s later and ignores SIGTERM until it does, so
+// the session must not count as running: an encoder reconnect supersedes the
+// old producers and the replacement producers need a recording of their own.
+// A session that does not list its producers (built before this check, or by
+// a test) never counts as gone.
+function singleFileInputGone({ roomManager, meshPipeManager }, arn, s) {
+  if (!s || (Array.isArray(s.legSessions) && s.legSessions.length > 0)) return false;
+  const ids = Array.isArray(s.recordedProducerIds) ? s.recordedProducerIds : [];
+  if (ids.length === 0) return false;
+  const present = new Set();
+  const room = roomManager && roomManager.getRoom(arn);
+  if (room) {
+    for (const part of room.participants.values()) {
+      for (const id of part.producers.keys()) present.add(id);
+    }
+  }
+  if (meshPipeManager) {
+    if (typeof meshPipeManager.pipedProducersForArn === 'function') {
+      for (const { producerId } of meshPipeManager.pipedProducersForArn(arn)) present.add(producerId);
+    } else if (meshPipeManager.pipedProducers) {
+      for (const [id, info] of meshPipeManager.pipedProducers) {
+        if (info && info.roomId === arn) present.add(id);
+      }
+    }
+  }
+  const consumerFor = new Map((s.consumers || []).filter(Boolean).map((c) => [c.producerId, c]));
+  return ids.every((id) => {
+    const c = consumerFor.get(id);
+    return !present.has(id) || (c != null && c.closed === true);
+  });
+}
+
 function countProducersForChannel({ roomManager, meshPipeManager }, arn) {
   let n = 0;
   const room = roomManager.getRoom(arn);
@@ -578,6 +617,17 @@ class RecordingManager {
     // every interval until success — covers the DTLS-handshake race that
     // makes the inline startRecording call NO_PRODUCERS.
     this._wantedChannels = new Set();
+    // arn -> lock handle: a finalize on THIS pod holds `recording:<arn>`.
+    // A start that finds the lock taken by it may proceed under that fence
+    // (no other pod can hold the lock meanwhile): the finalize of a recording
+    // whose encoder dropped holds the lock for seconds, exactly when the
+    // reconnected encoder needs a new recording.
+    this._finalizeLocks = new Map();
+    // arn -> { recordingId, broadcastId, endedAtMs } of the last single-file
+    // recording finalized on this pod. A new single-file recording that
+    // starts within RECORDING_RECONNECT_WINDOW_SECONDS of it continues the
+    // same broadcast (broadcastId / previousRecordingId on the record).
+    this._lastSingleFileEnd = new Map();
     try { fs.mkdirSync(this.outputDir, { recursive: true }); } catch (_) {}
 
     // compose-grid (on-demand post-processing) — per-pod concurrency
@@ -708,7 +758,9 @@ class RecordingManager {
     if (Array.isArray(s.legSessions) && s.legSessions.length > 0) {
       return s.legSessions.some((leg) => leg.proc && !leg.proc.killed && leg.proc.exitCode == null);
     }
-    return !!(s && s.ffmpegProc && !s.ffmpegProc.killed);
+    // A single-file ffmpeg whose producers all went away is still alive
+    // (blocked on its RTP read) but records nothing: not running.
+    return !!(s && s.ffmpegProc && !s.ffmpegProc.killed) && !singleFileInputGone(this, arn, s);
   }
 
   /**
@@ -826,10 +878,20 @@ class RecordingManager {
     if (useLock) {
       try {
         lockHandle = await this.coordination.lock.tryAcquire(`recording:${arn}`, { ttlMs: 10000 });
-        if (!lockHandle) {
+        // Our finalize's lease must still be live: once it lapses, a null
+        // tryAcquire means someone else holds the lock.
+        const finalizing = this._finalizeLocks.get(arn);
+        const fencedByOurFinalize = !!finalizing
+          && (typeof finalizing.isLive !== 'function' || finalizing.isLive());
+        if (!lockHandle && !fencedByOurFinalize) {
           const err = new Error('recording start already in progress');
           err.code = 'CONFLICT';
           throw err;
+        }
+        if (!lockHandle) {
+          // Held by a finalize of the previous recording on this pod — the
+          // channel is fenced to this pod; start under that fence.
+          log.info({ arn }, 'recording start while the previous recording finalizes — under its lock');
         }
       } catch (err) {
         if (err.code === 'CONFLICT') throw err;
@@ -872,10 +934,23 @@ class RecordingManager {
       // out of activeRecordings synchronously; the rest of its finalize
       // (leg teardown, compose, manifest) runs on without delaying the new
       // recording.
+      //
+      // A single-file session whose producers went away (an encoder
+      // reconnect superseded them) lands here too, and the new recording
+      // continues its broadcast: both records carry its broadcastId.
       const stale = this.activeRecordings.get(arn);
-      if (stale && !stale._stopping) {
+      let continuesFrom = null;
+      if (stale && !stale._stopping && singleFileInputGone(this, arn, stale)) {
+        if (stale._inputGoneAt == null) stale._inputGoneAt = Date.now();
+        stale.broadcastId = stale.broadcastId || stale.recordingId;
+        continuesFrom = { recordingId: stale.recordingId, broadcastId: stale.broadcastId };
+        log.info({ arn, recordingId: stale.recordingId },
+          'single-file recording lost its producers to a reconnect — finalizing it and recording the new ones');
+      } else if (stale && !stale._stopping) {
         log.warn({ arn, recordingId: stale.recordingId },
           'recording start over a session with no live legs — finalizing it first');
+      }
+      if (stale && !stale._stopping) {
         this.stopRecording(arn, { lockHeld: true }).catch((err) => {
           log.error({ arn, recordingId: stale.recordingId, err: err && err.message },
             'finalizing the dead session before restart failed');
@@ -1201,8 +1276,32 @@ class RecordingManager {
           backend,
           segments: [],
           uploadInFlight: new Map(),
+          // Producers this ffmpeg reads (singleFileInputGone).
+          recordedProducerIds: [producers.video, producers.audio].filter(Boolean),
           _stopping: false
         };
+        // One broadcast split by an encoder reconnect: the recording this
+        // one continues (superseded just now, or finalized within the
+        // reconnect window).
+        let continued = continuesFrom;
+        const lastEnd = this._lastSingleFileEnd && this._lastSingleFileEnd.get(arn);
+        if (!continued && lastEnd) {
+          const windowMs = recordingReconnectWindowMs();
+          if (windowMs > 0 && startedAt.getTime() - lastEnd.endedAtMs <= windowMs) continued = lastEnd;
+        }
+        if (this._lastSingleFileEnd) this._lastSingleFileEnd.delete(arn);
+        session.broadcastId = continued ? continued.broadcastId : recordingId;
+        if (continued) session.previousRecordingId = continued.recordingId;
+        // Stamp when the recorded producers went away, so the record ends
+        // there and not ~10 s later when the blocked ffmpeg read times out.
+        for (const c of consumers) {
+          if (!c || typeof c.on !== 'function') continue;
+          c.on('producerclose', () => {
+            if (session._inputGoneAt == null && singleFileInputGone(this, arn, session)) {
+              session._inputGoneAt = Date.now();
+            }
+          });
+        }
 
         ffmpegProc.on('exit', (code, sig) => {
           // Close the stderr log file handle so the on-disk tee is flushed
@@ -1458,6 +1557,7 @@ class RecordingManager {
           err.code = 'CONFLICT';
           throw err;
         }
+        this._finalizeLocks.set(arn, lockHandle);
       } catch (err) {
         if (err.code === 'CONFLICT') throw err;
         log.warn({ arn, err: err.message }, 'lock unavailable, proceeding without fence');
@@ -1474,10 +1574,20 @@ class RecordingManager {
       // A recording held open for the reconnect window captured nothing after
       // its last producer left: it ends there, not when the window lapsed
       // (or drain stopped it).
+      // Likewise a single-file recording whose producers went away
+      // (_inputGoneAt) ends there, not when its blocked ffmpeg times out.
       const captureStoppedAtMs = Math.max(s.startedAt.getTime(),
-        s._reconnectHoldSince != null ? s._reconnectHoldSince : Date.now());
+        s._reconnectHoldSince != null ? s._reconnectHoldSince
+          : (s._inputGoneAt != null ? s._inputGoneAt : Date.now()));
       s._stopping = true;
       this.activeRecordings.delete(arn);
+      if (this._lastSingleFileEnd && (!Array.isArray(s.legSessions) || s.legSessions.length === 0)) {
+        this._lastSingleFileEnd.set(arn, {
+          recordingId: s.recordingId,
+          broadcastId: s.broadcastId || s.recordingId,
+          endedAtMs: captureStoppedAtMs,
+        });
+      }
       // Wave 8 Stream 8.7 — crash recovery: unregister the lease on clean
       // finalize so the sweeper never sees this session as orphaned. Done
       // immediately after deletion from activeRecordings (before any async work)
@@ -1623,24 +1733,29 @@ class RecordingManager {
       // (exitCode/signalCode set: already gone — including a spawn that
       // failed, which never emits 'exit' and would hold this wait 15s.)
       try { s.ffmpegProc.kill('SIGTERM'); } catch (_) {}
+      // Same budget as the leg path above, for the same reason: when the
+      // producers just closed, ffmpeg is blocked on its RTP read and acts on
+      // SIGTERM only when the read times out ~10 s after the last packet
+      // (measured: ffmpeg 8.1, SIGTERM 0.8 s after the RTP stopped, exit
+      // 8.5 s later). A 10 s SIGKILL raced that and could cut the tail.
       await new Promise(resolve => {
         let done = false;
         const finish = () => { if (!done) { done = true; resolve(); } };
         s.ffmpegProc.once('exit', finish);
         const sigkillTimer = setTimeout(() => {
           if (!done) {
-            log.warn({ arn }, 'ffmpeg SIGTERM unresponsive after 10s — escalating to SIGKILL');
+            log.warn({ arn }, 'ffmpeg SIGTERM unresponsive after 15s — escalating to SIGKILL');
             try { s.ffmpegProc.kill('SIGKILL'); } catch (_) {}
           }
-        }, 10000);
+        }, 15000);
         const hardCeiling = setTimeout(() => {
           if (!done) {
-            log.error({ arn }, 'ffmpeg failed to exit within 15s — abandoning (final segment may be truncated)');
+            log.error({ arn }, 'ffmpeg failed to exit within 20s — abandoning (final segment may be truncated)');
             s._finalizeHardCeilingHit = true;
             try { clusterMetrics.incRecordingFinalizeHardCeiling(); } catch (_) {}
           }
           finish();
-        }, 15000);
+        }, 20000);
         s.ffmpegProc.once('exit', () => {
           clearTimeout(sigkillTimer);
           clearTimeout(hardCeiling);
@@ -1712,6 +1827,14 @@ class RecordingManager {
       // — backends read them from AWS_*/GCS_*/AZURE_* env at construction time.
       _storage: buildStorageSnapshot(destination, s.config, this.outputDir)
     };
+    // Single-file: recordings of one broadcast split by an encoder reconnect
+    // share broadcastId (the first one's recordingId); each continuation
+    // names the one before it. A recording that continues nothing has its
+    // own recordingId as broadcastId.
+    if (!Array.isArray(s.legSessions) || s.legSessions.length === 0) {
+      record.broadcastId = s.broadcastId || s.recordingId;
+      if (s.previousRecordingId) record.previousRecordingId = s.previousRecordingId;
+    }
     // Retention from the profile the recording ran under (s.config is the
     // channel config at start), frozen on the record so a later profile
     // change does not move old recordings. RecordingGc applies a positive
@@ -2344,6 +2467,7 @@ class RecordingManager {
       } catch (_) {}
       throw err;
     } finally {
+      if (lockHandle && this._finalizeLocks.get(arn) === lockHandle) this._finalizeLocks.delete(arn);
       // Release lock after recording is stopped (or failed to stop)
       if (lockHandle && useLock) {
         try {
@@ -5804,6 +5928,12 @@ class RecordingManager {
             'publisher returned within the reconnect window — recording continues');
           s._reconnectHoldSince = null;
         }
+        // A single-file recording whose producers were replaced (encoder
+        // reconnect): pass 2 finalizes it and records the new producers.
+        if (s && !s._stopping && singleFileInputGone(this, arn, s)) {
+          if (s._inputGoneAt == null) s._inputGoneAt = Date.now();
+          this._wantedChannels.add(arn);
+        }
         continue;
       }
       const windowMs = s && !s._stopping && Array.isArray(s.legSessions) ? recordingReconnectWindowMs() : 0;
@@ -5847,8 +5977,11 @@ class RecordingManager {
         // person joins.
         // LOCK_UNAVAILABLE (Redis down) is retryable too: the start is
         // refused rather than run unfenced, and retried once the lock is back.
+        // CONFLICT too: someone holds `recording:<arn>` for a bounded time
+        // (a concurrent start, or a finalize on another pod). Dropping the
+        // channel on it left a reconnected broadcast unrecorded for good.
         const retryable = err && (err.code === 'NO_PRODUCERS' || err.code === 'AWAITING_PARTICIPANTS'
-          || err.code === 'LOCK_UNAVAILABLE');
+          || err.code === 'LOCK_UNAVAILABLE' || err.code === 'CONFLICT');
         if (!retryable) {
           log.warn({ arn, err: err && err.message }, 'recording tick — clearing wanted (non-retryable)');
           this._wantedChannels.delete(arn);

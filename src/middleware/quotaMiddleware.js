@@ -2,6 +2,7 @@
 // Checks concurrent stream/viewer limits before allowing connections.
 
 const log = require('../log').child({ subsystem: 'quota-middleware' });
+const { streamSlot } = require('../services/quotaEnforcer');
 
 /**
  * Resolve the quota account for a request, in priority order:
@@ -16,15 +17,78 @@ const log = require('../log').child({ subsystem: 'quota-middleware' });
  * claim or default. This middleware should never reject because of a
  * resolution failure — quota enforcement itself is the only gate.
  */
-async function resolveQuotaAccount(req, channelStore, arn) {
+async function resolveQuotaAccount(req, channelStore, arn, channel) {
   try {
-    if (channelStore && arn) {
-      const ch = await channelStore.get(arn);
-      if (ch && ch.accountId) return ch.accountId;
-    }
+    const ch = channel !== undefined ? channel : (channelStore && arn ? await channelStore.get(arn) : null);
+    if (ch && ch.accountId) return ch.accountId;
   } catch (_) { /* fall through */ }
   if (req.token && req.token.accountId) return req.token.accountId;
   return 'default';
+}
+
+// Payload of a bearer JWT, NOT verified (this runs before WHIP auth). Used
+// only to predict which publisher identity the request will take; see
+// whipPublisherId. null for anything that is not a JWT.
+function unverifiedJwtPayload(req) {
+  const m = /^Bearer\s+(\S+)$/.exec((req.headers && req.headers.authorization) || '');
+  const parts = m ? m[1].split('.') : [];
+  if (parts.length !== 3) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    return payload && typeof payload === 'object' ? payload : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * The participant id a WHIP request will publish under, predicted before
+ * authentication, by the same rules as the WHIP handler
+ * (src/api/channels/index.js):
+ *   - participant JWT (not an `arn: '*'` admin JWT): `?memberId` /
+ *     `?participantId` if given (the handler 403s it unless the token owns
+ *     it), else the token's participantId, else its mid;
+ *   - stream key / admin: the query id if given, else the fixed
+ *     STREAM_KEY_PUBLISHER_ID on a single-publisher (broadcast) channel,
+ *     else a fresh `whip-<ms>` id — which can never be a re-publish: null.
+ * The prediction is unverified, and it is only ever used to exempt a
+ * request from the stream limit when a live session under exactly that id
+ * exists on this pod — the session the handler will supersede once auth has
+ * fixed the identity. A request whose credential then fails gets its 401/403
+ * and creates nothing.
+ */
+function whipPublisherId(req, channel) {
+  const q = req.query || {};
+  const requested = q.memberId || q.participantId;
+  const jwt = unverifiedJwtPayload(req);
+  if (jwt && jwt.arn !== '*') {
+    if (typeof requested === 'string' && requested) return requested;
+    const claimed = [jwt.participantId, jwt.mid].find((id) => typeof id === 'string' && id.trim());
+    return claimed || null;
+  }
+  if (typeof requested === 'string' && requested) return requested;
+  // Lazy: the channel routes module requires this one.
+  const { isSinglePublisherChannel, STREAM_KEY_PUBLISHER_ID } = require('../api/channels');
+  return isSinglePublisherChannel(channel) ? STREAM_KEY_PUBLISHER_ID : null;
+}
+
+/**
+ * Live WHIP sessions on this pod that a publish as `participantId` on `arn`
+ * will supersede (src/api/channels/supersedePublisher.js closes every
+ * producer transport of that participant on the channel). Only transports a
+ * WHIP POST created carry `releaseStreamQuota`, i.e. were charged.
+ */
+function sessionsSupersededBy(transportManager, arn, participantId) {
+  if (!participantId || !transportManager || !transportManager.transports) return 0;
+  let n = 0;
+  for (const [, entry] of transportManager.transports) {
+    if (!entry || entry.type !== 'producer') continue;
+    if (entry.roomId !== arn || entry.participantId !== participantId) continue;
+    if (typeof entry.releaseStreamQuota !== 'function') continue;
+    if (entry.transport && entry.transport.closed) continue;
+    n += 1;
+  }
+  return n;
 }
 
 /**
@@ -40,15 +104,29 @@ function checkStreamQuota(deps) {
       if (!deps.quotaEnforcer) return next();
 
       const arn = decodeURIComponent(req.params.arn);
-      const account = await resolveQuotaAccount(req, deps.channelStore, arn);
+      let channel = null;
+      try { channel = deps.channelStore ? await deps.channelStore.get(arn) : null; } catch (_) { channel = null; }
+      const account = await resolveQuotaAccount(req, deps.channelStore, arn, channel);
 
-      const check = await deps.quotaEnforcer.checkConcurrentStreams(account);
+      // A reconnecting publisher (same channel, same identity) supersedes
+      // its previous session in the handler; that session must not count
+      // against this request, or an account at its limit cannot reconnect
+      // until the old session times out.
+      const participantId = whipPublisherId(req, channel);
+      const slot = streamSlot(arn, participantId);
+      const supersedes = sessionsSupersededBy(deps.transportManager, arn, participantId);
+
+      const check = await deps.quotaEnforcer.checkConcurrentStreams(account, { slot, supersedes });
       if (!check.allowed) {
         log.info({ arn, account, current: check.current, limit: check.limit }, 'stream quota exceeded');
         return res.status(429)
           .set('Retry-After', '60')
           .type('text/plain')
           .send(`Concurrent stream limit exceeded (${check.current}/${check.limit})`);
+      }
+      if (supersedes > 0) {
+        log.info({ arn, account, participantId, supersedes, current: check.current, limit: check.limit },
+          'stream quota: reconnect admitted — its previous session is superseded');
       }
 
       // Attach account to request for use in handler
@@ -117,4 +195,6 @@ module.exports = {
   checkStreamQuota,
   checkViewerQuota,
   resolveQuotaAccount,
+  whipPublisherId,
+  sessionsSupersededBy,
 };
