@@ -69,6 +69,39 @@ function buildStorageSnapshot(destination, cfg, localOutputDir) {
 
 const SEGMENT_TIME_SEC = parseInt(process.env.RECORDING_SEGMENT_SECONDS, 10) || 30;
 
+// Owner tag on upload-retry entries enqueued by _uploadSegment; routes them
+// back to this manager (RecordingUploadRetry.registerOwner).
+const UPLOAD_RETRY_OWNER = 'recording-manager';
+
+// A record whose media did not all reach storage carries
+//   uploadStatus: 'pending' (some keys still queued for retry)
+//               | 'failed'  (nothing queued, at least one key never stored)
+//               | 'ok'      (was pending, every queued key since stored)
+//   pendingUploads / failedUploads: storage keys in each state.
+// Records that uploaded cleanly at finalize carry none of these fields.
+// Recompute uploadStatus after pendingUploads/failedUploads changed.
+function _settleUploadStatus(rec) {
+  if (rec.uploadStatus !== 'pending' && rec.uploadStatus !== 'failed') return;
+  if ((rec.pendingUploads || []).length > 0) return;
+  const next = (rec.failedUploads || []).length > 0 ? 'failed' : 'ok';
+  if (next !== rec.uploadStatus) {
+    rec.uploadStatus = next;
+    rec.uploadUpdatedAt = new Date().toISOString();
+  }
+}
+
+// A record persisted while uploads were pending holds its recording.completed
+// webhook (completedWebhookProfile). Release it once nothing is pending and
+// at least one segment is in storage; returns the profile to emit with, or
+// null. Removes the marker so the webhook is sent once.
+function _takeDeferredWebhookProfile(rec) {
+  if (rec.uploadStatus === 'pending' || !rec.completedWebhookProfile) return null;
+  if (!Array.isArray(rec.segments) || rec.segments.length === 0) return null;
+  const profile = rec.completedWebhookProfile;
+  delete rec.completedWebhookProfile;
+  return profile;
+}
+
 // How long a leg may sit admitted-but-silent before we call the publisher
 // dead. Was a local const inside _wireProducerLifecycle (the DYNAMIC,
 // mid-call cohort only); hoisted 2026-09-08 so the STATIC startup cohort
@@ -367,6 +400,16 @@ class RecordingManager {
     // a Redis-backed retry queue (Block 22) instead of dropping them. The
     // periodic drain in the retry service will re-attempt with backoff.
     this.uploadRetry = uploadRetry || null;
+    // Segments this manager enqueues are uploaded, and their persisted
+    // record patched, by the manager itself — the generic drain function
+    // src/app.js passes to start() returns no URL and knows no record.
+    if (this.uploadRetry && typeof this.uploadRetry.registerOwner === 'function') {
+      this.uploadRetry.registerOwner(UPLOAD_RETRY_OWNER, {
+        upload: (entry) => this._uploadRetriedSegment(entry),
+        onUploaded: (entry, result) => this._onRetriedSegmentUploaded(entry, result),
+        onExhausted: (entry) => this._onRetriedSegmentExhausted(entry),
+      });
+    }
     // hub#1275 — when present, recordings whose integrity probe grades
     // `degraded` are enqueued for mux-repair. The drain runs in the
     // background and may flip the persisted record's integrity back to
@@ -386,9 +429,14 @@ class RecordingManager {
     // adopts orphaned leases and writes a failed:incomplete record so there is
     // always an operator-actionable signal within 60s of pod death.
     this.sessionRegistry = sessionRegistry || null;
-    // Start shared heartbeat ticker once the manager is constructed.
+    // Start shared heartbeat ticker once the manager is constructed. Leases
+    // are keyed by recordingId (see register() in both start paths), NOT by
+    // the channel ARN that keys activeRecordings — refreshing ARN keys left
+    // every real lease to expire one TTL into the recording.
     if (this.sessionRegistry) {
-      this.sessionRegistry.startHeartbeat(() => [...this.activeRecordings.keys()]);
+      this.sessionRegistry.startHeartbeat(() => [...this.activeRecordings.values()]
+        .map((s) => s && s.recordingId)
+        .filter(Boolean));
     }
     this.outputDir = outputDir; // local scratch dir; ffmpeg always writes here first
     this.activeRecordings = new Map();
@@ -1117,6 +1165,12 @@ class RecordingManager {
     await this._uploadSegment(arn, session, prev);
   }
 
+  _segmentKey(arn, session, filename) {
+    const cfg = session.config || {};
+    const prefix = (cfg.s3 && cfg.s3.prefix) ? cfg.s3.prefix.replace(/^\/|\/$/g, '') : arnSafe(arn);
+    return `${prefix}/${session.recordingId}/${filename}`;
+  }
+
   async _uploadSegment(arn, session, filename) {
     if (session.uploadInFlight.has(filename)) return session.uploadInFlight.get(filename);
     if (session.segments.find(s => s.file === filename)) return; // already done
@@ -1124,14 +1178,14 @@ class RecordingManager {
     if (!fs.existsSync(local)) return;
 
     const cfg = session.config || {};
-    const prefix = (cfg.s3 && cfg.s3.prefix) ? cfg.s3.prefix.replace(/^\/|\/$/g, '') : arnSafe(arn);
-    const key = `${prefix}/${session.recordingId}/${filename}`;
+    const key = this._segmentKey(arn, session, filename);
 
     const p = (async () => {
       try {
         const { url, size } = await session.backend.putFile(key, local, 'video/mp4');
         const entry = { key, url, size, file: filename };
         session.segments.push(entry);
+        if (session.failedUploads) session.failedUploads.delete(filename);
         log.info({ arn, filename, url, sizeBytes: size }, 'segment uploaded');
         return entry;
       } catch (err) {
@@ -1141,20 +1195,31 @@ class RecordingManager {
         // the segment when the pod terminates. `seenFiles` semantics are
         // intentionally preserved — the periodic scanner won't re-enqueue
         // and the retry service is the sole owner of recovery from here.
-        if (this.uploadRetry) {
+        // session.failedUploads (filename -> { key, queued }) tells finalize
+        // that local media exists which storage does not have yet, so the
+        // recording is persisted as upload-pending instead of pruned.
+        if (!session.failedUploads) session.failedUploads = new Map();
+        const prior = session.failedUploads.get(filename);
+        let queued = !!(prior && prior.queued);
+        if (this.uploadRetry && !queued) {
           const cfgS3 = (cfg && cfg.s3) || {};
           try {
-            await this.uploadRetry.enqueue({
+            const ok = await this.uploadRetry.enqueue({
               arn,
               recordingId: session.recordingId,
               localPath: local,
               s3Bucket: cfgS3.bucket || null,
               s3Key: key,
+              owner: UPLOAD_RETRY_OWNER,
+              file: filename,
+              storage: buildStorageSnapshot(cfg.destination || 'local', cfg, this.outputDir),
             });
+            queued = ok !== false;
           } catch (e) {
             log.error({ arn, filename, err: e.message }, 'retry enqueue failed');
           }
         }
+        session.failedUploads.set(filename, { key, queued });
         throw err;
       } finally {
         session.uploadInFlight.delete(filename);
@@ -1791,9 +1856,16 @@ class RecordingManager {
     // publisher's transport stays dtlsState='new', no RTP flows, all
     // legs reap at the 8s first-RTP window. Skip persist + delete the
     // segDir so the recording list reflects what's actually playable.
+    //
+    // Never prune media that exists locally but did not reach storage: a
+    // failed upload leaves segments[] empty while the file is still on disk
+    // and queued for retry. Deleting the directory there destroyed the
+    // recording on any transient storage error. Such recordings are
+    // persisted below with an uploadStatus instead.
     const hasZeroTracks = !Array.isArray(record.tracks) || record.tracks.length === 0;
     const hasZeroSegments = !Array.isArray(record.segments) || record.segments.length === 0;
-    if (hasZeroTracks && hasZeroSegments) {
+    const unstoredMedia = entries.filter((f) => !s.segments.find((seg) => seg.file === f));
+    if (hasZeroTracks && hasZeroSegments && unstoredMedia.length === 0) {
       log.warn({ arn, recordingId: record.recordingId, segDir: s.segDir,
                  durationMs: record.durationMs },
                'recording finalize — zero playable tracks and segments; pruning (likely all publishers failed first-RTP gate)');
@@ -1814,6 +1886,41 @@ class RecordingManager {
       });
       return null;
     }
+
+    // Media on disk that storage does not have. Keys still on the retry
+    // queue are `pending`; the rest (no queue, or enqueue failed) are
+    // `failed` and stay local. While anything is pending, recording.completed
+    // is held back and sent by _onRetriedSegmentUploaded once the last
+    // pending key is stored, so consumers never get a manifest missing media
+    // that is about to arrive.
+    let deferCompletedWebhook = false;
+    if (unstoredMedia.length > 0) {
+      const pendingUploads = [];
+      const failedUploads = [];
+      for (const f of unstoredMedia) {
+        const fu = s.failedUploads && s.failedUploads.get(f);
+        const key = fu ? fu.key : this._segmentKey(arn, s, f);
+        (fu && fu.queued ? pendingUploads : failedUploads).push(key);
+      }
+      record.uploadStatus = pendingUploads.length > 0 ? 'pending' : 'failed';
+      record.pendingUploads = pendingUploads;
+      record.failedUploads = failedUploads;
+      deferCompletedWebhook = record.uploadStatus === 'pending';
+      if (deferCompletedWebhook) {
+        record.completedWebhookProfile = {
+          profile: sessionProfile.profile,
+          version: RECORDING_PROFILE_REGISTRY_VERSION,
+          composePerPeer: sessionProfile.composePerPeer === true,
+          transcribe: sessionProfile.transcribe === true,
+        };
+      }
+      log.warn({ arn, recordingId: record.recordingId, uploadStatus: record.uploadStatus,
+                 pendingUploads, failedUploads },
+               'recording finalize — media not in storage; keeping local files');
+    }
+    // Nothing reached storage and nothing is coming: there is no manifest a
+    // webhook consumer could play, same as the prune path above.
+    const emitCompletedWebhook = !deferCompletedWebhook && !(hasZeroTracks && hasZeroSegments);
 
     await this._persistRecord(arn, record);
 
@@ -1916,81 +2023,13 @@ class RecordingManager {
     // dispatcher and the transcription enqueuer below.
     const webhookProfile = resolveRecordingProfile(s.config);
 
-    if (this.webhookDispatcher) {
-      this.webhookDispatcher.emit(arn, 'recording.completed', {
-        recordingId: record.recordingId,
-        // The recording's REAL clock, carried on the wire.
-        //
-        // These were never sent, and platform-api had no choice but to
-        // synthesize them: `startedAt = Date.now() - durationMs`,
-        // `endedAt = Date.now()`, both evaluated at webhook-HANDLING time
-        // (platform-api routes/lvsWebhooks.ts:493). That is a different
-        // value on every delivery — and platform-api's recording fan-out
-        // table keys its sort key on `${startedAt}#${recordingId}`, so a
-        // redelivery (retry, dual subscription, replay) of one identical
-        // event landed on a DIFFERENT key and produced a SECOND list row
-        // for the same call. Observed in live data: recordingId
-        // 2026-09-07T10-30-33-757Z-4b2365cf held two fan-out rows whose
-        // only difference was 30ms of `startedAt`, byte-identical
-        // otherwise. `putRecording`'s "idempotent — re-running the same
-        // webhook payload overwrites both tables" docblock was false for
-        // exactly this reason.
-        //
-        // We have both values here — they are on `record` already
-        // (:1299-1300) — so the honest fix is to send them and let the
-        // consumer's write be deterministic in its own payload.
-        startedAt: record.startedAt,
-        endedAt: record.endedAt,
-        segments: record.segments,
-        totalSize: record.totalSize,
-        durationMs: record.durationMs,
-        destination: record.destination,
-        // W8 — thumbnail surfaced to webhook consumers (platform-api
-        // persists into video-call-recordings.thumbnailUrl).
-        thumbnailUrl: record.thumbnailUrl,
-        // NO composedUrl here — deliberately. It used to be sent as
-        // `record.composedUrl`, a property nothing in this file ever
-        // assigns, so the key was `undefined` at every emit and vanished
-        // in JSON.stringify: platform-api (routes/lvsWebhooks.ts) has been
-        // reading a field that could never arrive.
-        //
-        // It cannot be populated from here either. Compose is a
-        // fire-and-forget background job kicked off AFTER this webhook
-        // (:1656), and it writes `composedSegment` — not `composedUrl` —
-        // via updateComposedSegment(). By the time a composed render
-        // exists, this webhook has long since fired and never fires again.
-        //
-        // The composed URL is published two other ways, and those are the
-        // supported ones:
-        //   * signal `recording.compose.completed` on streamEventsHub
-        //     (:4093), carrying composedSegment.url — declared upstream as
-        //     sfu.recording.compose.completed;
-        //   * pull: GET /api/channels/:arn/recordings/:id/composed-url-current
-        //     (api/recordings/composed-url.js), which re-derives it live.
-        //
-        // Do NOT "fix" this by emitting a compose webhook: platform-api
-        // routes webhooks by substring, and a type containing both
-        // "recording" and "completed" would be mistaken for a finished
-        // recording.
-        tracks: record.tracks,
-        // Wave 3 / ADR-002 — canonical recording-shape identifier.
-        // Platform-api lvsWebhooks reads this to decide whether to
-        // enqueue a transcription job (etc.) without re-reading
-        // channel config. profileVersion is the registry version at
-        // recording-start so in-flight rows finalize under the
-        // semantics they began with even after the registry advances.
-        recordingProfile: webhookProfile.profile,
-        profileVersion: RECORDING_PROFILE_REGISTRY_VERSION,
-        // Denormalized legacy fields — kept alongside recordingProfile
-        // for one release window so older lvsWebhooks consumers (that
-        // read `transcribe` directly) keep working during the cutover.
-        // Remove after platform-api fully migrates.
+    if (this.webhookDispatcher && emitCompletedWebhook) {
+      this._emitRecordingCompleted(arn, record, {
+        profile: webhookProfile.profile,
+        version: RECORDING_PROFILE_REGISTRY_VERSION,
         composePerPeer: webhookProfile.composePerPeer === true,
         transcribe: webhookProfile.transcribe === true,
-      }).then(
-        () => { try { metrics.recordWebhookDelivery('recording.completed', 'ok'); } catch (_) {} },
-        () => { try { metrics.recordWebhookDelivery('recording.completed', 'fail'); } catch (_) {} },
-      );
+      });
     }
 
     // Pick 3 / Wave 8 — transcription enqueue. Fire-and-forget: a failure
@@ -2620,6 +2659,11 @@ class RecordingManager {
     };
     this._bindSessionRouter(arn, session);
     this.activeRecordings.set(arn, session);
+    // Crash recovery: same lease as the single-file path, registered once the
+    // session is committed to activeRecordings and released by stopRecording.
+    if (this.sessionRegistry && process.env.RECORDING_CRASH_RECOVERY_ENABLED === 'true') {
+      this.sessionRegistry.register(recordingId, { arn, recordingId, startedAt }).catch(() => {});
+    }
 
     // Wire each leg's exit handler so a leg dying mid-recording doesn't
     // silently leave a stale leg in the session (which would otherwise
@@ -4736,6 +4780,235 @@ class RecordingManager {
       log.info({ root, scanned, swept }, 'compose-tmp sweep');
     }
     return { swept, scanned };
+  }
+
+  // The live session a retry entry belongs to, if that recording is still
+  // capturing (not yet finalizing).
+  _liveSessionForRetry(entry) {
+    const live = this.activeRecordings.get(entry.arn);
+    return (live && live.recordingId === entry.recordingId && !live._stopping) ? live : null;
+  }
+
+  /**
+   * Upload-retry `upload` for entries enqueued by _uploadSegment. Targets the
+   * storage the recording was written for (entry.storage); the channel's
+   * current config is used instead only when it still names that same
+   * destination, because it carries any per-channel credentials the
+   * credential-free snapshot omits.
+   */
+  async _uploadRetriedSegment(entry) {
+    if (!entry || !entry.localPath || !entry.s3Key || !entry.storage) {
+      throw new Error('malformed retry entry');
+    }
+    if (!fs.existsSync(entry.localPath)) throw new Error('local file missing');
+    const snapshot = entry.storage;
+    let cfg = null;
+    try {
+      const ch = this.channelStore && await this.channelStore.get(entry.arn);
+      cfg = (ch && ch.recordingConfiguration) || null;
+    } catch (_) { /* fall back to the snapshot */ }
+    if (!cfg || (cfg.destination || 'local') !== snapshot.destination) {
+      cfg = { destination: snapshot.destination, s3: snapshot.s3 };
+    }
+    return this._backendFor(cfg).putFile(entry.s3Key, entry.localPath, 'video/mp4');
+  }
+
+  /**
+   * Upload-retry `onUploaded`: the segment is in storage now. A recording
+   * still capturing gets it in session.segments (finalize builds the record
+   * from those); otherwise the persisted record's segments[] is patched, the
+   * key leaves pendingUploads, and a held-back recording.completed is sent
+   * once nothing is pending. Throws when no record exists yet (the recording
+   * is mid-finalize) so the queue retries the entry later.
+   */
+  async _onRetriedSegmentUploaded(entry, result) {
+    if (!result || !result.url) throw new Error('retry upload returned no url');
+    let size = Number.isFinite(result.size) ? result.size : null;
+    if (size == null) { try { size = fs.statSync(entry.localPath).size; } catch (_) { size = 0; } }
+    const seg = { key: entry.s3Key, url: result.url, size };
+    const file = entry.file || path.basename(entry.localPath);
+
+    const live = this._liveSessionForRetry(entry);
+    if (live) {
+      if (!live.segments.find((x) => x.file === file)) {
+        live.segments.push({ ...seg, file });
+        live.segments.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+      }
+      if (live.failedUploads) live.failedUploads.delete(file);
+      return;
+    }
+
+    let webhookProfile = null;
+    const rec = await this._patchPersistedRecord(entry.arn, entry.recordingId, (r) => {
+      if (!Array.isArray(r.segments)) r.segments = [];
+      if (!r.segments.some((x) => x.key === seg.key)) {
+        r.segments.push(seg);
+        r.segments.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      }
+      if (Array.isArray(r.pendingUploads)) r.pendingUploads = r.pendingUploads.filter((k) => k !== seg.key);
+      if (Array.isArray(r.failedUploads)) r.failedUploads = r.failedUploads.filter((k) => k !== seg.key);
+      r.totalSize = r.segments.reduce((acc, x) => acc + (x.size || 0), 0);
+      r.sizeBytes = r.totalSize;
+      r.s3Url = r.segments[0] ? r.segments[0].url : null;
+      _settleUploadStatus(r);
+      webhookProfile = _takeDeferredWebhookProfile(r);
+    });
+    if (!rec) throw new Error('recording record not found');
+    log.info({ arn: entry.arn, recordingId: entry.recordingId, key: seg.key, uploadStatus: rec.uploadStatus },
+      'retried segment stored; recording record patched');
+    if (webhookProfile) this._emitRecordingCompleted(entry.arn, rec, webhookProfile);
+  }
+
+  /**
+   * Upload-retry `onExhausted`: storage never accepted the segment. The local
+   * file is kept; the key moves from pendingUploads to failedUploads. If
+   * other segments did reach storage, the held-back recording.completed is
+   * sent with what is there.
+   */
+  async _onRetriedSegmentExhausted(entry) {
+    const file = entry.file || path.basename(entry.localPath || '');
+    const live = this._liveSessionForRetry(entry);
+    if (live) {
+      // Not queued any more: finalize's upload pass may enqueue it again.
+      const fu = live.failedUploads && live.failedUploads.get(file);
+      if (fu) fu.queued = false;
+      return;
+    }
+    let webhookProfile = null;
+    const rec = await this._patchPersistedRecord(entry.arn, entry.recordingId, (r) => {
+      if (!Array.isArray(r.pendingUploads) || !r.pendingUploads.includes(entry.s3Key)) return;
+      r.pendingUploads = r.pendingUploads.filter((k) => k !== entry.s3Key);
+      r.failedUploads = [...(r.failedUploads || []).filter((k) => k !== entry.s3Key), entry.s3Key];
+      _settleUploadStatus(r);
+      webhookProfile = _takeDeferredWebhookProfile(r);
+    });
+    if (!rec) {
+      log.warn({ arn: entry.arn, recordingId: entry.recordingId, key: entry.s3Key },
+        'upload retry exhausted for a recording with no persisted record');
+      return;
+    }
+    log.error({ arn: entry.arn, recordingId: entry.recordingId, key: entry.s3Key,
+                localPath: entry.localPath, uploadStatus: rec.uploadStatus },
+      'segment never reached storage; local file kept');
+    if (webhookProfile) this._emitRecordingCompleted(entry.arn, rec, webhookProfile);
+  }
+
+  /**
+   * Read-modify-write one persisted recording record: the Redis list entry
+   * (and the record.json beside the media) when Redis holds it, else the
+   * on-disk record.json alone — the same two stores _persistRecord writes
+   * and listRecordings reads. `mutate(rec)` edits in place. Returns the
+   * updated record, or null when neither store has it. Redis errors
+   * propagate so the caller can retry rather than leave the stores split.
+   */
+  async _patchPersistedRecord(arn, recordingId, mutate) {
+    const redis = this.channelStore && this.channelStore.redis;
+    if (redis && redis.connected) {
+      const listKey = `recordings:${arn}`;
+      const items = await redis.client.lRange(listKey, 0, -1);
+      for (let i = 0; i < items.length; i++) {
+        let rec;
+        try { rec = JSON.parse(items[i]); } catch { continue; }
+        if (!rec || rec.recordingId !== recordingId) continue;
+        mutate(rec);
+        await redis.client.lSet(listKey, i, JSON.stringify(rec));
+        if (rec.path) {
+          try { fs.writeFileSync(path.join(rec.path, 'record.json'), JSON.stringify(rec)); } catch (_) {}
+        }
+        return rec;
+      }
+    }
+    const jsonPath = path.join(this.recordingDir(arn, recordingId), 'record.json');
+    let rec;
+    try { rec = JSON.parse(fs.readFileSync(jsonPath, 'utf8')); } catch (_) { return null; }
+    if (!rec || rec.recordingId !== recordingId) return null;
+    mutate(rec);
+    fs.writeFileSync(jsonPath, JSON.stringify(rec));
+    return rec;
+  }
+
+  /**
+   * Send the recording.completed webhook for a persisted record. `profile`
+   * is { profile, version, composePerPeer, transcribe } as resolved when the
+   * recording ran — finalize passes the live resolution, the deferred
+   * upload-pending path passes the copy stashed on the record.
+   */
+  _emitRecordingCompleted(arn, record, profile) {
+    if (!this.webhookDispatcher) return;
+    this.webhookDispatcher.emit(arn, 'recording.completed', {
+      recordingId: record.recordingId,
+      // The recording's REAL clock, carried on the wire.
+      //
+      // These were never sent, and platform-api had no choice but to
+      // synthesize them: `startedAt = Date.now() - durationMs`,
+      // `endedAt = Date.now()`, both evaluated at webhook-HANDLING time
+      // (platform-api routes/lvsWebhooks.ts:493). That is a different
+      // value on every delivery — and platform-api's recording fan-out
+      // table keys its sort key on `${startedAt}#${recordingId}`, so a
+      // redelivery (retry, dual subscription, replay) of one identical
+      // event landed on a DIFFERENT key and produced a SECOND list row
+      // for the same call. Observed in live data: recordingId
+      // 2026-09-07T10-30-33-757Z-4b2365cf held two fan-out rows whose
+      // only difference was 30ms of `startedAt`, byte-identical
+      // otherwise. `putRecording`'s "idempotent — re-running the same
+      // webhook payload overwrites both tables" docblock was false for
+      // exactly this reason.
+      //
+      // We have both values here — they are on `record` already
+      // (:1299-1300) — so the honest fix is to send them and let the
+      // consumer's write be deterministic in its own payload.
+      startedAt: record.startedAt,
+      endedAt: record.endedAt,
+      segments: record.segments,
+      totalSize: record.totalSize,
+      durationMs: record.durationMs,
+      destination: record.destination,
+      // W8 — thumbnail surfaced to webhook consumers (platform-api
+      // persists into video-call-recordings.thumbnailUrl).
+      thumbnailUrl: record.thumbnailUrl,
+      // NO composedUrl here — deliberately. It used to be sent as
+      // `record.composedUrl`, a property nothing in this file ever
+      // assigns, so the key was `undefined` at every emit and vanished
+      // in JSON.stringify: platform-api (routes/lvsWebhooks.ts) has been
+      // reading a field that could never arrive.
+      //
+      // It cannot be populated from here either. Compose is a
+      // fire-and-forget background job kicked off AFTER this webhook
+      // (:1656), and it writes `composedSegment` — not `composedUrl` —
+      // via updateComposedSegment(). By the time a composed render
+      // exists, this webhook has long since fired and never fires again.
+      //
+      // The composed URL is published two other ways, and those are the
+      // supported ones:
+      //   * signal `recording.compose.completed` on streamEventsHub
+      //     (:4093), carrying composedSegment.url — declared upstream as
+      //     sfu.recording.compose.completed;
+      //   * pull: GET /api/channels/:arn/recordings/:id/composed-url-current
+      //     (api/recordings/composed-url.js), which re-derives it live.
+      //
+      // Do NOT "fix" this by emitting a compose webhook: platform-api
+      // routes webhooks by substring, and a type containing both
+      // "recording" and "completed" would be mistaken for a finished
+      // recording.
+      tracks: record.tracks,
+      // Wave 3 / ADR-002 — canonical recording-shape identifier.
+      // Platform-api lvsWebhooks reads this to decide whether to
+      // enqueue a transcription job (etc.) without re-reading
+      // channel config. profileVersion is the registry version at
+      // recording-start so in-flight rows finalize under the
+      // semantics they began with even after the registry advances.
+      recordingProfile: profile.profile,
+      profileVersion: profile.version,
+      // Denormalized legacy fields — kept alongside recordingProfile
+      // for one release window so older lvsWebhooks consumers (that
+      // read `transcribe` directly) keep working during the cutover.
+      // Remove after platform-api fully migrates.
+      composePerPeer: profile.composePerPeer === true,
+      transcribe: profile.transcribe === true,
+    }).then(
+      () => { try { metrics.recordWebhookDelivery('recording.completed', 'ok'); } catch (_) {} },
+      () => { try { metrics.recordWebhookDelivery('recording.completed', 'fail'); } catch (_) {} },
+    );
   }
 
   async _persistRecord(arn, record) {

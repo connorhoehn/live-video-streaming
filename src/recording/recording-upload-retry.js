@@ -53,6 +53,21 @@ class RecordingUploadRetry {
     this._timer = null;
     this._uploadFn = null;
     this._draining = false;
+    // owner name -> { upload?, onUploaded?, onExhausted? }. See registerOwner.
+    this._owners = new Map();
+  }
+
+  /**
+   * Let the component that enqueued an entry own its outcome. Entries whose
+   * `owner` matches are uploaded with `upload(entry)` (falling back to the
+   * generic uploadFn passed to start()), then `onUploaded(entry, result)`
+   * runs. If `onUploaded` throws, the entry is retried like a failed upload,
+   * so the follow-up work (e.g. patching a persisted record) is not lost.
+   * `onExhausted(entry, err)` runs once when the entry is dropped.
+   */
+  registerOwner(name, { upload, onUploaded, onExhausted } = {}) {
+    if (!name) throw new Error('registerOwner requires a name');
+    this._owners.set(name, { upload, onUploaded, onExhausted });
   }
 
   _client() {
@@ -66,9 +81,12 @@ class RecordingUploadRetry {
    * failure — the periodic drain takes over after that.
    *
    * Shape: { arn, recordingId, localPath, s3Bucket, s3Key, attempts,
-   *          nextAttemptAt, nodeId, enqueuedAt }
+   *          nextAttemptAt, nodeId, enqueuedAt, owner?, file?, storage? }
+   *
+   * `owner` routes the entry to a registerOwner() handler; `file` and
+   * `storage` (a credential-free backend snapshot) are opaque to the queue.
    */
-  async enqueue({ arn, recordingId, localPath, s3Bucket, s3Key }) {
+  async enqueue({ arn, recordingId, localPath, s3Bucket, s3Key, owner, file, storage }) {
     const client = this._client();
     if (!client) {
       log.warn({ arn, s3Key }, 'enqueue skipped — redis unavailable');
@@ -76,6 +94,9 @@ class RecordingUploadRetry {
     }
     const entry = {
       arn, recordingId, localPath, s3Bucket, s3Key,
+      ...(owner ? { owner } : {}),
+      ...(file ? { file } : {}),
+      ...(storage ? { storage } : {}),
       attempts: 0,
       nextAttemptAt: Date.now() + BACKOFF_MS[0],
       nodeId: this.nodeId,
@@ -148,8 +169,13 @@ class RecordingUploadRetry {
           try { await client.rPush(this._queueKey, raw); } catch (_) {}
           continue;
         }
+        const owner = entry.owner ? this._owners.get(entry.owner) : null;
         try {
-          await this._uploadFn(entry);
+          const upload = (owner && typeof owner.upload === 'function') ? owner.upload : this._uploadFn;
+          const result = await upload(entry);
+          if (owner && typeof owner.onUploaded === 'function') {
+            await owner.onUploaded(entry, result);
+          }
           clusterMetrics.incRecordingUploadRetry('success');
           log.info({
             arn: entry.arn, recordingId: entry.recordingId, s3Key: entry.s3Key,
@@ -163,6 +189,13 @@ class RecordingUploadRetry {
               arn: entry.arn, recordingId: entry.recordingId, s3Key: entry.s3Key,
               attempts: nextAttempts, err: err.message,
             }, 'retry exhausted — dropping');
+            if (owner && typeof owner.onExhausted === 'function') {
+              try { await owner.onExhausted(entry, err); }
+              catch (e) {
+                log.error({ arn: entry.arn, recordingId: entry.recordingId, s3Key: entry.s3Key, err: e.message },
+                  'onExhausted handler failed');
+              }
+            }
             continue;
           }
           const backoff = BACKOFF_MS[Math.min(nextAttempts, BACKOFF_MS.length - 1)];

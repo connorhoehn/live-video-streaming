@@ -8,6 +8,8 @@
  *      clean finalize.
  *   3. The sweeper (RecordingSweeper) picks up an orphaned session left by
  *      a "dead pod" and writes a failed:incomplete record to Redis.
+ *   4. A real RecordingManager keeps the lease of an active recording alive
+ *      past its TTL on both the single-file and per-peer start paths.
  *
  * All mediasoup / ffmpeg / fs seams are mocked — no external processes spawned.
  * Redis is replaced by an in-memory FakeRedis shim consistent with other tests.
@@ -16,8 +18,36 @@
 'use strict';
 
 const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { EventEmitter } = require('events');
+
+// The single-file recording path spawns ffmpeg through the `spawn` binding
+// RecordingManager destructures at load time, so the fake must be installed
+// BEFORE the manager is required. Fake ffmpeg exits as soon as it is
+// signalled; nothing is written to disk.
+const childProcess = require('child_process');
+const realSpawn = childProcess.spawn;
+childProcess.spawn = function fakeSpawn(command, args, options) {
+  if (command !== 'ffmpeg') return realSpawn(command, args, options);
+  const proc = new EventEmitter();
+  proc.pid = 4242;
+  proc.killed = false;
+  proc.exitCode = null;
+  proc.signalCode = null;
+  proc.stderr = new EventEmitter();
+  proc.kill = function kill(signal) {
+    if (this.killed) return;
+    this.killed = true;
+    setImmediate(() => { this.exitCode = 0; this.emit('exit', 0, signal); });
+  };
+  return proc;
+};
+
 const RecordingSessionRegistry = require('../src/recording/RecordingSessionRegistry');
 const RecordingSweeper = require('../src/workers/recording-sweeper');
+const RecordingManager = require('../src/recording/RecordingManager');
 
 // ── FakeRedis ────────────────────────────────────────────────────────────
 
@@ -90,6 +120,112 @@ async function runTest(name, fn, env = {}) {
 
 const ENV_ON = { RECORDING_CRASH_RECOVERY_ENABLED: 'true' };
 const ENV_OFF = {};
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Lease bookkeeping fixture: a real RecordingManager wired to a real
+// RecordingSessionRegistry over FakeRedis, with a lease TTL far shorter than
+// the time the test lets the recording run. If the heartbeat refreshes the
+// wrong keys the lease is gone by the time the test looks for it.
+const LEASE_TTL_MS = 300;
+const HEARTBEAT_MS = 50;
+
+function leaseFixture({ recordingProfile }) {
+  const redis = new FakeRedis();
+  const registry = new RecordingSessionRegistry({
+    redis, nodeId: 'pod-LIVE', ttlMs: LEASE_TTL_MS, heartbeatMs: HEARTBEAT_MS,
+  });
+  const outputDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvs-lease-'));
+  const arn = `arn:local:ivs:channel/lease-${recordingProfile}`;
+  const participants = new Map([
+    ['p-alice', { producers: new Map([
+      ['v-alice', { id: 'v-alice', kind: 'video' }],
+      ['a-alice', { id: 'a-alice', kind: 'audio' }]]) }],
+  ]);
+  const roomManager = new EventEmitter();
+  roomManager.getRoom = (a) => (a === arn ? { participants } : null);
+  const consumer = (producerId) => ({
+    id: `consumer-${producerId}`,
+    rtpParameters: { codecs: [producerId.startsWith('v')
+      ? { mimeType: 'video/VP8', clockRate: 90000, payloadType: 96 }
+      : { mimeType: 'audio/opus', clockRate: 48000, channels: 2, payloadType: 111 }] },
+    async resume() {},
+    requestKeyFrame() {},
+    close() {},
+  });
+  const mgr = new RecordingManager({
+    router: {
+      rtpCapabilities: { codecs: [] },
+      async createPlainTransport() {
+        return {
+          id: `pt-${Math.random().toString(36).slice(2, 10)}`,
+          async connect() {},
+          async consume({ producerId }) { return consumer(producerId); },
+          close() {},
+        };
+      },
+    },
+    transportManager: {
+      transports: new Map(),
+      getProducer(id) { return { id, closed: false }; },
+      getTransportForProducer() { return null; },
+    },
+    channelStore: {
+      redis: { connected: false },
+      async get() {
+        return { recordingConfiguration: { enabled: true, destination: 'local', recordingProfile } };
+      },
+    },
+    roomManager,
+    meshPipeManager: { pipedProducers: new Map() },
+    webhookDispatcher: { async emit() {} },
+    sessionRegistry: registry,
+    outputDir,
+  });
+  // Per-peer legs: replace the ffmpeg/DirectTransport spawn with a leg whose
+  // process exits when signalled. Lease bookkeeping is what is under test.
+  mgr._spawnLegFfmpeg = async ({ leg, segDir }) => {
+    const proc = new EventEmitter();
+    proc.killed = false;
+    proc.exitCode = null;
+    proc.signalCode = null;
+    proc.kill = function kill(signal) {
+      if (this.killed) return;
+      this.killed = true;
+      setImmediate(() => { this.exitCode = 0; this.emit('exit', 0, signal); });
+    };
+    return {
+      leg, proc, bridges: [], consumers: [], transports: [], sendSocket: null,
+      outFile: path.join(segDir, `${leg.legId}.mp4`),
+    };
+  };
+  const cleanup = () => {
+    registry.stopHeartbeat();
+    try { fs.rmSync(outputDir, { recursive: true, force: true }); } catch (_) {}
+  };
+  return { mgr, arn, redis, cleanup };
+}
+
+async function assertLeaseOutlivesTtl(recordingProfile, expectPerPeer) {
+  const { mgr, arn, redis, cleanup } = leaseFixture({ recordingProfile });
+  try {
+    const session = await mgr.startRecording(arn);
+    assert.ok(session && session.recordingId, 'recording should start');
+    assert.strictEqual(Array.isArray(session.legSessions), expectPerPeer,
+      `expected the ${expectPerPeer ? 'per-peer' : 'single-file'} path`);
+    const key = `recording:active:${session.recordingId}`;
+    assert.ok(await redis.client.get(key), 'lease must be registered under the recording id');
+
+    // Run for several lease lifetimes. Only a heartbeat that refreshes the
+    // recording-id key keeps it alive.
+    await sleep(LEASE_TTL_MS * 3);
+    assert.ok(await redis.client.get(key),
+      'lease must still exist after 3x its TTL while the recording is active');
+
+    await mgr.stopRecording(arn);
+    assert.strictEqual(await redis.client.get(key), null, 'lease must be released on stop');
+  } finally { cleanup(); }
+}
 
 // ── contract 1: registry.register called on start ─────────────────────────
 
@@ -308,6 +444,25 @@ const tests = [
     const rec = JSON.parse(recsDead[0]);
     assert.equal(rec.lastKnownPodId, 'pod-DEAD');
   }, ENV_ON],
+
+  // ── contract 4: the heartbeat keeps a live recording's lease alive ─────
+
+  ['single-file recording: lease is refreshed by recording id and outlives its TTL', async () => {
+    await assertLeaseOutlivesTtl('broadcast', false);
+  }, ENV_ON],
+
+  ['per-peer recording: lease is registered, refreshed and released', async () => {
+    await assertLeaseOutlivesTtl('dm', true);
+  }, ENV_ON],
+
+  ['per-peer recording: no lease when the feature flag is OFF', async () => {
+    const { mgr, arn, redis, cleanup } = leaseFixture({ recordingProfile: 'dm' });
+    try {
+      const session = await mgr.startRecording(arn);
+      assert.strictEqual(await redis.client.get(`recording:active:${session.recordingId}`), null);
+      await mgr.stopRecording(arn);
+    } finally { cleanup(); }
+  }, ENV_OFF],
 ];
 
 async function main() {
