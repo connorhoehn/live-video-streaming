@@ -5,7 +5,7 @@ import { LvsParticipant, normalizeParticipantId, isScreenSuffix } from './partic
 import { LvsTrack } from './track.js';
 import { WhipPublisher } from './whip.js';
 import { WhepSubscriber } from './whep.js';
-import { StageDiscovery } from './discovery.js';
+import { StageDiscovery, stageTerminationError } from './discovery.js';
 import { ConnectionQualityMonitor } from './quality-monitor.js';
 
 /**
@@ -676,6 +676,23 @@ export class LvsClient extends TypedEmitter {
     // on its own (no 'reconnecting', no error); this is the app's notice —
     // the WHIP/WHEP transports on that pod end when it finishes draining.
     d.on('going-away', (info) => this.emit('serverGoingAway', info));
+    d.on('terminated', (info) => this._onStageTerminated(info));
+  }
+
+  /**
+   * LVS ended the stage socket for good (4401 after any token refresh, 4403,
+   * 4410); discovery will not reconnect. Always reported as `stageClosed`.
+   * During connect() the rejected connect() carries the error; once
+   * connected the session fails with it (LVS_KICKED / LVS_STAGE_FORBIDDEN /
+   * LVS_AUTH_REJECTED).
+   */
+  _onStageTerminated(info) {
+    this.emit('stageClosed', { ...info });
+    if (this._connectionState !== 'connected' && this._connectionState !== 'reconnecting') return;
+    const err = stageTerminationError(info);
+    if (this._outageTimer) { clearTimeout(this._outageTimer); this._outageTimer = null; }
+    this._emitError(err);
+    this._setConnectionState('failed');
   }
 
   /**

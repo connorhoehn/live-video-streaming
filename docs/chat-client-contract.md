@@ -1,6 +1,6 @@
 # Chat client contract
 
-What a chat client (an SDK, or `@amazon-ivs/chat-messaging` pointed at LVS) must implement to talk to LVS chat as of commit `5daedc2` plus the moderation and pin routes mounted after it. `@connorhoehn/lvs-client`'s `LvsChatClient` implements it (section 9), and `test/chat-client-sdk.test.js` runs that client against the server code in process. The wire format follows AWS IVS Chat: PascalCase JSON frames over one WebSocket per channel. Everything here is taken from `src/chat/chatWsServer.js`, `src/chat/ChatHub.js`, `src/chat/chatLimits.js`, `src/chat/messageReview.js`, `src/chat/moderationLog.js` and the chat routes in `src/api/channels/`.
+What a chat client (an SDK, or `@amazon-ivs/chat-messaging` pointed at LVS) must implement to talk to LVS chat as the server code in this repository stands. `@connorhoehn/lvs-client`'s `LvsChatClient` implements it (section 9), and `test/chat-client-sdk.test.js` runs that client against the server code in process. The wire format follows AWS IVS Chat: PascalCase JSON frames over one WebSocket per channel. Everything here is taken from `src/chat/chatWsServer.js`, `src/chat/ChatHub.js`, `src/chat/chatLimits.js`, `src/chat/messageReview.js`, `src/chat/moderationLog.js` and the chat routes in `src/api/channels/`.
 
 ## 1. Getting a token
 
@@ -8,7 +8,7 @@ What a chat client (an SDK, or `@amazon-ivs/chat-messaging` pointed at LVS) must
 
 - Credential: `Authorization: Bearer $ADMIN_TOKEN` only. This is a server-side call; your backend mints the token and hands it to the browser. No admin token configured on the server → 500; wrong or missing credential → 401; unknown channel → 404.
 - Body: `{ userId, capabilities?, attributes?, sessionDurationInMinutes? }`
-  - `userId` (string, required) becomes the token's `sub` and the sender's `UserId`.
+  - `userId` (string, required, 1 to 128 characters counted as UTF-16 code units, i.e. JavaScript `length`) becomes the token's `sub` and the sender's `UserId`. Longer → 400 (`userId exceeds 128 characters`): it is the same limit `DISCONNECT_USER` puts on the `UserId` it targets (section 4) and the IVS `UserId` limit, so every user who can chat can also be disconnected.
   - `capabilities`: any of `SEND_MESSAGE`, `DELETE_MESSAGE`, `DISCONNECT_USER`, `VIEW_MESSAGES`. `VIEW_MESSAGES` is always added. An unknown name → 400.
   - `attributes`: an object, sent as `Sender.Attributes` on this user's messages.
   - `sessionDurationInMinutes`: positive integer, default 60, clamped to `LVS_CHAT_TOKEN_MAX_SESSION_MINUTES` (default 180). Anything else → 400.
@@ -21,17 +21,24 @@ A token cannot be refreshed in place. Mint a new one before `tokenExpirationTime
 
 ```
 WS /api/channels/<url-encoded arn>/chat/socket
-Authorization: Bearer <chat token>
+Sec-WebSocket-Protocol: lvs.chat.v1, lvs.bearer.<chat token>
 ```
 
-Send the token in the `Authorization` header. `?token=<chat token>` is accepted only when the server runs with `LVS_LEGACY_QUERY_TOKEN_ENABLED=true` (off by default); with the flag off a `?token=` is refused with 401. Browsers cannot set headers on a WebSocket, so a browser client needs the flag on or a proxy that adds the header.
+The token can reach the server three ways, checked in this order:
+
+1. `Authorization: Bearer <chat token>`, for clients that can set headers on a WebSocket (Node's `ws` package and built-in `WebSocket`, server-side proxies).
+2. **Subprotocol** (works everywhere, browsers included): offer two subprotocols, the fixed name `lvs.chat.v1` and an entry `lvs.bearer.<chat token>` — `new WebSocket(url, ['lvs.chat.v1', 'lvs.bearer.' + token])`. A JWT is made of characters a subprotocol may contain, so it needs no encoding. The server selects (echoes in the response's `Sec-WebSocket-Protocol`) only `lvs.chat.v1`, never the token entry, and does not log the header. A token entry offered without `lvs.chat.v1` is refused with 400, because a browser fails a handshake whose response selects none of the offered protocols.
+3. `?token=<chat token>`, accepted only when the server runs with `LVS_LEGACY_QUERY_TOKEN_ENABLED=true` (off by default); with the flag off a `?token=` is refused with 401. Avoid it: the token ends up in proxy and access logs.
+
+The stage socket (`WS /api/channels/:arn/ws`) has no equivalent: its token travels in the first frame (`subscribe-channel`), so it needs no subprotocol.
 
 The upgrade is refused with a bare HTTP status (no body) when:
 
 | Status | Cause |
 |---|---|
+| 400 | A `lvs.bearer.` subprotocol entry without `lvs.chat.v1` |
 | 401 | No token; a token that does not verify (bad signature, expired, not minted by LVS); `?token=` with the legacy flag off |
-| 401 | A verified token whose type LVS cannot tell: an unknown `aud`, or an `aud: chat` token with a `role` claim or no chat capability (cannot happen for tokens from the route above, which always carry `VIEW_MESSAGES`). The capability check in `chatWsServer.js` that would answer 403 is never reached: the token-type check refuses these first |
+| 401 | A verified token whose type LVS cannot tell: an unknown `aud`, or an `aud: chat` token with a `role` claim or no chat capability (cannot happen for tokens from the route above, which always carry `VIEW_MESSAGES`). A token without a chat capability is not a chat token at all, so it is refused here as unauthenticated rather than forbidden |
 | 403 | A valid LVS stage (participant) token (`aud: stage`, or a token without `aud` that carries a media `role`) |
 | 403 | The token was minted for a different channel than the ARN in the URL |
 
@@ -53,7 +60,7 @@ In this order, before any live traffic is guaranteed:
 
 Clients should de-duplicate on `Id`: a live frame and its history copy can both arrive around the moment of connecting.
 
-The server attaches its handler for client frames only after the history and the pin have been sent. A frame the client sends before that (right after `open`, while the history is still being read from Redis) is dropped without an `ERROR`; with nothing marking the end of the replay, a client cannot tell when it is safe, so a send in that window simply goes unanswered. See `chatWsServer.js:179-201`.
+A client may send as soon as the socket is open. Frames that arrive while the history and the pin are still being sent are held and handled, in arrival order, right after the pin (so the replay always comes first and a message sent in that window arrives after it). At most 32 frames are held; each one past that is answered with `ERROR 429` (`too many frames before the history replay finished`) and dropped. A socket that closes during the replay is unsubscribed at once.
 
 ## 4. Client → server actions
 
@@ -95,13 +102,13 @@ There is no acknowledgement frame for a successful action: success is the broadc
 { "Type": "USER_DISCONNECTED", "UserId": "bob", "Reason": "", "DisconnectTime": "<ISO-8601>" }
 ```
 
-Sent to everyone in the channel, the disconnected user included; then that user's sockets on every pod are closed with `4001`. The close reason is `disconnected by admin` on the pod that handled the action and the moderator's `Reason` (or `disconnected by admin` when none) on the other pods. A `Reason` longer than 123 bytes cannot be a close reason: on the other pods the close throws, the error is swallowed and the user's socket stays open, no longer subscribed to the channel but still able to send (`ChatHub.js:336` passes it to `_closeUserSockets`, whose `ws.close` at `ChatHub.js:231` throws inside a `try`).
+Sent to everyone in the channel, the disconnected user included; then that user's sockets on every pod are closed with `4001`. The close reason is `disconnected by admin` on the pod that handled the action and the moderator's `Reason` (or `disconnected by admin` when none) on the other pods. A close frame holds at most 123 bytes of reason, so a longer `Reason` is cut to fit, on a whole UTF-8 character; read the full reason from this frame, not from the close. Should the close itself fail, the socket is terminated (the client sees 1006), so a disconnected user can never keep a socket that sends.
 
 Bans send no frame to the channel: the banned user's sockets are closed with `4003` and nobody else is told.
 
 ### EVENT
 
-IVS's `SendEvent` frame shape: `{ Type: "EVENT", Id, EventName, Attributes, SendTime }`, where `Attributes` is a string-to-string map. Today the chat socket carries two event names:
+IVS's `SendEvent` frame shape: `{ Type: "EVENT", Id, EventName, Attributes, SendTime }`, where `Attributes` is a string-to-string map. Today the chat socket carries three event names:
 
 `chat:pinned` (a message was pinned, or the current pin replayed on connect):
 
@@ -116,6 +123,8 @@ IVS's `SendEvent` frame shape: `{ Type: "EVENT", Id, EventName, Attributes, Send
 | `PinTime` | when it was pinned (also the frame's `SendTime`) |
 
 `chat:unpinned`: `Attributes: { MessageId, Reason }`, `Reason` is `UNPINNED` (a moderator unpinned it) or `MESSAGE_DELETED` (the pinned message was deleted, which unpins it).
+
+`server:going-away`: the pod is draining. `Attributes: { Reason: "draining", Reconnect: "true", RetryAfterMs: "1000" }` (strings, as IVS event attributes are). The socket stays open and keeps delivering frames until the drain closes it with `1001` (section 7). Wait `RetryAfterMs` plus random jitter, then close the socket and reconnect: the load balancer has already taken the pod out of rotation, so the new socket lands on another one.
 
 There is one pin per channel; a new pin replaces the old one without a `chat:unpinned` frame. Unknown `EventName` values should be ignored. `POST /:arn/chat/events` does not reach this socket: it publishes a `chat:event` frame on the stage socket (`WS /api/channels/:arn/ws`).
 
@@ -149,11 +158,12 @@ A channel owner sets a minimum interval between two messages from the same user 
 | 4029 | Too many sockets for this user on this channel; a newer one replaced this one | No. Another tab or client of the same user is now connected |
 | 1009 | A frame exceeded the frame size limit | No automatic resend of the same frame. Fix the client; reconnecting is fine |
 | 1011 | Server error while subscribing the socket | Yes, with exponential backoff and jitter |
-| 1005 / 1006 | Closed without a status (server shutdown or pod drain closes sockets this way) or the connection dropped | Yes, with backoff. On reconnect, history is replayed again (de-duplicate on `Id`) |
+| 1001 | The pod is draining (after the `server:going-away` EVENT, section 5) | Yes, promptly: after what is left of the `RetryAfterMs` wait, or a short random delay (up to a few hundred ms) without the notice. Not the exponential backoff |
+| 1005 / 1006 | Closed without a status or the connection dropped | Yes, with backoff. On reconnect, history is replayed again (de-duplicate on `Id`) |
 
 A 401 or 403 on the upgrade means the token is wrong, expired or for another channel: mint a new token rather than retrying. Where the status is not visible (browsers, section 2), retry a failed upgrade with backoff and a freshly minted token, and give up after a bounded number of attempts.
 
-`server.going-away` (the stage socket's drain notice) is not sent on the chat socket, and the shutdown sequence (`src/server.js`) does not close chat sockets: they drop when the process exits (1006).
+On SIGTERM the pod drains (`src/server.js`, `src/cluster/lifecycle.js`) at the same points as the stage socket: every chat socket gets the `server:going-away` EVENT when the drain starts, and is closed with `1001` (`server going away`) when the drain wait ends, before the process exits.
 
 ## 8. HTTP control plane
 
@@ -192,4 +202,4 @@ Every change made through these routes and the WS moderation actions is recorded
 
 ## 9. Client SDK
 
-`@connorhoehn/lvs-client` ships `LvsChatClient` (`packages/lvs-client/src/chat.js`), and `@connorhoehn/lvs-react` the `useLVSChat` hook over it. The client implements this document: the token in the `Authorization` header where the WebSocket implementation can set one (Node) and in `?token=` in browsers; the limits of section 4 checked before sending; `ERROR` frames turned into typed rejections with `retryAfterMs`; history de-duplicated on `Id`; pins and unpins; the close codes of section 7 mapped to outcomes, with 4001 / 4003 / 4029 and refused upgrades never retried and everything else retried with exponential backoff and jitter.
+`@connorhoehn/lvs-client` ships `LvsChatClient` (`packages/lvs-client/src/chat.js`), and `@connorhoehn/lvs-react` the `useLVSChat` hook over it. The client implements this document: the token in the subprotocol by default, in browsers and Node alike (`tokenTransport: 'header'` and `'query'` are explicit options); the limits of section 4 checked before sending; `ERROR` frames turned into typed rejections with `retryAfterMs`; history de-duplicated on `Id`; pins and unpins; the close codes of section 7 mapped to outcomes, with 4001 / 4003 / 4029 and refused upgrades never retried, the drain notice and 1001 handled as a prompt move to another pod (`goingAway` event, outcome `going_away`), and everything else retried with exponential backoff and jitter.

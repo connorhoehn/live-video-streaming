@@ -1,8 +1,28 @@
 // IVS Chat-compatible WebSocket server. Path: /api/channels/:arn/chat/socket
+//
+// Auth: a chat token (`aud: chat`) for the channel in the path, from (in
+// order) the `Authorization: Bearer` header, the WebSocket subprotocol, or
+// `?token=` when LVS_LEGACY_QUERY_TOKEN_ENABLED=true. Browsers cannot set
+// headers on a WebSocket, so they offer two subprotocols:
+//
+//   new WebSocket(url, ['lvs.chat.v1', 'lvs.bearer.<chat token>'])
+//
+// The server selects (echoes) only `lvs.chat.v1`; the token entry is never
+// echoed and the Sec-WebSocket-Protocol header is never logged. A token
+// entry without `lvs.chat.v1` is refused with 400, because a browser fails
+// a handshake whose response selects none of the offered protocols.
+//
+// Pod drain (wired from src/server.js through src/cluster/lifecycle.js, at
+// the same points as the stage socket): notifyGoingAway() sends every chat
+// socket an EVENT `server:going-away`; closeAllForDrain() then closes them
+// with 1001.
+
+const crypto = require('crypto');
 const url = require('url');
 const { WebSocketServer } = require('ws');
-const { verify, hasCapability, hasChatCapability } = require('../auth/participantTokens');
+const { verify, hasCapability } = require('../auth/participantTokens');
 const { CLOSE_BANNED } = require('./ChatHub');
+const { closeChatSocket } = require('./wsClose');
 const {
   ChatLimitError,
   MAX_IDENTIFIER_LENGTH,
@@ -18,14 +38,34 @@ const flags = require('../config/flags');
 
 const PATH_RE = /^\/api\/channels\/([^/]+)\/chat\/socket\/?$/;
 
+// Subprotocol token delivery (see the header comment).
+const CHAT_SUBPROTOCOL = 'lvs.chat.v1';
+const CHAT_TOKEN_SUBPROTOCOL_PREFIX = 'lvs.bearer.';
+
+// Drain notice, an IVS-shaped EVENT frame (Attributes are strings):
+//   { Type: 'EVENT', Id, EventName: 'server:going-away',
+//     Attributes: { Reason: 'draining', Reconnect: 'true', RetryAfterMs },
+//     SendTime }
+const EVENT_GOING_AWAY = 'server:going-away';
+const CLOSE_GOING_AWAY = 1001;
+
+// Frames a client sends before the history replay has finished are held
+// and handled, in order, once it has. More than this many is a client that
+// is not waiting for anything; the extra frames get an ERROR 429.
+const MAX_FRAMES_BEFORE_READY = 32;
+
+// Every WebSocketServer attach() has built in this process, so the pod
+// drain reaches all chat sockets without threading the wss through app.js.
+const attachedServers = new Set();
+
 // Pre-built frozen Buffer constants for static error responses.
 // At 1K concurrent users, per-message JSON.stringify fires 50-250 times/sec;
 // building these once at module load eliminates that allocation on every
 // malformed or unauthorized message (AUDIT-PERFORMANCE-2026-06-13 win-1).
 const ERR_MALFORMED = Buffer.from(JSON.stringify({ Type: 'ERROR', ErrorCode: 400, ErrorMessage: 'invalid json' }));
-const ERR_UNKNOWN_ACTION = null; // dynamic — includes the action name, built inline
-// Capability-denied responses are also dynamic (include RequestId), so they
-// stay as inline stringify calls. Only the truly static shape is pre-built.
+// Unknown-action and capability-denied responses are dynamic (they include
+// the action name or RequestId), so they stay as inline stringify calls.
+// Only the truly static shape is pre-built.
 
 // Rate-limit deprecation warnings to at most one log per minute per
 // (caller IP, path) tuple. Key: `${ip}` → expiry timestamp.
@@ -50,32 +90,53 @@ function parseUrl(reqUrl) {
   return { arn: decodeURIComponent(m[1]), query: u.query };
 }
 
+/** The entries of a Sec-WebSocket-Protocol header (comma separated, trimmed). */
+function offeredProtocols(req) {
+  const raw = req.headers && req.headers['sec-websocket-protocol'];
+  if (typeof raw !== 'string' || !raw) return [];
+  return raw.split(',').map((p) => p.trim()).filter(Boolean);
+}
+
 /**
- * Extract token from request. Preferred source is Authorization: Bearer header.
- * Falls back to ?token= query param when LVS_LEGACY_QUERY_TOKEN_ENABLED=true,
- * incrementing the deprecation counter and emitting a rate-limited warn log.
- * Returns { token, queryParamDisabled } — queryParamDisabled=true means the
- * query param was present but the flag has been flipped off.
+ * Extract the token from the request: Authorization: Bearer header first,
+ * then the subprotocol token entry, then (with LVS_LEGACY_QUERY_TOKEN_ENABLED)
+ * ?token=, which increments the deprecation counter and emits a
+ * rate-limited warn log.
+ * Returns { token, queryParamDisabled, protocolMissing }:
+ *   queryParamDisabled — ?token= was present but the flag is off;
+ *   protocolMissing    — a subprotocol token entry was offered without
+ *                        CHAT_SUBPROTOCOL.
  */
 function extractToken(req, query) {
-  // Preferred: Authorization: Bearer header
   const auth = req.headers['authorization'] || req.headers['Authorization'];
   if (auth && /^Bearer\s+/i.test(auth)) {
     const t = auth.replace(/^Bearer\s+/i, '').trim();
-    if (t) return { token: t, queryParamDisabled: false };
+    if (t) return { token: t, queryParamDisabled: false, protocolMissing: false };
   }
 
-  // Legacy fallback: ?token= query param
+  const protocols = offeredProtocols(req);
+  const entry = protocols.find((p) => p.startsWith(CHAT_TOKEN_SUBPROTOCOL_PREFIX));
+  if (entry !== undefined) {
+    if (!protocols.includes(CHAT_SUBPROTOCOL)) return { token: null, queryParamDisabled: false, protocolMissing: true };
+    const t = entry.slice(CHAT_TOKEN_SUBPROTOCOL_PREFIX.length);
+    if (t) return { token: t, queryParamDisabled: false, protocolMissing: false };
+  }
+
   if (query && query.token) {
     if (!flags.LVS_LEGACY_QUERY_TOKEN_ENABLED) {
-      return { token: null, queryParamDisabled: true };
+      return { token: null, queryParamDisabled: true, protocolMissing: false };
     }
     incAuthQueryToken('chat_ws');
     _maybeWarnQueryToken(req);
-    return { token: query.token, queryParamDisabled: false };
+    return { token: query.token, queryParamDisabled: false, protocolMissing: false };
   }
 
-  return { token: null, queryParamDisabled: false };
+  return { token: null, queryParamDisabled: false, protocolMissing: false };
+}
+
+/** ws `handleProtocols`: select CHAT_SUBPROTOCOL when offered, never a token entry. */
+function selectProtocol(protocols) {
+  return protocols && protocols.has(CHAT_SUBPROTOCOL) ? CHAT_SUBPROTOCOL : false;
 }
 
 // ws's own default, used when CHAT_MAX_PAYLOAD_BYTES is set to "no limit":
@@ -89,12 +150,19 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50, limits }) {
   const maxPayload = Number.isFinite(chatLimits.maxPayloadBytes)
     ? chatLimits.maxPayloadBytes
     : WS_DEFAULT_MAX_PAYLOAD;
-  const wss = new WebSocketServer({ noServer: true, maxPayload });
+  const wss = new WebSocketServer({ noServer: true, maxPayload, handleProtocols: selectProtocol });
+  attachedServers.add(wss);
+  wss.on('close', () => attachedServers.delete(wss));
 
   httpServer.on('upgrade', (req, socket, head) => {
     const parsed = parseUrl(req.url);
     if (!parsed) return; // not for us
-    const { token, queryParamDisabled } = extractToken(req, parsed.query);
+    const { token, queryParamDisabled, protocolMissing } = extractToken(req, parsed.query);
+    if (protocolMissing) {
+      socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     if (queryParamDisabled) {
       log.warn({ arn: parsed.arn }, '[SECURITY] ?token= query param rejected — LVS_LEGACY_QUERY_TOKEN_ENABLED=false');
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
@@ -106,14 +174,12 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50, limits }) {
       // Only chat tokens open the chat socket; a stage token is refused here.
       payload = verify(token, { ...(secret ? { secret } : {}), tokenType: 'chat' });
     } catch (e) {
-      // A validly signed token of the wrong type is forbidden, not unauthenticated.
+      // A validly signed token of the wrong type is forbidden, not
+      // unauthenticated. A token with no chat capability is not a chat
+      // token at all (TOKEN_TYPE_UNKNOWN), so it lands on 401 here; there is
+      // no separate capability check after verify().
       const wrongType = e && e.code === 'TOKEN_TYPE_MISMATCH';
       socket.write(wrongType ? 'HTTP/1.1 403 Forbidden\r\n\r\n' : 'HTTP/1.1 401 Unauthorized\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-    if (!hasChatCapability(payload)) {
-      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();
       return;
     }
@@ -156,20 +222,49 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50, limits }) {
     // established so every chat record carries {traceparent, requestId,
     // arn, userId} without re-passing fields on each call.
     const connLog = (ctx.connLog || log.child({ arn })).child({ userId: userInfo.userId });
+    // Who the moderation log records for this socket's DELETE_MESSAGE /
+    // DISCONNECT_USER.
+    const moderatorActor = { userId: userInfo.userId, credential: 'chatToken' };
+
+    // Listeners go on before the first await: a close during the ban lookup
+    // or the history replay must drop the subscription, and frames the
+    // client sends in that window are held until the replay is done.
+    let ready = false;
+    let early = [];
+    ws.on('close', () => {
+      early = null;
+      chatHub.unsubscribe(arn, ws);
+      connLog.info('disconnect');
+    });
+    ws.on('error', (e) => connLog.error({ err: e.message }, 'ws error'));
+    ws.on('message', (raw) => {
+      if (ready) { handleFrame(raw); return; }
+      if (!early) return;
+      if (early.length >= MAX_FRAMES_BEFORE_READY) {
+        incChatLimitViolation('rate');
+        try {
+          ws.send(JSON.stringify(errorFrame({ errorCode: 429, errorMessage: 'too many frames before the history replay finished' })));
+        } catch (_) { /* closing */ }
+        return;
+      }
+      early.push(raw);
+    });
+
     try {
       await chatHub.subscribe(arn, ws, userInfo);
     } catch (e) {
       if (e && e.code === 'USER_BANNED') {
         connLog.info('banned user refused');
-        ws.close(CLOSE_BANNED, 'banned');
+        closeChatSocket(ws, CLOSE_BANNED, 'banned');
       } else {
         connLog.error({ err: e && e.message }, 'subscribe failed');
-        ws.close(1011, 'subscribe failed');
+        closeChatSocket(ws, 1011, 'subscribe failed');
       }
       return;
     }
-    // The client may have gone away during the ban lookup; the close
-    // listener below is not attached yet, so drop the subscription here.
+    // The client may have gone away during the ban lookup, before
+    // subscribe() added the socket; the close listener ran too early to
+    // remove it.
     if (ws.readyState !== 1) {
       chatHub.unsubscribe(arn, ws);
       return;
@@ -194,11 +289,14 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50, limits }) {
     } catch (e) {
       connLog.warn({ err: e && e.message }, 'pin send failed');
     }
-    // Who the moderation log records for this socket's DELETE_MESSAGE /
-    // DISCONNECT_USER.
-    const moderatorActor = { userId: userInfo.userId, credential: 'chatToken' };
 
-    ws.on('message', async (raw) => {
+    // Frames held during the replay, in arrival order, then live.
+    const held = early;
+    early = null;
+    ready = true;
+    if (held && ws.readyState === 1) for (const raw of held) handleFrame(raw);
+
+    async function handleFrame(raw) {
       let msg;
       try { msg = JSON.parse(raw.toString()); }
       catch { return ws.send(ERR_MALFORMED); }
@@ -242,16 +340,66 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50, limits }) {
         }
         ws.send(JSON.stringify({ Type: 'ERROR', RequestId: requestId, ErrorCode: 500, ErrorMessage: e.message }));
       }
-    });
-
-    ws.on('close', () => {
-      chatHub.unsubscribe(arn, ws);
-      connLog.info('disconnect');
-    });
-    ws.on('error', (e) => connLog.error({ err: e.message }, 'ws error'));
+    }
   });
 
   return wss;
 }
 
-module.exports = { attach, parseUrl };
+/**
+ * Tell every chat socket on this pod that the pod is draining. Sockets stay
+ * open (live frames keep flowing) until closeAllForDrain().
+ *
+ * @param {object} [opts]
+ * @param {number} [opts.retryAfterMs=1000] - Hint for the client's reconnect delay.
+ * @returns {number} sockets notified
+ */
+function notifyGoingAway({ retryAfterMs = 1000 } = {}) {
+  const frame = JSON.stringify({
+    Type: 'EVENT',
+    Id: crypto.randomBytes(12).toString('hex'),
+    EventName: EVENT_GOING_AWAY,
+    Attributes: { Reason: 'draining', Reconnect: 'true', RetryAfterMs: String(Math.max(0, Math.round(Number(retryAfterMs) || 0))) },
+    SendTime: new Date().toISOString(),
+  });
+  let sent = 0;
+  for (const wss of attachedServers) {
+    for (const ws of wss.clients || []) {
+      if (ws.readyState !== 1) continue;
+      try { ws.send(frame); sent += 1; } catch (_) { /* socket going away anyway */ }
+    }
+  }
+  if (sent > 0) log.info({ sockets: sent }, 'drain: sent server:going-away to chat sockets');
+  return sent;
+}
+
+/**
+ * Close every chat socket on this pod with 1001 (Going Away). Called at the
+ * end of the drain wait, with the stage sockets; server.close() does not
+ * end upgraded sockets.
+ *
+ * @returns {number} sockets closed
+ */
+function closeAllForDrain() {
+  let closed = 0;
+  for (const wss of attachedServers) {
+    for (const ws of wss.clients || []) {
+      if (ws.readyState > 1) continue;
+      closeChatSocket(ws, CLOSE_GOING_AWAY, 'server going away');
+      closed += 1;
+    }
+  }
+  return closed;
+}
+
+module.exports = {
+  attach,
+  parseUrl,
+  notifyGoingAway,
+  closeAllForDrain,
+  CHAT_SUBPROTOCOL,
+  CHAT_TOKEN_SUBPROTOCOL_PREFIX,
+  EVENT_GOING_AWAY,
+  CLOSE_GOING_AWAY,
+  MAX_FRAMES_BEFORE_READY,
+};

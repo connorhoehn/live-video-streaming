@@ -7,21 +7,40 @@ the publish-identity change.
 
 - Chat client: `LvsChatClient` for LVS chat (`WS /api/channels/:arn/chat/socket`,
   IVS Chat frames). Chat token from `token` or `getAuthToken()` (called
-  before every connect and reconnect), sent as a Bearer header (Node) or
-  `?token=` (browsers). `sendMessage(content, { attributes })` resolves with
+  before every connect and reconnect), sent by default as a WebSocket
+  subprotocol (`lvs.chat.v1` plus `lvs.bearer.<token>`; the server echoes
+  only `lvs.chat.v1`) in browsers and Node alike; `tokenTransport: 'header'`
+  (Authorization: Bearer) and `'query'` (`?token=`, needs the server's
+  LVS_LEGACY_QUERY_TOKEN_ENABLED) are explicit options. `sendMessage(content, { attributes })` resolves with
   the delivered message; `deleteMessage`, `disconnectUser`, `pinMessage`,
   `unpinMessage`, `refreshSlowMode`. Events `message` (history de-duplicated
   on id), `messageDeleted`, `userDisconnected`, `pinned`, `unpinned`,
   `event`, `slowModeChanged`, `serverError`, `stateChanged`, `connected`,
   `reconnecting`, `closed`. Close codes map to outcomes: 4001 `kicked`,
   4003 `banned`, 4029 `replaced` and 401 / 403 upgrades are final; other
-  closes reconnect with exponential backoff and jitter. The server's limits
+  closes reconnect with exponential backoff and jitter. A draining pod's
+  `server:going-away` EVENT (event `goingAway`) and its 1001 close are a
+  planned move (outcome `going_away`): the client leaves after the server's
+  RetryAfterMs plus jitter and reconnects at once, not on the backoff. The server's limits
   (content, attributes, reasons, ids, frame size) are checked before
   sending (`LvsChatLimitError`); server refusals reject with
   `LvsChatError` carrying a typed `code` and `retryAfterMs`. Also exported:
   `LvsChatError`, `LvsChatLimitError`, `CHAT_LIMIT_DEFAULTS`,
-  `CHAT_CLOSE_CODES`, `validateChatMessage`, `classifyChatClose`,
+  `CHAT_CLOSE_CODES` (with `GOING_AWAY: 1001`), `CHAT_SUBPROTOCOL`,
+  `CHAT_TOKEN_SUBPROTOCOL_PREFIX`, `CHAT_EVENT_GOING_AWAY`,
+  `validateChatMessage`, `classifyChatClose`,
   `chatBackoffDelayMs`, `chatCodePointLength`.
+
+- Stage socket close codes are honoured (behaviour change): 4403 (token for
+  another channel, or a kicked participant, on subscribe) and 4410 (kicked
+  while connected) no longer reconnect. `StageDiscovery` emits `terminated`
+  `{ outcome: 'forbidden' | 'kicked' | 'unauthorized', code, reason }` and
+  stops; `LvsClient` re-emits it as `stageClosed`, then (once connected) an
+  `error` with `code` `LVS_KICKED` / `LVS_STAGE_FORBIDDEN` and
+  connectionState `failed`; during connect() the rejected connect() carries
+  that error. 4401 is retried once with a token from `getAuthToken`; a
+  second 4401, or any 4401 without `getAuthToken`, ends the session as
+  `unauthorized` (`LVS_AUTH_REJECTED`). New export `STAGE_CLOSE_CODES`.
 
 - Timed metadata for WebRTC viewers (LVS `timed.metadata` stage frame, the
   IVS PutMetadata equivalent). New client event `timedMetadata`

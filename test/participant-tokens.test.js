@@ -247,7 +247,7 @@ async function testUnauthorizedWithoutStreamKey() {
     },
   });
   const handlers = participantTokensFactory({ channelStore });
-  const [auth, handler] = handlers;
+  const [auth] = handlers;
 
   const req = makeReq({
     headers: {}, // no Authorization header
@@ -277,7 +277,7 @@ async function testUnauthorizedWithWrongStreamKey() {
     },
   });
   const handlers = participantTokensFactory({ channelStore });
-  const [auth, handler] = handlers;
+  const [auth] = handlers;
 
   const req = makeReq({
     headers: { authorization: 'Bearer wrong-key' },
@@ -298,7 +298,7 @@ async function testUnauthorizedWithWrongStreamKey() {
 async function testChannelNotFound() {
   const channelStore = mockChannelStore({ channels: {} });
   const handlers = participantTokensFactory({ channelStore });
-  const [auth, handler] = handlers;
+  const [auth] = handlers;
 
   const req = makeReq({
     headers: { authorization: 'Bearer some-key' },

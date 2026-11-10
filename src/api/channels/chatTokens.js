@@ -7,7 +7,8 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 // DELETE_MESSAGE / DISCONNECT_USER per message.
 //
 // Body shape:
-//   { userId: str, capabilities?: ["SEND_MESSAGE","DELETE_MESSAGE",
+//   { userId: str (1..128 UTF-16 units, the UserId limit the chat socket's
+//             DISCONNECT_USER action and IVS apply), capabilities?: ["SEND_MESSAGE","DELETE_MESSAGE",
 //                                  "DISCONNECT_USER"],
 //     attributes?: object, sessionDurationInMinutes?: int (default 60) }
 //   sessionDurationInMinutes: positive integer, clamped to
@@ -27,6 +28,7 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 const { signChat, CHAT_CAPABILITIES } = require('../../auth/participantTokens');
 const { isAuthorized } = require('../../auth/adminAuth');
 const { parseCapEnv } = require('../../config/caps');
+const { MAX_IDENTIFIER_LENGTH } = require('../../chat/chatLimits');
 
 const DEFAULT_SESSION_MINUTES = 60;
 // AWS IVS Chat caps sessionDurationInMinutes at 180.
@@ -69,6 +71,11 @@ const post = (deps) => async (req, res) => {
     const userId = body.userId;
     if (!userId || typeof userId !== 'string') {
       return res.status(400).json({ error: 'userId required' });
+    }
+    // The same bound DISCONNECT_USER (src/chat/chatLimits.js) puts on the
+    // UserId it targets: a longer id could chat but never be disconnected.
+    if (userId.length > MAX_IDENTIFIER_LENGTH) {
+      return res.status(400).json({ error: `userId exceeds ${MAX_IDENTIFIER_LENGTH} characters` });
     }
 
     const reqCaps = Array.isArray(body.capabilities) ? body.capabilities : [];

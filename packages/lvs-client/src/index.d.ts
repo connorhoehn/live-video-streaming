@@ -288,6 +288,31 @@ export interface LvsServerGoingAwayEvent {
   reconnectInMs: number | null;
 }
 
+/**
+ * LVS ended the stage socket for good; the client does not reconnect.
+ * `kicked` (close 4410: the participant was kicked while connected),
+ * `forbidden` (4403: token for another channel, or a kicked participant
+ * subscribing again), `unauthorized` (4401 after the one retry with a token
+ * from `getAuthToken`, or with no `getAuthToken`). Once connected, an
+ * `error` follows with `code` `'LVS_KICKED'` / `'LVS_STAGE_FORBIDDEN'` /
+ * `'LVS_AUTH_REJECTED'` (and `closeCode`, `status`, `outcome`), then
+ * connectionState `'failed'`. During connect() the rejected connect()
+ * carries that error instead.
+ */
+export interface LvsStageClosedEvent {
+  outcome: 'kicked' | 'forbidden' | 'unauthorized';
+  code: 4401 | 4403 | 4410;
+  reason: string;
+}
+
+/** Close codes of the stage socket (src/ws/stageWsServer.js). */
+export const STAGE_CLOSE_CODES: Readonly<{
+  GOING_AWAY: 1001;
+  UNAUTHORIZED: 4401;
+  FORBIDDEN: 4403;
+  KICKED: 4410;
+}>;
+
 export interface LvsClientEvents {
   participantJoined: (e: LvsParticipantEvent) => void;
   participantLeft: (e: LvsParticipantEvent) => void;
@@ -312,6 +337,7 @@ export interface LvsClientEvents {
   recordingStateChanged: (e: LvsRecordingStateEvent) => void;
   producerStateChanged: (e: LvsProducerStateChangedEvent) => void;
   serverGoingAway: (e: LvsServerGoingAwayEvent) => void;
+  stageClosed: (e: LvsStageClosedEvent) => void;
   /** Any stage-WS frame the SDK has no named event for (forward-compat path). */
   message: (msg: { type: string; [key: string]: unknown }) => void;
   error: (err: unknown) => void;
@@ -613,7 +639,8 @@ export interface StageDiscoveryOptions {
  * Events: `producer.added`, `producer.removed`, `participant.left`,
  * `producer.state-changed`, `recording.state.changed`, `audio.level`,
  * `subscribed`, `message` (any other frame), `transport` (`'down' | 'up'`),
- * `going-away` (LvsServerGoingAwayEvent), `error`.
+ * `going-away` (LvsServerGoingAwayEvent), `terminated` (LvsStageClosedEvent:
+ * a final 4401 / 4403 / 4410 close, after which it never reconnects), `error`.
  */
 export class StageDiscovery {
   constructor(opts: StageDiscoveryOptions);
@@ -691,7 +718,15 @@ export interface LvsChatLimits {
 
 export const CHAT_LIMIT_DEFAULTS: Readonly<LvsChatLimits>;
 
+/** The subprotocol the chat server selects (`lvs.chat.v1`). */
+export const CHAT_SUBPROTOCOL: 'lvs.chat.v1';
+/** Prefix of the subprotocol entry carrying the chat token (`lvs.bearer.<token>`). */
+export const CHAT_TOKEN_SUBPROTOCOL_PREFIX: 'lvs.bearer.';
+/** EventName of the server's drain notice. */
+export const CHAT_EVENT_GOING_AWAY: 'server:going-away';
+
 export const CHAT_CLOSE_CODES: Readonly<{
+  GOING_AWAY: 1001;
   DISCONNECTED_BY_MODERATOR: 4001;
   BANNED: 4003;
   CONNECTION_REPLACED: 4029;
@@ -714,7 +749,11 @@ export type LvsChatConnectionState = 'disconnected' | 'connecting' | 'connected'
  * `token_type_mismatch` / `channel_mismatch` / `token_expired` (refused
  * locally before connecting), `unreachable` (retries exhausted).
  *
- * Retried with backoff: `connection_lost` (1005 / 1006 / 1001 / ...),
+ * Retried after the server's going-away hint plus jitter (no backoff):
+ * `going_away` (the pod is draining: the `server:going-away` notice, or a
+ * 1001 close).
+ *
+ * Retried with backoff: `connection_lost` (1005 / 1006 / ...),
  * `server_error` (1011), `frame_too_large` (1009), `handshake_failed` (the
  * upgrade failed with an unknown status), `token_unavailable` (getAuthToken
  * threw).
@@ -732,6 +771,7 @@ export type LvsChatCloseOutcome =
   | 'token_expired'
   | 'unreachable'
   | 'connection_lost'
+  | 'going_away'
   | 'server_error'
   | 'frame_too_large'
   | 'handshake_failed'
@@ -900,14 +940,17 @@ export interface LvsChatClientOptions {
   /** Defaults to the token's `arn` claim. */
   channelArn?: string;
   /**
-   * How the token reaches the server. `header` (Authorization: Bearer)
-   * needs a WebSocket that takes `{ headers }` (Node's global WebSocket,
-   * the `ws` package). `query` (`?token=`) works in browsers but the
-   * server accepts it only with LVS_LEGACY_QUERY_TOKEN_ENABLED=true.
-   * `auto` (default): `query` in a browser, `header` elsewhere.
+   * How the token reaches the server. `subprotocol` (the default; `auto`
+   * means the same) offers `lvs.chat.v1` and `lvs.bearer.<token>` as
+   * WebSocket subprotocols, which every WebSocket can do, browsers
+   * included. `header` (Authorization: Bearer) needs a WebSocket that takes
+   * `{ headers }` (Node's global WebSocket, the `ws` package). `query`
+   * (`?token=`) is accepted by the server only with
+   * LVS_LEGACY_QUERY_TOKEN_ENABLED=true, and puts the token in URLs that
+   * proxies log.
    */
-  tokenTransport?: 'auto' | 'header' | 'query';
-  WebSocketImpl?: typeof WebSocket | (new (url: string, opts?: unknown) => WebSocket);
+  tokenTransport?: 'auto' | 'subprotocol' | 'header' | 'query';
+  WebSocketImpl?: typeof WebSocket | (new (url: string, protocolsOrOpts?: unknown) => WebSocket);
   fetchImpl?: typeof fetch;
   /** Stage token, playback token or stream key for GET /chat/slow-mode (refreshSlowMode). */
   readToken?: string | (() => string | Promise<string>);
@@ -939,6 +982,12 @@ export interface LvsChatClientEvents {
   /** An ERROR frame that answers no pending request (e.g. the connection-limit notice before 4029). */
   serverError: (err: LvsChatError) => void;
   reconnecting: (ev: { attempt: number; delayMs: number; close: LvsChatCloseInfo }) => void;
+  /**
+   * The pod is draining (`server:going-away`). With `reconnect` the client
+   * leaves it after `reconnectInMs` (the hint plus jitter): `reconnecting`
+   * with outcome `going_away`, then `connected`.
+   */
+  goingAway: (ev: { reason: string; reconnect: boolean; retryAfterMs: number | null; reconnectInMs: number | null }) => void;
   /** The session ended and will not reconnect by itself. */
   closed: (info: LvsChatCloseInfo) => void;
   error: (err: Error) => void;

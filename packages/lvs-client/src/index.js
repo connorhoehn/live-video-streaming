@@ -34,7 +34,7 @@ export { LvsParticipant, normalizeParticipantId, isScreenSuffix } from './partic
 export { LvsTrack } from './track.js';
 export { WhipPublisher, DEFAULT_SIMULCAST_ENCODINGS, simulcastEncodingsFor } from './whip.js';
 export { WhepSubscriber } from './whep.js';
-export { StageDiscovery, goingAwayDelayMs } from './discovery.js';
+export { StageDiscovery, goingAwayDelayMs, STAGE_CLOSE_CODES } from './discovery.js';
 export { TypedEmitter } from './emitter.js';
 export { decodeJwtClaims } from './jwt.js';
 export { normalizeHttpOrigin, httpToWs, resolveResourceUrl, waitForIceGather } from './sdp.js';
@@ -45,6 +45,9 @@ export {
   LvsChatLimitError,
   CHAT_LIMIT_DEFAULTS,
   CHAT_CLOSE_CODES,
+  CHAT_SUBPROTOCOL,
+  CHAT_TOKEN_SUBPROTOCOL_PREFIX,
+  CHAT_EVENT_GOING_AWAY,
   validateChatMessage,
   classifyChatClose,
   chatBackoffDelayMs,

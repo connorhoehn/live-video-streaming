@@ -33,26 +33,6 @@ function mockWebSocket(readyState = 1) {
   };
 }
 
-function mockRedisMesh() {
-  return {
-    connected: false,
-    client: {
-      publish: async () => {},
-      rPush: async () => {},
-      lTrim: async () => {},
-      lRange: async () => [],
-    },
-    duplicateForPubSub() {
-      return {
-        isOpen: false,
-        connect: async () => {},
-        subscribe: async () => {},
-        quit: () => {},
-      };
-    },
-  };
-}
-
 async function runTest(name, fn) {
   try {
     await fn();

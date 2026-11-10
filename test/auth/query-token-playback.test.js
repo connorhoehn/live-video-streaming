@@ -12,7 +12,6 @@
 
 const assert = require('assert');
 const crypto = require('crypto');
-const jwt = require('jsonwebtoken');
 
 // ── RSA key pair for test tokens ─────────────────────────────────────────────
 const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {

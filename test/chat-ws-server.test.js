@@ -4,8 +4,9 @@
  * chatWsServer is the IVS Chat WebSocket endpoint implementation (108 LOC).
  * These tests cover:
  *  - parseUrl: PATH_RE matching, arn extraction, query parsing
- *  - extractToken: query.token, Authorization header (Bearer), case-insensitive
- *  - attach() upgrade flow: 401 on invalid token, 403 on missing chat capability, successful upgrade
+ *  - attach() upgrade flow: 401 on invalid token, non-matching paths ignored
+ *    (token sources and refusals against the real server:
+ *    test/chat-ws-connection.test.js)
  *  - message routing: SEND_MESSAGE, DELETE_MESSAGE, DISCONNECT_USER with capability checks
  *  - error responses: malformed JSON, unknown action, capability denied
  *  - prebuilt error buffers: ERR_MALFORMED is a module-level Buffer constant used
@@ -23,7 +24,7 @@ const { parseUrl } = require('../src/chat/chatWsServer');
 // Mock participantTokens auth module
 const CHAT_CAPABILITIES = new Set(['SEND_MESSAGE', 'DELETE_MESSAGE', 'DISCONNECT_USER', 'VIEW_MESSAGES']);
 const mockAuth = {
-  verify: (token, opts) => {
+  verify: (token, _opts) => {
     if (token === 'valid-token') return { sub: 'user-1', capabilities: ['SEND_MESSAGE'] };
     if (token === 'view-only-token') return { sub: 'user-2', capabilities: ['VIEW_MESSAGES'] };
     if (token === 'no-chat-token') return { sub: 'user-3', capabilities: ['WHIP_PUBLISH'] };
@@ -135,14 +136,6 @@ async function main() {
     assert.strictEqual(parseUrl('/api/channels/123/other'), null);
     assert.strictEqual(parseUrl('/api/channels'), null);
     assert.strictEqual(parseUrl('/api/channels/'), null);
-  })) pass++; else fail++;
-
-  // ── extractToken tests ───────────────────────────────────────────────────
-
-  if (await runTest('extractToken: prefers query.token', () => {
-    const { extractToken } = require('../src/chat/chatWsServer');
-    // extractToken is not exported — we'll test via upgrade flow instead
-    // Skip direct test; covered by upgrade flow tests below
   })) pass++; else fail++;
 
   // ── attach() upgrade flow tests ──────────────────────────────────────────

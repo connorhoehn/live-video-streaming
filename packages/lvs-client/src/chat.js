@@ -1,6 +1,7 @@
 import { TypedEmitter } from './emitter.js';
 import { decodeJwtClaims } from './jwt.js';
 import { normalizeHttpOrigin, httpToWs } from './sdp.js';
+import { goingAwayDelayMs } from './discovery.js';
 
 /**
  * LvsChatClient — client for LVS chat, the IVS Chat-shaped WebSocket at
@@ -12,9 +13,12 @@ import { normalizeHttpOrigin, httpToWs } from './sdp.js';
  *
  *   - authenticates with a chat token (`aud: chat`), from `token` or from
  *     `getAuthToken()`, which is called before every connect and reconnect;
- *   - sends the token as `Authorization: Bearer` where the WebSocket
- *     implementation can set headers (Node), else as `?token=` (browsers;
- *     the server accepts that only with LVS_LEGACY_QUERY_TOKEN_ENABLED);
+ *   - sends the token in the WebSocket subprotocol by default (browsers
+ *     and Node alike): it offers `lvs.chat.v1` plus `lvs.bearer.<token>`,
+ *     and the server selects only `lvs.chat.v1`. `tokenTransport: 'header'`
+ *     (Authorization: Bearer, where the WebSocket takes headers) and
+ *     `'query'` (`?token=`, accepted only with the server's
+ *     LVS_LEGACY_QUERY_TOKEN_ENABLED) are explicit options;
  *   - checks every frame against the server's limits before sending, so a
  *     message the server would refuse (or close the socket over) fails
  *     locally with an LvsChatLimitError;
@@ -25,6 +29,11 @@ import { normalizeHttpOrigin, httpToWs } from './sdp.js';
  *     (4003), a newer socket of the same user (4029), or a refused upgrade
  *     (401 / 403) end the session; anything else is retried with
  *     exponential backoff and jitter;
+ *   - moves off a draining pod: on the server's `server:going-away` EVENT
+ *     it waits the server's RetryAfterMs plus jitter, closes the socket and
+ *     reconnects at once (the load balancer has taken the pod out of
+ *     rotation, so the new socket lands elsewhere); a 1001 close is the
+ *     same move, reconnected after the remaining wait or a short jitter;
  *   - replays nothing twice: history is re-sent by the server on every
  *     connect, so MESSAGE frames are de-duplicated on `Id`.
  *
@@ -43,8 +52,16 @@ export const CHAT_LIMIT_DEFAULTS = Object.freeze({
   maxIdentifierLength: 128,    // RequestId, message Id, UserId (fixed on the server)
 });
 
+/** The subprotocol the server selects; offered with the token entry below. */
+export const CHAT_SUBPROTOCOL = 'lvs.chat.v1';
+/** Prefix of the subprotocol entry that carries the chat token. */
+export const CHAT_TOKEN_SUBPROTOCOL_PREFIX = 'lvs.bearer.';
+/** EventName of the server's drain notice (src/chat/chatWsServer.js notifyGoingAway). */
+export const CHAT_EVENT_GOING_AWAY = 'server:going-away';
+
 /** WebSocket close codes the chat server uses. */
 export const CHAT_CLOSE_CODES = Object.freeze({
+  GOING_AWAY: 1001,
   DISCONNECTED_BY_MODERATOR: 4001,
   BANNED: 4003,
   CONNECTION_REPLACED: 4029,
@@ -232,6 +249,8 @@ export function classifyChatClose(code) {
     // server's limit is lower than the client's; reconnecting is safe.
     case CHAT_CLOSE_CODES.MESSAGE_TOO_BIG: return { outcome: 'frame_too_large', reconnect: true };
     case CHAT_CLOSE_CODES.SERVER_ERROR: return { outcome: 'server_error', reconnect: true };
+    // The pod is draining; reconnecting lands on another one.
+    case CHAT_CLOSE_CODES.GOING_AWAY: return { outcome: 'going_away', reconnect: true };
     default:
       // An application code the server does not document: do not hammer it.
       if (code >= 4000 && code <= 4999) return { outcome: 'rejected', reconnect: false };
@@ -338,10 +357,6 @@ function handshakeStatusFrom(ev) {
   return null;
 }
 
-function isBrowser() {
-  return typeof window !== 'undefined' && typeof document !== 'undefined';
-}
-
 function randomRequestId() {
   const c = globalThis.crypto;
   if (c && typeof c.randomUUID === 'function') return c.randomUUID();
@@ -359,7 +374,8 @@ export class LvsChatClient extends TypedEmitter {
    *        Called before every connect and reconnect; return a fresh chat
    *        token. One of `token` / `getAuthToken` is required.
    * @param {string} [opts.channelArn]            Defaults to the token's `arn` claim.
-   * @param {'auto'|'header'|'query'} [opts.tokenTransport='auto']
+   * @param {'auto'|'subprotocol'|'header'|'query'} [opts.tokenTransport='auto']
+   *        'auto' is 'subprotocol' everywhere.
    * @param {typeof WebSocket} [opts.WebSocketImpl]
    * @param {typeof fetch} [opts.fetchImpl]
    * @param {string | (() => string | Promise<string>)} [opts.readToken]
@@ -387,10 +403,10 @@ export class LvsChatClient extends TypedEmitter {
       throw new Error('LvsChatClient could not resolve channelArn from token; pass options.channelArn');
     }
     const transport = opts.tokenTransport || 'auto';
-    if (!['auto', 'header', 'query'].includes(transport)) {
-      throw new Error(`LvsChatClient: tokenTransport must be 'auto', 'header' or 'query'; got ${transport}`);
+    if (!['auto', 'subprotocol', 'header', 'query'].includes(transport)) {
+      throw new Error(`LvsChatClient: tokenTransport must be 'auto', 'subprotocol', 'header' or 'query'; got ${transport}`);
     }
-    this._tokenTransport = transport === 'auto' ? (isBrowser() ? 'query' : 'header') : transport;
+    this._tokenTransport = transport === 'auto' ? 'subprotocol' : transport;
     this._WS = opts.WebSocketImpl || (typeof WebSocket !== 'undefined' ? WebSocket : null);
     if (!this._WS) throw new Error('WebSocket is not available in this environment; pass options.WebSocketImpl');
     this._fetch = opts.fetchImpl || (typeof fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
@@ -420,6 +436,8 @@ export class LvsChatClient extends TypedEmitter {
     this._slowMode = { intervalSeconds: null, cooldownUntil: null, exempt: false };
     this._lastClose = null;
     this._selfDisconnectReason = null;
+    this._moveTimer = null;       // going-away: when to leave the draining pod
+    this._moveAt = null;          // ... and the instant it fires (ms)
     this._applyClaims(this._claims);
   }
 
@@ -474,6 +492,7 @@ export class LvsChatClient extends TypedEmitter {
   disconnect() {
     this._generation++;
     this._clearReconnectTimer();
+    this._clearMove();
     const ws = this._ws;
     this._ws = null;
     if (ws) {
@@ -613,9 +632,9 @@ export class LvsChatClient extends TypedEmitter {
     const base = `${httpToWs(this._httpOrigin)}/api/channels/${encodeURIComponent(this._channelArn)}/chat/socket`;
     let ws;
     try {
-      ws = this._tokenTransport === 'query'
-        ? new this._WS(`${base}?token=${encodeURIComponent(token)}`)
-        : new this._WS(base, { headers: { Authorization: `Bearer ${token}` } });
+      if (this._tokenTransport === 'query') ws = new this._WS(`${base}?token=${encodeURIComponent(token)}`);
+      else if (this._tokenTransport === 'header') ws = new this._WS(base, { headers: { Authorization: `Bearer ${token}` } });
+      else ws = new this._WS(base, [CHAT_SUBPROTOCOL, `${CHAT_TOKEN_SUBPROTOCOL_PREFIX}${token}`]);
     } catch (err) {
       this._afterFailure(gen, { outcome: 'connection_lost', code: null, reason: err && err.message ? err.message : String(err), willReconnect: true, cause: err });
       return;
@@ -647,8 +666,6 @@ export class LvsChatClient extends TypedEmitter {
     };
     ws.onclose = (ev) => {
       if (gen !== this._generation) return;
-      this._detach(ws);
-      if (this._ws === ws) this._ws = null;
       const code = ev && Number.isFinite(ev.code) ? ev.code : 1006;
       const reason = ev && typeof ev.reason === 'string' ? ev.reason : '';
       let info;
@@ -663,11 +680,59 @@ export class LvsChatClient extends TypedEmitter {
         const c = classifyChatClose(code);
         info = { outcome: c.outcome, code, reason, willReconnect: c.reconnect };
         if (c.outcome === 'kicked' && this._selfDisconnectReason !== null) info.reason = this._selfDisconnectReason || reason;
-        if (this._openedAt && this._now() - this._openedAt >= this._reconnect.stableAfterMs) this._attempt = 0;
       }
-      this._rejectPending(new LvsChatError('CONNECTION_CLOSED', `chat socket closed (${info.outcome}) before the server answered; the request may still have been applied`, { local: true }));
-      this._afterFailure(gen, info);
+      this._socketEnded(gen, ws, info, opened);
     };
+  }
+
+  /** A socket ended (closed by the server, the network, or us moving off a draining pod). */
+  _socketEnded(gen, ws, info, opened) {
+    this._detach(ws);
+    if (this._ws === ws) this._ws = null;
+    if (opened && this._openedAt && this._now() - this._openedAt >= this._reconnect.stableAfterMs) this._attempt = 0;
+    this._rejectPending(new LvsChatError('CONNECTION_CLOSED', `chat socket closed (${info.outcome}) before the server answered; the request may still have been applied`, { local: true }));
+    this._afterFailure(gen, info);
+  }
+
+  /**
+   * The server's `server:going-away` EVENT: tell the app, then leave the
+   * draining pod after its RetryAfterMs plus jitter. `Reconnect: 'false'`
+   * is reported but not acted on.
+   */
+  _onGoingAway(attributes) {
+    const hint = attributes.RetryAfterMs === undefined || attributes.RetryAfterMs === '' ? NaN : Number(attributes.RetryAfterMs);
+    const retryAfterMs = Number.isFinite(hint) && hint >= 0 ? hint : null;
+    const reconnect = attributes.Reconnect !== 'false' && this._reconnect.enabled;
+    const delayMs = reconnect ? goingAwayDelayMs(retryAfterMs === null ? undefined : retryAfterMs, this._random) : null;
+    this.emit('goingAway', {
+      reason: typeof attributes.Reason === 'string' && attributes.Reason ? attributes.Reason : 'unknown',
+      reconnect,
+      retryAfterMs,
+      reconnectInMs: delayMs,
+    });
+    if (delayMs === null || this._moveTimer) return;
+    const gen = this._generation;
+    this._moveAt = this._now() + delayMs;
+    this._moveTimer = setTimeout(() => {
+      this._moveTimer = null;
+      const ws = this._ws;
+      if (gen !== this._generation || !ws) return;
+      try { ws.close(1000, 'moving off a draining server'); } catch (_e) { /* already closing */ }
+      this._socketEnded(gen, ws, { outcome: 'going_away', code: CHAT_CLOSE_CODES.GOING_AWAY, reason: 'server going away', willReconnect: true }, true);
+    }, delayMs);
+  }
+
+  /** How long to wait before reconnecting after a going-away close. */
+  _goingAwayReconnectDelay() {
+    if (this._moveAt !== null) return Math.max(0, Math.round(this._moveAt - this._now()));
+    // A 1001 without the notice (or after it was lost): a short jitter only.
+    return goingAwayDelayMs(0, this._random);
+  }
+
+  _clearMove() {
+    if (this._moveTimer) clearTimeout(this._moveTimer);
+    this._moveTimer = null;
+    this._moveAt = null;
   }
 
   /** A socket (or the attempt to open one) ended: reconnect or finish. */
@@ -676,7 +741,13 @@ export class LvsChatClient extends TypedEmitter {
     const canRetry = info.willReconnect && this._reconnect.enabled;
     if (canRetry && this._attempt < this._reconnect.maxAttempts) {
       this._attempt++;
-      const delayMs = chatBackoffDelayMs(this._attempt, this._reconnect, this._random);
+      // Leaving a draining pod is planned: the server's hint plus jitter,
+      // not the exponential backoff. It still counts as an attempt, so a
+      // server that closes every socket with 1001 cannot loop forever.
+      const delayMs = info.outcome === 'going_away'
+        ? this._goingAwayReconnectDelay()
+        : chatBackoffDelayMs(this._attempt, this._reconnect, this._random);
+      this._clearMove();
       const close = { ...info, willReconnect: true };
       delete close.cause;
       this._lastClose = close;
@@ -690,6 +761,7 @@ export class LvsChatClient extends TypedEmitter {
       }, delayMs);
       return;
     }
+    this._clearMove();
     const exhausted = canRetry;
     const close = {
       ...info,
@@ -943,7 +1015,9 @@ export class LvsChatClient extends TypedEmitter {
   _onEvent(frame) {
     const name = typeof frame.EventName === 'string' ? frame.EventName : '';
     const attributes = frame.Attributes && typeof frame.Attributes === 'object' ? frame.Attributes : {};
-    if (name === EVENT_PINNED) {
+    if (name === CHAT_EVENT_GOING_AWAY) {
+      this._onGoingAway(attributes);
+    } else if (name === EVENT_PINNED) {
       this._pinned = toPinned(frame);
       this.emit('pinned', this._pinned);
     } else if (name === EVENT_UNPINNED) {

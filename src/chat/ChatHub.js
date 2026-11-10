@@ -22,6 +22,7 @@ const {
   reviewHandlerKey,
 } = require('./messageReview');
 const { ModerationLog, normalizeActor } = require('./moderationLog');
+const { closeChatSocket } = require('./wsClose');
 
 const { incChatLimitViolation } = require('../observability/metrics');
 
@@ -228,7 +229,10 @@ class ChatHub {
     let closed = 0;
     for (const entry of Array.from(s)) {
       if (entry.userInfo && entry.userInfo.userId === userId) {
-        try { entry.ws.close(code, reason); } catch (_) {}
+        // `reason` can be a moderator's (cross-pod USER_DISCONNECTED), longer
+        // than a close frame holds; closeChatSocket truncates it and
+        // terminates the socket if the close still fails.
+        closeChatSocket(entry.ws, code, reason);
         s.delete(entry);
         closed++;
       }
@@ -258,7 +262,7 @@ class ChatHub {
     }));
     for (const entry of mine.slice(0, excess)) {
       try { if (entry.ws.readyState === 1) entry.ws.send(frame); } catch (_) {}
-      try { entry.ws.close(CLOSE_TOO_MANY_CONNECTIONS, 'too many connections'); } catch (_) {}
+      closeChatSocket(entry.ws, CLOSE_TOO_MANY_CONNECTIONS, 'too many connections');
       s.delete(entry);
     }
     log.debug({ arn, userId, closed: excess, violation: 'connections' }, 'chat connection cap: closed oldest sockets');

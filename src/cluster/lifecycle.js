@@ -249,10 +249,11 @@ function teardownBudgetFromEnv() {
  *   2. mark draining (WHIP/WHEP refuse new sessions, readiness fails) and
  *      stop worker respawns (workerPool.beginShutdown()); the workers keep
  *      serving the sessions being drained
- *   3. notifyClients() — stage-WS `server.going-away` frame
+ *   3. notifyClients() — stage-WS `server.going-away` and chat-WS
+ *      `server:going-away` frames
  *   4. gracefulShutdown(): release ownership, wait for sessions and
  *      recordings (bounded by drainTimeoutMs), release kernel resources
- *   5. closeClientSockets() — close the stage sockets (1001)
+ *   5. closeClientSockets() — close the stage and chat sockets (1001)
  *   6. app.shutdown() — finalize remaining recordings, stop HLS muxers,
  *      close workers, servers, Redis
  *   7. exit(0)

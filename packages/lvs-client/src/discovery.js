@@ -33,7 +33,42 @@ import { TypedEmitter } from './emitter.js';
  * draining pod out of rotation, so the new socket lands elsewhere. Neither
  * `transport: 'down'` nor `error` fires for the move; if the replacement
  * socket then fails, that IS an outage and is reported as one.
+ *
+ * Some closes are final (src/ws/stageWsServer.js close codes): 4403 (token
+ * for another channel, or a denylisted participant, on subscribe) and 4410
+ * (kicked while connected) end the session — no reconnect, a `terminated`
+ * event `{ outcome: 'forbidden' | 'kicked', code, reason }`, and a pending
+ * start() rejects with `code: 'LVS_STAGE_FORBIDDEN' | 'LVS_KICKED'`. 4401
+ * (missing or invalid token) is retried once with a token from
+ * `getAuthToken`; a second 4401 before a successful subscribe, or any 4401
+ * without a token provider, ends the session as `unauthorized`
+ * (`LVS_AUTH_REJECTED`).
  */
+
+/** Close codes the stage socket server uses. */
+export const STAGE_CLOSE_CODES = Object.freeze({
+  GOING_AWAY: 1001,
+  UNAUTHORIZED: 4401,
+  FORBIDDEN: 4403,
+  KICKED: 4410,
+});
+
+const FINAL_OUTCOMES = Object.freeze({
+  [STAGE_CLOSE_CODES.UNAUTHORIZED]: { outcome: 'unauthorized', errorCode: 'LVS_AUTH_REJECTED', status: 401 },
+  [STAGE_CLOSE_CODES.FORBIDDEN]: { outcome: 'forbidden', errorCode: 'LVS_STAGE_FORBIDDEN', status: 403 },
+  [STAGE_CLOSE_CODES.KICKED]: { outcome: 'kicked', errorCode: 'LVS_KICKED', status: 403 },
+});
+
+/** The Error a final close is reported with (internal to the package). */
+export function stageTerminationError(info) {
+  const f = FINAL_OUTCOMES[info.code];
+  const err = new Error(`LVS ended the stage socket: ${info.outcome} (close ${info.code}${info.reason ? `, ${info.reason}` : ''})`);
+  err.code = f.errorCode;
+  err.closeCode = info.code;
+  err.status = f.status;
+  err.outcome = info.outcome;
+  return err;
+}
 
 /** Upper bound on a server-suggested going-away delay. */
 const GOING_AWAY_MAX_DELAY_MS = 30000;
@@ -106,6 +141,9 @@ export class StageDiscovery extends TypedEmitter {
     // socket close is part of the move, not an outage.
     this._moving = false;
     this._moveTimer = null;
+    // A 4401 has been answered with one token-refresh retry; cleared by
+    // the next successful subscribe.
+    this._authRetried = false;
   }
 
   async start() {
@@ -185,6 +223,7 @@ export class StageDiscovery extends TypedEmitter {
           settled = true;
           this._subscribedOnce = true;
           this._moving = false;
+          this._authRetried = false;
           if (this._transportDown) {
             this._transportDown = false;
             this.emit('transport', 'up');
@@ -199,12 +238,28 @@ export class StageDiscovery extends TypedEmitter {
         if (!settled) { settled = true; reject(err); }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
+        if (this._ws === ws) this._ws = null;
+        const code = ev && Number.isFinite(ev.code) ? ev.code : null;
+        const reason = ev && typeof ev.reason === 'string' ? ev.reason : '';
+        const final = !this._stopped && FINAL_OUTCOMES[code] !== undefined
+          && !(code === STAGE_CLOSE_CODES.UNAUTHORIZED && this._getAuthToken && !this._authRetried);
+        if (final) {
+          const info = { outcome: FINAL_OUTCOMES[code].outcome, code, reason };
+          this._terminate(info);
+          if (!settled) { settled = true; reject(stageTerminationError(info)); }
+          return;
+        }
         // A close that beat both the ack and an error (the server hung up
         // mid-handshake) must still settle the start.
         if (!settled) { settled = true; reject(new Error('stage socket closed before subscribed')); }
-        if (this._ws === ws) this._ws = null;
         if (this._stopped) return;
+        if (code === STAGE_CLOSE_CODES.UNAUTHORIZED) {
+          // One retry with a fresh token from getAuthToken (start() calls it).
+          this._authRetried = true;
+          this._scheduleReconnect();
+          return;
+        }
         if (this._moving) {
           // Part of a going-away move: either we closed it (the move timer
           // fired) or the draining pod closed it first (1001). No outage;
@@ -219,6 +274,15 @@ export class StageDiscovery extends TypedEmitter {
         this._scheduleReconnect();
       };
     });
+  }
+
+  /** A final close: stop for good and tell the owner. */
+  _terminate(info) {
+    this._stopped = true;
+    this._moving = false;
+    if (this._moveTimer) { clearTimeout(this._moveTimer); this._moveTimer = null; }
+    if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+    this.emit('terminated', info);
   }
 
   _scheduleReconnect(delayMs = this._reconnectMs) {

@@ -174,6 +174,34 @@ async function testMissingUserId() {
   assert.ok(res.body.error.includes('userId'), 'error should mention userId');
 }
 
+async function testUserIdLengthLimit() {
+  const { MAX_IDENTIFIER_LENGTH, validateDisconnectInput, readChatLimits } = require('../src/chat/chatLimits');
+  const arn = 'arn:local:channel:test/my-channel';
+  const channelStore = mockChannelStore({
+    channels: { [arn]: { arn, name: 'test-channel' } },
+  });
+  const handler = post({ channelStore });
+  const mint = async (userId) => {
+    const res = makeRes();
+    await handler(makeReq({ headers: { authorization: 'Bearer admin' }, body: { userId }, params: { arn } }), res);
+    return res;
+  };
+
+  // The longest id the DISCONNECT_USER action accepts can be minted...
+  const longest = 'u'.repeat(MAX_IDENTIFIER_LENGTH);
+  validateDisconnectInput({ userId: longest }, readChatLimits({}));
+  const ok = await mint(longest);
+  assert.strictEqual(ok.statusCode, 200, `expected 200 at the limit; got ${ok.statusCode}`);
+  assert.strictEqual(verify(ok.body.token, { tokenType: 'chat' }).sub, longest);
+
+  // ...and one more character is refused at mint, as the action would refuse it.
+  const over = 'u'.repeat(MAX_IDENTIFIER_LENGTH + 1);
+  assert.throws(() => validateDisconnectInput({ userId: over }, readChatLimits({})));
+  const refused = await mint(over);
+  assert.strictEqual(refused.statusCode, 400, `expected 400 over the limit; got ${refused.statusCode}`);
+  assert.ok(refused.body.error.includes(String(MAX_IDENTIFIER_LENGTH)), 'error should state the limit');
+}
+
 async function testInvalidCapability() {
   const arn = 'arn:local:channel:test/my-channel';
   const channelStore = mockChannelStore({
@@ -302,6 +330,7 @@ async function main() {
   results.push(await runTest('401 unauthorized when Authorization header has wrong token', testUnauthorizedWithWrongToken));
   results.push(await runTest('404 not found when channel ARN does not exist', testChannelNotFound));
   results.push(await runTest('400 bad request when userId missing', testMissingUserId));
+  results.push(await runTest('userId: the DISCONNECT_USER limit (128) is enforced at mint with 400', testUserIdLengthLimit));
   results.push(await runTest('400 bad request when capabilities includes unknown capability', testInvalidCapability));
   results.push(await runTest('sessionDurationInMinutes=0 rejected with 400', testSessionDurationZeroRejected));
   results.push(await runTest('sessionDurationInMinutes clamped to max=180', testSessionDurationClampingMax));

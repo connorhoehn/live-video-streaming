@@ -279,6 +279,36 @@ test('over the real LvsChatClient: StrictMode opens one socket, messages flow, u
   assert.equal(client.listenerCount('message'), 0);
 });
 
+test('over the real LvsChatClient: the token goes in the subprotocol, and a pod drain is a reconnect, not an error', async () => {
+  FakeChatSocket.instances = [];
+  const session = createChatSession();
+  const tok = chatToken();
+  const release = session.start('k', {
+    endpoint: 'http://lvs.test',
+    getAuthToken: async () => tok,
+    channelArn: ARN,
+    WebSocketImpl: FakeChatSocket,
+    random: () => 0,
+  });
+  await settle();
+  await settle();
+  const first = FakeChatSocket.instances[0];
+  assert.deepEqual(first.opts, ['lvs.chat.v1', `lvs.bearer.${tok}`]);
+  assert.ok(!first.url.includes('token'));
+  const states = [];
+  session.subscribe(() => states.push(session.getSnapshot().connectionState));
+  first.deliver({ Type: 'EVENT', Id: 'g', EventName: 'server:going-away', Attributes: { Reason: 'draining', Reconnect: 'true', RetryAfterMs: '0' }, SendTime: 't' });
+  await new Promise((r) => setTimeout(r, 30));
+  await settle();
+  assert.equal(FakeChatSocket.instances.length, 2, 'moved to a new socket');
+  assert.equal(session.getSnapshot().connectionState, 'connected');
+  assert.ok(states.includes('reconnecting'));
+  assert.equal(session.getSnapshot().error, null);
+  assert.equal(session.getSnapshot().closeInfo, null);
+  release();
+  await settle();
+});
+
 test('useLVSChat is exported as a hook function', () => {
   assert.equal(typeof useLVSChat, 'function');
   assert.ok(LvsChatClient);

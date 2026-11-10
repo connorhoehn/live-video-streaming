@@ -306,7 +306,12 @@ export function createChatSession(opts = {}) {
  * @param {boolean} [opts.enabled=true]
  * @param {number} [opts.maxMessages=200]
  * @param {object} [opts.clientOptions]  Passed to LvsChatClient (tokenTransport, limits,
- *        reconnect, readToken, WebSocketImpl, ...).
+ *        reconnect, readToken, WebSocketImpl, ...). The token travels in the
+ *        WebSocket subprotocol by default, which works in browsers without
+ *        the server's legacy `?token=` flag; `tokenTransport: 'query'` is the
+ *        explicit opt-in for that. A pod drain (`server:going-away`, or a
+ *        1001 close) shows as `connectionState: 'reconnecting'` and then
+ *        `'connected'` again, with no `error` or `closeInfo`.
  */
 export function useLVSChat(opts = {}) {
   const ctx = useSafeLVSContext();

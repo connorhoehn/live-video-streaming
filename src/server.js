@@ -7,6 +7,7 @@ require('./observability/tracing').startTracing();
 const Application = require('./app');
 const lifecycle = require('./cluster/lifecycle');
 const stageWsServer = require('./ws/stageWsServer');
+const chatWsServer = require('./chat/chatWsServer');
 const log = require('./log').child({ subsystem: 'server' });
 
 // Create and start the application
@@ -15,9 +16,10 @@ const app = new Application();
 // Shutdown sequencing lives in src/cluster/lifecycle.js
 // (createShutdownController). On SIGTERM/SIGINT: mark draining (WHIP/WHEP
 // refuse new sessions, readiness fails), push `server.going-away` on every
-// stage socket, wait up to DRAIN_TIMEOUT_MS (default 20s) for client
-// transports to reach zero and recordings to finalize, close the stage
-// sockets, then app.shutdown(). A hard force-exit fires at DRAIN_TIMEOUT_MS
+// stage socket and `server:going-away` on every chat socket, wait up to
+// DRAIN_TIMEOUT_MS (default 20s) for client transports to reach zero and
+// recordings to finalize, close the stage and chat sockets (1001), then
+// app.shutdown(). A hard force-exit fires at DRAIN_TIMEOUT_MS
 // + SHUTDOWN_TEARDOWN_MS (default 20s + 25s); a second signal exits at once.
 // The pod's terminationGracePeriodSeconds must exceed preStop + that sum.
 //
@@ -30,8 +32,14 @@ const app = new Application();
 // exit; the pool stops respawning as soon as the signal arrives.
 const shutdown = lifecycle.createShutdownController({
   app,
-  notifyClients: () => stageWsServer.notifyGoingAway({ retryAfterMs: 1000 }),
-  closeClientSockets: () => stageWsServer.closeAllForDrain(),
+  notifyClients: () => {
+    stageWsServer.notifyGoingAway({ retryAfterMs: 1000 });
+    chatWsServer.notifyGoingAway({ retryAfterMs: 1000 });
+  },
+  closeClientSockets: () => {
+    stageWsServer.closeAllForDrain();
+    chatWsServer.closeAllForDrain();
+  },
   logger: log,
 });
 
@@ -62,7 +70,7 @@ let _staleReconnectCount = 0;
 let _staleReconnectLastLogTs = 0;
 const STALE_RECONNECT_SAMPLE_MS = 60_000; // log a summary once a minute, max.
 
-process.on('unhandledRejection', (reason, promise) => {
+process.on('unhandledRejection', (reason) => {
   const msg = reason instanceof Error ? reason.message : String(reason);
   if (CLUSTER_RECONNECT_NOISE_RE.test(msg)) {
     _staleReconnectCount += 1;

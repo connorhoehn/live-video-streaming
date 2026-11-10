@@ -16,7 +16,15 @@ recording hooks change shape.
   are exported as `createChatSession`, `reduceChatState`,
   `EMPTY_CHAT_STATE`, `DEFAULT_MAX_MESSAGES`, `TOKEN_RECOVERABLE_OUTCOMES`.
   Needs the lvs-client release that adds `LvsChatClient`; the peer range
-  should move to it when both are versioned.
+  should move to it when both are versioned. With that release the chat
+  token travels as a WebSocket subprotocol by default, so the hook works in
+  browsers without the server's legacy `?token=` flag, and a pod drain shows
+  as `reconnecting` then `connected` (no `error`, no `closeInfo`).
+- `useLVSHangout`: with the lvs-client release that honours the stage
+  socket's close codes, a kick (4410, `LVS_KICKED`) or a refused subscribe
+  (4403, `LVS_STAGE_FORBIDDEN`) sets `error` and `connectionState: 'failed'`
+  instead of reconnecting forever; neither is treated as rejoinable. A final
+  4401 stays `LVS_AUTH_REJECTED` (rejoinable with a fresh token).
 
 - **Removed `useLiveCaptions`** (and its `CaptionLine` /
   `UseLiveCaptionsOptions` types). It was a no-op; captions are relayed by

@@ -56,7 +56,7 @@ function makeMockBus() {
 
 // `lists` (optional) is a Map shared between pods to model the Redis
 // history list; without it history writes are dropped.
-function makeRedisMesh(bus, isPubSub = false, lists = null) {
+function makeRedisMesh(bus, _isPubSub = false, lists = null) {
   let _pendingChannels = [];
   const client = {
     isOpen: true,

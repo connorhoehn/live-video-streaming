@@ -50,6 +50,9 @@ async function startServer({ limits = {}, review } = {}) {
   });
   const server = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
   const wss = chatWsServer.attach(server, { chatHub: hub });
+  // The headers of every upgrade request, to see how the token arrived.
+  const upgrades = [];
+  server.on('upgrade', (req) => upgrades.push({ url: req.url, headers: { ...req.headers } }));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const endpoint = `http://127.0.0.1:${server.address().port}`;
   const clients = [];
@@ -57,7 +60,8 @@ async function startServer({ limits = {}, review } = {}) {
     hub,
     mesh,
     endpoint,
-    /** A chat client for `userId` on `arn` (defaults: ws package, header token, fast reconnect). */
+    upgrades,
+    /** A chat client for `userId` on `arn` (defaults: ws package, the default token transport, fast reconnect). */
     client(arn, userId, capabilities = ['SEND_MESSAGE'], opts = {}) {
       const c = new sdk.LvsChatClient({
         endpoint,
@@ -124,13 +128,38 @@ test('a message with attributes reaches every client, and the sender\'s promise 
   }
 });
 
-test('Node\'s built-in WebSocket carries the Bearer header too', async () => {
+test('by default the token travels as a subprotocol, which the server accepts, echoing only lvs.chat.v1', async () => {
   const s = await startServer();
   try {
-    const c = s.client('arn:sdk:global-ws', 'alice', ['SEND_MESSAGE'], { WebSocketImpl: globalThis.WebSocket });
+    const arn = 'arn:sdk:subprotocol';
+    // Both the ws package and Node's built-in (browser-shaped) WebSocket.
+    for (const [userId, WebSocketImpl] of [['alice', WsPackage], ['bob', globalThis.WebSocket]]) {
+      const c = s.client(arn, userId, ['SEND_MESSAGE'], { WebSocketImpl });
+      await c.connect();
+      const m = await c.sendMessage(`hi from ${userId}`);
+      assert.equal(m.sender.userId, userId);
+      const up = s.upgrades[s.upgrades.length - 1];
+      assert.equal(up.headers.authorization, undefined, 'no Authorization header');
+      assert.ok(!up.url.includes('token'), 'no token in the URL');
+      assert.match(up.headers['sec-websocket-protocol'], /^lvs\.chat\.v1, ?lvs\.bearer\.ey/);
+      const entry = [...s.hub.channels.get(arn)].find((e) => e.userInfo.userId === userId);
+      assert.equal(entry.ws.protocol, sdk.CHAT_SUBPROTOCOL, 'the server selected the fixed protocol name');
+    }
+  } finally {
+    await s.close();
+  }
+});
+
+test('tokenTransport header: Node\'s built-in WebSocket carries the Bearer header', async () => {
+  const s = await startServer();
+  try {
+    const c = s.client('arn:sdk:global-ws', 'alice', ['SEND_MESSAGE'], { WebSocketImpl: globalThis.WebSocket, tokenTransport: 'header' });
     await c.connect();
     const m = await c.sendMessage('via undici');
     assert.equal(m.content, 'via undici');
+    const up = s.upgrades[s.upgrades.length - 1];
+    assert.match(up.headers.authorization, /^Bearer ey/);
+    assert.equal(up.headers['sec-websocket-protocol'], undefined);
   } finally {
     await s.close();
   }
@@ -441,6 +470,54 @@ test('a server-side close of every socket is retried with a fresh token and hist
     assert.deepEqual(seen, [], `history replay of ${before.id} is de-duplicated`);
     const after = await alice.sendMessage('after the drop');
     assert.equal(after.content, 'after the drop');
+  } finally {
+    await s.close();
+  }
+});
+
+test('pod drain: the going-away notice moves the client to a new socket with jitter; history is not duplicated', async () => {
+  const s = await startServer();
+  try {
+    const arn = 'arn:sdk:drain';
+    const alice = s.client(arn, 'alice', ['SEND_MESSAGE'], { random: () => 0 });
+    await alice.connect();
+    const before = await alice.sendMessage('before the drain');
+    const seen = collect(alice, 'message');
+    const closes = collect(alice, 'closed');
+    const goingAway = next(alice, 'goingAway');
+    const reconnecting = next(alice, 'reconnecting');
+    const upgradesBefore = s.upgrades.length;
+    chatWsServer.notifyGoingAway({ retryAfterMs: 50 });
+    const ga = await goingAway;
+    assert.deepEqual(ga, { reason: 'draining', reconnect: true, retryAfterMs: 50, reconnectInMs: 50 });
+    const ev = await reconnecting;
+    assert.equal(ev.close.outcome, 'going_away');
+    assert.ok(ev.delayMs <= 50, `delay ${ev.delayMs}`);
+    await next(alice, 'connected', (e) => e.reconnected);
+    assert.equal(s.upgrades.length, upgradesBefore + 1, 'one new socket');
+    await sleep(50);
+    assert.deepEqual(seen, [], `history replay of ${before.id} is de-duplicated`);
+    assert.deepEqual(closes, []);
+    assert.equal((await alice.sendMessage('after the move')).content, 'after the move');
+  } finally {
+    await s.close();
+  }
+});
+
+test('pod drain: a 1001 close without the notice is reconnected promptly', async () => {
+  const s = await startServer();
+  try {
+    const arn = 'arn:sdk:drain-close';
+    // A slow backoff, to show the 1001 path does not use it.
+    const alice = s.client(arn, 'alice', ['SEND_MESSAGE'], { reconnect: { baseDelayMs: 5000, maxDelayMs: 10000, maxAttempts: 3 } });
+    await alice.connect();
+    const reconnecting = next(alice, 'reconnecting');
+    chatWsServer.closeAllForDrain();
+    const ev = await reconnecting;
+    assert.equal(ev.close.outcome, 'going_away');
+    assert.equal(ev.close.code, 1001);
+    assert.ok(ev.delayMs <= 250, `delay ${ev.delayMs}`);
+    await next(alice, 'connected', (e) => e.reconnected);
   } finally {
     await s.close();
   }

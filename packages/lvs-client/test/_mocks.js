@@ -222,6 +222,11 @@ export class FakeWebSocket {
     this.readyState = 3;
     if (this.onclose) this.onclose();
   }
+  /** Test hook: the server closes the socket with `code`. */
+  _serverClose(code, reason = '') {
+    this.readyState = 3;
+    if (this.onclose) this.onclose({ code, reason, wasClean: true });
+  }
   /** Test hook: deliver an inbound frame. */
   _deliver(obj) {
     if (this.onmessage) this.onmessage({ data: JSON.stringify(obj) });

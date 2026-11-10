@@ -20,6 +20,9 @@ import {
   classifyChatClose,
   chatBackoffDelayMs,
   chatCodePointLength,
+  CHAT_SUBPROTOCOL,
+  CHAT_TOKEN_SUBPROTOCOL_PREFIX,
+  CHAT_EVENT_GOING_AWAY,
 } from '../src/index.js';
 
 const ARN = 'arn:aws:ivs:us-east-1:123:channel/chat';
@@ -152,7 +155,8 @@ test('classifyChatClose maps every documented close code', () => {
   assert.deepEqual(classifyChatClose(4029), { outcome: 'replaced', reconnect: false });
   assert.deepEqual(classifyChatClose(1009), { outcome: 'frame_too_large', reconnect: true });
   assert.deepEqual(classifyChatClose(1011), { outcome: 'server_error', reconnect: true });
-  for (const code of [1000, 1001, 1005, 1006]) assert.deepEqual(classifyChatClose(code), { outcome: 'connection_lost', reconnect: true });
+  assert.deepEqual(classifyChatClose(1001), { outcome: 'going_away', reconnect: true });
+  for (const code of [1000, 1005, 1006]) assert.deepEqual(classifyChatClose(code), { outcome: 'connection_lost', reconnect: true });
   assert.deepEqual(classifyChatClose(4999), { outcome: 'rejected', reconnect: false });
   assert.equal(CHAT_CLOSE_CODES.BANNED, 4003);
 });
@@ -172,18 +176,29 @@ test('chatBackoffDelayMs doubles, caps and jitters within [cap/2, cap]', () => {
 
 // ── Connecting ────────────────────────────────────────────────────────
 
-test('connect sends the token as a Bearer header and resolves on open', async () => {
+test('by default the token travels in the subprotocol, never in the URL, and connect resolves on open', async () => {
   reset();
-  const c = makeClient();
+  const tok = chatToken();
+  const c = makeClient({ token: tok });
   const states = [];
   c.on('stateChanged', (s) => states.push(s));
   await c.connect();
   const ws = lastSocket();
   assert.equal(ws.url, `ws://lvs.test/api/channels/${encodeURIComponent(ARN)}/chat/socket`);
-  assert.match(ws.opts.headers.Authorization, /^Bearer ey/);
+  assert.deepEqual(ws.opts, [CHAT_SUBPROTOCOL, `${CHAT_TOKEN_SUBPROTOCOL_PREFIX}${tok}`]);
+  assert.equal(CHAT_SUBPROTOCOL, 'lvs.chat.v1');
+  assert.equal(CHAT_TOKEN_SUBPROTOCOL_PREFIX, 'lvs.bearer.');
   assert.deepEqual(states, ['connecting', 'connected']);
   assert.equal(c.userId, 'alice');
   assert.equal(c.channelArn, ARN);
+  c.disconnect();
+});
+
+test('header transport sends the token as a Bearer header', async () => {
+  reset();
+  const c = makeClient({ tokenTransport: 'header' });
+  await c.connect();
+  assert.match(lastSocket().opts.headers.Authorization, /^Bearer ey/);
   c.disconnect();
 });
 
@@ -286,6 +301,83 @@ for (const [code, outcome] of [[4001, 'kicked'], [4003, 'banned'], [4029, 'repla
   });
 }
 
+// ── Pod drain ─────────────────────────────────────────────────────────
+
+function goingAway(ws, retryAfterMs = '40') {
+  ws.deliver({
+    Type: 'EVENT', Id: 'g1', EventName: CHAT_EVENT_GOING_AWAY,
+    Attributes: { Reason: 'draining', Reconnect: 'true', RetryAfterMs: retryAfterMs }, SendTime: 't',
+  });
+}
+
+test('going-away: the client closes the old socket after the hint plus jitter and reconnects at once', async () => {
+  reset();
+  const c = makeClient({ random: () => 0.5 });
+  await c.connect();
+  const old = lastSocket();
+  const seen = [];
+  c.on('goingAway', (e) => seen.push(['goingAway', e]));
+  c.on('reconnecting', (e) => seen.push(['reconnecting', e.close.outcome, e.delayMs]));
+  c.on('closed', (e) => seen.push(['closed', e.outcome]));
+  goingAway(old);
+  // 40 ms hint + 0.5 of a 250 ms minimum jitter window.
+  assert.deepEqual(seen, [['goingAway', { reason: 'draining', reconnect: true, retryAfterMs: 40, reconnectInMs: 165 }]]);
+  await sleep(60);
+  assert.equal(FakeChatSocket.instances.length, 1, 'stays on the draining pod until the delay passes');
+  await sleep(400);
+  assert.deepEqual(old.closedWith, { code: 1000, reason: 'moving off a draining server' });
+  assert.equal(FakeChatSocket.instances.length, 2);
+  assert.deepEqual(seen.slice(1), [['reconnecting', 'going_away', 0]]);
+  await sleep(10);
+  assert.equal(c.state, 'connected');
+  c.disconnect();
+});
+
+test('going-away: a 1001 close before the move waits out the remaining delay, then reconnects', async () => {
+  reset();
+  const c = makeClient({ random: () => 0 });
+  await c.connect();
+  goingAway(lastSocket(), '120');
+  await sleep(20);
+  const reconnecting = [];
+  c.on('reconnecting', (e) => reconnecting.push(e));
+  lastSocket().serverClose(1001, 'server going away');
+  assert.equal(reconnecting.length, 1);
+  assert.equal(reconnecting[0].close.outcome, 'going_away');
+  assert.ok(reconnecting[0].delayMs > 0 && reconnecting[0].delayMs <= 100, `the remaining part of 120 ms, not a new wait: ${reconnecting[0].delayMs}`);
+  await sleep(30);
+  assert.equal(FakeChatSocket.instances.length, 1);
+  await sleep(300);
+  assert.equal(FakeChatSocket.instances.length, 2);
+  assert.equal(c.state, 'connected');
+  c.disconnect();
+});
+
+test('a bare 1001 close reconnects within the short going-away jitter, not the backoff', async () => {
+  reset();
+  const c = makeClient({ random: () => 1, reconnect: { baseDelayMs: 5000, maxDelayMs: 10000, maxAttempts: 3 } });
+  await c.connect();
+  const reconnecting = [];
+  c.on('reconnecting', (e) => reconnecting.push(e));
+  lastSocket().serverClose(1001, '');
+  assert.equal(reconnecting[0].close.outcome, 'going_away');
+  assert.ok(reconnecting[0].delayMs <= 250, `delay ${reconnecting[0].delayMs}`);
+  await sleep(300);
+  assert.equal(c.state, 'connected');
+  c.disconnect();
+});
+
+test('disconnect() during a going-away wait cancels the move', async () => {
+  reset();
+  const c = makeClient();
+  await c.connect();
+  goingAway(lastSocket(), '30');
+  c.disconnect();
+  await sleep(350);
+  assert.equal(FakeChatSocket.instances.length, 1);
+  assert.equal(c._moveTimer, null);
+});
+
 test('a moderator disconnect of this user carries the USER_DISCONNECTED reason into the close', async () => {
   reset();
   const c = makeClient();
@@ -300,7 +392,7 @@ test('a moderator disconnect of this user carries the USER_DISCONNECTED reason i
   assert.equal(c.lastClose.reason, 'spam');
 });
 
-for (const code of [1006, 1005, 1011, 1009, 1001]) {
+for (const code of [1006, 1005, 1011, 1009]) {
   test(`close ${code} reconnects with backoff and de-duplicates the history replay`, async () => {
     reset();
     const c = makeClient();

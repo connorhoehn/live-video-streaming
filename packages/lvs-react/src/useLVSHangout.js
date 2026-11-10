@@ -143,6 +143,10 @@ export function _reconcileTrackSubs(subsMap, seenTracks, scheduleRefresh) {
  * while a leg re-subscribed (lvs-client 0.4.5, `code: 'LVS_AUTH_REJECTED'`),
  * or the SFU stayed unreachable past the client's outage grace — it was
  * restarted or went away mid-call (lvs-client 0.4.6, `'LVS_UNREACHABLE'`).
+ * The stage socket's final closes for a kick (4410, `'LVS_KICKED'`) or a
+ * refused subscribe (4403, `'LVS_STAGE_FORBIDDEN'`) are not rejoinable — a
+ * rejoin would be refused again — so they reach `error`; a final 4401 is
+ * `'LVS_AUTH_REJECTED'` and rejoinable with a fresh token.
  * Exported for tests.
  */
 export function _isRejoinableClientError(err) {
