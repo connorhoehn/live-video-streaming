@@ -5,6 +5,18 @@
  */
 
 import type { ReactNode } from 'react';
+import type {
+  LvsChatClient,
+  LvsChatClientOptions,
+  LvsChatCloseInfo,
+  LvsChatConnectionState,
+  LvsChatError,
+  LvsChatMessage,
+  LvsChatMessageDeletedEvent,
+  LvsChatPinnedMessage,
+  LvsChatSlowModeState,
+  LvsChatUserDisconnectedEvent,
+} from '@connorhoehn/lvs-client';
 
 // -----------------------------------------------------------------------------
 // LVSProvider
@@ -405,6 +417,103 @@ export interface UseLVSHlsPlayerResult {
 }
 /** Composes the LVS DVR playlist URL for a time window. No network, no DOM. */
 export function useLVSHlsPlayer(opts: UseLVSHlsPlayerOptions): UseLVSHlsPlayerResult;
+
+// -----------------------------------------------------------------------------
+// useLVSChat — LVS chat socket (lvs-client LvsChatClient)
+// -----------------------------------------------------------------------------
+
+export interface UseLVSChatOptions {
+  /** Chat token (POST /api/channels/:arn/chat-tokens). A new value is used on the next reconnect, and reconnects a session a token can fix (unauthorized, expired, ...). */
+  token?: string | null;
+  /** Fresh chat token for every connect and reconnect; takes precedence over `token`. */
+  getAuthToken?: () => string | Promise<string>;
+  /** Defaults to the token's `arn` claim. */
+  channelArn?: string;
+  /** Defaults to <LVSProvider baseUrl>. */
+  baseUrl?: string;
+  /** Default true. False (or no baseUrl / token) closes the socket. */
+  enabled?: boolean;
+  /** Messages kept in `messages`, oldest dropped first (default 200). Read once per hook instance. */
+  maxMessages?: number;
+  /** Passed to LvsChatClient; endpoint / channelArn / getAuthToken are set by the hook. */
+  clientOptions?: Omit<LvsChatClientOptions, 'endpoint' | 'channelArn' | 'token' | 'getAuthToken'>;
+}
+
+export interface LVSChatState {
+  connectionState: LvsChatConnectionState;
+  /** Oldest first, de-duplicated on id, deletes applied. */
+  messages: readonly LvsChatMessage[];
+  pinnedMessage: LvsChatPinnedMessage | null;
+  slowMode: LvsChatSlowModeState;
+  /** Epoch ms before which a send will be refused (from the last RATE_LIMITED / SLOW_MODE error), or null. */
+  cooldownUntil: number | null;
+  /** The last failure: a refused action, an unsolicited server ERROR, or how the session ended. */
+  error: LvsChatError | Error | null;
+  /** How the socket last ended (null while connected). */
+  closeInfo: LvsChatCloseInfo | null;
+  userId: string | null;
+  isModerator: boolean;
+}
+
+export interface UseLVSChatResult extends LVSChatState {
+  /** Rejects (and sets `error`) on a local limit, a server refusal, a timeout or a closed socket. */
+  sendMessage(content: string, options?: { attributes?: Record<string, unknown>; requestId?: string }): Promise<LvsChatMessage>;
+  deleteMessage(id: string, options?: { reason?: string }): Promise<LvsChatMessageDeletedEvent>;
+  disconnectUser(userId: string, options?: { reason?: string }): Promise<LvsChatUserDisconnectedEvent>;
+  pinMessage(messageId: string): Promise<unknown>;
+  unpinMessage(): Promise<void>;
+  /** Needs clientOptions.readToken. */
+  refreshSlowMode(): Promise<number>;
+  /** Reconnect after the session ended (kicked, retries exhausted, ...). */
+  reconnect(): Promise<void>;
+  clearError(): void;
+}
+
+export function useLVSChat(opts: UseLVSChatOptions): UseLVSChatResult;
+
+export const DEFAULT_MAX_MESSAGES: number;
+export const TOKEN_RECOVERABLE_OUTCOMES: readonly string[];
+export const EMPTY_CHAT_STATE: Readonly<LVSChatState>;
+
+export type LVSChatAction =
+  | { type: 'state'; state: LvsChatConnectionState }
+  | { type: 'connected'; userId?: string | null; isModerator?: boolean }
+  | { type: 'message'; message: LvsChatMessage }
+  | { type: 'deleted'; id: string }
+  | { type: 'pinned'; pin: LvsChatPinnedMessage }
+  | { type: 'unpinned'; messageId?: string }
+  | { type: 'slowMode'; slowMode: LvsChatSlowModeState }
+  | { type: 'error'; error: Error; now?: number }
+  | { type: 'closed'; info: LvsChatCloseInfo; error?: Error }
+  | { type: 'clearError' }
+  | { type: 'reset' };
+
+export function reduceChatState(state: LVSChatState, action: LVSChatAction, opts?: { maxMessages?: number }): LVSChatState;
+
+/** The framework-free store behind useLVSChat (reference-counted start, microtask-settled). */
+export interface LVSChatSession {
+  getSnapshot(): LVSChatState;
+  subscribe(listener: () => void): () => void;
+  /** Want a client for `config`, identified by `key`; returns its release function. */
+  start(key: string, config: LvsChatClientOptions): () => void;
+  readonly client: LvsChatClient | null;
+  sendMessage: UseLVSChatResult['sendMessage'];
+  deleteMessage: UseLVSChatResult['deleteMessage'];
+  disconnectUser: UseLVSChatResult['disconnectUser'];
+  pinMessage: UseLVSChatResult['pinMessage'];
+  unpinMessage: UseLVSChatResult['unpinMessage'];
+  refreshSlowMode: UseLVSChatResult['refreshSlowMode'];
+  reconnect(): Promise<void>;
+  tokenChanged(): void;
+  clearError(): void;
+  dispose(): void;
+}
+
+export function createChatSession(opts?: {
+  createClient?: (config: LvsChatClientOptions) => LvsChatClient;
+  maxMessages?: number;
+  now?: () => number;
+}): LVSChatSession;
 
 // -----------------------------------------------------------------------------
 // Transport / SDP / JWT helpers

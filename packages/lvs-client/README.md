@@ -131,6 +131,111 @@ if (screen) {
 Listeners follow Node-style `on / off / once`. Throwing listeners are
 caught and reported via `error`.
 
+## Chat
+
+`LvsChatClient` talks to LVS chat, the IVS Chat-shaped socket at
+`/api/channels/:arn/chat/socket`. It is independent of `LvsClient`: chat
+uses its own token (`POST /api/channels/:arn/chat-tokens`, minted by your
+backend with the admin token) and its own socket. The wire contract is
+`docs/chat-client-contract.md` in the live-video-streaming repo.
+
+```ts
+import { LvsChatClient } from '@connorhoehn/lvs-client';
+
+const chat = new LvsChatClient({
+  endpoint: 'https://my-cluster.example',
+  // Called before every connect and reconnect. Or pass `token` for a fixed one.
+  getAuthToken: () => fetch('/my-backend/chat-token').then((r) => r.text()),
+  channelArn: 'arn:aws:ivs:…:channel/abc', // defaults to the token's `arn` claim
+});
+
+chat.on('message', (m) => render(m.sender.userId, m.content, m.attributes));
+chat.on('messageDeleted', ({ id }) => remove(id));
+chat.on('pinned', (pin) => showPin(pin.message));
+chat.on('unpinned', () => hidePin());
+chat.on('closed', (info) => {
+  // 'kicked' (4001), 'banned' (4003), 'replaced' (4029), 'unauthorized',
+  // 'token_expired', 'unreachable', ... — the client will not retry these.
+  showEnded(info.outcome, info.reason);
+});
+
+await chat.connect();
+
+try {
+  const sent = await chat.sendMessage('hello', { attributes: { color: 'red' } });
+  console.log('delivered as', sent.id);
+} catch (err) {
+  // err.code: CONTENT_TOO_LONG, TOO_MANY_ATTRIBUTES, ATTRIBUTES_TOO_LARGE,
+  // FRAME_TOO_LARGE (refused locally), RATE_LIMITED / SLOW_MODE (with
+  // err.retryAfterMs), REVIEW_DENIED, CAPABILITY_DENIED, TIMEOUT, ...
+}
+
+chat.disconnect(); // closes the socket, cancels reconnects and request timers
+```
+
+What it does:
+
+- **Token transport.** `Authorization: Bearer` where the WebSocket
+  implementation can set headers (Node's built-in `WebSocket`, the `ws`
+  package); `?token=` in browsers, which LVS accepts only with
+  `LVS_LEGACY_QUERY_TOKEN_ENABLED=true` (or behind a proxy that adds the
+  header). Force either with `tokenTransport: 'header' | 'query'`.
+- **Refused before connecting**: a token that is not a chat token
+  (`token_type_mismatch`), is for another channel (`channel_mismatch`) or has
+  expired (`token_expired`) — the server would refuse it, so no socket opens.
+- **Limits** (`CHAT_LIMIT_DEFAULTS`, override with `limits` when the server's
+  `CHAT_*` env differs): 500 code points of content, 10 attributes, 1024
+  bytes of attribute keys plus values, 256-code-point reasons, 128-character
+  ids, 8192-byte frames. Over-limit actions reject with an
+  `LvsChatLimitError` and nothing is sent; the server would otherwise answer
+  400, or close the whole socket (1009) for an oversized frame.
+  `validateChatMessage()` runs the same check, e.g. as the user types.
+- **Rate limit and slow mode.** A `429` rejects the send with `RATE_LIMITED`
+  or `SLOW_MODE` and the server's `retryAfterMs`; sends inside that wait are
+  then refused locally with the time left. LVS does not announce slow-mode
+  changes, so `slowMode` (`slowModeChanged`) is learnt from refusals, or from
+  `refreshSlowMode()` when you pass `readToken` (a stage token, playback
+  token or stream key — the route does not accept chat tokens). Tokens with
+  `DELETE_MESSAGE` / `DISCONNECT_USER` are exempt (`slowMode.exempt`).
+- **History.** LVS replays the last 50 messages (and the current pin) on
+  every connect. `message` fires once per message id, so a reconnect does
+  not duplicate them.
+- **Reconnect.** Closes 1005 / 1006 / 1001 / 1011 / 1009 and failed upgrades
+  with an unknown status are retried with exponential backoff and equal
+  jitter (`reconnect: { baseDelayMs: 500, maxDelayMs: 30000, maxAttempts: 12 }`),
+  `getAuthToken()` being called before each attempt; after `maxAttempts` the
+  session ends as `unreachable`. A moderator disconnect (4001), a ban
+  (4003), a newer socket of the same user (4029) and a 401 / 403 upgrade end
+  the session at once. Browsers hide the status of a refused upgrade, so
+  there a bad token looks like a dropped connection until the attempts run
+  out.
+- **Moderation.** `deleteMessage(id, { reason })` and
+  `disconnectUser(userId, { reason })` (token capabilities `DELETE_MESSAGE`,
+  `DISCONNECT_USER`) resolve when the server's broadcast arrives;
+  `pinMessage(id)` / `unpinMessage()` call `PUT` / `DELETE /chat/pin` with
+  the same moderator token.
+
+`connect()` resolves when the socket opens. LVS checks bans after the
+upgrade, so a banned user's `connect()` resolves and `closed` (`banned`)
+follows straight away. The server ignores frames that arrive while it is
+still replaying history, so a send issued in the first moments of a
+connection can end in `TIMEOUT` (`requestTimeoutMs`, default 15 s).
+
+| Event              | Payload |
+|--------------------|---------|
+| `stateChanged`     | `'disconnected' \| 'connecting' \| 'connected' \| 'reconnecting'` |
+| `connected`        | `{ reconnected }` |
+| `message`          | `{ id, requestId, content, attributes, sendTime, sender: { userId, attributes } }` |
+| `messageDeleted`   | `{ id, reason, deleteTime }` |
+| `userDisconnected` | `{ userId, reason, disconnectTime, self }` |
+| `pinned`           | `{ eventId, messageId, pinTime, message }` (also `chat.pinnedMessage`) |
+| `unpinned`         | `{ messageId, reason: 'UNPINNED' \| 'MESSAGE_DELETED' }` |
+| `event`            | every `EVENT` frame, `{ id, eventName, attributes, sendTime }` |
+| `slowModeChanged`  | `{ intervalSeconds, cooldownUntil, exempt }` |
+| `serverError`      | an `ERROR` that answers no request (e.g. the connection-limit notice before 4029) |
+| `reconnecting`     | `{ attempt, delayMs, close }` |
+| `closed`           | `{ outcome, code, reason, status?, willReconnect: false }` |
+
 ## Lower-level building blocks
 
 If you need to compose your own flow (e.g. for an embedder or a custom
@@ -166,9 +271,11 @@ Side-by-side migration examples: see
 npm test
 ```
 
-The SDK's 41-test suite uses `node:test` with in-memory mocks for
+The SDK's suite uses `node:test` with in-memory mocks for
 `RTCPeerConnection`, `WebSocket`, and `fetch` — no browser, no live
-cluster needed for unit verification.
+cluster needed for unit verification. The chat client is also run against
+the real chat server code in process by `test/chat-client-sdk.test.js` at
+the repo root (`node --test test/chat-client-sdk.test.js`).
 
 For end-to-end testing against a live cluster, see
 `../realtime-examples/e2e/calls/` and `../realtime-examples/e2e/hangout/`.

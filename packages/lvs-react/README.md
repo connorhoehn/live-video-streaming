@@ -76,3 +76,51 @@ peer dependency without touching the registry.
 - Transport re-exports (`whipPublish`, `whepPublish`, `fetchIceServers`, `LVSApiError`,
   `waitForIceGather`, `formatBitrate`, `classifyNetQ`, `decodeJwt`, `decodeArn`) — proxy to
   `@connorhoehn/lvs-client` helpers (or thin local helpers where lvs-client doesn't cover).
+- `useLVSChat` — LVS chat (below). Not part of realtime-modules' surface; additive.
+
+## Chat: `useLVSChat`
+
+A hook over lvs-client's `LvsChatClient` (one chat socket per hook). It
+holds the message list and the rest of the chat state; it renders nothing.
+
+```jsx
+import { useLVSChat } from '@connorhoehn/lvs-react';
+
+function Chat({ chatToken }) {
+  const {
+    messages,          // oldest first, de-duplicated, deletes applied (last 200)
+    pinnedMessage,     // { messageId, message, pinTime } | null
+    connectionState,   // 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
+    closeInfo,         // how the socket last ended: { outcome: 'banned' | 'kicked' | ... }
+    slowMode,          // { intervalSeconds, cooldownUntil, exempt }
+    cooldownUntil,     // epoch ms a RATE_LIMITED / SLOW_MODE refusal asked us to wait until
+    error,             // last LvsChatError (refused send, server ERROR, session end)
+    sendMessage, deleteMessage, disconnectUser, pinMessage, unpinMessage,
+    reconnect, clearError, isModerator, userId,
+  } = useLVSChat({ token: chatToken }); // baseUrl from <LVSProvider>, or pass baseUrl
+
+  // sendMessage rejects as well as setting `error`; catch it where you call it.
+  const send = (text) => sendMessage(text, { attributes: { color: 'red' } }).catch(() => {});
+}
+```
+
+- Options: `token` and/or `getAuthToken` (a chat token, not the stage token
+  LVSProvider's `getAuthToken` returns), `channelArn` (default: the token's
+  `arn`), `baseUrl` (default: LVSProvider), `enabled`, `maxMessages`,
+  `clientOptions` (passed to `LvsChatClient`: `tokenTransport`, `limits`,
+  `reconnect`, `readToken`, `WebSocketImpl`, ...).
+- A new `token` value is used on the next reconnect without closing the
+  socket; after a close a token can fix (`unauthorized`, `token_expired`,
+  `unreachable`, ...) it reconnects. A different user (`sub`), channel or
+  `baseUrl` replaces the socket and clears the state. A ban, kick or
+  replacement is never retried; `reconnect()` tries again on request.
+- StrictMode: connecting and closing settle in a microtask behind a
+  reference count, so the mount → unmount → mount double-invoke opens one
+  socket; unmount closes it and removes every listener and timer.
+- `createChatSession` and `reduceChatState` (the framework-free store and
+  reducer behind the hook) are exported for tests and non-React bindings.
+- Needs an `@connorhoehn/lvs-client` that exports `LvsChatClient` (the
+  release after 0.5.1). With an older one the rest of this package still
+  loads at runtime and the hook reports the problem in `error`; the
+  TypeScript declarations import the chat types from lvs-client and need
+  the new release.

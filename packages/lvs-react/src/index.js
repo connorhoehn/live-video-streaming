@@ -14,6 +14,14 @@ export { useLVSPublisher } from './useLVSPublisher.js';
 export { useLVSSubscriber } from './useLVSSubscriber.js';
 export { useLVSRecordings } from './useLVSRecordings.js';
 export { useLVSHlsPlayer } from './useLVSHlsPlayer.js';
+export {
+  useLVSChat,
+  createChatSession,
+  reduceChatState,
+  EMPTY_CHAT_STATE,
+  DEFAULT_MAX_MESSAGES,
+  TOKEN_RECOVERABLE_OUTCOMES,
+} from './useLVSChat.js';
 
 // Transport / SDP / JWT helpers — proxy to lvs-client where possible.
 export { whipPublish, whepPublish, whepTeardown, fetchIceServers, LVSApiError } from './transport.js';

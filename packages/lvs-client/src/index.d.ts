@@ -670,6 +670,330 @@ export class ConnectionQualityMonitor {
 }
 
 // -----------------------------------------------------------------------------
+// Chat (LVS chat socket, IVS Chat wire format)
+// -----------------------------------------------------------------------------
+
+/** The server's chat limits (src/chat/chatLimits.js). `Infinity` = no limit. */
+export interface LvsChatLimits {
+  /** CHAT_MAX_PAYLOAD_BYTES (8192): a larger frame closes the socket with 1009. */
+  maxPayloadBytes: number;
+  /** CHAT_MAX_MESSAGE_LENGTH (500), in Unicode code points. */
+  maxMessageLength: number;
+  /** CHAT_MAX_ATTRIBUTES (10). */
+  maxAttributes: number;
+  /** CHAT_MAX_ATTRIBUTES_BYTES (1024): UTF-8 bytes of keys plus values (non-strings as JSON). */
+  maxAttributesBytes: number;
+  /** CHAT_MAX_REASON_LENGTH (256), in code points. */
+  maxReasonLength: number;
+  /** RequestId, message Id and UserId (128, fixed on the server). */
+  maxIdentifierLength: number;
+}
+
+export const CHAT_LIMIT_DEFAULTS: Readonly<LvsChatLimits>;
+
+export const CHAT_CLOSE_CODES: Readonly<{
+  DISCONNECTED_BY_MODERATOR: 4001;
+  BANNED: 4003;
+  CONNECTION_REPLACED: 4029;
+  MESSAGE_TOO_BIG: 1009;
+  SERVER_ERROR: 1011;
+}>;
+
+export type LvsChatCapability = 'SEND_MESSAGE' | 'DELETE_MESSAGE' | 'DISCONNECT_USER' | 'VIEW_MESSAGES';
+
+export type LvsChatConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
+
+/**
+ * How a chat socket ended.
+ *
+ * Never retried by the client: `client` (disconnect()), `kicked` (4001, a
+ * moderator's DISCONNECT_USER), `banned` (4003), `replaced` (4029, a newer
+ * socket of the same user), `rejected` (another 4xxx), `unauthorized` /
+ * `forbidden` (the upgrade answered 401 / 403 — only visible where the
+ * WebSocket implementation reports it, e.g. the `ws` package),
+ * `token_type_mismatch` / `channel_mismatch` / `token_expired` (refused
+ * locally before connecting), `unreachable` (retries exhausted).
+ *
+ * Retried with backoff: `connection_lost` (1005 / 1006 / 1001 / ...),
+ * `server_error` (1011), `frame_too_large` (1009), `handshake_failed` (the
+ * upgrade failed with an unknown status), `token_unavailable` (getAuthToken
+ * threw).
+ */
+export type LvsChatCloseOutcome =
+  | 'client'
+  | 'kicked'
+  | 'banned'
+  | 'replaced'
+  | 'rejected'
+  | 'unauthorized'
+  | 'forbidden'
+  | 'token_type_mismatch'
+  | 'channel_mismatch'
+  | 'token_expired'
+  | 'unreachable'
+  | 'connection_lost'
+  | 'server_error'
+  | 'frame_too_large'
+  | 'handshake_failed'
+  | 'token_unavailable';
+
+export interface LvsChatCloseInfo {
+  outcome: LvsChatCloseOutcome;
+  /** WebSocket close code, or null when no socket was opened. */
+  code: number | null;
+  /** Close reason; for `kicked`, the moderator's reason when the USER_DISCONNECTED frame carried one. */
+  reason: string;
+  /** HTTP status of a refused upgrade, when known. */
+  status?: number;
+  /** For `unreachable`: the outcome of the last failed attempt. */
+  lastOutcome?: LvsChatCloseOutcome;
+  willReconnect: boolean;
+}
+
+export type LvsChatErrorCode =
+  // Refused locally before sending
+  | 'CONTENT_TOO_LONG'
+  | 'TOO_MANY_ATTRIBUTES'
+  | 'ATTRIBUTES_TOO_LARGE'
+  | 'REASON_TOO_LONG'
+  | 'IDENTIFIER_TOO_LONG'
+  | 'FRAME_TOO_LARGE'
+  | 'INVALID_ARGUMENT'
+  | 'CAPABILITY_MISSING'
+  | 'NOT_CONNECTED'
+  // ERROR frames from the server (also RATE_LIMITED / SLOW_MODE locally while a server wait is running)
+  | 'INVALID_REQUEST'
+  | 'CAPABILITY_DENIED'
+  | 'REVIEW_DENIED'
+  | 'RATE_LIMITED'
+  | 'SLOW_MODE'
+  | 'TOO_MANY_PENDING'
+  | 'CONNECTION_LIMIT'
+  | 'BANNED'
+  | 'SERVER_ERROR'
+  // Request / connection lifecycle
+  | 'TIMEOUT'
+  | 'CONNECTION_CLOSED'
+  | 'DISCONNECTED'
+  | 'KICKED'
+  | 'CONNECTION_REPLACED'
+  | 'UNAUTHORIZED'
+  | 'FORBIDDEN'
+  | 'TOKEN_TYPE_MISMATCH'
+  | 'CHANNEL_MISMATCH'
+  | 'TOKEN_EXPIRED'
+  | 'TOKEN_UNAVAILABLE'
+  | 'UNREACHABLE'
+  // HTTP control-plane calls (pin, slow mode)
+  | 'HTTP_ERROR';
+
+export class LvsChatError extends Error {
+  constructor(code: LvsChatErrorCode, message: string, fields?: { local?: boolean; errorCode?: number; retryAfterMs?: number; requestId?: string; status?: number; cause?: unknown });
+  readonly code: LvsChatErrorCode;
+  /** True when the client refused before anything reached the server. */
+  readonly local: boolean;
+  /** The server's numeric ErrorCode (400, 403, 406, 429, 500). */
+  readonly errorCode?: number;
+  /** Wait at least this long before sending again (rate limit, slow mode). */
+  readonly retryAfterMs?: number;
+  readonly requestId?: string;
+  /** HTTP status (refused upgrade, HTTP control-plane call). */
+  readonly status?: number;
+}
+
+/** A frame or field over one of the server's limits. */
+export class LvsChatLimitError extends LvsChatError {
+  constructor(code: LvsChatErrorCode, message: string, fields?: { field?: string; limit?: number; actual?: number });
+  readonly field?: string;
+  readonly limit?: number;
+  readonly actual?: number;
+}
+
+export interface LvsChatSender {
+  userId: string;
+  /** The `attributes` in the sender's chat token. */
+  attributes: Record<string, unknown>;
+}
+
+export interface LvsChatMessage {
+  id: string;
+  /** The sender's RequestId, when it gave one. */
+  requestId: string | null;
+  content: string;
+  attributes: Record<string, unknown>;
+  /** ISO-8601. */
+  sendTime: string | null;
+  sender: LvsChatSender;
+}
+
+export interface LvsChatPinnedMessage {
+  eventId: string | null;
+  messageId: string;
+  /** ISO-8601. */
+  pinTime: string | null;
+  /** The pinned message (requestId is not carried by the pin frame). */
+  message: LvsChatMessage;
+}
+
+export interface LvsChatMessageDeletedEvent {
+  id: string;
+  /** `''` when the moderator gave none. */
+  reason: string;
+  deleteTime: string | null;
+}
+
+export interface LvsChatUserDisconnectedEvent {
+  userId: string;
+  reason: string;
+  disconnectTime: string | null;
+  /** True when it is this client's user; the socket is closed with 4001 next. */
+  self: boolean;
+}
+
+export interface LvsChatUnpinnedEvent {
+  messageId: string;
+  /** `UNPINNED` (a moderator) or `MESSAGE_DELETED` (the pinned message was deleted). */
+  reason: 'UNPINNED' | 'MESSAGE_DELETED' | string;
+}
+
+/** Any EVENT frame, including `chat:pinned` / `chat:unpinned`. */
+export interface LvsChatEvent {
+  id: string | null;
+  eventName: string;
+  attributes: Record<string, string>;
+  sendTime: string | null;
+}
+
+/**
+ * Slow mode as far as this client knows. The server does not announce
+ * changes: `intervalSeconds` is known after refreshSlowMode() (null =
+ * unknown); `cooldownUntil` (epoch ms) is set by a slow-mode refusal and
+ * sends before it are refused locally with `SLOW_MODE`.
+ */
+export interface LvsChatSlowModeState {
+  intervalSeconds: number | null;
+  cooldownUntil: number | null;
+  /** This token has DELETE_MESSAGE or DISCONNECT_USER, which the server exempts from slow mode. */
+  exempt: boolean;
+}
+
+export interface LvsChatReconnectOptions {
+  /** Default true. */
+  enabled?: boolean;
+  /** First delay, doubled per attempt (default 500). */
+  baseDelayMs?: number;
+  /** Delay cap (default 30000). */
+  maxDelayMs?: number;
+  /** Consecutive failed attempts before giving up with `unreachable` (default 12). */
+  maxAttempts?: number;
+  /** A socket open this long resets the attempt count (default 10000). */
+  stableAfterMs?: number;
+}
+
+export interface LvsChatClientOptions {
+  /** Cluster origin, http(s):// or ws(s)://. */
+  endpoint: string;
+  /** Chat token (POST /api/channels/:arn/chat-tokens). Required unless getAuthToken is given. */
+  token?: string;
+  /** Called before every connect and reconnect; return a fresh chat token. */
+  getAuthToken?: () => string | Promise<string>;
+  /** Defaults to the token's `arn` claim. */
+  channelArn?: string;
+  /**
+   * How the token reaches the server. `header` (Authorization: Bearer)
+   * needs a WebSocket that takes `{ headers }` (Node's global WebSocket,
+   * the `ws` package). `query` (`?token=`) works in browsers but the
+   * server accepts it only with LVS_LEGACY_QUERY_TOKEN_ENABLED=true.
+   * `auto` (default): `query` in a browser, `header` elsewhere.
+   */
+  tokenTransport?: 'auto' | 'header' | 'query';
+  WebSocketImpl?: typeof WebSocket | (new (url: string, opts?: unknown) => WebSocket);
+  fetchImpl?: typeof fetch;
+  /** Stage token, playback token or stream key for GET /chat/slow-mode (refreshSlowMode). */
+  readToken?: string | (() => string | Promise<string>);
+  /** Override when the server's CHAT_* env differs from the defaults. `Infinity` / null = no limit. */
+  limits?: Partial<{ [K in keyof LvsChatLimits]: number | null }>;
+  /** `false` disables reconnecting. */
+  reconnect?: LvsChatReconnectOptions | false;
+  /** How long a send / delete / disconnect waits for the server (default 15000). */
+  requestTimeoutMs?: number;
+  /** How many message Ids are remembered for de-duplication (default 1000). */
+  dedupeWindow?: number;
+  /** Jitter source (default Math.random). */
+  random?: () => number;
+  /** Clock (default Date.now). */
+  now?: () => number;
+}
+
+export interface LvsChatClientEvents {
+  stateChanged: (state: LvsChatConnectionState) => void;
+  connected: (ev: { reconnected: boolean }) => void;
+  /** New messages only: history replays are de-duplicated on `id`. */
+  message: (message: LvsChatMessage) => void;
+  messageDeleted: (ev: LvsChatMessageDeletedEvent) => void;
+  userDisconnected: (ev: LvsChatUserDisconnectedEvent) => void;
+  pinned: (pin: LvsChatPinnedMessage) => void;
+  unpinned: (ev: LvsChatUnpinnedEvent) => void;
+  event: (ev: LvsChatEvent) => void;
+  slowModeChanged: (state: LvsChatSlowModeState) => void;
+  /** An ERROR frame that answers no pending request (e.g. the connection-limit notice before 4029). */
+  serverError: (err: LvsChatError) => void;
+  reconnecting: (ev: { attempt: number; delayMs: number; close: LvsChatCloseInfo }) => void;
+  /** The session ended and will not reconnect by itself. */
+  closed: (info: LvsChatCloseInfo) => void;
+  error: (err: Error) => void;
+}
+
+export class LvsChatClient {
+  constructor(opts: LvsChatClientOptions);
+  readonly state: LvsChatConnectionState;
+  readonly channelArn: string | null;
+  /** The token's `sub`. */
+  readonly userId: string | null;
+  readonly capabilities: LvsChatCapability[];
+  /** The token has DELETE_MESSAGE or DISCONNECT_USER. */
+  readonly isModerator: boolean;
+  readonly limits: Readonly<LvsChatLimits>;
+  readonly pinnedMessage: LvsChatPinnedMessage | null;
+  readonly slowMode: LvsChatSlowModeState;
+  readonly lastClose: LvsChatCloseInfo | null;
+  can(capability: LvsChatCapability): boolean;
+  /** Resolves when the socket opens; rejects (LvsChatError) when the session cannot be established. */
+  connect(): Promise<void>;
+  /** Close and stop reconnecting; pending requests reject with DISCONNECTED. Idempotent. */
+  disconnect(): void;
+  /** Resolves with the delivered message (matched by RequestId). */
+  sendMessage(content: string, options?: { attributes?: Record<string, unknown>; requestId?: string }): Promise<LvsChatMessage>;
+  /** Needs DELETE_MESSAGE. Resolves on the server's MESSAGE_DELETED. */
+  deleteMessage(id: string, options?: { reason?: string }): Promise<LvsChatMessageDeletedEvent>;
+  /** Needs DISCONNECT_USER. Resolves on the server's USER_DISCONNECTED. */
+  disconnectUser(userId: string, options?: { reason?: string }): Promise<LvsChatUserDisconnectedEvent>;
+  /** PUT /chat/pin with this (moderator) chat token. */
+  pinMessage(messageId: string): Promise<{ messageId: string; message: unknown; pinnedBy: unknown; pinTime: string } | null>;
+  /** DELETE /chat/pin with this (moderator) chat token. */
+  unpinMessage(): Promise<void>;
+  /** GET /chat/slow-mode with `readToken`; resolves the interval in seconds (0 = off). */
+  refreshSlowMode(): Promise<number>;
+  on<E extends keyof LvsChatClientEvents>(event: E, handler: LvsChatClientEvents[E]): this;
+  off<E extends keyof LvsChatClientEvents>(event: E, handler: LvsChatClientEvents[E]): this;
+  once<E extends keyof LvsChatClientEvents>(event: E, handler: LvsChatClientEvents[E]): this;
+  removeAllListeners(event?: keyof LvsChatClientEvents): this;
+  listenerCount(event: keyof LvsChatClientEvents): number;
+}
+
+/** Throws LvsChatLimitError when the message breaks the server's content / attribute limits. */
+export function validateChatMessage(message: { content: string; attributes?: Record<string, unknown> | null }, limits?: Partial<LvsChatLimits>): void;
+
+/** What a close code means: the outcome and whether the client reconnects by itself. */
+export function classifyChatClose(code: number): { outcome: LvsChatCloseOutcome; reconnect: boolean };
+
+/** Exponential backoff with equal jitter for reconnect `attempt` (1-based). */
+export function chatBackoffDelayMs(attempt: number, opts?: { baseDelayMs?: number; maxDelayMs?: number }, random?: () => number): number;
+
+/** Length in Unicode code points (the unit the server counts). */
+export function chatCodePointLength(s: string): number;
+
+// -----------------------------------------------------------------------------
 // Small utilities
 // -----------------------------------------------------------------------------
 

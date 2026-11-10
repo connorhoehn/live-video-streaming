@@ -17,6 +17,14 @@
  *   ConnectionQualityMonitor / computeQualityTier / extractQualityStats
  *                    — the getStats()-driven quality tiers the client emits
  *
+ * Chat (independent of LvsClient; one socket per channel):
+ *
+ *   LvsChatClient    — the IVS Chat-shaped chat socket (send, delete,
+ *                      disconnect, pins, history, reconnect)
+ *   LvsChatError / LvsChatLimitError, CHAT_LIMIT_DEFAULTS, CHAT_CLOSE_CODES,
+ *   validateChatMessage, classifyChatClose, chatBackoffDelayMs,
+ *   chatCodePointLength
+ *
  * The package ships as ESM source only — no build step, no CJS entry.
  * Modern Node (>=20) and bundlers consume it directly via the exports map.
  */
@@ -31,6 +39,17 @@ export { TypedEmitter } from './emitter.js';
 export { decodeJwtClaims } from './jwt.js';
 export { normalizeHttpOrigin, httpToWs, resolveResourceUrl, waitForIceGather } from './sdp.js';
 export { ConnectionQualityMonitor, computeQualityTier, extractQualityStats } from './quality-monitor.js';
+export {
+  LvsChatClient,
+  LvsChatError,
+  LvsChatLimitError,
+  CHAT_LIMIT_DEFAULTS,
+  CHAT_CLOSE_CODES,
+  validateChatMessage,
+  classifyChatClose,
+  chatBackoffDelayMs,
+  chatCodePointLength,
+} from './chat.js';
 
 // Must equal package.json "version" — test/exports-match-typings.test.js
 // enforces it. A literal rather than a JSON import so the package stays

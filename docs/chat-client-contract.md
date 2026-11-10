@@ -1,6 +1,6 @@
 # Chat client contract
 
-What a chat client (an SDK, or `@amazon-ivs/chat-messaging` pointed at LVS) must implement to talk to LVS chat as of commit `5daedc2` plus the moderation and pin routes mounted after it. The wire format follows AWS IVS Chat: PascalCase JSON frames over one WebSocket per channel. Everything here is taken from `src/chat/chatWsServer.js`, `src/chat/ChatHub.js`, `src/chat/chatLimits.js`, `src/chat/messageReview.js`, `src/chat/moderationLog.js` and the chat routes in `src/api/channels/`.
+What a chat client (an SDK, or `@amazon-ivs/chat-messaging` pointed at LVS) must implement to talk to LVS chat as of commit `5daedc2` plus the moderation and pin routes mounted after it. `@connorhoehn/lvs-client`'s `LvsChatClient` implements it (section 9), and `test/chat-client-sdk.test.js` runs that client against the server code in process. The wire format follows AWS IVS Chat: PascalCase JSON frames over one WebSocket per channel. Everything here is taken from `src/chat/chatWsServer.js`, `src/chat/ChatHub.js`, `src/chat/chatLimits.js`, `src/chat/messageReview.js`, `src/chat/moderationLog.js` and the chat routes in `src/api/channels/`.
 
 ## 1. Getting a token
 
@@ -31,13 +31,15 @@ The upgrade is refused with a bare HTTP status (no body) when:
 | Status | Cause |
 |---|---|
 | 401 | No token; a token that does not verify (bad signature, expired, not minted by LVS); `?token=` with the legacy flag off |
-| 403 | A valid LVS token of another type (a stage/participant token or anything that is not `aud: chat`) |
-| 403 | A chat token with no chat capability (cannot happen for tokens from the route above, which always carry `VIEW_MESSAGES`) |
+| 401 | A verified token whose type LVS cannot tell: an unknown `aud`, or an `aud: chat` token with a `role` claim or no chat capability (cannot happen for tokens from the route above, which always carry `VIEW_MESSAGES`). The capability check in `chatWsServer.js` that would answer 403 is never reached: the token-type check refuses these first |
+| 403 | A valid LVS stage (participant) token (`aud: stage`, or a token without `aud` that carries a media `role`) |
 | 403 | The token was minted for a different channel than the ARN in the URL |
+
+Browsers (and Node's built-in `WebSocket`) do not expose the status of a refused upgrade: the client sees an error and a close with code 1006, the same as a dropped connection. Only clients that can read the status (the `ws` package reports `Unexpected server response: 401`) can tell a refused token from a network failure. A client can detect the 403 cases itself before connecting, because the token's claims are readable: `aud` other than `chat`, an `arn` claim that differs from the channel, or an `exp` in the past.
 
 After the upgrade the server may still close the socket at once:
 
-- `4003` if the user is banned from the channel.
+- `4003` if the user is banned from the channel. The ban is checked after the upgrade, so the socket opens first and the close follows.
 - `1011` if the subscription failed for another reason (for example a Redis error during the ban lookup).
 
 Do not retry 401/403 upgrades with the same token.
@@ -51,6 +53,8 @@ In this order, before any live traffic is guaranteed:
 
 Clients should de-duplicate on `Id`: a live frame and its history copy can both arrive around the moment of connecting.
 
+The server attaches its handler for client frames only after the history and the pin have been sent. A frame the client sends before that (right after `open`, while the history is still being read from Redis) is dropped without an `ERROR`; with nothing marking the end of the replay, a client cannot tell when it is safe, so a send in that window simply goes unanswered. See `chatWsServer.js:179-201`.
+
 ## 4. Client → server actions
 
 Each frame is a JSON object with `Action` (case-insensitive) and an optional `RequestId` (string, at most 128 characters). The server echoes `RequestId` on an `ERROR` it sends for that action and on the resulting `MESSAGE`. A frame larger than the frame limit (`CHAT_MAX_PAYLOAD_BYTES`, default 8192 bytes) closes the socket with `1009` before it is parsed.
@@ -63,7 +67,7 @@ Each frame is a JSON object with `Action` (case-insensitive) and an optional `Re
 
 Send limits on `SEND_MESSAGE` (per user per channel, shared by every pod through Redis; per pod in memory when Redis is down): a token bucket of 5 messages (`CHAT_SEND_BURST`) refilled at one per second (`CHAT_SEND_REFILL_MS`), plus slow mode when it is on (section 6). Moderators (a token with `DELETE_MESSAGE` or `DISCONNECT_USER`) are exempt from slow mode but not from the bucket. A refused send consumes nothing.
 
-There is no acknowledgement frame for a successful action: success is the broadcast frame (`MESSAGE`, `MESSAGE_DELETED`, `USER_DISCONNECTED`) arriving, including on the sender's own socket. Match a sent message by its `RequestId`.
+There is no acknowledgement frame for a successful action: success is the broadcast frame (`MESSAGE`, `MESSAGE_DELETED`, `USER_DISCONNECTED`) arriving, including on the sender's own socket. Match a sent message by its `RequestId`. `MESSAGE_DELETED` and `USER_DISCONNECTED` do not carry the `RequestId`; match them by `Id` and `UserId`. An action's `ERROR` does carry it (when it was a string of at most 128 characters).
 
 ## 5. Server → client frames
 
@@ -91,7 +95,7 @@ There is no acknowledgement frame for a successful action: success is the broadc
 { "Type": "USER_DISCONNECTED", "UserId": "bob", "Reason": "", "DisconnectTime": "<ISO-8601>" }
 ```
 
-Sent to everyone in the channel, the disconnected user included; then that user's sockets on every pod are closed with `4001`.
+Sent to everyone in the channel, the disconnected user included; then that user's sockets on every pod are closed with `4001`. The close reason is `disconnected by admin` on the pod that handled the action and the moderator's `Reason` (or `disconnected by admin` when none) on the other pods. A `Reason` longer than 123 bytes cannot be a close reason: on the other pods the close throws, the error is swallowed and the user's socket stays open, no longer subscribed to the channel but still able to send (`ChatHub.js:336` passes it to `_closeUserSockets`, whose `ws.close` at `ChatHub.js:231` throws inside a `try`).
 
 Bans send no frame to the channel: the banned user's sockets are closed with `4003` and nobody else is told.
 
@@ -134,20 +138,22 @@ The connection limit: a user may hold 5 sockets per channel per pod (`CHAT_MAX_C
 
 ## 6. Slow mode
 
-A channel owner sets a minimum interval between two messages from the same user with `PUT /:arn/chat/slow-mode` (section 8), 0 to 3600 seconds. It applies on every pod from the next send. A user who sends too soon gets `ERROR 429` with `RetryAfterMs` set to the time left. Users whose token has `DELETE_MESSAGE` or `DISCONNECT_USER` are exempt. Clients are not notified when slow mode changes; read it with `GET /:arn/chat/slow-mode` if the UI needs to show it.
+A channel owner sets a minimum interval between two messages from the same user with `PUT /:arn/chat/slow-mode` (section 8), 0 to 3600 seconds. It applies on every pod from the next send. A user who sends too soon gets `ERROR 429` with `RetryAfterMs` set to the time left. Users whose token has `DELETE_MESSAGE` or `DISCONNECT_USER` are exempt. Clients are not notified when slow mode changes; read it with `GET /:arn/chat/slow-mode` if the UI needs to show it. That route does not accept a chat token (see **read** in section 8), so a chat-only client learns about slow mode from the `429` refusals unless the app also holds a stage token, a playback token or the stream key.
 
 ## 7. Close codes and reconnecting
 
 | Code | Meaning | Reconnect? |
 |---|---|---|
-| 4001 | Disconnected by a moderator (`DISCONNECT_USER`, HTTP DisconnectUser, or the admin chat-user disconnect) | No automatic reconnect. The token still works, so a deliberate reconnect is possible; leave that to the user or the app |
+| 4001 | Disconnected by a moderator (`DISCONNECT_USER`, HTTP DisconnectUser, or the admin chat-user disconnect). The `USER_DISCONNECTED` frame for this user arrives just before and carries the moderator's reason | No automatic reconnect. The token still works, so a deliberate reconnect is possible; leave that to the user or the app |
 | 4003 | Banned (on connect, or when the ban was issued) | No. Every reconnect is closed with 4003 until the ban is lifted or expires |
 | 4029 | Too many sockets for this user on this channel; a newer one replaced this one | No. Another tab or client of the same user is now connected |
 | 1009 | A frame exceeded the frame size limit | No automatic resend of the same frame. Fix the client; reconnecting is fine |
 | 1011 | Server error while subscribing the socket | Yes, with exponential backoff and jitter |
 | 1005 / 1006 | Closed without a status (server shutdown or pod drain closes sockets this way) or the connection dropped | Yes, with backoff. On reconnect, history is replayed again (de-duplicate on `Id`) |
 
-A 401 or 403 on the upgrade means the token is wrong, expired or for another channel: mint a new token rather than retrying.
+A 401 or 403 on the upgrade means the token is wrong, expired or for another channel: mint a new token rather than retrying. Where the status is not visible (browsers, section 2), retry a failed upgrade with backoff and a freshly minted token, and give up after a bounded number of attempts.
+
+`server.going-away` (the stage socket's drain notice) is not sent on the chat socket, and the shutdown sequence (`src/server.js`) does not close chat sockets: they drop when the process exits (1006).
 
 ## 8. HTTP control plane
 
@@ -158,7 +164,7 @@ Credentials used below:
 - **owner**: the admin token, the service token (`LVS_SERVICE_TOKEN`) or this channel's stream key. A participant (stage) token, a chat token or another channel's stream key → 403; none → 401; unknown channel → 404.
 - **moderator**: owner, or a chat token for this channel carrying `DELETE_MESSAGE` or `DISCONNECT_USER`.
 - **publisher**: the admin token, the channel's stream key, or a publisher stage token for the channel.
-- **read**: any credential for the channel, including a playback token.
+- **read**: the admin token, this channel's stream key, a stage (participant) token for the channel, or a playback token for it. Not a chat token: `channelAuth` (`src/auth/channelAuth.js`) accepts stage tokens only and answers 403 to a chat token.
 
 Rate limits: routes marked `chat.ban` share that budget (300 a minute per verified identity, 30 a minute per address for failed or missing credentials; admin, ops and service tokens are exempt). Over the limit → 429 with `Retry-After`.
 
@@ -183,3 +189,7 @@ Rate limits: routes marked `chat.ban` share that budget (300 a minute per verifi
 The store behind these is Redis. When Redis is configured but unreachable, writes answer 503 rather than applying to one pod only; without any Redis (single pod) moderation settings and the moderation log live in that pod's memory, and `PUT /chat/pin` answers 503 because pins are kept with the message history, which needs Redis.
 
 Every change made through these routes and the WS moderation actions is recorded in the channel's moderation log with who made it.
+
+## 9. Client SDK
+
+`@connorhoehn/lvs-client` ships `LvsChatClient` (`packages/lvs-client/src/chat.js`), and `@connorhoehn/lvs-react` the `useLVSChat` hook over it. The client implements this document: the token in the `Authorization` header where the WebSocket implementation can set one (Node) and in `?token=` in browsers; the limits of section 4 checked before sending; `ERROR` frames turned into typed rejections with `retryAfterMs`; history de-duplicated on `Id`; pins and unpins; the close codes of section 7 mapped to outcomes, with 4001 / 4003 / 4029 and refused upgrades never retried and everything else retried with exponential backoff and jitter.

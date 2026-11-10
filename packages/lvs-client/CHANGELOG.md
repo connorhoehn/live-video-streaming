@@ -5,6 +5,24 @@
 Not yet versioned; additive except where noted. A minor bump (0.6.0) fits
 the publish-identity change.
 
+- Chat client: `LvsChatClient` for LVS chat (`WS /api/channels/:arn/chat/socket`,
+  IVS Chat frames). Chat token from `token` or `getAuthToken()` (called
+  before every connect and reconnect), sent as a Bearer header (Node) or
+  `?token=` (browsers). `sendMessage(content, { attributes })` resolves with
+  the delivered message; `deleteMessage`, `disconnectUser`, `pinMessage`,
+  `unpinMessage`, `refreshSlowMode`. Events `message` (history de-duplicated
+  on id), `messageDeleted`, `userDisconnected`, `pinned`, `unpinned`,
+  `event`, `slowModeChanged`, `serverError`, `stateChanged`, `connected`,
+  `reconnecting`, `closed`. Close codes map to outcomes: 4001 `kicked`,
+  4003 `banned`, 4029 `replaced` and 401 / 403 upgrades are final; other
+  closes reconnect with exponential backoff and jitter. The server's limits
+  (content, attributes, reasons, ids, frame size) are checked before
+  sending (`LvsChatLimitError`); server refusals reject with
+  `LvsChatError` carrying a typed `code` and `retryAfterMs`. Also exported:
+  `LvsChatError`, `LvsChatLimitError`, `CHAT_LIMIT_DEFAULTS`,
+  `CHAT_CLOSE_CODES`, `validateChatMessage`, `classifyChatClose`,
+  `chatBackoffDelayMs`, `chatCodePointLength`.
+
 - Timed metadata for WebRTC viewers (LVS `timed.metadata` stage frame, the
   IVS PutMetadata equivalent). New client event `timedMetadata`
   `{ id, payload, startDate, channelArn }`; `payload` is the raw string (HLS

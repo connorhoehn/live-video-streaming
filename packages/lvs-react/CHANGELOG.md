@@ -5,6 +5,19 @@
 Needs a minor bump (0.8.0): `useLiveCaptions` is removed and the two
 recording hooks change shape.
 
+- **`useLVSChat`** (new, additive): LVS chat over lvs-client's
+  `LvsChatClient`. Options `{ token?, getAuthToken?, channelArn?, baseUrl?,
+  enabled?, maxMessages?, clientOptions? }`; result `{ messages,
+  pinnedMessage, connectionState, closeInfo, slowMode, cooldownUntil,
+  error, userId, isModerator, sendMessage, deleteMessage, disconnectUser,
+  pinMessage, unpinMessage, refreshSlowMode, reconnect, clearError }`. One
+  socket per hook, also under StrictMode; unmount closes it. A token prop
+  change does not reconnect a live socket. The store and reducer behind it
+  are exported as `createChatSession`, `reduceChatState`,
+  `EMPTY_CHAT_STATE`, `DEFAULT_MAX_MESSAGES`, `TOKEN_RECOVERABLE_OUTCOMES`.
+  Needs the lvs-client release that adds `LvsChatClient`; the peer range
+  should move to it when both are versioned.
+
 - **Removed `useLiveCaptions`** (and its `CaptionLine` /
   `UseLiveCaptionsOptions` types). It was a no-op; captions are relayed by
   the gateway, not LVS, so this package has nothing to implement it with.
