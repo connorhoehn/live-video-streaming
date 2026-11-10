@@ -46,6 +46,11 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | HYG-8 | a33bbde | Three dead scripts deleted (`init-pipe-links.js`, `validate-studio.sh`, `validate-dashboard.sh`); `scripts/README.md` indexes the rest. The four flag-flip validators were kept because Tiltfile buttons and other scripts still call them. |
 | HYG-9 | a33bbde | `eventemitter3` and `js-yaml` removed, `socket.io-client` moved to devDependencies; lockfile changed 14 lines. `mediasoup-client` kept: `src/core/WebServer.js:30` serves files from it. `jsonwebtoken`→`jose`, dependabot and `wcli/go.sum` not done. |
 | HYG-10 | a33bbde | `package.json` `main`/`author` fixed, MIT `LICENSE` added, `.dockerignore` added, nine `.tmp` recordings untracked, `signaling` block removed from `config.json`, five test files renamed to functional names. |
+| OPS-1 | 408a53b | SIGTERM now drains: draining flag, `server.going-away` frame on stage sockets, ownership release, wait up to `DRAIN_TIMEOUT_MS` (20s) for sessions and recordings, teardown under `SHUTDOWN_TEARDOWN_MS` (25s), force-exit at 45s. Checked by booting the server locally on spare ports, probing it, and sending SIGTERM (clean exit in 2s with no sessions). Not exercised with live sessions or in a cluster. |
+| OPS-3 | 408a53b | `/api/health/live` (workers only) and `/api/health/ready` (workers, cluster joined, not draining, Redis). `/api/health` keeps its shape with liveness semantics. k8s probes updated; grace period 60s. |
+| OPS-4 | 408a53b | One Redis client for the process lifetime with unbounded reconnect; readiness reflects Redis. Trade-off: while Redis is down, commands queue instead of failing fast. `singletons.js` still skips startup when Redis is down at boot (follow-up). |
+| MED-9 | 408a53b | Dead mediasoup workers are respawned with backoff (6 attempts / 60s); liveness fails when exhausted. |
+| MED-8 (part) | 408a53b | `uncaughtException` teardown has a force-exit timer; shutdown stops HLS muxers and closes all workers. The ffmpeg-spawn `error` listener in `HlsMuxer.js` is still open. |
 
 ## Skipped
 
