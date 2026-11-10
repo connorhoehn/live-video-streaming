@@ -85,9 +85,12 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50 }) {
     }
     let payload;
     try {
-      payload = verify(token, secret ? { secret } : undefined);
+      // Only chat tokens open the chat socket; a stage token is refused here.
+      payload = verify(token, { ...(secret ? { secret } : {}), tokenType: 'chat' });
     } catch (e) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      // A validly signed token of the wrong type is forbidden, not unauthenticated.
+      const wrongType = e && e.code === 'TOKEN_TYPE_MISMATCH';
+      socket.write(wrongType ? 'HTTP/1.1 403 Forbidden\r\n\r\n' : 'HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
       return;
     }

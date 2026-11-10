@@ -6,7 +6,8 @@
  * Accepted, each scoped to :arn:
  *   - ADMIN_TOKEN as a Bearer header (platform-api's server-side reads)
  *   - the channel's stream key (Bearer)
- *   - a participant JWT minted for this arn (Bearer)
+ *   - a stage (participant) JWT minted for this arn (Bearer); chat tokens
+ *     are refused
  *   - a playback token for this arn (Bearer, or `?token=` when the route
  *     allows it: a <video src> or <img src> cannot send headers)
  *

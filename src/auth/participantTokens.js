@@ -17,8 +17,18 @@ function metrics() {
   return _metrics;
 }
 
+// Token types. Stage (participant) tokens and chat tokens are signed with the
+// same key, so each carries `aud` naming its type plus `iss`, the same shape
+// playback tokens use (src/auth/playbackAuth.js: aud 'playback').
+const TOKEN_ISSUER = 'live-video-streaming';
+const TOKEN_TYPE_STAGE = 'stage';
+const TOKEN_TYPE_CHAT = 'chat';
+const TOKEN_TYPES = Object.freeze({ STAGE: TOKEN_TYPE_STAGE, CHAT: TOKEN_TYPE_CHAT });
+const STAGE_ROLES = new Set(['publisher', 'subscriber']);
+
 /**
  * Mint a participant token (mirrors AWS IVS Stages CreateParticipantToken).
+ * Carries aud 'stage' and iss TOKEN_ISSUER.
  *
  * Wave 5 (lvs-react migration) added the canonical identifier claims:
  *
@@ -41,7 +51,7 @@ function metrics() {
  */
 function sign({ arn, role, userId, participantId, displayName, ttlSeconds = 3600 }) {
   if (!arn) throw new Error('arn required');
-  if (role !== 'publisher' && role !== 'subscriber') throw new Error('invalid role');
+  if (!STAGE_ROLES.has(role)) throw new Error('invalid role');
   // NOTE: an earlier LVS_ISSUE_ADMIN_TOKEN escape hatch lived here —
   // returning the literal ADMIN_TOKEN as the participant token. That
   // broke lvs-react v0.3.0 which depends on `decodeArn(stageToken)` to
@@ -59,7 +69,7 @@ function sign({ arn, role, userId, participantId, displayName, ttlSeconds = 3600
   const mid = userId ? deriveMemberId(arn, userId) : null;
   const legacyPid = participantId ? String(participantId) : (mid || null);
 
-  const claims = { arn, role };
+  const claims = { arn, role, aud: TOKEN_TYPE_STAGE, iss: TOKEN_ISSUER };
   if (userId) claims.sub = String(userId);
   if (mid) claims.mid = mid;
   // participantId stays as the load-bearing per-tab key for legacy clients
@@ -105,7 +115,7 @@ function signChat({ arn, userId, capabilities = [], attributes, ttlSeconds = 360
   const caps = Array.from(new Set(['VIEW_MESSAGES', ...capabilities]))
     .filter((c) => CHAT_CAPABILITIES.has(c));
   const k = activeKey();
-  const claims = { arn, sub: String(userId), capabilities: caps };
+  const claims = { arn, sub: String(userId), capabilities: caps, aud: TOKEN_TYPE_CHAT, iss: TOKEN_ISSUER };
   if (attributes && typeof attributes === 'object') claims.attributes = attributes;
   const tok = jwt.sign(claims, k.privateKey, {
     algorithm: 'RS256',
@@ -145,7 +155,84 @@ function decodeHeader(token) {
   } catch (_) { return null; }
 }
 
-function verify(token, _opts) {
+/**
+ * Classify verified claims as a stage or chat token, or null if they are
+ * neither.
+ *
+ * Typed tokens (`aud` present) must name a known type and be consistent with
+ * it: 'stage' needs a media role and no capabilities; 'chat' needs a chat
+ * capability and no role. With `checkIssuer` (set for RS256 tokens, which
+ * only this service signs) a typed token must also carry our `iss`; the
+ * HS256 fallback leaves it off because those tokens name external issuers.
+ *
+ * Tokens minted before `aud` existed are classified by the claims they
+ * already carry. sign() always set a media role and never capabilities;
+ * signChat() always set VIEW_MESSAGES and never a role — so the two shapes are
+ * disjoint and the inference is exact. Anything else (both, neither, an
+ * unknown role such as 'admin') is unclassifiable.
+ *
+ * @param {object} claims  verified JWT payload
+ * @param {{checkIssuer?: boolean}} [opts]
+ * @returns {'stage'|'chat'|null}
+ */
+function classifyTokenType(claims, { checkIssuer = false } = {}) {
+  if (!claims || typeof claims !== 'object') return null;
+  const hasMediaRole = STAGE_ROLES.has(claims.role);
+  const hasRoleClaim = claims.role !== undefined;
+  const hasCapsClaim = claims.capabilities !== undefined;
+  const stageShaped = hasMediaRole && !hasCapsClaim;
+  const chatShaped = hasChatCapability(claims) && !hasRoleClaim;
+
+  if (claims.aud === undefined) {
+    if (stageShaped) return TOKEN_TYPE_STAGE;
+    if (chatShaped) return TOKEN_TYPE_CHAT;
+    return null;
+  }
+  if (checkIssuer && claims.iss !== TOKEN_ISSUER) return null;
+  if (claims.aud === TOKEN_TYPE_STAGE) return stageShaped ? TOKEN_TYPE_STAGE : null;
+  if (claims.aud === TOKEN_TYPE_CHAT) return chatShaped ? TOKEN_TYPE_CHAT : null;
+  return null;
+}
+
+function tokenTypeError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+/**
+ * Throw unless `claims` classify as `expected` (or as any known type when
+ * `expected` is omitted). Returns the classified type.
+ */
+function assertTokenType(claims, expected, classifyOpts) {
+  if (expected !== undefined && expected !== TOKEN_TYPE_STAGE && expected !== TOKEN_TYPE_CHAT) {
+    throw new Error(`unknown tokenType expectation: ${expected}`);
+  }
+  const tokenType = classifyTokenType(claims, classifyOpts);
+  if (!tokenType) throw tokenTypeError('TOKEN_TYPE_UNKNOWN', 'token is neither a stage nor a chat token');
+  if (expected && tokenType !== expected) {
+    throw tokenTypeError('TOKEN_TYPE_MISMATCH', `expected a ${expected} token, got a ${tokenType} token`);
+  }
+  return tokenType;
+}
+
+/**
+ * Verify an RS256 stage or chat token.
+ *
+ * @param {string} token
+ * @param {object} [opts]
+ * @param {'stage'|'chat'} [opts.tokenType]  accept only this type. Omitted:
+ *   accept either type. Unclassifiable tokens are always refused.
+ *   (Other keys, e.g. the legacy `secret`, are ignored.)
+ * @returns {object} whitelisted claims plus `tokenType`
+ * @throws on a bad signature or expiry, or with err.code
+ *   'TOKEN_TYPE_UNKNOWN' / 'TOKEN_TYPE_MISMATCH' on a type failure
+ */
+function verify(token, opts) {
+  const expected = opts && opts.tokenType;
+  if (expected !== undefined && expected !== TOKEN_TYPE_STAGE && expected !== TOKEN_TYPE_CHAT) {
+    throw new Error(`unknown tokenType expectation: ${expected}`);
+  }
   const header = decodeHeader(token) || {};
   const keys = allPublicKeys();
   const ordered = [];
@@ -156,48 +243,65 @@ function verify(token, _opts) {
   for (const k of keys) if (!ordered.includes(k)) ordered.push(k);
 
   let lastErr;
+  let decoded;
+  let kid;
   for (const k of ordered) {
     try {
-      const decoded = jwt.verify(token, k.publicKey, { algorithms: ['RS256'] });
-      const m = metrics();
-      if (m && typeof m.incJwtVerified === 'function') {
-        try { m.incJwtVerified('RS256', 'ok'); } catch (_) {}
-      }
-      // Pass through chat-shaped fields (sub, capabilities, attributes)
-      // alongside the stage-shaped ones (role) — chatWsServer + admin
-      // moderation paths read both.
-      return {
-        arn: decoded.arn,
-        role: decoded.role,
-        sub: decoded.sub,
-        mid: decoded.mid,
-        participantId: decoded.participantId,
-        // F4: displayName must survive verification — this whitelist
-        // silently dropped it, so req.token.displayName was always
-        // undefined at the WHIP handler and producer.added never carried
-        // a name even though the token did.
-        ...(typeof decoded.displayName === 'string' && decoded.displayName
-          ? { displayName: decoded.displayName }
-          : {}),
-        capabilities: Array.isArray(decoded.capabilities) ? decoded.capabilities.slice() : [],
-        attributes: decoded.attributes || {},
-        exp: decoded.exp,
-        kid: k.kid,
-      };
+      decoded = jwt.verify(token, k.publicKey, { algorithms: ['RS256'] });
+      kid = k.kid;
+      break;
     } catch (e) { lastErr = e; }
   }
-  const m = metrics();
-  if (m && typeof m.incJwtVerified === 'function') {
-    try { m.incJwtVerified('RS256', 'fail'); } catch (_) {}
+
+  let tokenType;
+  if (decoded) {
+    try { tokenType = assertTokenType(decoded, expected, { checkIssuer: true }); }
+    catch (e) { lastErr = e; decoded = undefined; }
   }
-  throw lastErr || new Error('no valid key');
+
+  const m = metrics();
+  if (!decoded) {
+    if (m && typeof m.incJwtVerified === 'function') {
+      try { m.incJwtVerified('RS256', 'fail'); } catch (_) {}
+    }
+    throw lastErr || new Error('no valid key');
+  }
+  if (m && typeof m.incJwtVerified === 'function') {
+    try { m.incJwtVerified('RS256', 'ok'); } catch (_) {}
+  }
+  // Pass through chat-shaped fields (sub, capabilities, attributes)
+  // alongside the stage-shaped ones (role) — chatWsServer + admin
+  // moderation paths read both.
+  return {
+    arn: decoded.arn,
+    role: decoded.role,
+    sub: decoded.sub,
+    mid: decoded.mid,
+    participantId: decoded.participantId,
+    // F4: displayName must survive verification — this whitelist
+    // silently dropped it, so req.token.displayName was always
+    // undefined at the WHIP handler and producer.added never carried
+    // a name even though the token did.
+    ...(typeof decoded.displayName === 'string' && decoded.displayName
+      ? { displayName: decoded.displayName }
+      : {}),
+    capabilities: Array.isArray(decoded.capabilities) ? decoded.capabilities.slice() : [],
+    attributes: decoded.attributes || {},
+    exp: decoded.exp,
+    kid,
+    tokenType,
+  };
 }
 
 module.exports = {
   sign,
   signChat,
   verify,
+  classifyTokenType,
+  assertTokenType,
   hasCapability,
   hasChatCapability,
   CHAT_CAPABILITIES,
+  TOKEN_ISSUER,
+  TOKEN_TYPES,
 };

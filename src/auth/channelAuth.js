@@ -5,8 +5,9 @@
  * Accepted, each for :arn only:
  *   - ADMIN_TOKEN (Bearer) — operators and platform-api's server-side calls
  *   - the channel's stream key (Bearer) — the publisher's credential
- *   - a participant JWT minted for the arn (Bearer); `publisher: true`
- *     requires role=publisher
+ *   - a stage (participant) JWT minted for the arn (Bearer); `publisher: true`
+ *     requires role=publisher. Chat tokens are refused: verifyAny accepts
+ *     stage tokens only, and every stage token carries a media role.
  *   - a playback token for the arn — only when `playback: true` (read
  *     routes), as Bearer, or in `?token=` when `queryToken: true` (media a
  *     <video>/<img> element loads and so cannot send headers)
@@ -49,7 +50,7 @@ async function channelCredential(req, arn, channelStore, { publisher = false, pl
         req.token = decoded;
         return 'jwt';
       }
-    } catch (_) { /* not a participant token */ }
+    } catch (_) { /* not a stage token (chat, playback, bad signature, expired) */ }
     if (playback && !publisher && playbackTokenFor(tok, arn)) return 'playback';
   }
   if (playback && !publisher && queryToken && req.query && typeof req.query.token === 'string') {

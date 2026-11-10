@@ -1,4 +1,5 @@
-// Unified Bearer auth — accepts streamKey and/or JWT participant token.
+// Unified Bearer auth — accepts streamKey and/or JWT participant (stage) token.
+// Chat tokens are never accepted here (see verifyAny).
 // Sets req.channel + req.authMode='streamKey', or req.token + req.authMode='jwt'.
 // JWT verification: RS256 (via participantTokens.verify); HS256 fallback only
 // when JWT_SECRET is set AND LVS_JWT_HS256_ALLOWED=true (default false).
@@ -11,7 +12,7 @@
 //     (caller, iss) tuple).
 
 const jwt = require('jsonwebtoken');
-const { verify } = require('./participantTokens');
+const { verify, assertTokenType, TOKEN_TYPES } = require('./participantTokens');
 const { insecureDevMode } = require('../config/insecureDev');
 const log = require('../log').child({ subsystem: 'bearer-auth' });
 const { safeEqual } = require('./safeEqual');
@@ -52,6 +53,13 @@ function _hs256Accepted(decoded) {
   }
 }
 
+/**
+ * Verify a *stage* (participant) token: RS256, or HS256 behind the flag, or
+ * the ADMIN_TOKEN wildcard under INSECURE_DEV_MODE. Chat tokens and anything
+ * else that is not a stage token are refused (err.code TOKEN_TYPE_MISMATCH /
+ * TOKEN_TYPE_UNKNOWN), so every caller — bearerAuth, channelAuth, the stage
+ * WebSocket, ICE-server identity — only ever sees a token with a media role.
+ */
 function verifyAny(tok) {
   // Local-dev escape hatch (hub#1287): when the bearer matches ADMIN_TOKEN,
   // treat it as a wildcard token good for any arn. This bypasses the JWT
@@ -75,7 +83,10 @@ function verifyAny(tok) {
     }
     return { arn: '*', role: 'admin', exp: Math.floor(Date.now() / 1000) + 3600 };
   }
-  try { return verify(tok); } catch (e) {
+  try { return verify(tok, { tokenType: TOKEN_TYPES.STAGE }); } catch (e) {
+    // A genuine RS256 token of the wrong type is final: do not retry it as
+    // HS256.
+    if (e && (e.code === 'TOKEN_TYPE_MISMATCH' || e.code === 'TOKEN_TYPE_UNKNOWN')) throw e;
     const secret = process.env.JWT_SECRET;
     if (!secret) throw e;
 
@@ -97,12 +108,13 @@ function verifyAny(tok) {
 
     try {
       const decoded = jwt.verify(tok, secret, { algorithms: ['HS256'] });
+      const tokenType = assertTokenType(decoded, TOKEN_TYPES.STAGE);
       const m = metrics();
       if (m && typeof m.incJwtVerified === 'function') {
         try { m.incJwtVerified('HS256', 'ok'); } catch (_) {}
       }
       _hs256Accepted(decoded);
-      return { arn: decoded.arn, role: decoded.role, exp: decoded.exp };
+      return { arn: decoded.arn, role: decoded.role, exp: decoded.exp, tokenType };
     } catch (hsErr) {
       const m = metrics();
       if (m && typeof m.incJwtVerified === 'function') {
