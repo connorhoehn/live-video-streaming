@@ -188,6 +188,35 @@ async function main() {
     assert.ok(res.body.token);
   });
 
+  await test('viewerId and viewerSessionVersion are minted into the token and echoed', async () => {
+    const handler = makeHandler({ [ARN]: { arn: ARN } });
+    const req = makeReq({ body: { viewerId: 'user-7', viewerSessionVersion: 2 }, params: { arn: encodeURIComponent(ARN) } });
+    const res = makeRes();
+    await handler(req, res);
+    assert.strictEqual(res.statusCode, 200);
+    assert.strictEqual(res.body.viewerId, 'user-7');
+    assert.strictEqual(res.body.viewerSessionVersion, 2);
+    const claims = jwt.decode(res.body.token);
+    assert.strictEqual(claims.viewerId, 'user-7');
+    assert.strictEqual(claims.viewerSessionVersion, 2);
+  });
+
+  for (const [body, pattern] of [
+    [{ viewerId: '' }, /viewerId/],
+    [{ viewerId: 'x'.repeat(129) }, /viewerId/],
+    [{ viewerId: 7 }, /viewerId/],
+    [{ viewerSessionVersion: -1 }, /viewerSessionVersion/],
+    [{ viewerSessionVersion: '1' }, /viewerSessionVersion/],
+  ]) {
+    await test(`400 on ${JSON.stringify(body).slice(0, 60)}`, async () => {
+      const handler = makeHandler({ [ARN]: { arn: ARN } });
+      const res = makeRes();
+      await handler(makeReq({ body, params: { arn: encodeURIComponent(ARN) } }), res);
+      assert.strictEqual(res.statusCode, 400);
+      assert.match(res.body.error, pattern);
+    });
+  }
+
   await test('500 when an unexpected error is thrown', async () => {
     const brokenStore = {
       async get() { throw new Error('db exploded'); },

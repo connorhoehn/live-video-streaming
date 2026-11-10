@@ -47,6 +47,22 @@ const CHAT_TOKEN_SUBPROTOCOL_PREFIX = 'lvs.bearer.';
 //     Attributes: { Reason: 'draining', Reconnect: 'true', RetryAfterMs },
 //     SendTime }
 const EVENT_GOING_AWAY = 'server:going-away';
+// The channel's audience size, pushed by this pod from
+// src/services/viewerCounts.js: Attributes { ViewerCount, Approximate }.
+const EVENT_VIEWER_COUNT = 'viewer-count:changed';
+
+function viewerCountEventFrame(update) {
+  return JSON.stringify({
+    Type: 'EVENT',
+    Id: crypto.randomBytes(12).toString('hex'),
+    EventName: EVENT_VIEWER_COUNT,
+    Attributes: {
+      ViewerCount: String(update.viewerCount),
+      Approximate: update.approximate ? 'true' : 'false',
+    },
+    SendTime: update.occurredAt || new Date().toISOString(),
+  });
+}
 const CLOSE_GOING_AWAY = 1001;
 
 // Frames a client sends before the history replay has finished are held
@@ -143,7 +159,7 @@ function selectProtocol(protocols) {
 // ws treats 0 as truly unbounded, which is never wanted on a public socket.
 const WS_DEFAULT_MAX_PAYLOAD = 100 * 1024 * 1024;
 
-function attach(httpServer, { chatHub, secret, historyLimit = 50, limits }) {
+function attach(httpServer, { chatHub, secret, historyLimit = 50, limits, viewerCounts }) {
   const chatLimits = limits || (chatHub && chatHub.limits) || readChatLimits();
   // A frame larger than this is refused by ws itself: the socket is closed
   // with 1009 (message too big) before the frame is buffered or parsed.
@@ -153,6 +169,30 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50, limits }) {
   const wss = new WebSocketServer({ noServer: true, maxPayload, handleProtocols: selectProtocol });
   attachedServers.add(wss);
   wss.on('close', () => attachedServers.delete(wss));
+
+  // arn -> Set<ws> of sockets past the history replay, for the viewer-count push.
+  const readyByArn = new Map();
+  const dropReady = (arn, ws) => {
+    const sockets = readyByArn.get(arn);
+    if (!sockets) return;
+    sockets.delete(ws);
+    if (sockets.size === 0) readyByArn.delete(arn);
+  };
+  if (viewerCounts && typeof viewerCounts.addSink === 'function') {
+    const removeSink = viewerCounts.addSink({
+      arns: () => readyByArn.keys(),
+      push: (arn, update) => {
+        const sockets = readyByArn.get(arn);
+        if (!sockets || sockets.size === 0) return;
+        const frame = viewerCountEventFrame(update);
+        for (const ws of sockets) {
+          if (ws.readyState !== 1) continue;
+          try { ws.send(frame); } catch (_) { /* closing */ }
+        }
+      },
+    });
+    wss.on('close', () => removeSink());
+  }
 
   httpServer.on('upgrade', (req, socket, head) => {
     const parsed = parseUrl(req.url);
@@ -233,6 +273,7 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50, limits }) {
     let early = [];
     ws.on('close', () => {
       early = null;
+      dropReady(arn, ws);
       chatHub.unsubscribe(arn, ws);
       connLog.info('disconnect');
     });
@@ -288,6 +329,18 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50, limits }) {
       if (pinFrame && ws.readyState === 1) ws.send(JSON.stringify(pinFrame));
     } catch (e) {
       connLog.warn({ err: e && e.message }, 'pin send failed');
+    }
+
+    // Then the audience size, when this pod already knows it; later changes
+    // arrive as they happen.
+    const viewerCount = viewerCounts && typeof viewerCounts.current === 'function'
+      ? viewerCounts.current(arn) : null;
+    if (viewerCount && ws.readyState === 1) {
+      try { ws.send(viewerCountEventFrame(viewerCount)); } catch (_) { /* closing */ }
+    }
+    if (ws.readyState === 1) {
+      if (!readyByArn.has(arn)) readyByArn.set(arn, new Set());
+      readyByArn.get(arn).add(ws);
     }
 
     // Frames held during the replay, in arrival order, then live.
@@ -400,6 +453,7 @@ module.exports = {
   CHAT_SUBPROTOCOL,
   CHAT_TOKEN_SUBPROTOCOL_PREFIX,
   EVENT_GOING_AWAY,
+  EVENT_VIEWER_COUNT,
   CLOSE_GOING_AWAY,
   MAX_FRAMES_BEFORE_READY,
 };

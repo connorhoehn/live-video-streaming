@@ -2,6 +2,7 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 const { generatePlaybackToken } = require('../../auth/playbackAuth');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const { parseCapEnv } = require('../../config/caps');
+const { viewerIdError, versionError } = require('../../services/viewerRevocations');
 
 const DEFAULT_TTL_SECONDS = 3600;
 const DEFAULT_MAX_TTL_SECONDS = 86400; // 24 h
@@ -32,7 +33,13 @@ function resolveTtlSeconds(raw) {
  *     "ttlSeconds": 3600,      // optional positive integer, default 3600 (1 hour),
  *                              // clamped to LVS_PLAYBACK_TOKEN_MAX_TTL_SECONDS
  *                              // (default 86400); anything else → 400
- *     "viewerSession": "..."   // optional, for viewer tracking
+ *     "viewerSession": "...",  // optional, for viewer tracking; also the
+ *                              // viewer id a revoke names when viewerId is absent
+ *     "viewerId": "...",       // optional, 1-128 chars: the viewer a
+ *                              // RevokeViewerSession names
+ *     "viewerSessionVersion": 0 // optional non-negative integer (default 0);
+ *                              // a revoke covers versions <= N, so mint a
+ *                              // higher version to let a revoked viewer back
  *   }
  *
  * Response:
@@ -52,9 +59,17 @@ module.exports = (deps) => {
   return [auth, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
-      const { viewerSession } = req.body || {};
+      const { viewerSession, viewerId, viewerSessionVersion } = req.body || {};
       const ttl = resolveTtlSeconds(req.body ? req.body.ttlSeconds : undefined);
       if (!ttl.ok) return res.status(400).json({ error: ttl.error });
+      if (viewerId !== undefined) {
+        const err = viewerIdError(viewerId);
+        if (err) return res.status(400).json({ error: err });
+      }
+      if (viewerSessionVersion !== undefined) {
+        const err = versionError(viewerSessionVersion);
+        if (err) return res.status(400).json({ error: err });
+      }
       const { ttlSeconds } = ttl;
 
       // Validate channel exists. Skip the check for admin-role callers —
@@ -78,6 +93,8 @@ module.exports = (deps) => {
       const token = generatePlaybackToken(arn, {
         ttlSeconds,
         viewerSession: viewerSession || `viewer-${Date.now()}`,
+        ...(viewerId !== undefined ? { viewerId } : {}),
+        ...(viewerSessionVersion !== undefined ? { viewerSessionVersion } : {}),
       });
 
       const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
@@ -87,6 +104,8 @@ module.exports = (deps) => {
       res.status(200).json({
         token,
         expiresAt: expiresAt.toISOString(),
+        ...(viewerId !== undefined ? { viewerId } : {}),
+        ...(viewerSessionVersion !== undefined ? { viewerSessionVersion } : {}),
       });
     } catch (err) {
       log.error({ err: err.message }, 'playback token generation failed');
@@ -94,3 +113,5 @@ module.exports = (deps) => {
     }
   }];
 };
+
+module.exports.maxTtlSeconds = maxTtlSeconds;

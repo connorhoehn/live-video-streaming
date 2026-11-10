@@ -294,7 +294,10 @@ function countViewer(deps) {
       if (!/\.m3u8$/.test(req.path)) return;
       const arn = decodeURIComponent(req.params.arn);
       const tok = req.playbackToken || {};
+      // The playback token's viewer (viewerId, else viewerSession; set by
+      // playbackAuth) identifies a private-channel viewer.
       const viewerId =
+        (req.playbackViewer && req.playbackViewer.viewerId) ||
         tok.sessionId || tok.jti || tok.sub ||
         crypto.createHash('sha1')
           .update(`${req.ip || ''}|${req.headers['user-agent'] || ''}`)

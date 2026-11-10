@@ -58,6 +58,12 @@ export const CHAT_SUBPROTOCOL = 'lvs.chat.v1';
 export const CHAT_TOKEN_SUBPROTOCOL_PREFIX = 'lvs.bearer.';
 /** EventName of the server's drain notice (src/chat/chatWsServer.js notifyGoingAway). */
 export const CHAT_EVENT_GOING_AWAY = 'server:going-away';
+/**
+ * EventName of the channel's viewer-count update: the cluster-wide audience,
+ * sent when it changes (at most about once per two seconds) and once on
+ * connect. Attributes { ViewerCount: '<integer>', Approximate: 'true'|'false' }.
+ */
+export const CHAT_EVENT_VIEWER_COUNT = 'viewer-count:changed';
 
 /** WebSocket close codes the chat server uses. */
 export const CHAT_CLOSE_CODES = Object.freeze({
@@ -432,6 +438,7 @@ export class LvsChatClient extends TypedEmitter {
     this._pending = new Map();    // requestId -> { kind, key, resolve, reject, timer }
     this._seenIds = new Set();    // de-duplication of MESSAGE Ids (insertion ordered)
     this._pinned = null;
+    this._viewerCount = null;     // { viewerCount, approximate } from the last viewer-count EVENT
     this._cooldown = null;        // { code, until } after a 429 with RetryAfterMs
     this._slowMode = { intervalSeconds: null, cooldownUntil: null, exempt: false };
     this._lastClose = null;
@@ -453,6 +460,10 @@ export class LvsChatClient extends TypedEmitter {
   get limits() { return this._limits; }
   /** The current pin, or null. */
   get pinnedMessage() { return this._pinned; }
+  /** The channel's last announced viewer count, or null before the first one. */
+  get viewerCount() { return this._viewerCount ? this._viewerCount.viewerCount : null; }
+  /** True when the last announced viewer count was rounded or estimated. */
+  get viewerCountApproximate() { return this._viewerCount ? this._viewerCount.approximate : false; }
   get slowMode() { return { ...this._slowMode }; }
   /** How the last socket ended, or null while none has. */
   get lastClose() { return this._lastClose; }
@@ -1025,12 +1036,32 @@ export class LvsChatClient extends TypedEmitter {
       // One pin per channel; an unpin for another message is stale.
       if (this._pinned && (!messageId || this._pinned.messageId === messageId)) this._pinned = null;
       this.emit('unpinned', { messageId, reason: typeof attributes.Reason === 'string' ? attributes.Reason : 'UNPINNED' });
+    } else if (name === CHAT_EVENT_VIEWER_COUNT) {
+      this._onViewerCount(attributes, frame.SendTime);
     }
     this.emit('event', {
       id: typeof frame.Id === 'string' ? frame.Id : null,
       eventName: name,
       attributes,
       sendTime: typeof frame.SendTime === 'string' ? frame.SendTime : null,
+    });
+  }
+
+  /** A malformed count is ignored; an unchanged one emits nothing. */
+  _onViewerCount(attributes, sendTime) {
+    const raw = attributes.ViewerCount;
+    if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return;
+    const viewerCount = Number(raw);
+    if (!Number.isSafeInteger(viewerCount)) return;
+    const approximate = attributes.Approximate === 'true';
+    const prev = this._viewerCount;
+    if (prev && prev.viewerCount === viewerCount && prev.approximate === approximate) return;
+    this._viewerCount = { viewerCount, approximate };
+    this.emit('viewerCountChanged', {
+      viewerCount,
+      approximate,
+      channelArn: this._channelArn,
+      occurredAt: typeof sendTime === 'string' ? sendTime : null,
     });
   }
 

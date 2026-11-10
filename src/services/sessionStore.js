@@ -193,7 +193,7 @@ class SessionStore {
    * joining it. Per-call ids survive for audit and for reaping the right
    * transport; only the count changes meaning, to the one it always needed.
    */
-  async addParticipant(sid, { participantId, identity, role, displayName }) {
+  async addParticipant(sid, { participantId, identity, role, displayName, attributes }) {
     if (!this.connected || !sid || !participantId) return null;
     if (identity) await this._dropOtherRowsFor(sid, identity, participantId);
     const added = await this.client.sAdd(`session:${sid}:participants`, participantId);
@@ -209,11 +209,28 @@ class SessionStore {
       // and WhipPublisher prefers the refreshed token — so producers
       // (and therefore remote tiles) lost the name entirely.
       displayName: displayName || '',
+      // Token attributes (JSON), re-minted by /refresh-token for the same
+      // reason as displayName. Already bounded by the caller.
+      attributes: attributes && Object.keys(attributes).length ? JSON.stringify(attributes) : '',
       joinedAt: String(now),
       lastRefreshAt: String(now),
     });
     await this.touch(sid);
     return this._participantCount(sid);
+  }
+
+  /**
+   * Change the role recorded for a registered participant (publish grant /
+   * revoke, src/api/channels/participants.js), which /refresh-token mints
+   * from. No-op (false) for a participant that is not registered.
+   */
+  async setParticipantRole(sid, participantId, role) {
+    if (!this.connected || !sid || !participantId) return false;
+    if (role !== 'publisher' && role !== 'subscriber') throw new Error('invalid role');
+    const key = `session:${sid}:p:${participantId}`;
+    if (Number(await this.client.exists(key)) !== 1) return false;
+    await this.client.hSet(key, { role });
+    return true;
   }
 
   /**

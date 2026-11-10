@@ -26,6 +26,19 @@ const TOKEN_TYPE_CHAT = 'chat';
 const TOKEN_TYPES = Object.freeze({ STAGE: TOKEN_TYPE_STAGE, CHAT: TOKEN_TYPE_CHAT });
 const STAGE_ROLES = new Set(['publisher', 'subscriber']);
 
+// Participant token attributes: bounds and validation live in
+// ./participantAttributes.js (no dependencies, so routes can use them
+// without loading the signing keys).
+const {
+  validateAttributes, ATTRIBUTES_MAX_TOTAL_BYTES, ATTRIBUTE_KEY_MAX_BYTES, ATTRIBUTES_MAX_ENTRIES,
+} = require('./participantAttributes');
+
+function attributesError(message) {
+  const err = new Error(message);
+  err.code = 'INVALID_ATTRIBUTES';
+  return err;
+}
+
 /**
  * Mint a participant token (mirrors AWS IVS Stages CreateParticipantToken).
  * Carries aud 'stage' and iss TOKEN_ISSUER.
@@ -47,11 +60,15 @@ const STAGE_ROLES = new Set(['publisher', 'subscriber']);
  * @param {string} opts.role       'publisher' | 'subscriber'
  * @param {string} [opts.userId]   Cognito sub or equivalent identity (new in Wave 5)
  * @param {string} [opts.participantId]  caller-supplied legacy participantId; falls back to derived mid
+ * @param {Record<string,string>} [opts.attributes]  see validateAttributes; a
+ *   value outside the bounds throws with err.code 'INVALID_ATTRIBUTES'
  * @param {number} [opts.ttlSeconds=3600]
  */
-function sign({ arn, role, userId, participantId, displayName, ttlSeconds = 3600 }) {
+function sign({ arn, role, userId, participantId, displayName, attributes, ttlSeconds = 3600 }) {
   if (!arn) throw new Error('arn required');
   if (!STAGE_ROLES.has(role)) throw new Error('invalid role');
+  const attrs = validateAttributes(attributes);
+  if (!attrs.ok) throw attributesError(attrs.error);
   // NOTE: an earlier LVS_ISSUE_ADMIN_TOKEN escape hatch lived here —
   // returning the literal ADMIN_TOKEN as the participant token. That
   // broke lvs-react v0.3.0 which depends on `decodeArn(stageToken)` to
@@ -83,6 +100,7 @@ function sign({ arn, role, userId, participantId, displayName, ttlSeconds = 3600
   if (typeof displayName === 'string' && displayName.trim()) {
     claims.displayName = displayName.trim().slice(0, 80);
   }
+  if (attrs.attributes) claims.attributes = attrs.attributes;
 
   const tok = jwt.sign(claims, k.privateKey, {
     algorithm: 'RS256',
@@ -310,6 +328,10 @@ module.exports = {
   assertTokenType,
   hasCapability,
   hasChatCapability,
+  validateAttributes,
+  ATTRIBUTES_MAX_TOTAL_BYTES,
+  ATTRIBUTE_KEY_MAX_BYTES,
+  ATTRIBUTES_MAX_ENTRIES,
   CHAT_CAPABILITIES,
   TOKEN_ISSUER,
   TOKEN_TYPES,

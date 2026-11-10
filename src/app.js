@@ -24,6 +24,8 @@ const ChannelStore = require('./services/channelStore');
 const SessionStore = require('./services/sessionStore');
 const DenyList = require('./services/denyList');
 const DenyListWatcher = require('./workers/denyListWatcher');
+const { PublishControl } = require('./services/publishControl');
+const PublishControlWatcher = require('./workers/publishControlWatcher');
 const ChannelOwnershipRouter = require('./cluster/channel-ownership-router');
 const ChannelRouter = require('./cluster/ChannelRouter');
 const buildCoordination = require('./cluster/coordination');
@@ -31,6 +33,7 @@ const QoeCollector = require('./services/qoeCollector');
 const WebhookDispatcher = require('./services/webhookDispatcher');
 const StreamHealthMonitor = require('./services/streamHealthMonitor');
 const { streamSessionsFor } = require('./services/streamSessionStore');
+const { participantsFor } = require('./services/participantStore');
 const AccountLimitsService = require('./services/accountLimits');
 const QuotaEnforcer = require('./services/quotaEnforcer');
 const ClusterEventStream = require('./services/clusterEventStream');
@@ -48,8 +51,12 @@ const RecordingSessionRegistry = require('./recording/RecordingSessionRegistry')
 const RecordingSweeper = require('./workers/recording-sweeper');
 const MeshPipeManager = require('./mesh/MeshPipeManager');
 const RoomMembership = require('./cluster/RoomMembership');
-const ViewerTracker = require('./services/ViewerTracker');
+const { ViewerCounts } = require('./services/viewerCounts');
+const { ViewerRevocations } = require('./services/viewerRevocations');
+const ViewerRevocationWatcher = require('./workers/viewerRevocationWatcher');
+const { maxTtlSeconds: playbackTokenMaxTtlSeconds } = require('./api/channels/playbackTokens');
 const ThumbnailManager = require('./thumbnails/ThumbnailManager');
+const { RecordingThumbnailRecorder } = require('./recording/RecordingThumbnailRecorder');
 const TapManager = require('./taps/TapManager');
 const HlsMuxer = require('./hls/HlsMuxer');
 const { TimedMetadataQueue } = require('./hls/TimedMetadata');
@@ -606,6 +613,15 @@ class Application {
       nodeId: this.config.nodeId,
     });
 
+    // Publish revoke / grant per participant (POST /api/channels/:arn/
+    // participants/:id/revoke-publish | grant-publish). Same propagation as
+    // the deny list: the cluster adapter and the watcher that closes this
+    // pod's revoked publisher transports are wired with it below.
+    this.dependencies.publishControl = new PublishControl({
+      redisMesh: this.dependencies.channelRedis,
+      nodeId: this.config.nodeId,
+    });
+
     this.dependencies.roomManager = new RoomManager();
 
     // Clear the per-arn channel-ready gauge when a room closes so the
@@ -752,6 +768,12 @@ class Application {
     // rest of its dependencies from this bag at call time.
     this.dependencies.streamSessions = streamSessionsFor(this.dependencies);
 
+    // Participants (IVS ListParticipants) — one tracker per process. WHIP
+    // reports publishers to it directly; WHEP viewers are followed through
+    // TransportManager here and stage sockets once the stage WS is attached.
+    this.dependencies.participants = participantsFor(this.dependencies);
+    this.dependencies.participants.observeTransports(this.dependencies.transportManager);
+
     // Stream health monitor — emits health events based on QoE thresholds
     // and records each transition on the channel's stream session.
     this.dependencies.streamHealthMonitor = new StreamHealthMonitor({
@@ -807,16 +829,25 @@ class Application {
       redisMesh: this.dependencies.channelRedis,
     });
 
-    // ViewerTracker — concurrent viewer counts per channel
-    this.dependencies.viewerTracker = new ViewerTracker({
+    // Cluster-wide viewer counts per channel (src/services/viewerCounts.js):
+    // each pod counts its WHEP transports and HLS manifest pollers locally
+    // and publishes one per-channel number per tick; no per-viewer Redis
+    // writes. `viewerTracker` is the read view the channel routes and
+    // GetStream use (concurrent_viewers, /:arn/viewers, viewerCount).
+    this.dependencies.viewerCounts = new ViewerCounts({
       redis: this.dependencies.channelRedis,
+      nodeId: this.config.nodeId,
       transportManager: this.dependencies.transportManager,
-      // A CONCURRENT count, so the window is "recently seen", not "seen at
-      // all today". The default 300s meant someone who closed the tab kept
-      // counting for five minutes; a player polls its manifest every few
-      // seconds, so a minute is many heartbeats of slack for a real viewer
-      // and a prompt exit for one who left.
-      ttlSeconds: 60,
+    });
+    this.dependencies.viewerTracker = this.dependencies.viewerCounts.trackerView();
+
+    // Viewer-session revocation (IVS RevokeViewerSession). The cluster
+    // pubsub and the watcher that closes revoked viewers' transports are
+    // wired in initializeCluster.
+    this.dependencies.viewerRevocations = new ViewerRevocations({
+      redis: this.dependencies.channelRedis,
+      nodeId: this.config.nodeId,
+      ttlSeconds: playbackTokenMaxTtlSeconds,
     });
 
     // AccountLimitsService — per-tenant quota overrides stored in
@@ -1013,6 +1044,13 @@ class Application {
       outputDir: process.env.THUMBNAIL_DIR || '/tmp/thumbnails',
     });
     this.dependencies.thumbnailManager.startTickLoop(5000);
+    // Recording interval thumbnails (recordingConfiguration.thumbnailConfiguration)
+    // take their frames from the ThumbnailManager pipeline above.
+    if (this.dependencies.recordingManager) {
+      this.dependencies.recordingManager.attachThumbnailRecorder(new RecordingThumbnailRecorder({
+        thumbnailManager: this.dependencies.thumbnailManager,
+      }));
+    }
 
     // Timed metadata (IVS PutMetadata): POST /:arn/timed-metadata queues,
     // the HLS playlist route renders the queue as EXT-X-DATERANGE.
@@ -1117,6 +1155,25 @@ class Application {
       streamEventsHub: this.dependencies.streamEventsHub,
     });
     this.dependencies.denyListWatcher.start();
+
+    this.dependencies.publishControl.setClusterAdapter(clusterAdapter);
+    this.dependencies.publishControlWatcher = new PublishControlWatcher({
+      publishControl: this.dependencies.publishControl,
+      transportManager: this.dependencies.transportManager,
+    });
+    this.dependencies.publishControlWatcher.start();
+
+    // Viewer-session revokes reach every pod over the same pubsub (plus a
+    // periodic resync from Redis); each pod closes its own WHEP transports
+    // for the revoked viewer.
+    this.dependencies.viewerRevocations.setClusterAdapter(clusterAdapter);
+    this.dependencies.viewerRevocationWatcher = new ViewerRevocationWatcher({
+      viewerRevocations: this.dependencies.viewerRevocations,
+      transportManager: this.dependencies.transportManager,
+    });
+    this.dependencies.viewerRevocationWatcher.start();
+    this.dependencies.viewerRevocations.start();
+    this.dependencies.viewerCounts.start();
 
     // Handle room reclaim after node failure: re-create the room shell so new
     // participants are routed here. Existing participants on the dead node must
@@ -1516,7 +1573,7 @@ class Application {
     // Stage discovery WS — IVS-compat /ws endpoint consumed by web-broadcast-shim
     // Stage SDK. Must be attached before WebSocketHandler/Socket.IO so its
     // upgrade listener fires first; non-matching paths fall through.
-    stageWsServer.attach(this.servers.sfuServer, {
+    const stageWss = stageWsServer.attach(this.servers.sfuServer, {
       streamEventsHub: this.dependencies.streamEventsHub,
       // Kicked participants are refused on subscribe (close code 4403), and
       // their open sockets are closed when the kick lands (4410).
@@ -1534,12 +1591,18 @@ class Application {
       // lastEventId is only comparable against frames originated on the
       // same pod. Falls back to the hub's nodeId if omitted.
       nodeId: this.config.nodeId,
+      // viewer-count.changed frames for this pod's sockets.
+      viewerCounts: this.dependencies.viewerCounts,
     });
+    // Stage sockets count as participant connections (ListParticipants).
+    if (this.dependencies.participants) this.dependencies.participants.attachStageSockets(stageWss);
 
     // IVS Chat-compatible WS — /api/channels/:arn/chat/socket. Disjoint path
     // from stageWsServer and Socket.IO, so they coexist on the same http server.
     chatWsServer.attach(this.servers.sfuServer, {
       chatHub: this.dependencies.chatHub,
+      // viewer-count:changed EVENT frames for this pod's sockets.
+      viewerCounts: this.dependencies.viewerCounts,
     });
 
     // Socket.IO — now only the operator dashboard's cluster event stream,
@@ -1795,6 +1858,12 @@ class Application {
       try { this.dependencies.recordingUploadRetry.stop(); } catch (_) {}
     }
     if (this.dependencies.recordingManager) await this.dependencies.recordingManager.stopAll();
+
+    // Withdraw this pod's viewer counts so the cluster total drops now
+    // rather than when the entries go stale.
+    if (this.dependencies.viewerCounts) await this.dependencies.viewerCounts.stop();
+    if (this.dependencies.viewerRevocationWatcher) this.dependencies.viewerRevocationWatcher.stop();
+    if (this.dependencies.viewerRevocations) this.dependencies.viewerRevocations.stop();
 
     // Stop HLS muxers: SIGTERM each ffmpeg and release its consumers and
     // plain transports while the routers are still open.

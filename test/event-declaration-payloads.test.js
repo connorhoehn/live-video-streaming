@@ -261,6 +261,37 @@ const FIXTURES = [
     },
   },
   {
+    event: 'sfu.producer.added',
+    site: 'api/channels/index.js WHIP path — participant token with a user, its seat and attributes',
+    payload: {
+      channelArn: ARN,
+      producerId: 'p-2',
+      kind: 'audio',
+      participantId: 'member-2',
+      displayName: 'Dana',
+      userId: 'dev-dana',
+      isPiped: false,
+      tokenParticipantId: 'dev-dana-l2x',
+      attributes: { seat: 'guest', avatarUrl: 'https://example.com/a.png' },
+      state: { muted: false },
+    },
+  },
+  {
+    event: 'sfu.participant.publish-revoked',
+    site: 'api/channels/participants.js setPublish — webhook and stage frame, reason given',
+    payload: { channelArn: ARN, participantId: 'dev-dana-l2x', userId: 'dev-dana', reason: 'off topic' },
+  },
+  {
+    event: 'sfu.participant.publish-revoked',
+    site: 'api/channels/participants.js setPublish — stream-key publisher: no user, no reason',
+    payload: { channelArn: ARN, participantId: 'whip-publisher', userId: undefined, reason: undefined },
+  },
+  {
+    event: 'sfu.participant.publish-granted',
+    site: 'api/channels/participants.js setPublish — promotion of a session participant',
+    payload: { channelArn: ARN, participantId: 'dev-dana-l2x', userId: 'dev-dana' },
+  },
+  {
     event: 'sfu.producer.removed',
     site: 'api/channels/index.js:624',
     payload: { channelArn: ARN, producerId: 'p-1', kind: 'video', participantId: 'member-1' },
@@ -342,6 +373,16 @@ const FIXTURES = [
     event: 'sfu.audio.level',
     site: 'managers/ActiveSpeakerManager.js _emitLevels / _dropRoom — nobody speaking transition',
     payload: { channelArn: ARN, levels: [] },
+  },
+  {
+    event: 'sfu.viewer-count.changed',
+    site: 'ws/stageWsServer.js viewerCountFrame — the frame data pushed from services/viewerCounts.js tick (exact count)',
+    payload: { channelArn: ARN, viewerCount: 42, approximate: false },
+  },
+  {
+    event: 'sfu.viewer-count.changed',
+    site: 'ws/stageWsServer.js viewerCountFrame — large audience, rounded to three significant figures',
+    payload: { channelArn: ARN, viewerCount: 123000, approximate: true },
   },
 
   // ── Chat bus (signal) ────────────────────────────────────────────────

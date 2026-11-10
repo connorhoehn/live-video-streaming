@@ -430,6 +430,7 @@ function sessionView(rec) {
   };
   if (rec.publishersTruncated === '1') view.publishersTruncated = true;
   if (rec.healthEventsTruncated === '1') view.healthEventsTruncated = true;
+  if (rec.peakViewers !== undefined) view.peakViewers = Number(rec.peakViewers);
   return view;
 }
 
@@ -944,8 +945,11 @@ function localPublisherTracks(deps, arn) {
 const _trackers = new WeakMap();
 
 /**
- * The tracker for `deps`, built on first use. Redis comes from
- * deps.redisMesh (read per call, so a mesh that connects later is used).
+ * The tracker for `deps`, built on first use. Redis is the channel store's
+ * client (deps.channelRedis), else deps.redisMesh's, read per call so a
+ * connection that comes up later is used. On a clustered pod
+ * deps.redisMesh is replaced by the entity-registry adapter, which has no
+ * Redis client, so it cannot be the only source.
  */
 function streamSessionsFor(deps) {
   if (deps.streamSessions) return deps.streamSessions;
@@ -953,8 +957,10 @@ function streamSessionsFor(deps) {
   if (!t) {
     const store = new StreamSessionStore({
       getClient: () => {
-        const mesh = deps.redisMesh;
-        return mesh && mesh.client && mesh.connected !== false ? mesh.client : null;
+        for (const mesh of [deps.channelRedis, deps.redisMesh]) {
+          if (mesh && mesh.client && mesh.connected !== false) return mesh.client;
+        }
+        return null;
       },
     });
     t = new StreamSessionTracker({ store, deps });

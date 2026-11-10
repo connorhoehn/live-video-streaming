@@ -28,6 +28,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LvsClient } from '@connorhoehn/lvs-client';
 import { EMPTY_SPEAKER_STATE, reduceSpeakerState, speakingParticipantIds } from './activeSpeaker.js';
+
+const EMPTY_VIEWER_COUNT = Object.freeze({ viewerCount: null, approximate: false });
 import { useSafeLVSContext } from './LVSProvider.js';
 import { decodeArn, jwtSecondsRemaining } from './jwt.js';
 import { makeLazyRefreshGetAuthToken } from './tokenRefresh.js';
@@ -654,6 +656,9 @@ export function useLVSHangout(opts) {
   // Server-side dominant speaker + audio levels (LVS active-speaker frames
   // via lvs-client >= 0.5.x). Stays empty against an older SDK or server.
   const [speakers, setSpeakers] = useState(EMPTY_SPEAKER_STATE);
+  // The channel's cluster-wide audience from lvs-client's viewerCountChanged
+  // (LVS `viewer-count.changed`); null until the server has announced it.
+  const [viewers, setViewers] = useState(EMPTY_VIEWER_COUNT);
   const [, setNowTick] = useState(0);  // forces re-render for subscriberMs
 
   // ── refs ─────────────────────────────────────────────────────────────
@@ -1001,6 +1006,14 @@ export function useLVSHangout(opts) {
       if (cancelled || effectEpochRef.current !== epoch) return;
       setSpeakers((s) => reduceSpeakerState(s, { type: 'dominant', participantId: e && e.participantId }));
     });
+    client.on('viewerCountChanged', (e) => {
+      if (cancelled || effectEpochRef.current !== epoch) return;
+      if (!e || !Number.isSafeInteger(e.viewerCount)) return;
+      const approximate = e.approximate === true;
+      setViewers((v) => (v.viewerCount === e.viewerCount && v.approximate === approximate
+        ? v
+        : { viewerCount: e.viewerCount, approximate }));
+    });
     client.on('audioLevels', (e) => {
       if (cancelled || effectEpochRef.current !== epoch) return;
       const levels = ((e && e.levels) || []).map((l) => ({
@@ -1139,6 +1152,7 @@ export function useLVSHangout(opts) {
       // A stall reading must not outlive the session it described.
       setLocalConnectionQuality('unknown');
       setSpeakers(EMPTY_SPEAKER_STATE);
+      setViewers(EMPTY_VIEWER_COUNT);
     };
   // We intentionally exclude refreshParticipants from deps — it's
   // ref-stable enough for our purposes via useCallback above.
@@ -1610,6 +1624,13 @@ export function useLVSHangout(opts) {
     audioLevels: speakers.audioLevels,
     /** participantIds speaking right now, loudest first. */
     speakingParticipantIds: speakingIds,
+    /**
+     * The channel's viewer count across the cluster (LVS
+     * `viewer-count.changed`), or null before the server has announced one.
+     */
+    viewerCount: viewers.viewerCount,
+    /** True when `viewerCount` was rounded (large audiences) or estimated. */
+    viewerCountApproximate: viewers.approximate,
     toggleMute,
     toggleCamera,
     enableCamera,

@@ -162,6 +162,10 @@ GET  /api/channels/:arn/stream                      # GetStream: LIVE/OFFLINE, s
 POST /api/channels/:arn/stream/stop                 # StopStream (ops token)
 GET  /api/channels/:arn/stream-sessions             # ListStreamSessions (paginated, below)
 GET  /api/channels/:arn/stream-sessions/:streamId   # GetStreamSession
+GET  /api/channels/:arn/participants                # ListParticipants (paginated, below)
+GET  /api/channels/:arn/participants/:participantId # GetParticipant
+POST /api/channels/:arn/participants/:participantId/revoke-publish  # stop publishing, stay in the stage
+POST /api/channels/:arn/participants/:participantId/grant-publish   # allow publishing again / promote
 WS   /api/channels/:arn/chat/socket                 # IVS Chat wire-protocol (see Chat below)
 WS   /api/channels/:arn/ws                          # Stage SDK discovery
 ```
@@ -179,7 +183,9 @@ owner server-side, so the caller sees one response.
 ### Updating a channel and tags
 
 `PATCH /api/channels/:arn` with any of `{ name, type, authorized, tags,
-webhookUrl, thumbnailConfig }` updates those fields in one write. Each field
+webhookUrl, thumbnailConfig, playbackRestrictionPolicy }` updates those fields
+in one write (`playbackRestrictionPolicy`: see *Playback restrictions* under
+Auth setup; `null` removes it). Each field
 follows the same rule as its single-field route (`PUT /:arn/type`,
 `/authorized`, `/webhook`, `/thumbnail-config`); a body with any invalid
 field changes nothing. `recordingConfiguration` is not accepted here (its
@@ -200,10 +206,10 @@ transcode presets. Those fields would have no effect, so they are refused.
 ### Pagination
 
 `GET /api/channels`, `GET /:arn/recordings`, `GET /:arn/clips`,
-`GET /:arn/chat/bans` and `GET /:arn/stream-sessions` take IVS-style `maxResults` (1–100, default 50) and
+`GET /:arn/chat/bans`, `GET /:arn/stream-sessions` and `GET /:arn/participants` take IVS-style `maxResults` (1–100, default 50) and
 `nextToken` query parameters:
 
-- **With either parameter** the answer is `{ "<channels|recordings|clips|bans|streamSessions>": [...], "nextToken": "..." }`;
+- **With either parameter** the answer is `{ "<channels|recordings|clips|bans|streamSessions|participants>": [...], "nextToken": "..." }`;
   `nextToken` is present only when there are more items. Pass it back
   unchanged; it is opaque and only valid for the list that issued it. A page
   may hold fewer than `maxResults` items while a `nextToken` is present.
@@ -221,6 +227,99 @@ Order and what a walk sees while the list changes:
 | clips | newest first | Each clip present for the whole walk appears once; clips created during the walk are not part of it. |
 | bans | by user id | Each ban present for the whole walk appears once; a ban added mid-walk appears only if its user id sorts after the last one returned; lifted or expired bans disappear. |
 | stream sessions | newest first (start time) | Each session present for the whole walk appears once; a session started during the walk is not part of it; one trimmed by the history cap disappears. |
+| participants | oldest first join first | Filters apply before paging, so a participant whose state changes mid-walk can be skipped or appear on the next page under the other filter; one that joins mid-walk appears at the end; one evicted by the cap or expired disappears. |
+
+### Participants and publish control
+
+The IVS `ListParticipants` / `GetParticipant` resource for a channel (stage),
+plus revoking publishing without a kick and granting it back — the explicit
+promote path for someone who joined as a subscriber (co-host / guest invite).
+
+**What a participant is.** One holder of a participant token, keyed by the
+token's `participantId` claim (its memberId when it has none), or one
+stream-key or admin publisher, keyed by the id it publishes under (without
+`:screen`). It is `CONNECTED` while it holds, on any pod, a subscribed stage
+socket, a WHIP publish or a WHEP viewer transport made with its token, and
+`DISCONNECTED` after the last one closes or its pod dies (within three 15 s
+heartbeats). A disconnected participant stays listed for
+`LVS_PARTICIPANT_RETENTION_SECONDS` (24 h) after it was last seen; at most
+`LVS_PARTICIPANTS_MAX` (1000) are kept per channel, the oldest disconnected
+one making room for a new one. When every stored participant is connected a
+new one is not stored and the list carries `X-LVS-Participants-Truncated:
+true`. Deleting the channel deletes them. Any pod answers: each pod writes its
+own connections to Redis.
+
+```json
+{
+  "participantId": "nia-m3x0", "channelArn": "arn:…", "userId": "nia", "memberId": "6c1e…",
+  "displayName": "Nia", "attributes": { "seat": "guest" },
+  "state": "CONNECTED", "published": true,
+  "publishing": [{ "producerId": "…", "kind": "video", "source": "camera", "muted": false }],
+  "role": "publisher", "capabilities": ["PUBLISH", "SUBSCRIBE"],
+  "firstJoinTime": "…", "disconnectTime": null,
+  "publishRevoked": false, "publishPermission": null, "credential": "participantToken",
+  "identities": ["6c1e…", "nia-m3x0", "nia"], "connections": { "stageSocket": 1, "whip": 1, "whep": 1 },
+  "sdkVersion": "lvs-client/0.6.0", "browserName": "Chrome", "browserVersion": "131.0.0.0",
+  "osName": "macOS", "osVersion": "10.15.7", "userAgent": "Mozilla/5.0 …"
+}
+```
+
+`published` means the participant published at some point; `publishing` is
+what it publishes now (`source` is `camera` or `screen`, `muted` follows
+`PATCH /:arn/producers/:id/state`). `role` is the token's role.
+`capabilities` drops `PUBLISH` while publishing is revoked and adds it after a
+grant. Browser and OS come from the User-Agent of the join request; the SDK
+version from an `X-LVS-SDK-Version` header or, for the stage socket, an
+`sdkVersion` query parameter. The fields after `disconnectTime` are the
+owner-level view.
+
+**Routes.**
+
+- `GET /api/channels/:arn/participants` — filters `filterByState`
+  (`CONNECTED`/`DISCONNECTED`, alias `state`), `filterByUserId` (alias
+  `userId`), `filterByPublished` (`true`/`false`); paginated as above
+  (`participants`).
+- `GET /api/channels/:arn/participants/:participantId` — 404 when unknown.
+- `POST …/participants/:participantId/revoke-publish` with optional
+  `{ "reason": "…" }` (at most 256 characters). Closes the participant's
+  publisher transports (camera and screen) on every pod; its WHEP viewers and
+  stage socket stay up, so it stays in the stage as a subscriber. A later WHIP
+  with any token naming the participant — its participantId, memberId or user
+  id, so a re-minted token for the same user too — gets `403 { "error":
+  "publishing revoked", "reason": "publish_revoked" }`, on every pod and after
+  pod restarts, until it is granted back or the entry expires
+  (`LVS_PUBLISH_CONTROL_TTL_SECONDS`, 24 h).
+- `POST …/participants/:participantId/grant-publish` — reverses a
+  revocation. For a `/api/sessions` participant it is also the promotion:
+  revoke and grant set the role recorded at join, so `POST
+  /api/sessions/:id/refresh-token` then mints a publisher token (and after a
+  revoke a subscriber token; asking for the other role is still a 409). A
+  participant whose token came from `POST /:arn/participant-tokens` gets a
+  publisher token from the channel owner the usual way.
+
+Both answer `200 { participantId, channelArn, changed, publishRevoked,
+publishPermission: { state, reason, by, at }, participant }` (`participant`
+is null for a session participant that never connected). The participant
+must have connected or be registered by `/api/sessions/:id/join` (404
+otherwise). When the permission changed they emit the stage frame and webhook
+`participant.publish-revoked` / `participant.publish-granted` with
+`{ participantId, userId?, reason? }`.
+
+**Auth.** The admin token, the service token or the channel's stream key for
+all four routes. A participant token of the channel may read the list and
+one participant and gets the reduced view (no `publishRevoked`,
+`publishPermission`, `credential`, `identities`, `connections` or client
+fields); it may not revoke or grant (403). Playback and chat tokens get 403.
+Without Redis the routes answer 503.
+
+**Token attributes.** `POST /:arn/participant-tokens` and `POST
+/api/sessions/:id/join` take `attributes`, a map of string values: at most
+1 KB in total (UTF-8 bytes of every key plus every value, the IVS limit),
+keys of 1–128 bytes without control characters, at most 64 entries; anything
+else is a 400. They are carried in the token, returned in the mint response
+(`participantToken.attributes`, and `attributes` from join), re-minted by
+session token refresh, shown on the participant, and sent on the publisher's
+`producer.added` frames as `attributes`.
 
 ### Stream sessions and ingest health
 
@@ -402,14 +501,49 @@ listed:
 | `type` | Fields | Notes |
 |---|---|---|
 | `subscribed` | `channelArn`, `producers` snapshot, `isOwner`, `memberId?`, `userId?` | Ack of `subscribe-channel` |
-| `producer.added` / `producer.removed` | `producerId`, `participantId`, `kind`, … | Includes your own producers |
+| `producer.added` / `producer.removed` | `producerId`, `participantId`, `kind`, … (`producer.added` also `displayName?`, `userId?`, `attributes?`, `state`) | Includes your own producers. `attributes` are the publisher token's attributes; the `subscribed` snapshot and the late-joiner replay do not carry them yet (read them from `GET /:arn/participants`) |
 | `participant.left` / `participant.disconnected` | `participantId`, `reason?`, `source?` | Another participant left or was kicked. Frames about your own participant id are not sent to you; a kicked client sees its transports and stage sockets close (4410) and its reconnects refused |
 | `producer.state-changed` | `producerId`, `participantId`, `state` | e.g. `{ muted }` |
+| `participant.publish-revoked` / `participant.publish-granted` | `participantId`, `userId?`, `reason?` | Publishing was revoked or granted (see *Participants and publish control*). Like other `participant.*` frames, not sent to the affected participant's own socket |
 | `recording.state.changed` | `isRecording`, `recordingId`, `startedAt` | |
 | `active-speaker.changed` | `participantId` (null = nobody), `producerId`, `userId?` | Live only, never replayed |
 | `audio.level` | `levels: [{ participantId, producerId, volume, level }]` | Batched, about 2 per second per room; an empty list means nobody is speaking. Live only |
 | `timed.metadata` | `id`, `payload` (raw string), `startDate` | Timed metadata (above) |
+| `viewer-count.changed` | `viewerCount`, `approximate` (no `eventId`) | The channel's audience (see *Viewer count*). Sent right after `subscribed` when known, then at most every couple of seconds and only on change. Live only |
 | `server.going-away` | `reason`, `reconnect`, `retryAfterMs`, `occurredAt` | The pod is draining: re-open the socket after `retryAfterMs` (it lands on another pod) and re-publish / re-subscribe |
+
+### Viewer count
+
+Every pod counts its own audience per channel: committed WHEP transports
+(one per viewer: the token identity, else the playback token's viewer, else
+the transport) and HLS viewers, estimated as distinct manifest pollers seen
+in the last `LVS_HLS_VIEWER_WINDOW_MS` (default 30 s; identity is the
+playback token's viewer, else a hash of address and user agent, so viewers
+behind one NAT with the same browser count once). Every
+`LVS_VIEWER_COUNT_INTERVAL_MS` (default 2 s) each pod writes one number per
+channel into `viewers:pods:{<arn>}` (a hash field per pod, stamped with its
+write time); readers sum the fields that are fresh (three intervals, at least
+6 s), so a pod that dies drops out of the count within seconds. Redis
+traffic is per pod and per channel per tick, not per viewer.
+
+- `GET /api/channels/:arn` returns the total as `concurrent_viewers`, and
+  `GET /api/channels/:arn/viewers` as `{ concurrent_viewers, by_transport:
+  { whep, hls } }`; GetStream returns it as `viewerCount`. A count that
+  cannot be read (Redis down) is `null` / 503, never 0.
+- The stage socket gets `viewer-count.changed` and the chat socket an EVENT
+  `viewer-count:changed` (Attributes `ViewerCount`, `Approximate`). At most
+  one frame per channel per interval, only when the count moved; from 1000
+  viewers up it is rounded to three significant figures (`approximate:
+  true`) and only sent when it moves by at least one rounding step.
+- The open stream session records `peakViewers` (the highest total seen).
+- `@connorhoehn/lvs-client`: `LvsClient` and `LvsChatClient` emit
+  `viewerCountChanged` and expose `viewerCount`; `@connorhoehn/lvs-react`'s
+  `useLVSHangout` and `useLVSChat` return `viewerCount` and
+  `viewerCountApproximate`.
+
+The count is approximate by construction: an HLS player whose requests are
+spread over several pods counts once per pod, and a channel's audience is
+only as fresh as the last tick.
 
 ### Stage socket close codes
 
@@ -530,7 +664,9 @@ LVS supports three credential types:
 
 4. **Playback token** — short-lived, per-channel, audience `playback`.
    Minted by `POST /api/channels/:arn/playback-tokens`; the viewer
-   credential for WHEP, HLS, DVR and recording media.
+   credential for WHEP, HLS, DVR and recording media. The body may name
+   the viewer (`viewerId`, 1–128 characters) and a `viewerSessionVersion`
+   (non-negative integer, default 0) so the session can be revoked.
 
 Every `/api/channels/:arn/*` route needs one of these for that arn: reads
 take any of them, writes need the stream key, a publisher JWT or the admin
@@ -553,6 +689,64 @@ Send the credential as `Authorization: Bearer <token>`:
   elements, which cannot send headers, so those GETs also accept a playback
   token as `?token=<playback token>`. Only playback tokens are read from the
   query string.
+
+### Viewer sessions and revocation
+
+`POST /api/channels/:arn/viewer-sessions/revoke` with `{ viewerId,
+viewerSessionVersionsLessThanOrEqualTo? }` is AWS IVS `RevokeViewerSession`:
+every playback token for that channel naming that viewer with a version at
+or below the given one (default 0) is refused from then on, on every pod,
+with `403 { code: "VIEWER_SESSION_REVOKED" }` on WHEP and HLS, and the
+viewer's open WHEP transports are closed. To let the viewer back, mint a
+token with a higher `viewerSessionVersion`. A token names its viewer by
+`viewerId`, or by `viewerSession` when it has no `viewerId`. Credential:
+the channel's stream key, the admin token or the ops token. Response:
+`{ channelArn, viewerId, viewerSessionVersionsLessThanOrEqualTo, expiresAt }`.
+
+The revocation lives in Redis for the playback-token maximum TTL
+(`LVS_PLAYBACK_TOKEN_MAX_TTL_SECONDS`), after which every token it covered has
+expired anyway. WHEP checks Redis on each request; HLS manifest and segment
+requests check an in-memory copy that the revoke reaches over the cluster
+pubsub at once and that is rebuilt from Redis every
+`LVS_VIEWER_REVOCATION_SYNC_MS` (default 5 s). HLS segments the player has
+already downloaded keep playing; the next request is refused. Only playback
+tokens are covered: participant JWTs are revoked with the deny list
+(kick), and a public channel can still be watched without any token.
+
+### Playback restrictions (origin and country)
+
+A channel may carry a `playbackRestrictionPolicy` (IVS
+`PlaybackRestrictionPolicy`), set with `PATCH /api/channels/:arn`:
+
+```json
+{ "playbackRestrictionPolicy": {
+    "allowedOrigins": ["https://watch.example.com"],
+    "allowedCountries": ["US", "CA"],
+    "enableStrictOriginEnforcement": false } }
+```
+
+It is checked on every WHEP and HLS playback request, public channels
+included, before any credential, and a refusal is `403` with `code`
+`ORIGIN_NOT_ALLOWED`, `ORIGIN_REQUIRED`, `COUNTRY_NOT_ALLOWED` or
+`COUNTRY_UNKNOWN`. An empty list (or `"*"`) means no restriction.
+
+- **Origins** are `scheme://host[:port]`, compared case-insensitively. A
+  request with an `Origin` header must match; one without is allowed unless
+  `enableStrictOriginEnforcement` is true. Browsers omit `Origin` on
+  same-origin GETs and on native `<video>` HLS (Safari), so strict mode
+  refuses those players. Any non-browser client can send whatever `Origin`
+  it likes: this stops embedding on other sites, it is not authentication.
+- **Countries** depend on the edge. LVS has no GeoIP database; it reads the
+  viewer's ISO country code from a header the CDN or load balancer sets
+  (`LVS_PLAYBACK_COUNTRY_HEADER`, default `CloudFront-Viewer-Country`), and
+  only when the request reached the pod through a trusted proxy as
+  `RATE_LIMIT_TRUSTED_HOPS` / `RATE_LIMIT_TRUSTED_PROXIES` define it (the TCP
+  peer must be trusted). Without that configuration the header is ignored,
+  because a client could send it. When the country is unknown,
+  `LVS_PLAYBACK_COUNTRY_MISSING` decides: `deny` (default) or `allow`. Make
+  sure the edge strips any client-supplied copy of the header and always
+  sets its own; a path to the pod that bypasses the edge either fails closed
+  or, with `allow`, is unrestricted.
 
 ### RS256 + JWKS
 
@@ -595,6 +789,59 @@ on `POST /api/channels`:
 - `format: 'fragmented-mp4'` (the default since K15) survives abnormal
   ffmpeg exit — the moov atom is in every fragment rather than only at
   clean shutdown.
+
+### Interval thumbnails
+
+The IVS `thumbnailConfiguration` goes inside `recordingConfiguration`
+(`PUT /api/channels/:arn/recording-config` or channel create):
+
+```json
+{
+  "enabled": true,
+  "thumbnailConfiguration": {
+    "recordingMode": "INTERVAL",
+    "targetIntervalSeconds": 10,
+    "storage": ["SEQUENTIAL", "LATEST"],
+    "resolution": "HD"
+  }
+}
+```
+
+- `recordingMode`: `INTERVAL` or `DISABLED`. `targetIntervalSeconds`: 1–60
+  (default 60). `storage`: `SEQUENTIAL` and/or `LATEST` (default
+  `["SEQUENTIAL"]`). `resolution`: `LOWEST_RESOLUTION` (360p), `SD` (480p),
+  `HD` (720p), `FULL_HD` (1080p); omit for source size. Thumbnails are
+  scaled down, never up. Anything else is a 400; `null` removes the block.
+- **Difference from IVS:** a channel with no `thumbnailConfiguration`
+  records no interval thumbnails (IVS defaults to `INTERVAL` every 60 s).
+  A block that omits fields gets the IVS defaults.
+- Layout, in the recording's own storage directory (S3 keys get the
+  channel's `s3.prefix` in front; a `local` destination keeps them under
+  `$RECORDING_DIR/<arnSafe>/<recordingId>/`):
+  `<arnSafe>/<recordingId>/media/thumbnails/thumb<N>.jpg` (N from 0, no gaps)
+  and `<arnSafe>/<recordingId>/media/latest_thumbnail/thumb.jpg` (overwritten).
+  The retention GC deletes them with the recording.
+- The finished recording record has `intervalThumbnails`: `count`,
+  `targetIntervalSeconds`, `resolution`, `heightPx`, `keyPrefix`,
+  `latestKey`, `firstCapturedAt`, `lastCapturedAt`, `skippedCount`,
+  `failedCount`, `source`.
+- `GET /api/channels/:arn/recordings/:id/thumbnails` (Bearer: admin token,
+  stream key, stage or playback token for the channel) lists them with URLs,
+  oldest first, `maxResults` (1–100, default 50) / `nextToken`. S3 URLs are
+  presigned (`RECORDING_PRESIGN_EXPIRES_SECONDS`); local ones point at
+  `GET /api/channels/:arn/recordings/:id/media/thumbnails/thumb<N>.jpg` and
+  `.../media/latest_thumbnail/thumb.jpg`, which also take `?token=<playback token>`.
+  A running recording is listed only by the pod recording it.
+- Frames come from the channel's live snapshot pipeline (no second decoder);
+  it keeps running for a recording even if live thumbnails are disabled. A
+  per-participant (hangout) recording is thumbnailed from one participant:
+  the earliest video publisher still present, switching when they leave.
+  There is no active-speaker selection, and the composed grid does not exist
+  until after the call, so it is never the source.
+- Interval thumbnails never fail or delay a recording: a slot is skipped
+  when the previous capture is still running or there is no new frame, and
+  failed uploads are counted, not retried
+  (`sfu_recording_interval_thumbnails_total{outcome,reason}`).
 
 The `recording-gc` worker (leader-elected via `SingletonManager`) sweeps
 expired recordings every `RECORDING_GC_TICK_MS`. The worker is always
@@ -756,7 +1003,10 @@ The Grafana dashboard lives at `k8s/base/grafana.yaml`.
 | IVS Chat | `WS /api/channels/:arn/chat/socket` | IVS Chat wire-protocol; auth via chat-token endpoint; client contract in [chat-client-contract.md](chat-client-contract.md) |
 | `GetStream` | `GET /api/channels/:arn/stream` | LIVE/OFFLINE, `streamId`, viewer count; `ingestHealth` (bitrate, loss, jitter, score, NACK/PLI) for owner credentials. No resolution or frame rate |
 | `ListStreamSessions` / `GetStreamSession` | `GET /api/channels/:arn/stream-sessions[/:streamId]` | Stream key or admin. See Stream sessions and ingest health |
-| EventBridge events | `webhookUrl` per channel | LVS dispatches `stream.started`, `stream.ended`, `recording.completed`, etc. |
+| `ListParticipants` / `GetParticipant` | `GET /api/channels/:arn/participants[/:participantId]` | Admin, service token or stream key; participant tokens get a reduced view. Per channel, not per stage session. See Participants and publish control |
+| `CreateParticipantToken` `attributes` | `attributes` on `POST /api/channels/:arn/participant-tokens` | 1 KB total, string values |
+| (no IVS equivalent) | `POST /api/channels/:arn/participants/:id/revoke-publish` / `grant-publish` | Stop a participant publishing without disconnecting it; grant is the promote path |
+| EventBridge events | `webhookUrl` per channel | LVS dispatches `stream.started`, `stream.ended`, `recording.completed`, `participant.publish-revoked` / `-granted` (detail-type `IVS Stage Update`), etc. |
 
 ### Web Broadcast SDK shim (deprecated)
 

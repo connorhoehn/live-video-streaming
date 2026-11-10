@@ -205,6 +205,14 @@ export interface UseLVSHangoutResult {
   audioLevels: Readonly<Record<string, number>>;
   /** participantIds speaking now, loudest first. */
   speakingParticipantIds: string[];
+  /**
+   * The channel's viewer count across the cluster (LVS
+   * `viewer-count.changed`), or null before the server has announced one.
+   * Always null against an LVS or lvs-client without the feature.
+   */
+  viewerCount: number | null;
+  /** True when `viewerCount` was rounded (large audiences) or estimated. */
+  viewerCountApproximate: boolean;
   toggleMute: (muted: boolean) => void;
   toggleCamera: (off: boolean) => void;
   enableCamera: () => Promise<void>;
@@ -444,6 +452,10 @@ export interface LVSChatState {
   /** Oldest first, de-duplicated on id, deletes applied. */
   messages: readonly LvsChatMessage[];
   pinnedMessage: LvsChatPinnedMessage | null;
+  /** The channel's viewer count (`viewer-count:changed` EVENT), or null before the first one. */
+  viewerCount: number | null;
+  /** True when `viewerCount` was rounded (large audiences) or estimated. */
+  viewerCountApproximate: boolean;
   slowMode: LvsChatSlowModeState;
   /** Epoch ms before which a send will be refused (from the last RATE_LIMITED / SLOW_MODE error), or null. */
   cooldownUntil: number | null;

@@ -207,7 +207,11 @@ const EB_DETAIL_TYPES = {
   'channel.deleted': 'IVS Channel State Change',
   'recording.started': 'IVS Recording State Change',
   'recording.completed': 'IVS Recording State Change',
-  'stream.thumbnail.updated': 'IVS Stream Thumbnail Update'
+  'stream.thumbnail.updated': 'IVS Stream Thumbnail Update',
+  // Publish revoke / grant (src/api/channels/participants.js): participant
+  // events, which IVS real-time sends as "IVS Stage Update".
+  'participant.publish-revoked': 'IVS Stage Update',
+  'participant.publish-granted': 'IVS Stage Update',
 };
 
 function buildEventBridgePayload(eventType, channelArn, channel, data) {

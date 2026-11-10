@@ -223,7 +223,11 @@ class S3Backend {
       leavePartsOnError: false,
     });
     let lastLoggedPct = 0;
-    upload.on('httpUploadProgress', (p) => {
+    // A body known to fit in one part (a thumbnail, a short segment) goes up
+    // in one PutObject: no progress worth logging, and interval thumbnails
+    // would log a line each.
+    const singlePart = expectedSize > 0 && expectedSize <= partSize;
+    if (!singlePart) upload.on('httpUploadProgress', (p) => {
       try {
         const loaded = Number(p.loaded) || 0;
         const total = Number(p.total) || expectedSize || 0;

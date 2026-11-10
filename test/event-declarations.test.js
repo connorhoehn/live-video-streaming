@@ -42,9 +42,9 @@ async function main() {
     assert.ok(declarations.length > 0);
   }));
 
-  results.push(await runTest('declarations count is exactly 24', async () => {
-    assert.strictEqual(declarations.length, 24,
-      `expected 24 declarations, got ${declarations.length} — update this test if new events are added`);
+  results.push(await runTest('declarations count is exactly 27', async () => {
+    assert.strictEqual(declarations.length, 27,
+      `expected 27 declarations, got ${declarations.length} — update this test if new events are added`);
   }));
 
   results.push(await runTest('all declarations have required base fields', async () => {

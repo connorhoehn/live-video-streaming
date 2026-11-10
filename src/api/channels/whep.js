@@ -24,6 +24,7 @@ const {
 } = require('../../middleware/idempotency');
 const pickoff = require('./pickoff');
 const interPodHop = require('../../cluster/interPodHop');
+const { playbackViewerOf } = require('../../services/viewerRevocations');
 
 /**
  * Find a producer of `kind` for the channel, optionally restricted to a
@@ -790,6 +791,22 @@ module.exports = (deps) => {
       }
     }
 
+    // Viewer-session revocation (IVS RevokeViewerSession): a playback token
+    // whose (viewerId, version) was revoked on this channel is refused here,
+    // against Redis; playbackAuth already refused it from memory when the
+    // revoke had reached this pod. The viewer is recorded on the transport
+    // below so a later revoke closes it (src/workers/viewerRevocationWatcher.js).
+    const playbackViewer = playbackViewerOf(req.playbackToken);
+    const viewerRevoked = () => res.status(403).json({
+      error: 'viewer session revoked',
+      code: 'VIEWER_SESSION_REVOKED',
+    });
+    if (playbackViewer && deps.viewerRevocations
+        && await deps.viewerRevocations.isRevoked(arn, playbackViewer)) {
+      req.log.warn({ viewerId: playbackViewer.viewerId }, 'WHEP rejected — viewer session revoked');
+      return viewerRevoked();
+    }
+
     // v3.1 — split 425 (target's PeerConnection not ready yet, retry) from
     // 409 (channel really has no producers, terminal). The FE's discovery
     // state machine must NOT cache 425 in `_subscribers`; the next
@@ -846,10 +863,20 @@ module.exports = (deps) => {
     whepTInfo = tInfo;
     // Verified token identities on the transport-map entry, so a denylist
     // entry for any of them closes this viewer (src/workers/denyListWatcher.js).
-    if (tokenIds.length && deps.transportManager.transports
-        && typeof deps.transportManager.transports.get === 'function') {
-      const cEntry = deps.transportManager.transports.get(tInfo.id);
-      if (cEntry) cEntry.tokenIdentities = tokenIds;
+    // The playback token's viewer, so a revoke of that viewer session closes
+    // this transport on whichever pod holds it.
+    const cEntry = deps.transportManager.transports
+      && typeof deps.transportManager.transports.get === 'function'
+      ? deps.transportManager.transports.get(tInfo.id) : null;
+    if (cEntry && tokenIds.length) cEntry.tokenIdentities = tokenIds;
+    if (cEntry && playbackViewer) cEntry.playbackViewer = playbackViewer;
+    // A revoke that landed while the transport was being created found no
+    // marked transport to close; refuse now instead (the finally block
+    // abandons the uncommitted transport).
+    if (playbackViewer && deps.viewerRevocations
+        && deps.viewerRevocations.isRevokedCached(arn, playbackViewer)) {
+      req.log.warn({ viewerId: playbackViewer.viewerId }, 'WHEP rejected — viewer session revoked during setup');
+      return viewerRevoked();
     }
     // hub#1233 — fold transportId / sessionId / participantId into every
     // subsequent log on this request so on-call can `jq` a single set of
@@ -1575,6 +1602,15 @@ module.exports = (deps) => {
     //
     // The `_cleanedUp` check closes the other end of that race: a transport
     // that already died during negotiation must not be announced at all.
+    // The cluster viewer count (src/services/viewerCounts.js) counts committed
+    // WHEP transports from the transport map each tick, one per viewer key:
+    // the token identity when there is one (several tabs of one member count
+    // once), else the playback token's viewer, else the transport itself.
+    if (cEntry && !tInfo._cleanedUp) {
+      cEntry.whepViewer = {
+        key: tokenIds[0] || (playbackViewer && `viewer:${playbackViewer.viewerId}`) || `transport:${tInfo.id}`,
+      };
+    }
     if (deps.viewerTracker && typeof deps.viewerTracker.addViewer === 'function' && !tInfo._cleanedUp) {
       tInfo._viewerId = tInfo.id;
       tInfo._viewerAdd = Promise.resolve(

@@ -1,10 +1,16 @@
 const log = require('../../log').child({ subsystem: 'api-channels' });
 // POST /api/channels/:arn/participant-tokens
 // Auth: Bearer streamKey (channel owner only).
-// Body: { role: 'publisher'|'subscriber', participantId?: string, ttlSeconds?: number }
+// Body: { role: 'publisher'|'subscriber', participantId?: string, ttlSeconds?: number,
+//         displayName?: string, attributes?: { [key]: string } }
 //   ttlSeconds: positive integer, default 3600, clamped to
 //   LVS_PARTICIPANT_TOKEN_MAX_TTL_SECONDS (default 1209600 = 14 days, the
 //   AWS IVS limit); a non-integer or non-positive value is a 400.
+//   attributes: string values only, at most 1 KB in total (UTF-8 bytes of
+//   every key plus every value, the IVS limit), keys at most 128 bytes, at
+//   most 64 entries (src/auth/participantTokens.js validateAttributes); 400
+//   otherwise. Carried in the token, shown on the participant resource
+//   (GET /:arn/participants) and on the publisher's producer.added frames.
 //
 // Response (IVS-parity shape, audit finding G9 / Wave 8):
 //   {
@@ -13,6 +19,7 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 //       expirationTime,            ← IVS field name
 //       capabilities,              ← ['PUBLISH','SUBSCRIBE'] | ['SUBSCRIBE']
 //       duration,                  ← minutes (IVS field)
+//       attributes,                ← IVS field; {} when none were given
 //       expiresAt,                 ← @deprecated  kept for back-compat
 //     },
 //     // @deprecated top-level fields — kept for back-compat with WSG + older callers
@@ -26,6 +33,7 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 
 const crypto = require('crypto');
 const { sign } = require('../../auth/participantTokens');
+const { validateAttributes } = require('../../auth/participantAttributes');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const { parseCapEnv } = require('../../config/caps');
 
@@ -76,7 +84,9 @@ module.exports = (deps) => {
         return res.status(400).json({ error: 'invalid role' });
       }
       const displayName = (req.body && typeof req.body.displayName === 'string' && req.body.displayName.trim()) || undefined;
-      const token = sign({ arn, role, participantId, displayName, ttlSeconds });
+      const attrs = validateAttributes(req.body ? req.body.attributes : undefined);
+      if (!attrs.ok) return res.status(400).json({ error: attrs.error });
+      const token = sign({ arn, role, participantId, displayName, attributes: attrs.attributes, ttlSeconds });
       const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
       const capabilities = role === 'publisher' ? ['PUBLISH', 'SUBSCRIBE'] : ['SUBSCRIBE'];
       const durationMinutes = Math.floor(ttlSeconds / 60);
@@ -88,6 +98,7 @@ module.exports = (deps) => {
           expirationTime: expiresAt,  // IVS field name
           capabilities,
           duration: durationMinutes,
+          attributes: attrs.attributes || {},
           // @deprecated — kept inside the sub-object for any caller that spread the envelope
           expiresAt,
         },

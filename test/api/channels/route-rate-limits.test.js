@@ -14,6 +14,7 @@
  *     separate from WHEP subscribe
  *   - the session lifecycle routes share one budget; end is not limited
  *   - timed metadata and clip creation are limited ahead of auth
+ *   - the participant reads share one budget, publish revoke and grant another
  *
  * Every request in this file comes from 127.0.0.1, so each test uses a
  * route family no other test touches.
@@ -170,6 +171,25 @@ describe('timed metadata and clips (timed.metadata, clip.create)', () => {
     const statuses = await spend(addressMax, () => call('POST', `${A}/clips`, { token: 'forged', body: {} }));
     assert.ok(statuses.every((s) => s === 401 || s === 403), `refused by auth: ${statuses}`);
     assertLimited(await call('POST', `${A}/clips`, { token: 'forged', body: {} }), 'clip');
+  });
+});
+
+describe('participants (participant.read, participant.control)', () => {
+  it('GET /:arn/participants with failing credentials stops at addressMax', async () => {
+    const { addressMax } = production.routes['participant.read'];
+    const statuses = await spend(addressMax, () => call('GET', `${A}/participants`, { token: 'forged' }));
+    assert.ok(statuses.every((s) => s === 403), `refused by auth: ${statuses}`);
+    assertLimited(await call('GET', `${A}/participants/p1`, { token: 'forged' }), 'get participant');
+  });
+
+  it('revoke and grant share one budget; the service token is exempt', async () => {
+    const { addressMax } = production.routes['participant.control'];
+    const half = Math.floor(addressMax / 2);
+    const revokes = await spend(half, () => call('POST', `${A}/participants/p1/revoke-publish`, { token: 'forged' }));
+    const grants = await spend(addressMax - half, () => call('POST', `${A}/participants/p1/grant-publish`, { token: 'forged' }));
+    assert.ok([...revokes, ...grants].every((s) => s === 403), `refused by auth: ${revokes} ${grants}`);
+    assertLimited(await call('POST', `${A}/participants/p1/grant-publish`, { token: 'forged' }), 'grant');
+    assert.notEqual((await call('POST', `${A}/participants/p1/revoke-publish`, { token: SERVICE })).status, 429);
   });
 });
 

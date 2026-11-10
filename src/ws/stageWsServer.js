@@ -16,6 +16,10 @@
 //   server -> { type: 'active-speaker.changed', channelArn, eventId, participantId|null, producerId|null, userId? }
 //   server -> { type: 'audio.level', channelArn, eventId, levels: [{ participantId, producerId, volume, level }] }
 //             (both live-only: never gap-replayed; see LIVE_ONLY_FRAME_TYPES)
+//   server -> { type: 'viewer-count.changed', channelArn, occurredAt, viewerCount, approximate }
+//             (live-only, pushed by this pod from src/services/viewerCounts.js
+//             — at most one per channel per tick, only on change; a socket
+//             is briefed with the current value right after `subscribed`)
 //
 // Resilience features (hub#1245):
 //   - Server-side ws ping heartbeat (default 25s); clients that miss a pong
@@ -90,6 +94,21 @@ const REPLAY_BUFFER_TTL_MS = Math.max(
 // buffer within minutes. Not buffered for gap-replay; a subscribing socket
 // is briefed with the current dominant speaker instead.
 const LIVE_ONLY_FRAME_TYPES = new Set(['audio.level', 'active-speaker.changed']);
+
+// Pushed straight to this pod's sockets by the viewer-count aggregator, not
+// through StreamEventsHub: every pod reads the same cluster total, so a hub
+// emit would deliver each change once per pod.
+const VIEWER_COUNT_FRAME_TYPE = 'viewer-count.changed';
+
+function viewerCountFrame(arn, update) {
+  return JSON.stringify({
+    type: VIEWER_COUNT_FRAME_TYPE,
+    channelArn: arn,
+    occurredAt: update.occurredAt || new Date().toISOString(),
+    viewerCount: update.viewerCount,
+    approximate: Boolean(update.approximate),
+  });
+}
 
 const PING_INTERVAL_MS = Math.max(
   1,
@@ -246,7 +265,8 @@ function makeHubSubscriber(ws, arn, selfId) {
       const data = msg.data || {};
       if (selfId && _eventBelongsToSelf(data.participantId, selfId)
           && msg.type !== 'producer.added' && msg.type !== 'producer.removed'
-          && msg.type !== 'active-speaker.changed') return;
+          && msg.type !== 'active-speaker.changed'
+          && msg.type !== 'participant.publish-revoked' && msg.type !== 'participant.publish-granted') return;
 
       try { ws.send(JSON.stringify(_toWireFrame(msg))); } catch (_) { /* */ }
     },
@@ -270,7 +290,7 @@ function _makeBufferSubscriber(arn, bufferRegistry) {
   };
 }
 
-function attach(httpServer, { streamEventsHub, roomManager, transportManager, sessionStore, nodeId, denyList }) {
+function attach(httpServer, { streamEventsHub, roomManager, transportManager, sessionStore, nodeId, denyList, viewerCounts }) {
   if (!streamEventsHub) {
     throw new Error('stageWsServer.attach: streamEventsHub is required');
   }
@@ -300,6 +320,23 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
   attachedServers.add(wss);
   wss.on('close', () => attachedServers.delete(wss));
   const bufferRegistry = _createBufferRegistry();
+  // arn -> Set<ws> of subscribed sockets, for the viewer-count push.
+  const subscribedByArn = new Map();
+  if (viewerCounts && typeof viewerCounts.addSink === 'function') {
+    const removeSink = viewerCounts.addSink({
+      arns: () => subscribedByArn.keys(),
+      push: (arn, update) => {
+        const sockets = subscribedByArn.get(arn);
+        if (!sockets || sockets.size === 0) return;
+        const frame = viewerCountFrame(arn, update);
+        for (const ws of sockets) {
+          if (ws.readyState !== ws.OPEN) continue;
+          try { ws.send(frame); } catch (_) { /* closing */ }
+        }
+      },
+    });
+    wss.on('close', () => removeSink());
+  }
   // arn -> internal buffer subscriber. Registered on first WS subscribe to
   // that arn; never released — so a reconnect that arrives during a quiet
   // window (no live WS clients) still finds buffered frames.
@@ -502,6 +539,8 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
       // WS client. Same arn, single internal subscriber, lives forever.
       ensureBufferSubscriber(arn);
       streamEventsHub.subscribe(arn, subscriber);
+      if (!subscribedByArn.has(arn)) subscribedByArn.set(arn, new Set());
+      subscribedByArn.get(arn).add(ws);
       // hub#1233 — once subscriber identity is established, fold it into
       // connLog so producer-replay + close logs carry the same shape as
       // every other per-session record.
@@ -574,6 +613,7 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
               participantId: p.participantId,
               kind: p.kind,
               ...(p.displayName ? { displayName: p.displayName } : {}),
+              ...(p.attributes ? { attributes: p.attributes } : {}),
               ...(p.userId ? { userId: p.userId } : {}),
               ...(state ? { state } : {}),
               ...(dtlsState ? { dtlsState } : {}),
@@ -633,6 +673,13 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
             }));
           } catch (_) { /* */ }
         }
+      }
+
+      // The audience size, for a socket that joins between changes.
+      const viewerCount = viewerCounts && typeof viewerCounts.current === 'function'
+        ? viewerCounts.current(arn) : null;
+      if (viewerCount && ws.readyState === ws.OPEN) {
+        try { ws.send(viewerCountFrame(arn, viewerCount)); } catch (_) { /* */ }
       }
 
       // Release the owner lock on disconnect — sibling tab can take over.
@@ -702,6 +749,7 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
                 participantId: p.participantId,
                 kind: p.kind,
                 ...(p.displayName ? { displayName: p.displayName } : {}),
+                ...(p.attributes ? { attributes: p.attributes } : {}),
                 ...(p.userId ? { userId: p.userId } : {}),
                 isPiped: false,
                 ...(state ? { state } : {}),
@@ -721,6 +769,11 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
     ws.on('close', () => {
       if (subscriber && subscribedArn) {
         streamEventsHub.unsubscribe(subscribedArn, subscriber);
+        const sockets = subscribedByArn.get(subscribedArn);
+        if (sockets) {
+          sockets.delete(ws);
+          if (sockets.size === 0) subscribedByArn.delete(subscribedArn);
+        }
       }
       connLog.info('disconnect');
     });
@@ -780,6 +833,7 @@ module.exports = {
   notifyGoingAway,
   closeAllForDrain,
   GOING_AWAY_FRAME_TYPE,
+  VIEWER_COUNT_FRAME_TYPE,
   CLOSE_KICKED,
   parseUrl,
   // Exposed for tests; internal otherwise.

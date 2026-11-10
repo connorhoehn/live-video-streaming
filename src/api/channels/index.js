@@ -18,6 +18,9 @@ const playbackAuthMiddleware = require('../../auth/playbackAuth');
 const { createClip, listClips, getClip, downloadClip, deleteClip } = require('./clips');
 const { synthesizeDvr, sendDvrSegment } = require('./dvr');
 const { classifyComposeSources } = require('../../recording/composeSources');
+const { applyThumbnailConfiguration, thumbnailConfigurationError } = require('../../recording/thumbnailConfiguration');
+const { validatePlaybackRestrictionPolicy } = require('../../auth/playbackRestriction');
+const { viewerCountFields } = require('../../services/viewerCounts');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const { supersedeStalePublishers } = require('./supersedePublisher');
 const bearerAuthFactory = require('../../auth/bearerAuth');
@@ -107,6 +110,10 @@ const { validateTags: validateChannelTags } = require('../../services/channelSto
 const pagination = require('./pagination');
 const { streamSessionsFor } = require('../../services/streamSessionStore');
 const { listStreamSessions, getStreamSession } = require('./streamSessions');
+const {
+  participantsFor, profileFromClaims, participantKeyFromClaims, clientInfo,
+} = require('../../services/participantStore');
+const participantRoutes = require('./participants');
 const pickoff = require('./pickoff');
 const interPodHop = require('../../cluster/interPodHop');
 const lifecycle = require('../../cluster/lifecycle');
@@ -147,6 +154,20 @@ async function abandonWhipTransport(deps, { tInfo, arn, participantId, joinedRoo
 // without needing a separate kubectl cp for whip.js.
 function makeWhipHandler(deps) {
   const streamSessions = streamSessionsFor(deps);
+  const participants = participantsFor(deps);
+  // A publish revocation (src/services/publishControl.js) naming any of the
+  // publisher's identities refuses the WHIP. Fail-open on a store error, as
+  // the denylist check does. Returns the blocking entry or null.
+  const publishRevokedFor = async (arn, identities, reqLog) => {
+    const pc = deps.publishControl;
+    if (!pc || !pc.connected) return null;
+    try {
+      return await pc.revokedFor(arn, identities);
+    } catch (err) {
+      reqLog.warn({ err: err && err.message }, 'publish control check failed (fail-open)');
+      return null;
+    }
+  };
   const streamKeyAuth = bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'publisher' });
   const whipAuth = async (req, res, next) => {
     // Admin-token bypass: only honored when ADMIN_TOKEN is configured. When
@@ -550,6 +571,11 @@ function makeWhipHandler(deps) {
       // measured locally). This claim is the mapping.
       const tokenUserId = (req.token && typeof req.token.sub === 'string' && req.token.sub)
         || undefined;
+      // The token's attributes (IVS participant attributes, bounded at mint)
+      // ride producer.added so peers can render them on the tile.
+      const tokenAttributes = req.authMode === 'jwt' && req.token && req.token.attributes
+        && typeof req.token.attributes === 'object' && !Array.isArray(req.token.attributes)
+        && Object.keys(req.token.attributes).length ? req.token.attributes : undefined;
       // Media routing ids (including :screen) are caller-controlled. Keep the
       // verified token's exact seat separately so recording can bind each leg
       // to accepted attendance without interpreting a query id or memberId.
@@ -595,6 +621,21 @@ function makeWhipHandler(deps) {
           // Fail-open: don't block legitimate publishes if Redis blips
           req.log.warn({ err: err.message }, 'denylist check failed (fail-open)');
         }
+      }
+      // Publishing revoked without a kick (POST /:arn/participants/:id/
+      // revoke-publish): same identities as the denylist, so a token naming
+      // the participant under any of them cannot publish.
+      if (await publishRevokedFor(arn, publisherIdentities, req.log)) {
+        req.log.warn({ arn, participantId }, 'WHIP rejected — publishing revoked');
+        recordWhip('client_error');
+        if (idempotency) {
+          releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
+        }
+        return res.status(403).json({
+          error: 'publishing revoked',
+          participantId,
+          reason: 'publish_revoked',
+        });
       }
       // Fencing (lane V1): router/producer creation is an ownership-guarded
       // write. Refuse it when this pod's channel lease has fenced since the
@@ -809,6 +850,7 @@ function makeWhipHandler(deps) {
           ...(displayName ? { displayName } : {}),
           ...(tokenUserId ? { userId: tokenUserId } : {}),
           ...(tokenParticipantId ? { tokenParticipantId } : {}),
+          ...(tokenAttributes ? { attributes: tokenAttributes } : {}),
         });
         // hub#1236 — first-media SLI on the publisher side. Records
         // transport-create → first RTP via the producer trace event.
@@ -903,6 +945,7 @@ function makeWhipHandler(deps) {
             producerId: p.id, kind: plan.kind, participantId, displayName,
             userId: tokenUserId, isPiped: false,
             ...(tokenParticipantId ? { tokenParticipantId } : {}),
+            ...(tokenAttributes ? { attributes: tokenAttributes } : {}),
             state: (live && live.appData && live.appData.state) || defaultProducerState(),
           });
           if (live && live.observer) {
@@ -951,6 +994,18 @@ function makeWhipHandler(deps) {
             streamSessions.trackEnded({ arn, producerId: p.id });
           });
         }
+      }
+      // A revocation that landed while this publish was being set up: its
+      // announcement can reach this pod before the transport is registered,
+      // so the watcher would not have found it. Refuse here; the finally
+      // block closes the transport and its producers.
+      if (await publishRevokedFor(arn, publisherIdentities, req.log)) {
+        req.log.warn({ arn, participantId }, 'WHIP rejected — publishing revoked during setup');
+        recordWhip('client_error');
+        if (idempotency) {
+          releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
+        }
+        return res.status(403).json({ error: 'publishing revoked', participantId, reason: 'publish_revoked' });
       }
       // One member, one publisher: a republish by this participant retires
       // its previous publisher on this channel (a tab killed without DELETE
@@ -1010,6 +1065,36 @@ function makeWhipHandler(deps) {
         .send(answerSdp);
       whipTransportCommitted = true;
       whipOutcome = 'success';
+      // Participant resource (src/services/participantStore.js): this
+      // publisher connection and its tracks, under the token's participant
+      // (a stream-key or admin publisher: its publish id without the screen
+      // suffix), with the token's identity and attributes and the client
+      // information of this request.
+      {
+        const publishBase = isScreenPublisher ? participantId.slice(0, -':screen'.length) : participantId;
+        const participantKey = (req.authMode === 'jwt' && participantKeyFromClaims(req.token)) || publishBase;
+        const profile = req.authMode === 'jwt'
+          ? profileFromClaims(req.token)
+          : { credential: req.authMode === 'admin' ? 'admin' : 'streamKey', role: 'publisher', identities: [participantKey] };
+        Object.assign(profile, clientInfo(req.headers, req.query));
+        const transport = tInfo.transport;
+        if (!transport || !transport.closed) {
+          const connId = `whip-${tInfo.id}`;
+          participants.connectionOpened({ arn, participantId: participantKey, connId, kind: 'whip', profile });
+          for (const live of producers) {
+            if (!live || live.closed) continue;
+            participants.trackStarted({
+              arn, participantId: participantKey, producerId: live.id, kind: live.kind,
+              source: isScreenPublisher ? 'screen' : 'camera',
+              muted: live.appData && live.appData.state ? live.appData.state.muted : undefined,
+            });
+            if (live.observer) live.observer.once('close', () => participants.trackEnded(live.id));
+          }
+          if (transport && transport.observer) {
+            transport.observer.once('close', () => participants.connectionClosed({ arn, participantId: participantKey, connId }));
+          }
+        }
+      }
       // hub#1242 — promote the pending claim to a completed cache entry so
       // any in-flight retry (or one arriving within the TTL window) replays
       // this exact response without touching mediasoup state. Fire-and-forget;
@@ -1303,6 +1388,8 @@ module.exports = (deps) => {
   const chatEventRateLimit = createRouteLimiter(deps, 'chat.event');
   const timedMetadataRateLimit = createRouteLimiter(deps, 'timed.metadata');
   const clipCreateRateLimit = createRouteLimiter(deps, 'clip.create');
+  const participantReadRateLimit = createRouteLimiter(deps, 'participant.read');
+  const participantControlRateLimit = createRouteLimiter(deps, 'participant.control');
 
   // Phase 3: redirect ARN-scoped requests to the owning pod if different.
   // Applies ONLY to routes that reach live producer/recording/thumbnail
@@ -1329,12 +1416,13 @@ module.exports = (deps) => {
   const OWNED_PATTERNS = [
     /^\/[^/]+\/whip$/,                  // WHIP POST
     /^\/[^/]+\/whip\/[^/]+$/,          // WHIP DELETE (resource URL)
-    /^\/[^/]+\/participants\/[^/]+$/,  // explicit participant reap (DELETE)
     /^\/[^/]+\/whep$/,                  // WHEP POST
     /^\/[^/]+\/whep\/[^/]+$/,          // WHEP resource URL (PATCH/DELETE for trickle ICE + teardown)
     /^\/[^/]+\/recordings$/,            // GET recordings list
     /^\/[^/]+\/recording$/,             // GET live recording state
     /^\/[^/]+\/recording-config$/,      // PUT recording config
+    // Interval thumbnails of a running recording are read on the pod recording it.
+    /^\/[^/]+\/recordings\/[^/]+\/(thumbnails|media\/(thumbnails\/thumb\d+|latest_thumbnail\/thumb)\.jpg)$/,
     /^\/[^/]+\/thumbnail\.jpg$/,        // GET thumbnail
     /^\/[^/]+\/thumbnail-config$/,      // PUT thumbnail config
     /^\/[^/]+\/taps$/,                  // POST/GET taps
@@ -1367,6 +1455,11 @@ module.exports = (deps) => {
   // only the owner holds (GET /:arn reads Redis and stays local).
   const OWNED_METHOD_PATTERNS = [
     { method: 'DELETE', re: /^\/[^/]+\/?$/ },
+    // Explicit participant reap closes the owner's transports. GET on the
+    // same path (GetParticipant, ./participants.js) reads Redis and is
+    // answered by any pod, as are the list and revoke / grant (those reach
+    // every pod over pub/sub).
+    { method: 'DELETE', re: /^\/[^/]+\/participants\/[^/]+$/ },
     // PATCH /:arn may disable thumbnails, whose pipeline runs on the owner.
     { method: 'PATCH', re: /^\/[^/]+\/?$/ },
   ];
@@ -1501,6 +1594,7 @@ module.exports = (deps) => {
   // PATCH /:arn so their rules cannot diverge. Each returns an error
   // message, or null when the value is acceptable.
   const channelFieldErrors = {
+    playbackRestrictionPolicy: validatePlaybackRestrictionPolicy,
     name(v) {
       if (typeof v !== 'string' || !v.trim()) return 'name must be a non-empty string';
       if (v.length > 128) return 'name must be at most 128 characters';
@@ -1975,6 +2069,8 @@ module.exports = (deps) => {
         }
         const inputError = await recordingConfigInputError(body.recordingConfiguration);
         if (inputError) return res.status(400).json({ error: inputError });
+        const thumbnailError = thumbnailConfigurationError(body.recordingConfiguration.thumbnailConfiguration);
+        if (thumbnailError) return res.status(400).json({ error: thumbnailError });
       }
       if (body.tags !== undefined) {
         const tagsError = channelFieldErrors.tags(body.tags);
@@ -2062,6 +2158,7 @@ module.exports = (deps) => {
   // and <img src> cannot send headers; the list takes Bearer only.
   const recordingMediaAuth = recordingAuth(channelStore, { allowQueryToken: true });
   const recordingListAuth = recordingAuth(channelStore);
+  r.use(require('./recordingThumbnails')(deps));
 
   // GET /:arn/recordings/:recordingId/thumbnail.jpg — recording-specific
   // thumbnail (the first-frame poster generated post-recording). Different
@@ -2556,6 +2653,8 @@ module.exports = (deps) => {
       if (inputError) return res.status(400).json({ error: inputError });
       const { resolved: _resolved, ...current } = ch.recordingConfiguration || {};
       const cfg = { ...current, enabled };
+      const thumbnailError = applyThumbnailConfiguration(cfg, (req.body || {}).thumbnailConfiguration);
+      if (thumbnailError) return res.status(400).json({ error: thumbnailError });
       if (destination !== undefined) cfg.destination = destination;
       if (s3) cfg.s3 = { ...(current.s3 && typeof current.s3 === 'object' ? current.s3 : {}), ...s3 };
       if (cfg.destination === 's3' && (!cfg.s3 || !cfg.s3.bucket || !cfg.s3.region)) {
@@ -2663,7 +2762,7 @@ module.exports = (deps) => {
   // the piecemeal routes' credentials plus the channel-create credential.
   // Answered by the owner pod (OWNED_METHOD_PATTERNS) so disabling
   // thumbnails stops the pipeline where it runs.
-  const PATCHABLE_CHANNEL_FIELDS = ['name', 'type', 'authorized', 'tags', 'webhookUrl', 'thumbnailConfig'];
+  const PATCHABLE_CHANNEL_FIELDS = ['name', 'type', 'authorized', 'tags', 'webhookUrl', 'thumbnailConfig', 'playbackRestrictionPolicy'];
   r.patch('/:arn', channelCreateRateLimit, express.json({ limit: '16kb' }), async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
@@ -2726,6 +2825,9 @@ module.exports = (deps) => {
       if (deps.viewerTracker) {
         ch.concurrent_viewers = await deps.viewerTracker.getViewerCount(arn);
       }
+      // Cluster-wide count (src/services/viewerCounts.js): viewerCount and
+      // viewerCountByTransport.
+      Object.assign(ch, await viewerCountFields(deps, arn));
 
       res.json(ch);
     } catch (e) { res.status(500).json({ error: e.message }); }
@@ -2806,6 +2908,7 @@ module.exports = (deps) => {
   r.post('/:arn/participant-tokens', participantTokenRateLimit, express.json({ limit: '4kb' }), participantTokensHandler(deps));
 
   // Playback tokens for authorized channels (hub#790)
+  r.post('/:arn/viewer-sessions/revoke', ...require('./viewerSessions')(deps));
   r.post('/:arn/playback-tokens', playbackTokenRateLimit, express.json({ limit: '4kb' }), playbackTokensHandler(deps));
 
   // PUT /:arn/authorized   Bearer streamKey or admin token, body { authorized: true|false }
@@ -3002,6 +3105,21 @@ module.exports = (deps) => {
   // (./streamSessions.js), so these are not in OWNED_PATTERNS.
   r.get('/:arn/stream-sessions', publisherAuth, slowMode.channelOwnerOnly, listStreamSessions(deps));
   r.get('/:arn/stream-sessions/:streamId', publisherAuth, slowMode.channelOwnerOnly, getStreamSession(deps));
+
+  // Participants (IVS ListParticipants / GetParticipant) and publish
+  // control (revoke publishing without a kick; grant / promote). Stored in
+  // Redis by the pod holding each connection and announced to every pod, so
+  // any pod answers; not in OWNED_PATTERNS. Auth (./participants.js): admin,
+  // service token or stream key; a participant token of this channel reads
+  // the reduced view and may not revoke or grant.
+  r.get('/:arn/participants', participantReadRateLimit,
+    participantRoutes.authorize(deps, { read: true }), participantRoutes.listParticipants(deps));
+  r.get('/:arn/participants/:participantId', participantReadRateLimit,
+    participantRoutes.authorize(deps, { read: true }), participantRoutes.getParticipant(deps));
+  r.post('/:arn/participants/:participantId/revoke-publish', participantControlRateLimit,
+    participantRoutes.authorize(deps), express.json({ limit: '2kb' }), participantRoutes.revokePublish(deps));
+  r.post('/:arn/participants/:participantId/grant-publish', participantControlRateLimit,
+    participantRoutes.authorize(deps), express.json({ limit: '2kb' }), participantRoutes.grantPublish(deps));
 
   // Producers list API (hub#1063) — enumerate active producers for multi-stream WHEP
   const producersModule = require('./producers');

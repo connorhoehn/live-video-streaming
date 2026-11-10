@@ -4,6 +4,13 @@
 // Triggered by channel.thumbnailConfig.enabled when a producer is added.
 // Stop-when-empty handled by tick() polling. tick() also fires
 // `stream.thumbnail.updated` webhook every ~10s when the JPEG mtime changes.
+//
+// The same pipeline is the frame source for recording interval thumbnails
+// (src/recording/RecordingThumbnailRecorder.js), so a recorded channel never
+// runs a second decoder. A recording registers a capture demand
+// (acquireCapture): the pipeline then runs even when the channel's live
+// thumbnails are disabled, at the shorter of the live interval and the
+// demanded one. releaseCapture puts it back to the live settings.
 
 const fs = require('fs');
 const path = require('path');
@@ -99,6 +106,8 @@ class ThumbnailManager {
     // arn -> { transport, consumer, ffmpegProc, path, intervalSeconds, lastEmitted, lastMtimeMs, sdpPath, startedAt }
     this.sessions = new Map();
     this.pending = new Map();
+    // arn -> Map<ownerId, intervalSeconds>: capture demands from recordings.
+    this.demands = new Map();
     this._tickTimer = null;
     try { fs.mkdirSync(this.outputDir, { recursive: true }); } catch (_) {}
   }
@@ -129,17 +138,95 @@ class ThumbnailManager {
     return !!(s && s.ffmpegProc && !s.ffmpegProc.killed);
   }
 
+  /** Shortest interval any capture demand on `arn` asks for, or null. */
+  _demandedInterval(arn) {
+    const d = this.demands.get(arn);
+    if (!d || d.size === 0) return null;
+    return Math.min(...d.values());
+  }
+
+  /**
+   * Register a capture demand: keep the pipeline for `arn` running (live
+   * thumbnails enabled or not) and writing a frame at least every
+   * `intervalSeconds`. Takes effect at the next ensureChannel(), which the
+   * caller drives. Idempotent per ownerId.
+   */
+  acquireCapture(arn, ownerId, intervalSeconds) {
+    const n = Math.max(1, Math.floor(Number(intervalSeconds)) || 1);
+    if (!this.demands.has(arn)) this.demands.set(arn, new Map());
+    this.demands.get(arn).set(ownerId, n);
+  }
+
+  /**
+   * Drop a capture demand. When the running pipeline was only there for
+   * demands (live thumbnails disabled) it stops; when a demand had made it
+   * faster than the live interval it restarts at the live interval.
+   */
+  releaseCapture(arn, ownerId) {
+    const d = this.demands.get(arn);
+    if (!d || !d.delete(ownerId)) return;
+    if (d.size === 0) this.demands.delete(arn);
+    const s = this.sessions.get(arn);
+    if (!s) return;
+    const still = this._demandedInterval(arn);
+    if (still != null && s.intervalSeconds >= still) return;
+    (async () => {
+      const ch = await this.channelStore.get(arn);
+      const cfg = (ch && ch.thumbnailConfig) || {};
+      const liveEnabled = !!ch && cfg.enabled !== false;
+      const wanted = this._intervalFor(cfg, liveEnabled, this._demandedInterval(arn));
+      const cur = this.sessions.get(arn);
+      if (!cur || this.pending.has(arn)) return;
+      if (wanted == null) { await this.stop(arn); return; }
+      if (cur.intervalSeconds === wanted) return;
+      await this.stop(arn);
+      if (countProducersForChannel(this, arn) > 0) await this.ensureChannel(arn);
+    })().catch((err) => log.warn({ arn, err: err && err.message }, 'thumbnail pipeline reset after capture release failed'));
+  }
+
+  // The interval the pipeline should run at, or null when nothing wants it.
+  _intervalFor(cfg, liveEnabled, demanded) {
+    const live = liveEnabled ? Math.max(1, parseInt(cfg.intervalSeconds, 10) || 10) : null;
+    if (live == null) return demanded;
+    return demanded == null ? live : Math.min(live, demanded);
+  }
+
+  /**
+   * The newest frame the pipeline wrote for `arn`: { path, mtimeMs, size },
+   * or null when no pipeline runs here or it has not written one yet.
+   */
+  latestFrame(arn) {
+    if (!this.isRunning(arn)) return null;
+    const s = this.sessions.get(arn);
+    try {
+      const st = fs.statSync(s.path);
+      return { path: s.path, mtimeMs: st.mtimeMs, size: st.size };
+    } catch (_) {
+      return null;
+    }
+  }
+
   // Idempotent. Returns the session or null when no producers / disabled.
+  // A running pipeline slower than a capture demand is restarted faster.
   async ensureChannel(arn) {
-    if (this.isRunning(arn)) return this.sessions.get(arn);
     if (this.pending.has(arn)) return this.pending.get(arn);
+    if (this.isRunning(arn)) {
+      const running = this.sessions.get(arn);
+      const demanded = this._demandedInterval(arn);
+      if (demanded == null || running.intervalSeconds <= demanded) return running;
+    }
 
     const promise = (async () => {
       const ch = await this.channelStore.get(arn);
       if (!ch) return null;
       const cfg = ch.thumbnailConfig || {};
-      if (cfg.enabled === false) return null;
-      const intervalSeconds = Math.max(1, parseInt(cfg.intervalSeconds, 10) || 10);
+      const intervalSeconds = this._intervalFor(cfg, cfg.enabled !== false, this._demandedInterval(arn));
+      if (intervalSeconds == null) return null;
+      if (this.isRunning(arn)) {
+        const running = this.sessions.get(arn);
+        if (running.intervalSeconds <= intervalSeconds) return running;
+        await this.stop(arn);
+      }
 
       const producerId = findVideoProducer(this, arn);
       if (!producerId) {
@@ -207,6 +294,19 @@ class ThumbnailManager {
         setTimeout(() => {
           try { consumer.requestKeyFrame(); } catch (_) {}
         }, 500);
+
+        // The snapshotted producer went away (that publisher left) while
+        // others may still publish: stop, and pick another video producer,
+        // instead of leaving ffmpeg waiting on a stream that ended.
+        if (typeof consumer.on === 'function') {
+          consumer.on('producerclose', () => {
+            const cur = this.sessions.get(arn);
+            if (!cur || cur.consumer !== consumer) return;
+            this.stop(arn)
+              .then(() => (findVideoProducer(this, arn) ? this.ensureChannel(arn) : null))
+              .catch((err) => log.debug({ arn, err: err && err.message }, 'thumbnail source switch failed'));
+          });
+        }
 
         const session = {
           transport, consumer, ffmpegProc,

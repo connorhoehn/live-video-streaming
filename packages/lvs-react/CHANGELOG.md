@@ -5,6 +5,15 @@
 Needs a minor bump (0.8.0): `useLiveCaptions` is removed and the two
 recording hooks change shape.
 
+- Viewer count (additive): `useLVSHangout` and `useLVSChat` return
+  `viewerCount` (number, or null before the server announces one) and
+  `viewerCountApproximate` (true for rounded large counts and HLS
+  estimates), from lvs-client's `viewerCountChanged` (stage frame
+  `viewer-count.changed`, chat EVENT `viewer-count:changed`). The chat
+  reducer takes a `{ type: 'viewerCount', viewerCount, approximate }`
+  action; `EMPTY_CHAT_STATE` gains both fields. Needs the lvs-client release
+  that adds `viewerCountChanged`; against an older one both stay
+  null / false.
 - **`useLVSChat`** (new, additive): LVS chat over lvs-client's
   `LvsChatClient`. Options `{ token?, getAuthToken?, channelArn?, baseUrl?,
   enabled?, maxMessages?, clientOptions? }`; result `{ messages,

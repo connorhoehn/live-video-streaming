@@ -189,6 +189,10 @@ export class LvsClient extends TypedEmitter {
     // writing it, so the two sources never fight over the same field.
     this._serverAudioLevels = false;
     this._activeSpeakerId = null;   // normalized wire id, or null
+    // Cluster-wide audience of the channel (`viewer-count.changed`), or null
+    // until the server has announced one.
+    this._viewerCount = null;
+    this._viewerCountApproximate = false;
   }
 
   get participantId() { return this._participantId; }
@@ -207,6 +211,10 @@ export class LvsClient extends TypedEmitter {
   get activeSpeaker() { return this._activeSpeakerId ? this._resolveParticipant(this._activeSpeakerId) : null; }
   /** Base participant id of the server's dominant speaker, or null. */
   get activeSpeakerId() { return this._activeSpeakerId; }
+  /** The channel's last announced viewer count, or null before the first one. */
+  get viewerCount() { return this._viewerCount; }
+  /** True when the last announced viewer count was rounded or estimated. */
+  get viewerCountApproximate() { return this._viewerCountApproximate; }
 
   /**
    * Iterable view of remote participants in the channel (excludes local).
@@ -660,6 +668,7 @@ export class LvsClient extends TypedEmitter {
     d.on('recording.state.changed', (msg) => this.emit('recordingStateChanged', msg));
     d.on('audio.level', (msg) => this._handleAudioLevel(msg));
     d.on('active-speaker.changed', (msg) => this._handleActiveSpeaker(msg));
+    d.on('viewer-count.changed', (msg) => this._handleViewerCount(msg));
     d.on('timed.metadata', (msg) => this._handleTimedMetadata(msg));
     // Forward generic `message` events for any frame type the discovery
     // WS didn't promote to a named verb. Wave 6 of the lvs-react
@@ -1385,6 +1394,25 @@ export class LvsClient extends TypedEmitter {
       levels.push({ participant, audioLevel: level, volume });
     }
     this.emit('audioLevels', { levels });
+  }
+
+  /**
+   * LVS `viewer-count.changed`: the channel's cluster-wide audience. A
+   * malformed frame is ignored; an unchanged value emits nothing.
+   */
+  _handleViewerCount(msg) {
+    const n = msg ? msg.viewerCount : undefined;
+    if (!Number.isSafeInteger(n) || n < 0) return;
+    const approximate = msg.approximate === true;
+    if (n === this._viewerCount && approximate === this._viewerCountApproximate) return;
+    this._viewerCount = n;
+    this._viewerCountApproximate = approximate;
+    this.emit('viewerCountChanged', {
+      viewerCount: n,
+      approximate,
+      channelArn: typeof msg.channelArn === 'string' ? msg.channelArn : this._channelArn,
+      occurredAt: typeof msg.occurredAt === 'string' ? msg.occurredAt : null,
+    });
   }
 
   _handleActiveSpeaker(msg) {

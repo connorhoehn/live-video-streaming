@@ -42,6 +42,19 @@ the publish-identity change.
   second 4401, or any 4401 without `getAuthToken`, ends the session as
   `unauthorized` (`LVS_AUTH_REJECTED`). New export `STAGE_CLOSE_CODES`.
 
+- Channel viewer count (additive). The stage socket's `viewer-count.changed`
+  frame (`{ viewerCount, approximate }`, sent on change, at most about once
+  per two seconds per channel, and once after subscribing) becomes the
+  `LvsClient` event `viewerCountChanged`
+  `{ viewerCount, approximate, channelArn, occurredAt }` and the getters
+  `viewerCount` (null until the first frame) and `viewerCountApproximate`;
+  `StageDiscovery` emits it as `viewer-count.changed`. `LvsChatClient` reads
+  the chat EVENT `viewer-count:changed` (Attributes `ViewerCount`,
+  `Approximate`, strings) into the same event and getters; the generic
+  `event` still fires for it. New export `CHAT_EVENT_VIEWER_COUNT`.
+  Malformed counts are ignored and repeats emit nothing. `approximate` is
+  true when the server rounded a large count or it includes HLS viewers,
+  which are estimated.
 - Timed metadata for WebRTC viewers (LVS `timed.metadata` stage frame, the
   IVS PutMetadata equivalent). New client event `timedMetadata`
   `{ id, payload, startDate, channelArn }`; `payload` is the raw string (HLS

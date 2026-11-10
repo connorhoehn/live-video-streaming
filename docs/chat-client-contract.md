@@ -57,6 +57,7 @@ In this order, before any live traffic is guaranteed:
 
 1. **History**: up to the 50 most recent `MESSAGE` frames, oldest first, each exactly as it was delivered (see `MESSAGE` below). Deleted messages have been removed from history and are not replayed; nothing marks the end of the replay. History needs Redis; without it nothing is replayed.
 2. **Current pin**: if a message is pinned, one `EVENT` frame with `EventName: "chat:pinned"`, the same frame connected clients got when it was pinned.
+3. **Viewer count**: if the pod already knows the channel's audience, one `EVENT` frame with `EventName: "viewer-count:changed"` (section 5).
 
 Clients should de-duplicate on `Id`: a live frame and its history copy can both arrive around the moment of connecting.
 
@@ -108,7 +109,7 @@ Bans send no frame to the channel: the banned user's sockets are closed with `40
 
 ### EVENT
 
-IVS's `SendEvent` frame shape: `{ Type: "EVENT", Id, EventName, Attributes, SendTime }`, where `Attributes` is a string-to-string map. Today the chat socket carries three event names:
+IVS's `SendEvent` frame shape: `{ Type: "EVENT", Id, EventName, Attributes, SendTime }`, where `Attributes` is a string-to-string map. Today the chat socket carries four event names:
 
 `chat:pinned` (a message was pinned, or the current pin replayed on connect):
 
@@ -125,6 +126,8 @@ IVS's `SendEvent` frame shape: `{ Type: "EVENT", Id, EventName, Attributes, Send
 `chat:unpinned`: `Attributes: { MessageId, Reason }`, `Reason` is `UNPINNED` (a moderator unpinned it) or `MESSAGE_DELETED` (the pinned message was deleted, which unpins it).
 
 `server:going-away`: the pod is draining. `Attributes: { Reason: "draining", Reconnect: "true", RetryAfterMs: "1000" }` (strings, as IVS event attributes are). The socket stays open and keeps delivering frames until the drain closes it with `1001` (section 7). Wait `RetryAfterMs` plus random jitter, then close the socket and reconnect: the load balancer has already taken the pod out of rotation, so the new socket lands on another one.
+
+`viewer-count:changed`: the channel's cluster-wide viewer count (WebRTC viewers plus an estimate of HLS viewers). `Attributes: { ViewerCount: "1230", Approximate: "true" }`, strings as IVS event attributes are; `SendTime` is when the count was taken. Sent once on connect when the pod knows the count, then at most about every 2 seconds (`LVS_VIEWER_COUNT_INTERVAL_MS`) and only when it changed. From 1000 viewers up the count is rounded to three significant figures, `Approximate` is `"true"`, and a frame is sent only when the count moves by at least one rounding step. Each pod pushes it to its own sockets; it does not go through the chat bus, is not stored and is not in history. `LvsChatClient` surfaces it as `viewerCountChanged` and `viewerCount`.
 
 There is one pin per channel; a new pin replaces the old one without a `chat:unpinned` frame. Unknown `EventName` values should be ignored. `POST /:arn/chat/events` does not reach this socket: it publishes a `chat:event` frame on the stage socket (`WS /api/channels/:arn/ws`).
 

@@ -33,6 +33,8 @@ export const EMPTY_CHAT_STATE = Object.freeze({
   connectionState: 'disconnected',
   messages: Object.freeze([]),
   pinnedMessage: null,
+  viewerCount: null,
+  viewerCountApproximate: false,
   slowMode: Object.freeze({ intervalSeconds: null, cooldownUntil: null, exempt: false }),
   cooldownUntil: null,
   error: null,
@@ -47,6 +49,7 @@ export const EMPTY_CHAT_STATE = Object.freeze({
  * Actions: { type: 'state', state } | { type: 'connected', userId, isModerator }
  * | { type: 'message', message } | { type: 'deleted', id }
  * | { type: 'pinned', pin } | { type: 'unpinned', messageId }
+ * | { type: 'viewerCount', viewerCount, approximate }
  * | { type: 'slowMode', slowMode } | { type: 'error', error, now }
  * | { type: 'closed', info, error } | { type: 'clearError' } | { type: 'reset' }
  *
@@ -80,6 +83,12 @@ export function reduceChatState(state, action, opts = {}) {
       if (!state.pinnedMessage) return state;
       if (action.messageId && state.pinnedMessage.messageId !== action.messageId) return state;
       return { ...state, pinnedMessage: null };
+    case 'viewerCount': {
+      if (!Number.isSafeInteger(action.viewerCount) || action.viewerCount < 0) return state;
+      const approximate = action.approximate === true;
+      if (state.viewerCount === action.viewerCount && state.viewerCountApproximate === approximate) return state;
+      return { ...state, viewerCount: action.viewerCount, viewerCountApproximate: approximate };
+    }
     case 'slowMode':
       return { ...state, slowMode: action.slowMode };
     case 'error': {
@@ -165,6 +174,7 @@ export function createChatSession(opts = {}) {
       messageDeleted: (d) => dispatch({ type: 'deleted', id: d.id }),
       pinned: (p) => dispatch({ type: 'pinned', pin: p }),
       unpinned: (u) => dispatch({ type: 'unpinned', messageId: u.messageId }),
+      viewerCountChanged: (e) => dispatch({ type: 'viewerCount', viewerCount: e.viewerCount, approximate: e.approximate }),
       slowModeChanged: (s) => dispatch({ type: 'slowMode', slowMode: s }),
       serverError: (e) => dispatch({ type: 'error', error: e, now: now() }),
       closed: (info) => dispatch({ type: 'closed', info, error: info.outcome === 'client' ? undefined : closeError(info) }),
@@ -200,6 +210,9 @@ export function createChatSession(opts = {}) {
       }
       active = { key: want.key, client, unbind: bind(client) };
       if (client.pinnedMessage) dispatch({ type: 'pinned', pin: client.pinnedMessage });
+      if (client.viewerCount != null) {
+        dispatch({ type: 'viewerCount', viewerCount: client.viewerCount, approximate: client.viewerCountApproximate });
+      }
       dispatch({ type: 'slowMode', slowMode: client.slowMode });
       client.connect().catch(() => { /* reported through the closed event */ });
     }

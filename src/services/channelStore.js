@@ -5,6 +5,8 @@
 //   channel:bucket:<n>       SET of arns assigned to this bucket (0-63, dual-write)
 //
 // recordingConfiguration / thumbnailConfig / tags are stored as JSON strings; decoded on read.
+// playbackRestrictionPolicy (src/auth/playbackRestriction.js) is a JSON string
+// too, present only when set; decoded to an object on read.
 //
 // Bucket index (Wave 8 Stream 8.1 — T2-1 fix):
 //
@@ -28,6 +30,20 @@ const {
 } = require('@connorhoehn/event-catalog');
 const { CHANNEL_STORE_USE_BUCKET } = require('../config/flags');
 const { purgeStreamSessions } = require('./streamSessionStore');
+const { purgeParticipants } = require('./participantStore');
+const { purgePublishControl } = require('./publishControl');
+const { normalizePlaybackRestrictionPolicy } = require('../auth/playbackRestriction');
+
+// The stored policy, or undefined when absent or unreadable (no restriction).
+function decodePlaybackRestrictionPolicy(raw) {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  try {
+    const v = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    return v && typeof v === 'object' && !Array.isArray(v) ? normalizePlaybackRestrictionPolicy(v) : undefined;
+  } catch (_) {
+    return undefined;
+  }
+}
 
 // ── Bucket index constants ────────────────────────────────────────────────────
 const BUCKET_COUNT = 64;
@@ -79,6 +95,9 @@ const ALLOWED_RECORDING_KEYS = [
   // does not record the callee's ringing. Must be listed HERE or it is
   // silently dropped on write and the policy never reaches RecordingManager.
   'startWhenParticipants',
+  // Interval thumbnails during a recording
+  // (src/recording/thumbnailConfiguration.js).
+  'thumbnailConfiguration',
   // legacy — accepted on write for one release window, then strip
   'composePerPeer', 'transcribe',
 ];
@@ -172,9 +191,11 @@ function validateTags(tags) {
 
 function normalizeChannel(data) {
   if (!data || !data.arn) return null;
-  const { recordingConfiguration, thumbnailConfig, authorized, type, tags, ...rest } = data;
+  const { recordingConfiguration, thumbnailConfig, authorized, type, tags, playbackRestrictionPolicy, ...rest } = data;
+  const policy = decodePlaybackRestrictionPolicy(playbackRestrictionPolicy);
   return {
     ...rest,
+    ...(policy ? { playbackRestrictionPolicy: policy } : {}),
     recordingConfiguration: decodeRecordingConfig(recordingConfiguration),
     thumbnailConfig: decodeThumbnailConfig(thumbnailConfig),
     authorized: authorized === 'true' || authorized === true,
@@ -235,7 +256,8 @@ class ChannelStore {
   /**
    * Apply several mutable fields in one HSET (atomic in Redis), for
    * PATCH /api/channels/:arn. Accepts name, type, authorized, tags,
-   * webhookUrl and thumbnailConfig; the caller validates the values
+   * webhookUrl, thumbnailConfig and playbackRestrictionPolicy (null
+   * removes it; validate with src/auth/playbackRestriction.js); the caller validates the values
    * (src/api/channels/index.js). Other keys are ignored. Recording
    * configuration is not accepted: its own route has side effects.
    *
@@ -253,7 +275,12 @@ class ChannelStore {
     if (f.tags !== undefined) write.tags = JSON.stringify(decodeTags(f.tags));
     if (f.webhookUrl !== undefined) write.webhookUrl = f.webhookUrl || '';
     if (f.thumbnailConfig !== undefined) write.thumbnailConfig = JSON.stringify(decodeThumbnailConfig(f.thumbnailConfig));
+    const clearPolicy = f.playbackRestrictionPolicy === null;
+    if (f.playbackRestrictionPolicy !== undefined && !clearPolicy) {
+      write.playbackRestrictionPolicy = JSON.stringify(normalizePlaybackRestrictionPolicy(f.playbackRestrictionPolicy));
+    }
     if (Object.keys(write).length) await this.client.hSet(`channel:${arn}`, write);
+    if (clearPolicy) await this.client.hDel(`channel:${arn}`, 'playbackRestrictionPolicy');
     return this.get(arn);
   }
 
@@ -516,6 +543,9 @@ class ChannelStore {
     // Stream session history belongs to the channel. Purged here so every
     // deletion path (DELETE, session end, the reaper, admin prune) drops it.
     try { await purgeStreamSessions(this.client, arn); } catch (_) { /* best-effort */ }
+    // So are its participants and their publish permissions.
+    try { await purgeParticipants(this.client, arn); } catch (_) { /* best-effort */ }
+    try { await purgePublishControl(this.client, arn); } catch (_) { /* best-effort */ }
     return true;
   }
 

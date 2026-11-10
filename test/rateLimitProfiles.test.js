@@ -143,6 +143,7 @@ describe('identity-keyed route limits', () => {
   it('covers the control-plane routes', () => {
     assert.deepStrictEqual(IDENTITY_ROUTES.sort(), [
       'channel.create', 'channel.delete', 'chat.ban', 'chat.event', 'clip.create', 'key.rotate',
+      'participant.control', 'participant.read',
       'recording.compose', 'session.lifecycle', 'tap.create', 'timed.metadata',
       'token.chat', 'token.participant', 'token.playback',
     ]);

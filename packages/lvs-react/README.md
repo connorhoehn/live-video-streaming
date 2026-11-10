@@ -67,8 +67,8 @@ peer dependency without touching the registry.
 - `useLVSHangout` — full parity, including aggregate `connectionState`, a `screenStream`
   MediaStream wrapper, `firstSeenAt`/`subscriberMs` ghost-producer fields, `setCameraEnabled`
   that survives stopped tracks, a `'waiting-for-producer'` state distinct from network failure,
-  exponential-backoff stage-WS reconnect, JWT expiry preemption, StrictMode epoch tagging and a
-  normalized stats stream.
+  exponential-backoff stage-WS reconnect, JWT expiry preemption, StrictMode epoch tagging, a
+  normalized stats stream, and the channel's `viewerCount` / `viewerCountApproximate`.
 - `useLVSPublisher`, `useLVSSubscriber` — light-touch parity.
 - `useLVSRecordings` (LVS `GET /api/channels/:arn/recordings`) and `useLVSHlsPlayer` (DVR
   playlist URL for a time window) — same signatures as realtime-modules. `useLiveCaptions` is
@@ -90,6 +90,8 @@ function Chat({ chatToken }) {
   const {
     messages,          // oldest first, de-duplicated, deletes applied (last 200)
     pinnedMessage,     // { messageId, message, pinTime } | null
+    viewerCount,       // the channel's audience across the cluster, or null until known
+    viewerCountApproximate, // true for rounded large counts and HLS estimates
     connectionState,   // 'disconnected' | 'connecting' | 'connected' | 'reconnecting'
     closeInfo,         // how the socket last ended: { outcome: 'banned' | 'kicked' | ... }
     slowMode,          // { intervalSeconds, cooldownUntil, exempt }

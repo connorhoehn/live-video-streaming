@@ -381,6 +381,52 @@ const declarations = [
     },
   },
 
+  {
+    namespace: 'sfu',
+    name: 'sfu.participant.publish-revoked',
+    transport: 'durable',
+    producer: SFU_PRODUCER,
+    description: 'A participant may no longer publish on the channel (POST /api/channels/:arn/participants/:participantId/revoke-publish, src/api/channels/participants.js). Its publisher transports are closed on every pod and a later WHIP with any token naming it is refused with 403; its viewer transports and stage socket stay up. Emitted once, by the pod that handled the request, only when the permission changed: as a webhook (`participant.publish-revoked`, EventBridge detail-type "IVS Stage Update") and as a stage-socket frame of the same type and payload.',
+    tags: ['sfu', 'webhook', 'participant', 'moderation'],
+    queue: 'sfu-participant-events',
+    retention: 7 * 86400,
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        participantId: { type: 'string' },
+        // The participant's app user id, when its token or session record
+        // names one.
+        userId: { type: 'string' },
+        // The caller's reason, when given.
+        reason: { type: 'string' },
+      },
+      required: ['channelArn', 'participantId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    namespace: 'sfu',
+    name: 'sfu.participant.publish-granted',
+    transport: 'durable',
+    producer: SFU_PRODUCER,
+    description: 'A participant may publish on the channel again, or is promoted to publisher (POST /api/channels/:arn/participants/:participantId/grant-publish, src/api/channels/participants.js). Replaces a revocation; a /api/sessions participant\'s token refresh then mints a publisher token. Emitted once, by the pod that handled the request, only when the permission changed: as a webhook (`participant.publish-granted`, EventBridge detail-type "IVS Stage Update") and as a stage-socket frame of the same type and payload.',
+    tags: ['sfu', 'webhook', 'participant', 'moderation'],
+    queue: 'sfu-participant-events',
+    retention: 7 * 86400,
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        participantId: { type: 'string' },
+        userId: { type: 'string' },
+        reason: { type: 'string' },
+      },
+      required: ['channelArn', 'participantId'],
+      additionalProperties: false,
+    },
+  },
+
   // ── SFU control-plane (signal) events ────────────────────────────────
   //
   // Emitted via `streamEventsHub.emit(channelArn, type, data)` and
@@ -417,6 +463,12 @@ const declarations = [
         // JWT `sub` (app user id) — WHIP path only, and only when the
         // token carries it.
         userId: { type: 'string' },
+        // The publishing token's own `participantId` claim, when the token
+        // also names a user (`sub`): the seat recording binds legs to.
+        tokenParticipantId: { type: 'string' },
+        // The token's participant attributes (string map, at most 1 KB,
+        // bounded at mint) — only when the token carries some.
+        attributes: { type: 'object', additionalProperties: { type: 'string' } },
         // Always false today; the WHIP path hardcodes it.
         isPiped: { type: 'boolean' },
         // Producer-state envelope replayed alongside the add so
@@ -551,6 +603,25 @@ const declarations = [
         },
       },
       required: ['channelArn', 'levels'],
+      additionalProperties: false,
+    },
+  },
+  {
+    namespace: 'sfu',
+    name: 'sfu.viewer-count.changed',
+    transport: 'signal',
+    producer: SFU_PRODUCER,
+    description: 'The cluster-wide viewer count of a channel changed: committed WHEP viewer transports (one per viewer key) plus HLS viewers estimated as distinct manifest pollers within a sliding window, summed over every pod\'s entry in Redis (src/services/viewerCounts.js). At most one frame per channel per tick (LVS_VIEWER_COUNT_INTERVAL_MS, default 2000), only when the value moved by at least one display step; from 1000 up the value is rounded to three significant figures and `approximate` is true. Each pod pushes it straight to its own stage sockets (frame type `viewer-count.changed`; a newly subscribed socket is briefed with the current value) and chat sockets (EVENT `viewer-count:changed`, Attributes { ViewerCount, Approximate } as strings); it does not travel through StreamEventsHub and is never gap-replayed.',
+    tags: ['sfu', 'control-plane', 'viewers'],
+    channel: 'stream-events',
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        viewerCount: { type: 'integer', minimum: 0 },
+        approximate: { type: 'boolean' },
+      },
+      required: ['channelArn', 'viewerCount', 'approximate'],
       additionalProperties: false,
     },
   },

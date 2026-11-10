@@ -143,7 +143,10 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `LVS_LEGACY_QUERY_TOKEN_ENABLED` | `false` | Accept `?token=` on the chat socket and private playback. | SFU | |
 | `WHEP_REQUIRE_AUTH` | `true` | WHEP needs a credential for the ARN. | SFU | |
 | `LVS_PARTICIPANT_TOKEN_MAX_TTL_SECONDS` | `1209600` (14 d) | Cap on stage-token TTL. | SFU | |
-| `LVS_PLAYBACK_TOKEN_MAX_TTL_SECONDS` | `86400` | Cap on playback-token TTL. | SFU | |
+| `LVS_PLAYBACK_TOKEN_MAX_TTL_SECONDS` | `86400` | Cap on playback-token TTL. Also how long a viewer-session revocation is kept. | SFU | |
+| `LVS_VIEWER_REVOCATION_SYNC_MS` | `5000` | How often each pod rebuilds its in-memory copy of viewer-session revocations from Redis (the cluster pubsub delivers them at once; this catches a missed event or a pod that started later). HLS requests check that copy. | SFU | |
+| `LVS_PLAYBACK_COUNTRY_HEADER` | `CloudFront-Viewer-Country` | Header an edge sets with the viewer's ISO country code, read for a channel's `allowedCountries` only when the request came through a trusted proxy (`RATE_LIMIT_TRUSTED_HOPS` / `RATE_LIMIT_TRUSTED_PROXIES`). No GeoIP lookup is done. | SFU | |
+| `LVS_PLAYBACK_COUNTRY_MISSING` | `deny` | When a channel restricts countries and the viewer's country is unknown (no trusted proxy, header absent or malformed): `deny` (fail closed) or `allow` (fail open). | SFU | |
 | `LVS_CHAT_TOKEN_MAX_SESSION_MINUTES` | `180` | Cap on chat-token lifetime. | SFU | |
 | `LVS_CORS_ORIGINS` | none (same-origin only) | Exact-match `Origin` allowlist, comma-separated. | SFU | ec2, env.example |
 | `ALLOWED_ORIGINS` | none | CORS origins for HLS responses of private channels. | SFU | |
@@ -190,7 +193,8 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `LVS_S3_UPLOAD_QUEUE_SIZE` | `4` | Multipart concurrency (1–32). | SFU | |
 | `LVS_TRANSCRIPTION_MQ_URL` | none | Publish transcription jobs to the message-queue service. Unset: they go to a Redis list nothing reads. Do not set where platform-api also publishes (double transcription). | SFU | |
 | `THUMBNAIL_DIR` | `/tmp/thumbnails` | Channel thumbnail directory. | SFU | |
-| `FFMPEG_BIN` | `ffmpeg` | ffmpeg binary for thumbnails and taps. | SFU | |
+| `FFMPEG_BIN` | `ffmpeg` | ffmpeg binary for thumbnails (live and recording interval thumbnails) and taps. | SFU | |
+| `RECORDING_THUMBNAIL_MAX_CONCURRENT_ENCODES` | `2` | Recording interval thumbnails with a `resolution` below the source are scaled by a one-shot ffmpeg on the still image; at most this many run at once per pod (a capture over the cap skips its slot). Captures that need no scaling are not limited by it. Each recording has at most one capture in flight regardless. | SFU | |
 | `CLIP_MAX_DURATION_SECONDS` | `60` | Longest clip `POST /:arn/clips` accepts. | SFU | |
 | `CLIP_MAX_CONCURRENCY` | `2` | Clip ffmpeg jobs at once per pod (and one per channel). | SFU | |
 | `CLIP_FFMPEG_TIMEOUT_MS` | `120000` | Timeout of each clip ffmpeg step. | SFU | |
@@ -226,6 +230,8 @@ So with the current routes, turning on `RECORDING_DELETE_LOCAL_AFTER_UPLOAD` or 
 | `HLS_LOW_LATENCY` | `false` | Advertise LL-HLS; no partial segments are actually produced. | SFU | |
 | `HLS_PLI_INTERVAL_MS` | `2000` | Keyframe requests to the publisher while HLS runs. | SFU | |
 | `HLS_SPAWN_FAILURE_MAX_COOLDOWN_MS` | `300000` | Maximum back-off after ffmpeg fails to start (missing binary, spawn error); the cooldown is 3 s doubled per consecutive failure, up to this. | SFU | |
+| `LVS_HLS_VIEWER_WINDOW_MS` | `30000` | An HLS viewer counts while it has fetched a manifest within this window (viewer count). | SFU | |
+| `LVS_HLS_VIEWER_MAX_PER_CHANNEL` | `100000` | Most distinct HLS viewers one pod tracks per channel for the count; past it, new viewers are not counted on that pod. | SFU | |
 | `HLS_INBAND_METADATA_ENABLED` | `false` | Deliver timed metadata as in-band ID3 in the segments instead of `EXT-X-DATERANGE` in the playlists (single and ABR renditions). WebRTC viewers get the `timed.metadata` stage frame either way. | SFU | |
 
 ## Chat
@@ -281,6 +287,7 @@ So with the current routes, turning on `RECORDING_DELETE_LOCAL_AFTER_UPLOAD` or 
 | `RATE_LIMIT_REDIS_TIMEOUT_MS` | `250` | Redis timeout before the per-pod memory limiter is used. | SFU | |
 | `MAX_CONCURRENT_STREAMS` | `50` | Per-account concurrent publish quota. Cap syntax. | SFU | |
 | `MAX_VIEWERS_PER_CHANNEL` | `10000` | Per-channel viewer quota. Cap syntax. | SFU | |
+| `LVS_VIEWER_COUNT_INTERVAL_MS` | `2000` | How often each pod publishes its per-channel viewer counts to Redis and pushes changed totals to its stage and chat sockets. A pod's entry is ignored after three intervals (at least 6 s) without a write. | SFU | |
 | `MAX_INGEST_BITRATE` | `8500` | No effect (never enforced). | SFU | |
 | `ACCOUNT_LIMITS_CACHE_MS` | `30000` | Cache time for per-account quota overrides. | SFU | |
 
@@ -305,6 +312,9 @@ So with the current routes, turning on `RECORDING_DELETE_LOCAL_AFTER_UPLOAD` or 
 | `DRAIN_TIMEOUT_MS` | `20000` | On SIGTERM, wait this long for client transports and recordings to reach zero. | SFU | |
 | `SHUTDOWN_TEARDOWN_MS` | `25000` | Added to `DRAIN_TIMEOUT_MS` for the force-exit timer; alone, the force-exit after an uncaught exception. | SFU | |
 | `LVS_STREAM_SESSIONS_MAX` | `100` (1–1000) | Stream sessions kept per channel (`GET /:arn/stream-sessions`); the oldest are deleted when a new one opens. | SFU | |
+| `LVS_PARTICIPANTS_MAX` | `1000` (1–100000) | Participants kept per channel (`GET /:arn/participants`). A new participant evicts the oldest disconnected one; when every stored one is connected the new one is not stored and the list says `X-LVS-Participants-Truncated: true`. | SFU | |
+| `LVS_PARTICIPANT_RETENTION_SECONDS` | `86400` (60–1209600) | How long a participant record lives after it was last written or seen; a connected participant's pod refreshes it every 15 s, so this is how long a disconnected participant stays listed. | SFU | |
+| `LVS_PUBLISH_CONTROL_TTL_SECONDS` | `86400` (1–1209600) | Lifetime of a publish revoke or grant entry (`POST /:arn/participants/:id/revoke-publish`, `grant-publish`). A revoked participant can publish again once it expires; a `/api/sessions` participant keeps the role the revoke or grant recorded for the life of its session record. | SFU | |
 | `WORKER_SIGNAL_EXIT_GRACE_MS` | `1000` | A mediasoup worker that exits on a signal sent to it waits this long before being respawned, so the process's own handler for the same signal can begin shutdown first. | SFU | |
 | `IS_DASHBOARD` | `false` | `true` starts the legacy dashboard web server. | SFU | |
 | `WEB_PORT` | `2020` | Port of that dashboard. | SFU | |

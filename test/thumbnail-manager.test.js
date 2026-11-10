@@ -10,6 +10,9 @@
  *   - multiple ensureChannel calls are idempotent
  *   - tick stops channels with no producers
  *   - tick emits webhook when thumbnail mtime changes
+ *   - capture demands (recording interval thumbnails): run with live
+ *     thumbnails off, restart faster, restore on release; latestFrame;
+ *     switching source when the snapshotted producer closes
  */
 
 'use strict';
@@ -502,6 +505,120 @@ async function testTickEmitsWebhookOnMtimeChange() {
   fs.statSync = origStat;
 }
 
+// ── Capture demands (recording interval thumbnails) ─────────────────────────
+
+function eventedRouter() {
+  const consumers = [];
+  return {
+    id: 'router-ev',
+    rtpCapabilities: {},
+    consumers,
+    async createPlainTransport() {
+      return {
+        id: `transport-${Math.random()}`,
+        async connect() {},
+        async consume({ producerId }) {
+          const c = new (require('events').EventEmitter)();
+          Object.assign(c, {
+            id: `consumer-${Math.random()}`, kind: 'video', producerId,
+            rtpParameters: { codecs: [{ mimeType: 'video/VP8', clockRate: 90000, payloadType: 96 }] },
+            close() {}, requestKeyFrame() {},
+          });
+          consumers.push(c);
+          return c;
+        },
+        close() {},
+      };
+    },
+  };
+}
+
+function demandFixture(thumbnailConfig, producerIds = ['video-1']) {
+  const arn = `arn:local:channel:test/demand-${Math.random().toString(36).slice(2)}`;
+  const room = {
+    participants: new Map(producerIds.map((id, i) => [`p${i}`, {
+      id: `p${i}`, producers: new Map([[id, { id, kind: 'video' }]]),
+    }])),
+  };
+  const outputDir = fs.mkdtempSync(require('path').join(require('os').tmpdir(), 'thumb-demand-'));
+  const router = eventedRouter();
+  const mgr = new ThumbnailManager({
+    router,
+    transportManager: mockTransportManager(),
+    channelStore: mockChannelStore({ channels: { [arn]: { arn, thumbnailConfig } } }),
+    roomManager: mockRoomManager({ rooms: { [arn]: room } }),
+    outputDir,
+  });
+  return { arn, mgr, room, router, outputDir };
+}
+
+const fpsOf = (i) => mockSpawn.procs[i].args[mockSpawn.procs[i].args.indexOf('-vf') + 1];
+const settle = () => new Promise((r) => setTimeout(r, 40));
+
+async function testDemandRunsPipelineWithLiveThumbnailsOff() {
+  const { arn, mgr, outputDir } = demandFixture({ enabled: false, intervalSeconds: 10 });
+  assert.strictEqual(await mgr.ensureChannel(arn), null, 'live thumbnails off: nothing runs');
+  mgr.acquireCapture(arn, 'rec-1', 30);
+  const session = await mgr.ensureChannel(arn);
+  assert.ok(session, 'a capture demand runs the pipeline');
+  assert.strictEqual(session.intervalSeconds, 30);
+  assert.strictEqual(fpsOf(0), 'fps=1/30');
+  mgr.releaseCapture(arn, 'rec-1');
+  await settle();
+  assert.strictEqual(mgr.isRunning(arn), false, 'released with live thumbnails off: stopped');
+  fs.rmSync(outputDir, { recursive: true, force: true });
+}
+
+async function testFasterDemandRestartsThenReleaseRestoresLiveInterval() {
+  const { arn, mgr, outputDir } = demandFixture({ enabled: true, intervalSeconds: 10 });
+  await mgr.ensureChannel(arn);
+  assert.strictEqual(fpsOf(0), 'fps=1/10');
+  mgr.acquireCapture(arn, 'rec-1', 60);
+  assert.strictEqual(await mgr.ensureChannel(arn), mgr.sessions.get(arn), 'a slower demand changes nothing');
+  assert.strictEqual(mockSpawn.procs.length, 1);
+  mgr.acquireCapture(arn, 'rec-2', 2);
+  const faster = await mgr.ensureChannel(arn);
+  assert.strictEqual(faster.intervalSeconds, 2, 'restarted at the demanded interval');
+  assert.strictEqual(mockSpawn.procs.length, 2);
+  assert.strictEqual(mockSpawn.procs[0].proc.killed, true, 'the slower ffmpeg was stopped');
+  assert.strictEqual(fpsOf(1), 'fps=1/2');
+
+  mgr.releaseCapture(arn, 'rec-2');
+  await settle();
+  assert.strictEqual(mockSpawn.procs.length, 3);
+  assert.strictEqual(fpsOf(2), 'fps=1/10', 'back to the live interval (rec-1 asks for less)');
+  assert.strictEqual(mgr.sessions.get(arn).intervalSeconds, 10);
+  await mgr.stopAll();
+  fs.rmSync(outputDir, { recursive: true, force: true });
+}
+
+async function testLatestFrame() {
+  const { arn, mgr, outputDir } = demandFixture({ enabled: true, intervalSeconds: 10 });
+  assert.strictEqual(mgr.latestFrame(arn), null, 'no pipeline: no frame');
+  await mgr.ensureChannel(arn);
+  assert.strictEqual(mgr.latestFrame(arn), null, 'running, nothing written yet');
+  fs.writeFileSync(mgr.thumbnailPath(arn), Buffer.from([0xFF, 0xD8, 0xFF, 0xD9]));
+  const f = mgr.latestFrame(arn);
+  assert.strictEqual(f.path, mgr.thumbnailPath(arn));
+  assert.strictEqual(f.size, 4);
+  await mgr.stopAll();
+  fs.rmSync(outputDir, { recursive: true, force: true });
+}
+
+async function testSourceProducerCloseSwitchesToAnotherPublisher() {
+  const { arn, mgr, room, router, outputDir } = demandFixture({ enabled: true, intervalSeconds: 10 }, ['video-1', 'video-2']);
+  const first = await mgr.ensureChannel(arn);
+  assert.strictEqual(first.consumer.producerId, 'video-1');
+  room.participants.delete('p0');
+  router.consumers[0].emit('producerclose');
+  await settle();
+  const next = mgr.sessions.get(arn);
+  assert.ok(next && next !== first, 'a new pipeline');
+  assert.strictEqual(next.consumer.producerId, 'video-2', 'following the remaining publisher');
+  await mgr.stopAll();
+  fs.rmSync(outputDir, { recursive: true, force: true });
+}
+
 async function main() {
   console.log('\n=== ThumbnailManager (hub#504) ===');
   const results = [];
@@ -512,6 +629,10 @@ async function main() {
   results.push(await runTest('multiple ensureChannel calls are idempotent', testEnsureChannelIsIdempotent));
   results.push(await runTest('tick stops channels with no producers', testTickStopsChannelsWithNoProducers));
   results.push(await runTest('tick emits webhook when thumbnail mtime changes', testTickEmitsWebhookOnMtimeChange));
+  results.push(await runTest('a capture demand runs the pipeline with live thumbnails off, release stops it', testDemandRunsPipelineWithLiveThumbnailsOff));
+  results.push(await runTest('a faster capture demand restarts the pipeline; release restores the live interval', testFasterDemandRestartsThenReleaseRestoresLiveInterval));
+  results.push(await runTest('latestFrame reports the newest snapshot of a running pipeline', testLatestFrame));
+  results.push(await runTest('the snapshotted producer closing switches to another publisher', testSourceProducerCloseSwitchesToAnotherPublisher));
 
   const passed = results.filter(Boolean).length;
   const total = results.length;

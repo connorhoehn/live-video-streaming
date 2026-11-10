@@ -22,6 +22,7 @@
  *   LvsChatClient    — the IVS Chat-shaped chat socket (send, delete,
  *                      disconnect, pins, history, reconnect)
  *   LvsChatError / LvsChatLimitError, CHAT_LIMIT_DEFAULTS, CHAT_CLOSE_CODES,
+ *   CHAT_EVENT_GOING_AWAY, CHAT_EVENT_VIEWER_COUNT,
  *   validateChatMessage, classifyChatClose, chatBackoffDelayMs,
  *   chatCodePointLength
  *
@@ -48,6 +49,7 @@ export {
   CHAT_SUBPROTOCOL,
   CHAT_TOKEN_SUBPROTOCOL_PREFIX,
   CHAT_EVENT_GOING_AWAY,
+  CHAT_EVENT_VIEWER_COUNT,
   validateChatMessage,
   classifyChatClose,
   chatBackoffDelayMs,

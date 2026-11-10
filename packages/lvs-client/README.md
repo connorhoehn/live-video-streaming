@@ -119,6 +119,7 @@ if (screen) {
 | `audioLevelChanged`         | `{ participant, audioLevel: 0..1 }` — from LVS's server-side levels when the server sends them, else from getStats() sampling |
 | `audioLevels`               | `{ levels: [{ participant, audioLevel, volume }] }` — server report, loudest first; absent = silent, `[]` = nobody speaking |
 | `activeSpeakerChanged`      | `{ participant \| null, participantId \| null }` — LVS's dominant speaker (may be the local participant); also `client.activeSpeaker` / `client.activeSpeakerId` |
+| `viewerCountChanged`        | `{ viewerCount, approximate, channelArn, occurredAt }` — the channel's cluster-wide audience, on change (about once per 2 s at most); also `client.viewerCount` (null until known) / `client.viewerCountApproximate` |
 | `connectionQualityChanged`  | `{ participant, connectionQuality }`            |
 | `connectionStateChanged`    | `state: 'disconnected' \| 'connecting' \| ...`  |
 | `recordingStateChanged`     | `{ state, recordingId?, channelArn? }`          |
@@ -153,6 +154,8 @@ chat.on('message', (m) => render(m.sender.userId, m.content, m.attributes));
 chat.on('messageDeleted', ({ id }) => remove(id));
 chat.on('pinned', (pin) => showPin(pin.message));
 chat.on('unpinned', () => hidePin());
+// The channel's viewer count (EVENT `viewer-count:changed`); also chat.viewerCount.
+chat.on('viewerCountChanged', ({ viewerCount, approximate }) => showViewers(viewerCount, approximate));
 chat.on('closed', (info) => {
   // 'kicked' (4001), 'banned' (4003), 'replaced' (4029), 'unauthorized',
   // 'token_expired', 'unreachable', ... — the client will not retry these.

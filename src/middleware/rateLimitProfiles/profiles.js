@@ -47,6 +47,8 @@ const MESSAGES = Object.freeze({
   'session.lifecycle': 'Too many session requests.',
   'timed.metadata': 'Too many timed-metadata requests.',
   'clip.create': 'Too many clip requests.',
+  'participant.read': 'Too many participant list requests.',
+  'participant.control': 'Too many publish revoke or grant requests.',
 });
 
 // Failed or missing credentials on a credentialed route: 30 a minute per
@@ -92,6 +94,12 @@ const ANON = 30;
  *                enforced per channel by the queue), i.e. 300 a minute.
  * clip.create    10/min per identity: each clip runs an ffmpeg trim of a
  *                recording; real use is a handful per stream.
+ * participant.read 300/min per identity: ListParticipants reads every stored
+ *                participant of the channel from Redis (up to
+ *                LVS_PARTICIPANTS_MAX); a roster UI polling every few seconds
+ *                from a few tabs stays far below it.
+ * participant.control 300/min per identity: revoke / grant publishing, a
+ *                moderator action; the same budget as chat bans.
  */
 const production = {
   name: 'production',
@@ -116,6 +124,8 @@ const production = {
     'session.lifecycle': { windowMs: MINUTE, max: 60,  addressMax: ANON, key: 'identity' },
     'timed.metadata':    { windowMs: MINUTE, max: 300, addressMax: ANON, key: 'identity' },
     'clip.create':       { windowMs: MINUTE, max: 10,  addressMax: 10,   key: 'identity' },
+    'participant.read':    { windowMs: MINUTE, max: 300, addressMax: ANON, key: 'identity' },
+    'participant.control': { windowMs: MINUTE, max: 300, addressMax: ANON, key: 'identity' },
   },
   exempt: { serverCredentials: true },
 };

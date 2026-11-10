@@ -182,6 +182,21 @@ export interface LvsActiveSpeakerEvent {
 }
 
 /**
+ * The channel's cluster-wide viewer count changed (LVS stage frame
+ * `viewer-count.changed`, chat EVENT `viewer-count:changed`). Sent at most
+ * about once per two seconds per channel, only on change, and once on
+ * connect when the server knows the count. `approximate` is true when the
+ * server rounded it (large audiences) or it includes an HLS estimate.
+ */
+export interface LvsViewerCountEvent {
+  viewerCount: number;
+  approximate: boolean;
+  channelArn: string | null;
+  /** Server time of the update (ISO-8601), or null when the frame carried none. */
+  occurredAt: string | null;
+}
+
+/**
  * One server-side level report (LVS `audio.level`): every participant
  * above the server's threshold, loudest first. Anyone absent is silent; an
  * empty array means nobody is speaking.
@@ -330,6 +345,8 @@ export interface LvsClientEvents {
   audioLevels: (e: LvsAudioLevelsEvent) => void;
   /** The server's dominant speaker changed (the local participant included). */
   activeSpeakerChanged: (e: LvsActiveSpeakerEvent) => void;
+  /** The channel's viewer count changed (see LvsViewerCountEvent). */
+  viewerCountChanged: (e: LvsViewerCountEvent) => void;
   /** Timed metadata the broadcaster sent (LVS `timed.metadata`). */
   timedMetadata: (e: LvsTimedMetadataEvent) => void;
   connectionQualityChanged: (e: LvsConnectionQualityEvent) => void;
@@ -432,6 +449,10 @@ export class LvsClient {
   readonly activeSpeaker: LvsParticipant | null;
   /** Base participant id of LVS's dominant speaker, or null. */
   readonly activeSpeakerId: string | null;
+  /** The channel's last announced viewer count, or null before the first one. */
+  readonly viewerCount: number | null;
+  /** True when the last announced viewer count was rounded or estimated. */
+  readonly viewerCountApproximate: boolean;
   /**
    * Wave 6 (Track B of the lvs-react migration): deterministic
    * per-(channelArn, userId) seat key from the JWT `mid` claim. Same
@@ -638,7 +659,7 @@ export interface StageDiscoveryOptions {
 /**
  * Events: `producer.added`, `producer.removed`, `participant.left`,
  * `producer.state-changed`, `recording.state.changed`, `audio.level`,
- * `subscribed`, `message` (any other frame), `transport` (`'down' | 'up'`),
+ * `active-speaker.changed`, `viewer-count.changed`, `subscribed`, `message` (any other frame), `transport` (`'down' | 'up'`),
  * `going-away` (LvsServerGoingAwayEvent), `terminated` (LvsStageClosedEvent:
  * a final 4401 / 4403 / 4410 close, after which it never reconnects), `error`.
  */
@@ -724,6 +745,8 @@ export const CHAT_SUBPROTOCOL: 'lvs.chat.v1';
 export const CHAT_TOKEN_SUBPROTOCOL_PREFIX: 'lvs.bearer.';
 /** EventName of the server's drain notice. */
 export const CHAT_EVENT_GOING_AWAY: 'server:going-away';
+/** EventName of the channel's viewer-count update. */
+export const CHAT_EVENT_VIEWER_COUNT: 'viewer-count:changed';
 
 export const CHAT_CLOSE_CODES: Readonly<{
   GOING_AWAY: 1001;
@@ -977,6 +1000,8 @@ export interface LvsChatClientEvents {
   userDisconnected: (ev: LvsChatUserDisconnectedEvent) => void;
   pinned: (pin: LvsChatPinnedMessage) => void;
   unpinned: (ev: LvsChatUnpinnedEvent) => void;
+  /** The channel's viewer count changed (`viewer-count:changed`). */
+  viewerCountChanged: (ev: LvsViewerCountEvent) => void;
   event: (ev: LvsChatEvent) => void;
   slowModeChanged: (state: LvsChatSlowModeState) => void;
   /** An ERROR frame that answers no pending request (e.g. the connection-limit notice before 4029). */
@@ -1004,6 +1029,10 @@ export class LvsChatClient {
   readonly isModerator: boolean;
   readonly limits: Readonly<LvsChatLimits>;
   readonly pinnedMessage: LvsChatPinnedMessage | null;
+  /** The channel's last announced viewer count, or null before the first one. */
+  readonly viewerCount: number | null;
+  /** True when the last announced viewer count was rounded or estimated. */
+  readonly viewerCountApproximate: boolean;
   readonly slowMode: LvsChatSlowModeState;
   readonly lastClose: LvsChatCloseInfo | null;
   can(capability: LvsChatCapability): boolean;

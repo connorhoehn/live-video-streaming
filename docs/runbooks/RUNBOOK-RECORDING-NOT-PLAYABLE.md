@@ -101,8 +101,30 @@ kubectl logs -n live-streaming -l app=sfu --tail=20000 | jq 'select(.subsystem==
 ```
 A compose that fails with `ComposeSourceUnavailable` could not read a leg from S3 (credentials, a missing object, or the stage budget); the compose reaper retries it up to `LVS_COMPOSE_MAX_RETRYABLE_FAILURES`. To roll back, unset both switches; nothing already deleted comes back, but every route above keeps working from S3.
 
+## Interval thumbnails missing or sparse
+
+A recording whose channel has `recordingConfiguration.thumbnailConfiguration` with `recordingMode: INTERVAL` stores JPEGs at `<arnSafe>/<recordingId>/media/thumbnails/thumb<N>.jpg` and/or `.../media/latest_thumbnail/thumb.jpg` while it runs. The finished record carries `intervalThumbnails` (`count`, `latestKey`, `skippedCount`, `failedCount`); `GET /api/channels/:arn/recordings/:id/thumbnails` lists them. Thumbnail problems never fail or delay the recording itself.
+
+```bash
+# Why slots were skipped or failed, per pod
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" http://<pod>:3001/api/metrics | grep sfu_recording_interval_thumbnails_total
+# Sampled failure log lines (1st, 2nd, 4th, 8th ... failure of each recording)
+kubectl logs -n live-streaming -l app=sfu --tail=20000 | jq 'select(.subsystem=="recording-thumbnails")'
+```
+
+| `outcome` / `reason` | Meaning | What to do |
+|---|---|---|
+| `skipped` / `no_source` | No video producer on the recording pod (audio-only, or every publisher left). | Expected for audio-only channels. |
+| `skipped` / `no_frame` | The channel snapshot pipeline wrote no new complete JPEG during the slot: ffmpeg missing (`FFMPEG_BIN`), no keyframe yet, frozen video. | Check the `thumbnails` subsystem logs for `ffmpeg not found` or exits. |
+| `skipped` / `busy` | The previous capture or upload was still running when the slot came up, or `RECORDING_THUMBNAIL_MAX_CONCURRENT_ENCODES` was reached. Slots are skipped, never queued. | Slow storage; raise the interval or the encode cap. |
+| `failed` / `upload` | `putFile` to the recording's storage failed. Not retried; the next slot reuses the index, so the sequence stays gapless. | Same causes as segment upload failures (credentials, bucket policy, endpoint). |
+| `failed` / `encode` | The one-shot downscale to `resolution` failed or timed out (5 s). | Check ffmpeg; unset `resolution` to store source size. |
+
+A missing block, or a stored block that does not validate, records no interval thumbnails. The retention GC deletes them with the recording (prefix delete in S3, directory delete locally).
+
 ## Related metrics
 - `sfu_recording_finalize_seconds` (this alert)
+- `sfu_recording_interval_thumbnails_total{outcome,reason}` — interval thumbnails stored, skipped and failed
 - `sfu_recording_completed_total{outcome="ok|fail"}` — outcome counter, no latency
 - `sfu_segment_upload_duration_seconds` — per-segment, sub-stage of "upload"
 - `sfu_recording_ffmpeg_exit_total{code_class}` — distinguishes normal stop from crash

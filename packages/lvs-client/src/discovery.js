@@ -11,6 +11,7 @@ import { TypedEmitter } from './emitter.js';
  *   recording.state.changed
  *   audio.level
  *   active-speaker.changed
+ *   viewer-count.changed
  *   timed.metadata
  *   error
  *
@@ -425,6 +426,9 @@ export class StageDiscovery extends TypedEmitter {
         break;
       case 'active-speaker.changed':
         this.emit('active-speaker.changed', msg);
+        break;
+      case 'viewer-count.changed':
+        this.emit('viewer-count.changed', msg);
         break;
       case 'timed.metadata':
         this.emit('timed.metadata', msg);

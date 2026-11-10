@@ -601,6 +601,9 @@ class RecordingManager {
     }
     this.outputDir = outputDir; // local scratch dir; ffmpeg always writes here first
     this.activeRecordings = new Map();
+    // Interval thumbnails of active recordings (RecordingThumbnailRecorder),
+    // attached by src/app.js once the ThumbnailManager exists. Null: none.
+    this.thumbnailRecorder = null;
     this.pending = new Map();
     this._tickTimer = null;
     // Compose reaper (startComposeReaper) — re-drives recordings whose
@@ -746,6 +749,18 @@ class RecordingManager {
 
   channelDir(arn) {
     return path.join(this.outputDir, arnSafe(arn));
+  }
+
+  /**
+   * Attach the interval-thumbnail recorder and start its tick. Each
+   * finalize then stores its summary on the record as `intervalThumbnails`.
+   */
+  attachThumbnailRecorder(recorder) {
+    this.thumbnailRecorder = recorder || null;
+    if (this.thumbnailRecorder) {
+      if (typeof this.thumbnailRecorder.bind === 'function') this.thumbnailRecorder.bind(this);
+      if (typeof this.thumbnailRecorder.start === 'function') this.thumbnailRecorder.start();
+    }
   }
 
   isRunning(arn) {
@@ -1580,6 +1595,11 @@ class RecordingManager {
           : (s._inputGoneAt != null ? s._inputGoneAt : Date.now()));
       s._stopping = true;
       this.activeRecordings.delete(arn);
+      // Interval thumbnails stop here, with the media; the summary lands on
+      // the record below. finalize() never rejects.
+      const intervalThumbnailsDone = this.thumbnailRecorder
+        ? this.thumbnailRecorder.finalize(s).catch(() => null)
+        : Promise.resolve(null);
       if (this._lastSingleFileEnd && (!Array.isArray(s.legSessions) || s.legSessions.length === 0)) {
         this._lastSingleFileEnd.set(arn, {
           recordingId: s.recordingId,
@@ -1919,6 +1939,12 @@ class RecordingManager {
     } catch (e) {
       log.warn({ arn, err: e && e.message }, 'thumbnail generation failed');
     }
+
+    // Interval thumbnails (thumbnailConfiguration INTERVAL): count, interval,
+    // resolution, key prefix and latest key. Absent when the recording had
+    // none.
+    const intervalThumbnails = await intervalThumbnailsDone;
+    if (intervalThumbnails) record.intervalThumbnails = intervalThumbnails;
 
     // hub#1255 — close stage 1 "upload". Stage outcome is best-effort:
     // an individual segment upload failure is logged inline (line ~855)
@@ -6281,6 +6307,7 @@ class RecordingManager {
     this.stopComposeReaper();
     const arns = [...this.activeRecordings.keys()];
     const settled = await Promise.allSettled(arns.map((arn) => this.stopRecording(arn)));
+    if (this.thumbnailRecorder && typeof this.thumbnailRecorder.stop === 'function') this.thumbnailRecorder.stop();
     return settled.map((r, i) => {
       if (r.status === 'fulfilled') return { arn: arns[i], ok: true };
       const error = (r.reason && r.reason.message) || String(r.reason);

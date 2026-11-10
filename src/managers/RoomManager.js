@@ -432,6 +432,9 @@ class RoomManager extends EventEmitter {
             // identity mapping or a late joiner can never evict a tile by
             // application user id.
             ...(producerInfo.userId ? { userId: producerInfo.userId } : {}),
+            // The publisher token's attributes (IVS participant attributes),
+            // for snapshot / replay consumers.
+            ...(producerInfo.attributes ? { attributes: producerInfo.attributes } : {}),
             participantMetadata: participant.metadata || {}
           });
         }

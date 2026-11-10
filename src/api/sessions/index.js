@@ -25,6 +25,8 @@
 const express = require('express');
 const { insecureDevMode } = require('../../config/insecureDev');
 const { sign: signParticipantToken } = require('../../auth/participantTokens');
+const { validateAttributes } = require('../../auth/participantAttributes');
+const { deriveMemberId } = require('../../auth/memberId');
 const { isServiceToken } = require('../../middleware/cognito-auth');
 const { validateWebhookTarget } = require('../../utils/webhookTarget');
 const { createRouteLimiter } = require('../../middleware/rateLimit');
@@ -108,6 +110,23 @@ module.exports = (deps) => {
   // /sessions prefix in handlers/api/index.js: the channels alias router
   // shares that mount and enforces its own tighter per-route caps.
   const jsonBody = express.json({ limit: '8kb' });
+
+  // The publish permission (src/services/publishControl.js) of a session
+  // participant, under every identity its tokens carry: the per-join
+  // participantId, the app user id and the memberId derived from it. Null
+  // when none is set or the store is unavailable (the recorded role stands).
+  async function publishControlState(arn, participantId, userId) {
+    const pc = deps.publishControl;
+    if (!pc || !pc.connected) return null;
+    const ids = [participantId];
+    if (userId) ids.push(userId, deriveMemberId(arn, userId));
+    try {
+      return await pc.stateOf(arn, ids);
+    } catch (err) {
+      log.warn({ err: err && err.message, arn, participantId }, 'publish control read failed (using the recorded role)');
+      return null;
+    }
+  }
 
   // ── POST /api/sessions ─────────────────────────────────────────────────────
   // Body: { name?, type? ('PRIVATE' default | 'STANDARD'), creatorId, metadata?, lobbyName?, findOrCreate?, expiresInSec? }
@@ -299,8 +318,10 @@ module.exports = (deps) => {
   });
 
   // ── POST /api/sessions/:id/join ────────────────────────────────────────────
-  // Body: { userId, displayName, role? }
-  // Returns: { token, websocketUrl, expiresAt, participantId, role, displayName }
+  // Body: { userId, displayName, role?, attributes? }
+  //   attributes: participant token attributes, bounded as on
+  //   POST /api/channels/:arn/participant-tokens (400 otherwise)
+  // Returns: { token, websocketUrl, expiresAt, participantId, role, displayName, attributes }
   router.post('/:id/join', lifecycleRateLimit, serviceAuth, jsonBody, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.id);
@@ -309,6 +330,9 @@ module.exports = (deps) => {
       if (!userId) {
         return res.status(400).json({ error: 'userId is required' });
       }
+      // Participant token attributes (IVS), bounded as on the mint route.
+      const attrs = validateAttributes(req.body ? req.body.attributes : undefined);
+      if (!attrs.ok) return res.status(400).json({ error: attrs.error });
 
       const channel = await channelStore.get(arn);
       if (!channel) {
@@ -334,6 +358,7 @@ module.exports = (deps) => {
         userId,                 // Wave 5: derives `mid` via uuidv5(arn#userId)
         participantId,
         displayName: displayName || userId,  // F4: name rides the claim
+        attributes: attrs.attributes,
         ttlSeconds,
       });
 
@@ -344,6 +369,7 @@ module.exports = (deps) => {
           identity: userId,
           role: participantRole,
           displayName: displayName || userId,  // F4: refresh re-mints from this
+          attributes: attrs.attributes,
         }).catch((err) => {
           log.warn({ err: err.message, arn, participantId }, 'sessionStore.addParticipant failed (non-fatal)');
         });
@@ -362,6 +388,7 @@ module.exports = (deps) => {
         participantId,
         role: participantRole,
         displayName: displayName || userId,
+        attributes: attrs.attributes || {},
       });
     } catch (err) {
       log.error({ err: err.message }, 'POST /api/sessions/:id/join failed');
@@ -379,12 +406,15 @@ module.exports = (deps) => {
   // (lvs-react via getAuthToken hook) re-issues this just before the old
   // token's exp.
   //
-  // The role is the one recorded at /join, never the body's: platform-api
-  // forwards its browser caller's `role` verbatim, so trusting it let a
-  // subscriber refresh into a publisher token. Refresh is not a promotion
-  // path. `role` is still accepted for compatibility — omitted or equal to
-  // the stored role is fine; a different role is a 409, and anything other
-  // than 'publisher'/'subscriber' is a 400.
+  // The role is the one recorded for the participant, never the body's:
+  // platform-api forwards its browser caller's `role` verbatim, so trusting
+  // it let a subscriber refresh into a publisher token. The recorded role is
+  // the one from /join until a publish grant or revoke changes it (POST
+  // /api/channels/:arn/participants/:participantId/grant-publish |
+  // revoke-publish, the explicit promote / demote path). `role` is still
+  // accepted for compatibility — omitted or equal to the participant's role
+  // is fine; a different role is a 409, and anything other than
+  // 'publisher'/'subscriber' is a 400. Attributes from /join are re-minted.
   router.post('/:id/refresh-token', lifecycleRateLimit, serviceAuth, jsonBody, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.id);
@@ -427,18 +457,28 @@ module.exports = (deps) => {
       // A store read failure propagates to the 500 below rather than
       // minting with a guessed role.
       const rec = await sessionStore.getParticipant(arn, participantId);
+      const storedIdentity = (rec && rec.identity) || undefined;
       // Records written by /join always carry a role; a record without one
-      // (or none at all, racing a leave) gets the least privilege.
-      const participantRole = rec && rec.role === 'publisher' ? 'publisher' : 'subscriber';
+      // (or none at all, racing a leave) gets the least privilege. A publish
+      // grant or revoke (POST /api/channels/:arn/participants/:id/
+      // grant-publish | revoke-publish) rewrites the recorded role, and its
+      // entry in the publish-control store wins over the record while it
+      // lives: that is the promote path, and a revoked participant cannot
+      // refresh back into a publisher token.
+      let participantRole = rec && rec.role === 'publisher' ? 'publisher' : 'subscriber';
+      const control = await publishControlState(arn, participantId, storedIdentity);
+      if (control && control.state === 'revoked') participantRole = 'subscriber';
+      else if (control && control.state === 'granted') participantRole = 'publisher';
       if (role !== undefined && role !== null && role !== participantRole) {
         obsRefresh('error');
         return res.status(409).json({
-          error: `participant joined as ${participantRole}; refresh cannot change the role`,
+          error: `participant's role is ${participantRole}; refresh cannot change it (promotion is POST /api/channels/:arn/participants/:participantId/grant-publish)`,
           role: participantRole,
         });
       }
-      const storedIdentity = (rec && rec.identity) || undefined;
       const storedDisplayName = (rec && rec.displayName) || undefined;
+      let storedAttributes;
+      try { storedAttributes = rec && rec.attributes ? JSON.parse(rec.attributes) : undefined; } catch (_) { storedAttributes = undefined; }
       const ttlSeconds = 3600;
       const token = signParticipantToken({
         arn,
@@ -446,6 +486,7 @@ module.exports = (deps) => {
         participantId,
         userId: storedIdentity,
         displayName: storedDisplayName,
+        attributes: storedAttributes,
         ttlSeconds,
       });
       await sessionStore.recordRefresh(arn, participantId).catch(() => undefined);

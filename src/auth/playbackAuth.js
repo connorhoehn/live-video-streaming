@@ -3,6 +3,8 @@ const jwt = require('jsonwebtoken');
 const keys = require('./keys');
 const { incAuthQueryToken } = require('../observability/metrics');
 const flags = require('../config/flags');
+const { checkPlaybackRestriction } = require('./playbackRestriction');
+const { playbackViewerOf } = require('../services/viewerRevocations');
 
 // Rate-limit deprecation warnings to at most one log per minute per
 // (caller IP, path) tuple. Key: `${ip}:${path}` → expiry timestamp.
@@ -28,7 +30,18 @@ function _maybeWarnQueryToken(req, path) {
  * Token claims:
  *   - channelArn: string (required)
  *   - exp: number (required, expiration timestamp)
- *   - viewerSession: string (optional, for viewer tracking)
+ *   - viewerId: string (optional; the viewer a revoke names)
+ *   - viewerSessionVersion: integer (optional, default 0; IVS
+ *     viewer-session version — a revoke covers versions <= N)
+ *   - viewerSession: string (optional; also the viewer id when viewerId
+ *     is absent)
+ *
+ * Before any credential check, the channel's playback restriction policy
+ * (allowed origins / countries, src/auth/playbackRestriction.js) applies to
+ * every request, public channels included. A playback token whose viewer
+ * session was revoked (src/services/viewerRevocations.js) is refused with
+ * 403 VIEWER_SESSION_REVOKED; the token's viewer is left on
+ * `req.playbackViewer`.
  *
  * Usage:
  *   const playbackAuth = require('./auth/playbackAuth');
@@ -41,6 +54,8 @@ function _maybeWarnQueryToken(req, path) {
  * @param {object} options
  * @param {number} [options.ttlSeconds=300] - Token validity duration (default 5min for viewers)
  * @param {string} [options.viewerSession] - Viewer session ID for tracking
+ * @param {string} [options.viewerId] - Viewer id a revoke can name
+ * @param {number} [options.viewerSessionVersion] - Non-negative integer version
  * @returns {string} Signed JWT token
  */
 function generatePlaybackToken(channelArn, options = {}) {
@@ -57,6 +72,12 @@ function generatePlaybackToken(channelArn, options = {}) {
 
   if (options.viewerSession) {
     payload.viewerSession = options.viewerSession;
+  }
+  if (options.viewerId) {
+    payload.viewerId = options.viewerId;
+  }
+  if (Number.isSafeInteger(options.viewerSessionVersion) && options.viewerSessionVersion >= 0) {
+    payload.viewerSessionVersion = options.viewerSessionVersion;
   }
 
   const token = jwt.sign(payload, keyData.activeKey.privateKey, {
@@ -121,6 +142,13 @@ function playbackAuthMiddleware(deps) {
       if (!channel) {
         // Channel doesn't exist — let it through, 404 handled by handler
         return next();
+      }
+
+      // Allowed origins / countries, for every playback request.
+      const restricted = checkPlaybackRestriction(req, channel);
+      if (restricted) {
+        log.info({ arn, code: restricted.code }, 'playback denied: restriction policy');
+        return res.status(restricted.status).json({ error: restricted.error, code: restricted.code });
       }
 
       const requiresAuth = channel.authorized || channel.type === 'PRIVATE';
@@ -190,8 +218,19 @@ function playbackAuthMiddleware(deps) {
         });
       }
 
+      // A revoked viewer session (memory copy; WHEP re-checks against Redis).
+      const viewer = playbackViewerOf(decoded);
+      if (viewer && deps.viewerRevocations && deps.viewerRevocations.isRevokedCached(arn, viewer)) {
+        log.info({ arn, viewerId: viewer.viewerId }, 'playback denied: viewer session revoked');
+        return res.status(403).json({
+          error: 'Viewer session revoked',
+          code: 'VIEWER_SESSION_REVOKED',
+        });
+      }
+
       // Token is valid — attach decoded payload to request
       req.playbackToken = decoded;
+      req.playbackViewer = viewer;
       next();
     } catch (err) {
       log.error({ err: err.message }, 'playback auth middleware error');
