@@ -1,371 +1,154 @@
-# RUNBOOK — Pod Drain Without Dropping Active Sessions
+# RUNBOOK — Draining an SFU pod
 
-**Use this when:** rolling restart, k8s node eviction, manual
-`kubectl drain`, or any scenario where you need a pod to vacate
-gracefully without truncating recordings or forcing viewer
-reconnects.
+**Use this when:** a rolling restart, a node drain or eviction, a manual pod delete, or a worker restart loop where you want the pod gone. Also covers `MediasoupWorkerRestarting` (`lvs_worker_restart_total` rising).
 
-Also covers mediasoup worker restarts that require cordoning:
+**What a drain does today, in one paragraph.** The pod stops taking new WHIP and WHEP sessions, leaves load-balancer rotation, tells stage-socket clients to reconnect elsewhere, gives up channel ownership, waits up to 20 s for connected clients and recordings to finish on their own, then finalizes whatever recordings are left and exits. **Live media is not moved.** Publishers and viewers still connected when the wait ends lose their WebRTC session when the workers close, and must publish or subscribe again (their next request lands on another pod). Plan drains for quiet periods, or stop busy streams first (below).
 
-- `MediasoupWorkerRestarting` — `rate(lvs_worker_restart_total[5m]) > 0` for 2m
-
-**MTTR target:** 5 minutes from decision to confirmed clean drain.
+Source: `src/cluster/lifecycle.js` (`createShutdownController`, `gracefulShutdown`), `src/server.js`, `src/api/health.js`, `src/app.js` (`shutdown`), `k8s/base/sfu.yaml`.
 
 ---
 
-## How the drain pipeline works
+## The sequence and its timings
 
-The drain budget is defined in `k8s/base/sfu.yaml`:
+`k8s/base/sfu.yaml` sets `terminationGracePeriodSeconds: 60`. Kubernetes counts that from the start of the preStop hook.
 
-```
-Total: 5s preStop + 20s recording-drain + 8s teardown + 7s margin = 40s
-terminationGracePeriodSeconds: 45
-```
-
-### Phase 1 — preStop hook (0–5s)
-
-k8s calls the `preStop` lifecycle hook before sending SIGTERM. The
-hook does two things:
-
-```sh
-# From k8s/base/sfu.yaml spec.containers[0].lifecycle.preStop
-curl -sfX POST \
-  -H "Authorization: Bearer ${ADMIN_TOKEN}" \
-  http://localhost:3001/api/admin/lifecycle/drain
-sleep 5
-```
-
-1. **`POST /api/admin/lifecycle/drain`** calls `lifecycle.markDraining()`
-   (`src/cluster/lifecycle.js`). This flips `state.draining = true`
-   immediately. WHIP and WHEP handlers both check `lifecycle.isDraining()`
-   on entry and return `503 Service Unavailable` for any new session
-   requests, pushing clients to other pods.
-
-2. **`sleep 5`** gives kube-proxy and the load balancer ~5s to
-   propagate the endpoint removal and stop routing new connections to
-   this pod. Existing sessions are not affected — only new WHIP/WHEP
-   POSTs are blocked.
-
-After `sleep 5` completes, k8s sends **SIGTERM**.
-
-### Phase 2 — SIGTERM handler (5–25s)
-
-`server.js` catches SIGTERM and calls `gracefulShutdown()` from
-`src/cluster/lifecycle.js`. The sequence is:
-
-1. **Release channel ownership claims** — `ownership.releaseAll()` and
-   `channelRouter.releaseAll()` drop every `channel:owner:<arn>` lease
-   so peers stop forwarding ARN-scoped requests to this pod immediately
-   (instead of waiting 6s for FailureDetector's deadTimeout).
-
-2. **Signal cluster leave** — `cluster.clusterManager.signalLeaving()`
-   sends an explicit gossip departure event. Peers update their
-   membership within ~1s.
-
-3. **Wait for active recordings to drain** — polls
-   `RecordingManager.activeCount()` every 500ms until the count drops
-   to 0, or until `DRAIN_TIMEOUT_MS` elapses (default: 20000ms, 20s).
-   This gives ffmpeg time to flush its trailing MP4 fragment.
-
-4. **Tear down singletons, mesh, and Redis connections** in the order
-   defined in `App.shutdown()` (`src/app.js`).
-
-### Phase 3 — force-exit safety net (25–40s)
-
-`server.js` sets a hard deadline at `drainBudget + 8s` using a
-`setTimeout` with `process.exit(1)`. If `gracefulShutdown()` has
-not returned by then, the process is force-killed. This prevents a
-stuck ffmpeg from blocking pod turnover indefinitely.
-
-k8s sends **SIGKILL** at `terminationGracePeriodSeconds: 45` as the
-absolute backstop.
-
----
-
-## Tuning `DRAIN_TIMEOUT_MS`
-
-| Scenario | Recommended value |
-|---|---|
-| Short hangout recordings (< 5 min) | 20000 ms (default) |
-| Long-form broadcast recordings (> 30 min) | 60000 ms |
-| Screen-share only (no recording) | 5000 ms |
-
-Set via the `sfu-env-patch.yaml` overlay:
-
-```yaml
-# k8s/overlays/ec2/sfu-env-patch.yaml
-- name: DRAIN_TIMEOUT_MS
-  value: "60000"
-```
-
-**Also update `terminationGracePeriodSeconds`** in `k8s/base/sfu.yaml`
-to cover the new budget:
-
-```
-terminationGracePeriodSeconds = 5 (preStop) + DRAIN_TIMEOUT_MS/1000 + 13 (teardown+margin)
-```
-
-For `DRAIN_TIMEOUT_MS=60000`: `terminationGracePeriodSeconds: 78`.
-
-If `terminationGracePeriodSeconds` is smaller than the real drain
-budget, k8s sends SIGKILL mid-flush and recordings will be truncated.
-
----
-
-## Triage path A — Standard cordon procedure (rolling restart / node eviction)
-
-This is the safe path. It blocks new sessions on the pod before k8s
-begins the termination sequence.
-
-```sh
-# 1. Identify the pod to drain
-kubectl get pods -n live-video-streaming -l app=lvs -o wide
-
-# 2. Check how many active recordings the pod has before touching it
-kubectl exec -n live-video-streaming <pod-name> -- \
-  curl -sf http://localhost:3001/api/debug/state \
-  | jq '.recordings.activeSessions | length'
-# Or from outside the pod (auth required):
-curl -sH "Authorization: Bearer $ADMIN_TOKEN" \
-  http://<pod-ip>:3001/api/debug/state | jq '.recordings.activeSessions | length'
-```
-
-If `activeSessions | length` is > 0, wait for recordings to finish or
-use the force-drain procedure below. Otherwise:
-
-```sh
-# 3. Pre-mark the pod as draining (optional, gives extra LB-rotation time)
-curl -sfX POST \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
-  http://<pod-ip>:3001/api/admin/lifecycle/drain
-
-# 4. Cordon the node (prevents new pods being scheduled here)
-kubectl cordon <node-name>
-
-# 5. Delete the pod — k8s triggers the preStop hook, then SIGTERM
-kubectl delete pod <pod-name> -n live-video-streaming
-# Or for a full rolling restart:
-kubectl rollout restart statefulset/sfu -n live-video-streaming
-```
-
-### Mediasoup worker restart — cordon decision table
-
-```promql
-# Restart rate per pod over the last 15m
-sum by (node_id) (rate(lvs_worker_restart_total[5m]))
-```
-
-```sh
-kubectl logs -n live-video-streaming -l app=lvs --tail=2000 \
-  | jq 'select(.subsystem=="worker-pool") | {node_id, msg, workerId, reason}'
-```
-
-| Condition | Action |
-|---|---|
-| Single worker restart, then stable | No action — workers auto-restart. Monitor for 5m. |
-| Continuous restart loop (rate > 0 for >5m) | Cordon + drain. Scale out. |
-| `OOMKilled: true` in `kubectl describe pod` | Sizing lives in `k8s/overlays/ec2/sfu-resources-patch.yaml` (3Gi limit, `--max-old-space-size=768`, 2 workers). Raise the memory limit there; keep the heap cap well under it. |
-| All pods restarting | Check for regression in last deploy. Rollback: `kubectl rollout undo statefulset/sfu -n live-video-streaming`. |
-
----
-
-## Triage path B — Recording-active countdown
-
-Before draining a pod that holds active recordings, confirm the
-countdown is moving:
-
-```sh
-# Watch activeCount drop in real-time via Prometheus (scrape interval ~15s)
-watch -n 15 'curl -sf http://<pod-ip>:9090/metrics | grep sfu_recording_active'
-
-# Or tail the drain log directly
-kubectl logs -f -n live-video-streaming <pod-name> \
-  | jq -c 'select(.subsystem == "lifecycle")'
-```
-
-The lifecycle module logs a `drain complete` structured event when
-polling ends:
-
-```json
-{
-  "subsystem": "lifecycle",
-  "msg": "drain complete",
-  "durationMs": 4200,
-  "released": 3,
-  "recordingsRemaining": 0,
-  "timedOut": false
-}
-```
-
-- `timedOut: false` + `recordingsRemaining: 0` — clean drain.
-- `timedOut: true` + `recordingsRemaining: N` — ffmpeg(s) didn't
-  flush in time; recording files may be truncated. See the
-  force-drain procedure below.
-- `released: 0` and you expected > 0 — ownership release failed;
-  check Redis connectivity.
-
-**Do NOT force-kill (`--force --grace-period=0`) a pod with active
-recordings.** Force-kill truncates recordings mid-stream. If you
-must kill urgently, accept the truncation and file a hub task.
-
----
-
-## Manual force-drain (active recordings exceed SIGTERM timeout)
-
-Use this when a recording has been running for hours and you cannot
-wait for the default 20s flush window, OR when a drain attempt timed
-out and left stranded ffmpeg processes.
-
-### Option A — Extend the timeout and restart
-
-Patch `DRAIN_TIMEOUT_MS` in the env overlay and do a rolling restart.
-The new pods pick up the longer budget. This is the clean path when
-the pod has not yet been SIGTERM'd.
-
-### Option B — Stop recordings first, then drain
-
-```sh
-# List arns with active recordings on this pod
-curl -sH "Authorization: Bearer $ADMIN_TOKEN" \
-  http://<pod-ip>:3001/api/debug/state \
-  | jq -r '.recordings.activeSessions[].arn'
-
-# Stop each recording via the API (triggers ffmpeg flush + finalize)
-for arn in $(curl -sH "Authorization: Bearer $ADMIN_TOKEN" \
-  http://<pod-ip>:3001/api/debug/state \
-  | jq -r '.recordings.activeSessions[].arn'); do
-  curl -sfX DELETE \
-    -H "Authorization: Bearer $ADMIN_TOKEN" \
-    "http://<pod-ip>:3001/api/channels/$arn/recording"
-  echo "stopped $arn"
-done
-
-# Wait for activeCount to reach 0 (should be < 5s after stopRecording)
-until [ "$(curl -sf http://<pod-ip>:3001/api/debug/state \
-  | jq '.recordings.activeSessions | length')" = "0" ]; do sleep 1; done
-echo "all recordings stopped"
-
-# Now delete the pod — drain will complete immediately
-kubectl delete pod <pod-name> -n live-video-streaming
-```
-
-### Option C — Force-kill orphaned ffmpeg (last resort)
-
-If `stopRecording()` itself is stuck (ffmpeg not responding to SIGTERM),
-identify and kill the ffmpeg PIDs from inside the pod:
-
-```sh
-kubectl exec -n live-video-streaming <pod-name> -- \
-  curl -sf http://localhost:3001/api/debug/state \
-  | jq '.recordings.activeSessions[] | {arn, pid: .ffmpegPid}'
-
-kubectl exec -n live-video-streaming <pod-name> -- kill -9 <pid>
-```
-
-After killing orphan ffmpeg processes, recording files will be truncated
-at the last completed MP4 fragment. File a hub task; this is a recording
-defect.
-
----
-
-## Verifying drain completed cleanly
-
-### 1. No stranded sessions in metrics
-
-```promql
-# Should drop to 0 within terminationGracePeriodSeconds
-sfu_active_transports{node_id="<pod-name>"}
-
-# Recording count — should be 0
-sfu_recording_active{node_id="<pod-name>"}
-```
-
-Both gauges are process-local and will disappear from Prometheus once
-the pod exits. If they remain non-zero after the pod shows `Terminating`,
-the pod is stuck in the grace window — check for a deadlocked ffmpeg
-or a hung `gracefulShutdown()` step in the logs.
-
-### 2. Ownership released
-
-```sh
-# No channel:owner keys should point at the drained pod
-redis-cli KEYS "channel:owner:*" \
-  | xargs -I{} redis-cli GET {} \
-  | grep "<pod-name>"
-# Should produce no output
-```
-
-### 3. Viewer-set entries cleaned up
-
-```sh
-# After the pod exits, its entries should have expired from all viewer-sets
-redis-cli SCAN 0 MATCH "lvs:room-viewers:*" COUNT 100 \
-  | tail -n +2 \
-  | xargs -I{} sh -c 'redis-cli SMEMBERS {} | grep -q "<pod-name>" && echo {}'
-# Should produce no output within ttlSec (default 60s after last refresh)
-```
-
-If tombstones linger beyond `ttlSec * 2` (default 120s), the
-room-membership-sweeper may have lost its singleton election. Check:
-
-```promql
-dcore_election_leader{group="room-membership-sweeper"}
-# Should be 1 on exactly one pod
-```
-
-### 4. Drain log confirmation
-
-```sh
-kubectl logs -n live-video-streaming <pod-name> \
-  | jq -c 'select(.msg == "drain complete")'
-```
-
-A `drain complete` log with `timedOut: false` is the authoritative
-signal that the drain pipeline ran to completion before process exit.
-
-### 5. No residual cluster membership
-
-After the pod's FailureDetector TTL expires (~6s with `signalLeaving`
-having fired, up to ~30s without it), the pod should be absent from
-the peer load gossip ZSET:
-
-```sh
-redis-cli ZRANGE "lvs:peer-load" 0 -1 WITHSCORES | grep "<pod-name>"
-# Should produce no output after ~10s
-```
-
----
-
-## Tuning reference
-
-| Env var | Default | Notes |
+| t (s) | Step | Detail |
 |---|---|---|
-| `DRAIN_TIMEOUT_MS` | `20000` | Max ms to wait for `RecordingManager.activeCount() == 0` during SIGTERM |
-| `MEDIASOUP_WORKERS` | `os.cpus().length` | Pin to `2` on shared-CPU EC2 nodes to avoid worker proliferation |
-| `NODE_OPTIONS` | base: `--max-old-space-size=512` | ec2 sets `--max-old-space-size=768` against a 3Gi container memory limit (`sfu-resources-patch.yaml`) |
+| 0 | **preStop** | `curl -X POST -H "Authorization: Bearer ${OPS_TOKEN:-$ADMIN_TOKEN}" http://localhost:3001/api/admin/lifecycle/drain` then `sleep 5`. The drain route only sets the draining flag. The curl ends in `\|\| true`, so a failed call is silent and the pod still drains at SIGTERM, just without the 5 s head start. |
+| 0 | draining flag on | New WHIP POSTs get `503` with `Retry-After: 15`; new WHEP POSTs get `503` with `Retry-After: 5` (body `{"error":"pod draining"}`). Readiness fails with reason `draining`, so the pod leaves Service endpoints. Existing sessions keep running. |
+| 5 | **SIGTERM** | A force-exit timer is armed at `DRAIN_TIMEOUT_MS + SHUTDOWN_TEARDOWN_MS` (20 s + 25 s = 45 s, i.e. t≈50). A second SIGTERM/SIGINT exits immediately with code 1. |
+| 5 | going-away | Every subscribed stage socket gets `{"type":"server.going-away","reason":"draining","reconnect":true,"retryAfterMs":1000}`. `lvs-client` re-subscribes on another pod when it sees this. |
+| 5 | release ownership | Every channel this pod owns is released in the dcore registry and its Redis lease (`lvs:lock:channel-owner:<arn>`) is dropped, so the next WHIP/WHEP for those channels is claimed by another pod instead of being redirected here. |
+| 5–25 | wait | Polls every 500 ms until there are no client transports (WHIP publisher and WHEP viewer transports; recording, HLS and tap transports do not count) and no active recordings, or `DRAIN_TIMEOUT_MS` (20 s) passes. Nothing disconnects clients during this wait, and a recording stays active as long as its publisher is connected, so **any live stream makes the wait run the full 20 s.** |
+| ≤25 | leave cluster | Releases dcore router claims, deposes singleton elections, releases locks and sends a gossip "leaving" message so peers drop the pod at once instead of after the ~6 s failure-detector timeout. Logs `drain complete`. |
+| ≤25 | close stage sockets | Remaining stage sockets are closed with code 1001. |
+| ≤25 | `Application.shutdown()` | Stops background loops, stops taps (their Redis records are kept), stops the upload-retry drain (the queue stays in Redis), **finalizes every remaining recording in parallel** (`RecordingManager.stopAll`: SIGTERM ffmpeg, flush, probe, upload, persist), stops HLS muxers one by one, stops the rebalancer and peer-load gossip, stops singletons, releases ownership again, shuts down the dcore cluster, disconnects Redis, closes all mediasoup workers (this is where remaining WebRTC sessions die), closes the HTTP server. Exit code 0. |
+| 50 | force exit | If the steps above are not done 45 s after SIGTERM, the process logs `Shutdown exceeded budget, forcing exit` and exits with code 1. |
+| 60 | SIGKILL | Kubernetes' backstop. |
+
+An uncaught exception follows a shorter path: draining flag, `Application.shutdown()`, exit 1, with a force exit after `SHUTDOWN_TEARDOWN_MS` (25 s).
+
+### Tuning
+
+| Env var | Default | Effect |
+|---|---|---|
+| `DRAIN_TIMEOUT_MS` | `20000` | How long to wait for clients and recordings to leave. |
+| `SHUTDOWN_TEARDOWN_MS` | `25000` | Extra budget for teardown; the force exit is at the sum of the two. |
+
+Neither is set in any manifest. If you raise them, raise `terminationGracePeriodSeconds` so that `5 + DRAIN_TIMEOUT_MS/1000 + SHUTDOWN_TEARDOWN_MS/1000` stays below it with a few seconds' margin; otherwise Kubernetes sends SIGKILL during recording finalization and the recordings are truncated. A longer wait only helps if clients actually leave during it; it does not move them.
 
 ---
 
-## Related metrics
+## What clients see
 
-- `lvs_worker_restart_total` — counter, incremented on each WorkerPool restart
-- `sfu_pod_transport_count` — admission gate utilization
-- `sfu_recording_active` — live recording count (do not drain if > 0 without stopping first)
-- `sfu_active_transports{type}` — breakdown of producer/consumer/pipe/plain-recording transports
-- `sfu_whip_duration_seconds_count{outcome}` — WHIP success rate (did the restart cause publisher failures?)
-- `dcore_election_leader{group="room-membership-sweeper"}` — sweeper singleton health
+- **Publishers (WHIP):** an existing session keeps flowing until the workers close, then ICE fails. A new publish to this pod gets `503 Retry-After: 15`. A publish for a channel owned by another pod is still redirected (307) before the drain check.
+- **Viewers (WHEP):** the same; new requests get `503 Retry-After: 5`.
+- **Stage socket:** `server.going-away`, then close code 1001.
+- **Chat socket:** no notice; it drops when the process exits. Chat clients reconnect to any pod (chat does not depend on channel ownership).
+- **HLS:** the playlist on this pod stops updating when its ffmpeg is stopped.
+- **Recordings:** finalized and uploaded at shutdown. A failed upload stays in the pod's retry queue (`recording-upload-retry:<nodeId>` in Redis) and the file stays on the pod's `emptyDir`, which is deleted with the pod, so for a pod that is not coming back that file is lost.
 
-## Related runbooks
+---
 
-- `RUNBOOK-ADMISSION-GATE-SATURATED.md` — pod at capacity triage
-- `RUNBOOK-FANOUT-SKEW.md` — if fan-out skew persists after drain (viewers on remaining pods didn't re-wire)
-- `RUNBOOK-HLS-SEGMENTS-NOT-ROLLING.md` — if an HLS stall is caused by an ffmpeg on a draining pod
-- `RUNBOOK-RECORDING-NOT-PLAYABLE.md` — if a recording was truncated by a force-drain and is now 404 on playback
-- `RUNBOOK-WHIP-SUCCESS-RATE-LOW.md` — if the worker restart caused a WHIP failure spike
+## Probe endpoints
 
-## Related source
+All unauthenticated, all answer `{"status":"ok"}` or `503 {"status":"unavailable","reason":"<code>"}`. Worker and Redis checks are cached for 2 s; the draining flag is read on every call.
 
-- `src/cluster/lifecycle.js` — `gracefulShutdown()`, `markDraining()`, `isDraining()`
-- `src/recording/RecordingManager.js:369` — `activeCount()` method
-- `k8s/base/sfu.yaml:39-78` — `preStop` hook definition, `terminationGracePeriodSeconds`, and the budget comment
-- `src/handlers/api/index.js` — `POST /api/admin/lifecycle/drain` endpoint that the preStop hook calls
+| Endpoint | Used by | Checks |
+|---|---|---|
+| `GET /api/health/live` | livenessProbe (every 10 s, 3 failures) | Every mediasoup worker answers `getResourceUsage` and `getDump` within 1 s; no worker slot has exhausted its respawn retries or been down past `WORKER_RESPAWN_DEADLINE_MS`. Redis is deliberately not checked. |
+| `GET /api/health/ready` | readinessProbe (every 2 s) | Not draining; boot finished; all worker slots live; dcore cluster joined; Redis connected and answering PING within 1 s. |
+| `GET /api/health` | legacy callers | Liveness semantics. |
+| `GET /api/health/detailed` | operators (admin token) | CPU, memory, transport counts. |
+
+Reason codes: `no_workers`, `worker_failed`, `worker_unresponsive`, `worker_respawning`, `starting`, `draining`, `cluster_not_joined`, `redis_unavailable`, `probe_error`.
+
+---
+
+## Draining a pod by hand
+
+Namespace is `live-streaming`, pods are `sfu-N` from the `sfu` StatefulSet (label `app=sfu`), port 3001.
+
+```sh
+# 1. What is on the pod? (admin token)
+kubectl -n live-streaming port-forward pod/sfu-1 3901:3001 &
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" localhost:3901/api/health/detailed | jq .transports
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" localhost:3901/api/debug/state \
+  | jq '{rooms: (.rooms|length), producers: .producers.total, consumers: .consumers.total, hls: .hls.activeSessions}'
+# Active recordings: the sfu_recording_active{node_id="sfu-1"} gauge, or
+#   curl -s -H "Authorization: Bearer $ADMIN_TOKEN" localhost:3901/api/metrics | grep '^sfu_recording_active'
+
+# 2. Optional: take it out of rotation now, without stopping anything.
+#    Use OPS_TOKEN if it is set, otherwise the admin token. There is no un-drain:
+#    once set, the flag stays until the process exits.
+curl -sX POST -H "Authorization: Bearer ${OPS_TOKEN:-$ADMIN_TOKEN}" localhost:3901/api/admin/lifecycle/drain
+
+# 3. Optional: end busy streams first so their recordings finalize while you
+#    watch, instead of inside the shutdown budget. Acts on this pod's state
+#    (404 if no owner is known, 409 if the channel is already offline here).
+curl -sX POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "localhost:3901/api/channels/$(printf %s "$ARN" | jq -sRr @uri)/stream/stop"
+
+# 4. Delete the pod (preStop + SIGTERM follow), or roll the whole set.
+kubectl -n live-streaming delete pod sfu-1
+kubectl -n live-streaming rollout restart statefulset/sfu
+```
+
+The SFU PodDisruptionBudget (`k8s/base/sfu-pdb.yaml`, `maxUnavailable: 1`) lets `kubectl drain` evict one SFU pod at a time.
+
+Do not use `--force --grace-period=0` on a pod with active recordings: ffmpeg is killed mid-file and the recording is truncated.
+
+---
+
+## Is the drain stuck?
+
+**Logs** (`kubectl -n live-streaming logs -f sfu-1`, JSON lines). A healthy drain prints, in order:
+
+1. `Received shutdown signal, draining` (`subsystem: server`, with `drainTimeoutMs`, `forceExitMs`)
+2. `drain: sent server.going-away to stage sockets` (`subsystem: stage-ws`; absent if there were none)
+3. `drain started` then `drain complete` (`subsystem: lifecycle`) with `released`, `releaseFailures`, `recordingsRemaining`, `sessionsRemaining`, `timedOut`, `kernelReleased`, `durationMs`
+4. `shutting down application` … `closing worker pool` … `application shutdown complete` (`subsystem: app` and others)
+
+How to read `drain complete`:
+
+- `timedOut: false` — every client and recording left within the wait.
+- `timedOut: true` with `sessionsRemaining > 0` — normal for a pod with live streams; those clients will be cut off at worker close.
+- `recordingsRemaining > 0` — those are finalized during `Application.shutdown()`; look for `stopAll — finalize failed` (`subsystem: recording`) afterwards.
+- `releaseFailures > 0` — some ownership releases failed (usually Redis). The leases expire on their own within 30 s; until then requests for those channels may be redirected to a pod that is going away and get 503.
+- `kernelReleased: false` — the pod did not send the cluster "leaving" message; peers notice after the ~6 s failure-detector timeout instead.
+
+Signs of a stuck drain:
+
+- `Shutdown exceeded budget, forcing exit` — teardown took more than 45 s; usually a recording finalize or upload. Check which recordings were in progress and their `uploadStatus`.
+- `Drain failed, continuing teardown` — an exception in the drain step; teardown still ran.
+- No `drain complete` at all, and the pod is past t≈50 s — the force exit should have fired; if the container is still running, Kubernetes will SIGKILL it at 60 s.
+- The pod stays `Terminating` with `0/1 Ready` past 60 s — a kubelet or node problem, not the app.
+
+**Metrics** (Prometheus discovers pods directly, so a terminating pod is still scraped while its HTTP server is up):
+
+```promql
+sfu_recording_active{node_id="sfu-1"}          # should reach 0 before exit
+sfu_active_transports{node_id="sfu-1"}         # by type; producer/consumer are the client sessions
+sum by (outcome) (rate(sfu_whip_duration_seconds_count{node_id="sfu-1"}[1m]))   # outcome="unavailable" = refused while draining
+dcore_election_leader                           # singletons should move to another pod within ~15 s
+```
+
+After the pod is gone, its channels should have new owners as soon as clients re-publish: `redis-cli GET lvs:lock:channel-owner:<arn>` names the owner (the old pod's lease is released at drain, or expires within 30 s).
+
+---
+
+## Not handled yet
+
+- **Media sessions are not migrated.** Clients still connected at the end of the wait are cut off when the workers close. `server.going-away` only reaches stage sockets; WHIP and WHEP clients get no signal before their session dies, and must re-publish or re-subscribe themselves.
+- **Clients are not asked to leave during the wait.** The 20 s wait therefore only shortens drains of pods that were already idle.
+- **Recording files are pod-local.** Recordings are finalized and uploaded at shutdown (in parallel), but a failed upload's file lives on the pod's `emptyDir` and its retry queue is keyed to this pod's node id; a pod that does not come back with the same name leaves both behind.
+- **HLS stops with the pod.** HLS viewers of channels owned here see the playlist stop until the channel is re-published on another pod.
+- **The preStop call can fail silently** (`|| true`). The drain then starts at SIGTERM and the pod stays in endpoints until readiness notices.
+- **`OPS_TOKEN` is not set by any manifest**, so the preStop hook authenticates with `ADMIN_TOKEN`, and the drain route logs a fallback warning each time.
+
+## Related
+
+- `RUNBOOK-ADMISSION-GATE-SATURATED.md` — pods at capacity, often the reason for scaling out before a drain
+- `RUNBOOK-RECORDING-FINALIZE.md` and `RUNBOOK-RECORDING-NOT-PLAYABLE.md` — recordings truncated or stuck after a drain
+- `RUNBOOK-WHIP-SUCCESS-RATE-LOW.md` — if a rolling restart shows up as WHIP failures
+- [`docs/ARCHITECTURE.md`](../ARCHITECTURE.md) section 9 — pod lifecycle in context

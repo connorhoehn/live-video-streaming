@@ -93,6 +93,9 @@ The UI depends on sibling checkouts of `realtime-modules` and `ui-components` (s
 
 ## Documentation
 
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) - how the server is built: surfaces, publish and view paths, clustering, recording, tokens, lifecycle, known limits.
+- [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) - every environment variable, with defaults and the dangerous ones flagged.
+- [`docs/BACKLOG.md`](docs/BACKLOG.md) - known problems and planned work.
 - [`docs/adopting-lvs.md`](docs/adopting-lvs.md) - operator guide: configuration, auth, recording, autoscaling, capacity.
 - [`docs/runbooks/INDEX.md`](docs/runbooks/INDEX.md) - alert-to-runbook map and the runbooks themselves.
 - [`docs/migration/web-broadcast-shim-to-lvs-client.md`](docs/migration/web-broadcast-shim-to-lvs-client.md) - moving from the shim to `lvs-client`.
