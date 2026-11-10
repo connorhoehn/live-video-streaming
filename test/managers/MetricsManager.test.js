@@ -54,6 +54,8 @@ async function testCheckThresholdsScaleUp() {
 
 async function testCheckThresholdsScaleDown() {
   const mgr = new MetricsManager('node3');
+  // Scale-down is suppressed on a solo node (e0f012c); model a 2-node cluster.
+  mgr._clusterSize = 2;
   let emitted = null;
   mgr.on('scale-down', (data) => { emitted = data; });
 
@@ -92,6 +94,7 @@ async function testCooldownPreventsScaleUp() {
 
 async function testCooldownPreventsScaleDown() {
   const mgr = new MetricsManager('node6');
+  mgr._clusterSize = 2; // scale-down is suppressed on a solo node
   mgr.scalingCooldown = 1000; // 1s cooldown
   let count = 0;
   mgr.on('scale-down', () => { count++; });

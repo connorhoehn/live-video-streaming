@@ -65,6 +65,19 @@ function makeFakeClient() {
     async exists(key) {
       return store.has(key) ? 1 : 0;
     },
+    // getViewerPodsForArn pipelines its tombstone EXISTS checks through
+    // multi(); exec() resolves to the raw reply array, like node-redis. Each
+    // queued EXISTS goes through client.exists so tests that override it
+    // still see their override (a throw fails the whole pipeline).
+    multi() {
+      const client = this;
+      const queued = [];
+      const pipe = {
+        exists(key) { queued.push(key); return pipe; },
+        async exec() { return Promise.all(queued.map((key) => client.exists(key))); },
+      };
+      return pipe;
+    },
     // Test helper used by the lazy-GC test.
     simulateExpiry(key) {
       store.delete(key);

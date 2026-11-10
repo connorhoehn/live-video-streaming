@@ -96,7 +96,8 @@ describe('config/flags', () => {
       assert.strictEqual(flags.COORDINATION_RECORDINGS_S3, false);
       assert.strictEqual(flags.HLS_INBAND_METADATA_ENABLED, false);
       assert.strictEqual(flags.RECORDING_GC_ENABLED, true);
-      assert.strictEqual(flags.WHEP_REQUIRE_AUTH, false);
+      // Default flipped to true by 4a877ee (WHEP requires a credential).
+      assert.strictEqual(flags.WHEP_REQUIRE_AUTH, true);
     });
   });
 

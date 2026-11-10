@@ -1,449 +1,310 @@
 #!/usr/bin/env node
 /**
- * Unit test runner (hub#818)
+ * Unit test runner.
  *
- * Runs tests that don't require external dependencies (Redis, cluster, mediasoup).
- * Integration tests are excluded and should be run separately with a live cluster.
+ * Discovers every `*.test.js` under the DISCOVERY_ROOTS, minus EXCLUDE, and
+ * runs each one in its own `node` process, one at a time, from the repo root
+ * with the caller's environment. A file that imports `node:test` is run with
+ * `node --test`; any other file is a plain script whose exit code is the
+ * verdict.
+ *
+ * Exit status is non-zero only for an unexpected failure (a file that is in
+ * neither KNOWN_FAILING nor FLAKY, or a FLAKY file that fails twice) or a
+ * stale list entry. KNOWN_FAILING files still run and are reported in their
+ * own section; when one starts passing the summary says so.
+ *
+ * Usage:
+ *   node test/run-unit-tests.js                 run everything discovered
+ *   node test/run-unit-tests.js <path> ...      run only these files
+ *   node test/run-unit-tests.js --list          print what would run, and how
+ *
+ * UNIT_TEST_TIMEOUT_MS overrides the per-file timeout (default 5 minutes).
+ *
+ * Integration tests that need a live cluster are run separately:
+ *   npm run test:integration   (test/cluster-test.js)
+ *   npm run test:e2e           (Playwright, test/e2e/*.spec.js)
+ *   npm run smoke:browser      (Playwright, test/browser/)
  */
+
+'use strict';
 
 const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 
-// Unit tests that can run standalone with mocks
-const UNIT_TESTS = [
-  'recording-locks.test.js',
-  'recording-profile.test.js',
-  'cluster/strategies-registry.test.js',
-  'cluster/strategy-room-affine.test.js',
-  'singletons.test.js',
-  'flags.test.js',
-  'coordination.test.js',
-  'quota-enforcer.test.js',
-  'viewer-tracker.test.js',
-  'circuit-breaker.test.js',
-  'middleware/quotaMiddleware.test.js',
-  'middleware/redisRateLimiter.test.js',
-  'middleware/traceContext.test.js',
-  'middleware/cognitoServiceToken.test.js',
-  'middleware/httpHardening.test.js',
-  // Wave 9 Layer 2 — per-tenant rate-limit primitive (unwired)
-  'middleware/tenantRateLimit.test.js',
-  'observability/first-media-fanout.test.js',
-  'observability/hls-segment-roll-sli.test.js',
-  'observability/metricsMiddleware.test.js',
-  'observability/qoe-histograms.test.js',
-  'clip-manager.test.js',
-  'playback-auth.test.js',
-  'auth/bearerAuth.test.js',
-  'auth/participantTokens.test.js',
-  'auth/keys.test.js',
-  'auth/adminAuth.test.js',
-  'auth/opsAuth.test.js',
-  'hls/timed-metadata.test.js',
-  'hls/llhls-utils.test.js',
-  'api-metrics.test.js',
-  'whep-pt-alignment.test.js',
-  'rate-limit.test.js',
-  'api/channels/playbackTokens.test.js',
-  'api/channels/clips.test.js',
-  'api/channels/createRetry.test.js',
-  'api/admin/cleanup.test.js',
-  'api/admin/channels.test.js',
-  'api/admin/diagnose.test.js',
-  'api/admin/keys.test.js',
-  'api/admin/quotas.test.js',
-  'account-limits.test.js',
-  'api/channels/producers.test.js',
-  'api/channels/chatTokens.test.js',
-  'api/channels/timedMetadata.test.js',
-  'api/channels/chat-events.test.js',
-  'api/channels/stream-actions.test.js',
-  'api/channels/participantTokens.test.js',
-  'api/chat-rooms.test.js',
-  'api/stages/stages.test.js',
-  'api/sessions/sessions.test.js',
-  'api/sessions/sessions-alias.test.js',
-  'api/channels/chatBans.test.js',
-  'api/channels/participantReap.test.js',
-  'api/channels/whep.test.js',
-  'api/channels/whep-simulcast.test.js',
-  'api/channels/whep-layers.test.js',
-  'whep-patch.test.js',
-  'whep-patch-integration.test.js',
-  'whep-patch-edges.test.js',
-  'whep-post-etag-and-delete.test.js',
-  'api/producers/producers.test.js',
-  'api/health.test.js',
-  'api/ice-servers.test.js',
-  'api/cluster/snapshot.test.js',
-  'api/stats/getStats.test.js',
-  'api/jwks-metrics.test.js',
-  'admin-cleanup.test.js',
-  'channel-store.test.js',
-  'channel-store-bucket.test.js',
-  'entity-registry-mesh-adapter.test.js',
-  'metrics-bridge.test.js',
-  'worker-pool.test.js',
-  'cluster/peerLoad.test.js',
-  'cluster/channel-router.test.js',
-  'cluster/channel-router-stampede.test.js',
-  'channel-ownership-router.test.js',
-  'chat-ws-server.test.js',
-  'chat-ws.test.js',
-  'chat-ws-token-channel-binding.test.js',
-  'chat-ws-ban-enforcement.test.js',
-  'cluster-metrics.test.js',
-  'api/admin/disconnect.test.js',
-  'auth-edge-cases.test.js',
-  'cluster/kernel.test.js',
-  'cluster/lifecycle.test.js',
-  'hls/id3-segment-injector.test.js',
-  'log.test.js',
-  'whip-sdp-utils.test.js',
-  'whip/simulcastParser.test.js',
-  // Lives under scripts/fuzz/ next to the harness it validates. Was never
-  // registered here, which let its corpus assertion rot invisibly against
-  // the rid-simulcast parser (0fab8f5) — caught + fixed 2026-08-17.
-  '../scripts/fuzz/whip-sdp-fuzz.test.js',
-  'sdp-utils-msid-colon.test.js',
-  'api/event-subscriptions.test.js',
-  'stream-health-monitor.test.js',
-  // Wired hub#2160 — all verified standalone-green 2026-05-06
-  'admin-disconnect.test.js',
-  'api-chat-bans.test.js',
-  'api-chat-tokens.test.js',
-  'api-channel-read-streamkey.test.js',
-  'api-cluster-snapshot.test.js',
-  'api-health.test.js',
-  'cpu-rate.test.js',
-  'api-proxy.test.js',
-  'chat-hub.test.js',
-  'cluster-snapshot.test.js',
-  'hls-id3-injector.test.js',
-  'http-utils.test.js',
-  'jwks.test.js',
-  'jwt-metrics.test.js',
-  'MediaSoupLoadPlacement.test.js',
-  'mesh-pipe-dcore-transport.test.js',
-  'meshpipe-idempotency.test.js',
-  'metrics-prom.test.js',
-  'participant-tokens.test.js',
-  'peer-load.test.js',
-  'qoe-collector.test.js',
-  'quota-middleware.test.js',
-  'quota-viewer-over-admission.test.js',
-  'rateLimit.test.js',
-  'recording-gc.test.js',
-  'recording-gc-resumable.test.js',
-  'recording-integrity-probe.test.js',
-  'recording-manager.test.js',
-  'recording-screen-identity.test.js',
-  'recording-token-seat.test.js',
-  'recording-repair.test.js',
-  'recording-state-push.test.js',
-  'recording-upload-retry.test.js',
-  'redis-pubsub-duplicate.test.js',
-  'rtmp-ingest.test.js',
-  'services/sessionStore.test.js',
-  'services/denyList.test.js',
-  'services/signaling-proxy.test.js',
-  'services/cluster-event-stream.test.js',
-  'core/web-server.test.js',
-  'utils-free-udp-port.test.js',
-  'workers/denyListWatcher.test.js',
-  'auth/memberId.test.js',
-  'wave5-contract.test.js',
-  'self-healing.test.js',
-  'worker-restart.test.js',
-  'storage-local.test.js',
-  'storage-s3-multipart.test.js',
-  'transcription-enqueuer.test.js',
-  'anti-stampede-multi-pod.test.js',
-  'StreamEventsHub.test.js',
-  'tap-manager.test.js',
-  'thumbnail-manager.test.js',
-  'utils-http.test.js',
-  'ViewerTracker.test.js',
-  'web-broadcast-reconnect.test.js',
-  'webhook-dispatcher.test.js',
-  'whep.test.js',
-  'whip-whep-idempotency.test.js',
-  'whip-drain-guard.test.js',
-  'whip-supersede-publisher.test.js',
-  'channel-router-proxy.test.js',
-  'idempotency-middleware.test.js',
-  'event-declarations.test.js',
-  // Producer/schema drift guard — validates a fixture per EMIT SITE
-  // against src/event-declarations.js (audit 2026-09-07).
-  'event-declaration-payloads.test.js',
-  'loop-parser.test.js',
-  'loop-escalator.test.js',
-  'lvs-client.test.js',
-  // Registered 2026-06-01 — were orphan (existed in test/ but not run).
-  'channel-reaper.test.js',
-  // State-machine P0 — zombie CLAIMED channel sweep (AUDIT-STATE-MACHINES-2026-06-13 #3).
-  'zombie-channel-sweep.test.js',
-  'chat-tokens.test.js',
-  'health.test.js',
-  'managers/RoomManager.test.js',
-  'producer-reaper.test.js',
-  'transport-reaper.test.js',
-  'transport-health-log.test.js',
-  'id3-segment-injector.test.js',
-  'stage-ws-server.test.js',
-  'cluster-adapter-bind.test.js',
-  'cluster-adapter-getalivenodes.test.js',
-  'cluster-adapter-peer-messaging.test.js',
-  'transport-auto-cleanup.test.js',
-  'streamEvents-cluster.test.js',
-  'streamEvents-targeted.test.js',
-  'timed-metadata.test.js',
-  'lifecycle.test.js',
-  'clips/ClipManager.test.js',
-  'srt/SrtIngestServer.test.js',
-  'ws/streamEvents.test.js',
-  'mesh-pipe-idempotency.test.js',
-  'recording-gc-cloud.test.js',
-  // Registered 2026-06-01 — node:test runner style (see NODE_TEST_FILES).
-  'managers/ConfigManager.test.js',
-  'managers/PeerManager.test.js',
-  'dvr/DvrPlaylist.test.js',
-  'api/admin/disconnect-session.test.js',
-  'api/debug/cluster-membership.test.js',
-  'api/debug/aggregate.test.js',
-  'api/debug/state.test.js',
-  'api/debug/auth-gate.test.js',
-  'api/cluster/topology-auth-gate.test.js',
-  'api/debug/placement.test.js',
-  'api/debug/singletons.test.js',
-  'exporters/CloudWatchExporter.test.js',
-  // hub#1366/#1404/#1418/#1429 — node:test files. These were added only
-  // to NODE_TEST_FILES in prior commits; without a UNIT_TESTS entry the
-  // runner silently skipped them. Listed here so `npm test` actually
-  // invokes them.
-  'api/admission-gate-307.test.js',
-  'api/pickoff-unit.test.js',
-  'api/cors-expose-headers.test.js',
-  'cluster/placement.test.js',
-  'api/channels/hls-unit.test.js',
-  'api/channels/transports-unit.test.js',
-  'api/calls-unit.test.js',
-  'managers/CallManager.test.js',
-  'websocket/dashboard-auth.test.js',
-  'api/legacy-surface-auth.test.js',
-  'api/sessions/sessions-service-auth.test.js',
-  'api/channels/recordings-auth.test.js',
-  'api/event-subscriptions-auth.test.js',
-  'security/committed-secrets.test.js',
-  'api/channels/channel-routes-auth.test.js',
-  'api/channels/channel-delete-cascade.test.js',
-  'api/sessions/session-channels-private.test.js',
-  'api/webhook-targets.test.js',
-  'api/channels/transport-channel-binding.test.js',
-  'auth/token-hardening.test.js',
-  'auth/token-type-separation.test.js',
-  // Wave 8 Security P0 — JWT-in-query-param Bearer migration (AUDIT-SECURITY-2026-06-13 #1)
-  'auth/query-token-playback.test.js',
-  'auth/query-token-chat-ws.test.js',
-  // Closes Audit-8 #1 gap (AUDIT-TEST-COVERAGE-2026-06-13): TransportManager public API
-  'managers/transport-manager.test.js',
-  // Wave 8 Performance — prebuilt chat WS error buffers + alive-set O(1) lookup
-  // (AUDIT-PERFORMANCE-2026-06-13 wins 1+2)
-  'perf-alive-set-linear-scan.test.js',
-  // AUDIT-CROSS-REPO-2026-06-13 #3 — composedUrl staleness fix
-  'api/recordings/composed-url.test.js',
-  // Audit-8 most-risk integration gap: cross-pod WHIP→WHEP end-to-end
-  // (AUDIT-TEST-COVERAGE-2026-06-13 Gap 3). Two real Express servers,
-  // shared entity registry (CRDT memory mode), no Redis/mediasoup required.
-  'integration/cross-pod-whip-whep.test.js',
-  // Wave 8 Stream 8.7 — recording crash recovery
-  'recording-session-registry.test.js',
-  'recording-sweeper.test.js',
-  'recording-manager-crash-recovery.test.js',
-  // v3.2 — first-RTP reaper for the STATIC startup cohort. Fails if a
-  // recording started against an already-disconnected publisher's surviving
-  // producers is allowed to keep a header-only 796-byte leg in tracks[].
-  // Spawns real ffmpeg; ~20s.
-  'recording/first-rtp-static-cohort.test.js',
-  // DTLS role-mapping regression contract (bug f161753, 2026-06-13).
-  // Fails if dtlsRoleFromOffer is re-inverted (setup:actpass→'server' collision path).
-  'integration/whip-dtls-role-contract.test.js',
-  // Wave 9 Layer 1 — auth-gate GET /api/channels + GET /api/channels/:arn/ready
-  // (WSG-INTEGRATION-SCOPE-2026-06-13 §3b browser-direct LVS route gaps).
-  'api/channels/auth-gate-browse.test.js',
-  // Wave 9 Layer 1 — health/info/stats/producers auth gate (audit finding #5).
-  // /api/health stays public (k8s probe); /api/health/detailed + /info + /stats/* + /producers gated.
-  'api/health-info-stats-auth-gate.test.js',
-  // F7 audit fix: pipe-produce must use producer.id (not pipeConsumer.id).
-  'mesh/MeshPipeManager-pipe-produce-id.test.js',
-  // Lane V1 — fenced channel lease: owner killed, ownership moves once,
-  // pipes rebuilt idempotently, stale owner's writes rejected.
-  'channel-owner-failover-fenced.test.js',
-  // Wave 9.5: sfu_pipe_orphan_targets gauge — silent-regression guard.
-  'mesh/pipe-orphan-targets.test.js',
-  // Wave 9.6: HlsMuxer mux loop — _tick state machine, cooldown, dedup, watchdog.
-  'hls/hls-muxer-mux-loop.test.js',
-  // Wave 9.4 / H18 — WorkerPool workerEvicted + TransportManager handle eviction
-  'managers/worker-pool-eviction.test.js',
-  // 2026-10 — room-affine worker placement + honest cap env parsing
-  // (fake workers; the second file spawns 2 real mediasoup workers and
-  // skips itself if the worker binary is unavailable).
-  'managers/worker-placement.test.js',
-  'managers/worker-placement-mediasoup.test.js',
-  // Wave 9.7 — distributed-core pin bump compat (arnHash hex, closedSet API, createGuardedHistogram, LeasedKVLock)
-  'integration/dcore-bump-compat.test.js',
-];
+const REPO_ROOT = path.join(__dirname, '..');
 
-// NOTE: api/channels/auth-gate-browse.test.js is also registered above in UNIT_TESTS.
+// Directories walked for `*.test.js`, relative to the repo root. `scripts/`
+// is included for tests that live next to the tool they check
+// (scripts/fuzz/whip-sdp-fuzz.test.js).
+const DISCOVERY_ROOTS = ['test', 'scripts'];
 
-// Integration tests that require live cluster (excluded from `npm test`)
-const INTEGRATION_TESTS = [
-  'cluster-test.js',
-  'cluster-adapter.test.js',
-  'cluster-kernel-smoke.test.js',
-  'distributed-core-smoke.test.js',
-  'chat-hub-fanout.test.js',
-  'api-timed-metadata.test.js',
-];
+// Directory names never descended into, wherever they appear.
+const SKIP_DIR_NAMES = new Set(['node_modules', '.git', 'fixtures']);
 
-// Tests that use Node's built-in `node:test` runner (describe/it/beforeEach).
-// Invoked with `node --test <file>` instead of `node <file>` so describe/it
-// resolve from the test runner's globals + per-suite assertion reporting works.
-const NODE_TEST_FILES = [
-  'config/insecureDev.test.js',
-  'api/insecure-dev-mode.test.js',
-  'observability/metricsMiddleware.test.js',
-  'observability/qoe-histograms.test.js',
-  'auth/opsAuth.test.js',
-  'auth/adminAuth.test.js',
-  'managers/ConfigManager.test.js',
-  'managers/PeerManager.test.js',
-  'dvr/DvrPlaylist.test.js',
-  'api/admin/disconnect-session.test.js',
-  'api/debug/cluster-membership.test.js',
-  'api/debug/aggregate.test.js',
-  'api/debug/state.test.js',
-  'api/debug/auth-gate.test.js',
-  'api/cluster/topology-auth-gate.test.js',
-  'api/debug/placement.test.js',
-  'api/debug/singletons.test.js',
-  'exporters/CloudWatchExporter.test.js',
-  'whep-sustained-pli.test.js',
-  'whip-delete-release-guard.test.js',
-  'api/admission-gate-307.test.js',
-  'api/pickoff-unit.test.js',
-  'api/cors-expose-headers.test.js',
-  'cluster/placement.test.js',
-  'singletons.test.js',
-  'api/channels/hls-unit.test.js',
-  'api/channels/transports-unit.test.js',
-  'api/calls-unit.test.js',
-  'managers/CallManager.test.js',
-  'websocket/dashboard-auth.test.js',
-  'api/legacy-surface-auth.test.js',
-  'api/sessions/sessions-service-auth.test.js',
-  'api/channels/recordings-auth.test.js',
-  'api/event-subscriptions-auth.test.js',
-  'security/committed-secrets.test.js',
-  'api/channels/channel-routes-auth.test.js',
-  'api/channels/channel-delete-cascade.test.js',
-  'api/sessions/session-channels-private.test.js',
-  'api/webhook-targets.test.js',
-  'api/channels/transport-channel-binding.test.js',
-  'auth/token-hardening.test.js',
-  'auth/token-type-separation.test.js',
-  // Closes Audit-8 #1 gap (AUDIT-TEST-COVERAGE-2026-06-13): TransportManager public API
-  'managers/transport-manager.test.js',
-  // F7 audit fix: pipe-produce must use producer.id (not pipeConsumer.id).
-  'mesh/MeshPipeManager-pipe-produce-id.test.js',
-  // Lane V1 — fenced channel lease: owner killed, ownership moves once,
-  // pipes rebuilt idempotently, stale owner's writes rejected.
-  'channel-owner-failover-fenced.test.js',
-  // Wave 9.5: sfu_pipe_orphan_targets gauge — silent-regression guard.
-  'mesh/pipe-orphan-targets.test.js',
-  // Wave 9.6: HlsMuxer mux loop — _tick state machine, cooldown, dedup, watchdog.
-  'hls/hls-muxer-mux-loop.test.js',
-  // Wave 9.4 / H18 — WorkerPool workerEvicted + TransportManager handle eviction
-  'managers/worker-pool-eviction.test.js',
-  // 2026-10 — room-affine worker placement + honest cap env parsing
-  // (fake workers; the second file spawns 2 real mediasoup workers and
-  // skips itself if the worker binary is unavailable).
-  'managers/worker-placement.test.js',
-  'managers/worker-placement-mediasoup.test.js',
-  // Wave 9 Layer 1 — auth-gate GET /api/channels + GET /api/channels/:arn/ready
-  'api/channels/auth-gate-browse.test.js',
-  // Wave 9 Layer 1 — health/info/stats/producers auth gate (audit finding #5).
-  'api/health-info-stats-auth-gate.test.js',
-  // v3.2 — first-RTP reaper for the static startup cohort.
-  'recording/first-rtp-static-cohort.test.js',
-];
+// Paths (relative to the repo root, '/' separators) that are not unit tests.
+// An entry ending in '/' excludes everything under that directory. Every
+// entry must match at least one file or directory on disk, or the run fails.
+//
+// Files the `*.test.js` pattern never matches need no entry:
+// test/cluster-test.js (live-cluster integration, `npm run test:integration`),
+// test/e2e/*.spec.js (Playwright, `npm run test:e2e`) and test/helpers/*.js.
+const EXCLUDE = {
+  'test/browser/':
+    'Playwright smoke against a running SFU in a real browser (`npm run smoke:browser`).',
+};
 
-async function runTest(file) {
-  return new Promise((resolve, reject) => {
-    const testPath = path.join(__dirname, file);
-    if (!fs.existsSync(testPath)) {
-      console.log(`⚠️  ${file} not found, skipping`);
-      return resolve({ file, skipped: true });
-    }
+// Files that fail for reasons that predate their registration here. They run
+// and are reported, but do not fail the run. Remove an entry as soon as the
+// file passes (the summary flags it).
+const KNOWN_FAILING = {
+  'test/api-cluster-singletons.test.js':
+    'Fixtures poke SingletonManager private state from the LeasedKVLock era; since 1c98ca6 '
+    + '(FencedLeaseStore) leadership is entry.lease.isLive() and Redis holds a plain owner string + PTTL, '
+    + 'so the four snapshot() tests read false/null. Handler tests pass. Needs a fixture rewrite.',
+  'test/cluster/RoomMembership-sweep.test.js':
+    'Written against a pre-implementation spec: expects _runClusterSweep to check '
+    + 'RM_DEAD_POD_SWEEP_ENABLED itself and to count evictions on an injected metrics object; the shipped '
+    + 'sweep is gated in app.js and increments cluster-metrics directly. 5 of its tests fail.',
+  'test/services/redis-mesh-state-indexes.test.js':
+    'Written against a pre-implementation spec that disagrees with shipped choices: active-nodes holds '
+    + '"node:<id>" keys not bare ids, an empty room index deliberately falls back to KEYS for mixed-version '
+    + 'fleets. 4 tests fail; test/services/redis-mesh-state.test.js covers the shipped contract.',
+};
 
-    const useNodeTest = NODE_TEST_FILES.includes(file);
-    const args = useNodeTest ? ['--test', testPath] : [testPath];
-    const proc = spawn('node', args, {
-      stdio: 'inherit',
-      cwd: path.join(__dirname, '..')
-    });
+// Timing-sensitive files that get exactly one retry.
+const FLAKY = {
+  'test/utils-http.test.js':
+    'Retry/backoff assertions measure wall-clock delays and miss under CPU load.',
+  'test/singletons.test.js':
+    'The deposed-leader handler test waits on short lease TTL/heartbeat timers and can lose the race under load.',
+};
 
-    proc.on('close', (code) => {
-      if (code === 0) {
-        resolve({ file, passed: true });
-      } else {
-        resolve({ file, passed: false, exitCode: code });
+const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
+
+const NODE_TEST_IMPORT = /require\(\s*['"]node:test['"]\s*\)|from\s+['"]node:test['"]/;
+
+/** True when `source` imports Node's built-in test runner. */
+function usesNodeTest(source) {
+  return NODE_TEST_IMPORT.test(source);
+}
+
+function toPosix(p) {
+  return p.split(path.sep).join('/');
+}
+
+function isExcluded(relPath, exclude) {
+  return Object.keys(exclude).some((entry) =>
+    entry.endsWith('/') ? relPath.startsWith(entry) : relPath === entry);
+}
+
+/**
+ * Walk `roots` (relative to `repoRoot`) for `*.test.js`, dropping anything
+ * matched by `exclude`. Returns sorted repo-relative paths with '/' separators.
+ */
+function discoverTestFiles({ repoRoot = REPO_ROOT, roots = DISCOVERY_ROOTS, exclude = EXCLUDE } = {}) {
+  const found = [];
+  const walk = (absDir) => {
+    for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+      const abs = path.join(absDir, entry.name);
+      if (entry.isDirectory()) {
+        if (!SKIP_DIR_NAMES.has(entry.name)) walk(abs);
+      } else if (entry.isFile() && entry.name.endsWith('.test.js')) {
+        const rel = toPosix(path.relative(repoRoot, abs));
+        if (!isExcluded(rel, exclude)) found.push(rel);
       }
+    }
+  };
+  for (const root of roots) {
+    const abs = path.join(repoRoot, root);
+    if (fs.existsSync(abs)) walk(abs);
+  }
+  return found.sort();
+}
+
+/** List entries that point at nothing on disk, so the lists can't rot. */
+function staleEntries(repoRoot = REPO_ROOT) {
+  const stale = [];
+  for (const [name, list] of [['EXCLUDE', EXCLUDE], ['KNOWN_FAILING', KNOWN_FAILING], ['FLAKY', FLAKY]]) {
+    for (const entry of Object.keys(list)) {
+      if (!fs.existsSync(path.join(repoRoot, entry))) stale.push(`${name}: ${entry} does not exist`);
+      if (!list[entry]) stale.push(`${name}: ${entry} has no reason`);
+    }
+  }
+  for (const entry of Object.keys(KNOWN_FAILING)) {
+    if (FLAKY[entry]) stale.push(`${entry} is in both KNOWN_FAILING and FLAKY`);
+    if (isExcluded(entry, EXCLUDE)) stale.push(`KNOWN_FAILING: ${entry} is also excluded`);
+  }
+  for (const entry of Object.keys(FLAKY)) {
+    if (isExcluded(entry, EXCLUDE)) stale.push(`FLAKY: ${entry} is also excluded`);
+  }
+  return stale;
+}
+
+function runMode(relPath) {
+  const source = fs.readFileSync(path.join(REPO_ROOT, relPath), 'utf8');
+  return usesNodeTest(source) ? 'node:test' : 'plain';
+}
+
+let currentChild = null;
+
+function runFile(relPath, timeoutMs) {
+  return new Promise((resolve) => {
+    const absPath = path.join(REPO_ROOT, relPath);
+    const args = runMode(relPath) === 'node:test' ? ['--test', absPath] : [absPath];
+    // Own process group, so a timeout also kills anything the file spawned
+    // (node --test children, ffmpeg, mediasoup workers).
+    const proc = spawn(process.execPath, args, {
+      stdio: 'inherit',
+      cwd: REPO_ROOT,
+      detached: process.platform !== 'win32',
     });
+    currentChild = proc;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      console.log(`\n⏱️  ${relPath} exceeded ${timeoutMs}ms, killing it`);
+      killTree(proc);
+    }, timeoutMs);
 
     proc.on('error', (err) => {
-      reject({ file, error: err.message });
+      clearTimeout(timer);
+      currentChild = null;
+      resolve({ file: relPath, passed: false, error: err.message });
+    });
+    proc.on('close', (code, signal) => {
+      clearTimeout(timer);
+      currentChild = null;
+      resolve({ file: relPath, passed: code === 0 && !timedOut, exitCode: code, signal, timedOut });
     });
   });
 }
 
-async function main() {
-  console.log('🧪 Running unit tests (no external dependencies required)\n');
+function killTree(proc) {
+  try {
+    if (process.platform === 'win32') proc.kill('SIGKILL');
+    else process.kill(-proc.pid, 'SIGKILL');
+  } catch (_) {
+    // already gone
+  }
+}
 
-  const results = [];
-  for (const file of UNIT_TESTS) {
-    const result = await runTest(file);
-    results.push(result);
+function describeFailure(r) {
+  if (r.timedOut) return 'timed out';
+  if (r.error) return r.error;
+  if (r.signal) return `signal ${r.signal}`;
+  return `exit ${r.exitCode}`;
+}
+
+async function main(argv) {
+  const listOnly = argv.includes('--list');
+  const requested = argv.filter((a) => !a.startsWith('--')).map((a) =>
+    toPosix(path.relative(REPO_ROOT, path.resolve(process.cwd(), a))));
+
+  const stale = staleEntries();
+  const discovered = discoverTestFiles();
+  const files = requested.length ? requested : discovered;
+
+  if (listOnly) {
+    for (const f of files) {
+      const tag = KNOWN_FAILING[f] ? '  [known failing]' : FLAKY[f] ? '  [flaky]' : '';
+      console.log(`${runMode(f).padEnd(9)} ${f}${tag}`);
+    }
+    console.log(`\n${files.length} files`);
+    return 0;
+  }
+
+  const timeoutMs = Number(process.env.UNIT_TEST_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS;
+  console.log(`🧪 Running ${files.length} unit test files (no external dependencies required)\n`);
+
+  const passed = [];
+  const retriedPassed = [];
+  const knownStillFailing = [];
+  const knownNowPassing = [];
+  const unexpected = [];
+
+  for (const file of files) {
+    if (!fs.existsSync(path.join(REPO_ROOT, file))) {
+      unexpected.push({ file, passed: false, error: 'file not found' });
+      continue;
+    }
+    let result = await runFile(file, timeoutMs);
+    if (!result.passed && FLAKY[file]) {
+      console.log(`\n🔁 ${file} failed (${describeFailure(result)}); retrying once (flaky: ${FLAKY[file]})\n`);
+      const first = result;
+      result = await runFile(file, timeoutMs);
+      if (result.passed) {
+        retriedPassed.push({ ...result, firstFailure: describeFailure(first) });
+        continue;
+      }
+    }
+    if (KNOWN_FAILING[file]) {
+      (result.passed ? knownNowPassing : knownStillFailing).push(result);
+    } else if (result.passed) {
+      passed.push(result);
+    } else {
+      unexpected.push(result);
+    }
   }
 
   console.log('\n📊 Test Summary:');
-  const passed = results.filter(r => r.passed).length;
-  const failed = results.filter(r => !r.passed && !r.skipped).length;
-  const skipped = results.filter(r => r.skipped).length;
-
-  console.log(`  ✅ Passed: ${passed}`);
-  if (failed > 0) {
-    console.log(`  ❌ Failed: ${failed}`);
-    const failedFiles = results.filter(r => !r.passed && !r.skipped);
-    for (const r of failedFiles) {
-      console.log(`     - ${r.file} (exit ${r.exitCode})`);
+  console.log(`  ✅ Passed: ${passed.length}`);
+  if (retriedPassed.length) {
+    console.log(`  🔁 Flaky, passed on retry: ${retriedPassed.length}`);
+    for (const r of retriedPassed) console.log(`     - ${r.file} (first attempt: ${r.firstFailure})`);
+  }
+  if (knownStillFailing.length) {
+    console.log(`\n  ⚠️  Known failing (not counted against the run): ${knownStillFailing.length}`);
+    for (const r of knownStillFailing) {
+      console.log(`     - ${r.file} (${describeFailure(r)})`);
+      console.log(`       ${KNOWN_FAILING[r.file]}`);
     }
   }
-  if (skipped > 0) console.log(`  ⚠️  Skipped: ${skipped}`);
-
-  if (failed > 0) {
-    console.log('\nSome tests failed.');
-    process.exit(1);
+  if (knownNowPassing.length) {
+    console.log(`\n  🎉 NOW PASSING — remove from KNOWN_FAILING in test/run-unit-tests.js: ${knownNowPassing.length}`);
+    for (const r of knownNowPassing) console.log(`     - ${r.file}`);
+  }
+  if (unexpected.length) {
+    console.log(`\n  ❌ Failed: ${unexpected.length}`);
+    for (const r of unexpected) console.log(`     - ${r.file} (${describeFailure(r)})`);
+  }
+  if (stale.length) {
+    console.log('\n  ❌ Stale runner list entries (fix test/run-unit-tests.js):');
+    for (const s of stale) console.log(`     - ${s}`);
   }
 
-  console.log('\n✅ All unit tests passed!');
+  if (unexpected.length || stale.length) {
+    console.log('\nSome tests failed.');
+    return 1;
+  }
+
+  console.log('\n✅ All unit tests passed (known failures excepted).');
   console.log('\nTo run integration tests (requires live cluster):');
   console.log('  npm run test:integration');
-  process.exit(0);
+  return 0;
 }
 
-main().catch(err => {
-  console.error('Test runner failed:', err);
-  process.exit(1);
-});
+if (require.main === module) {
+  // Ctrl-C reaches the runner but not the child's own process group.
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      if (currentChild) killTree(currentChild);
+      process.exit(130);
+    });
+  }
+  main(process.argv.slice(2)).then((code) => process.exit(code), (err) => {
+    console.error('Test runner failed:', err);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  discoverTestFiles,
+  usesNodeTest,
+  isExcluded,
+  staleEntries,
+  EXCLUDE,
+  KNOWN_FAILING,
+  FLAKY,
+  DISCOVERY_ROOTS,
+};

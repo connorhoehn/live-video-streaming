@@ -7,6 +7,7 @@
 
 'use strict';
 
+const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('assert');
 const http = require('http');
 const https = require('https');
@@ -17,7 +18,7 @@ describe('http-utils', () => {
     let server;
     let serverUrl;
 
-    beforeEach((done) => {
+    beforeEach(() => new Promise((resolve) => {
       server = http.createServer((req, res) => {
         // Echo server that reflects request details
         let body = '';
@@ -54,17 +55,17 @@ describe('http-utils', () => {
       server.listen(0, () => {
         const port = server.address().port;
         serverUrl = `http://localhost:${port}`;
-        done();
+        resolve();
       });
-    });
+    }));
 
-    afterEach((done) => {
+    afterEach(() => new Promise((resolve) => {
       if (server) {
-        server.close(done);
+        server.close(() => resolve());
       } else {
-        done();
+        resolve();
       }
-    });
+    }));
 
     it('should make GET request and return JSON response', async () => {
       const res = await makeHttpRequest(`${serverUrl}/json`);
@@ -169,8 +170,8 @@ describe('http-utils', () => {
       );
     });
 
-    it('should reject on invalid hostname', async function() {
-      this.timeout(5000); // DNS lookups can be slow
+    // DNS lookups can be slow.
+    it('should reject on invalid hostname', { timeout: 5000 }, async () => {
       await assert.rejects(
         async () => {
           await makeHttpRequest('http://invalid-hostname-definitely-does-not-exist-12345.test');

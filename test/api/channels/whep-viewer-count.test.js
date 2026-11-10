@@ -365,6 +365,9 @@ async function main() {
     process.exit(1);
   }
   console.log(`\n${passed} passed`);
+  // whep.js's 30s sustained-PLI loops and the tracker's TTL refresh timer
+  // keep the event loop alive for another ~60s after the last assertion.
+  process.exit(0);
 }
 
 main().catch((err) => { console.error(err); process.exit(1); });
