@@ -7,6 +7,7 @@ import { WhipPublisher } from './whip.js';
 import { WhepSubscriber } from './whep.js';
 import { StageDiscovery, stageTerminationError } from './discovery.js';
 import { ConnectionQualityMonitor } from './quality-monitor.js';
+import { LvsParticipantsClient } from './participants-api.js';
 
 /**
  * LvsClient — first-class LVS-native client.
@@ -21,6 +22,17 @@ import { ConnectionQualityMonitor } from './quality-monitor.js';
  *   client.destroy();
  *
  * Events: see README + index.d.ts for the typed surface.
+ *
+ * Publish control: LVS can revoke a participant's publishing without a kick
+ * (stage frame `participant.publish-revoked`). For the local participant the
+ * client then releases its camera and screen publishers (LVS has already
+ * closed their transports, so no DELETE is sent), keeps viewing, and does
+ * not republish; `publishRevoked` fires once that is done. A WHIP that LVS
+ * refuses with `403 { reason: 'publish_revoked' }` rejects with code
+ * `LVS_PUBLISH_REVOKED` and is not retried. After `publishGranted` the next
+ * WHIP asks `getAuthToken({ forceRefresh: true, reason: 'publish-granted' })`
+ * for a fresh token (a /api/sessions subscriber is promoted by a token
+ * refresh), and the app publishes again when it chooses to.
  */
 export class LvsClient extends TypedEmitter {
   /**
@@ -44,6 +56,11 @@ export class LvsClient extends TypedEmitter {
    * @param {typeof RTCPeerConnection} [opts.RTCPeerConnectionImpl]
    * @param {typeof WebSocket} [opts.WebSocketImpl]
    * @param {typeof fetch} [opts.fetchImpl]
+   *
+   * `getAuthToken` is called with no argument, except for the first WHIP
+   * after the local participant was granted publishing, which passes
+   * `{ forceRefresh: true, reason: 'publish-granted' }`: return a token
+   * minted after the grant (one that carries the publisher role).
    */
   constructor(opts) {
     super();
@@ -193,6 +210,19 @@ export class LvsClient extends TypedEmitter {
     // until the server has announced one.
     this._viewerCount = null;
     this._viewerCountApproximate = false;
+    // Publish permission of the local participant. A subscriber token cannot
+    // publish until a grant; a revocation (stage frame or a WHIP refused
+    // with publish_revoked) holds until a grant.
+    this._canPublish = this._claims.role !== 'subscriber';
+    this._publishRevoked = false;
+    // Set by a local grant: the next WHIP asks getAuthToken for a fresh token.
+    this._forceTokenOnNextWhip = false;
+    // 'revoked' | 'granted' from the last publish-control frame about us.
+    this._lastLocalControl = null;
+    // Last revoke (true) / grant (false) seen per remote participantId of a
+    // publish-control frame, so a replayed frame is not announced twice.
+    this._remotePublishState = new Map();
+    this._participantsApi = null;
   }
 
   get participantId() { return this._participantId; }
@@ -215,6 +245,13 @@ export class LvsClient extends TypedEmitter {
   get viewerCount() { return this._viewerCount; }
   /** True when the last announced viewer count was rounded or estimated. */
   get viewerCountApproximate() { return this._viewerCountApproximate; }
+  /**
+   * Whether the local participant may publish: false for a subscriber token
+   * until a grant, and false while publishing is revoked.
+   */
+  get canPublish() { return this._canPublish && !this._publishRevoked; }
+  /** True while LVS has revoked the local participant's publishing. */
+  get publishRevoked() { return this._publishRevoked; }
 
   /**
    * Iterable view of remote participants in the channel (excludes local).
@@ -329,7 +366,7 @@ export class LvsClient extends TypedEmitter {
       httpOrigin: this._httpOrigin,
       channelArn: this._channelArn,
       token: this._token,
-      getAuthToken: this._getAuthToken,
+      getAuthToken: this._whipAuthToken(),
       participantId: this._tokenParticipantId || this._publishIdentity || this._participantId,
       // Wave 6+ memberId — when present in the JWT, lets the SFU pin the
       // producer to the cross-tab seat identity. Null on legacy tokens;
@@ -348,7 +385,7 @@ export class LvsClient extends TypedEmitter {
       // ICE / POST); nobody else holds the publisher, so close it here or
       // the pc leaks on every failed publish.
       await publisher.stop().catch(() => {});
-      this._emitError(err);
+      this._publishFailed(err);
       throw err;
     }
     this._cameraPublisher = publisher;
@@ -459,7 +496,7 @@ export class LvsClient extends TypedEmitter {
       httpOrigin: this._httpOrigin,
       channelArn: this._channelArn,
       token: this._token,
-      getAuthToken: this._getAuthToken,
+      getAuthToken: this._whipAuthToken(),
       participantId: screenPid,
       // Intentionally omit `memberId` for the screen WHIP. The SFU
       // treats memberId as an alias for participantId
@@ -482,7 +519,7 @@ export class LvsClient extends TypedEmitter {
       await publisher.start();
     } catch (err) {
       await publisher.stop().catch(() => {}); // see _publishCameraNow
-      this._emitError(err);
+      this._publishFailed(err);
       throw err;
     }
     this._screenPublisher = publisher;
@@ -545,11 +582,11 @@ export class LvsClient extends TypedEmitter {
     );
   }
 
-  async _unpublishCameraNow() {
+  async _unpublishCameraNow(opts = {}) {
     if (!this._cameraPublisher) return;
     this._stopPublishQualityMonitor();
     const tracksFromCamera = this._cameraTracks();
-    await this._cameraPublisher.stop();
+    await this._cameraPublisher.stop({ notifyServer: opts.notifyServer !== false });
     this._cameraPublisher = null;
     if (this._publisherPcDown) {
       this._publisherPcDown = false;
@@ -567,12 +604,12 @@ export class LvsClient extends TypedEmitter {
     return this._serialize('_screenOp', () => this._unpublishScreenShareNow());
   }
 
-  async _unpublishScreenShareNow() {
+  async _unpublishScreenShareNow(opts = {}) {
     if (!this._screenPublisher) return;
     const screenTracks = this._publishedTracks.filter(
       (t) => t.kind === 'screen' || (t.sourceParticipantId === this._participantId && t !== this._publishedTracks[0]),
     );
-    await this._screenPublisher.stop();
+    await this._screenPublisher.stop({ notifyServer: opts.notifyServer !== false });
     this._screenPublisher = null;
     for (const t of screenTracks) {
       this._localParticipant._removeTrack(t);
@@ -670,6 +707,8 @@ export class LvsClient extends TypedEmitter {
     d.on('active-speaker.changed', (msg) => this._handleActiveSpeaker(msg));
     d.on('viewer-count.changed', (msg) => this._handleViewerCount(msg));
     d.on('timed.metadata', (msg) => this._handleTimedMetadata(msg));
+    d.on('participant.publish-revoked', (msg) => { this._handlePublishControl(msg, true).catch((err) => this._emitError(err)); });
+    d.on('participant.publish-granted', (msg) => { this._handlePublishControl(msg, false).catch((err) => this._emitError(err)); });
     // Forward generic `message` events for any frame type the discovery
     // WS didn't promote to a named verb. Wave 6 of the lvs-react
     // migration relies on this for `member.owner.changed` propagation
@@ -773,6 +812,7 @@ export class LvsClient extends TypedEmitter {
         participantId: rawId,
         kind: msg.kind || null,
         state: msg.state || null,
+        attributes: tokenAttributes(msg.attributes),
       });
     }
 
@@ -818,14 +858,22 @@ export class LvsClient extends TypedEmitter {
 
     let participant = this._participants.get(baseId);
     const isNew = !participant;
+    const attrs = tokenAttributes(msg.attributes);
     if (!participant) {
       participant = new LvsParticipant({
         id: baseId,
         isLocal: false,
-        attributes: msg.attributes || {},
+        attributes: attrs ? { ...attrs } : {},
         channelArn: this._channelArn,
       });
       this._participants.set(baseId, participant);
+    } else if (attrs && Object.keys(attrs).some((k) => participant.attributes[k] !== attrs[k])) {
+      // The publisher's token attributes (CreateParticipantToken
+      // `attributes`), carried on producer.added and the subscribed
+      // snapshot. A later producer can bring them to a participant first
+      // seen without (an older server, or a re-minted token).
+      participant.attributes = { ...participant.attributes, ...attrs };
+      this.emit('participantUpdated', { participant });
     }
 
     // F4 (2026-08-21): the SFU threads the JWT displayName claim onto
@@ -1358,6 +1406,177 @@ export class LvsClient extends TypedEmitter {
     }
   }
 
+  // -------------------- publish control --------------------
+
+  /**
+   * The getAuthToken a new WhipPublisher uses. After a local grant its first
+   * call asks for a fresh token (`{ forceRefresh: true, reason:
+   * 'publish-granted' }`); a failed refresh leaves the request pending for
+   * the next WHIP.
+   */
+  _whipAuthToken() {
+    if (!this._getAuthToken) return null;
+    let first = true;
+    return async () => {
+      if (first && this._forceTokenOnNextWhip) {
+        first = false;
+        this._forceTokenOnNextWhip = false;
+        try {
+          return await this._getAuthToken({ forceRefresh: true, reason: 'publish-granted' });
+        } catch (err) {
+          this._forceTokenOnNextWhip = true;
+          throw err;
+        }
+      }
+      first = false;
+      return this._getAuthToken();
+    };
+  }
+
+  /** A publish failed: a publish_revoked refusal is state, not an `error`. */
+  _publishFailed(err) {
+    if (err && err.code === 'LVS_PUBLISH_REVOKED') {
+      // Called from inside a publish lane: record the revocation without
+      // releasing (that would wait on this very lane). LVS closed whatever
+      // else was published when it revoked, and its frame releases it.
+      this._markLocalRevoked({
+        participantId: this._tokenParticipantId || this._publishIdentity || this._participantId,
+        userId: this._userId,
+        reason: null,
+        source: 'whip',
+      });
+      return;
+    }
+    this._emitError(err);
+  }
+
+  /** Is a publish-control frame about the local participant? */
+  _isPublishControlForSelf(msg) {
+    if (this._isSelfIdentity(msg.participantId)) return true;
+    return Boolean(this._userId && typeof msg.userId === 'string' && msg.userId === this._userId);
+  }
+
+  /** The roster entry a publish-control frame names, if any. */
+  _remoteForPublishControl(msg) {
+    const base = normalizeParticipantId(msg.participantId);
+    const byId = this._participants.get(base);
+    if (byId && !byId.isLocal) return byId;
+    if (typeof msg.userId !== 'string' || !msg.userId) return null;
+    for (const p of this._participants.values()) {
+      if (!p.isLocal && p.attributes && p.attributes.userId === msg.userId) return p;
+    }
+    return null;
+  }
+
+  /**
+   * `participant.publish-revoked` / `participant.publish-granted`:
+   * `{ participantId, userId?, reason? }`, where participantId is the
+   * participant resource's id (the token's participantId claim). A revocation
+   * covers every identity of the participant, its user id included, so a
+   * frame naming our user id is about us too.
+   */
+  async _handlePublishControl(msg, revoked) {
+    if (!msg || typeof msg.participantId !== 'string' || !msg.participantId) return;
+    const info = {
+      participantId: msg.participantId,
+      userId: typeof msg.userId === 'string' && msg.userId ? msg.userId : null,
+      reason: typeof msg.reason === 'string' && msg.reason ? msg.reason : null,
+      source: 'stage',
+    };
+    if (this._isPublishControlForSelf(msg)) {
+      if (revoked) {
+        const changed = !this._publishRevoked;
+        this._setLocalRevokedState(true);
+        this._lastLocalControl = 'revoked';
+        await this._releaseLocalPublish();
+        if (changed) this.emit('publishRevoked', { ...info, participant: this._localParticipant, isLocal: true });
+        return;
+      }
+      // LVS announces a grant only when the permission changed, so it is
+      // news even when this client never saw the revocation (it was revoked
+      // before connecting); a replay of the last frame is not.
+      const changed = this._publishRevoked || !this._canPublish || this._lastLocalControl !== 'granted';
+      this._setLocalRevokedState(false);
+      this._lastLocalControl = 'granted';
+      // Whatever the token says, the grant may have changed what LVS will
+      // mint for it (a /api/sessions subscriber is promoted by refresh).
+      this._forceTokenOnNextWhip = true;
+      if (changed) this.emit('publishGranted', { ...info, participant: this._localParticipant, isLocal: true });
+      return;
+    }
+    const participant = this._remoteForPublishControl(msg);
+    if (this._remotePublishState.get(msg.participantId) === revoked
+        && (!participant || participant.publishRevoked === revoked)) return;
+    this._remotePublishState.set(msg.participantId, revoked);
+    if (participant && participant.publishRevoked !== revoked) {
+      participant.publishRevoked = revoked;
+      this.emit('participantUpdated', { participant });
+    }
+    this.emit(revoked ? 'publishRevoked' : 'publishGranted', { ...info, participant, isLocal: false });
+  }
+
+  _setLocalRevokedState(revoked) {
+    this._publishRevoked = revoked;
+    this._localParticipant.publishRevoked = revoked;
+    if (revoked) this._forceTokenOnNextWhip = false;
+    else this._canPublish = true;
+  }
+
+  /** A WHIP was refused with publish_revoked. */
+  _markLocalRevoked(info) {
+    if (this._publishRevoked) return;
+    this._setLocalRevokedState(true);
+    this.emit('publishRevoked', { ...info, participant: this._localParticipant, isLocal: true });
+  }
+
+  /**
+   * Stop and release the local camera and screen publishers after LVS
+   * revoked publishing. Their transports are already closed server-side,
+   * so no DELETE; runs in each publish lane so a publish still in flight
+   * settles first. Media tracks stay the app's, as with unpublishCamera().
+   */
+  async _releaseLocalPublish() {
+    await Promise.allSettled([
+      this._serialize('_cameraOp', () => this._unpublishCameraNow({ notifyServer: false })),
+      this._serialize('_screenOp', () => this._unpublishScreenShareNow({ notifyServer: false })),
+    ]);
+  }
+
+  // -------------------- participant resource --------------------
+
+  _participantsClient() {
+    if (!this._participantsApi) {
+      this._participantsApi = new LvsParticipantsClient({
+        endpoint: this._httpOrigin,
+        channelArn: this._channelArn,
+        token: this._token,
+        ...(this._getAuthToken ? { getAuthToken: () => this._getAuthToken() } : {}),
+        fetchImpl: this._fetch,
+      });
+    }
+    return this._participantsApi;
+  }
+
+  /**
+   * ListParticipants with this client's credential. A participant token
+   * reads the reduced view; the stream key, admin or service token the
+   * owner-level one. See LvsParticipantsClient.
+   */
+  listParticipants(opts) { return this._participantsClient().listParticipants(opts); }
+
+  /** GetParticipant with this client's credential. */
+  getParticipant(participantId) { return this._participantsClient().getParticipant(participantId); }
+
+  /**
+   * Revoke a participant's publishing. Needs an owner-level credential (the
+   * stream key, admin or service token) as this client's token; LVS answers
+   * a participant token with 403 (`LvsRequestError`, code LVS_FORBIDDEN).
+   */
+  revokePublish(participantId, opts) { return this._participantsClient().revokePublish(participantId, opts); }
+
+  /** Grant a participant's publishing back. Owner-level credential, as revokePublish. */
+  grantPublish(participantId, opts) { return this._participantsClient().grantPublish(participantId, opts); }
+
   /** Local participant for any of our own identities, else the roster entry. */
   _resolveParticipant(rawId) {
     if (!rawId) return null;
@@ -1540,6 +1759,16 @@ export class LvsClient extends TypedEmitter {
       console.error('[lvs-client]', err);
     }
   }
+}
+
+/** A frame's token attributes: a plain object of strings, else null. */
+function tokenAttributes(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'string') out[k] = v;
+  }
+  return Object.keys(out).length ? out : null;
 }
 
 function extractParticipantId(msg) {

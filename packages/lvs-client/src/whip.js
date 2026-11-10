@@ -1,4 +1,5 @@
 import { waitForIceGather, resolveResourceUrl } from './sdp.js';
+import { SDK_VERSION, SDK_VERSION_HEADER } from './version.js';
 
 /**
  * The camera's simulcast ladder, lowest layer first (mediasoup's spatial
@@ -63,9 +64,13 @@ export class WhipPublisher {
    * @param {RTCConfiguration} [opts.rtcConfig]
    * @param {typeof RTCPeerConnection} [opts.RTCPeerConnectionImpl]
    * @param {typeof fetch} [opts.fetchImpl]
+   * @param {string} [opts.sdkVersion]  Sent as `X-LVS-SDK-Version` on the
+   *        POST (default `lvs-client/<VERSION>`); LVS shows it on the
+   *        participant resource.
    */
   constructor(opts) {
     this._httpOrigin = opts.httpOrigin;
+    this._sdkVersion = typeof opts.sdkVersion === 'string' && opts.sdkVersion ? opts.sdkVersion : SDK_VERSION;
     this._channelArn = opts.channelArn;
     this._token = opts.token;
     this._getAuthToken = typeof opts.getAuthToken === 'function' ? opts.getAuthToken : null;
@@ -150,6 +155,7 @@ export class WhipPublisher {
         headers: {
           'Content-Type': 'application/sdp',
           'Authorization': `Bearer ${token}`,
+          [SDK_VERSION_HEADER]: this._sdkVersion,
         },
         body: sdp,
       });
@@ -159,7 +165,7 @@ export class WhipPublisher {
     }
     if (!res.ok) {
       this.state = 'failed';
-      throw new Error(`WHIP: server returned ${res.status} ${res.statusText}`);
+      throw await whipRefusal(res);
     }
 
     const answerSdp = await res.text();
@@ -190,11 +196,15 @@ export class WhipPublisher {
   /**
    * Close the WHIP session. Best-effort DELETE to release the SFU resource,
    * then closes the underlying peer connection. Idempotent.
+   *
+   * @param {{ notifyServer?: boolean }} [opts]  `notifyServer: false` skips
+   *        the DELETE — for a session LVS has already closed (publishing
+   *        revoked), where it would only answer 404.
    */
-  async stop() {
+  async stop(opts = {}) {
     if (this.state === 'closed') return;
     this.state = 'closed';
-    if (this.resourceUrl) {
+    if (this.resourceUrl && opts.notifyServer !== false) {
       try {
         const token = await this._resolveToken();
         await this._fetch(this.resourceUrl, {
@@ -240,4 +250,32 @@ export class WhipPublisher {
     }
     return next;
   }
+}
+
+/**
+ * The Error a refused WHIP POST rejects with: `status`, and the server's
+ * `reason` / `error` when the body is JSON. `403 { reason: 'publish_revoked' }`
+ * (src/api/channels/index.js) is final for this participant until a grant:
+ * `code: 'LVS_PUBLISH_REVOKED'`, `final: true` — retrying cannot succeed.
+ */
+async function whipRefusal(res) {
+  let body = null;
+  try {
+    const raw = typeof res.text === 'function' ? await res.text() : '';
+    body = raw ? JSON.parse(raw) : null;
+  } catch (_e) { body = null; }
+  const reason = body && typeof body.reason === 'string' ? body.reason : null;
+  const serverError = body && typeof body.error === 'string' ? body.error : null;
+  const revoked = res.status === 403 && reason === 'publish_revoked';
+  const err = new Error(revoked
+    ? `WHIP: publishing revoked for this participant${serverError ? ` (${serverError})` : ''}`
+    : `WHIP: server returned ${res.status} ${res.statusText || ''}`.trimEnd());
+  err.status = res.status;
+  err.reason = reason;
+  err.serverError = serverError;
+  if (revoked) {
+    err.code = 'LVS_PUBLISH_REVOKED';
+    err.final = true;
+  }
+  return err;
 }

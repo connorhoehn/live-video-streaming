@@ -5,6 +5,43 @@
 Not yet versioned; additive except where noted. A minor bump (0.6.0) fits
 the publish-identity change.
 
+- Participants and publish control (additive). `LvsParticipantsClient({
+  endpoint, channelArn, token | getAuthToken })`: `listParticipants({
+  filterByState, filterByUserId, filterByPublished, maxResults, nextToken })`
+  (always a page, `{ participants, nextToken, storeTruncated }`),
+  `getParticipant(id)`, `revokePublish(id, { reason })`, `grantPublish(id,
+  { reason })` and `createParticipantToken({ role, participantId,
+  displayName, attributes, ttlSeconds })`; `LvsClient` has the first four
+  with its own credential. Refusals reject with `LvsRequestError` (typed
+  `code` from the status, `status`, `serverError`); arguments the server
+  would refuse reject locally with `LVS_INVALID_ARGUMENT`. Also exported:
+  `PARTICIPANTS_MAX_PAGE_SIZE`, `PUBLISH_REASON_MAX_LENGTH`.
+- Token attributes: `validateParticipantAttributes()` /
+  `PARTICIPANT_ATTRIBUTE_LIMITS` apply the server's bounds (1024 UTF-8
+  bytes, 128-byte keys, 64 entries, string values) and throw
+  `LvsAttributesError` (`code: 'LVS_INVALID_ATTRIBUTES'`, `reason`). Remote participants carry the publisher's token attributes from
+  `producer.added` and the `subscribed` snapshot (which `StageDiscovery` used
+  to drop); attributes arriving on a later producer merge in and emit
+  `participantUpdated`.
+- Publish control on `LvsClient`: events `publishRevoked` / `publishGranted`
+  (`{ participantId, userId, reason, participant, isLocal, source }`) from
+  the stage frames `participant.publish-revoked` / `-granted` (also named
+  `StageDiscovery` events now), `canPublish` / `publishRevoked` getters and
+  `LvsParticipant.publishRevoked`. A local revoke releases the camera and
+  screen publishers without a WHIP DELETE and keeps the session up; nothing
+  republishes. A WHIP refused with `403 publish_revoked` rejects with
+  `code: 'LVS_PUBLISH_REVOKED'`, `final: true`, is not retried and is not
+  emitted as `error` (behaviour change: it used to be an `error`). After a
+  local grant the first WHIP calls `getAuthToken({ forceRefresh: true,
+  reason: 'publish-granted' })` (`getAuthToken` may now receive an argument);
+  a provider must return a token minted after the grant.
+- WHIP refusals carry `status`, the server's `reason` and `serverError`.
+  `WhipPublisher.stop({ notifyServer: false })` skips the DELETE.
+- SDK version: WHIP sends `X-LVS-SDK-Version: lvs-client/<VERSION>` and the
+  stage socket URL carries `?sdkVersion=` (the participant's `sdkVersion` on
+  LVS). New exports `SDK_VERSION`, `SDK_VERSION_HEADER`; `VERSION` now lives
+  in `src/version.js`. The WHIP header adds a CORS preflight header, which
+  LVS's `cors()` allows (it reflects requested headers).
 - Chat client: `LvsChatClient` for LVS chat (`WS /api/channels/:arn/chat/socket`,
   IVS Chat frames). Chat token from `token` or `getAuthToken()` (called
   before every connect and reconnect), sent by default as a WebSocket

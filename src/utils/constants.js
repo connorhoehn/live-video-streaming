@@ -22,6 +22,10 @@ exports.CORS_EXPOSED_HEADERS = [
   exports.SFU_OWNER_HEADER,
   exports.LVS_OWNER_NODE_HEADER,
   exports.LVS_LEASE_EXPIRES_HEADER,
+  // Pagination and truncation markers on list responses.
+  'X-LVS-Next-Token',
+  'X-LVS-Truncated',
+  'X-LVS-Participants-Truncated',
 ];
 
 // End-to-end request headers a pod forwards when it relays a request to a

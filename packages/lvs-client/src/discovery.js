@@ -1,5 +1,6 @@
 import { httpToWs } from './sdp.js';
 import { TypedEmitter } from './emitter.js';
+import { SDK_VERSION } from './version.js';
 
 /**
  * StageDiscovery — WebSocket bridge to the cluster's per-channel stream-events
@@ -13,7 +14,11 @@ import { TypedEmitter } from './emitter.js';
  *   active-speaker.changed
  *   viewer-count.changed
  *   timed.metadata
+ *   participant.publish-revoked / participant.publish-granted
  *   error
+ *
+ * The socket URL carries `?sdkVersion=` (the SDK's version; browsers cannot
+ * set headers on a WebSocket) for the participant resource's `sdkVersion`.
  *
  * Reconnects automatically on transport close until `stop()` is called.
  *
@@ -111,6 +116,8 @@ export class StageDiscovery extends TypedEmitter {
    * @param {number} [opts.reconnectMs]
    * @param {() => number} [opts.random]  Jitter source for the going-away
    *        move (default Math.random); injectable for tests.
+   * @param {string} [opts.sdkVersion]  Sent as `?sdkVersion=` (default
+   *        `lvs-client/<VERSION>`).
    */
   constructor(opts) {
     super();
@@ -119,6 +126,7 @@ export class StageDiscovery extends TypedEmitter {
     this._token = opts.token;
     this._getAuthToken = typeof opts.getAuthToken === 'function' ? opts.getAuthToken : null;
     this._participantId = opts.participantId;
+    this._sdkVersion = typeof opts.sdkVersion === 'string' && opts.sdkVersion ? opts.sdkVersion : SDK_VERSION;
     const WS = opts.WebSocketImpl
       || (typeof WebSocket !== 'undefined' ? WebSocket : null);
     if (!WS) {
@@ -161,7 +169,8 @@ export class StageDiscovery extends TypedEmitter {
     }
     return new Promise((resolve, reject) => {
       let settled = false;
-      const wsUrl = `${httpToWs(this._httpOrigin)}/api/channels/${encodeURIComponent(this._channelArn)}/ws`;
+      const wsUrl = `${httpToWs(this._httpOrigin)}/api/channels/${encodeURIComponent(this._channelArn)}/ws`
+        + `?sdkVersion=${encodeURIComponent(this._sdkVersion)}`;
       let ws;
       try {
         ws = new this._WS(wsUrl);
@@ -390,6 +399,7 @@ export class StageDiscovery extends TypedEmitter {
               isPiped: false,
               ...(p.displayName ? { displayName: p.displayName } : {}),
               ...(p.userId ? { userId: p.userId } : {}),
+              ...(p.attributes ? { attributes: p.attributes } : {}),
               ...(p.state ? { state: p.state } : {}),
               ...(p.dtlsState ? { dtlsState: p.dtlsState } : {}),
             });
@@ -432,6 +442,13 @@ export class StageDiscovery extends TypedEmitter {
         break;
       case 'timed.metadata':
         this.emit('timed.metadata', msg);
+        break;
+      case 'participant.publish-revoked':
+      case 'participant.publish-granted':
+        // Publish control (POST /:arn/participants/:id/revoke-publish |
+        // grant-publish): `{ participantId, userId?, reason? }`. LVS sends
+        // these to the affected participant's own socket too.
+        this.emit(msg.type, msg);
         break;
       default:
         this.emit('message', msg);

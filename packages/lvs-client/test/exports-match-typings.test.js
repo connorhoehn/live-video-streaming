@@ -61,7 +61,7 @@ test('every value declared in index.d.ts exists at runtime with a matching kind'
 });
 
 test('the declaration parser sees the surface (guards against a regex that matches nothing)', () => {
-  for (const name of ['LvsClient', 'ConnectionQualityMonitor', 'computeQualityTier', 'extractQualityStats', 'VERSION', 'LvsClientEvents']) {
+  for (const name of ['LvsClient', 'ConnectionQualityMonitor', 'computeQualityTier', 'extractQualityStats', 'VERSION', 'LvsClientEvents', 'LvsParticipantsClient', 'LvsRequestError', 'validateParticipantAttributes', 'SDK_VERSION', 'LvsPublishControlEvent']) {
     assert.ok(declared.has(name), `${name} not found in index.d.ts`);
   }
 });

@@ -5,6 +5,33 @@
 Needs a minor bump (0.8.0): `useLiveCaptions` is removed and the two
 recording hooks change shape.
 
+- Publish control in `useLVSHangout` (additive): returns `canPublish`,
+  `publishRevoked`, `publishRevokedReason` and `startPublishing({ media? })`;
+  members gain `attributes` (the participant token's attributes) and
+  `publishRevoked`. On a local revoke the hook stops the camera and
+  microphone it acquired and stays joined as a viewer; `enableCamera`,
+  `disableCamera`, `setCameraEnabled`, `startScreenShare` and
+  `replaceLocalVideoTrack` do nothing while revoked; a join refused with
+  `publish_revoked` joins as a viewer instead of failing. A grant does not
+  publish; `startPublishing()` does, after the refresh the grant needs.
+- `makeLazyRefreshGetAuthToken` honours `{ forceRefresh: true }` (lvs-client
+  passes it on the first WHIP after a grant): refreshes whatever the token's
+  remaining life or earlier failure, after any refresh in flight, and
+  rejects on failure so the publish fails and is retried next time.
+  Providers passed as `getAuthToken` receive the same argument and must
+  return a token minted after the grant.
+- **`useLVSParticipants`** (new, additive): ListParticipants pages
+  (`participants`, `nextToken`, `loadMore`, `refetch`, `storeTruncated`),
+  `getParticipant`, and `revokePublish` / `grantPublish` for an owner-level
+  credential (`authToken` or `getAuthToken`). Exported with
+  `reduceParticipantsState`, `createParticipantsClient`,
+  `EMPTY_PARTICIPANTS_STATE`, `reducePublishState`, `isPublishRevokedError`,
+  `EMPTY_PUBLISH_STATE`.
+- All of the above needs the lvs-client release that adds
+  `LvsParticipantsClient` and the publish-control events; against an older
+  one the package still loads and the new fields stay at their defaults.
+  The typings import the new lvs-client types.
+
 - Viewer count (additive): `useLVSHangout` and `useLVSChat` return
   `viewerCount` (number, or null before the server announces one) and
   `viewerCountApproximate` (true for rounded large counts and HLS

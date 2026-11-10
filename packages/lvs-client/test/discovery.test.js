@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StageDiscovery } from '../src/discovery.js';
+import { VERSION } from '../src/version.js';
 import { FakeWebSocket } from './_mocks.js';
 
-test('StageDiscovery connects to /api/channels/:arn/ws and sends subscribe-channel', async () => {
+test('StageDiscovery connects to /api/channels/:arn/ws?sdkVersion= and sends subscribe-channel', async () => {
   FakeWebSocket.reset();
   const d = new StageDiscovery({
     httpOrigin: 'https://lvs.example',
@@ -15,7 +16,7 @@ test('StageDiscovery connects to /api/channels/:arn/ws and sends subscribe-chann
   });
   await d.start();
   const ws = FakeWebSocket.instances[0];
-  assert.equal(ws.url, 'wss://lvs.example/api/channels/arn%3Ac1/ws');
+  assert.equal(ws.url, `wss://lvs.example/api/channels/arn%3Ac1/ws?sdkVersion=lvs-client%2F${VERSION}`);
   assert.equal(ws.sent.length, 1);
   const frame = JSON.parse(ws.sent[0]);
   assert.equal(frame.type, 'subscribe-channel');

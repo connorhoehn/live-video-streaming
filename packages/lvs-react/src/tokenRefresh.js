@@ -19,6 +19,14 @@
  * itself refuses it. The hook should not send a `role` at all — the server
  * mints the joined role — and must never send a different one.
  *
+ * Forced refresh: lvs-client calls `getAuthToken({ forceRefresh: true,
+ * reason: 'publish-granted' })` for the first WHIP after the local
+ * participant was granted publishing. That call refreshes whatever the
+ * token's remaining life and whatever an earlier refresh failure was (a
+ * grant changes what LVS mints: a session subscriber now gets a publisher
+ * token), after any refresh already in flight. A failed forced refresh
+ * rejects, so the publish fails and lvs-client asks again on the next one.
+ *
  * Pure factory — no React. Hook layer holds the storage refs.
  */
 
@@ -56,7 +64,7 @@ export function refreshErrorStatus(err) {
  * @param {(msg: string, level?: string) => void} [deps.log]
  * @param {number} [deps.thresholdSeconds=REFRESH_THRESHOLD_SECONDS]
  * @param {() => number} [deps.now=Date.now]  Clock, injectable for tests.
- * @returns {() => Promise<string>}
+ * @returns {(context?: { forceRefresh?: boolean, reason?: string }) => Promise<string>}
  */
 export function makeLazyRefreshGetAuthToken(deps) {
   const threshold = typeof deps.thresholdSeconds === 'number'
@@ -71,7 +79,43 @@ export function makeLazyRefreshGetAuthToken(deps) {
   let retryAt = 0;         // earliest next attempt for a transient failure
   let failures = 0;        // consecutive transient failures (backoff exponent)
 
-  return async function getAuthToken() {
+  function startRefresh(cur, { forced = false } = {}) {
+    const promise = (async () => {
+      try {
+        const next = await deps.refreshStageToken();
+        if (typeof next === 'string' && next.length > 0 && next !== deps.getCurrent()) {
+          deps.setCurrent(next);
+          if (deps.log) deps.log(forced ? 'stage token refreshed after a publish grant' : 'stage token refreshed', 'info');
+        }
+        failedFor = null; permanent = false; retryAt = 0; failures = 0;
+        return deps.getCurrent();
+      } catch (err) {
+        const status = refreshErrorStatus(err);
+        failedFor = cur;
+        if (status !== null && PERMANENT_REFRESH_STATUSES.includes(status)) {
+          permanent = true;
+          if (deps.log) deps.log(`refreshStageToken refused (${status}); not retrying for this token: ${err && err.message ? err.message : err}`, 'warn');
+        } else {
+          failures += 1;
+          retryAt = now() + Math.min(REFRESH_RETRY_BASE_MS * 2 ** (failures - 1), REFRESH_RETRY_MAX_MS);
+          if (deps.log) deps.log(`refreshStageToken failed: ${err && err.message ? err.message : err}`, 'warn');
+        }
+        if (forced) throw err;
+        return deps.getCurrent();
+      } finally {
+        deps.setInFlight(null);
+      }
+    })();
+    deps.setInFlight(promise);
+    return promise;
+  }
+
+  return async function getAuthToken(context) {
+    if (context && context.forceRefresh && deps.refreshStageToken) {
+      const prior = deps.getInFlight();
+      if (prior) await prior.catch(() => undefined);
+      return startRefresh(deps.getCurrent() || '', { forced: true });
+    }
     const cur = deps.getCurrent() || '';
     if (!deps.refreshStageToken || !cur) return cur;
     if (failedFor !== null && failedFor !== cur) {
@@ -87,33 +131,6 @@ export function makeLazyRefreshGetAuthToken(deps) {
 
     const inFlight = deps.getInFlight();
     if (inFlight) return inFlight;
-
-    const promise = (async () => {
-      try {
-        const next = await deps.refreshStageToken();
-        if (typeof next === 'string' && next.length > 0 && next !== deps.getCurrent()) {
-          deps.setCurrent(next);
-          if (deps.log) deps.log('stage token refreshed', 'info');
-        }
-        failedFor = null; permanent = false; retryAt = 0; failures = 0;
-        return deps.getCurrent();
-      } catch (err) {
-        const status = refreshErrorStatus(err);
-        failedFor = cur;
-        if (status !== null && PERMANENT_REFRESH_STATUSES.includes(status)) {
-          permanent = true;
-          if (deps.log) deps.log(`refreshStageToken refused (${status}); not retrying for this token: ${err && err.message ? err.message : err}`, 'warn');
-        } else {
-          failures += 1;
-          retryAt = now() + Math.min(REFRESH_RETRY_BASE_MS * 2 ** (failures - 1), REFRESH_RETRY_MAX_MS);
-          if (deps.log) deps.log(`refreshStageToken failed: ${err && err.message ? err.message : err}`, 'warn');
-        }
-        return deps.getCurrent();
-      } finally {
-        deps.setInFlight(null);
-      }
-    })();
-    deps.setInFlight(promise);
-    return promise;
+    return startRefresh(cur);
   };
 }

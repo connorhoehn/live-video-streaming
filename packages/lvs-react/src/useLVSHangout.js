@@ -34,6 +34,7 @@ import { useSafeLVSContext } from './LVSProvider.js';
 import { decodeArn, jwtSecondsRemaining } from './jwt.js';
 import { makeLazyRefreshGetAuthToken } from './tokenRefresh.js';
 import { fetchIceServers } from './transport.js';
+import { EMPTY_PUBLISH_STATE, reducePublishState, isPublishRevokedError } from './publishPermission.js';
 
 const DEFAULT_MEDIA = {
   video: { width: { ideal: 1280 }, height: { ideal: 720 } },
@@ -390,6 +391,12 @@ export function buildMemberView({
     isOwner: Boolean(isOwner),
     displayName,
     tracks,
+    // The participant token's attributes (CreateParticipantToken
+    // `attributes`); for a remote member also the server-stamped
+    // displayName / userId. A copy: consumers may keep it across renders.
+    attributes: { ...(lvsParticipant.attributes || {}) },
+    // LVS revoked this member's publishing (lvs-client publishRevoked).
+    publishRevoked: Boolean(lvsParticipant.publishRevoked),
     connectionQuality: lvsParticipant.connectionQuality ?? 'unknown',
     // Legacy alias retained until Wave 7. Equal to memberId when the
     // server is on Wave-5+ tokens; otherwise the wire-level pid.
@@ -659,6 +666,10 @@ export function useLVSHangout(opts) {
   // The channel's cluster-wide audience from lvs-client's viewerCountChanged
   // (LVS `viewer-count.changed`); null until the server has announced it.
   const [viewers, setViewers] = useState(EMPTY_VIEWER_COUNT);
+  // The local participant's publish permission (lvs-client publishRevoked /
+  // publishGranted). A revocation keeps the call up as a viewer.
+  const [publishState, setPublishState] = useState(EMPTY_PUBLISH_STATE);
+  const publishRevokedRef = useRef(false);
   const [, setNowTick] = useState(0);  // forces re-render for subscriberMs
 
   // ── refs ─────────────────────────────────────────────────────────────
@@ -942,6 +953,10 @@ export function useLVSHangout(opts) {
       preferredVideoLayers: preferredVideoLayersRef.current,
     });
     clientRef.current = client;
+    publishRevokedRef.current = client.publishRevoked === true;
+    setPublishState((st) => reducePublishState(st, {
+      type: 'reset', canPublish: client.canPublish, publishRevoked: client.publishRevoked,
+    }));
 
     // Wire events → React state.
     const onConnState = (state) => {
@@ -1043,6 +1058,35 @@ export function useLVSHangout(opts) {
     };
     client.on('connectionQualityChanged', onQuality);
 
+    // Publish control. For the local participant lvs-client has already
+    // released its publishers (LVS closed the transports) when this fires;
+    // the hook releases the media it acquired, so the camera light goes
+    // off, and stays joined as a viewer. Nothing republishes until the app
+    // calls startPublishing() after a grant.
+    client.on('publishRevoked', (e) => {
+      if (cancelled || effectEpochRef.current !== epoch) return;
+      if (e && e.isLocal) {
+        publishRevokedRef.current = true;
+        setPublishState((st) => reducePublishState(st, { type: 'revoked', reason: e.reason }));
+        stopPublishedTransformedTrack();
+        ledger.stopAll();
+        localStreamRef.current = null;
+        localScreenStreamRef.current = null;
+        setIsCameraEnabled(false);
+        setIsScreenSharing(false);
+        ctx?.log?.(`publishing revoked${e.reason ? `: ${e.reason}` : ''}`, 'warn');
+      }
+      refreshParticipants();
+    });
+    client.on('publishGranted', (e) => {
+      if (cancelled || effectEpochRef.current !== epoch) return;
+      if (e && e.isLocal) {
+        publishRevokedRef.current = false;
+        setPublishState((st) => reducePublishState(st, { type: 'granted' }));
+      }
+      refreshParticipants();
+    });
+
     // Wave 6: member.owner.changed updates the remote isOwner map AND
     // (when the change refers to our own local member) the local ref.
     // The stage-WS server fires this event after server-arbitrating the
@@ -1105,13 +1149,22 @@ export function useLVSHangout(opts) {
         const pubOpts = {};
         if (audio) pubOpts.audio = audio;
         if (video) pubOpts.video = video;
+        let published = true;
         if (Object.keys(pubOpts).length > 0) {
-          await client.publishCamera(pubOpts);
+          try {
+            await client.publishCamera(pubOpts);
+          } catch (pubErr) {
+            // Publishing is revoked for this participant (a rejoin after a
+            // revoke): join as a viewer. The publishRevoked handler has
+            // released the media; LVS would refuse any retry.
+            if (!isPublishRevokedError(pubErr)) throw pubErr;
+            published = false;
+          }
         }
 
         if (cancelled || effectEpochRef.current !== epoch) return;
         setIsJoined(true);
-        setIsCameraEnabled(Boolean(video && video.readyState === 'live'));
+        setIsCameraEnabled(published && Boolean(video && video.readyState === 'live'));
         refreshParticipants();
       } catch (err) {
         if (cancelled || effectEpochRef.current !== epoch) return;
@@ -1145,6 +1198,8 @@ export function useLVSHangout(opts) {
       localScreenStreamRef.current = null;
       firstSeenAtRef.current.clear();
       clientRef.current = null;
+      publishRevokedRef.current = false;
+      setPublishState(EMPTY_PUBLISH_STATE);
       setIsJoined(false);
       setIsScreenSharing(false);
       setIsCameraEnabled(false);
@@ -1203,7 +1258,8 @@ export function useLVSHangout(opts) {
 
   const enableCamera = useCallback(async () => {
     const client = clientRef.current;
-    if (!client) return;
+    // Revoked: no republish (LVS would refuse it); startPublishing() after a grant.
+    if (!client || publishRevokedRef.current) return;
     const stream = ledger.adoptStream(
       await navigator.mediaDevices.getUserMedia({ video: true }),
     );
@@ -1230,7 +1286,7 @@ export function useLVSHangout(opts) {
 
   const disableCamera = useCallback(async () => {
     const client = clientRef.current;
-    if (!client) return;
+    if (!client || publishRevokedRef.current) return;
     try { await client.unpublishCamera(); } catch { /* */ }
     const audio = localStreamRef.current?.getAudioTracks?.()[0];
     if (audio) await client.publishCamera({ audio });
@@ -1244,7 +1300,7 @@ export function useLVSHangout(opts) {
     settingCameraRef.current = true;
     try {
       const client = clientRef.current;
-      if (!client) return;
+      if (!client || publishRevokedRef.current) return;
       // join's publishCamera may still be negotiating (this is called
       // ~15 ms after join in practice). Let it land first: the track is
       // then live and this is a plain unmute, instead of "no track" →
@@ -1336,7 +1392,7 @@ export function useLVSHangout(opts) {
    */
   const startScreenShare = useCallback(async (track) => {
     const client = clientRef.current;
-    if (!client) return;
+    if (!client || publishRevokedRef.current) return;
 
     // A caller-supplied track is wrapped in a stream purely so the teardown
     // path is shaped the same for both sources. Ownership differs: a
@@ -1454,7 +1510,7 @@ export function useLVSHangout(opts) {
 
   const replaceLocalVideoTrack = useCallback(async (track) => {
     const client = clientRef.current;
-    if (!client || !track || !isJoined || leftRef.current) return false;
+    if (!client || !track || !isJoined || leftRef.current || publishRevokedRef.current) return false;
     // Same as setCameraEnabled: swap on the publisher join is still
     // starting, not into the void (which fell through to a republish).
     await client.whenCameraIdle?.();
@@ -1498,6 +1554,56 @@ export function useLVSHangout(opts) {
     refreshParticipants();
     return true;
   }, [isJoined, refreshParticipants, ledger, ctx]);
+
+  /**
+   * Publish camera + microphone again after a grant (or after joining while
+   * revoked). Acquires the media itself, through `transformVideoTrack` like
+   * join. Never called by the hook on its own: a grant does not publish.
+   * The WHIP asks the token provider for a fresh token first (lvs-client
+   * passes `{ forceRefresh: true }` after a grant); with `refreshStageToken`
+   * wired that is handled here.
+   *
+   * @param {{ media?: MediaStreamConstraints }} [opts]
+   * @returns {Promise<boolean>} true when publishing; false when there is no
+   *   session, publishing is still revoked, or LVS refused it as revoked.
+   *   Rejects for any other failure (media or WHIP).
+   */
+  const startPublishing = useCallback(async (startOpts = {}) => {
+    const client = clientRef.current;
+    if (!client || leftRef.current || publishRevokedRef.current) return false;
+    await client.whenCameraIdle?.();
+    if (client.localParticipant?.getTrack?.('audio') || client.localParticipant?.getTrack?.('video')) return true;
+    const acquired = await acquireLocalMedia(startOpts.media ?? media ?? DEFAULT_MEDIA);
+    if (!acquired.stream) throw new Error(`getUserMedia failed: ${acquired.error}`);
+    if (acquired.videoUnavailable) setVideoUnavailable(acquired.videoUnavailable);
+    const stream = ledger.adoptStream(acquired.stream);
+    if (clientRef.current !== client || leftRef.current) {
+      ledger.stopStream(stream);
+      return false;
+    }
+    const audio = stream.getAudioTracks()[0];
+    const rawVideo = stream.getVideoTracks()[0];
+    const video = _applyVideoTransform(transformVideoTrackRef.current, rawVideo, 'join', ctx?.log);
+    // A distinct transform output is hook-acquired too.
+    if (video && video !== rawVideo) ledger.adopt(video);
+    const pubOpts = {};
+    if (audio) pubOpts.audio = audio;
+    if (video) pubOpts.video = video;
+    try {
+      await client.publishCamera(pubOpts);
+    } catch (err) {
+      ledger.stopStream(stream);
+      if (video && video !== rawVideo) ledger.stop(video);
+      if (isPublishRevokedError(err)) return false;
+      throw err;
+    }
+    localStreamRef.current = stream;
+    stopPublishedTransformedTrack();
+    publishedTransformedTrackRef.current = (video && video !== rawVideo) ? video : null;
+    setIsCameraEnabled(Boolean(video && video.readyState === 'live'));
+    refreshParticipants();
+    return true;
+  }, [media, ledger, ctx, refreshParticipants, stopPublishedTransformedTrack]);
 
   // ── visibility recovery ──────────────────────────────────────────────
   // Browsers throttle backgrounded RTC streams and may decode-pause the
@@ -1631,6 +1737,16 @@ export function useLVSHangout(opts) {
     viewerCount: viewers.viewerCount,
     /** True when `viewerCount` was rounded (large audiences) or estimated. */
     viewerCountApproximate: viewers.approximate,
+    /**
+     * Whether the local participant may publish now: false while LVS has
+     * publishing revoked (and for a subscriber token until a grant).
+     */
+    canPublish: publishState.canPublish && !publishState.publishRevoked,
+    /** True while LVS has revoked the local participant's publishing; the call stays up as a viewer. */
+    publishRevoked: publishState.publishRevoked,
+    /** The moderator's reason for the revocation, when given. */
+    publishRevokedReason: publishState.reason,
+    startPublishing,
     toggleMute,
     toggleCamera,
     enableCamera,

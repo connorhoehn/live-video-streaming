@@ -321,6 +321,45 @@ else is a 400. They are carried in the token, returned in the mint response
 session token refresh, shown on the participant, and sent on the publisher's
 `producer.added` frames as `attributes`.
 
+**From the SDKs.**
+
+- `@connorhoehn/lvs-client`: `LvsParticipantsClient({ endpoint, channelArn,
+  token | getAuthToken })` has `listParticipants({ filterByState,
+  filterByUserId, filterByPublished, maxResults, nextToken })` (always a page:
+  `{ participants, nextToken, storeTruncated }`), `getParticipant(id)`,
+  `revokePublish(id, { reason })`, `grantPublish(id, { reason })` and
+  `createParticipantToken({ role, participantId, displayName, attributes,
+  ttlSeconds })`. It sends whatever credential it is given, so the server's
+  auth rule above decides what works; keep the stream key on a server.
+  `LvsClient` has the same four participant calls with its own token.
+  Attributes are checked against the bounds above before sending
+  (`validateParticipantAttributes`, `LvsAttributesError`); refusals reject
+  with `LvsRequestError` (`code` from the status: `LVS_FORBIDDEN`,
+  `LVS_NOT_FOUND`, …). Remote participants carry the publisher's token
+  attributes in `participant.attributes`.
+- When the local participant is revoked, `LvsClient` releases its camera and
+  screen publishers without a WHIP DELETE (LVS already closed them), stays
+  in the stage, does not republish, and emits `publishRevoked` (`isLocal:
+  true`); `canPublish` / `publishRevoked` read the state. A WHIP answered
+  `403 publish_revoked` rejects with `code: 'LVS_PUBLISH_REVOKED'` and is
+  never retried. After `publishGranted` the first WHIP calls
+  `getAuthToken({ forceRefresh: true, reason: 'publish-granted' })`: a token
+  provider must then return a token minted after the grant — for a
+  `/api/sessions` participant, the result of `POST
+  /api/sessions/:id/refresh-token`, now with the publisher role — not a
+  cached one. The client does not publish on a grant by itself.
+- LvsClient sends `X-LVS-SDK-Version: lvs-client/<version>` on WHIP and
+  `?sdkVersion=` on the stage socket, which is the participant's
+  `sdkVersion`.
+- `@connorhoehn/lvs-react`: `useLVSHangout` returns `canPublish`,
+  `publishRevoked`, `publishRevokedReason` and `startPublishing()`, and each
+  member's `attributes` and `publishRevoked`. A revoke leaves the call up as
+  a viewer with the hook's camera and microphone stopped; a rejoin while
+  revoked joins as a viewer. With `refreshStageToken`, the refresh a grant
+  needs is made before the next publish. `useLVSParticipants({ channelArn,
+  authToken | getAuthToken, …filters })` lists participants and exposes
+  `revokePublish` / `grantPublish` for an owner-level credential.
+
 ### Stream sessions and ingest health
 
 The IVS `ListStreamSessions` / `GetStreamSession` history and the ingest
@@ -501,10 +540,10 @@ listed:
 | `type` | Fields | Notes |
 |---|---|---|
 | `subscribed` | `channelArn`, `producers` snapshot, `isOwner`, `memberId?`, `userId?` | Ack of `subscribe-channel` |
-| `producer.added` / `producer.removed` | `producerId`, `participantId`, `kind`, … (`producer.added` also `displayName?`, `userId?`, `attributes?`, `state`) | Includes your own producers. `attributes` are the publisher token's attributes; the `subscribed` snapshot and the late-joiner replay do not carry them yet (read them from `GET /:arn/participants`) |
+| `producer.added` / `producer.removed` | `producerId`, `participantId`, `kind`, … (`producer.added` also `displayName?`, `userId?`, `attributes?`, `state`) | Includes your own producers. `attributes` are the publisher token's attributes; the `subscribed` snapshot and the late-joiner replay carry them too |
 | `participant.left` / `participant.disconnected` | `participantId`, `reason?`, `source?` | Another participant left or was kicked. Frames about your own participant id are not sent to you; a kicked client sees its transports and stage sockets close (4410) and its reconnects refused |
 | `producer.state-changed` | `producerId`, `participantId`, `state` | e.g. `{ muted }` |
-| `participant.publish-revoked` / `participant.publish-granted` | `participantId`, `userId?`, `reason?` | Publishing was revoked or granted (see *Participants and publish control*). Like other `participant.*` frames, not sent to the affected participant's own socket |
+| `participant.publish-revoked` / `participant.publish-granted` | `participantId`, `userId?`, `reason?` | Publishing was revoked or granted (see *Participants and publish control*). Unlike other `participant.*` frames, also sent to the affected participant's own socket, so the client can stop or resume publishing |
 | `recording.state.changed` | `isRecording`, `recordingId`, `startedAt` | |
 | `active-speaker.changed` | `participantId` (null = nobody), `producerId`, `userId?` | Live only, never replayed |
 | `audio.level` | `levels: [{ participantId, producerId, volume, level }]` | Batched, about 2 per second per room; an empty list means nobody is speaking. Live only |

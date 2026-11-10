@@ -90,7 +90,15 @@ export class LvsTrack {
 export class LvsParticipant {
   readonly id: string;
   readonly isLocal: boolean;
+  /**
+   * The participant token's `attributes` (CreateParticipantToken): for the
+   * local participant from the JWT, for a remote from its `producer.added`
+   * frames and the `subscribed` snapshot. A remote's map also carries the
+   * server-stamped `displayName` / `userId` once known.
+   */
   readonly attributes: Record<string, unknown>;
+  /** LVS revoked this participant's publishing and has not granted it back. */
+  readonly publishRevoked: boolean;
   readonly channelArn: string | null;
   readonly tracks: ReadonlyArray<LvsTrack>;
   audioLevel: number;
@@ -328,6 +336,30 @@ export const STAGE_CLOSE_CODES: Readonly<{
   KICKED: 4410;
 }>;
 
+/**
+ * Publishing was revoked or granted (LVS stage frames
+ * `participant.publish-revoked` / `participant.publish-granted`, from
+ * `POST /:arn/participants/:participantId/revoke-publish | grant-publish`).
+ *
+ * `isLocal: true` is about this client's participant (matched on any of its
+ * token identities, its user id included). On a local revoke the client has
+ * already released its camera and screen publishers when this fires; it
+ * keeps viewing and does not republish. `source: 'whip'` is a local
+ * revocation learnt from a WHIP refused with `publish_revoked` rather than
+ * from the stage frame.
+ */
+export interface LvsPublishControlEvent {
+  /** The participant resource's id (the token's participantId claim). */
+  participantId: string;
+  userId: string | null;
+  /** The moderator's reason, or null. */
+  reason: string | null;
+  /** The roster entry (the local participant when `isLocal`), or null when not in the roster. */
+  participant: LvsParticipant | null;
+  isLocal: boolean;
+  source: 'stage' | 'whip';
+}
+
 export interface LvsClientEvents {
   participantJoined: (e: LvsParticipantEvent) => void;
   participantLeft: (e: LvsParticipantEvent) => void;
@@ -355,6 +387,10 @@ export interface LvsClientEvents {
   producerStateChanged: (e: LvsProducerStateChangedEvent) => void;
   serverGoingAway: (e: LvsServerGoingAwayEvent) => void;
   stageClosed: (e: LvsStageClosedEvent) => void;
+  /** A participant's publishing was revoked (the local one included; see LvsPublishControlEvent). */
+  publishRevoked: (e: LvsPublishControlEvent) => void;
+  /** A participant's publishing was granted (back). */
+  publishGranted: (e: LvsPublishControlEvent) => void;
   /** Any stage-WS frame the SDK has no named event for (forward-compat path). */
   message: (msg: { type: string; [key: string]: unknown }) => void;
   error: (err: unknown) => void;
@@ -363,6 +399,46 @@ export interface LvsClientEvents {
 // -----------------------------------------------------------------------------
 // LvsClient
 // -----------------------------------------------------------------------------
+
+/**
+ * The argument `getAuthToken` receives. Absent on ordinary calls; on the
+ * first WHIP after the local participant was granted publishing it is
+ * `{ forceRefresh: true, reason: 'publish-granted' }` — return a token
+ * minted after the grant (for a /api/sessions participant, one from
+ * `POST /api/sessions/:id/refresh-token`, which now carries the publisher
+ * role), not a cached one.
+ */
+export interface LvsAuthTokenContext {
+  forceRefresh: true;
+  reason: 'publish-granted';
+}
+
+/**
+ * `code` values of the Errors LvsClient rejects with or emits as `error`.
+ *   LVS_KICKED / LVS_STAGE_FORBIDDEN / LVS_AUTH_REJECTED — final stage socket closes
+ *   LVS_UNREACHABLE — an outage longer than `outageGraceMs` (rejoinable)
+ *   LVS_PUBLISH_REVOKED — a WHIP refused with 403 `publish_revoked`: final
+ *     until a grant, never retried, and not emitted as `error` (the publish
+ *     call rejects with it and `publishRevoked` fires)
+ */
+export type LvsClientErrorCode =
+  | 'LVS_KICKED'
+  | 'LVS_STAGE_FORBIDDEN'
+  | 'LVS_AUTH_REJECTED'
+  | 'LVS_UNREACHABLE'
+  | 'LVS_PUBLISH_REVOKED';
+
+/** The rejection of a WHIP that LVS refused. */
+export interface LvsWhipError extends Error {
+  /** `'LVS_PUBLISH_REVOKED'` for a 403 with reason `publish_revoked`; otherwise absent. */
+  code?: 'LVS_PUBLISH_REVOKED';
+  status: number;
+  /** The server's `reason` (`'publish_revoked'`, `'denylist'`, …) when the body carried one. */
+  reason: string | null;
+  serverError: string | null;
+  /** True for LVS_PUBLISH_REVOKED: retrying cannot succeed until a grant. */
+  final?: true;
+}
 
 export interface LvsClientOptions {
   /** Cluster origin, e.g. `https://my-cluster.example`. */
@@ -374,9 +450,10 @@ export interface LvsClientOptions {
    * before each WHIP/WHEP request and each StageDiscovery WS (re)connect, so
    * a long-lived session survives the 1-hour stage-token expiry. `token` is
    * still required (the SDK reads it once to decode JWT claims). When
-   * omitted, all transports reuse `token`.
+   * omitted, all transports reuse `token`. Receives LvsAuthTokenContext on
+   * the first WHIP after a local publish grant.
    */
-  getAuthToken?: () => string | Promise<string>;
+  getAuthToken?: (context?: LvsAuthTokenContext) => string | Promise<string>;
   /**
    * Override the JWT-derived local participant id. Publishing still uses
    * the token's own identity (`mid`, else `participantId` claim): LVS
@@ -465,8 +542,28 @@ export class LvsClient {
    * legacy tokens.
    */
   readonly userId: string | null;
+  /**
+   * Whether the local participant may publish: false for a subscriber token
+   * until a grant, and while publishing is revoked.
+   */
+  readonly canPublish: boolean;
+  /** True while LVS has revoked the local participant's publishing. */
+  readonly publishRevoked: boolean;
 
   participants(): LvsParticipant[];
+
+  /** ListParticipants with this client's credential (a participant token reads the reduced view). */
+  listParticipants(opts?: LvsListParticipantsOptions): Promise<LvsListParticipantsResult>;
+  /** GetParticipant with this client's credential; rejects with LVS_NOT_FOUND when unknown. */
+  getParticipant(participantId: string): Promise<LvsParticipantRecord>;
+  /**
+   * Revoke a participant's publishing (no kick). Needs an owner-level
+   * credential (stream key, admin or service token) as this client's token;
+   * a participant token is refused with LvsRequestError LVS_FORBIDDEN.
+   */
+  revokePublish(participantId: string, opts?: { reason?: string }): Promise<LvsPublishControlResult>;
+  /** Grant publishing back (owner-level credential, as revokePublish). */
+  grantPublish(participantId: string, opts?: { reason?: string }): Promise<LvsPublishControlResult>;
 
   connect(): Promise<void>;
   publishCamera(opts: PublishCameraOptions): Promise<LvsTrack[]>;
@@ -579,6 +676,8 @@ export interface WhipPublisherOptions {
   rtcConfig?: RTCConfiguration;
   RTCPeerConnectionImpl?: typeof RTCPeerConnection;
   fetchImpl?: typeof fetch;
+  /** Sent as `X-LVS-SDK-Version` on the POST (default SDK_VERSION). */
+  sdkVersion?: string;
 }
 
 export class WhipPublisher {
@@ -586,9 +685,11 @@ export class WhipPublisher {
   readonly pc: RTCPeerConnection | null;
   readonly resourceUrl: string | null;
   readonly state: 'idle' | 'connecting' | 'open' | 'closed' | 'failed';
+  /** Rejects with LvsWhipError when LVS refuses the POST. */
   start(): Promise<RTCPeerConnection>;
   replaceTrack(kind: 'audio' | 'video', nextTrack: MediaStreamTrack | null): boolean;
-  stop(): Promise<void>;
+  /** `notifyServer: false` skips the DELETE (a session LVS already closed). */
+  stop(opts?: { notifyServer?: boolean }): Promise<void>;
 }
 
 export interface WhepSubscriberOptions {
@@ -654,12 +755,15 @@ export interface StageDiscoveryOptions {
   reconnectMs?: number;
   /** Jitter source for the going-away move (default Math.random). */
   random?: () => number;
+  /** Sent as the socket URL's `?sdkVersion=` (default SDK_VERSION). */
+  sdkVersion?: string;
 }
 
 /**
  * Events: `producer.added`, `producer.removed`, `participant.left`,
  * `producer.state-changed`, `recording.state.changed`, `audio.level`,
- * `active-speaker.changed`, `viewer-count.changed`, `subscribed`, `message` (any other frame), `transport` (`'down' | 'up'`),
+ * `active-speaker.changed`, `viewer-count.changed`, `participant.publish-revoked`,
+ * `participant.publish-granted`, `subscribed`, `message` (any other frame), `transport` (`'down' | 'up'`),
  * `going-away` (LvsServerGoingAwayEvent), `terminated` (LvsStageClosedEvent:
  * a final 4401 / 4403 / 4410 close, after which it never reconnects), `error`.
  */
@@ -1093,3 +1197,211 @@ export function resolveResourceUrl(location: string | null, base: string): strin
 export function waitForIceGather(pc: RTCPeerConnection, timeoutMs?: number): Promise<void>;
 
 export const VERSION: string;
+/** `lvs-client/<VERSION>`: the `X-LVS-SDK-Version` header on WHIP and the stage socket's `?sdkVersion=`. */
+export const SDK_VERSION: string;
+export const SDK_VERSION_HEADER: 'X-LVS-SDK-Version';
+
+// -----------------------------------------------------------------------------
+// Participants and publish control
+// -----------------------------------------------------------------------------
+
+export type LvsParticipantState = 'CONNECTED' | 'DISCONNECTED';
+
+/**
+ * A participant (GET /api/channels/:arn/participants). The fields after
+ * `disconnectTime` are present only for an owner-level caller (stream key,
+ * admin or service token); a participant token reads the reduced view.
+ */
+export interface LvsParticipantRecord {
+  participantId: string;
+  channelArn: string;
+  userId: string | null;
+  memberId: string | null;
+  displayName: string | null;
+  attributes: Record<string, string>;
+  state: LvsParticipantState;
+  /** Published at some point. */
+  published: boolean;
+  /** What it publishes now. */
+  publishing: Array<{ producerId: string; kind: 'audio' | 'video' | null; source: 'camera' | 'screen' | null; muted: boolean | null }>;
+  role: 'publisher' | 'subscriber' | null;
+  /** Drops PUBLISH while publishing is revoked; gains it after a grant. */
+  capabilities: Array<'PUBLISH' | 'SUBSCRIBE'>;
+  firstJoinTime: string | null;
+  disconnectTime: string | null;
+  publishRevoked?: boolean;
+  publishPermission?: LvsPublishPermission | null;
+  credential?: 'participantToken' | 'streamKey' | 'admin' | null;
+  identities?: string[];
+  connections?: { stageSocket: number; whip: number; whep: number };
+  sdkVersion?: string | null;
+  browserName?: string | null;
+  browserVersion?: string | null;
+  osName?: string | null;
+  osVersion?: string | null;
+  userAgent?: string | null;
+}
+
+export interface LvsPublishPermission {
+  state: 'revoked' | 'granted';
+  reason: string | null;
+  /** Who changed it: 'admin' | 'service' | 'streamKey'. */
+  by: string | null;
+  /** ISO-8601. */
+  at: string | null;
+}
+
+export interface LvsListParticipantsOptions {
+  filterByState?: LvsParticipantState;
+  filterByUserId?: string;
+  filterByPublished?: boolean;
+  /** 1..100 (default 100: the SDK always asks for a page). */
+  maxResults?: number;
+  nextToken?: string;
+}
+
+export interface LvsListParticipantsResult {
+  /** Oldest join first. */
+  participants: LvsParticipantRecord[];
+  /** Pass back for the next page; null on the last one. */
+  nextToken: string | null;
+  /**
+   * A join could not be stored because the channel's participant store was
+   * full (X-LVS-Participants-Truncated). Readable only same-origin or
+   * outside a browser: LVS does not expose the header to CORS.
+   */
+  storeTruncated: boolean;
+}
+
+export interface LvsPublishControlResult {
+  participantId: string;
+  channelArn: string;
+  /** False when the participant was already in that state (no frame or webhook then). */
+  changed: boolean;
+  publishRevoked: boolean;
+  publishPermission: LvsPublishPermission | null;
+  /** Owner-level view; null for a /api/sessions participant that never connected. */
+  participant: LvsParticipantRecord | null;
+}
+
+export interface LvsCreateParticipantTokenOptions {
+  role?: 'publisher' | 'subscriber';
+  participantId?: string;
+  displayName?: string;
+  /** Checked against PARTICIPANT_ATTRIBUTE_LIMITS before sending (LvsAttributesError). */
+  attributes?: Record<string, string>;
+  /** Positive integer; the server clamps it to its maximum (14 days by default). */
+  ttlSeconds?: number;
+}
+
+export interface LvsParticipantTokenResponse {
+  participantToken: {
+    token: string;
+    participantId: string;
+    expirationTime: string;
+    capabilities: Array<'PUBLISH' | 'SUBSCRIBE'>;
+    /** Minutes. */
+    duration: number;
+    attributes: Record<string, string>;
+    /** @deprecated use expirationTime */
+    expiresAt: string;
+  };
+  /** @deprecated read participantToken.token */
+  token: string;
+  /** @deprecated */
+  participantId: string;
+  /** @deprecated */
+  expiresAt: string;
+  role: 'publisher' | 'subscriber';
+  arn: string;
+}
+
+export interface LvsParticipantsClientOptions {
+  endpoint: string;
+  /** Defaults to the token's `arn` claim (required for a stream key or admin token). */
+  channelArn?: string;
+  /** Admin / service token, the channel's stream key, or a participant JWT. */
+  token?: string;
+  /** Called before every request; one of `token` / `getAuthToken` is required. */
+  getAuthToken?: () => string | Promise<string>;
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * The channel's participant resource and publish control. Which calls the
+ * credential may make is the server's rule: stream key / admin / service
+ * token for everything (owner-level view); a participant token may list and
+ * read (reduced view) and is refused revoke, grant and minting (403).
+ */
+export class LvsParticipantsClient {
+  constructor(opts: LvsParticipantsClientOptions);
+  readonly channelArn: string;
+  listParticipants(opts?: LvsListParticipantsOptions): Promise<LvsListParticipantsResult>;
+  getParticipant(participantId: string): Promise<LvsParticipantRecord>;
+  revokePublish(participantId: string, opts?: { reason?: string }): Promise<LvsPublishControlResult>;
+  grantPublish(participantId: string, opts?: { reason?: string }): Promise<LvsPublishControlResult>;
+  /** POST /:arn/participant-tokens (stream key). */
+  createParticipantToken(opts?: LvsCreateParticipantTokenOptions): Promise<LvsParticipantTokenResponse>;
+}
+
+/** Largest ListParticipants page (100). */
+export const PARTICIPANTS_MAX_PAGE_SIZE: number;
+/** Longest revoke / grant reason the server accepts (256 characters). */
+export const PUBLISH_REASON_MAX_LENGTH: number;
+
+export type LvsRequestErrorCode =
+  | 'LVS_INVALID_ARGUMENT'
+  | 'LVS_BAD_REQUEST'
+  | 'LVS_UNAUTHORIZED'
+  | 'LVS_FORBIDDEN'
+  | 'LVS_NOT_FOUND'
+  | 'LVS_CONFLICT'
+  | 'LVS_RATE_LIMITED'
+  | 'LVS_UNAVAILABLE'
+  | 'LVS_HTTP_ERROR';
+
+/** A control-plane request refused by LVS (`status`) or locally (`local`, LVS_INVALID_ARGUMENT). */
+export class LvsRequestError extends Error {
+  constructor(code: LvsRequestErrorCode, message: string, fields?: { status?: number | null; serverError?: string | null; body?: unknown; local?: boolean });
+  readonly code: LvsRequestErrorCode;
+  readonly status: number | null;
+  /** The server's `error` text. */
+  readonly serverError: string | null;
+  readonly body: unknown;
+  readonly local: boolean;
+}
+
+/** The server's participant-attribute bounds (src/auth/participantAttributes.js). */
+export const PARTICIPANT_ATTRIBUTE_LIMITS: Readonly<{
+  /** UTF-8 bytes of every key plus every value (1024, the IVS limit). */
+  maxTotalBytes: number;
+  /** UTF-8 bytes of one key (128). */
+  maxKeyBytes: number;
+  /** Entries (64). */
+  maxEntries: number;
+}>;
+
+export type LvsAttributesErrorReason =
+  | 'NOT_AN_OBJECT'
+  | 'TOO_MANY_ENTRIES'
+  | 'INVALID_KEY'
+  | 'KEY_TOO_LONG'
+  | 'VALUE_NOT_STRING'
+  | 'TOO_LARGE';
+
+/** Attributes the server would refuse with 400, refused before sending. */
+export class LvsAttributesError extends Error {
+  constructor(reason: LvsAttributesErrorReason, message: string, fields?: { key?: string; limit?: number; actual?: number });
+  readonly code: 'LVS_INVALID_ATTRIBUTES';
+  readonly reason: LvsAttributesErrorReason;
+  readonly local: true;
+  readonly key?: string;
+  readonly limit?: number;
+  readonly actual?: number;
+}
+
+/**
+ * Check participant token attributes against the server's bounds. Returns a
+ * fresh copy (undefined for none / empty); throws LvsAttributesError.
+ */
+export function validateParticipantAttributes(attributes: unknown): Record<string, string> | undefined;

@@ -26,6 +26,15 @@
  *   validateChatMessage, classifyChatClose, chatBackoffDelayMs,
  *   chatCodePointLength
  *
+ * Participants and publish control:
+ *
+ *   LvsParticipantsClient — ListParticipants / GetParticipant, revokePublish /
+ *                      grantPublish, createParticipantToken (owner credential
+ *                      for the writes)
+ *   LvsRequestError, LvsAttributesError, validateParticipantAttributes,
+ *   PARTICIPANT_ATTRIBUTE_LIMITS, PARTICIPANTS_MAX_PAGE_SIZE,
+ *   PUBLISH_REASON_MAX_LENGTH
+ *
  * The package ships as ESM source only — no build step, no CJS entry.
  * Modern Node (>=20) and bundlers consume it directly via the exports map.
  */
@@ -55,8 +64,16 @@ export {
   chatBackoffDelayMs,
   chatCodePointLength,
 } from './chat.js';
-
-// Must equal package.json "version" — test/exports-match-typings.test.js
-// enforces it. A literal rather than a JSON import so the package stays
-// plain ESM that every bundler and Node >=20 loads without import attributes.
-export const VERSION = '0.5.1';
+export {
+  LvsParticipantsClient,
+  LvsRequestError,
+  PARTICIPANTS_MAX_PAGE_SIZE,
+  PUBLISH_REASON_MAX_LENGTH,
+} from './participants-api.js';
+export {
+  LvsAttributesError,
+  validateParticipantAttributes,
+  PARTICIPANT_ATTRIBUTE_LIMITS,
+} from './attributes.js';
+// VERSION must equal package.json "version" (test/exports-match-typings.test.js).
+export { VERSION, SDK_VERSION, SDK_VERSION_HEADER } from './version.js';

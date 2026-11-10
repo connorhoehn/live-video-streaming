@@ -8,7 +8,7 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 //   AWS IVS limit); a non-integer or non-positive value is a 400.
 //   attributes: string values only, at most 1 KB in total (UTF-8 bytes of
 //   every key plus every value, the IVS limit), keys at most 128 bytes, at
-//   most 64 entries (src/auth/participantTokens.js validateAttributes); 400
+//   most 64 entries (src/auth/participantAttributes.js); 400
 //   otherwise. Carried in the token, shown on the participant resource
 //   (GET /:arn/participants) and on the publisher's producer.added frames.
 //

@@ -13,7 +13,9 @@ export class LvsParticipant {
    * @param {object} opts
    * @param {string} opts.id              Stable participant id (no :screen suffix).
    * @param {boolean} opts.isLocal
-   * @param {object} [opts.attributes]    Free-form claims from the JWT.
+   * @param {object} [opts.attributes]    The participant token's attributes (local: from the
+   *                                      JWT; remote: from producer.added), plus the
+   *                                      server-stamped displayName / userId of a remote.
    * @param {string|null} [opts.channelArn]
    */
   constructor(opts) {
@@ -24,6 +26,9 @@ export class LvsParticipant {
     this.tracks = [];
     this.audioLevel = 0;
     this.connectionQuality = 'unknown';
+    // LVS revoked this participant's publishing (stage frame
+    // participant.publish-revoked) and has not granted it back.
+    this.publishRevoked = false;
   }
 
   get hasScreenShare() {

@@ -16,6 +16,12 @@ import type {
   LvsChatPinnedMessage,
   LvsChatSlowModeState,
   LvsChatUserDisconnectedEvent,
+  LvsAuthTokenContext,
+  LvsListParticipantsOptions,
+  LvsListParticipantsResult,
+  LvsParticipantRecord,
+  LvsParticipantsClient,
+  LvsPublishControlResult,
 } from '@connorhoehn/lvs-client';
 
 // -----------------------------------------------------------------------------
@@ -57,7 +63,16 @@ export interface UseLVSHangoutOptions {
   userId: string;
   media?: MediaStreamConstraints;
   baseUrl?: string;
-  getAuthToken?: () => string | Promise<string>;
+  /**
+   * Token provider for every SDK request (else LVSProvider's, else the
+   * hook's own around `stageToken` / `refreshStageToken`). lvs-client calls
+   * it with `{ forceRefresh: true, reason: 'publish-granted' }` for the
+   * first WHIP after the local participant is granted publishing: return a
+   * token minted after the grant — for a /api/sessions participant, from
+   * `POST /api/sessions/:id/refresh-token`, which then mints the publisher
+   * role — not a cached one. The same applies to LVSProvider's provider.
+   */
+  getAuthToken?: (context?: LvsAuthTokenContext) => string | Promise<string>;
   /**
    * Optional refresh hook for long-lived calls. When provided, useLVSHangout
    * lazily refreshes the stage token before each SDK request whose cached
@@ -78,6 +93,12 @@ export interface UseLVSHangoutOptions {
    * with backoff (5 s doubling to 60 s), not on every request. Do not send
    * a `role` in the refresh body: LVS mints the joined role and 409s a
    * different one.
+   *
+   * After a publish grant the hook calls it once more, whatever the token's
+   * remaining life, before the next publish (LVS records the grant against
+   * the session participant, so the refresh then mints a publisher token).
+   * That call's failure fails the publish (`startPublishing` rejects) and is
+   * retried on the next one.
    */
   refreshStageToken?: () => Promise<string>;
   /**
@@ -155,6 +176,14 @@ export interface SessionMember {
   isOwner: boolean;
   displayName: string;
   tracks: SessionTrack[];
+  /**
+   * The participant token's attributes (CreateParticipantToken
+   * `attributes`, string values). For a remote member also the
+   * server-stamped `displayName` / `userId` once known.
+   */
+  attributes: Record<string, unknown>;
+  /** LVS revoked this member's publishing (and has not granted it back). */
+  publishRevoked: boolean;
   connectionQuality: LvsConnectionQuality;
   firstSeenAt?: number;
   /** Legacy alias retained until Wave 7. */
@@ -213,6 +242,32 @@ export interface UseLVSHangoutResult {
   viewerCount: number | null;
   /** True when `viewerCount` was rounded (large audiences) or estimated. */
   viewerCountApproximate: boolean;
+  /**
+   * Whether the local participant may publish now: false while publishing
+   * is revoked, and for a subscriber token until a grant.
+   */
+  canPublish: boolean;
+  /**
+   * True while LVS has revoked the local participant's publishing
+   * (`POST /:arn/participants/:id/revoke-publish`). The call stays up as a
+   * viewer: lvs-client has released the publishers, the hook has stopped
+   * the camera and microphone it acquired, `isCameraEnabled` /
+   * `isScreenSharing` are false, and nothing republishes —
+   * enableCamera / disableCamera / setCameraEnabled / startScreenShare /
+   * replaceLocalVideoTrack do nothing while it holds. A rejoin while
+   * revoked joins as a viewer instead of failing.
+   */
+  publishRevoked: boolean;
+  /** The moderator's reason for the revocation, or null. */
+  publishRevokedReason: string | null;
+  /**
+   * Publish camera + microphone again — after a grant, or after joining
+   * while revoked. Acquires the media (through `transformVideoTrack`); a
+   * grant never publishes by itself. Resolves true when publishing (or
+   * already publishing), false when there is no session or publishing is
+   * still revoked; rejects for media or other WHIP failures.
+   */
+  startPublishing: (opts?: { media?: MediaStreamConstraints }) => Promise<boolean>;
   toggleMute: (muted: boolean) => void;
   toggleCamera: (off: boolean) => void;
   enableCamera: () => Promise<void>;
@@ -404,6 +459,87 @@ export interface UseLVSRecordingsResult {
 }
 /** Lists a channel's recordings via LVS `GET /api/channels/:arn/recordings`. */
 export function useLVSRecordings(opts: UseLVSRecordingsOptions): UseLVSRecordingsResult;
+
+// -----------------------------------------------------------------------------
+// Participants and publish control (lvs-client LvsParticipantsClient)
+// -----------------------------------------------------------------------------
+
+export interface UseLVSParticipantsOptions extends LvsListParticipantsOptions {
+  /** Channel to list. Null = idle, no fetch. */
+  channelArn: string | null;
+  /** Override base URL (else LVSProvider's). */
+  baseUrl?: string;
+  /**
+   * The credential. Stream key / admin / service token: owner-level view,
+   * revoke and grant. A participant token: the reduced view only (revoke /
+   * grant reject with LVS_FORBIDDEN). Keep owner credentials server-side.
+   */
+  authToken?: string | null;
+  /** Called before every request when `authToken` is absent (else LVSProvider's). */
+  getAuthToken?: () => string | Promise<string>;
+  /** False = idle (default true). */
+  enabled?: boolean;
+}
+
+export interface UseLVSParticipantsResult {
+  /** The pages loaded so far, oldest join first. */
+  participants: LvsParticipantRecord[];
+  /** Non-null while there is another page (`loadMore`). */
+  nextToken: string | null;
+  /** The channel's participant store was full when someone joined. */
+  storeTruncated: boolean;
+  isLoading: boolean;
+  /** The last failure's message (list, revoke or grant). */
+  error: string | null;
+  /** Reload the first page. */
+  refetch: () => void;
+  /** Append the next page; resolves false when there is none. */
+  loadMore: () => Promise<boolean>;
+  getParticipant: (participantId: string) => Promise<LvsParticipantRecord>;
+  /** Revoke publishing; the list entry is replaced with the server's answer. */
+  revokePublish: (participantId: string, opts?: { reason?: string }) => Promise<LvsPublishControlResult>;
+  /** Grant publishing back; the list entry is replaced with the server's answer. */
+  grantPublish: (participantId: string, opts?: { reason?: string }) => Promise<LvsPublishControlResult>;
+}
+
+/** A channel's participants and the moderator's publish control. Hooks only, no UI. */
+export function useLVSParticipants(opts: UseLVSParticipantsOptions): UseLVSParticipantsResult;
+
+export interface LVSParticipantsState {
+  participants: readonly LvsParticipantRecord[];
+  nextToken: string | null;
+  storeTruncated: boolean;
+}
+export type LVSParticipantsAction =
+  | { type: 'page'; page: LvsListParticipantsResult; append?: boolean }
+  | { type: 'participant'; participant: LvsParticipantRecord | null }
+  | { type: 'reset' };
+export const EMPTY_PARTICIPANTS_STATE: LVSParticipantsState;
+/** Pure reducer behind useLVSParticipants. */
+export function reduceParticipantsState(state: LVSParticipantsState, action: LVSParticipantsAction): LVSParticipantsState;
+/** The LvsParticipantsClient useLVSParticipants uses (throws when lvs-client lacks it). */
+export function createParticipantsClient(opts: {
+  baseUrl: string;
+  channelArn: string;
+  authToken?: string | null;
+  getAuthToken?: () => string | Promise<string>;
+  fetchImpl?: typeof fetch;
+}): LvsParticipantsClient;
+
+export interface LVSPublishState {
+  canPublish: boolean;
+  publishRevoked: boolean;
+  reason: string | null;
+}
+export type LVSPublishAction =
+  | { type: 'reset'; canPublish?: boolean; publishRevoked?: boolean }
+  | { type: 'revoked'; reason?: string | null }
+  | { type: 'granted' };
+export const EMPTY_PUBLISH_STATE: LVSPublishState;
+/** Pure reducer behind useLVSHangout's canPublish / publishRevoked. */
+export function reducePublishState(state: LVSPublishState, action: LVSPublishAction): LVSPublishState;
+/** True for a publish LVS refused because publishing is revoked (code LVS_PUBLISH_REVOKED). */
+export function isPublishRevokedError(err: unknown): boolean;
 
 export interface UseLVSHlsPlayerOptions {
   /** Channel for DVR playback. Null = idle. */

@@ -126,11 +126,111 @@ if (screen) {
 | `participantUpdated`        | `{ participant }` (name/userId arrived, screen share ended) |
 | `producerStateChanged`      | `{ producerId, participantId, kind, state }`    |
 | `serverGoingAway`           | `{ reason, reconnect, retryAfterMs, reconnectInMs }` — the pod is draining; the stage socket moves by itself, no error |
+| `publishRevoked`            | `{ participantId, userId, reason, participant, isLocal, source }` — LVS revoked someone's publishing (see below) |
+| `publishGranted`            | same payload — publishing granted (back) |
 | `message`                   | any stage-WS frame without a named event        |
 | `error`                     | `err: Error`                                    |
 
 Listeners follow Node-style `on / off / once`. Throwing listeners are
 caught and reported via `error`.
+
+## Participants and publish control
+
+LVS keeps a participant resource per channel (AWS IVS ListParticipants /
+GetParticipant) and lets the channel owner revoke a participant's
+publishing without a kick, and grant it back — the co-host / guest-invite
+flow.
+
+```ts
+import { LvsParticipantsClient } from '@connorhoehn/lvs-client';
+
+// Server side: the stream key (or admin / service token) is an owner credential.
+const owner = new LvsParticipantsClient({ endpoint, channelArn, token: streamKey });
+
+const { participants, nextToken } = await owner.listParticipants({
+  filterByState: 'CONNECTED', filterByPublished: true, maxResults: 50,
+});
+const nia = await owner.getParticipant('nia-j1');       // LVS_NOT_FOUND when unknown
+await owner.revokePublish('nia-j1', { reason: 'off topic' });
+await owner.grantPublish('nia-j1');
+
+// Mint a participant token with attributes (checked before sending).
+const { participantToken } = await owner.createParticipantToken({
+  role: 'publisher', participantId: 'guest-1', displayName: 'Guest', attributes: { seat: 'guest' },
+});
+```
+
+- **Credential.** `token`, or `getAuthToken()` called before every request
+  — the same two options as `LvsClient`, nothing new. The server decides by
+  credential: the stream key, admin or service token may do everything and
+  read the owner-level view (`publishRevoked`, `publishPermission`,
+  `identities`, `connections`, `sdkVersion`, browser / OS); a participant
+  token may list and read the reduced view and is refused revoke, grant and
+  minting (403). `LvsClient` has `listParticipants`, `getParticipant`,
+  `revokePublish` and `grantPublish` too, with its own token: a participant
+  client reads the reduced view; an `LvsClient` built on a stream key (pass
+  `channelArn`) can moderate. Keep owner credentials on a server.
+- **Pages.** `listParticipants` always asks for a page (default
+  `maxResults` 100, the server's maximum) and returns `{ participants,
+  nextToken, storeTruncated }`; pass `nextToken` back for the next.
+  `storeTruncated` is the server's X-LVS-Participants-Truncated, readable
+  only same-origin or outside a browser.
+- **Errors.** Refusals reject with `LvsRequestError`: `code`
+  `LVS_BAD_REQUEST` / `LVS_UNAUTHORIZED` / `LVS_FORBIDDEN` /
+  `LVS_NOT_FOUND` / `LVS_CONFLICT` / `LVS_RATE_LIMITED` / `LVS_UNAVAILABLE` /
+  `LVS_HTTP_ERROR`, `status`, and the server's `serverError` text. Arguments
+  the server would refuse (a bad filter, `maxResults` outside 1–100, a reason
+  over 256 characters) reject locally with `LVS_INVALID_ARGUMENT`.
+- **Attributes.** `validateParticipantAttributes(attrs)` applies the
+  server's bounds (`PARTICIPANT_ATTRIBUTE_LIMITS`: 1024 UTF-8 bytes of keys
+  plus values, keys of 1–128 bytes without control characters, at most 64
+  entries, string values) and throws `LvsAttributesError` (`code:
+  'LVS_INVALID_ATTRIBUTES'`, `reason` naming the rule). `createParticipantToken`
+  runs it first. Remote participants carry the publisher's token attributes
+  in `participant.attributes` (from `producer.added` and the `subscribed`
+  snapshot), next to the server-stamped `displayName` / `userId`.
+
+### When the local participant is revoked or granted
+
+`LvsClient` hears `participant.publish-revoked` / `participant.publish-granted`
+on the stage socket. A frame is about the local participant when it names
+any of its token identities or its user id (a revocation covers every tab of
+the user).
+
+- **Revoked:** the client stops and releases its camera and screen
+  publishers — no WHIP DELETE, LVS already closed the transports — and emits
+  `trackUnpublished` for each track, then `publishRevoked` (`isLocal: true`).
+  It stays connected and keeps viewing. It does not republish. Media tracks
+  stay yours to stop, as with `unpublishCamera()`. `client.canPublish` is
+  false and `client.publishRevoked` true until a grant.
+- **A WHIP refused with `403 { reason: 'publish_revoked' }`** (a publish
+  while revoked, or after rejoining) rejects with `code:
+  'LVS_PUBLISH_REVOKED'`, `final: true`, `status: 403`. It is not retried
+  and not emitted as `error`; `publishRevoked` fires (`source: 'whip'`).
+  Other WHIP refusals keep emitting `error`, now with `status` and the
+  server's `reason`.
+- **Granted:** `publishGranted` (`isLocal: true`), `canPublish` true. Nothing
+  publishes by itself: call `publishCamera()` when the app chooses. That
+  first WHIP calls `getAuthToken({ forceRefresh: true, reason:
+  'publish-granted' })`. **A token provider must then return a token minted
+  after the grant**, not a cached one: for a `/api/sessions` participant,
+  have your backend call `POST /api/sessions/:id/refresh-token`, which mints
+  the publisher role once LVS recorded the grant; a publisher token from
+  `participant-tokens` keeps working as is. Without `getAuthToken` the
+  client keeps using `token`. If the forced call throws, the publish rejects
+  and the next WHIP asks again.
+
+Remote participants: `participant.publishRevoked` follows the frames and
+`participantUpdated` fires when it changes; `publishRevoked` /
+`publishGranted` carry `isLocal: false` (`participant` is null when the
+frame names someone not in the roster).
+
+### SDK version
+
+`LvsClient` reports `SDK_VERSION` (`lvs-client/<VERSION>`) as the
+`X-LVS-SDK-Version` header on WHIP and the stage socket's `?sdkVersion=`
+(browsers cannot set WebSocket headers). LVS shows it as the participant's
+`sdkVersion`.
 
 ## Chat
 

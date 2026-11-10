@@ -13,6 +13,13 @@ export {
 export { useLVSPublisher } from './useLVSPublisher.js';
 export { useLVSSubscriber } from './useLVSSubscriber.js';
 export { useLVSRecordings } from './useLVSRecordings.js';
+export {
+  useLVSParticipants,
+  reduceParticipantsState,
+  createParticipantsClient,
+  EMPTY_PARTICIPANTS_STATE,
+} from './useLVSParticipants.js';
+export { reducePublishState, isPublishRevokedError, EMPTY_PUBLISH_STATE } from './publishPermission.js';
 export { useLVSHlsPlayer } from './useLVSHlsPlayer.js';
 export {
   useLVSChat,
