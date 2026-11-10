@@ -59,6 +59,16 @@ function makeMockRedis() {
       lists.set(key, arr);
       return arr.length;
     },
+    // node-redis v5 LREM: count > 0 removes the first `count` matches.
+    async lRem(key, count, element) {
+      const arr = lists.get(key) || [];
+      let removed = 0;
+      for (let i = 0; i < arr.length && (count === 0 || removed < count);) {
+        if (arr[i] === element) { arr.splice(i, 1); removed += 1; } else { i += 1; }
+      }
+      if (arr.length === 0) lists.delete(key);
+      return removed;
+    },
     _lists: lists,
     _kvs: kvs,
   };
@@ -270,6 +280,80 @@ async function testStructuredLoggingEvents() {
   assert.strictEqual(delta.errors, 0, 'no errors expected');
 }
 
+// A recording persisted (RPUSH) while the sweep is between its lRange and
+// its index update must survive. The sweep used to DEL the list and RPUSH
+// back only the survivors it had read, silently dropping the newcomer.
+async function testConcurrentAppendSurvivesSweep() {
+  const mesh = makeMockRedis();
+  const arn = 'arn:concurrent';
+  const listKey = `recordings:${arn}`;
+  const newcomer = JSON.stringify(makeRecord({
+    recordingId: 'r-new',
+    endedAtIso: '2024-05-31T23:00:00.000Z',
+  }));
+  const dirs = new Set();
+  const fs = {
+    existsSync(p) { return dirs.has(p); },
+    // The slow part of the sweep: deleting media. A finalize on another
+    // pod persists its record meanwhile.
+    rmSync(p) {
+      dirs.delete(p);
+      const arr = mesh.client._lists.get(listKey);
+      arr.push(newcomer);
+    },
+  };
+  const fixed = Date.parse('2024-06-01T00:00:00Z');
+  const gc = new RecordingGc({
+    redisMesh: mesh, outputDir: ROOT, ttlMs: 30 * 24 * 60 * 60 * 1000,
+    fsImpl: fs, now: () => fixed,
+  });
+  const stale = makeRecord({ recordingId: 'r-old', endedAtIso: '2024-01-15T00:00:00.000Z' });
+  const fresh = makeRecord({ recordingId: 'r-fresh2', endedAtIso: '2024-05-31T00:00:00.000Z' });
+  dirs.add(stale.path);
+  await mesh.client.rPush(listKey, [JSON.stringify(stale), JSON.stringify(fresh)]);
+
+  const delta = await gc.runOnce();
+  assert.strictEqual(delta.deleted, 1);
+  const ids = (await mesh.client.lRange(listKey, 0, -1)).map((r) => JSON.parse(r).recordingId);
+  assert.deepStrictEqual(ids, ['r-fresh2', 'r-new'],
+    'only the expired entry is removed; the entry appended mid-sweep survives');
+}
+
+// An entry whose stored string changed between lRange and removal (e.g. a
+// compose or integrity patch LSET it) is not removed by this sweep; the
+// next sweep finds it still expired and removes it then.
+async function testEntryPatchedMidSweepIsNotLost() {
+  const mesh = makeMockRedis();
+  const arn = 'arn:patched';
+  const listKey = `recordings:${arn}`;
+  const stale = makeRecord({ recordingId: 'r-patch', endedAtIso: '2024-01-15T00:00:00.000Z' });
+  let patched = false;
+  const dirs = new Set([stale.path]);
+  const fs = {
+    existsSync(p) { return dirs.has(p); },
+    rmSync(p) {
+      dirs.delete(p);
+      if (!patched) {
+        patched = true;
+        mesh.client._lists.get(listKey)[0] = JSON.stringify({ ...stale, integrity: 'ok' });
+      }
+    },
+  };
+  const fixed = Date.parse('2024-06-01T00:00:00Z');
+  const gc = new RecordingGc({
+    redisMesh: mesh, outputDir: ROOT, ttlMs: 30 * 24 * 60 * 60 * 1000,
+    fsImpl: fs, now: () => fixed,
+  });
+  await mesh.client.rPush(listKey, JSON.stringify(stale));
+
+  await gc.runOnce();
+  assert.strictEqual((await mesh.client.lRange(listKey, 0, -1)).length, 1,
+    'a patched entry is not matched by this sweep');
+  await gc.runOnce();
+  assert.strictEqual((await mesh.client.lRange(listKey, 0, -1)).length, 0,
+    'the following sweep removes it');
+}
+
 async function main() {
   console.log('\n=== recording-gc (hub#144, hub#1251) ===');
   const results = [];
@@ -280,6 +364,8 @@ async function main() {
   results.push(await runTest('runOnce no-op when redis absent', testNoOpWithoutRedis));
   results.push(await runTest('empty list yields no errors', testEmptyKeyRangeIsBenign));
   results.push(await runTest('structured logging events emitted', testStructuredLoggingEvents));
+  results.push(await runTest('record appended mid-sweep survives the index update', testConcurrentAppendSurvivesSweep));
+  results.push(await runTest('entry patched mid-sweep is removed by the next sweep', testEntryPatchedMidSweepIsNotLost));
 
   const passed = results.filter(Boolean).length;
   const total = results.length;

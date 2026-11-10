@@ -51,6 +51,15 @@ function makeMockRedis() {
       lists.set(key, arr);
       return arr.length;
     },
+    async lRem(key, count, element) {
+      const arr = lists.get(key) || [];
+      let removed = 0;
+      for (let i = 0; i < arr.length && (count === 0 || removed < count);) {
+        if (arr[i] === element) { arr.splice(i, 1); removed += 1; } else { i += 1; }
+      }
+      if (arr.length === 0) lists.delete(key);
+      return removed;
+    },
     _lists: lists,
   };
   return { connected: true, client };
@@ -304,6 +313,125 @@ async function testBackendFactoryThrowOnConstruct() {
   assert.strictEqual((mesh.client._lists.get(`recordings:${arn}`) || []).length, 1);
 }
 
+// Per-peer recordings keep segments[] empty on purpose; their media is in
+// tracks[] (one leg per participant), composedSegment, thumbnailKey, and the
+// transcription worker's transcript.json beside them. A backend without
+// prefix deletion must still get every one of those keys.
+async function testPerPeerObjectsDeletedByKey() {
+  const mesh = makeMockRedis();
+  const fs = makeMockFs();
+  const backendFactory = makeMockBackendFactory();
+  const fixed = Date.parse('2024-06-01T00:00:00Z');
+  const gc = new RecordingGc({
+    redisMesh: mesh, outputDir: ROOT, ttlMs: 30 * 24 * 60 * 60 * 1000,
+    nodeId: 'test', fsImpl: fs, now: () => fixed, backendFactory,
+  });
+  const arn = 'arn:local:ivs:channel/hangout-1';
+  const safe = 'arn_local_ivs_channel_hangout-1';
+  const recordingId = '2024-04-01T00-00-00-000Z-abcd1234';
+  const record = {
+    recordingId, arn,
+    endedAt: '2024-04-01T00:10:00.000Z',
+    destination: 's3',
+    segments: [],
+    tracks: [
+      { legId: 'leg-001', key: `${safe}/${recordingId}/peer_leg-001.mp4`, url: 's3://b/1', size: 10 },
+      { legId: 'leg-002', key: `${safe}/${recordingId}/peer_leg-002.mp4`, url: 's3://b/2', size: 10 },
+    ],
+    composeStatus: 'ok',
+    composedSegment: { key: `${safe}/${recordingId}/composed.mp4`, url: 's3://b/c', size: 20 },
+    thumbnailKey: `${safe}/${recordingId}/thumbnail.jpg`,
+    path: path.join(ROOT, safe, recordingId),
+    _storage: { destination: 's3', s3: { bucket: 'b', region: 'us-east-1' } },
+  };
+  mesh.client._lists.set(`recordings:${arn}`, [JSON.stringify(record)]);
+
+  const delta = await gc.runOnce();
+  assert.strictEqual(delta.deleted, 1);
+  assert.deepStrictEqual(backendFactory._deletedKeys.sort(), [
+    `${safe}/${recordingId}/composed.mp4`,
+    `${safe}/${recordingId}/peer_leg-001.mp4`,
+    `${safe}/${recordingId}/peer_leg-002.mp4`,
+    `${safe}/${recordingId}/thumbnail.jpg`,
+    `${safe}/${recordingId}/transcript.json`,
+  ]);
+}
+
+// With a channel s3.prefix, RecordingManager._segmentKey writes segments as
+// `<prefix>/<recordingId>/<file>` and the S3 backend prepends <prefix> again,
+// while legs/thumbnail/composed are `<arnSafe>/<recordingId>/<file>`. Prefix
+// deletion must cover both directories, and only directories that end at
+// the recording id.
+async function testPrefixDeleteCoversBothKeyLayouts() {
+  const mesh = makeMockRedis();
+  const fs = makeMockFs();
+  const prefixCalls = [];
+  const deleted = [];
+  const backendFactory = () => ({
+    async delete(key) { deleted.push(key); },
+    async deletePrefix(prefix, opts) { prefixCalls.push({ prefix, recordingId: opts && opts.recordingId }); return { deleted: 1 }; },
+  });
+  const fixed = Date.parse('2024-06-01T00:00:00Z');
+  const gc = new RecordingGc({
+    redisMesh: mesh, outputDir: ROOT, ttlMs: 30 * 24 * 60 * 60 * 1000,
+    nodeId: 'test', fsImpl: fs, now: () => fixed, backendFactory,
+  });
+  const arn = 'arn:aws:ivs:us-east-1:1:channel/abc';
+  const safe = 'arn_aws_ivs_us-east-1_1_channel_abc';
+  const recordingId = 'rec-prefixed';
+  const record = {
+    recordingId, arn,
+    endedAt: '2024-04-01T00:10:00.000Z',
+    destination: 's3',
+    segments: [
+      { key: `recs/${recordingId}/recording_00000.mp4`, url: 's3://b/recs/recs/x', size: 5 },
+      { key: `recs/${recordingId}/recording_00001.mp4`, url: 's3://b/recs/recs/y', size: 5 },
+    ],
+    thumbnailKey: `${safe}/${recordingId}/thumbnail.jpg`,
+    path: path.join(ROOT, safe, recordingId),
+    _storage: { destination: 's3', s3: { bucket: 'b', region: 'us-east-1', prefix: 'recs' } },
+  };
+  mesh.client._lists.set(`recordings:${arn}`, [JSON.stringify(record)]);
+
+  const delta = await gc.runOnce();
+  assert.strictEqual(delta.deleted, 1);
+  assert.deepStrictEqual(prefixCalls.map((c) => c.prefix).sort(),
+    [`${safe}/${recordingId}`, `recs/${recordingId}`]);
+  assert.ok(prefixCalls.every((c) => c.recordingId === recordingId));
+  assert.deepStrictEqual(deleted, [], 'every referenced key sits under a deleted prefix');
+}
+
+// A recording id that could widen the prefix (empty, '..', a slash) gets no
+// prefix delete at all — only its exact referenced keys.
+async function testUnsafeRecordingIdNeverWidensPrefix() {
+  const mesh = makeMockRedis();
+  const fs = makeMockFs();
+  const prefixCalls = [];
+  const deleted = [];
+  const backendFactory = () => ({
+    async delete(key) { deleted.push(key); },
+    async deletePrefix(prefix) { prefixCalls.push(prefix); return { deleted: 0 }; },
+  });
+  const fixed = Date.parse('2024-06-01T00:00:00Z');
+  const gc = new RecordingGc({
+    redisMesh: mesh, outputDir: ROOT, ttlMs: 30 * 24 * 60 * 60 * 1000,
+    nodeId: 'test', fsImpl: fs, now: () => fixed, backendFactory,
+  });
+  for (const recordingId of ['', '..', 'a/b']) {
+    const arn = `arn:unsafe:${recordingId.length}${recordingId === 'a/b' ? 'x' : ''}`;
+    mesh.client._lists.set(`recordings:${arn}`, [JSON.stringify({
+      recordingId, arn,
+      endedAt: '2024-04-01T00:10:00.000Z',
+      destination: 's3',
+      segments: [{ key: 'chan/whatever/recording_00000.mp4', url: 's3://b/k', size: 1 }],
+      _storage: { destination: 's3', s3: { bucket: 'b', region: 'us-east-1' } },
+    })]);
+  }
+  await gc.runOnce();
+  assert.deepStrictEqual(prefixCalls, [], 'no prefix delete for an unsafe recording id');
+  assert.strictEqual(deleted.length, 3, 'the referenced key is still deleted');
+}
+
 async function main() {
   console.log('\n=== RecordingGc cloud-storage deletion ===');
   const cases = [
@@ -313,6 +441,9 @@ async function main() {
     ['partial S3-delete failure retains Redis entry', testCloudDeleteFailureRetainsEntry],
     ['malformed _storage (missing bucket) is rejected, not silent', testCloudDeleteRejectsMissingBucket],
     ['backend construct throw retains entry', testBackendFactoryThrowOnConstruct],
+    ['per-peer legs, composed, thumbnail and transcript deleted by key', testPerPeerObjectsDeletedByKey],
+    ['prefix delete covers double-prefixed segment keys and leg/thumbnail keys', testPrefixDeleteCoversBothKeyLayouts],
+    ['unsafe recording id never widens a prefix delete', testUnsafeRecordingIdNeverWidensPrefix],
   ];
   const results = [];
   for (const [name, fn] of cases) {

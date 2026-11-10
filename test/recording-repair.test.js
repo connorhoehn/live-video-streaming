@@ -8,6 +8,10 @@
  *   - repairFn explicit-giveup (resolves repaired:false) triggers
  *     onTerminal with 'truncated' without exhausting attempts.
  *   - Entries not yet due are returned to the tail.
+ *   - The queue is keyed per node; another node never pops the entry.
+ *   - Entries left on the old cluster-global key are routed to their node.
+ *   - A local file that is missing on this pod drops the entry without
+ *     marking the recording truncated.
  *
  * Mirrors test/recording-upload-retry.test.js' Redis-list mock + drain
  * cadence to keep operational reasoning identical across the two queues.
@@ -64,8 +68,11 @@ function readCounter(label) {
   return key && typeof data[key].value === 'number' ? data[key].value : 0;
 }
 
+// The queue is per node: only the pod that holds the file may process it.
+const QK = 'recording-repair:test-node';
+
 async function unblockAll(redisMesh) {
-  const list = redisMesh._lists['recording-repair'];
+  const list = redisMesh._lists[QK];
   if (!list) return;
   for (let i = 0; i < list.length; i++) {
     const e = JSON.parse(list[i]);
@@ -108,7 +115,7 @@ async function testSucceedsOnThirdAttempt() {
   repair.stop();
 
   assert.strictEqual(attempts, 3, 'repair called exactly 3 times');
-  assert.strictEqual(redisMesh._lists['recording-repair'].length, 0, 'queue drained');
+  assert.strictEqual(redisMesh._lists[QK].length, 0, 'queue drained');
 
   const successAfter = readCounter('success');
   const failAfter = readCounter('fail');
@@ -152,7 +159,7 @@ async function testExhaustedAfterMaxAttemptsFiresTerminal() {
   repair.stop();
 
   assert.strictEqual(attempts, 3, 'repair called maxAttempts times');
-  assert.strictEqual(redisMesh._lists['recording-repair'].length, 0, 'entry dropped');
+  assert.strictEqual(redisMesh._lists[QK].length, 0, 'entry dropped');
   assert.strictEqual(readCounter('exhausted') - exhaustedBefore, 1, 'exhausted counter +1');
   assert.strictEqual(terminalCalls.length, 1, 'onTerminal fired exactly once');
   assert.strictEqual(terminalCalls[0].integrity, 'truncated', 'terminal integrity is truncated');
@@ -196,7 +203,7 @@ async function testExplicitGiveupFiresTerminalWithoutExhaustion() {
   repair.stop();
 
   assert.strictEqual(attempts, 1, 'repair called once (explicit giveup)');
-  assert.strictEqual(redisMesh._lists['recording-repair'].length, 0, 'entry not re-queued');
+  assert.strictEqual(redisMesh._lists[QK].length, 0, 'entry not re-queued');
   assert.strictEqual(readCounter('exhausted') - exhaustedBefore, 1, 'exhausted counter +1');
   assert.strictEqual(terminalCalls.length, 1, 'onTerminal fired exactly once');
   assert.strictEqual(terminalCalls[0].integrity, 'truncated', 'terminal integrity is truncated');
@@ -228,7 +235,91 @@ async function testNotYetDueRequeued() {
   repair.stop();
 
   assert.strictEqual(attempts, 0, 'repair NOT called — entry still gated by nextAttemptAt');
-  assert.strictEqual(redisMesh._lists['recording-repair'].length, 1, 'entry returned to the tail');
+  assert.strictEqual(redisMesh._lists[QK].length, 1, 'entry returned to the tail');
+}
+
+const path = require('path');
+const MISSING = path.join(__dirname, 'no-such-recording-file.mp4');
+
+async function testOtherNodeNeverPopsTheEntry() {
+  const redisMesh = mockRedisMesh();
+  let calls = 0;
+  const owner = new RecordingRepair({ redisMesh, nodeId: 'pod-a', intervalMs: 1000 });
+  const other = new RecordingRepair({ redisMesh, nodeId: 'pod-b', intervalMs: 1000 });
+  await owner.enqueue({ arn: 'arn:x', recordingId: 'rec-a', localPath: __filename, destination: 's3', s3Key: 'k' });
+  const q = redisMesh._lists['recording-repair:pod-a'];
+  q[0] = JSON.stringify({ ...JSON.parse(q[0]), nextAttemptAt: 0 });
+
+  other.start(async () => { calls++; return { repaired: false, message: 'local file missing' }; });
+  await other._drain();
+  other.stop();
+  assert.strictEqual(calls, 0, 'pod-b never sees pod-a\'s entry');
+  assert.strictEqual(redisMesh._lists['recording-repair:pod-a'].length, 1, 'entry still queued for pod-a');
+
+  owner.start(async () => { calls++; return { repaired: true }; });
+  await owner._drain();
+  owner.stop();
+  assert.strictEqual(calls, 1, 'pod-a repairs it');
+}
+
+async function testLegacyGlobalEntriesRoutedToTheirNode() {
+  const redisMesh = mockRedisMesh();
+  const mine = { arn: 'arn:x', recordingId: 'rec-mine', localPath: __filename, s3Key: 'k1', attempts: 0, nextAttemptAt: 0, nodeId: 'test-node' };
+  const theirs = { arn: 'arn:x', recordingId: 'rec-theirs', localPath: '/elsewhere/x.mp4', s3Key: 'k2', attempts: 0, nextAttemptAt: 0, nodeId: 'pod-z' };
+  await redisMesh.client.rPush('recording-repair', JSON.stringify(mine));
+  await redisMesh.client.rPush('recording-repair', JSON.stringify(theirs));
+  const seen = [];
+  const terminal = [];
+  const repair = new RecordingRepair({
+    redisMesh, nodeId: 'test-node', intervalMs: 1000,
+    onTerminal: async (arn, recordingId, integrity) => terminal.push({ recordingId, integrity }),
+  });
+  repair.start(async (entry) => { seen.push(entry.recordingId); return { repaired: true }; });
+  await repair._drain();
+  repair.stop();
+  assert.deepStrictEqual(seen, ['rec-mine'], 'only this node\'s entry is repaired here');
+  assert.strictEqual((redisMesh._lists['recording-repair'] || []).length, 0, 'legacy key drained');
+  const routed = (redisMesh._lists['recording-repair:pod-z'] || []).map((r) => JSON.parse(r).recordingId);
+  assert.deepStrictEqual(routed, ['rec-theirs'], 'the other node\'s entry moved to its own queue');
+  assert.deepStrictEqual(terminal, [], 'nothing marked truncated');
+}
+
+async function testMissingLocalFileIsNotTruncation() {
+  const redisMesh = mockRedisMesh();
+  const missingBefore = readCounter('local_missing');
+  let calls = 0;
+  const terminal = [];
+  const repair = new RecordingRepair({
+    redisMesh, nodeId: 'test-node', intervalMs: 1000,
+    onTerminal: async (arn, recordingId, integrity) => terminal.push(integrity),
+  });
+  await repair.enqueue({ arn: 'arn:x', recordingId: 'rec-gone', localPath: MISSING, destination: 's3', s3Key: 'k' });
+  repair.start(async () => { calls++; return { repaired: false, message: 'local file missing' }; });
+  await unblockAll(redisMesh); await repair._drain();
+  repair.stop();
+  assert.strictEqual(calls, 0, 'nothing to re-mux, repairFn not called');
+  assert.deepStrictEqual(terminal, [], 'a missing file is not a failed repair — integrity is left as is');
+  assert.strictEqual(redisMesh._lists[QK].length, 0, 'entry dropped');
+  assert.strictEqual(readCounter('local_missing') - missingBefore, 1, 'counted as local_missing');
+}
+
+async function testFileVanishingDuringRepairIsNotTruncation() {
+  const redisMesh = mockRedisMesh();
+  const fs = require('fs');
+  const os = require('os');
+  const tmp = path.join(os.tmpdir(), `repair-vanish-${process.pid}.mp4`);
+  fs.writeFileSync(tmp, 'x');
+  const terminal = [];
+  const repair = new RecordingRepair({
+    redisMesh, nodeId: 'test-node', intervalMs: 1000,
+    onTerminal: async (arn, recordingId, integrity) => terminal.push(integrity),
+  });
+  await repair.enqueue({ arn: 'arn:x', recordingId: 'rec-v', localPath: tmp, destination: 's3', s3Key: 'k' });
+  repair.start(async () => { fs.unlinkSync(tmp); return { repaired: false, message: 'local file missing' }; });
+  await unblockAll(redisMesh); await repair._drain();
+  repair.stop();
+  assert.deepStrictEqual(terminal, [], 'not marked truncated');
+  assert.strictEqual(redisMesh._lists[QK].length, 0, 'entry dropped');
 }
 
 async function run() {
@@ -238,6 +329,10 @@ async function run() {
     ['exhausted after maxAttempts fires onTerminal(truncated)', testExhaustedAfterMaxAttemptsFiresTerminal],
     ['repairFn explicit-giveup fires onTerminal(truncated) without exhausting attempts', testExplicitGiveupFiresTerminalWithoutExhaustion],
     ['entry not-yet-due is requeued and not invoked', testNotYetDueRequeued],
+    ['another node never pops the entry', testOtherNodeNeverPopsTheEntry],
+    ['legacy cluster-global entries are routed to their node', testLegacyGlobalEntriesRoutedToTheirNode],
+    ['missing local file drops the entry without marking truncated', testMissingLocalFileIsNotTruncation],
+    ['file vanishing during repair is not truncation', testFileVanishingDuringRepairIsNotTruncation],
   ];
   let passed = 0, failed = 0;
   for (const [name, fn] of tests) {

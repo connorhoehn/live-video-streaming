@@ -36,6 +36,11 @@ const metrics = require('../observability/metrics');
 // recording-upload-retry queue's metric.
 const clusterMetrics = require('../observability/cluster-metrics');
 const { probeAll } = require('./integrityProbe');
+const {
+  releaseLocalMedia,
+  deleteAfterUploadEnabled,
+  LocalRecordingJanitor,
+} = require('./localMediaRelease');
 // Wave 8 Stream 8.7 — crash recovery registry. Optional: when present, every
 // recording start registers a lease with a 30s TTL; every clean finalize
 // releases it. Orphaned leases (pod died mid-recording) are adopted by the
@@ -446,6 +451,11 @@ class RecordingManager {
     // background compose never completed. Null until started.
     this._composeReaperTimer = null;
     this._composeReaperRunning = false;
+    // recordingId -> number of runComposeJob calls in flight on this pod.
+    // Local media is never released while a compose reads it.
+    this._composeInProgress = new Map();
+    // Per-pod LocalRecordingJanitor, started with the tick loop.
+    this._localJanitor = null;
     // K14: arn -> true. Set by `requestChannel(arn)` (called from WHIP
     // handler after producer-create). Tick loop retries startRecording
     // every interval until success — covers the DTLS-handshake race that
@@ -1922,6 +1932,19 @@ class RecordingManager {
     // webhook consumer could play, same as the prune path above.
     const emitCompletedWebhook = !deferCompletedWebhook && !(hasZeroTracks && hasZeroSegments);
 
+    // hub#1275 — a degraded recording's first uploaded segment is handed to
+    // the mux-repair queue below (after persist). Say so on the record:
+    // the repair re-muxes the LOCAL file, so localMediaRelease must keep it
+    // until the repair flips `integrity` to ok/truncated. 'none' = nothing
+    // will repair it (per-peer, nothing uploaded, or no queue wired).
+    // composed.mp4 isn't a repair target — it's regenerated from per-leg
+    // sources by the compose job, so a broken composed is fixed by
+    // recomposing, not by re-muxing the broken artifact.
+    const repairTarget = (integrity === 'degraded' && this.recordingRepair && entries[0] && s.segments[0])
+      ? { localPath: path.join(s.segDir, entries[0]), s3Key: s.segments[0].key }
+      : null;
+    if (integrity === 'degraded') record.muxRepair = repairTarget ? 'queued' : 'none';
+
     await this._persistRecord(arn, record);
 
     // v3: kick off the windowed compose pipeline in the background. The
@@ -1930,7 +1953,8 @@ class RecordingManager {
     // flipping composeStatus to 'ok' / 'failed' + writing composedSegment.
     // Fire-and-forget — finalize returns immediately so the FE can show
     // the new recording without waiting on ffmpeg.
-    if (willComposeInBackground && Array.isArray(record.tracks) && record.tracks.length >= 1) {
+    const composeKicked = willComposeInBackground && Array.isArray(record.tracks) && record.tracks.length >= 1;
+    if (composeKicked) {
       // Emit recording.compose.queued so the FE can render a
       // "Composing…" badge immediately, before the ffmpeg job actually
       // starts. The event is also the first signal the recordings list
@@ -1978,27 +2002,22 @@ class RecordingManager {
     // when compose ran, else the first uploaded segment. The repair worker
     // will re-mux the local file and (on success) re-upload to the same
     // s3Key, then flip integrity to `ok`.
+    // If the enqueue fails the record still says muxRepair:'queued', which
+    // only keeps the local file (the janitor never releases it) — the safe
+    // side of that error.
+    let repairQueued = false;
     if (integrity === 'degraded' && this.recordingRepair) {
-      let repairLocal = null;
-      let repairKey = null;
-      if (entries[0] && s.segments[0]) {
-        repairLocal = path.join(s.segDir, entries[0]);
-        repairKey = s.segments[0].key;
-      }
-      // composed.mp4 isn't a repair target anymore — it's regenerated
-      // from per-leg sources by the compose job, so a broken composed
-      // is fixed by recomposing, not by re-muxing the broken artifact.
-      if (repairLocal && repairKey) {
+      if (repairTarget) {
         try {
-          await this.recordingRepair.enqueue({
+          repairQueued = (await this.recordingRepair.enqueue({
             arn,
             recordingId: record.recordingId,
-            localPath: repairLocal,
+            localPath: repairTarget.localPath,
             destination: record.destination,
-            s3Key: repairKey,
+            s3Key: repairTarget.s3Key,
             integrity,
             probedDurationMs: record.probedDurationMs,
-          });
+          })) !== false;
         } catch (enqErr) {
           log.warn({ arn, err: enqErr.message }, 'repair enqueue failed');
         }
@@ -2091,6 +2110,13 @@ class RecordingManager {
     });
 
     try { fs.unlinkSync(s.sdpPath); } catch (_) {}
+
+    // Everything that reads this recording's local media at finalize (probe,
+    // thumbnail, uploads) is done. With a background compose queued the
+    // legs are still needed; the compose job releases them when it is done.
+    if (!composeKicked) {
+      this._releaseUploadedLocalMedia(record, s.segDir, { repairQueued });
+    }
 
       // hub#1255 — close stage 3 "manifest" and the overall finalize tail.
       // The manifest stage covers integrity probe + _persistRecord +
@@ -4082,7 +4108,33 @@ class RecordingManager {
    *
    * Returns: { ok, composedSegment?, composeStatus, report, error? }
    */
-  async runComposeJob({
+  /**
+   * Run one compose (see _runComposeJob). Tracks the job so local media is
+   * not released under it, and once a compose succeeds with its output in
+   * storage, releases the legs and composed file this pod no longer needs.
+   */
+  async runComposeJob(opts = {}) {
+    const id = opts.recordingId;
+    if (!this._composeInProgress) this._composeInProgress = new Map();
+    this._composeInProgress.set(id, (this._composeInProgress.get(id) || 0) + 1);
+    try {
+      const result = await this._runComposeJob(opts);
+      if (result && result.ok && result.composeStatus === 'ok' && opts.segDir
+          && this._composeInProgress.get(id) === 1) {
+        let record = null;
+        try { record = JSON.parse(fs.readFileSync(path.join(opts.segDir, 'record.json'), 'utf8')); }
+        catch (_) { /* no on-disk record: keep everything */ }
+        if (record) this._releaseUploadedLocalMedia(record, opts.segDir);
+      }
+      return result;
+    } finally {
+      const n = (this._composeInProgress.get(id) || 1) - 1;
+      if (n > 0) this._composeInProgress.set(id, n);
+      else this._composeInProgress.delete(id);
+    }
+  }
+
+  async _runComposeJob({
     arn,
     recordingId,
     segDir,
@@ -4857,6 +4909,9 @@ class RecordingManager {
     log.info({ arn: entry.arn, recordingId: entry.recordingId, key: seg.key, uploadStatus: rec.uploadStatus },
       'retried segment stored; recording record patched');
     if (webhookProfile) this._emitRecordingCompleted(entry.arn, rec, webhookProfile);
+    if (rec.uploadStatus === 'ok') {
+      this._releaseUploadedLocalMedia(rec, rec.path || this.recordingDir(entry.arn, entry.recordingId));
+    }
   }
 
   /**
@@ -5174,10 +5229,54 @@ class RecordingManager {
   startTickLoop(intervalMs = 1000) {
     if (this._tickTimer) return;
     this._tickTimer = setInterval(() => this.tick().catch(() => {}), intervalMs);
+    this.startLocalJanitor();
+  }
+
+  /**
+   * Delete this recording's local files that storage verifiably holds
+   * (localMediaRelease 'after-upload' mode). Never throws; a no-op for a
+   * local destination, with RECORDING_DELETE_LOCAL_AFTER_UPLOAD=false, or
+   * while a compose for the recording is running on this pod.
+   */
+  _releaseUploadedLocalMedia(record, segDir, { repairQueued } = {}) {
+    if (!record || !segDir || !deleteAfterUploadEnabled()) return null;
+    if (this._composeInProgress && (this._composeInProgress.get(record.recordingId) || 0) > 1) return null;
+    try {
+      const r = releaseLocalMedia(record, segDir, { mode: 'after-upload', repairQueued, root: this.outputDir });
+      if (r.removed.length > 0 || r.kept.length > 0) {
+        log.info({ recordingId: record.recordingId, removed: r.removed, kept: r.kept, blocker: r.blocker },
+          'local recording media released after upload');
+      }
+      return r;
+    } catch (err) {
+      log.warn({ recordingId: record.recordingId, err: err.message }, 'local media release failed');
+      return null;
+    }
+  }
+
+  /**
+   * Start the per-pod LocalRecordingJanitor (every pod, not leader-elected).
+   * Off unless RECORDING_LOCAL_JANITOR_ENABLED=true: the recording media
+   * routes still serve from this pod's disk, so removing uploaded files makes
+   * an S3 recording unplayable through them. Turn on once playback is served
+   * from storage.
+   */
+  startLocalJanitor() {
+    if (this._localJanitor) return this._localJanitor;
+    const v = process.env.RECORDING_LOCAL_JANITOR_ENABLED;
+    if (v == null || !/^(1|true|on|yes)$/i.test(String(v).trim())) return null;
+    this._localJanitor = new LocalRecordingJanitor({
+      outputDir: this.outputDir,
+      isBusy: (recordingId) => (this._composeInProgress && this._composeInProgress.has(recordingId))
+        || [...this.activeRecordings.values()].some((s) => s && s.recordingId === recordingId),
+    });
+    this._localJanitor.start();
+    return this._localJanitor;
   }
 
   async stopAll() {
     if (this._tickTimer) { clearInterval(this._tickTimer); this._tickTimer = null; }
+    if (this._localJanitor) { this._localJanitor.stop(); this._localJanitor = null; }
     this.stopComposeReaper();
     for (const arn of [...this.activeRecordings.keys()]) {
       await this.stopRecording(arn).catch(() => {});

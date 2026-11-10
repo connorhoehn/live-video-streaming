@@ -16,6 +16,16 @@
 // Same shape: Redis-backed queue, periodic drain, exponential backoff, callers
 // supply the actual repair function via .start(repairFn).
 //
+// The queue is per node (`recording-repair:<nodeId>`), like upload-retry's:
+// the file to re-mux is on the disk of the pod that recorded it, so only
+// that pod may pop the entry. A single cluster-global list let any pod pop
+// it, find no file, and commit the recording to `truncated` permanently.
+// Entries still on the old global key are moved to their node's queue.
+//
+// A local file that is missing on the owning pod (emptyDir wiped by a
+// restart, already cleaned up) is NOT a failed repair: the entry is dropped,
+// counted as `local_missing`, and the recording's integrity is left as is.
+//
 // Wire:
 //   const repair = new RecordingRepair({ redisMesh, nodeId });
 //   repair.start(async (entry) => doRepair(entry));   // see src/app.js
@@ -25,18 +35,27 @@
 
 'use strict';
 
+const fs = require('fs');
 const clusterMetrics = require('../observability/cluster-metrics');
 const log = require('../log').child({ subsystem: 'recording-repair' });
 
+// Cluster-global key used before the queue was split per node; drained into
+// the per-node queues for back-compat with entries enqueued by older pods.
 const QUEUE_KEY = 'recording-repair';
+
+function queueKey(nodeId) {
+  return `${QUEUE_KEY}:${nodeId || process.env.NODE_ID || 'unknown'}`;
+}
 // Repair is best-effort and not user-visible during the retry window — back
 // off harder than upload-retry so we don't hammer ffmpeg under load. ms.
 const BACKOFF_MS = [10000, 30000, 90000, 300000, 900000];
 
 class RecordingRepair {
-  constructor({ redisMesh, nodeId, intervalMs = 60000, maxAttempts = 3, onTerminal = null } = {}) {
+  constructor({ redisMesh, nodeId, intervalMs = 60000, maxAttempts = 3, onTerminal = null, existsFn = fs.existsSync } = {}) {
     this.redisMesh = redisMesh || null;
-    this.nodeId = nodeId || null;
+    this.nodeId = nodeId || process.env.NODE_ID || 'unknown';
+    this._queueKey = queueKey(this.nodeId);
+    this._exists = existsFn;
     this.intervalMs = intervalMs;
     this.maxAttempts = maxAttempts;
     // onTerminal: (arn, recordingId, integrity) => Promise. Invoked when a
@@ -79,7 +98,7 @@ class RecordingRepair {
       enqueuedAt: Date.now(),
     };
     try {
-      await client.rPush(QUEUE_KEY, JSON.stringify(entry));
+      await client.rPush(this._queueKey, JSON.stringify(entry));
       log.info({ arn, recordingId, integrity, probedDurationMs }, 'recording enqueued for mux-repair');
       return true;
     } catch (err) {
@@ -127,6 +146,52 @@ class RecordingRepair {
     }
   }
 
+  _localMissing(entry) {
+    if (!entry || !entry.localPath) return false;
+    try { return !this._exists(entry.localPath); } catch (_) { return false; }
+  }
+
+  _dropMissing(entry, stage) {
+    clusterMetrics.incRecordingRepair('local_missing');
+    log.warn({
+      arn: entry.arn, recordingId: entry.recordingId, localPath: entry.localPath,
+      nodeId: this.nodeId, stage,
+    }, 'mux-repair source file not on this pod — entry dropped, integrity left unchanged');
+  }
+
+  /**
+   * Move entries from the old cluster-global key to the queue of the node
+   * that enqueued them. Entries without a nodeId cannot be routed: this pod
+   * keeps the ones whose file it has and drops the rest (without marking
+   * them truncated).
+   */
+  async _routeLegacyEntries(client) {
+    let len = 0;
+    try { len = await client.lLen(QUEUE_KEY); } catch (_) { return; }
+    for (let i = 0; i < len; i++) {
+      let raw;
+      try { raw = await client.lPop(QUEUE_KEY); } catch (_) { return; }
+      if (!raw) return;
+      let entry;
+      try { entry = JSON.parse(raw); }
+      catch (err) {
+        log.warn({ err: err.message }, 'dropping malformed legacy entry');
+        continue;
+      }
+      let target = null;
+      if (entry.nodeId) target = queueKey(entry.nodeId);
+      else if (!this._localMissing(entry)) target = this._queueKey;
+      if (!target) {
+        this._dropMissing(entry, 'legacy-route');
+        continue;
+      }
+      try { await client.rPush(target, raw); }
+      catch (err) {
+        log.error({ err: err.message, recordingId: entry.recordingId }, 'legacy entry re-route failed');
+      }
+    }
+  }
+
   /**
    * Drain pass. Pops every entry that's due, attempts the repair, and
    * re-queues with backoff on transient failure. Mirrors recording-upload-retry's
@@ -139,10 +204,12 @@ class RecordingRepair {
     try {
       const client = this._client();
       if (!client || !this._repairFn) return;
+      await this._routeLegacyEntries(client);
+      const key = this._queueKey;
       let len = 0;
-      try { len = await client.lLen(QUEUE_KEY); } catch (_) { return; }
+      try { len = await client.lLen(key); } catch (_) { return; }
       for (let i = 0; i < len; i++) {
-        const raw = await client.lPop(QUEUE_KEY);
+        const raw = await client.lPop(key);
         if (!raw) break;
         let entry;
         try { entry = JSON.parse(raw); }
@@ -153,7 +220,11 @@ class RecordingRepair {
         const now = Date.now();
         if (entry.nextAttemptAt && entry.nextAttemptAt > now) {
           // Not yet due — push back at the tail unchanged.
-          try { await client.rPush(QUEUE_KEY, raw); } catch (_) {}
+          try { await client.rPush(key, raw); } catch (_) {}
+          continue;
+        }
+        if (this._localMissing(entry)) {
+          this._dropMissing(entry, 'before-repair');
           continue;
         }
         try {
@@ -164,6 +235,10 @@ class RecordingRepair {
               arn: entry.arn, recordingId: entry.recordingId,
               attempts: entry.attempts + 1,
             }, 'mux-repair succeeded');
+          } else if (this._localMissing(entry)) {
+            // The file went away while we were working on it — still not
+            // evidence that the recording is unrepairable.
+            this._dropMissing(entry, 'during-repair');
           } else {
             // repairFn explicitly gave up (not a thrown error) — recording is
             // unrepairable, flip to truncated and stop retrying.
@@ -176,6 +251,10 @@ class RecordingRepair {
             await this._notifyTerminal(entry, 'truncated');
           }
         } catch (err) {
+          if (this._localMissing(entry)) {
+            this._dropMissing(entry, 'during-repair');
+            continue;
+          }
           const nextAttempts = (entry.attempts || 0) + 1;
           if (nextAttempts >= this.maxAttempts) {
             clusterMetrics.incRecordingRepair('exhausted');
@@ -193,7 +272,7 @@ class RecordingRepair {
             nextAttemptAt: Date.now() + backoff,
           };
           clusterMetrics.incRecordingRepair('fail');
-          try { await client.rPush(QUEUE_KEY, JSON.stringify(next)); }
+          try { await client.rPush(key, JSON.stringify(next)); }
           catch (e) {
             log.error({ err: e.message, recordingId: entry.recordingId }, 're-enqueue failed');
           }
@@ -211,4 +290,5 @@ class RecordingRepair {
 
 module.exports = RecordingRepair;
 module.exports.QUEUE_KEY = QUEUE_KEY;
+module.exports.queueKey = queueKey;
 module.exports.BACKOFF_MS = BACKOFF_MS;

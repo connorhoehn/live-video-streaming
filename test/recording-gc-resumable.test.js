@@ -74,6 +74,15 @@ function makeBatchedRedis({ batchSize = 2 } = {}) {
       lists.set(key, arr);
       return arr.length;
     },
+    async lRem(key, count, element) {
+      const arr = lists.get(key) || [];
+      let removed = 0;
+      for (let i = 0; i < arr.length && (count === 0 || removed < count);) {
+        if (arr[i] === element) { arr.splice(i, 1); removed += 1; } else { i += 1; }
+      }
+      if (arr.length === 0) lists.delete(key);
+      return removed;
+    },
     _lists: lists,
     _kvs: kvs,
     _scanCalls: scanCalls,

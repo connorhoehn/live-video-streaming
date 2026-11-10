@@ -32,6 +32,7 @@ const path = require('path');
 const recorded = {
   sends: [],          // each element: { CommandName, input }
   failOnUploadPart: false,
+  objects: [],        // keys ListObjectsV2 serves (full bucket keys)
 };
 
 // lib-storage pokes at S3Client.config for several internals — provide
@@ -82,6 +83,14 @@ class FakeS3Client {
         return {};
       case 'PutObjectCommand':
         return {};
+      case 'ListObjectsV2Command': {
+        // Two keys per page so pagination is exercised.
+        const all = recorded.objects.filter((k) => k.startsWith(command.input.Prefix || ''));
+        const start = parseInt(command.input.ContinuationToken || '0', 10);
+        const page = all.slice(start, start + 2);
+        const next = start + 2 < all.length ? String(start + 2) : undefined;
+        return { Contents: page.map((Key) => ({ Key, Size: 1 })), IsTruncated: !!next, NextContinuationToken: next };
+      }
       default:
         return {};
     }
@@ -192,6 +201,7 @@ function tempFile(sizeBytes) {
 function resetRecorded() {
   recorded.sends.length = 0;
   recorded.failOnUploadPart = false;
+  recorded.objects = [];
 }
 
 // Force a small partSize so test files don't have to be huge.
@@ -287,6 +297,48 @@ async function testSmallObjectUsesSinglePut() {
   }
 }
 
+// deletePrefix lists `<backend prefix>/<prefix>/` and deletes each listed
+// key verbatim — list() returns full bucket keys, so passing them back
+// through delete(key) would prepend the backend prefix a second time.
+async function testDeletePrefixDeletesListedKeysVerbatim() {
+  resetRecorded();
+  const backend = new S3Backend({
+    s3: { bucket: 'test-bucket', region: 'us-east-1', accessKey: 'k', secretKey: 's', prefix: 'recs' },
+  });
+  recorded.objects = [
+    'recs/chan/rec-1/peer_leg-001.mp4',
+    'recs/chan/rec-1/peer_leg-002.mp4',
+    'recs/chan/rec-1/composed.mp4',
+    'recs/chan/rec-1/transcript.json',
+    'recs/chan/rec-10/peer_leg-001.mp4',
+    'recs/chan/rec-2/composed.mp4',
+  ];
+  const r = await backend.deletePrefix('chan/rec-1', { recordingId: 'rec-1' });
+  assert.strictEqual(r.deleted, 4);
+  const lists = recorded.sends.filter((x) => x.CommandName === 'ListObjectsV2Command');
+  assert.ok(lists.length >= 2, 'paginated');
+  assert.ok(lists.every((x) => x.input.Prefix === 'recs/chan/rec-1/'), 'listed with a trailing slash');
+  const deleted = recorded.sends.filter((x) => x.CommandName === 'DeleteObjectCommand').map((x) => x.input.Key).sort();
+  assert.deepStrictEqual(deleted, [
+    'recs/chan/rec-1/composed.mp4',
+    'recs/chan/rec-1/peer_leg-001.mp4',
+    'recs/chan/rec-1/peer_leg-002.mp4',
+    'recs/chan/rec-1/transcript.json',
+  ]);
+}
+
+async function testDeletePrefixRefusesWidePrefixS3() {
+  resetRecorded();
+  const backend = new S3Backend({
+    s3: { bucket: 'test-bucket', region: 'us-east-1', accessKey: 'k', secretKey: 's' },
+  });
+  recorded.objects = ['chan/rec-1/a.mp4'];
+  for (const [prefix, recordingId] of [['', 'x'], ['chan', 'chan'], ['chan/rec-1', 'rec'], ['rec-1', 'rec-1']]) {
+    await assert.rejects(backend.deletePrefix(prefix, { recordingId }));
+  }
+  assert.strictEqual(recorded.sends.length, 0, 'nothing listed or deleted');
+}
+
 // ── runner ──────────────────────────────────────────────────────────────
 
 (async () => {
@@ -294,6 +346,8 @@ async function testSmallObjectUsesSinglePut() {
   results.push(await runTest('multipart commands issued for large uploads', testMultipartCallsOnLargeUpload));
   results.push(await runTest('failure path records fail outcome', testUploadFailureRecordsFailOutcome));
   results.push(await runTest('small body falls back to single PutObject', testSmallObjectUsesSinglePut));
+  results.push(await runTest('deletePrefix deletes listed keys verbatim', testDeletePrefixDeletesListedKeysVerbatim));
+  results.push(await runTest('deletePrefix refuses wide prefixes', testDeletePrefixRefusesWidePrefixS3));
 
   const failed = results.filter(r => !r).length;
   if (failed > 0) {

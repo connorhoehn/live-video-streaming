@@ -250,6 +250,51 @@ async function testListEmptyDirectory() {
   }
 }
 
+async function testDeletePrefixRemovesOnlyThatRecording() {
+  const dir = makeTempDir();
+  try {
+    const storage = createBackend({ destination: 'local', outputDir: dir });
+    for (const k of ['chan/rec-1/a.mp4', 'chan/rec-1/sub/b.json', 'chan/rec-10/a.mp4', 'chan/rec-2/a.mp4']) {
+      fs.mkdirSync(path.dirname(path.join(dir, k)), { recursive: true });
+      fs.writeFileSync(path.join(dir, k), 'x');
+    }
+    const r = await storage.deletePrefix('chan/rec-1', { recordingId: 'rec-1' });
+    assert.strictEqual(r.deleted, 2);
+    assert.ok(!fs.existsSync(path.join(dir, 'chan/rec-1')), 'recording dir removed');
+    assert.ok(fs.existsSync(path.join(dir, 'chan/rec-10/a.mp4')), 'a sibling sharing the id as a prefix is kept');
+    assert.ok(fs.existsSync(path.join(dir, 'chan/rec-2/a.mp4')), 'other recordings kept');
+  } finally {
+    cleanupDir(dir);
+  }
+}
+
+async function testDeletePrefixRefusesWidePrefixes() {
+  const dir = makeTempDir();
+  try {
+    const storage = createBackend({ destination: 'local', outputDir: dir });
+    fs.mkdirSync(path.join(dir, 'chan/rec-1'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'chan/rec-1/a.mp4'), 'x');
+    const bad = [
+      ['', 'rec-1'],                 // whole store
+      ['/', 'rec-1'],
+      ['rec-1', 'rec-1'],            // a bare id is a top-level dir, not chan/id
+      ['chan', 'rec-1'],             // whole channel
+      ['chan/rec-1', ''],            // no id to anchor on
+      ['chan/rec-1', 'other'],       // does not end at the id
+      ['chan/..', '..'],
+      ['chan/./rec-1', 'rec-1'],
+      ['../outside/rec-1', 'rec-1'],
+    ];
+    for (const [prefix, recordingId] of bad) {
+      await assert.rejects(storage.deletePrefix(prefix, { recordingId }), undefined,
+        `prefix ${JSON.stringify(prefix)} / id ${JSON.stringify(recordingId)} must be refused`);
+    }
+    assert.ok(fs.existsSync(path.join(dir, 'chan/rec-1/a.mp4')), 'nothing deleted');
+  } finally {
+    cleanupDir(dir);
+  }
+}
+
 // ── Main ────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -266,6 +311,8 @@ async function main() {
   results.push(await runTest('list: recursive directory traversal', testListRecursive));
   results.push(await runTest('list: prefix filters results', testListWithPrefixFiltersResults));
   results.push(await runTest('list: empty directory yields nothing', testListEmptyDirectory));
+  results.push(await runTest('deletePrefix: removes one recording only', testDeletePrefixRemovesOnlyThatRecording));
+  results.push(await runTest('deletePrefix: refuses prefixes wider than a recording', testDeletePrefixRefusesWidePrefixes));
 
   const passed = results.filter(Boolean).length;
   const total = results.length;

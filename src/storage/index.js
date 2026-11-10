@@ -5,6 +5,7 @@
 //   getReadStream(key)                     -> Readable
 //   delete(key)                            -> Promise<void>
 //   list(prefix)                           -> AsyncIterable<{ key, size, mtime }>
+//   deletePrefix(prefix, { recordingId })  -> { deleted }   (one recording's objects)
 //
 // Backend selection comes from `config.destination`:
 //   'local' | 's3'
@@ -44,6 +45,27 @@ function stripSlashes(s) {
   return String(s || '').replace(/^\/+|\/+$/g, '');
 }
 
+// deletePrefix() removes everything under ONE recording's key directory. The
+// prefix must be at least `<dir>/<recordingId>`, end exactly at the
+// recording id, and contain no empty, '.' or '..' segments, so a malformed
+// record can never widen the delete to a channel, a backend prefix or the
+// whole store. Returns the normalised prefix (no leading/trailing slash).
+function recordingPrefix(prefix, recordingId) {
+  const p = stripSlashes(prefix);
+  const id = String(recordingId == null ? '' : recordingId);
+  if (!id || id === '.' || id === '..' || /[\\/]/.test(id)) {
+    throw new Error(`deletePrefix: unsafe recording id ${JSON.stringify(id)}`);
+  }
+  const parts = p.split('/');
+  if (parts.length < 2 || parts.some((seg) => !seg || seg === '.' || seg === '..')) {
+    throw new Error(`deletePrefix: prefix ${JSON.stringify(prefix)} is not a recording directory`);
+  }
+  if (parts[parts.length - 1] !== id) {
+    throw new Error(`deletePrefix: prefix ${JSON.stringify(prefix)} does not end at recording ${id}`);
+  }
+  return p;
+}
+
 class LocalBackend {
   constructor({ outputDir }) {
     if (!outputDir) throw new Error('LocalBackend requires outputDir');
@@ -81,6 +103,19 @@ class LocalBackend {
 
   async delete(key) {
     try { fs.unlinkSync(this._abs(key)); } catch (_) {}
+  }
+
+  async deletePrefix(prefix, { recordingId } = {}) {
+    const p = recordingPrefix(prefix, recordingId);
+    const root = path.resolve(this.outputDir);
+    const dir = path.resolve(this._abs(p));
+    if (!dir.startsWith(root + path.sep)) {
+      throw new Error(`deletePrefix: ${dir} is outside ${root}`);
+    }
+    let deleted = 0;
+    for await (const _ of this.list(p)) deleted += 1; // eslint-disable-line no-unused-vars
+    fs.rmSync(dir, { recursive: true, force: true });
+    return { deleted };
   }
 
   async *list(prefix) {
@@ -234,6 +269,27 @@ class S3Backend {
     await this.client.send(new this._cmds.DeleteObjectCommand({ Bucket: this.bucket, Key }));
   }
 
+  // Keys come back from ListObjectsV2 as full bucket keys (backend prefix
+  // included), so they are deleted verbatim rather than through delete(),
+  // which would prepend the backend prefix a second time.
+  async deletePrefix(prefix, { recordingId } = {}) {
+    const Prefix = `${this._key(recordingPrefix(prefix, recordingId))}/`;
+    let deleted = 0;
+    let ContinuationToken;
+    do {
+      const r = await this.client.send(new this._cmds.ListObjectsV2Command({
+        Bucket: this.bucket, Prefix, ContinuationToken
+      }));
+      for (const obj of (r.Contents || [])) {
+        if (!obj.Key || !obj.Key.startsWith(Prefix)) continue;
+        await this.client.send(new this._cmds.DeleteObjectCommand({ Bucket: this.bucket, Key: obj.Key }));
+        deleted += 1;
+      }
+      ContinuationToken = r.IsTruncated ? r.NextContinuationToken : undefined;
+    } while (ContinuationToken);
+    return { deleted };
+  }
+
   async *list(prefix) {
     const Prefix = this._key(prefix || '');
     let ContinuationToken;
@@ -261,4 +317,4 @@ function createBackend(config = {}) {
   }
 }
 
-module.exports = { createBackend, LocalBackend, S3Backend };
+module.exports = { createBackend, LocalBackend, S3Backend, recordingPrefix };
