@@ -19,6 +19,87 @@ function _intEnv(name, fallback, min) {
   return Number.isFinite(n) && n >= min ? n : fallback;
 }
 
+// ── mediasoup's process signal listeners ──────────────────────────────
+//
+// mediasoup's Worker constructor (node_modules/mediasoup/node/lib/Worker.js,
+// 3.20.5: lines 232-233) runs `process.once('SIGINT'|'SIGTERM', onSignal)`,
+// and onSignal closes the worker — every router, transport and producer on
+// it — the moment the signal arrives. close() removes them; a worker that
+// DIES does not (workerDied() never touches them), so each respawn would
+// also leak a pair. The application owns signal handling (src/server.js ->
+// createShutdownController, which drains sessions and closes the pool at
+// the end), so the pool removes mediasoup's listeners as each worker is
+// created.
+const WORKER_SIGNALS = ['SIGINT', 'SIGTERM'];
+
+/**
+ * True when a 'died' error says the mediasoup-worker exited with code 0
+ * and no signal. The C++ worker does that only after closing itself on
+ * SIGINT/SIGTERM (worker/src/Worker.cpp OnSignal) or when its control
+ * channel closes (impossible while this process is alive); a crash exits
+ * non-zero or by a signal. mediasoup 3.20 formats the error as
+ * "[pid:N, code:C, signal:S]".
+ */
+function exitedOnItsOwnSignal(error) {
+  const m = /code:(\w+), signal:(\w+)/.exec((error && error.message) || '');
+  return !!m && m[1] === '0' && m[2] === 'null';
+}
+
+function snapshotSignalListeners() {
+  const snap = new Map();
+  for (const sig of WORKER_SIGNALS) snap.set(sig, process.rawListeners(sig));
+  return snap;
+}
+
+/** Raw listeners on `process` now that were not in `before`, by signal. */
+function signalListenersSince(before) {
+  const added = new Map();
+  for (const sig of WORKER_SIGNALS) {
+    const prior = before.get(sig) || [];
+    added.set(sig, process.rawListeners(sig).filter((fn) => !prior.includes(fn)));
+  }
+  return added;
+}
+
+/**
+ * mediasoup.createWorker() with mediasoup's process SIGINT/SIGTERM
+ * listeners removed, so only the application reacts to signals.
+ *
+ * The Worker constructor runs synchronously inside createWorker() (before
+ * its first await), so the listeners that appear between the snapshot and
+ * the call returning are exactly mediasoup's: those are removed, and never
+ * the application's or another library's. They are removed before the
+ * spawn is awaited, so a signal during startup cannot close the worker.
+ * After the spawn, the instance's own `onSignal` is removed too if it is
+ * still registered (a mediasoup version that registers later); any other
+ * listener that appeared meanwhile is reported at warn and left alone.
+ * A worker that fails to spawn is closed by mediasoup, which removes its
+ * listeners itself.
+ */
+async function createWorkerWithoutSignalListeners(workerConfig) {
+  const before = snapshotSignalListeners();
+  const pending = mediasoup.createWorker(workerConfig);
+  let removed = 0;
+  for (const [sig, fns] of signalListenersSince(before)) {
+    for (const fn of fns) { process.removeListener(sig, fn); removed += 1; }
+  }
+  const worker = await pending;
+  const own = typeof worker.onSignal === 'function' ? worker.onSignal : null;
+  for (const sig of WORKER_SIGNALS) {
+    if (own && process.listeners(sig).includes(own)) { process.removeListener(sig, own); removed += 1; }
+  }
+  for (const [sig, fns] of signalListenersSince(before)) {
+    if (fns.length > 0) {
+      log.warn({ signal: sig, count: fns.length, pid: worker.pid },
+        'a process signal listener appeared while a mediasoup worker was starting; left in place');
+    }
+  }
+  if (removed === 0) {
+    log.debug({ pid: worker.pid }, 'mediasoup worker registered no process signal listeners');
+  }
+  return worker;
+}
+
 class WorkerPool extends EventEmitter {
   constructor() {
     super();
@@ -65,6 +146,13 @@ class WorkerPool extends EventEmitter {
     // serving 500s on every publish).
     this._respawn = new Map();
     this._closing = false;
+    // Pending grace-period waits for workers that exited on a signal sent
+    // to them (see the 'died' handler); beginShutdown() cancels them.
+    this._signalExitWaits = new Set();
+    // How long such a worker waits before being respawned, so this
+    // process's own handler for the same signal (a terminal Ctrl-C hits the
+    // whole process group) can begin shutdown first.
+    this._signalExitGraceMs = _intEnv('WORKER_SIGNAL_EXIT_GRACE_MS', 1000, 1);
     this._respawnMaxAttempts = _intEnv('WORKER_RESPAWN_MAX_ATTEMPTS', 6, 1);
     this._respawnBackoffMs = _intEnv('WORKER_RESPAWN_BACKOFF_MS', 1000, 1);
     this._respawnBackoffMaxMs = _intEnv('WORKER_RESPAWN_BACKOFF_MAX_MS', 15000, 1);
@@ -211,15 +299,48 @@ class WorkerPool extends EventEmitter {
       externalAnnouncedIp, externalUdpBasePort, externalTcpBasePort,
     } = this._config;
 
+    if (this._closing) {
+      const err = new Error('WorkerPool is shutting down; not creating a worker');
+      err.code = 'POOL_CLOSING';
+      throw err;
+    }
+
     let worker = null;
     try {
-      // Create worker
-      worker = await mediasoup.createWorker(workerConfig);
-      worker.on('died', async () => {
+      // Create worker. mediasoup's Worker constructor adds its own
+      // process SIGINT/SIGTERM listeners that close the worker; remove them
+      // so only the application's shutdown controller reacts to signals
+      // (see createWorkerWithoutSignalListeners).
+      worker = await createWorkerWithoutSignalListeners(workerConfig);
+      worker.on('died', async (error) => {
         // A worker that never made it into the slot (its router or
         // WebRtcServer failed) or was already replaced is not ours to heal.
-        if (this.workers[index] !== worker || this._closing) return;
-        log.error({ workerIndex: index, pid: worker.pid }, 'mediasoup worker died, restarting');
+        if (this.workers[index] !== worker) return;
+        if (this._closing) {
+          log.info({ workerIndex: index, pid: worker.pid }, 'mediasoup worker exited during shutdown — not respawning');
+          return;
+        }
+        // Exit code 0 with no signal: the worker closed itself on a
+        // SIGINT/SIGTERM sent to it directly — in practice a terminal
+        // Ctrl-C, which reaches the whole foreground process group, so this
+        // process got the same signal and its shutdown handler may not have
+        // run yet (the child's exit can be processed first). Wait briefly
+        // before healing; beginShutdown() cancels the wait.
+        if (exitedOnItsOwnSignal(error)) {
+          log.warn({ workerIndex: index, pid: worker.pid, graceMs: this._signalExitGraceMs },
+            'mediasoup worker exited on a signal sent to it — respawning after a grace period unless shutting down');
+          const proceed = await new Promise((resolve) => {
+            const timer = setTimeout(() => { this._signalExitWaits.delete(cancel); resolve(true); }, this._signalExitGraceMs);
+            if (timer.unref) timer.unref();
+            const cancel = () => { clearTimeout(timer); resolve(false); };
+            this._signalExitWaits.add(cancel);
+          });
+          if (!proceed || this._closing || this.workers[index] !== worker) {
+            log.info({ workerIndex: index, pid: worker.pid }, 'mediasoup worker exited during shutdown — not respawning');
+            return;
+          }
+        }
+        log.error({ workerIndex: index, pid: worker.pid, err: error && error.message }, 'mediasoup worker died, restarting');
 
         // Notify dashboard via ClusterEventStream
         if (this._clusterEventStream) {
@@ -382,6 +503,7 @@ class WorkerPool extends EventEmitter {
           log.info({ workerIndex: index, attempts: state.attempts }, 'worker restarted successfully');
           return true;
         } catch (err) {
+          if (this._closing) return false;
           if (state.attempts >= this._respawnMaxAttempts) {
             state.exhausted = true;
             log.fatal({ workerIndex: index, attempts: state.attempts, err: err.message },
@@ -439,6 +561,11 @@ class WorkerPool extends EventEmitter {
   }
 
   async _restartWorker(index, { reason = 'explicit' } = {}) {
+    if (this._closing) {
+      const err = new Error('WorkerPool is shutting down; not restarting a worker');
+      err.code = 'POOL_CLOSING';
+      throw err;
+    }
     const oldWorker = this.workers[index];
     if (oldWorker && !oldWorker.closed) {
       try {
@@ -772,18 +899,37 @@ class WorkerPool extends EventEmitter {
   }
 
   /**
+   * Stop healing without closing anything: a worker that dies from now on
+   * is not respawned, a respawn loop in progress stops, and no new worker
+   * is created. Called when process shutdown begins (the drain), so the
+   * workers keep serving the sessions being drained but a worker that
+   * exits under us (Ctrl-C reaches the children directly) does not start
+   * a respawn. close() does this too. Idempotent.
+   */
+  beginShutdown() {
+    this._closing = true;
+    for (const cancel of this._signalExitWaits) cancel();
+    this._signalExitWaits.clear();
+    for (const st of this._respawn.values()) {
+      if (st.timer) clearTimeout(st.timer);
+      if (st.wake) st.wake();
+    }
+    this._respawn.clear();
+  }
+
+  /** True once beginShutdown() or close() has been called. */
+  isShuttingDown() {
+    return this._closing;
+  }
+
+  /**
    * Close all workers
    */
   async close() {
     log.info('closing worker pool');
     // Stop any respawn loop first so a retry cannot spawn a worker after
     // the pool is torn down.
-    this._closing = true;
-    for (const st of this._respawn.values()) {
-      if (st.timer) clearTimeout(st.timer);
-      if (st.wake) st.wake();
-    }
-    this._respawn.clear();
+    this.beginShutdown();
     for (const worker of this.workers) {
       try {
         worker.close();
@@ -835,5 +981,7 @@ function _lexLess(a, b) {
   }
   return false;
 }
+
+WorkerPool.createWorkerWithoutSignalListeners = createWorkerWithoutSignalListeners;
 
 module.exports = WorkerPool;

@@ -20,6 +20,14 @@ const app = new Application();
 // sockets, then app.shutdown(). A hard force-exit fires at DRAIN_TIMEOUT_MS
 // + SHUTDOWN_TEARDOWN_MS (default 20s + 25s); a second signal exits at once.
 // The pod's terminationGracePeriodSeconds must exceed preStop + that sum.
+//
+// These are the only signal handlers that act on shutdown: mediasoup
+// registers its own per-worker SIGINT/SIGTERM listeners that close the
+// worker immediately (which would end every session before the drain could
+// wait for it), and WorkerPool removes them as each worker is created. The
+// workers are closed by app.shutdown() at the end of the sequence. Under a
+// terminal Ctrl-C the mediasoup-worker children get SIGINT directly too and
+// exit; the pool stops respawning as soon as the signal arrives.
 const shutdown = lifecycle.createShutdownController({
   app,
   notifyClients: () => stageWsServer.notifyGoingAway({ retryAfterMs: 1000 }),

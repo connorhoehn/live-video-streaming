@@ -246,7 +246,9 @@ function teardownBudgetFromEnv() {
  *
  * On the first SIGTERM/SIGINT (`onSignal`):
  *   1. arm a force-exit timer at drainTimeoutMs + teardownBudgetMs (exit 1)
- *   2. mark draining (WHIP/WHEP refuse new sessions, readiness fails)
+ *   2. mark draining (WHIP/WHEP refuse new sessions, readiness fails) and
+ *      stop worker respawns (workerPool.beginShutdown()); the workers keep
+ *      serving the sessions being drained
  *   3. notifyClients() — stage-WS `server.going-away` frame
  *   4. gracefulShutdown(): release ownership, wait for sessions and
  *      recordings (bounded by drainTimeoutMs), release kernel resources
@@ -303,6 +305,25 @@ function createShutdownController(opts = {}) {
     try { fn(); } catch (err) { logger.warn({ step: name, err: err && err.message }, 'shutdown step failed'); }
   }
 
+  function getDeps() {
+    try {
+      return typeof app.getDependencies === 'function' ? (app.getDependencies() || {}) : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  // Stop worker respawns for the rest of the process's life. Runs
+  // synchronously in the signal handler, before anything awaits, so a
+  // mediasoup-worker that exits on the same signal (a terminal Ctrl-C
+  // reaches the whole process group) is not respawned mid-drain.
+  function stopWorkerRespawn() {
+    const pool = getDeps().workerPool;
+    if (pool && typeof pool.beginShutdown === 'function') {
+      bestEffort('workerPool.beginShutdown', () => pool.beginShutdown());
+    }
+  }
+
   async function onSignal(signal) {
     if (running) {
       logger.warn({ signal }, 'Second shutdown signal, exiting immediately');
@@ -313,12 +334,12 @@ function createShutdownController(opts = {}) {
     const forceExitMs = drainTimeoutMs + teardownBudgetMs;
     armForceExit(forceExitMs);
     markDraining();
+    stopWorkerRespawn();
     logger.info({ signal, drainTimeoutMs, forceExitMs }, 'Received shutdown signal, draining');
 
     bestEffort('notifyClients', opts.notifyClients);
     try {
-      const deps = typeof app.getDependencies === 'function' ? (app.getDependencies() || {}) : {};
-      await gracefulShutdown(deps, { drainTimeoutMs, pollIntervalMs });
+      await gracefulShutdown(getDeps(), { drainTimeoutMs, pollIntervalMs });
     } catch (err) {
       logger.error({ err: err && err.message }, 'Drain failed, continuing teardown');
     }
@@ -337,6 +358,7 @@ function createShutdownController(opts = {}) {
     if (running) return; // a drain is already tearing down; its timer bounds it
     running = true;
     markDraining();
+    stopWorkerRespawn();
     try {
       await app.shutdown();
     } catch (err) {

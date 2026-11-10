@@ -290,9 +290,13 @@ const INHERITED_ENV = ['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'SystemR
  * @param {object} opts.ports  - from allocateServerPorts()
  * @param {string} opts.redisUrl
  * @param {object} [opts.env]  - extra / overriding env
- * @returns {{ child, lines, baseUrl, tmpDir, tail(n), stop() }}
+ * @param {boolean} [opts.processGroup=false] - start the server as the
+ *        leader of its own process group, so `signalGroup()` can deliver a
+ *        signal to it and its mediasoup-worker children at once (what a
+ *        terminal Ctrl-C does)
+ * @returns {{ child, lines, baseUrl, wsUrl, tmpDir, tail(n), signalGroup(sig), stop() }}
  */
-function startServer({ ports, redisUrl, env = {} }) {
+function startServer({ ports, redisUrl, env = {}, processGroup = false }) {
   const tmpDir = makeTempDir('boot-smoke');
   const sub = (name) => { const d = path.join(tmpDir, name); fs.mkdirSync(d); return d; };
   const childEnv = {};
@@ -319,14 +323,90 @@ function startServer({ ports, redisUrl, env = {} }) {
     cwd: REPO_ROOT,
     env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
+    detached: processGroup,
   }));
   const lines = captureLines(child);
   const tail = (n = 60) => lines.slice(-n).join('\n');
+  const signalGroup = (sig) => process.kill(-child.pid, sig);
   const stop = async () => {
+    const workers = workerPids(lines);
     await killHard(child);
+    // Backstop: a worker whose parent was SIGKILLed exits on its own when
+    // its control channel closes; give it a moment, then make sure.
+    await waitForPidsGone(workers, 3000);
+    for (const pid of workers) if (pidAlive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch (_) { /* gone */ } }
     removeDir(tmpDir);
   };
-  return { child, lines, tail, tmpDir, baseUrl: `http://127.0.0.1:${ports.port}`, stop };
+  return {
+    child, lines, tail, tmpDir, signalGroup, stop,
+    baseUrl: `http://127.0.0.1:${ports.port}`,
+    wsUrl: `ws://127.0.0.1:${ports.port}`,
+  };
+}
+
+// ── Worker processes ───────────────────────────────────────────────────
+
+/** mediasoup-worker pids the server logged ("worker initialized"). */
+function workerPids(lines) {
+  const pids = [];
+  for (const line of lines) {
+    const p = parseLine(line);
+    if (p.json && p.msg === 'worker initialized' && Number.isInteger(p.json.pid)) pids.push(p.json.pid);
+  }
+  return pids;
+}
+
+/** True while a process with `pid` exists (signal 0 probe). */
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (err) { return err.code === 'EPERM'; }
+}
+
+/** Resolve the pids still alive after waiting up to `ms` for all to exit. */
+async function waitForPidsGone(pids, ms) {
+  const deadline = Date.now() + ms;
+  let alive = pids.filter(pidAlive);
+  while (alive.length > 0 && Date.now() < deadline) {
+    await sleep(50);
+    alive = alive.filter(pidAlive);
+  }
+  return alive;
+}
+
+// ── Stage WebSocket ────────────────────────────────────────────────────
+
+/**
+ * Open the stage WebSocket for `arn` and subscribe with `token`. Resolves
+ * once the server answers `subscribed`. `frames` collects every JSON frame;
+ * `closed` resolves { code, reason } when the socket closes.
+ */
+async function openStageSocket(wsUrl, arn, token, { timeoutMs = 5000 } = {}) {
+  const { WebSocket } = require('ws');
+  const ws = new WebSocket(`${wsUrl}/api/channels/${encodeURIComponent(arn)}/ws`);
+  const frames = [];
+  const closed = new Promise((resolve) => ws.once('close', (code, reason) => resolve({ code, reason: String(reason) })));
+  ws.on('message', (raw) => { try { frames.push(JSON.parse(raw.toString())); } catch (_) { /* not JSON */ } });
+  ws.on('error', () => { /* surfaced through `closed` / the subscribe timeout */ });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('stage socket did not open')), timeoutMs);
+    ws.once('open', () => { clearTimeout(timer); resolve(); });
+    ws.once('close', () => { clearTimeout(timer); reject(new Error('stage socket closed before open')); });
+  });
+  ws.send(JSON.stringify({ type: 'subscribe-channel', channelArn: arn, participantId: 'shutdown-observer', token }));
+  const waitForFrame = async (type, ms = timeoutMs) => {
+    const deadline = Date.now() + ms;
+    for (;;) {
+      const f = frames.find((x) => x && x.type === type);
+      if (f) return f;
+      if (Date.now() >= deadline) return null;
+      await sleep(20);
+    }
+  };
+  const sub = await waitForFrame('subscribed');
+  if (!sub) {
+    ws.terminate();
+    throw new Error(`stage socket never subscribed; frames: ${JSON.stringify(frames)}`);
+  }
+  return { ws, frames, closed, waitForFrame, close: () => { try { ws.terminate(); } catch (_) { /* gone */ } } };
 }
 
 // ── HTTP ───────────────────────────────────────────────────────────────
@@ -398,7 +478,9 @@ module.exports = {
   indexOfMsg,
   killHard,
   makeTempDir,
+  openStageSocket,
   parseLine,
+  pidAlive,
   pollUntil,
   removeDir,
   request,
@@ -406,4 +488,6 @@ module.exports = {
   startRedis,
   startServer,
   waitForExit,
+  waitForPidsGone,
+  workerPids,
 };

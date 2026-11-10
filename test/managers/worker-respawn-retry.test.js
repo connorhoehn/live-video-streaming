@@ -59,6 +59,7 @@ const ENV = {
   WORKER_RESPAWN_BACKOFF_MAX_MS: '20',
   WORKER_RESPAWN_MAX_ATTEMPTS: '4',
   WORKER_RESPAWN_DEADLINE_MS: '60000',
+  WORKER_SIGNAL_EXIT_GRACE_MS: '1000',
 };
 let savedEnv;
 
@@ -167,6 +168,74 @@ describe('WorkerPool worker respawn', () => {
     old.emit('died', new Error('late duplicate'));
     await new Promise((r) => setTimeout(r, 20));
     assert.strictEqual(createCalls, calls, 'stale worker death does not respawn the slot again');
+    await pool.close();
+  });
+
+  it('beginShutdown() keeps the workers serving but stops healing them', async () => {
+    const pool = await makePool();
+    const live = pool.workers.slice();
+    pool.beginShutdown();
+    assert.strictEqual(pool.isShuttingDown(), true);
+    assert.ok(live.every((w) => !w.closed), 'workers stay open for the drain');
+
+    const calls = createCalls;
+    const w = pool.workers[0];
+    w.closed = true;
+    w.emit('died', new Error('[pid:100, code:null, signal:SIGSEGV]'));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.strictEqual(createCalls, calls, 'no respawn after shutdown began');
+    assert.strictEqual(pool._respawn.size, 0);
+    await assert.rejects(pool._createWorker(0), (err) => err.code === 'POOL_CLOSING');
+    await assert.rejects(pool._restartWorker(1), (err) => err.code === 'POOL_CLOSING');
+    assert.strictEqual(createCalls, calls, 'explicit restarts refuse to spawn too');
+
+    await pool.close();
+    assert.ok(live.every((w2) => w2.closed), 'close() still closes every worker');
+  });
+
+  it('beginShutdown() stops a respawn loop that is waiting to retry', async () => {
+    const pool = await makePool({ WORKER_RESPAWN_BACKOFF_MS: '50' });
+    failNextCreates = 1;
+    const pending = killWorker(pool, 0);
+    await new Promise((r) => setTimeout(r, 10)); // first attempt failed, sleeping
+    const calls = createCalls;
+    pool.beginShutdown();
+    assert.strictEqual(await pending, false);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.strictEqual(createCalls, calls, 'no spawn after shutdown began');
+    await pool.close();
+  });
+
+  it('a worker that exited on a signal sent to it is not respawned when shutdown begins within the grace period', async () => {
+    // A terminal Ctrl-C reaches the mediasoup-worker children too; the
+    // child's exit (code 0, no signal) can be processed before this
+    // process's own SIGINT handler runs.
+    const pool = await makePool({ WORKER_SIGNAL_EXIT_GRACE_MS: '200' });
+    const calls = createCalls;
+    const w = pool.workers[0];
+    w.closed = true;
+    w.emit('died', new Error(`[pid:${w.pid}, code:0, signal:null]`));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(createCalls, calls, 'no immediate respawn');
+    pool.beginShutdown();
+    await new Promise((r) => setTimeout(r, 250));
+    assert.strictEqual(createCalls, calls, 'no respawn once shutdown began');
+    assert.strictEqual(pool._respawn.size, 0);
+    await pool.close();
+  });
+
+  it('a worker that exited on a signal sent to it is respawned after the grace period when the process is not shutting down', async () => {
+    const pool = await makePool({ WORKER_SIGNAL_EXIT_GRACE_MS: '40' });
+    const restarted = [];
+    pool.on('workerRestarted', (e) => restarted.push(e.index));
+    const w = pool.workers[1];
+    w.closed = true;
+    w.emit('died', new Error(`[pid:${w.pid}, code:0, signal:null]`));
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepStrictEqual(restarted, [], 'waits out the grace period first');
+    await new Promise((r) => setTimeout(r, 80));
+    assert.deepStrictEqual(restarted, [1]);
+    assert.strictEqual(pool.workers[1].closed, false);
     await pool.close();
   });
 

@@ -34,7 +34,7 @@ const { describe, it, before, after } = require('node:test');
 
 const {
   allocateServerPorts, errorLines, findRedisServer, indexOfMsg, pollUntil,
-  request, startRedis, startServer, waitForExit,
+  request, startRedis, startServer, waitForExit, waitForPidsGone, workerPids,
 } = require('./helpers/server-process');
 
 const ADMIN_TOKEN = 'boot-smoke-admin-token-0123456789abcdef';
@@ -80,9 +80,10 @@ async function bootAndWaitLive(server) {
 
 /**
  * SIGTERM, then: exit 0 within budget, drain + shutdown lines in order, no
- * error-level lines. Also records (as todo) the known early worker close.
+ * error-level lines, workers closed by the teardown (not by the signal) and
+ * no worker child left behind.
  */
-async function assertCleanShutdown(t, server) {
+async function assertCleanShutdown(server) {
   server.child.kill('SIGTERM');
   const exit = await waitForExit(server.child, EXIT_BUDGET_MS);
   assert.ok(exit, withLogs(server, `process still running ${EXIT_BUDGET_MS} ms after SIGTERM`));
@@ -101,15 +102,19 @@ async function assertCleanShutdown(t, server) {
   const bad = errorLines(lines, ERROR_EXEMPTIONS);
   assert.deepStrictEqual(bad, [], withLogs(server, 'error-level / uncaught lines during boot + shutdown'));
 
-  await t.test('mediasoup router stays open until the drain completes', {
-    todo: 'mediasoup 3.20 Worker registers its own process.once(SIGTERM/SIGINT) that closes the worker '
-      + '(node_modules/mediasoup/node/lib/Worker.js:232-233, onSignal :421); src/server.js does not remove it, '
-      + 'so every router/transport closes on the signal itself and the DRAIN_TIMEOUT_MS wait has nothing to wait for',
-  }, () => {
-    const iRouterClosed = indexOfMsg(lines, 'mediasoup router closed');
-    assert.ok(iRouterClosed === -1 || iRouterClosed > iDone,
-      `"mediasoup router closed" at log line ${iRouterClosed}, "drain complete" at line ${iDone}`);
-  });
+  // The workers (and their routers) are closed by app.shutdown() after the
+  // drain, not by the signal itself: WorkerPool removes the per-worker
+  // SIGINT/SIGTERM listeners mediasoup registers.
+  const iRouterClosed = indexOfMsg(lines, 'mediasoup router closed');
+  assert.ok(iRouterClosed === -1 || iRouterClosed > iDone,
+    withLogs(server, `"mediasoup router closed" at log line ${iRouterClosed}, "drain complete" at line ${iDone}`));
+  const iPoolClosed = indexOfMsg(lines, 'closing worker pool');
+  assert.ok(iPoolClosed > iDone && iPoolClosed < iShut,
+    withLogs(server, `"closing worker pool" at log line ${iPoolClosed}; expected between drain complete (${iDone}) and shutdown complete (${iShut})`));
+
+  // Every mediasoup-worker child is gone once the server has exited.
+  const alive = await waitForPidsGone(workerPids(lines), 3000);
+  assert.deepStrictEqual(alive, [], withLogs(server, `mediasoup-worker pids ${alive.join(',')} outlived the server`));
 }
 
 describe('server boot without Redis', { timeout: 60_000 }, () => {
@@ -143,7 +148,7 @@ describe('server boot without Redis', { timeout: 60_000 }, () => {
     const liveAgain = await request(`${server.baseUrl}/api/health/live`);
     assert.strictEqual(liveAgain.status, 200, withLogs(server, 'liveness must not depend on Redis'));
 
-    await assertCleanShutdown(t, server);
+    await assertCleanShutdown(server);
   });
 });
 
@@ -226,6 +231,6 @@ describe('server boot with Redis', { timeout: 60_000 }, () => {
       assert.strictEqual(k.d, undefined, 'JWKS must not publish private key material');
     }
 
-    await assertCleanShutdown(t, server);
+    await assertCleanShutdown(server);
   });
 });

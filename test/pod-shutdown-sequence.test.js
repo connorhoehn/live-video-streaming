@@ -4,7 +4,8 @@
  *
  * Fakes for the app, transports, recordings and cluster; short timers.
  * Covers:
- *   - order: draining flag → client notice → ownership release → wait for
+ *   - order: draining flag + worker respawns stopped → client notice →
+ *     ownership release → wait for
  *     client transports and recordings → kernel release / signalLeaving →
  *     close stage sockets → app.shutdown() → exit(0)
  *   - the session wait is bounded by drainTimeoutMs
@@ -62,6 +63,7 @@ function makeHarness({ sessionsLeaveAfterMs = 30, shutdownHangs = false } = {}) 
     clusterAdapter: {
       cluster: { clusterManager: { signalLeaving: async () => { events.push('signal-leaving'); } } },
     },
+    workerPool: { beginShutdown: () => { events.push('worker-respawn-stopped'); } },
   };
   const app = {
     getDependencies: () => deps,
@@ -96,11 +98,14 @@ describe('createShutdownController — signal drain', () => {
 
     ctl.onSignal('SIGTERM');
     assert.strictEqual(lifecycle.isDraining(), true, 'draining flag must flip synchronously');
+    assert.strictEqual(h.events[0], 'worker-respawn-stopped',
+      'worker respawns must stop synchronously in the signal handler, before a worker that got the same signal can be healed');
     const code = await h.exited;
 
     assert.strictEqual(code, 0);
     assert.strictEqual(drainingAtNotify, true, 'clients are told to move only after the pod is draining');
     assert.deepStrictEqual(h.events, [
+      'worker-respawn-stopped',
       'notify',
       'ownership-released',
       'channel-router-released',
@@ -142,6 +147,18 @@ describe('createShutdownController — signal drain', () => {
     assert.ok(!h.events.includes('app-shutdown'), 'teardown had not started');
   });
 
+  it('a workerPool.beginShutdown() that throws does not stop the drain', async () => {
+    const h = makeHarness({ sessionsLeaveAfterMs: 10 });
+    h.deps.workerPool = { beginShutdown: () => { throw new Error('pool broken'); } };
+    const ctl = lifecycle.createShutdownController({
+      app: h.app, exit: h.exit, drainTimeoutMs: 500, teardownBudgetMs: 500,
+      pollIntervalMs: 5, logger: silentLogger,
+    });
+    ctl.onSignal('SIGTERM');
+    assert.strictEqual(await h.exited, 0);
+    assert.ok(h.events.includes('app-shutdown'));
+  });
+
   it('force-exits with code 1 when app.shutdown() hangs', async () => {
     const h = makeHarness({ sessionsLeaveAfterMs: 0, shutdownHangs: true });
     const ctl = lifecycle.createShutdownController({
@@ -173,7 +190,7 @@ describe('createShutdownController — uncaught exception', () => {
     assert.strictEqual(code, 1);
     assert.strictEqual(lifecycle.isDraining(), true);
     assert.deepStrictEqual(h.events.filter((e) => !e.startsWith('sessions') && !e.startsWith('recordings')),
-      ['app-shutdown', 'exit:1']);
+      ['worker-respawn-stopped', 'app-shutdown', 'exit:1']);
   });
 
   it('a wedged app.shutdown() is force-exited after teardownBudgetMs', async () => {
