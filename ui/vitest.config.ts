@@ -7,8 +7,8 @@ const maxWorkers = process.env.VITEST_MAX_WORKERS ?? '25%';
 
 export default defineConfig({
   plugins: [react()],
-  // Same reason as vite.config.ts: the linked component library carries its
-  // own React, and a test that renders a library component must load one copy.
+  // Same guard as vite.config.ts: a test that renders a library component
+  // must load a single React copy.
   resolve: {
     dedupe: ['react', 'react-dom', 'react/jsx-runtime'],
   },

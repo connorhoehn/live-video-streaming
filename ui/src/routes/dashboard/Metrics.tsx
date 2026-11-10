@@ -1,4 +1,15 @@
 import { useEffect, useState } from 'react';
+import {
+  DashboardPage,
+  PageFrame,
+  DataTable,
+  Button,
+  Text,
+  LoadingState,
+  ErrorState,
+  EmptyState,
+  type DashboardPanel,
+} from '@connorhoehn/ui-components/shared';
 
 interface MetricLine {
   name: string;
@@ -55,21 +66,36 @@ function groupMetrics(lines: MetricLine[]) {
   return buckets;
 }
 
-function MetricRow({ m }: { m: MetricLine }) {
+function formatValue(m: MetricLine): string {
   const v = parseFloat(m.value);
+  return Number.isFinite(v) ? v.toLocaleString() : m.value;
+}
+
+function MetricTable({ group, metrics }: { group: string; metrics: MetricLine[] }) {
   return (
-    <tr className="border-b border-[var(--border)] hover:bg-[var(--row-hover)]">
-      <td className="py-1 pr-4 font-mono text-[11px] text-[var(--accent)] whitespace-nowrap">
-        {m.name}
-        {m.labels && <span className="text-[var(--muted)]">{m.labels}</span>}
-      </td>
-      <td className="py-1 text-right font-mono text-[12px] tabular-nums whitespace-nowrap">
-        {Number.isFinite(v) ? v.toLocaleString() : m.value}
-      </td>
-      {m.help && (
-        <td className="py-1 pl-4 text-[11px] text-[var(--muted)] hidden md:table-cell">{m.help}</td>
-      )}
-    </tr>
+    <DataTable<MetricLine & { key: string }>
+      frameless
+      size="sm"
+      aria-label={`${group} metrics`}
+      staticRows="Metric series are read-only values."
+      data={metrics.map((m, i) => ({ ...m, key: `${m.name}${m.labels}#${i}` }))}
+      keyField={(m) => m.key}
+      columns={[
+        {
+          key: 'series',
+          header: 'Series',
+          render: (m) => (
+            <Text tabular>
+              {m.name}
+              {m.labels ? <Text tone="secondary">{m.labels}</Text> : null}
+            </Text>
+          ),
+        },
+        { key: 'value', header: 'Value', numeric: true, render: (m) => <Text tabular>{formatValue(m)}</Text> },
+        { key: 'help', header: 'Help', priority: 3, render: (m) => <Text tone="secondary">{m.help}</Text> },
+      ]}
+      responsiveColumns
+    />
   );
 }
 
@@ -102,49 +128,63 @@ export function Metrics() {
     return () => clearInterval(id);
   }, []);
 
-  if (loading) return <div className="text-[var(--muted)] text-sm p-4">Loading metrics…</div>;
-  if (error) return (
-    <div className="p-4">
-      <div className="text-[var(--red)] text-sm mb-2">Failed to fetch metrics: {error}</div>
-      <div className="text-[var(--muted)] text-xs">Is the SFU running? Check that <code className="font-mono">/api/metrics</code> is reachable.</div>
-    </div>
+  const description = 'Live from /api/metrics — refreshes every 5s'
+    + (lastFetch ? ` · last updated ${lastFetch.toLocaleTimeString()}` : '');
+  const actions = (
+    <Button variant="secondary" size="sm" onClick={() => { void fetchMetrics(); }}>
+      ↻ Refresh
+    </Button>
   );
+
+  if (loading) {
+    return (
+      <PageFrame title="Metrics" description={description}>
+        <LoadingState label="Loading metrics…" />
+      </PageFrame>
+    );
+  }
+  if (error) {
+    return (
+      <PageFrame title="Metrics" description={description} actions={actions}>
+        <ErrorState
+          title={`Failed to fetch metrics: ${error}`}
+          body="Is the SFU running? Check that /api/metrics is reachable."
+          actionLabel="Retry"
+          onAction={() => { void fetchMetrics(); }}
+        />
+      </PageFrame>
+    );
+  }
 
   const lines = parsePrometheus(raw);
   const buckets = groupMetrics(lines);
   const nonEmpty = Object.entries(buckets).filter(([, v]) => v.length > 0);
 
+  const panels: DashboardPanel[] = nonEmpty.map(([group, metrics]) => ({
+    id: group,
+    title: `${group} (${metrics.length})`,
+    span: 3,
+    content: <MetricTable group={group} metrics={metrics} />,
+  }));
+
+  if (panels.length === 0) {
+    return (
+      <PageFrame title="Metrics" description={description} actions={actions}>
+        <EmptyState title="No metrics found." />
+      </PageFrame>
+    );
+  }
+
   return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <div className="text-[var(--muted)] text-xs">
-          Live from <code className="font-mono">/api/metrics</code> — refreshes every 5s
-          {lastFetch && <> · last updated {lastFetch.toLocaleTimeString()}</>}
-        </div>
-        <button
-          onClick={fetchMetrics}
-          className="text-xs px-2 py-1 rounded border border-[var(--border)] hover:bg-[var(--row-hover)]"
-        >
-          ↻ Refresh
-        </button>
-      </div>
-
-      {nonEmpty.map(([group, metrics]) => (
-        <div key={group}>
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)] mb-2">{group}</h3>
-          <div className="rounded-md border border-[var(--border)] overflow-hidden">
-            <table className="w-full text-[var(--text)]">
-              <tbody>
-                {metrics.map((m, i) => <MetricRow key={i} m={m} />)}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      ))}
-
-      {lines.length === 0 && (
-        <div className="text-[var(--muted)] text-sm">No metrics found.</div>
-      )}
-    </div>
+    <DashboardPage
+      title="Metrics"
+      description={description}
+      actions={actions}
+      stats={[
+        { label: 'Series', value: lines.length },
+        { label: 'Groups', value: nonEmpty.length },
+      ]}
+      panels={panels}
+    />
   );
 }

@@ -9,7 +9,7 @@
 // means "worse" except for WHIP success where higher fill means
 // "healthier".
 
-import { StatCard, KPIGrid, ScoreBarGauge } from '@connorhoehn/ui-components/shared';
+import { StatCard, KPIGrid, ScoreBarGauge, InlinePlaceholder } from '@connorhoehn/ui-components/shared';
 import type { IntegrationHealth as IntegrationHealthData } from '../../lib/api';
 
 type Tone = 'success' | 'warning' | 'danger';
@@ -94,10 +94,9 @@ export interface IntegrationHealthProps {
 export function IntegrationHealth({ health }: IntegrationHealthProps) {
   if (!health) {
     return (
-      <div className="mb-4" data-testid="integration-health-empty">
-        <h3 className="m-0 mb-2 text-sm font-semibold">Integration Health</h3>
-        <div className="text-[var(--muted)] text-xs">Snapshot has no integrationHealth block.</div>
-      </div>
+      <InlinePlaceholder data-testid="integration-health-empty">
+        Snapshot has no integrationHealth block.
+      </InlinePlaceholder>
     );
   }
 
@@ -126,9 +125,7 @@ export function IntegrationHealth({ health }: IntegrationHealthProps) {
   const screenFill = clamp01(screenSharers / SCREEN_SHARE_MAX);
 
   return (
-    <div className="mb-4" data-testid="integration-health">
-      <h3 className="m-0 mb-2 text-sm font-semibold">Integration Health</h3>
-      <KPIGrid columns={3} dense data-testid="integration-health-grid">
+    <KPIGrid columns={3} dense data-testid="integration-health-grid">
         <StatCard
           data-testid="ih-whip"
           danger={whipT === 'danger'}
@@ -229,7 +226,6 @@ export function IntegrationHealth({ health }: IntegrationHealthProps) {
             />
           }
         />
-      </KPIGrid>
-    </div>
+    </KPIGrid>
   );
 }

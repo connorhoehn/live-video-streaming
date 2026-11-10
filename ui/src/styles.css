@@ -32,22 +32,15 @@ html[data-theme="light"] {
   --kbd-bg: #f0f3f6;
 }
 
-html, body {
-  margin: 0; padding: 0; background: var(--bg); color: var(--text);
-  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-}
-a { color: var(--accent); text-decoration: none; }
-a:hover { text-decoration: underline; }
-code { font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 0.85em; }
-
-table { border-collapse: collapse; width: 100%; }
-
-select, input {
-  padding: 0.4rem 0.5rem;
-  background: var(--panel2);
-  color: inherit;
-  border: 1px solid var(--border);
-  border-radius: 4px;
+/* Element defaults sit in the base layer so every library component's own
+   utility classes win over them. */
+@layer base {
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--color-bg);
+    color: var(--color-text-primary);
+  }
 }
 
 @keyframes spin { to { transform: rotate(360deg); } }

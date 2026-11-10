@@ -1,5 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Button, Chip } from '@connorhoehn/ui-components/shared';
+import {
+  Button,
+  CatalogGrid,
+  Chip,
+  CollectionPage,
+  FilterChip,
+  Inline,
+  PeopleIcon,
+  ProgressBar,
+  SplitViewIcon,
+  Spinner,
+  Text,
+  WarningIcon,
+} from '@connorhoehn/ui-components/shared';
 import {
   RecordingRow,
   VideoPlayerModal,
@@ -14,7 +27,6 @@ import {
   type ComposedSegment,
   type ComposeJobStatus,
 } from '../../lib/api';
-import { cn } from '../../lib/cn';
 import { useUI } from '../../components/UIProvider';
 import type { UseChannelsResult } from '../../hooks/useChannels';
 import { useRecordingEvents, type RecordingEvent } from '../../hooks/useRecordingEvents';
@@ -246,73 +258,58 @@ export function Recordings({ channels }: Props) {
     });
   }, []);
 
+  const channelOptions = useMemo(() => [
+    { value: '', label: `All channels (${totalCount})` },
+    ...channels.channels.map(ch => ({
+      value: ch.arn,
+      label: `${ch.name || ch.arn.split('/').pop()} (${items.filter(r => r.arn === ch.arn).length})`,
+    })),
+  ], [channels.channels, items, totalCount]);
+
   return (
     <>
-      <header className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-5">
-        <div>
-          <h1 className="text-xl font-semibold">Recordings</h1>
-          <p className="text-xs text-[var(--muted)] mt-0.5">
-            {totalCount === 0
-              ? 'Hangout sessions are recorded automatically. None yet.'
-              : `${filteredCount} of ${totalCount} ${totalCount === 1 ? 'recording' : 'recordings'}`}
-          </p>
-        </div>
-        <div className="flex items-center gap-2 flex-wrap">
-          {needsComposeCount > 0 && (
-            <NeedsComposeChip
-              count={needsComposeCount}
+      <CollectionPage
+        title="Recordings"
+        gutter="page"
+        description="Hangout sessions are recorded automatically."
+        toolbar={{
+          label: 'Recording filters',
+          layout: 'cards',
+          filters: [{
+            id: 'channel',
+            label: 'Channel',
+            value: filterArn,
+            options: channelOptions,
+            onChange: setFilterArn,
+          }],
+          summary: `${filteredCount} of ${totalCount} ${totalCount === 1 ? 'recording' : 'recordings'}`,
+          resultCount: filteredCount,
+          onRefresh: () => { void loadAll({ silent: true }); },
+          refreshing: refreshing || loading,
+          children: needsComposeCount > 0 ? (
+            <FilterChip
+              size="sm"
               active={needsComposeOnly}
-              onActivate={() => setNeedsComposeOnly(true)}
-              onDismiss={() => setNeedsComposeOnly(false)}
-            />
-          )}
-          <label className="text-xs text-[var(--muted)]">Channel</label>
-          <select
-            value={filterArn}
-            onChange={e => setFilterArn(e.target.value)}
-            className={cn(
-              'h-9 px-3 rounded-md border border-[var(--border)] bg-[var(--panel)]',
-              'text-sm focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/40',
-            )}
-          >
-            <option value="">All channels ({totalCount})</option>
-            {channels.channels.map(ch => {
-              const count = items.filter(r => r.arn === ch.arn).length;
-              const label = ch.name || ch.arn.split('/').pop();
-              return (
-                <option key={ch.arn} value={ch.arn}>
-                  {label} ({count})
-                </option>
-              );
-            })}
-          </select>
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => { void loadAll({ silent: true }); }}
-            disabled={refreshing || loading}
-            title={lastFetchAt ? `Last fetched ${new Date(lastFetchAt).toLocaleTimeString()}` : undefined}
-          >
-            {refreshing ? 'Refreshing…' : 'Refresh'}
-          </Button>
-        </div>
-      </header>
-
-      {loading ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-          {Array.from({ length: 6 }).map((_, i) => <CardSkeleton key={i} />)}
-        </div>
-      ) : err ? (
-        <EmptyState title="Error" body={err} />
-      ) : filtered.length === 0 ? (
-        <EmptyState
-          title={filterArn ? 'No recordings for this channel' : 'No recordings yet'}
-          body={filterArn
+              onClick={() => setNeedsComposeOnly(v => !v)}
+              data-testid="needs-compose-chip"
+              title={lastFetchAt ? `Last fetched ${new Date(lastFetchAt).toLocaleTimeString()}` : undefined}
+            >
+              {needsComposeCount} {needsComposeCount === 1 ? 'recording needs' : 'recordings need'} composing
+            </FilterChip>
+          ) : undefined,
+        }}
+        loading={loading}
+        error={err ?? undefined}
+        onRetry={() => { void loadAll(); }}
+        isEmpty={filtered.length === 0}
+        empty={{
+          title: filterArn ? 'No recordings for this channel' : 'No recordings yet',
+          description: filterArn
             ? 'Pick another channel above, or start publishing to this one.'
-            : 'Create a hangout room and join — recordings save here when the call ends.'}
-        />
-      ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+            : 'Create a hangout room and join — recordings save here when the call ends.',
+        }}
+      >
+        <CatalogGrid columns={4} dense>
           {filtered.map(r => {
             const id = r.recordingId || r.id || '';
             return (
@@ -323,8 +320,8 @@ export function Recordings({ channels }: Props) {
               />
             );
           })}
-        </div>
-      )}
+        </CatalogGrid>
+      </CollectionPage>
 
       {playing && (
         <RecordingPlayer
@@ -345,92 +342,47 @@ interface BadgeProps {
   progressPct?: number;
 }
 
-/** Right-side pill that hints at what's inside before the modal opens.
- *  We render this OVER the thumbnail (absolute) so it never reflows the
- *  card height when the state flips. */
+/** The pill that says what is inside a recording before its player opens. */
 function CardBadge({ variant, count, progressPct }: BadgeProps) {
   if (variant === 'composing') {
     const label = typeof progressPct === 'number' && progressPct > 0
       ? `Composing… ${progressPct}%`
       : 'Composing…';
     return (
-      <span data-testid="card-badge" data-variant="composing" className="inline-block">
-        <Chip
-          tone="info"
-          size="xs"
-          title="Background compose in progress"
-          icon={
-            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden className="animate-spin">
-              <circle cx="5" cy="5" r="3.5" fill="none" stroke="currentColor" strokeWidth="1.25" strokeDasharray="5 4" />
-            </svg>
-          }
-        >
-          {label}
-        </Chip>
-      </span>
+      <Chip tone="info" size="xs" title="Background compose in progress" data-testid="card-badge" icon={<Spinner size="sm" decorative />}>
+        {label}
+      </Chip>
     );
   }
   if (variant === 'grid') {
     return (
-      <span data-testid="card-badge" data-variant="grid" className="inline-block">
-        <Chip
-          tone="neutral"
-          size="xs"
-          title="Grid composite available"
-          icon={
-            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden>
-              <rect x="0.5" y="0.5" width="4" height="4" fill="currentColor" />
-              <rect x="5.5" y="0.5" width="4" height="4" fill="currentColor" />
-              <rect x="0.5" y="5.5" width="4" height="4" fill="currentColor" />
-              <rect x="5.5" y="5.5" width="4" height="4" fill="currentColor" />
-            </svg>
-          }
-        >
-          Grid
-        </Chip>
-      </span>
+      <Chip tone="neutral" size="xs" title="Grid composite available" data-testid="card-badge" icon={<SplitViewIcon />}>
+        Grid
+      </Chip>
     );
   }
   if (variant === 'speakers') {
     return (
-      <span data-testid="card-badge" data-variant="speakers" className="inline-block">
-        <Chip
-          tone="neutral"
-          size="xs"
-          title={count != null ? `${count} speaker legs` : 'Per-speaker legs only'}
-          icon={
-            <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
-              <path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm0 2c-3.3 0-8 1.6-8 5v1h16v-1c0-3.4-4.7-5-8-5z" />
-            </svg>
-          }
-        >
-          Speakers{typeof count === 'number' ? ` (${count})` : ''}
-        </Chip>
-      </span>
+      <Chip
+        tone="neutral"
+        size="xs"
+        title={count != null ? `${count} speaker legs` : 'Per-speaker legs only'}
+        data-testid="card-badge"
+       
+        icon={<PeopleIcon />}
+      >
+        Speakers{typeof count === 'number' ? ` (${count})` : ''}
+      </Chip>
     );
   }
   return (
-    <span data-testid="card-badge" data-variant="needs-compose" className="inline-block">
-      <Chip
-        tone="warning"
-        size="xs"
-        title="Compose required to view as a grid"
-        icon={
-          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden>
-            <circle cx="5" cy="5" r="4" fill="none" stroke="currentColor" strokeWidth="1" strokeDasharray="2 1.5" />
-          </svg>
-        }
-      >
-        Compose required
-      </Chip>
-    </span>
+    <Chip tone="warning" size="xs" title="Compose required to view as a grid" data-testid="card-badge" icon={<WarningIcon />}>
+      Compose required
+    </Chip>
   );
 }
 
-/** Thin wrapper around RecordingRow that overlays the type badge. We can't
- *  pass the badge through the ui-components API (no slot for it on the
- *  thumbnail), so we wrap in a relative container and absolute-position
- *  the badge on top — the row already uses `relative` on its thumbnail. */
+/** A recording as a card: RecordingRow, with its state badge in the row's footer slot. */
 function RecordingCard({
   rec,
   onClick,
@@ -443,99 +395,24 @@ function RecordingCard({
   const state = recordingCardState(rec);
   const legCount = nonEmptyTrackCount(rec);
   return (
-    <div className="relative">
-      <RecordingRow
-        id={id}
-        startIso={rec.startedAt || rec.createdAt || ''}
-        endIso={rec.endedAt}
-        durationSec={(rec.durationMs ?? 0) / 1000}
-        participantCount={legCount || undefined}
-        thumbnailUrl={mediaToken ? thumbnailUrl(rec.arn, id, mediaToken) : undefined}
-        label={rec.channelName}
-        status="ready"
-        onClick={onClick}
-      />
-      {state !== 'none' && (
-        <div className="pointer-events-none absolute top-3 right-3">
-          {/* Position over the inner thumbnail (RecordingRow adds p-3, so
-              top:3 / right:3 sits over the rounded video area). */}
-          <CardBadge
-            variant={state}
-            count={state === 'speakers' ? legCount : undefined}
-            progressPct={state === 'composing' ? rec.liveComposeProgressPct : undefined}
-          />
-        </div>
-      )}
-    </div>
-  );
-}
-
-// ---------- filter chip ----------
-
-function NeedsComposeChip({
-  count, active, onActivate, onDismiss,
-}: {
-  count: number;
-  active: boolean;
-  onActivate: () => void;
-  onDismiss: () => void;
-}) {
-  return (
-    <span
-      data-testid="needs-compose-chip"
-      className={cn(
-        'inline-flex items-center gap-1 h-9 pl-2.5 pr-1 rounded-full text-xs',
-        'border border-[var(--color-state-warning,_#facc15)]/70',
-        active
-          ? 'bg-[var(--color-state-warning,_#facc15)]/15 text-[var(--color-text-primary)]'
-          : 'bg-transparent text-[var(--color-text-primary)] hover:bg-[var(--color-state-warning,_#facc15)]/10 cursor-pointer',
-      )}
-    >
-      <button
-        type="button"
-        onClick={onActivate}
-        className="font-medium px-1.5 py-1"
-        aria-pressed={active}
-      >
-        {count} {count === 1 ? 'recording needs' : 'recordings need'} composing
-      </button>
-      {active && (
-        <button
-          type="button"
-          onClick={onDismiss}
-          aria-label="Clear filter"
-          className={cn(
-            'h-6 w-6 grid place-items-center rounded-full text-base leading-none',
-            'hover:bg-[var(--color-state-warning,_#facc15)]/20',
-          )}
-        >
-          ×
-        </button>
-      )}
-    </span>
-  );
-}
-
-// ---------- skeleton + empty ----------
-
-function EmptyState({ title, body }: { title: string; body: string }) {
-  return (
-    <div className="rounded-lg border border-dashed border-[var(--border)] bg-[var(--panel)] py-12 px-6 text-center">
-      <h3 className="text-base font-semibold mb-1">{title}</h3>
-      <p className="text-sm text-[var(--muted)] max-w-md mx-auto">{body}</p>
-    </div>
-  );
-}
-
-function CardSkeleton() {
-  return (
-    <div className="rounded-lg border border-[var(--border)] bg-[var(--panel)] overflow-hidden">
-      <div className="aspect-video bg-[var(--panel2)] animate-pulse" />
-      <div className="p-3 space-y-2">
-        <div className="h-3 bg-[var(--panel2)] rounded animate-pulse w-3/4" />
-        <div className="h-2 bg-[var(--panel2)] rounded animate-pulse w-1/2" />
-      </div>
-    </div>
+    <RecordingRow
+      id={id}
+      startIso={rec.startedAt || rec.createdAt || ''}
+      endIso={rec.endedAt}
+      durationSec={(rec.durationMs ?? 0) / 1000}
+      participantCount={legCount || undefined}
+      thumbnailUrl={mediaToken ? thumbnailUrl(rec.arn, id, mediaToken) : undefined}
+      label={rec.channelName}
+      status="ready"
+      onClick={onClick}
+      actions={state !== 'none' ? (
+        <CardBadge
+          variant={state}
+          count={state === 'speakers' ? legCount : undefined}
+          progressPct={state === 'composing' ? rec.liveComposeProgressPct : undefined}
+        />
+      ) : undefined}
+    />
   );
 }
 
@@ -771,50 +648,23 @@ function RecordingPlayer({
     if (composeState.kind === 'composing') {
       const pct = composeState.progressPct;
       return (
-        <button
-          type="button"
-          disabled
-          data-testid="compose-button"
-          data-state="composing"
-          className={cn(
-            'px-2.5 py-1 rounded text-xs font-medium',
-            'bg-[var(--color-primary,_#2563eb)] text-white opacity-80 cursor-not-allowed',
-          )}
-        >
+        <Button variant="primary" size="sm" disabled data-testid="compose-button" data-state="composing">
           Composing{pct != null ? ` ${Math.round(pct)}%` : '…'}
-        </button>
+        </Button>
       );
     }
     if (composeState.kind === 'queued-retry') {
       const secs = Math.max(0, Math.ceil((composeState.retryAt - Date.now()) / 1000));
       return (
-        <button
-          type="button"
-          disabled
-          data-testid="compose-button"
-          data-state="queued-retry"
-          className={cn(
-            'px-2.5 py-1 rounded text-xs font-medium',
-            'bg-[var(--color-surface-alt,rgba(255,255,255,0.05))] text-[var(--color-text-primary)] cursor-not-allowed',
-          )}
-        >
+        <Button variant="secondary" size="sm" disabled data-testid="compose-button" data-state="queued-retry">
           Queue full, retry in {secs}s
-        </button>
+        </Button>
       );
     }
     return (
-      <button
-        type="button"
-        onClick={handleCompose}
-        data-testid="compose-button"
-        data-state={composeState.kind}
-        className={cn(
-          'px-2.5 py-1 rounded text-xs font-medium',
-          'bg-[var(--color-primary,_#2563eb)] text-white hover:opacity-90',
-        )}
-      >
+      <Button variant="primary" size="sm" onClick={handleCompose} data-testid="compose-button" data-state={composeState.kind}>
         Compose grid
-      </button>
+      </Button>
     );
   }, [canCompose, composeState, handleCompose]);
 
@@ -826,52 +676,36 @@ function RecordingPlayer({
       title={recording.channelName}
       subtitle={subtitle}
       header={
-        <>
+        <Inline gap="sm" align="center">
           {composeState.kind === 'composing' && (
-            // Thin progress bar pinned to the top of the modal header.
-            // Determinate when the server gives us a percentage; otherwise
-            // a slow indeterminate animation so the user knows ffmpeg is
-            // still ticking.
-            <ComposeProgressBar pct={composeState.progressPct} />
+            // Determinate when the server reports a percentage; a spinner
+            // otherwise, so the operator knows ffmpeg is still ticking.
+            composeState.progressPct != null ? (
+              <ProgressBar
+                value={Math.max(0, Math.min(100, composeState.progressPct))}
+                size="sm"
+                showRatio={false}
+                aria-label="Compose progress"
+                data-testid="compose-progress"
+                className="w-24"
+              />
+            ) : (
+              <Spinner size="sm" aria-label="Compose progress" data-testid="compose-progress" />
+            )
           )}
           {composeButton}
-        </>
+        </Inline>
       }
       footer={
-        <span className="flex items-center gap-2 min-w-0">
-          <span className="font-mono truncate">{id}</span>
+        <Inline gap="sm" align="center" wrap={false} className="min-w-0">
+          <Text size="xs" truncate className="font-mono">{id}</Text>
           {composeState.kind === 'failed' && (
-            <span className="text-[var(--color-state-error,_#dc2626)] truncate" data-testid="compose-error">
+            <Text size="xs" tone="danger" truncate data-testid="compose-error">
               {composeState.message}
-            </span>
+            </Text>
           )}
-        </span>
+        </Inline>
       }
     />
-  );
-}
-
-function ComposeProgressBar({ pct }: { pct: number | null }) {
-  const determinate = typeof pct === 'number';
-  return (
-    <span
-      role="progressbar"
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-valuenow={determinate ? Math.max(0, Math.min(100, pct!)) : undefined}
-      data-testid="compose-progress"
-      className={cn(
-        'absolute left-0 right-0 top-0 h-0.5 overflow-hidden',
-        'bg-[var(--color-border)]',
-      )}
-    >
-      <span
-        className={cn(
-          'block h-full bg-[var(--color-primary,_#2563eb)] transition-[width] duration-500',
-          !determinate && 'animate-pulse w-1/3',
-        )}
-        style={determinate ? { width: `${Math.max(0, Math.min(100, pct!))}%` } : undefined}
-      />
-    </span>
   );
 }

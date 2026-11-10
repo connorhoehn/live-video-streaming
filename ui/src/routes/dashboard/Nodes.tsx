@@ -3,8 +3,27 @@
 // stale buttons that hit the cleanup admin endpoints.
 
 import { useCallback, useState } from 'react';
-import { Link } from 'react-router';
-import { Button } from '@connorhoehn/ui-components/shared';
+import { useNavigate } from 'react-router';
+import {
+  CollectionPage,
+  DataTable,
+  Button,
+  Chip,
+  StatusPill,
+  Link,
+  Text,
+  Inline,
+  Spinner,
+  SectionStack,
+  PageSection,
+  ErrorState,
+  CodeBlock,
+  FormField,
+  FormRow,
+  Input,
+  NumberInput,
+  InlineAlert,
+} from '@connorhoehn/ui-components/shared';
 import { ApiError, api, proxyFetch, type CleanupReport, type NodeHealth, type NodeInfo } from '../../lib/api';
 import { usePolling } from '../../hooks/usePolling';
 import { useUI } from '../../components/UIProvider';
@@ -128,8 +147,9 @@ async function fetchNodes(): Promise<NodeCard[]> {
 
 export function Nodes() {
   const { notify, confirmAction } = useUI();
+  const navigate = useNavigate();
   const fetcher = useCallback(() => fetchNodes(), []);
-  const { data, error, refresh } = usePolling<NodeCard[]>(fetcher, 3000);
+  const { data, error, loading, refresh } = usePolling<NodeCard[]>(fetcher, 3000);
   const cards = data || [];
 
   const [report, setReport] = useState<string | null>(null);
@@ -160,84 +180,107 @@ export function Nodes() {
     finally { setBusy(null); }
   }
 
-  const emptyState = 'py-10 px-5 text-center text-[var(--muted)] bg-[var(--panel)] border border-[var(--border)] rounded-md';
+  const nodeId = (c: NodeCard) => c.node.id || c.node.nodeId || 'unknown';
+  // The pod currently serving this UI session.
+  const isCurrent = (id: string) => directUrlForPod(id) !== null && typeof window !== 'undefined'
+    && window.location.port === String(3901 + parseInt(id.match(/^sfu-(\d+)$/)?.[1] || '-1', 10) * 10);
+  const stat = (v: unknown) => (v ?? '–') as string;
 
   return (
-    <>
-      <div className="flex gap-2 mb-3 items-center flex-wrap">
-        <span className="text-[var(--muted)] text-xs">Node health polled every 3s via /api/health and /api/mesh/pipe/producers.</span>
-        <span className="flex-1" />
-        <Button variant="ghost" size="sm" disabled={busy === 'dry'} onClick={() => void dryRun()} title="Preview what Prune would remove">
-          {busy === 'dry' ? <span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /> : null}Preview stale
-        </Button>
-        <Button variant="danger" size="sm" disabled={busy === 'prune'} onClick={() => void prune()} title="Remove stale node + recording entries from Redis">
-          {busy === 'prune' ? <span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /> : null}Prune now
-        </Button>
-      </div>
+    <CollectionPage
+      title="Nodes"
+      description="Node health polled every 3s via /api/health and /api/mesh/pipe/producers."
+      gutter="page"
+      headerActions={
+        <Inline gap="sm">
+          <Button variant="ghost" size="sm" disabled={busy === 'dry'} onClick={() => void dryRun()} title="Preview what Prune would remove">
+            {busy === 'dry' ? <Spinner size="sm" decorative /> : null}Preview stale
+          </Button>
+          <Button variant="danger" size="sm" disabled={busy === 'prune'} onClick={() => void prune()} title="Remove stale node + recording entries from Redis">
+            {busy === 'prune' ? <Spinner size="sm" decorative /> : null}Prune now
+          </Button>
+        </Inline>
+      }
+    >
+      <SectionStack>
+        {error ? (
+          <ErrorState title="Discovery failed" body={error.message} actionLabel="Retry" onAction={() => void refresh()} />
+        ) : (
+          <DataTable<NodeCard>
+            aria-label="SFU nodes"
+            data={cards}
+            loading={loading && !data}
+            keyField={nodeId}
+            onRowClick={(c) => navigate(`/nodes/${nodeId(c)}`)}
+            isRowSelected={(c) => isCurrent(nodeId(c))}
+            emptyMessage="No SFU nodes discovered. Cluster may still be starting up."
+            responsiveColumns
+            columns={[
+              {
+                key: 'node',
+                header: 'Node',
+                priority: 1,
+                render: (c) => {
+                  const id = nodeId(c);
+                  return (
+                    <Inline gap="xs">
+                      <Text weight="semibold">{id}</Text>
+                      <StatusPill size="sm" tone={c.health ? 'success' : 'warning'} label={c.health ? 'up' : 'unreachable'} />
+                      {isCurrent(id) ? <Chip size="xs" tone="accent" solid>this pod</Chip> : null}
+                      {lacksPortForward(id) ? (
+                        <Chip
+                          size="xs"
+                          tone="warning"
+                          outline
+                          title="Real cluster pod (typically HPA-scaled) but no kubectl port-forward in this dev setup — only the first 3 pods get host-side ports. Production deployments with a real LB route to this pod normally."
+                        >
+                          no-forward
+                        </Chip>
+                      ) : null}
+                    </Inline>
+                  );
+                },
+              },
+              {
+                key: 'address',
+                header: 'Address',
+                priority: 2,
+                render: (c) => <Text tone="secondary" tabular>{c.node.host || c.node.address || 'unknown'}:{c.node.port || 3001}</Text>,
+              },
+              { key: 'producers', header: 'Producers', numeric: true, render: (c) => stat(c.health?.transports?.producers) },
+              { key: 'consumers', header: 'Consumers', numeric: true, render: (c) => stat(c.health?.transports?.consumers) },
+              { key: 'transports', header: 'Transports', numeric: true, priority: 3, render: (c) => stat(c.health?.transports?.transports) },
+              { key: 'pipes', header: 'Pipe producers', numeric: true, priority: 3, render: (c) => c.pipeCount },
+              { key: 'cpu', header: 'CPU', numeric: true, priority: 2, render: (c) => (c.health ? String(c.health.cpu) : '–') },
+              { key: 'memory', header: 'Memory', numeric: true, priority: 2, render: (c) => (c.health ? String(c.health.memory) : '–') },
+            ]}
+            rowActionsHeader="Direct"
+            rowActions={(c) => {
+              const id = nodeId(c);
+              const direct = directUrlForPod(id);
+              if (!direct || isCurrent(id)) return null;
+              return (
+                <Link
+                  href={direct}
+                  title={`Open the UI bound to ${id} via its dedicated port-forward (${direct}). WHEP / WHIP requests from that tab land on this pod directly — useful for testing cross-pod fan-out.`}
+                >
+                  Open this pod →
+                </Link>
+              );
+            }}
+          />
+        )}
 
-      {error ? (
-        <div className={emptyState}><h3 className="m-0 mb-1.5 text-[var(--text)] text-base font-semibold">Discovery failed</h3><p className="m-0">{error.message}</p></div>
-      ) : cards.length === 0 ? (
-        <div className={emptyState}><h3 className="m-0 mb-1.5 text-[var(--text)] text-base font-semibold">No SFU nodes discovered</h3><p className="m-0">Cluster may still be starting up.</p></div>
-      ) : (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(240px,1fr))] gap-3">
-          {cards.map(({ node, health, pipeCount }) => {
-            const id = node.id || node.nodeId || 'unknown';
-            const host = node.host || node.address || 'unknown';
-            const port = node.port || 3001;
-            const t = health?.transports || {};
-            const tagClass = health
-              ? 'inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#1d4029] rounded-[3px] text-[11px] text-[var(--green)]'
-              : 'inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#5a4310] rounded-[3px] text-[11px] text-[var(--yellow)]';
-            const direct = directUrlForPod(id);
-            const noForward = lacksPortForward(id);
-            // Highlight the card representing the pod currently serving this UI session.
-            const isCurrent = direct && typeof window !== 'undefined'
-              && window.location.port === String(3901 + parseInt(id.match(/^sfu-(\d+)$/)?.[1] || '-1', 10) * 10);
-            return (
-              <div
-                className={`bg-[var(--panel)] border ${isCurrent ? 'border-[var(--accent)]' : 'border-[var(--border)]'} rounded-md p-3 ${noForward ? 'opacity-75' : ''}`}
-                key={id}
-              >
-                <h4 className="m-0 mb-2 text-sm flex items-center gap-2 flex-wrap">
-                  <Link to={`/nodes/${id}`} className="text-inherit no-underline hover:text-[var(--accent)]">{id}</Link>
-                  <span className={tagClass}>{health ? 'up' : 'unreachable'}</span>
-                  {isCurrent ? <span className="inline-block px-1.5 py-px bg-[var(--accent)] text-black rounded-[3px] text-[10px] font-semibold">this pod</span> : null}
-                  {noForward ? (
-                    <span
-                      className="inline-block px-1.5 py-px bg-[var(--panel2)] border border-[#5a4310] rounded-[3px] text-[10px] text-[var(--yellow)]"
-                      title="Real cluster pod (typically HPA-scaled) but no kubectl port-forward in this dev setup — only the first 3 pods get host-side ports. Production deployments with a real LB route to this pod normally."
-                    >
-                      no-forward
-                    </span>
-                  ) : null}
-                </h4>
-                <div className="text-[var(--muted)] font-mono text-xs mb-1.5">{host}:{port}</div>
-                {[['producers', t.producers], ['consumers', t.consumers], ['transports', t.transports], ['pipe producers', pipeCount], ['cpu', health ? String(health.cpu) : '–'], ['memory', health ? String(health.memory) : '–']].map(([label, val]) => (
-                  <div className="flex justify-between py-0.5 text-[13px]" key={label as string}><span className="text-[var(--muted)]">{label}</span><span>{val ?? '–'}</span></div>
-                ))}
-                {direct && !isCurrent ? (
-                  <a
-                    href={direct}
-                    className="mt-2 inline-block text-xs px-2 py-1 bg-[var(--panel2)] border border-[var(--border)] rounded text-[var(--text)] no-underline hover:bg-[var(--row-hover)]"
-                    title={`Open the UI bound to ${id} via its dedicated port-forward (${direct}). WHEP / WHIP requests from that tab land on this pod directly — useful for testing cross-pod fan-out.`}
-                  >
-                    Open this pod →
-                  </a>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-      )}
+        {report ? (
+          <PageSection title="Cleanup report" size="sm">
+            <CodeBlock code={report} language="text" ariaLabel="Cleanup report" />
+          </PageSection>
+        ) : null}
 
-      {report ? <pre className="mt-3 whitespace-pre-wrap p-2.5 border border-[var(--border)] rounded text-xs font-mono text-[var(--muted)]">{report}</pre> : null}
-
-      <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginTop: 20 }}>
         <RegisterExternalNode onRegistered={() => void refresh()} />
-        <ScaleClusterCard />
-      </div>
-    </>
+        <ScaleClusterSection />
+      </SectionStack>
+    </CollectionPage>
   );
 }
 
@@ -291,46 +334,54 @@ function RegisterExternalNode({ onRegistered }: { onRegistered: () => void }) {
   }
 
   return (
-    <div className="bg-[var(--panel)] border border-[var(--border)] rounded-md p-3 flex-1 min-w-[300px] max-w-[460px]">
-      <h4 className="m-0 mb-2 text-sm">Register External Node</h4>
-      <p className="text-[var(--muted)] text-xs my-1 mb-2.5">
-        Manually register a standalone SFU node not managed by Kubernetes. It will appear in the node list above.
-      </p>
-      <div className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 items-center text-[13px]">
-        <label>Node ID</label>
-        <input
-          placeholder="sfu-ext-1"
-          value={nodeId}
-          onChange={e => setNodeId(e.target.value)}
-          onBlur={() => { if (nodeId.trim() && !port) void detect(); }}
-        />
-        <label>Port</label>
-        <div className="flex gap-2 items-center">
-          <input
-            type="number"
-            placeholder="auto"
-            style={{ maxWidth: 90 }}
-            value={port}
-            onChange={e => setPort(e.target.value)}
-            readOnly={portReadonly}
-          />
-          <Button variant="ghost" size="sm" disabled={busy === 'detect'} onClick={() => void detect()} title="Auto-detect port by probing the node">
-            {busy === 'detect' ? <span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /> : null}Detect
-          </Button>
-        </div>
-        <label></label>
-        <div>
-          <Button variant="primary" size="sm" disabled={busy === 'register'} onClick={() => void register()}>
-            {busy === 'register' ? <span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /> : null}Register
-          </Button>
-          <span className="text-[var(--red)] text-xs min-h-3.5 ml-2">{err}</span>
-        </div>
-      </div>
-    </div>
+    <PageSection
+      title="Register External Node"
+      description="Manually register a standalone SFU node not managed by Kubernetes. It will appear in the node list above."
+      size="sm"
+    >
+      <FormRow>
+        <FormField label="Node ID">
+          {(wiring) => (
+            <Input
+              {...wiring}
+              size="sm"
+              placeholder="sfu-ext-1"
+              value={nodeId}
+              onChange={e => setNodeId(e.target.value)}
+              onBlur={() => { if (nodeId.trim() && !port) void detect(); }}
+            />
+          )}
+        </FormField>
+        <FormField label="Port">
+          {(wiring) => (
+            <Input
+              {...wiring}
+              size="sm"
+              type="number"
+              placeholder="auto"
+              value={port}
+              onChange={e => setPort(e.target.value)}
+              readOnly={portReadonly}
+              suffix={
+                <Button variant="ghost" size="sm" disabled={busy === 'detect'} onClick={() => void detect()} title="Auto-detect port by probing the node">
+                  {busy === 'detect' ? <Spinner size="sm" decorative /> : null}Detect
+                </Button>
+              }
+            />
+          )}
+        </FormField>
+      </FormRow>
+      <Inline gap="sm">
+        <Button variant="primary" size="sm" disabled={busy === 'register'} onClick={() => void register()}>
+          {busy === 'register' ? <Spinner size="sm" decorative /> : null}Register
+        </Button>
+        {err ? <InlineAlert tone="error">{err}</InlineAlert> : null}
+      </Inline>
+    </PageSection>
   );
 }
 
-function ScaleClusterCard() {
+function ScaleClusterSection() {
   const { notify } = useUI();
   const [replicas, setReplicas] = useState(3);
   const cmd = `kubectl -n live-streaming scale statefulset/sfu --replicas=${Math.max(1, replicas || 1)}`;
@@ -341,24 +392,26 @@ function ScaleClusterCard() {
   }
 
   return (
-    <div className="bg-[var(--panel)] border border-[var(--border)] rounded-md p-3 flex-1 min-w-[300px] max-w-[520px]">
-      <h4 className="m-0 mb-2 text-sm">Scale Cluster (kubectl)</h4>
-      <p className="text-[var(--muted)] text-xs my-1 mb-2.5">
-        New pods self-register with Redis on startup. Adjust replica count and copy the command to run in your terminal.
-      </p>
-      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-        <label style={{ color: 'var(--muted)', fontSize: 13, whiteSpace: 'nowrap' }}>Replicas:</label>
-        <input
-          type="number" min={1} max={20}
-          value={replicas}
-          onChange={e => setReplicas(parseInt(e.target.value, 10) || 1)}
-          style={{ width: 64 }}
-        />
-        <Button variant="ghost" size="sm" onClick={() => void copy()}>Copy command</Button>
-      </div>
-      <code style={{ display: 'block', marginTop: 10, fontSize: 11, color: 'var(--muted)', wordBreak: 'break-all', lineHeight: 1.6 }}>
-        {cmd}
-      </code>
-    </div>
+    <PageSection
+      title="Scale Cluster (kubectl)"
+      description="New pods self-register with Redis on startup. Adjust replica count and copy the command to run in your terminal."
+      size="sm"
+      actions={<Button variant="secondary" size="sm" onClick={() => void copy()}>Copy command</Button>}
+    >
+      <FormField label="Replicas" layout="inline">
+        {(wiring) => (
+          <NumberInput
+            id={wiring.id}
+            aria-describedby={wiring['aria-describedby']}
+            size="sm"
+            min={1}
+            max={20}
+            value={replicas}
+            onChange={(v) => setReplicas(Math.round(v) || 1)}
+          />
+        )}
+      </FormField>
+      <CodeBlock code={cmd} language="bash" ariaLabel="kubectl scale command" />
+    </PageSection>
   );
 }

@@ -2,7 +2,7 @@ import {
   createContext, useCallback, useContext, useMemo, useState,
   type ReactNode,
 } from 'react';
-import { ToastProvider, useToast, ConfirmDialog, Banner } from '@connorhoehn/ui-components/shared';
+import { ToastProvider, useToast, ConfirmDialog, Banner, Button, Inline } from '@connorhoehn/ui-components/shared';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warn';
 export interface ToastOpts { title?: string; duration?: number }
@@ -22,6 +22,9 @@ interface UICtx {
 }
 
 const Ctx = createContext<UICtx | null>(null);
+
+interface ErrorState { msg: string; actions: ErrorAction[] }
+const ErrorCtx = createContext<ErrorState | null>(null);
 
 export function useUI(): UICtx {
   const v = useContext(Ctx);
@@ -47,7 +50,7 @@ export function UIProvider({ children }: { children: ReactNode }) {
 
 function UIProviderInner({ children }: { children: ReactNode }) {
   const { toast } = useToast();
-  const [error, setError] = useState<{ msg: string; actions: ErrorAction[] } | null>(null);
+  const [error, setError] = useState<ErrorState | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
 
   const TYPE_MAP: Record<ToastType, 'info' | 'success' | 'warning' | 'error'> = {
@@ -86,26 +89,9 @@ function UIProviderInner({ children }: { children: ReactNode }) {
 
   return (
     <Ctx.Provider value={value}>
-      {children}
-
-      {error && (
-        <div className="fixed left-4 right-4 bottom-4 z-[200] max-w-[640px] mx-auto">
-          <Banner variant="error" onDismiss={clearError}>
-            <div>{error.msg}</div>
-            {error.actions.length > 0 && (
-              <div className="flex gap-2 mt-2">
-                {error.actions.map((a, i) => (
-                  <button
-                    key={i}
-                    className={`px-3 py-1 text-xs rounded border ${a.primary ? 'bg-blue-600 text-white border-blue-600' : 'bg-transparent text-current border-current'}`}
-                    onClick={a.onClick}
-                  >{a.label}</button>
-                ))}
-              </div>
-            )}
-          </Banner>
-        </div>
-      )}
+      <ErrorCtx.Provider value={error}>
+        {children}
+      </ErrorCtx.Provider>
 
       {confirm && (
         <ConfirmDialog
@@ -119,5 +105,33 @@ function UIProviderInner({ children }: { children: ReactNode }) {
         />
       )}
     </Ctx.Provider>
+  );
+}
+
+/**
+ * The error raised through `showError`, as a banner with its actions, or
+ * null while there is none. The app shell renders it under its header so
+ * it shows on every page without covering the content.
+ */
+export function useErrorBanner(): ReactNode {
+  const error = useContext(ErrorCtx);
+  const { clearError } = useUI();
+  if (!error) return null;
+  return (
+    <Banner
+      variant="error"
+      onDismiss={clearError}
+      action={error.actions.length > 0 ? (
+        <Inline gap="sm">
+          {error.actions.map((a) => (
+            <Button key={a.label} size="sm" variant={a.primary ? 'primary' : 'secondary'} onClick={a.onClick}>
+              {a.label}
+            </Button>
+          ))}
+        </Inline>
+      ) : undefined}
+    >
+      {error.msg}
+    </Banner>
   );
 }

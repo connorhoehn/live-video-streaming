@@ -24,17 +24,21 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import {
   AutoplayGate,
+  CallNoticePill,
   HangoutLayout,
   HangoutPreJoinShell,
   HangoutRoomHeader,
   MediaControlsBar,
+  ReconnectingBanner,
+  RemoteTileSlot,
   StreamVideo,
+  formatCallElapsed,
   type HangoutLayoutParticipant,
   type HangoutPhase as ComposeHangoutPhase,
   type PreJoinReadyState,
   type PreJoinRosterEntry,
 } from '@connorhoehn/ui-components/video';
-import { Avatar } from '@connorhoehn/ui-components/shared';
+import { PageFrame, Stack, type BreadcrumbItem } from '@connorhoehn/ui-components/shared';
 import {
   useLVSHangout,
   type HangoutConnectionState,
@@ -44,6 +48,7 @@ import {
 import { api } from '../../lib/api';
 import { useUI } from '../../components/UIProvider';
 import { usePreJoinCamera } from '../../hooks/usePreJoinCamera';
+import { useRouteBreadcrumbs } from '../../hooks/useRouteBreadcrumbs';
 
 interface SessionTicket {
   stageToken: string;
@@ -59,15 +64,6 @@ function mapPhase(state: HangoutConnectionState): ComposeHangoutPhase {
     case 'failed': return 'failed';
     default: return 'idle';
   }
-}
-
-function formatElapsed(joinedAtMs: number, nowMs: number): string {
-  const sec = Math.max(0, Math.floor((nowMs - joinedAtMs) / 1000));
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  if (h > 0) return `${h}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-  return `${m}:${s.toString().padStart(2, '0')}`;
 }
 
 function projectToLayoutShape(p: HangoutParticipant): HangoutLayoutParticipant {
@@ -89,7 +85,7 @@ function projectToLayoutShape(p: HangoutParticipant): HangoutLayoutParticipant {
       <StreamVideo
         stream={stream}
         muted
-        className={`w-full h-full object-cover scale-x-[-1]`}
+        className="w-full h-full object-cover -scale-x-100"
       />
     ) : (
       <AutoplayGate
@@ -99,9 +95,7 @@ function projectToLayoutShape(p: HangoutParticipant): HangoutLayoutParticipant {
     );
   } else {
     videoElement = (
-      <div className="w-full h-full grid place-items-center bg-slate-800">
-        <Avatar name={displayName} size={64} />
-      </div>
+      <RemoteTileSlot stream={undefined} displayName={displayName} cameraOn={false} avatarSize={64} />
     );
   }
   // Screen-share spotlight — same autoplay split: local muted, remote
@@ -111,12 +105,12 @@ function projectToLayoutShape(p: HangoutParticipant): HangoutLayoutParticipant {
       <StreamVideo
         stream={screen}
         muted
-        className="w-full h-full object-contain bg-black"
+        className="w-full h-full object-contain"
       />
     ) : (
       <AutoplayGate
         stream={screen}
-        className="w-full h-full object-contain bg-black"
+        className="w-full h-full object-contain"
       />
     )
   ) : undefined;
@@ -213,9 +207,16 @@ export function HangoutRoom() {
 
   const handleCancel = useCallback(() => navigate('/hangout'), [navigate]);
 
+  // The trail ends at the room itself; the room's name is the page title,
+  // folded into the trail so the call keeps the whole column.
+  const crumbs = useRouteBreadcrumbs();
+  const trail: BreadcrumbItem[] | undefined = crumbs?.slice(0, -1);
+  const title = channelName || arn;
+
   // ── In-call view: useLVSHangout + composite chrome ───────────────────
   if (!ticket) {
     return (
+      <PageFrame title={title} breadcrumbs={trail} collapsed body="scroll">
       <HangoutPreJoinShell
         channelName={channelName || arn}
         previewStream={cam.stream}
@@ -233,14 +234,16 @@ export function HangoutRoom() {
         onCancel={handleCancel}
         subtitleOverride={joinError ?? undefined}
       />
+      </PageFrame>
     );
   }
 
   return (
+    <PageFrame title={title} breadcrumbs={trail} collapsed body="fill">
     <InCall
       arn={arn}
       ticket={ticket}
-      channelName={channelName || arn}
+      channelName={title}
       recordingEnabled={recordingEnabled}
       initialIntent={pendingIntent}
       onLeave={() => {
@@ -249,6 +252,7 @@ export function HangoutRoom() {
         navigate('/hangout');
       }}
     />
+    </PageFrame>
   );
 }
 
@@ -339,7 +343,7 @@ function InCall({
     const id = window.setInterval(() => forceTick((n) => (n + 1) % 1_000_000), 1000);
     return () => window.clearInterval(id);
   }, [joinedAt]);
-  const elapsedLabel = joinedAt !== null ? formatElapsed(joinedAt, Date.now()) : undefined;
+  const elapsedLabel = joinedAt !== null ? formatCallElapsed(Math.max(0, Date.now() - joinedAt)) : undefined;
 
   const tiles = useMemo<HangoutLayoutParticipant[]>(
     () => hangout.participants.map(projectToLayoutShape),
@@ -352,7 +356,7 @@ function InCall({
   );
 
   return (
-    <div className="flex flex-col h-full min-h-0 bg-slate-50 text-slate-900">
+    <Stack gap="none" className="h-full min-h-0">
       <HangoutRoomHeader
         channelName={channelName}
         subtitle={remoteCount === 0
@@ -367,29 +371,22 @@ function InCall({
         phase={mapPhase(hangout.connectionState)}
       />
 
-      <div className="relative flex-1 min-h-0 p-4">
+      {/* The stage: positioned so the call notices float over the tiles. */}
+      <Stack gap="none" className="relative flex-1 min-h-0">
         <HangoutLayout
           participants={tiles}
           localParticipant={null}
+          fillParent
           className="h-full"
         />
-        {hangout.error && (
-          <div className="absolute inset-x-0 top-2 mx-auto w-fit max-w-2xl rounded-lg bg-red-600/95 px-4 py-2 text-sm text-white shadow">
-            {hangout.error}
-          </div>
-        )}
-        {!hangout.error && hangout.connectionState === 'reconnecting' && (
-          <div className="absolute inset-x-0 top-2 mx-auto w-fit rounded-full bg-amber-500/90 px-4 py-1.5 text-xs font-medium text-amber-950 shadow">
-            <span className="mr-2 inline-block h-2 w-2 animate-pulse rounded-full bg-amber-700 align-middle" />
-            Reconnecting…
-          </div>
-        )}
-        {!hangout.error && hangout.connectionState === 'failed' && (
-          <div className="absolute inset-x-0 top-2 mx-auto w-fit max-w-2xl rounded-lg bg-red-600/95 px-4 py-2 text-sm text-white shadow">
-            Connection failed — leave and rejoin from the lobby.
-          </div>
-        )}
-      </div>
+        <CallNoticePill show={!!hangout.error} tone="error" message={hangout.error} />
+        <ReconnectingBanner show={!hangout.error && hangout.connectionState === 'reconnecting'} />
+        <CallNoticePill
+          show={!hangout.error && hangout.connectionState === 'failed'}
+          tone="error"
+          message="Connection failed — leave and rejoin from the lobby."
+        />
+      </Stack>
 
       <MediaControlsBar
         audioOn={audioOn}
@@ -400,6 +397,6 @@ function InCall({
         onToggleScreenShare={handleToggleScreenShare}
         onLeave={handleLeave}
       />
-    </div>
+    </Stack>
   );
 }

@@ -25,13 +25,11 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: true,
   },
-  // file:-linked packages bring their own copy of React under their
-  // own node_modules/, so the host app and the linked package each end
-  // up loading a separate React module identity. Hooks then read from
-  // a NULL ReactCurrentDispatcher and throw "Invalid hook call" /
-  // "Cannot read properties of null (reading 'useMemo')". `dedupe`
-  // tells Vite to collapse every resolution of these packages to the
-  // host app's copy.
+  // The component libraries are installed from vendored tarballs (see
+  // vendor/), so today there is a single React in node_modules. `dedupe`
+  // stays as a guard: if a library is ever linked from a sibling checkout
+  // again, it would bring its own React and hooks would read a null
+  // dispatcher ("Invalid hook call").
   resolve: {
     dedupe: ['react', 'react-dom', 'react/jsx-runtime'],
   },

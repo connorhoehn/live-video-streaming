@@ -5,18 +5,16 @@ import { render, screen, fireEvent, act, waitFor } from '@testing-library/react'
 //
 // The real `@connorhoehn/ui-components/video` chunk dynamic-imports hls.js
 // via TranscriptOverlay, which vitest can't resolve from the dist bundle.
-// We stub the two components Recordings actually uses with simple
-// passthroughs that preserve the contract surfaces (header/footer slots,
-// onClick, data attributes the tests assert against).
+// We stub the two video components Recordings uses with simple
+// passthroughs that preserve the contract surfaces (the row's actions
+// slot, the modal's header/footer slots, onClick). The /shared components
+// render for real.
 import type { ReactNode } from 'react';
 vi.mock('@connorhoehn/ui-components/video', () => ({
-  RecordingRow: ({ id, label, onClick }: { id: string; label?: string; onClick?: (id: string) => void }) => (
-    <div
-      data-testid="recording-row"
-      data-recording-id={id}
-      onClick={() => onClick?.(id)}
-    >
-      {label}
+  RecordingRow: ({ id, label, onClick, actions }: { id: string; label?: string; onClick?: (id: string) => void; actions?: ReactNode }) => (
+    <div data-testid="recording-row" data-recording-id={id}>
+      <span onClick={() => onClick?.(id)}>{label}</span>
+      {actions}
     </div>
   ),
   VideoPlayerModal: ({
@@ -40,15 +38,6 @@ vi.mock('@connorhoehn/ui-components/video', () => ({
     </div>
   ),
 }));
-vi.mock('@connorhoehn/ui-components/shared', () => ({
-  Button: ({ children, onClick, disabled, title }: { children: ReactNode; onClick?: () => void; disabled?: boolean; title?: string }) => (
-    <button onClick={onClick} disabled={disabled} title={title}>{children}</button>
-  ),
-  Chip: ({ children, title, icon }: { children: ReactNode; title?: string; icon?: ReactNode; [k: string]: unknown }) => (
-    <span title={title}>{icon}{children}</span>
-  ),
-}));
-
 import { Recordings, type RecordingWithChannel } from './Recordings';
 import { api, ApiError, type ComposeJobStatus, type ComposeJobAccepted } from '../../lib/api';
 import type { UseChannelsResult } from '../../hooks/useChannels';
@@ -152,7 +141,7 @@ describe('Recordings — card badges', () => {
 
     await waitFor(() => expect(screen.getByText('Channel One')).toBeTruthy());
     const badge = screen.getByTestId('card-badge');
-    expect(badge.getAttribute('data-variant')).toBe('grid');
+    expect(badge.textContent).toBe('Grid');
   });
 
   it('renders Speakers badge when only one non-empty leg', async () => {
@@ -167,7 +156,7 @@ describe('Recordings — card badges', () => {
 
     await waitFor(() => expect(screen.getByText('Channel One')).toBeTruthy());
     const badge = screen.getByTestId('card-badge');
-    expect(badge.getAttribute('data-variant')).toBe('speakers');
+    expect(badge.textContent).toBe('Speakers (1)');
   });
 
   it('renders Needs-compose badge when ≥2 non-empty legs and no composedSegment', async () => {
@@ -177,7 +166,7 @@ describe('Recordings — card badges', () => {
 
     await waitFor(() => expect(screen.getByText('Channel One')).toBeTruthy());
     const badge = screen.getByTestId('card-badge');
-    expect(badge.getAttribute('data-variant')).toBe('needs-compose');
+    expect(badge.textContent).toBe('Compose required');
   });
 });
 
@@ -216,7 +205,7 @@ describe('Recordings — needs-compose filter chip', () => {
     // After click: only the one with needs-compose badge survives.
     const badges = screen.getAllByTestId('card-badge');
     expect(badges).toHaveLength(1);
-    expect(badges[0].getAttribute('data-variant')).toBe('needs-compose');
+    expect(badges[0].textContent).toBe('Compose required');
   });
 });
 

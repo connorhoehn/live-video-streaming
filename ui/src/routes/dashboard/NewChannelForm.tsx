@@ -3,7 +3,7 @@
 // reconciles after the POST resolves.
 
 import { useState, type KeyboardEvent } from 'react';
-import { Button } from '@connorhoehn/ui-components/shared';
+import { Button, Inline, Input, Spinner } from '@connorhoehn/ui-components/shared';
 import { api } from '../../lib/api';
 import { saveKey } from '../../lib/storage';
 import type { UseChannelsResult } from '../../hooks/useChannels';
@@ -45,7 +45,17 @@ export function NewChannelForm({ channels, onCreated, onError }: Props) {
   }
 
   return (
-    <>
+    <Inline gap="sm" wrap={false}>
+      <Input
+        id="new-channel-name"
+        size="sm"
+        aria-label="New channel name"
+        placeholder="channel name"
+        maxLength={80}
+        value={name}
+        onChange={e => setName(e.target.value)}
+        onKeyDown={onKey}
+      />
       <Button
         variant="primary"
         size="sm"
@@ -54,16 +64,8 @@ export function NewChannelForm({ channels, onCreated, onError }: Props) {
         disabled={busy}
         onClick={() => void create()}
       >
-        {busy ? <span className="inline-block w-3 h-3 border-2 border-current border-r-transparent rounded-full animate-spin" /> : null}+ New Channel
+        {busy ? <Spinner size="sm" decorative /> : null}+ New Channel
       </Button>
-      <input
-        id="new-channel-name"
-        placeholder="channel name"
-        maxLength={80}
-        value={name}
-        onChange={e => setName(e.target.value)}
-        onKeyDown={onKey}
-      />
-    </>
+    </Inline>
   );
 }

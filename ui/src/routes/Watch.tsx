@@ -2,21 +2,34 @@
 // channel picker, status overlay, debug log, stats card and pod card.
 
 import { useEffect, useMemo, useState } from 'react';
-import { Button } from '@connorhoehn/ui-components/shared';
 import {
-  VideoPlayer,
+  Button,
+  Chip,
+  FormField,
+  Inline,
+  InlineAlert,
+  KeyValue,
+  KPIGrid,
+  PageFrame,
+  Select,
+  Stack,
+  Text,
+  TitledFrame,
+} from '@connorhoehn/ui-components/shared';
+import {
+  StreamStage,
   StatusStrip,
   StatsCard as UiStatsCard,
   NetworkQualityBadge,
+  ReconnectingBanner,
   type PlayerPhase,
   type StreamMetrics,
   type NetworkQuality,
 } from '@connorhoehn/ui-components/video';
 import { api, type Channel } from '../lib/api';
 import { useWhep } from '../hooks/useWhep';
+import { useRouteBreadcrumbs } from '../hooks/useRouteBreadcrumbs';
 import { DebugLog } from './watch/DebugLog';
-
-const T_KEY = 'admin-theme';
 
 export function Watch({ defaultArn }: { defaultArn?: string } = {}) {
   const [channels, setChannels] = useState<Channel[]>([]);
@@ -32,18 +45,7 @@ export function Watch({ defaultArn }: { defaultArn?: string } = {}) {
   }, []);
 
   const whep = useWhep({ debug: debugEnabled });
-
-  // Theme toggle (mirrors vanilla pages — localStorage 'admin-theme').
-  // TODO: replace with shared <ThemeToggle> when components/ exists.
-  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    if (typeof window === 'undefined') return 'dark';
-    const stored = window.localStorage.getItem(T_KEY);
-    return stored === 'light' ? 'light' : 'dark';
-  });
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    window.localStorage.setItem(T_KEY, theme);
-  }, [theme]);
+  const breadcrumbs = useRouteBreadcrumbs();
 
   // Load channels — auto-start if ?arn= matches.
   useEffect(() => {
@@ -132,94 +134,87 @@ export function Watch({ defaultArn }: { defaultArn?: string } = {}) {
     return () => { cancelled = true; window.clearInterval(id); };
   }, [arn, isLive]);
 
+  const channelName = channels.find(c => c.arn === arn)?.name || arn.split('/').pop() || undefined;
+
   return (
-    <div className="flex flex-col gap-3">
-      {/* TODO: replace with shared <ThemeToggle> + admin header when components/ exists. */}
-      <div className="flex gap-2 items-center flex-wrap">
-        <label htmlFor="watch-channel" className="text-[var(--muted)] text-xs">Channel:</label>
-        <select
-          id="watch-channel"
-          className="bg-[var(--panel)] border border-[var(--border)] text-[var(--text)] px-2.5 py-1.5 rounded-[5px] font-[inherit] min-w-[260px] focus:outline-none focus:border-[var(--accent)]"
-          value={arn}
-          onChange={e => onChannelChange(e.target.value)}
-          disabled={isLive}
-        >
-          <option value="">— select a channel —</option>
-          {channels.map(c => (
-            <option key={c.arn} value={c.arn}>
-              {c.name || c.arn.split('/').pop()}
-            </option>
-          ))}
-        </select>
-        {isLive
-          ? <Button variant="danger-solid" size="sm" onClick={() => { void whep.stop(); }}>Stop</Button>
-          : <Button variant="primary" size="sm" disabled={!arn} onClick={() => { void whep.start(arn); }}>Watch</Button>}
-        <span className="flex-1" />
-        {whep.sfuNode && (
-          <span className="inline-flex items-center px-1.5 py-0.5 text-[10px] font-mono rounded bg-[var(--panel2)] text-[var(--muted)] border border-[var(--border)]">
-            {whep.sfuNode}
-          </span>
-        )}
-        <span className="font-mono text-xs text-[var(--muted)]">{arn}</span>
-        <button
-          className="bg-transparent border-none text-[var(--muted)] cursor-pointer text-base p-1 hover:text-[var(--text)]"
-          title="Toggle theme"
-          onClick={() => setTheme(t => (t === 'light' ? 'dark' : 'light'))}
-        >
-          {theme === 'light' ? '☾' : '☀'}
-        </button>
-      </div>
+    <PageFrame
+      title="Watch"
+      description="WebRTC (WHEP) viewer"
+      breadcrumbs={breadcrumbs}
+      actions={isLive
+        ? <Button variant="danger-solid" size="sm" onClick={() => { void whep.stop(); }}>Stop</Button>
+        : <Button variant="primary" size="sm" disabled={!arn} onClick={() => { void whep.start(arn); }}>Watch</Button>}
+    >
+      <Stack gap="md">
+        <Inline gap="md" align="end">
+          <FormField label="Channel" layout="inline">
+            {(wiring) => (
+              <Select
+                {...wiring}
+                size="sm"
+                wrapperClassName="min-w-64"
+                placeholder="— select a channel —"
+                value={arn}
+                onChange={e => onChannelChange(e.target.value)}
+                disabled={isLive}
+                options={channels.map(c => ({ value: c.arn, label: c.name || c.arn.split('/').pop() || c.arn }))}
+              />
+            )}
+          </FormField>
+          {whep.sfuNode && <Chip size="sm" mono title="SFU node serving this subscription">{whep.sfuNode}</Chip>}
+          {arn && <Text size="xs" tone="secondary" className="font-mono">{arn}</Text>}
+        </Inline>
 
-      {loadErr && (
-        // TODO: replace with shared <ErrorBanner> when components/ exists.
-        <div className="px-3 py-2.5 bg-[#2c1414] border border-[#5c2222] rounded-md text-[#f5b8b8] text-xs whitespace-pre-wrap break-words">failed to load channels: {loadErr}</div>
-      )}
+        {loadErr && <InlineAlert tone="error">failed to load channels: {loadErr}</InlineAlert>}
 
-      <div className="relative">
-        <VideoPlayer
+        <ReconnectingBanner show={whep.phase === 'reconnecting'} />
+
+        <StreamStage
           stream={whep.stream}
-          phase={playerPhase as PlayerPhase}
-          autoPlay
-          muted={false}
-          controls
-          className="max-h-[75vh]"
+          live={whep.phase === 'live'}
+          title={channelName}
+          onRetry={arn ? () => { void whep.start(arn); } : undefined}
+          placeholder={arn ? undefined : 'Select a channel to watch'}
+          {...(viewerCount !== undefined ? { viewerCount } : {})}
         />
-        <div className="absolute top-3 left-3 pointer-events-none">
+
+        <Inline gap="sm" align="center">
           <StatusStrip
             phase={playerPhase}
             bitrateBps={whep.stats.bitrateBps > 0 ? whep.stats.bitrateBps : undefined}
             duration={durationSec}
             viewerCount={viewerCount}
           />
-        </div>
-        {networkQuality && (
-          <div className="absolute top-3 right-3 pointer-events-none">
-            <NetworkQualityBadge quality={networkQuality} />
-          </div>
-        )}
+          {networkQuality && <NetworkQualityBadge quality={networkQuality} />}
+        </Inline>
+
         {whep.phase === 'failed' && whep.error && (
-          <div className="absolute bottom-3 left-3 right-3 bg-[rgba(115,0,0,0.85)] text-[#ffb4b4] px-3 py-2 rounded text-xs font-mono">
-            {whep.error.slice(0, 200)}
-          </div>
+          <InlineAlert tone="error">{whep.error.slice(0, 200)}</InlineAlert>
         )}
-      </div>
 
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-3">
-        <div className="bg-[var(--panel)] border border-[var(--border)] rounded-md p-3">
-          <h4 className="m-0 mb-2 text-[13px] font-semibold text-[var(--muted)] uppercase tracking-wide">Connection</h4>
-          <div className="flex justify-between py-0.5 text-[13px]"><span>ICE</span><code className="text-[var(--accent)] font-mono">{whep.connState.ice}</code></div>
-          <div className="flex justify-between py-0.5 text-[13px]"><span>DTLS</span><code className="text-[var(--accent)] font-mono">{whep.stats.dtlsState}</code></div>
-          <div className="flex justify-between py-0.5 text-[13px]"><span>Peer</span><code className="text-[var(--accent)] font-mono">{whep.connState.conn}</code></div>
-        </div>
-        <UiStatsCard metrics={metrics} />
-        <div className="bg-[var(--panel)] border border-[var(--border)] rounded-md p-3">
-          <h4 className="m-0 mb-2 text-[13px] font-semibold text-[var(--muted)] uppercase tracking-wide">Pod</h4>
-          <div className="flex justify-between py-0.5 text-[13px]"><span>Serving</span><code className="text-[var(--accent)] font-mono">{whep.pod.nodeId ?? '—'}</code></div>
-          <div className="flex justify-between py-0.5 text-[13px]"><span>WHEP endpoint</span><code className="text-[var(--accent)] font-mono text-[10px] break-all">{whep.pod.url ?? '—'}</code></div>
-        </div>
-      </div>
+        <KPIGrid columns={3}>
+          <TitledFrame title="Connection" titleStyle="label">
+            <KeyValue
+              items={[
+                { label: 'ICE', value: whep.connState.ice, mono: true },
+                { label: 'DTLS', value: whep.stats.dtlsState, mono: true },
+                { label: 'Peer', value: whep.connState.conn, mono: true },
+              ]}
+            />
+          </TitledFrame>
+          <UiStatsCard metrics={metrics} />
+          <TitledFrame title="Pod" titleStyle="label">
+            <KeyValue
+              items={[
+                { label: 'Serving', value: whep.pod.nodeId ?? '—', mono: true },
+                { label: 'WHEP endpoint', value: whep.pod.url ?? '—', mono: true },
+              ]}
+            />
+          </TitledFrame>
+        </KPIGrid>
 
-      {debugEnabled && <DebugLog entries={whep.log} />}
-    </div>
+        {debugEnabled && <DebugLog entries={whep.log} />}
+      </Stack>
+    </PageFrame>
   );
 }

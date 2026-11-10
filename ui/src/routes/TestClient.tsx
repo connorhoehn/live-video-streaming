@@ -4,11 +4,31 @@
 // file) so you can stress the SFU without touching the real Studio UI.
 
 import { useEffect, useState } from 'react';
+import {
+  Button,
+  DataTable,
+  Disclosure,
+  FormField,
+  Inline,
+  InlineAlert,
+  KeyValue,
+  PageFrame,
+  Select,
+  Stack,
+} from '@connorhoehn/ui-components/shared';
 import { api, type Channel, type Endpoint } from '../lib/api';
 import { publishWhip, type Publisher } from '../lib/publisher';
 import { buildTestCanvas, buildLoopFile } from '../lib/sources';
+import { useRouteBreadcrumbs } from '../hooks/useRouteBreadcrumbs';
 
 type Source = 'camera' | 'screen' | 'canvas' | 'file';
+
+const SOURCE_OPTIONS: { value: Source; label: string }[] = [
+  { value: 'canvas', label: 'Test canvas (1kbps colour bars)' },
+  { value: 'camera', label: 'Camera + mic' },
+  { value: 'screen', label: 'Screen + mic' },
+  { value: 'file', label: 'Loop file (video/test.mp4)' },
+];
 
 export function TestClient() {
   const [channels, setChannels]   = useState<Channel[]>([]);
@@ -20,6 +40,7 @@ export function TestClient() {
   const [bytes, setBytes]         = useState(0);
   const [err, setErr]             = useState<string | null>(null);
   const [pub, setPub]             = useState<Publisher | null>(null);
+  const breadcrumbs = useRouteBreadcrumbs();
 
   useEffect(() => {
     api.listChannels().then(setChannels).catch(e => setErr(e.message));
@@ -60,56 +81,77 @@ export function TestClient() {
   }
 
   return (
-    <div>
-      <h1>Test client</h1>
-      <p className="text-[var(--muted)] text-xs">Minimal WHIP publisher for stress-testing the SFU. No preview chrome, no pause button, no recording badge — this is a test rig.</p>
+    <PageFrame
+      title="Test client"
+      description="Minimal WHIP publisher for stress-testing the SFU. No preview chrome, no pause button, no recording badge — this is a test rig."
+      breadcrumbs={breadcrumbs}
+      actions={running
+        ? <Button variant="danger-solid" size="sm" onClick={stop}>Stop</Button>
+        : <Button variant="primary" size="sm" onClick={start} disabled={!arn}>Start publishing</Button>}
+    >
+      <Stack gap="md">
+        <Inline gap="md" align="end">
+          <FormField label="Channel">
+            {(wiring) => (
+              <Select
+                {...wiring}
+                size="sm"
+                wrapperClassName="min-w-64"
+                placeholder="— pick a channel —"
+                value={arn}
+                onChange={e => setArn(e.target.value)}
+                disabled={running}
+                options={channels.map(c => ({ value: c.arn, label: c.name || c.arn.split('/').pop() || c.arn }))}
+              />
+            )}
+          </FormField>
+          <FormField label="Source">
+            {(wiring) => (
+              <Select
+                {...wiring}
+                size="sm"
+                value={source}
+                onChange={e => setSource(e.target.value as Source)}
+                disabled={running}
+                options={SOURCE_OPTIONS}
+              />
+            )}
+          </FormField>
+        </Inline>
 
-      <div className="flex gap-4 items-end mb-4 flex-wrap">
-        <label>Channel
-          <select value={arn} onChange={e => setArn(e.target.value)} disabled={running}>
-            <option value="">— pick a channel —</option>
-            {channels.map(c => <option key={c.arn} value={c.arn}>{c.name || c.arn.split('/').pop()}</option>)}
-          </select>
-        </label>
-        <label>Source
-          <select value={source} onChange={e => setSource(e.target.value as Source)} disabled={running}>
-            <option value="canvas">Test canvas (1kbps colour bars)</option>
-            <option value="camera">Camera + mic</option>
-            <option value="screen">Screen + mic</option>
-            <option value="file">Loop file (video/test.mp4)</option>
-          </select>
-        </label>
-        {running
-          ? <button onClick={stop} className="bg-[var(--red)] border border-[var(--red)] text-white px-3 py-1.5 rounded-md text-[13px] cursor-pointer">Stop</button>
-          : <button onClick={start} disabled={!arn} className="bg-[var(--accent2)] border border-[var(--accent2)] text-white px-3 py-1.5 rounded-md text-[13px] cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed">Start publishing</button>}
-      </div>
+        <KeyValue
+          layout="inline"
+          aria-label="Publisher status"
+          items={[
+            { label: 'ICE', value: status.ice, mono: true },
+            { label: 'Conn', value: status.conn, mono: true },
+            { label: 'Bytes', value: bytes.toLocaleString(), mono: true },
+          ]}
+        />
 
-      <div className="flex gap-4 items-center flex-wrap my-3">
-        <div><span className="text-[var(--muted)] text-xs mr-1">ICE</span>  <code>{status.ice}</code></div>
-        <div><span className="text-[var(--muted)] text-xs mr-1">Conn</span> <code>{status.conn}</code></div>
-        <div><span className="text-[var(--muted)] text-xs mr-1">Bytes</span><code>{bytes.toLocaleString()}</code></div>
-      </div>
+        {endpoints.length > 0 && (
+          <Disclosure summary={`Cluster endpoints (${endpoints.length})`}>
+            <DataTable
+              aria-label="Cluster endpoints"
+              data={endpoints}
+              keyField={e => e.nodeId}
+              staticRows="Endpoints are shown for reference; there is no endpoint page to open."
+              size="sm"
+              isRowSelected={e => !!e.self}
+              columns={[
+                { key: 'nodeId', header: 'nodeId', render: e => `${e.nodeId}${e.self ? ' (this pod)' : ''}` },
+                { key: 'url', header: 'url', render: e => e.url, className: 'font-mono' },
+                { key: 'healthy', header: 'healthy', render: e => (e.healthy ? '✓' : '✗') },
+                { key: 'cpu', header: 'cpu', numeric: true, render: e => e.cpu?.toFixed(1) ?? '—' },
+                { key: 'conn', header: 'conn', numeric: true, render: e => e.connections ?? '—' },
+              ]}
+            />
+          </Disclosure>
+        )}
 
-      {endpoints.length > 0 && (
-        <details className="my-3">
-          <summary>Cluster endpoints ({endpoints.length})</summary>
-          <table>
-            <thead><tr><th>nodeId</th><th>url</th><th>healthy</th><th>cpu</th><th>conn</th></tr></thead>
-            <tbody>{endpoints.map(e => (
-              <tr key={e.nodeId} className={e.self ? 'bg-[rgba(155,255,187,0.06)]' : ''}>
-                <td>{e.nodeId}{e.self && ' (this pod)'}</td>
-                <td><code>{e.url}</code></td>
-                <td>{e.healthy ? '✓' : '✗'}</td>
-                <td>{e.cpu?.toFixed(1) ?? '—'}</td>
-                <td>{e.connections ?? '—'}</td>
-              </tr>
-            ))}</tbody>
-          </table>
-        </details>
-      )}
-
-      {err && <div className="text-[var(--red)] text-xs">{err}</div>}
-    </div>
+        {err && <InlineAlert tone="error">{err}</InlineAlert>}
+      </Stack>
+    </PageFrame>
   );
 }
 
