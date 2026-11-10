@@ -206,26 +206,35 @@ describe('SingletonManager — start() candidate filtering + no-leaseStore fallb
     assert.equal(recordingGc.startCalls, 0);
   });
 
-  it('is a no-op when channelRedis present but .connected=false', async () => {
+  it('starts the claim loop when channelRedis is not connected yet (Redis down at boot)', async () => {
     const recordingGc = makeWorker('recording-gc');
     const mgr = new SingletonManager({
-      channelRedis: { client: {}, connected: false },
+      // A client whose commands fail, as while Redis is unreachable.
+      channelRedis: { client: { sendCommand: async () => { throw new Error('ECONNREFUSED'); } }, connected: false },
       recordingGc,
     });
     await mgr.start();
-    assert.equal(mgr._started, false);
-    assert.equal(recordingGc.startCalls, 0);
+    try {
+      assert.equal(mgr._started, true, 'the claim loop runs so the pod can join once Redis is back');
+      assert.ok(mgr._store instanceof FencedLeaseStore, 'store built on the (reconnecting) client');
+      await new Promise((r) => setImmediate(r));
+      assert.equal(recordingGc.startCalls, 0, 'no lease, no worker');
+      assert.equal(mgr.isLeader('recording-gc'), false);
+    } finally { await mgr.stop(); }
   });
 
-  it('is a no-op when channelRedis present but .client missing', async () => {
+  it('starts the claim loop with no store when channelRedis has no client yet', async () => {
     const recordingGc = makeWorker('recording-gc');
     const mgr = new SingletonManager({
-      channelRedis: { connected: true },
+      channelRedis: { connected: false },
       recordingGc,
     });
     await mgr.start();
-    assert.equal(mgr._started, false);
-    assert.equal(recordingGc.startCalls, 0);
+    try {
+      assert.equal(mgr._started, true);
+      assert.equal(mgr._store, null, 'built on the first tick that finds a client');
+      assert.equal(recordingGc.startCalls, 0);
+    } finally { await mgr.stop(); }
   });
 
   it('skips candidates whose worker dep is undefined', async () => {
@@ -665,11 +674,11 @@ describe('SingletonManager — _buildRedisStore fallback chain', () => {
     assert.equal(mgr._buildRedisStore(), null);
   });
 
-  it('returns null when channelRedis.connected is false', () => {
+  it('builds the store when channelRedis.connected is false (the client reconnects on its own)', () => {
     const mgr = new SingletonManager({
-      channelRedis: { client: { ping: () => Promise.resolve('PONG') }, connected: false },
+      channelRedis: { client: { sendCommand: async () => null }, connected: false },
     });
-    assert.equal(mgr._buildRedisStore(), null);
+    assert.ok(mgr._buildRedisStore() instanceof FencedLeaseStore);
   });
 
   it('returns a FencedLeaseStore when channelRedis is healthy', () => {

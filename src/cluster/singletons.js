@@ -65,20 +65,34 @@ class SingletonManager {
     this.deps = deps;
     this.nodeId = deps.nodeId || (deps.clusterAdapter && deps.clusterAdapter.nodeId) || `pod-${process.pid}`;
     this.ttlMs = deps.ttlMs || DEFAULT_LEASE_TTL_MS;
-    this._leases = new Map(); // groupId -> { owner, lease, token, worker, claimTimer, running, claiming }
+    this._leases = new Map(); // groupId -> { owner, lease, token, worker, claimTimer, running, claiming, failing }
     this._store = null;
     this._started = false;
   }
 
+  /**
+   * Start the claim loop for every wired worker.
+   *
+   * Redis does not have to be reachable: the lease store is built on the
+   * channelRedis client object whatever its connection state, because that
+   * one client reconnects for the life of the process (redis-mesh-state).
+   * While Redis is down an acquire waits in the client's offline queue or
+   * fails; either way the claim timer tries again every ttl/3, so a pod that
+   * boots during a Redis outage joins the elections once Redis is back. If
+   * the client object does not exist yet (connect() not called), the store
+   * is built on the first claim tick that finds it.
+   */
   async start() {
     if (this._started) return;
 
-    const store = this.deps.leaseStore || this._buildRedisStore();
-    if (!store) {
-      log.warn('no lease store available (channelRedis not connected), singletons disabled');
+    if (!this.deps.leaseStore && !this.deps.channelRedis) {
+      log.warn('no lease store and no channelRedis — singletons disabled');
       return;
     }
-    this._store = store;
+    this._store = this.deps.leaseStore || this._buildRedisStore();
+    if (!this._store) {
+      log.warn('channelRedis has no client yet — singleton claims start once it does');
+    }
     // Mark started before the first claim so an acquire that lands is kept
     // (_claimOnce releases a lease that lands after stop()).
     this._started = true;
@@ -103,7 +117,7 @@ class SingletonManager {
       if (!worker) continue;
       const owner = `${this.nodeId}:${groupId}`;
       const entry = {
-        owner, lease: null, token: null, worker, claimTimer: null, running: false, claiming: null,
+        owner, lease: null, token: null, worker, claimTimer: null, running: false, claiming: null, failing: 0,
       };
       this._leases.set(groupId, entry);
       // Kick off an immediate claim attempt + start the poll loop.
@@ -213,9 +227,12 @@ class SingletonManager {
 
   // ── internals ────────────────────────────────────────────────────────
 
+  // Built on the client object regardless of its connection state: the
+  // client reconnects forever and queues commands meanwhile, so holding the
+  // reference across an outage is safe. Null only when there is no client.
   _buildRedisStore() {
     const cr = this.deps.channelRedis;
-    if (!cr || !cr.client || !cr.connected) return null;
+    if (!cr || !cr.client) return null;
     return new FencedLeaseStore({ client: cr.client, keyPrefix: 'singleton:', leaseMs: this.ttlMs, logger: log });
   }
 
@@ -225,7 +242,9 @@ class SingletonManager {
   // implement that contract — so a double-start here is harmless.
   async _claim(groupId) {
     const entry = this._leases.get(groupId);
-    if (!entry || !this._store) return;
+    if (!entry) return;
+    if (!this._store) this._store = this._buildRedisStore();
+    if (!this._store) return;
     if (entry.lease && entry.lease.isLive()) return; // already leader
     if (entry.claiming) return entry.claiming;
     entry.claiming = this._claimOnce(groupId, entry)
@@ -242,8 +261,20 @@ class SingletonManager {
         onFence: (event) => this._onFence(groupId, acquired && acquired.lease, event),
       });
     } catch (err) {
-      log.warn({ group: groupId, err: err.message }, 'lease acquire failed');
+      // Redis down or erroring: the claim timer retries every ttl/3. Log the
+      // first failure of a streak at warn and the rest at debug, so an
+      // outage does not write a warning per group every few seconds.
+      entry.failing = (entry.failing || 0) + 1;
+      if (entry.failing === 1) {
+        log.warn({ group: groupId, err: err.message }, 'lease acquire failed — retrying on the claim timer');
+      } else {
+        log.debug({ group: groupId, err: err.message, consecutiveFailures: entry.failing }, 'lease acquire failed');
+      }
       return;
+    }
+    if (entry.failing) {
+      log.info({ group: groupId, failedAttempts: entry.failing }, 'lease acquire reachable again');
+      entry.failing = 0;
     }
     if (!acquired) return; // contention — another pod holds the lease
     if (!this._leases.has(groupId) || !this._started) {
@@ -253,7 +284,14 @@ class SingletonManager {
     }
     entry.lease = acquired.lease;
     entry.token = acquired.token;
-    if (!acquired.lease.isLive()) { entry.lease = null; return; }
+    if (!acquired.lease.isLive()) {
+      // An acquire that sat in the client's offline queue through an outage
+      // can land after its own deadline. Give the key back so the next tick
+      // can take a fresh lease instead of waiting out the TTL.
+      entry.lease = null;
+      try { await acquired.lease.release(); } catch (_) { /* expires on its own */ }
+      return;
+    }
 
     log.info({ group: groupId, ownerId: entry.owner, fencingToken: acquired.token }, 'lease acquired — starting worker');
     try {

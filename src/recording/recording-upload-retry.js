@@ -81,12 +81,14 @@ class RecordingUploadRetry {
    * failure — the periodic drain takes over after that.
    *
    * Shape: { arn, recordingId, localPath, s3Bucket, s3Key, attempts,
-   *          nextAttemptAt, nodeId, enqueuedAt, owner?, file?, storage? }
+   *          nextAttemptAt, nodeId, enqueuedAt, owner?, file?, storage?,
+   *          kind?, legId?, contentType? }
    *
-   * `owner` routes the entry to a registerOwner() handler; `file` and
-   * `storage` (a credential-free backend snapshot) are opaque to the queue.
+   * `owner` routes the entry to a registerOwner() handler; `file`, `storage`
+   * (a credential-free backend snapshot), `kind`, `legId` and `contentType`
+   * are opaque to the queue and passed back to the owner.
    */
-  async enqueue({ arn, recordingId, localPath, s3Bucket, s3Key, owner, file, storage }) {
+  async enqueue({ arn, recordingId, localPath, s3Bucket, s3Key, owner, file, storage, kind, legId, contentType }) {
     const client = this._client();
     if (!client) {
       log.warn({ arn, s3Key }, 'enqueue skipped — redis unavailable');
@@ -97,6 +99,9 @@ class RecordingUploadRetry {
       ...(owner ? { owner } : {}),
       ...(file ? { file } : {}),
       ...(storage ? { storage } : {}),
+      ...(kind ? { kind } : {}),
+      ...(legId ? { legId } : {}),
+      ...(contentType ? { contentType } : {}),
       attempts: 0,
       nextAttemptAt: Date.now() + BACKOFF_MS[0],
       nodeId: this.nodeId,

@@ -74,16 +74,82 @@ function buildStorageSnapshot(destination, cfg, localOutputDir) {
 
 const SEGMENT_TIME_SEC = parseInt(process.env.RECORDING_SEGMENT_SECONDS, 10) || 30;
 
-// Owner tag on upload-retry entries enqueued by _uploadSegment; routes them
-// back to this manager (RecordingUploadRetry.registerOwner).
+// Owner tag on upload-retry entries enqueued by this manager; routes them
+// back to it (RecordingUploadRetry.registerOwner). Every upload a recording
+// makes — segments, per-peer legs, the composed output and the thumbnail —
+// goes through the same queue; `kind` on the entry says which part of the
+// persisted record a successful retry fills in.
 const UPLOAD_RETRY_OWNER = 'recording-manager';
+const UPLOAD_KINDS = new Set(['segment', 'leg', 'composed', 'thumbnail']);
 
 // A record whose media did not all reach storage carries
 //   uploadStatus: 'pending' (some keys still queued for retry)
 //               | 'failed'  (nothing queued, at least one key never stored)
 //               | 'ok'      (was pending, every queued key since stored)
-//   pendingUploads / failedUploads: storage keys in each state.
+//   pendingUploads / failedUploads: storage keys in each state — segments,
+//   legs, the composed output and the thumbnail alike.
 // Records that uploaded cleanly at finalize carry none of these fields.
+// A leg or composed output that is not in storage also says so on its own
+// entry (tracks[].uploadStatus, composedSegment.uploadStatus).
+
+// The composed output and the thumbnail are not part of what
+// recording.completed announces as the recording (compose runs after it; a
+// thumbnail falls back to the pod's HTTP route), so their pending uploads do
+// not hold the webhook back. Segment and leg uploads do.
+function _keyGatesCompletion(key) {
+  return typeof key === 'string' && !/\/(composed\.mp4|thumbnail\.jpg)$/.test(key);
+}
+
+// A leg whose upload is outstanding ('pending' / 'failed') is not in storage.
+function _legStored(t) {
+  return !!t && t.uploadStatus !== 'pending' && t.uploadStatus !== 'failed';
+}
+
+// True when at least one piece of the recording's media is in storage: a
+// segment, or a leg whose upload is not outstanding.
+function _hasStoredMedia(rec) {
+  if (Array.isArray(rec.segments) && rec.segments.length > 0) return true;
+  return Array.isArray(rec.tracks) && rec.tracks.some(_legStored);
+}
+
+// Put `key` in pendingUploads (queued for retry) or failedUploads (not) and
+// recompute uploadStatus. Used when an upload fails after the record exists.
+function _markUploadOutstanding(rec, key, queued) {
+  const pending = (Array.isArray(rec.pendingUploads) ? rec.pendingUploads : []).filter((k) => k !== key);
+  const failed = (Array.isArray(rec.failedUploads) ? rec.failedUploads : []).filter((k) => k !== key);
+  (queued ? pending : failed).push(key);
+  rec.pendingUploads = pending;
+  rec.failedUploads = failed;
+  rec.uploadStatus = pending.length > 0 ? 'pending' : 'failed';
+  rec.uploadUpdatedAt = new Date().toISOString();
+}
+
+// Compose ffmpeg step timeout: proportional to the media duration the step
+// renders, clamped to a floor and a ceiling. A step that runs past it is
+// killed and the job fails retryable (the compose reaper re-drives it).
+//   LVS_COMPOSE_STEP_TIMEOUT_FACTOR  (default 3 — x the step's media duration)
+//   LVS_COMPOSE_STEP_TIMEOUT_MIN_MS  (default 120000)
+//   LVS_COMPOSE_STEP_TIMEOUT_MAX_MS  (default 7200000)
+function composeStepTimeoutMs(mediaDurationMs) {
+  const num = (name, dflt) => {
+    const n = Number(process.env[name]);
+    return Number.isFinite(n) && n > 0 ? n : dflt;
+  };
+  const factor = num('LVS_COMPOSE_STEP_TIMEOUT_FACTOR', 3);
+  const floor = num('LVS_COMPOSE_STEP_TIMEOUT_MIN_MS', 120000);
+  const ceiling = Math.max(floor, num('LVS_COMPOSE_STEP_TIMEOUT_MAX_MS', 7200000));
+  const d = Number.isFinite(mediaDurationMs) && mediaDurationMs > 0 ? mediaDurationMs : 0;
+  return Math.round(Math.min(ceiling, Math.max(floor, d * factor)));
+}
+
+// A compose that failed retryable (a step timed out) leaves composeStatus
+// non-terminal so the reaper re-drives it; after this many such failures the
+// record is stamped 'failed'. LVS_COMPOSE_MAX_RETRYABLE_FAILURES, default 3.
+function composeMaxRetryableFailures() {
+  const n = parseInt(process.env.LVS_COMPOSE_MAX_RETRYABLE_FAILURES, 10);
+  return Number.isFinite(n) && n > 0 ? n : 3;
+}
+
 // Recompute uploadStatus after pendingUploads/failedUploads changed.
 function _settleUploadStatus(rec) {
   if (rec.uploadStatus !== 'pending' && rec.uploadStatus !== 'failed') return;
@@ -96,12 +162,14 @@ function _settleUploadStatus(rec) {
 }
 
 // A record persisted while uploads were pending holds its recording.completed
-// webhook (completedWebhookProfile). Release it once nothing is pending and
-// at least one segment is in storage; returns the profile to emit with, or
-// null. Removes the marker so the webhook is sent once.
+// webhook (completedWebhookProfile). Release it once no segment or leg upload
+// is pending and at least one segment or leg is in storage; returns the
+// profile to emit with, or null. Removes the marker so the webhook is sent
+// once. The transcription enqueue is held and released with it.
 function _takeDeferredWebhookProfile(rec) {
-  if (rec.uploadStatus === 'pending' || !rec.completedWebhookProfile) return null;
-  if (!Array.isArray(rec.segments) || rec.segments.length === 0) return null;
+  if (!rec.completedWebhookProfile) return null;
+  if ((rec.pendingUploads || []).some(_keyGatesCompletion)) return null;
+  if (!_hasStoredMedia(rec)) return null;
   const profile = rec.completedWebhookProfile;
   delete rec.completedWebhookProfile;
   return profile;
@@ -405,9 +473,10 @@ class RecordingManager {
     // a Redis-backed retry queue (Block 22) instead of dropping them. The
     // periodic drain in the retry service will re-attempt with backoff.
     this.uploadRetry = uploadRetry || null;
-    // Segments this manager enqueues are uploaded, and their persisted
-    // record patched, by the manager itself — the generic drain function
-    // src/app.js passes to start() returns no URL and knows no record.
+    // Uploads this manager enqueues (segments, legs, composed output,
+    // thumbnail) are retried, and their persisted record patched, by the
+    // manager itself — the generic drain function src/app.js passes to
+    // start() returns no URL and knows no record.
     if (this.uploadRetry && typeof this.uploadRetry.registerOwner === 'function') {
       this.uploadRetry.registerOwner(UPLOAD_RETRY_OWNER, {
         upload: (entry) => this._uploadRetriedSegment(entry),
@@ -996,6 +1065,22 @@ class RecordingManager {
         try { stderrFh = fs.openSync(stderrLogPath, 'w'); } catch (_) { stderrFh = null; }
 
         const ffmpegProc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+        // A missing or non-executable ffmpeg emits 'error' (and never
+        // 'exit') on the next tick; unhandled, it reaches uncaughtException
+        // and takes the SFU down. The session is in activeRecordings by
+        // then (no await between here and the set below), so finalize it —
+        // with no media it is pruned and a state change is emitted.
+        ffmpegProc.on('error', (err) => {
+          log.error({ arn, recordingId, err: err.message, code: err.code }, 'recording ffmpeg failed to start');
+          if (stderrFh != null) { try { fs.closeSync(stderrFh); } catch (_) {} stderrFh = null; }
+          try { metrics.recordFfmpegExit(-1, null); } catch (_) {}
+          const live = this.activeRecordings.get(arn);
+          if (live && live.ffmpegProc === ffmpegProc && !live._stopping) {
+            this.stopRecording(arn).catch((e) => log.error({ arn, err: e.message }, 'cleanup after ffmpeg spawn failure failed'));
+          }
+        });
+        if (ffmpegProc.stdout) ffmpegProc.stdout.on('error', () => {});
+        if (ffmpegProc.stderr) ffmpegProc.stderr.on('error', () => {});
         // W5 — accumulate the last ~5 stderr lines so the exit handler can
         // surface them. ffmpeg's interesting failure messages are always in
         // the tail (codec mismatch, EOF on UDP, "Conversion failed!"), and
@@ -1050,7 +1135,7 @@ class RecordingManager {
         ffmpegProc.on('exit', (code, sig) => {
           // Close the stderr log file handle so the on-disk tee is flushed
           // and the file is readable by /recordings/:id/ffmpeg.stderr.log.
-          if (stderrFh != null) { try { fs.closeSync(stderrFh); } catch (_) {} }
+          if (stderrFh != null) { try { fs.closeSync(stderrFh); } catch (_) {} stderrFh = null; }
           // W5 — log enough context to diagnose a bad recording from the
           // exit signal alone. stderrTail is what ffmpeg said right before
           // bailing; segmentsWritten + durationSoFarMs tell us whether ANY
@@ -1211,23 +1296,17 @@ class RecordingManager {
         if (!session.failedUploads) session.failedUploads = new Map();
         const prior = session.failedUploads.get(filename);
         let queued = !!(prior && prior.queued);
-        if (this.uploadRetry && !queued) {
-          const cfgS3 = (cfg && cfg.s3) || {};
-          try {
-            const ok = await this.uploadRetry.enqueue({
-              arn,
-              recordingId: session.recordingId,
-              localPath: local,
-              s3Bucket: cfgS3.bucket || null,
-              s3Key: key,
-              owner: UPLOAD_RETRY_OWNER,
-              file: filename,
-              storage: buildStorageSnapshot(cfg.destination || 'local', cfg, this.outputDir),
-            });
-            queued = ok !== false;
-          } catch (e) {
-            log.error({ arn, filename, err: e.message }, 'retry enqueue failed');
-          }
+        if (!queued) {
+          queued = await this._enqueueUploadRetry({
+            arn,
+            recordingId: session.recordingId,
+            storage: buildStorageSnapshot(cfg.destination || 'local', cfg, this.outputDir),
+            kind: 'segment',
+            localPath: local,
+            key,
+            file: filename,
+            contentType: 'video/mp4',
+          });
         }
         session.failedUploads.set(filename, { key, queued });
         throw err;
@@ -1237,6 +1316,37 @@ class RecordingManager {
     })();
     session.uploadInFlight.set(filename, p);
     return p;
+  }
+
+  /**
+   * Hand a failed upload to the durable retry queue. `kind` is one of
+   * UPLOAD_KINDS and decides which part of the persisted record a successful
+   * retry fills in (_onRetriedSegmentUploaded). `storage` is the recording's
+   * credential-free storage snapshot. Returns true when the entry is queued;
+   * false when there is no queue or the enqueue failed (the caller records
+   * the key as failed and keeps the local file).
+   */
+  async _enqueueUploadRetry({ arn, recordingId, storage, kind, localPath, key, file, legId, contentType }) {
+    if (!this.uploadRetry) return false;
+    try {
+      const ok = await this.uploadRetry.enqueue({
+        arn,
+        recordingId,
+        localPath,
+        s3Bucket: (storage && storage.s3 && storage.s3.bucket) || null,
+        s3Key: key,
+        owner: UPLOAD_RETRY_OWNER,
+        file: file || path.basename(localPath),
+        storage,
+        kind,
+        ...(legId ? { legId } : {}),
+        contentType: contentType || 'video/mp4',
+      });
+      return ok !== false;
+    } catch (e) {
+      log.error({ arn, recordingId, kind, key, err: e.message }, 'retry enqueue failed');
+      return false;
+    }
   }
 
   // `lockHeld`: the caller (startRecording finalizing a dead session) already
@@ -1432,7 +1542,10 @@ class RecordingManager {
           }
         }
       }
-    } else if (s.ffmpegProc && !s.ffmpegProc.killed) {
+    } else if (s.ffmpegProc && !s.ffmpegProc.killed
+               && s.ffmpegProc.exitCode == null && s.ffmpegProc.signalCode == null) {
+      // (exitCode/signalCode set: already gone — including a spawn that
+      // failed, which never emits 'exit' and would hold this wait 15s.)
       try { s.ffmpegProc.kill('SIGTERM'); } catch (_) {}
       await new Promise(resolve => {
         let done = false;
@@ -1523,6 +1636,9 @@ class RecordingManager {
       // — backends read them from AWS_*/GCS_*/AZURE_* env at construction time.
       _storage: buildStorageSnapshot(destination, s.config, this.outputDir)
     };
+    // Leg and thumbnail uploads that failed at finalize: storage keys queued
+    // for retry (pending) or not (failed). Segment uploads are added below.
+    const outstandingUploads = { pending: [], failed: [] };
 
     // W8 — generate a thumbnail from the first segment. Best-effort:
     // failures don't block the recording from being persisted. ffmpeg
@@ -1564,8 +1680,8 @@ class RecordingManager {
           const arnEnc = encodeURIComponent(arn);
           const httpThumbPath = `/api/channels/${arnEnc}/recordings/${s.recordingId}/thumbnail.jpg`;
           if (backend && typeof backend.putFile === 'function') {
+            const key = `${(s.arnSafe || arn).replace(/[^a-zA-Z0-9._-]/g, '_')}/${s.recordingId}/thumbnail.jpg`;
             try {
-              const key = `${(s.arnSafe || arn).replace(/[^a-zA-Z0-9._-]/g, '_')}/${s.recordingId}/thumbnail.jpg`;
               const upRes = await backend.putFile(key, thumbPath, 'image/jpeg');
               record.thumbnailKey = key;
               // S3-style backends return a fetchable HTTP URL — use it as-is.
@@ -1577,8 +1693,17 @@ class RecordingManager {
               record.thumbnailUrl = (upRes && upRes.url && !isLocalFileUrl)
                 ? upRes.url
                 : httpThumbPath;
-            } catch (_) {
+            } catch (thumbErr) {
+              // Served from this pod's disk until the retry stores it; the
+              // retry then sets thumbnailKey and the stored URL.
               record.thumbnailUrl = httpThumbPath;
+              const queued = await this._enqueueUploadRetry({
+                arn, recordingId: s.recordingId, storage: record._storage,
+                kind: 'thumbnail', localPath: thumbPath, key, contentType: 'image/jpeg',
+              });
+              (queued ? outstandingUploads.pending : outstandingUploads.failed).push(key);
+              log.warn({ arn, recordingId: s.recordingId, key, queued, err: thumbErr.message },
+                'thumbnail upload failed');
             }
           } else {
             record.thumbnailUrl = httpThumbPath;
@@ -1704,11 +1829,14 @@ class RecordingManager {
           }
           continue;
         }
-        // Upload each per-peer leg to the same backend. Failure to upload
-        // a leg is non-fatal — log + record a file:// URL so the local
-        // record retains discoverability.
+        // Upload each per-peer leg to the same backend. A failed leg upload
+        // goes to the retry queue: the track is persisted with url: null,
+        // uploadStatus 'pending' (queued) or 'failed' (not queued), and the
+        // key it will be stored at; the retry fills in url/size. `file`
+        // still names the local copy compose reads.
         let url = null;
         let key = null;
+        let legUploadStatus = null;
         if (legOut && fs.existsSync(legOut) && s.backend && typeof s.backend.putFile === 'function') {
           key = `${arnSafe(arn)}/${s.recordingId}/peer_${leg.leg.legId}.mp4`;
           try {
@@ -1716,8 +1844,14 @@ class RecordingManager {
             url = up.url;
             size = up.size || size;
           } catch (upErr) {
-            log.warn({ arn, legId: leg.leg.legId, err: upErr.message }, 'leg upload failed — falling back to local file:// URL');
-            url = `file://${legOut}`;
+            const queued = await this._enqueueUploadRetry({
+              arn, recordingId: s.recordingId, storage: record._storage,
+              kind: 'leg', localPath: legOut, key, legId: leg.leg.legId, contentType: 'video/mp4',
+            });
+            legUploadStatus = queued ? 'pending' : 'failed';
+            (queued ? outstandingUploads.pending : outstandingUploads.failed).push(key);
+            log.warn({ arn, recordingId: s.recordingId, legId: leg.leg.legId, key, queued, err: upErr.message },
+              queued ? 'leg upload failed — queued for retry' : 'leg upload failed — not queued; local file kept');
           }
         } else if (legOut) {
           url = `file://${legOut}`;
@@ -1751,6 +1885,7 @@ class RecordingManager {
             ? 'av'
             : (leg.leg.videoProducerId ? 'video' : 'audio'),
           repair: leg.repair || undefined,
+          ...(legUploadStatus ? { uploadStatus: legUploadStatus } : {}),
         });
       }
       record.tracks = trackEntries;
@@ -1903,8 +2038,10 @@ class RecordingManager {
     // is held back and sent by _onRetriedSegmentUploaded once the last
     // pending key is stored, so consumers never get a manifest missing media
     // that is about to arrive.
+    // Leg uploads held back the same way; a pending thumbnail does not hold
+    // the webhook (_keyGatesCompletion) but does count in uploadStatus.
     let deferCompletedWebhook = false;
-    if (unstoredMedia.length > 0) {
+    if (unstoredMedia.length > 0 || outstandingUploads.pending.length > 0 || outstandingUploads.failed.length > 0) {
       const pendingUploads = [];
       const failedUploads = [];
       for (const f of unstoredMedia) {
@@ -1912,10 +2049,12 @@ class RecordingManager {
         const key = fu ? fu.key : this._segmentKey(arn, s, f);
         (fu && fu.queued ? pendingUploads : failedUploads).push(key);
       }
+      pendingUploads.push(...outstandingUploads.pending);
+      failedUploads.push(...outstandingUploads.failed);
       record.uploadStatus = pendingUploads.length > 0 ? 'pending' : 'failed';
       record.pendingUploads = pendingUploads;
       record.failedUploads = failedUploads;
-      deferCompletedWebhook = record.uploadStatus === 'pending';
+      deferCompletedWebhook = pendingUploads.some(_keyGatesCompletion);
       if (deferCompletedWebhook) {
         record.completedWebhookProfile = {
           profile: sessionProfile.profile,
@@ -1930,7 +2069,7 @@ class RecordingManager {
     }
     // Nothing reached storage and nothing is coming: there is no manifest a
     // webhook consumer could play, same as the prune path above.
-    const emitCompletedWebhook = !deferCompletedWebhook && !(hasZeroTracks && hasZeroSegments);
+    const emitCompletedWebhook = !deferCompletedWebhook && _hasStoredMedia(record);
 
     // hub#1275 — a degraded recording's first uploaded segment is handed to
     // the mux-repair queue below (after persist). Say so on the record:
@@ -2051,56 +2190,11 @@ class RecordingManager {
       });
     }
 
-    // Pick 3 / Wave 8 — transcription enqueue. Fire-and-forget: a failure
-    // here (Redis down, breaker open, etc.) is absorbed by the enqueuer
-    // and routed to its DLQ. The finalize path must not throw from this block.
-    if (this.transcriptionEnqueuer && webhookProfile.transcribe === true) {
-      const txTracks = Array.isArray(record.tracks)
-        ? record.tracks.map((t) => ({
-            legId: t.legId || null,
-            url: t.url || t.file || null,
-            participantId: t.participantId || null,
-            ...(Object.prototype.hasOwnProperty.call(t, 'tokenParticipantId')
-              ? { tokenParticipantId: t.tokenParticipantId } : {}),
-          }))
-        : [];
-      this.transcriptionEnqueuer.enqueue({
-        recordingId: record.recordingId,
-        channelArn: arn,
-        tracks: txTracks,
-        durationMs: record.durationMs,
-        destination: record.destination,
-        // (no composedUrl — see the webhook block above: it was always
-        // null here for the same reason, and compose has not run yet
-        // anyway. Transcription reads tracks[], not the composed grid.)
-        recordingProfile: webhookProfile.profile,
-      }).then(
-        (r) => {
-          if (r.ok && r.deliverable === false) {
-            // Stored, and nobody is watching where it was stored. Saying
-            // "enqueued" here is the log-line half of the same false promise
-            // the UI makes when it shows "Generating summary" forever: the
-            // Redis list this landed on has no consumer anywhere in the
-            // stack (the Python worker reads the message-queue service).
-            // Set LVS_TRANSCRIPTION_MQ_URL, or leave it to platform-api's
-            // lvs-webhook, which publishes to the transport that is read.
-            log.warn({
-              arn, recordingId: record.recordingId, entryId: r.entryId,
-              transport: r.transport, queue: r.queue,
-            }, 'transcription job stored on a queue with no consumer — no transcript will be produced from this path');
-          } else if (r.ok) {
-            log.info({ arn, recordingId: record.recordingId, entryId: r.entryId, transport: r.transport },
-              'transcription job enqueued');
-          } else {
-            log.warn({ arn, recordingId: record.recordingId, reason: r.reason, entryId: r.entryId },
-              'transcription job routed to DLQ');
-          }
-        },
-        (err) => {
-          log.error({ arn, recordingId: record.recordingId, err: err && err.message },
-            'transcription enqueue threw unexpectedly');
-        },
-      );
+    // Transcription reads the legs from storage, so while a leg upload is
+    // pending it is held with recording.completed and enqueued when the
+    // last pending upload settles (_releaseDeferredCompletion).
+    if (!deferCompletedWebhook) {
+      this._enqueueTranscription(arn, record, webhookProfile);
     }
 
     this._emitStateChange(arn, {
@@ -2169,6 +2263,75 @@ class RecordingManager {
         }
       }
     }
+  }
+
+  /**
+   * Pick 3 / Wave 8 — transcription enqueue. Fire-and-forget: a failure
+   * (Redis down, breaker open, etc.) is absorbed by the enqueuer and routed
+   * to its DLQ; this never throws. `profile` is the resolved recording
+   * profile ({ profile, transcribe }). Only legs that are in storage are
+   * sent — a leg whose upload failed for good has no URL the worker could
+   * fetch (its local path is on this pod's disk).
+   */
+  _enqueueTranscription(arn, record, profile) {
+    if (!this.transcriptionEnqueuer || !profile || profile.transcribe !== true) return;
+    const allTracks = Array.isArray(record.tracks) ? record.tracks : [];
+    const stored = allTracks.filter(_legStored);
+    if (allTracks.length > 0 && stored.length === 0) {
+      log.warn({ arn, recordingId: record.recordingId },
+        'transcription not enqueued — no leg of this recording is in storage');
+      return;
+    }
+    if (stored.length < allTracks.length) {
+      log.warn({ arn, recordingId: record.recordingId,
+                 missingLegIds: allTracks.filter((t) => !_legStored(t)).map((t) => t && t.legId) },
+        'transcription enqueued without legs that never reached storage');
+    }
+    const txTracks = stored.map((t) => ({
+      legId: t.legId || null,
+      url: t.url || t.file || null,
+      participantId: t.participantId || null,
+      ...(Object.prototype.hasOwnProperty.call(t, 'tokenParticipantId')
+        ? { tokenParticipantId: t.tokenParticipantId } : {}),
+    }));
+    const enqueuer = this.transcriptionEnqueuer;
+    Promise.resolve().then(() => enqueuer.enqueue({
+      recordingId: record.recordingId,
+      channelArn: arn,
+      tracks: txTracks,
+      durationMs: record.durationMs,
+      destination: record.destination,
+      // (no composedUrl — see the webhook block above: it was always
+      // null here for the same reason, and compose has not run yet
+      // anyway. Transcription reads tracks[], not the composed grid.)
+      recordingProfile: profile.profile,
+    })).then(
+      (r) => {
+        if (r && r.ok && r.deliverable === false) {
+          // Stored, and nobody is watching where it was stored. Saying
+          // "enqueued" here is the log-line half of the same false promise
+          // the UI makes when it shows "Generating summary" forever: the
+          // Redis list this landed on has no consumer anywhere in the
+          // stack (the Python worker reads the message-queue service).
+          // Set LVS_TRANSCRIPTION_MQ_URL, or leave it to platform-api's
+          // lvs-webhook, which publishes to the transport that is read.
+          log.warn({
+            arn, recordingId: record.recordingId, entryId: r.entryId,
+            transport: r.transport, queue: r.queue,
+          }, 'transcription job stored on a queue with no consumer — no transcript will be produced from this path');
+        } else if (r && r.ok) {
+          log.info({ arn, recordingId: record.recordingId, entryId: r.entryId, transport: r.transport },
+            'transcription job enqueued');
+        } else {
+          log.warn({ arn, recordingId: record.recordingId, reason: r && r.reason, entryId: r && r.entryId },
+            'transcription job routed to DLQ');
+        }
+      },
+      (err) => {
+        log.error({ arn, recordingId: record.recordingId, err: err && err.message },
+          'transcription enqueue threw unexpectedly');
+      },
+    );
   }
 
   /**
@@ -2469,6 +2632,16 @@ class RecordingManager {
     let stderrFh;
     try { stderrFh = fs.openSync(stderrLogPath, 'w'); } catch (_) { stderrFh = null; }
     const proc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+    // A missing or non-executable ffmpeg emits 'error' (exitCode is then
+    // set and 'exit' never fires); unhandled it would crash the SFU. The leg
+    // records nothing: stopRecording sees exitCode set and does not wait,
+    // and finalize drops it as a leg that never received media.
+    proc.on('error', (err) => {
+      log.error({ arn, recordingId, legId: leg.legId, err: err.message, code: err.code }, 'leg ffmpeg failed to start');
+      if (stderrFh != null) { try { fs.closeSync(stderrFh); } catch (_) {} stderrFh = null; }
+    });
+    if (proc.stdout) proc.stdout.on('error', () => {});
+    proc.stderr.on('error', () => {});
     const stderrBuf = [];
     proc.stderr.on('data', (d) => {
       const str = d.toString();
@@ -2482,7 +2655,7 @@ class RecordingManager {
       }
     });
     proc.on('exit', () => {
-      if (stderrFh != null) { try { fs.closeSync(stderrFh); } catch (_) {} }
+      if (stderrFh != null) { try { fs.closeSync(stderrFh); } catch (_) {} stderrFh = null; }
     });
     // Keyframe ladder — bridges + consumers are already running from
     // armFirstRtpGate. 2026-08-24: the previous fixed re-pokes (700ms +
@@ -3871,16 +4044,22 @@ class RecordingManager {
 
   /**
    * Acquire the per-(arn,recordingId) compose lock via Redis SET NX EX.
-   * Returns { token, release() } on success, null on contention.
+   * Returns { token, release(), renew() } on success, null on contention.
    * token is a uuid fence so the release Lua compare-and-deletes only
    * its own key (no risk of releasing a successor's lock after a TTL
    * expiry).
+   *
+   * The lock is renewed every ttl/3 while it is held (compare-and-expire on
+   * the token), so a compose that runs past the TTL cannot lose it mid-run
+   * and be started a second time. release() stops the renewal; a renewal
+   * that finds the key no longer holds our token stops too and sets
+   * `lost = true`. The renewal timer is unref'd.
    */
-  async _acquireComposeLock(arn, recordingId, ttlSec = 300) {
+  async _acquireComposeLock(arn, recordingId, ttlSec = 300, { renewEveryMs } = {}) {
     const redis = this.channelStore && this.channelStore.redis;
     if (!redis || !redis.connected || !redis.client) {
       // No Redis → treat as solo pod with no lock. Best-effort.
-      return { token: crypto.randomBytes(8).toString('hex'), release: async () => {} };
+      return { token: crypto.randomBytes(8).toString('hex'), lost: false, release: async () => {}, renew: async () => true };
     }
     const token = crypto.randomBytes(16).toString('hex');
     const key = `compose-lock:${arn}:${recordingId}`;
@@ -3893,9 +4072,30 @@ class RecordingManager {
       return null;
     }
     if (!acquired) return null;
-    return {
+    let timer = null;
+    const stopRenewing = () => { if (timer) { clearInterval(timer); timer = null; } };
+    const lock = {
       token,
+      lost: false,
+      async renew() {
+        if (typeof redis.client.eval !== 'function') return true;
+        const script = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('EXPIRE', KEYS[1], ARGV[2]) else return 0 end";
+        let reply;
+        try {
+          reply = await redis.client.eval(script, { keys: [key], arguments: [token, String(ttlSec)] });
+        } catch (err) {
+          // Transient (Redis blip): the key keeps its TTL; try again next tick.
+          log.warn({ arn, recordingId, err: err.message }, 'compose-lock renew failed');
+          return true;
+        }
+        if (Number(reply) === 1) return true;
+        lock.lost = true;
+        stopRenewing();
+        log.warn({ arn, recordingId }, 'compose-lock lost — another holder owns it now; renewal stopped');
+        return false;
+      },
       async release() {
+        stopRenewing();
         // Compare-and-delete Lua so a stale TTL-expired token doesn't
         // release the next holder's lock.
         const script = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end";
@@ -3909,6 +4109,12 @@ class RecordingManager {
         } catch (_) {}
       },
     };
+    const every = Number.isFinite(renewEveryMs) && renewEveryMs > 0
+      ? renewEveryMs
+      : Math.max(1000, Math.floor((ttlSec * 1000) / 3));
+    timer = setInterval(() => { lock.renew().catch(() => {}); }, every);
+    if (timer.unref) timer.unref();
+    return lock;
   }
 
   /**
@@ -4023,17 +4229,20 @@ class RecordingManager {
     };
 
     const prepass = async (spawnImpl) => {
-      // 1. Render each window's video-only mp4.
+      // 1. Render each window's video-only mp4. Each step's timeout is
+      //    proportional to the media it renders (composeStepTimeoutMs).
       for (let i = 0; i < windowArgvs.length; i++) {
         // eslint-disable-next-line no-await-in-loop
         await this._spawnFfmpegStep({
           spawnImpl, argv: windowArgvs[i],
           stage: `window-${i + 1}`,
+          timeoutMs: composeStepTimeoutMs(windows[i].endMs - windows[i].startMs),
         });
       }
       // 2. Render the full-timeline audio mix.
       await this._spawnFfmpegStep({
         spawnImpl, argv: audioArgv, stage: 'audio-mix',
+        timeoutMs: composeStepTimeoutMs(recordingDurationMs),
       });
       // 3. Write concat-demuxer list. `file '<path>'` per window in order.
       const listBody = windowFiles
@@ -4063,11 +4272,30 @@ class RecordingManager {
   /**
    * Spawn an ffmpeg pre-pass step and resolve on exit. On non-zero
    * exit, throws a typed error with `stage` so runComposeJob can surface
-   * which step failed.
+   * which step failed. A step still running after `timeoutMs` is SIGKILLed
+   * and rejects with `timedOut: true, retryable: true`.
    */
-  _spawnFfmpegStep({ spawnImpl, argv, stage }) {
+  _spawnFfmpegStep({ spawnImpl, argv, stage, timeoutMs }) {
     return new Promise((resolve, reject) => {
-      const proc = spawnImpl('ffmpeg', argv, { stdio: ['ignore', 'ignore', 'pipe'] });
+      let settled = false;
+      let timer = null;
+      const settle = (fn, v) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        fn(v);
+      };
+      let proc;
+      try {
+        proc = spawnImpl('ffmpeg', argv, { stdio: ['ignore', 'ignore', 'pipe'] });
+      } catch (err) {
+        const e = new Error(`${stage} spawn failed: ${err.message}`);
+        e.stage = stage;
+        e.exitCode = -1;
+        e.stderrTail = '';
+        reject(e);
+        return;
+      }
       let stderrTail = '';
       if (proc.stderr) {
         proc.stderr.on('data', (chunk) => {
@@ -4075,21 +4303,35 @@ class RecordingManager {
           // Keep only the last ~2KB so a chatty step doesn't blow memory.
           if (stderrTail.length > 2048) stderrTail = stderrTail.slice(-2048);
         });
+        if (typeof proc.stderr.on === 'function') proc.stderr.on('error', () => {});
+      }
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          try { proc.kill('SIGKILL'); } catch (_) {}
+          const e = new Error(`${stage} ffmpeg timed out after ${timeoutMs}ms`);
+          e.stage = stage;
+          e.exitCode = -1;
+          e.timedOut = true;
+          e.retryable = true;
+          e.stderrTail = stderrTail;
+          settle(reject, e);
+        }, timeoutMs);
+        if (timer.unref) timer.unref();
       }
       proc.on('error', (err) => {
         const e = new Error(`${stage} spawn failed: ${err.message}`);
         e.stage = stage;
         e.exitCode = -1;
         e.stderrTail = stderrTail;
-        reject(e);
+        settle(reject, e);
       });
       proc.on('exit', (code, sig) => {
-        if (code === 0) { resolve(); return; }
+        if (code === 0) { settle(resolve); return; }
         const e = new Error(`${stage} ffmpeg exit=${code} signal=${sig}`);
         e.stage = stage;
         e.exitCode = code;
         e.stderrTail = stderrTail;
-        reject(e);
+        settle(reject, e);
       });
     });
   }
@@ -4175,19 +4417,18 @@ class RecordingManager {
         );
         try {
           // eslint-disable-next-line no-await-in-loop
-          await new Promise((resolve, reject) => {
-            const proc = spawn('ffmpeg', [
+          await this._spawnFfmpegStep({
+            spawnImpl: spawn,
+            argv: [
               '-y',
               '-err_detect', 'ignore_err',
               '-i', r.file,
               '-c', 'copy',
               '-movflags', '+faststart',
               repairedPath,
-            ], { stdio: ['ignore', 'ignore', 'pipe'] });
-            let stderr = '';
-            proc.stderr.on('data', (d) => { stderr += d.toString(); });
-            proc.on('error', reject);
-            proc.on('exit', (code) => code === 0 ? resolve() : reject(new Error(`ffmpeg re-mux exit=${code}: ${stderr.slice(-200)}`)));
+            ],
+            stage: `repair-${r.legId}`,
+            timeoutMs: composeStepTimeoutMs(r.durationMs || recordingDurationMs),
           });
           // Re-triage just this one path.
           // eslint-disable-next-line no-await-in-loop
@@ -4307,6 +4548,7 @@ class RecordingManager {
         e.code = 'ComposeFailed';
         e.report = report;
         e.stderrTail = err.stderrTail || '';
+        if (err.timedOut) { e.timedOut = true; e.retryable = true; report.timedOut = true; }
         throw e;
       }
       cleanupFn = built.cleanup;
@@ -4329,10 +4571,26 @@ class RecordingManager {
       ? Math.max(1, plannedDurationMs != null ? plannedDurationMs : recordingDurationMs)
       : Math.max(...kept.map((k) => k.durationMs || 0), 1);
     const spawnImpl = spawnFn || spawn;
+    const finalStepTimeoutMs = composeStepTimeoutMs(expectedMaxMs);
 
     const result = await new Promise((resolve) => {
       let settled = false;
-      const proc = spawnImpl('ffmpeg', argv, { stdio: ['ignore', 'ignore', 'pipe'] });
+      let proc;
+      try {
+        proc = spawnImpl('ffmpeg', argv, { stdio: ['ignore', 'ignore', 'pipe'] });
+      } catch (err) {
+        resolve({ exitCode: -1, spawnError: err.message });
+        return;
+      }
+      // Kill a final mux that runs past its budget; the job fails
+      // retryable and the compose reaper re-drives it.
+      const stepTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { proc.kill('SIGKILL'); } catch (_) {}
+        resolve({ exitCode: -1, timedOut: true, spawnError: `final mux timed out after ${finalStepTimeoutMs}ms` });
+      }, finalStepTimeoutMs);
+      if (stepTimer.unref) stepTimer.unref();
       const handleStderr = (chunk) => {
         const lines = chunk.toString().split(/\r?\n/);
         for (const line of lines) {
@@ -4370,15 +4628,20 @@ class RecordingManager {
           }
         }
       };
-      if (proc.stderr) proc.stderr.on('data', handleStderr);
+      if (proc.stderr) {
+        proc.stderr.on('data', handleStderr);
+        proc.stderr.on('error', () => {});
+      }
       proc.on('error', (err) => {
         if (settled) return;
         settled = true;
+        clearTimeout(stepTimer);
         resolve({ exitCode: -1, spawnError: err.message });
       });
       proc.on('exit', (exitCode, signal) => {
         if (settled) return;
         settled = true;
+        clearTimeout(stepTimer);
         resolve({ exitCode: typeof exitCode === 'number' ? exitCode : -1, signal });
       });
     });
@@ -4404,8 +4667,9 @@ class RecordingManager {
         outputBytes: 0,
         outputProbedDurationMs: null,
         repairedLegIds,
+        ...(result.timedOut ? { timedOut: true, windowedFailure: 'final-mux' } : {}),
       };
-      log.warn({ arn, recordingId, jobId, exitCode: result.exitCode, wallMs }, 'compose failed');
+      log.warn({ arn, recordingId, jobId, exitCode: result.exitCode, wallMs, timedOut: !!result.timedOut }, 'compose failed');
       if (metricsMod) {
         metricsMod.incComposeTotal('failed');
         metricsMod.observeComposeDuration(kept.length, wallMs / 1000);
@@ -4419,6 +4683,7 @@ class RecordingManager {
       err.code = 'ComposeFailed';
       err.report = report;
       err.stderrTail = stderrTail.join('\n');
+      if (result.timedOut) { err.timedOut = true; err.retryable = true; }
       throw err;
     }
 
@@ -4447,17 +4712,29 @@ class RecordingManager {
       composeStatus = 'degraded';
     }
 
-    // 8. Upload (when a backend is provided).
+    // 8. Upload (when a backend is provided). A failed upload goes to the
+    //    retry queue; until it lands composedSegment keeps the local
+    //    file:// URL and says uploadStatus 'pending' (or 'failed' when it
+    //    could not be queued), and the key is listed in the record's
+    //    pendingUploads/failedUploads.
     const arnSafeStr = arnSafe(arn);
     const composedKey = `${arnSafeStr}/${recordingId}/composed.mp4`;
     let composedUrl = `file://${composedFinal}`;
+    let composedUploadStatus = null;
     if (backend && typeof backend.putFile === 'function') {
       try {
         const up = await backend.putFile(composedKey, composedFinal, 'video/mp4');
         if (up && up.url) composedUrl = up.url;
         if (up && up.size) outputBytes = up.size;
       } catch (upErr) {
-        log.warn({ arn, recordingId, err: upErr.message }, 'compose upload failed — keeping file:// URL');
+        const storage = await this._storageSnapshotForRecording(arn, recordingId, segDir);
+        const queued = storage ? await this._enqueueUploadRetry({
+          arn, recordingId, storage, kind: 'composed',
+          localPath: composedFinal, key: composedKey, contentType: 'video/mp4',
+        }) : false;
+        composedUploadStatus = queued ? 'pending' : 'failed';
+        log.warn({ arn, recordingId, key: composedKey, queued, err: upErr.message },
+          queued ? 'compose upload failed — queued for retry' : 'compose upload failed — not queued; keeping file:// URL');
       }
     }
 
@@ -4467,6 +4744,7 @@ class RecordingManager {
       size: outputBytes,
       legCount: kept.length,
       composedAt: new Date().toISOString(),
+      ...(composedUploadStatus ? { uploadStatus: composedUploadStatus } : {}),
     };
     const report = {
       inputs: [
@@ -4488,6 +4766,12 @@ class RecordingManager {
 
     // 9. Persist + emit telemetry.
     await this.updateComposedSegment(arn, recordingId, composedSegment, composeStatus, report, segDir);
+    if (composedUploadStatus) {
+      await this._patchPersistedRecord(arn, recordingId, (r) => {
+        _markUploadOutstanding(r, composedKey, composedUploadStatus === 'pending');
+      }).catch((err) => log.warn({ arn, recordingId, err: err.message },
+        'could not mark composed upload outstanding on the record'));
+    }
     if (metricsMod) {
       metricsMod.incComposeTotal(composeStatus);
       metricsMod.observeComposeDuration(kept.length, wallMs / 1000);
@@ -4593,8 +4877,12 @@ class RecordingManager {
           error: err.message,
           stderrTail: err.stderrTail || null,
           report: err.report || null,
+          ...(err.retryable ? { retryable: true } : {}),
         });
-        log.warn({ arn, recordingId, jobId, err: err.message }, 'compose job errored');
+        log.warn({ arn, recordingId, jobId, err: err.message, retryable: !!err.retryable }, 'compose job errored');
+        if (err.retryable) {
+          await this._noteRetryableComposeFailure(arn, recordingId, segDir, err).catch(() => {});
+        }
       } finally {
         try { await lock.release(); } catch (_) {}
         this._composeSemaphoreRelease();
@@ -4605,6 +4893,32 @@ class RecordingManager {
       }
     });
     return { composeJobId: jobId, status: 'queued', dedup: false };
+  }
+
+  /**
+   * Count a retryable compose failure (an ffmpeg step timed out) on the
+   * persisted record. composeStatus is left as it was so the compose reaper
+   * re-drives the job; once LVS_COMPOSE_MAX_RETRYABLE_FAILURES is reached
+   * the record is stamped 'failed' so a job that always times out stops
+   * consuming the compose semaphore. Returns { failures, exhausted }.
+   */
+  async _noteRetryableComposeFailure(arn, recordingId, segDir, err) {
+    const max = composeMaxRetryableFailures();
+    let failures = 0;
+    const rec = await this._patchPersistedRecord(arn, recordingId, (r) => {
+      r.composeRetryableFailures = (Number(r.composeRetryableFailures) || 0) + 1;
+      r.composeLastError = err && err.message ? String(err.message).slice(0, 300) : 'compose failed';
+      failures = r.composeRetryableFailures;
+    });
+    const exhausted = !!rec && failures >= max;
+    if (exhausted) {
+      await this.updateComposedSegment(arn, recordingId, null, 'failed',
+        { reason: 'ComposeRetriesExhausted', message: err && err.message, retryableFailures: failures },
+        segDir);
+    }
+    log.warn({ arn, recordingId, failures, max, exhausted },
+      exhausted ? 'compose failed retryably too many times — marked failed' : 'compose failed retryably — the compose reaper will retry it');
+    return { failures, exhausted };
   }
 
   /**
@@ -4694,14 +5008,25 @@ class RecordingManager {
 
   /**
    * Re-drive stranded compose jobs found by findStrandedComposeJobs.
-   * Runs them SEQUENTIALLY through runComposeJob (not enqueueComposeJob)
-   * so the sweep never contends with live recordings for the compose
-   * semaphore, and so it works with no Redis at all — the on-disk
-   * record.json fallback in updateComposedSegment carries the result.
+   * Runs them SEQUENTIALLY through runComposeJob under the same per-pod
+   * compose semaphore and per-recording Redis lock as a fresh job
+   * (enqueueComposeJob), so a resumed job never runs alongside a fresh one
+   * for the same recording, here or on another pod, and never pushes the pod
+   * past LVS_COMPOSE_MAX_CONCURRENCY. When the semaphore is full the pass
+   * stops and leaves the rest for the next one (summary.deferred); a job
+   * whose lock is held elsewhere is skipped (summary.locked). Without Redis
+   * the lock is a no-op and the on-disk record.json fallback in
+   * updateComposedSegment carries the result.
+   *
+   * The output is uploaded to the storage the recording was written for,
+   * rebuilt from the record's credential-free `_storage` snapshot
+   * (_backendForRecord), so an S3 recording's resumed compose lands in S3.
    *
    * Idempotent: a job whose composed.mp4 now exists is skipped on the
    * next pass, and a permanently unrecoverable one is stamped
-   * 'failed' so it stops being re-tried forever.
+   * 'failed' so it stops being re-tried forever. A retryable failure (an
+   * ffmpeg step timed out) is counted and retried on a later pass, up to
+   * LVS_COMPOSE_MAX_RETRYABLE_FAILURES.
    *
    * @param {object}   opts
    * @param {string}   [opts.rootDir]
@@ -4718,42 +5043,88 @@ class RecordingManager {
     onProgress = null,
   } = {}) {
     const { jobs, counts } = this.findStrandedComposeJobs({ rootDir, statuses });
-    const summary = { ...counts, attempted: 0, recovered: 0, degraded: 0, failed: 0, dryRun };
+    const summary = { ...counts, attempted: 0, recovered: 0, degraded: 0, failed: 0, retryable: 0, locked: 0, deferred: 0, dryRun };
     const results = [];
-    for (const job of jobs.slice(0, limit)) {
+    const batch = jobs.slice(0, limit);
+    for (let i = 0; i < batch.length; i++) {
+      const job = batch[i];
       if (dryRun) {
         results.push({ ...job, record: undefined, outcome: 'would-compose' });
         continue;
       }
-      summary.attempted += 1;
       const arn = job.arn || _arnFromSafeDir(job.channelDir);
+      // A compose for this recording is already running on this pod (a
+      // fresh job whose record still says 'queued').
+      if (this._composeInProgress && this._composeInProgress.has(job.recordingId)) {
+        summary.locked += 1;
+        continue;
+      }
+      if (!this._composeSemaphoreAcquire()) {
+        summary.deferred = batch.length - i;
+        break;
+      }
+      let lock = null;
       let outcome;
       try {
         // eslint-disable-next-line no-await-in-loop
-        const r = await this.runComposeJob({
-          arn,
-          recordingId: job.recordingId,
-          segDir: job.segDir,
-          candidates: job.candidates,
-          tracks: job.tracks,
-          recordingDurationMs: job.recordingDurationMs,
-          force: true,
-          minLegDurationMs: 500,
-          jobId: `resume-${crypto.randomBytes(4).toString('hex')}`,
-          backend: null,
-        });
-        outcome = r.composeStatus;
-        if (r.composeStatus === 'degraded') summary.degraded += 1;
-        else summary.recovered += 1;
-      } catch (err) {
-        summary.failed += 1;
-        outcome = `failed: ${err.message}`;
-        // Stamp terminal-failed so the next sweep doesn't retry a
-        // recording whose media is genuinely unrecoverable. Without this
-        // the sweep would burn ffmpeg on the same dead legs every boot.
-        // eslint-disable-next-line no-await-in-loop
-        await this.updateComposedSegment(arn, job.recordingId, null, 'failed',
-          { reason: err.code || 'ComposeFailed', message: err.message }, job.segDir).catch(() => {});
+        lock = await this._acquireComposeLock(arn, job.recordingId);
+        if (!lock) {
+          summary.locked += 1;
+          continue;
+        }
+        summary.attempted += 1;
+        let backend = null;
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          backend = await this._backendForRecord(arn, job.record, job.segDir);
+        } catch (err) {
+          log.warn({ arn, recordingId: job.recordingId, err: err.message },
+            'compose reaper could not rebuild the storage backend — output stays local');
+        }
+        if (!backend) {
+          log.warn({ arn, recordingId: job.recordingId, destination: job.record && job.record.destination },
+            'compose reaper has no storage backend for this recording — output stays local');
+        }
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          const r = await this.runComposeJob({
+            arn,
+            recordingId: job.recordingId,
+            segDir: job.segDir,
+            candidates: job.candidates,
+            tracks: job.tracks,
+            recordingDurationMs: job.recordingDurationMs,
+            force: true,
+            minLegDurationMs: 500,
+            jobId: `resume-${crypto.randomBytes(4).toString('hex')}`,
+            backend,
+          });
+          outcome = r.composeStatus;
+          if (r.composeStatus === 'degraded') summary.degraded += 1;
+          else summary.recovered += 1;
+        } catch (err) {
+          if (err.retryable) {
+            summary.retryable += 1;
+            outcome = `retryable: ${err.message}`;
+            // eslint-disable-next-line no-await-in-loop
+            await this._noteRetryableComposeFailure(arn, job.recordingId, job.segDir, err).catch(() => {});
+          } else {
+            summary.failed += 1;
+            outcome = `failed: ${err.message}`;
+            // Stamp terminal-failed so the next sweep doesn't retry a
+            // recording whose media is genuinely unrecoverable. Without this
+            // the sweep would burn ffmpeg on the same dead legs every boot.
+            // eslint-disable-next-line no-await-in-loop
+            await this.updateComposedSegment(arn, job.recordingId, null, 'failed',
+              { reason: err.code || 'ComposeFailed', message: err.message }, job.segDir).catch(() => {});
+          }
+        }
+      } finally {
+        if (lock) {
+          // eslint-disable-next-line no-await-in-loop
+          try { await lock.release(); } catch (_) {}
+        }
+        this._composeSemaphoreRelease();
       }
       results.push({ arn, recordingId: job.recordingId, segDir: job.segDir, was: job.status, outcome });
       if (onProgress) { try { onProgress(results[results.length - 1], summary); } catch (_) {} }
@@ -4842,110 +5213,202 @@ class RecordingManager {
   }
 
   /**
-   * Upload-retry `upload` for entries enqueued by _uploadSegment. Targets the
-   * storage the recording was written for (entry.storage); the channel's
-   * current config is used instead only when it still names that same
-   * destination, because it carries any per-channel credentials the
-   * credential-free snapshot omits.
+   * A storage backend for a recording, rebuilt from its credential-free
+   * storage snapshot (record._storage / a retry entry's `storage`). The
+   * channel's current config is used instead only when it still names the
+   * same destination, because it carries any per-channel credentials the
+   * snapshot omits. Shared by the upload-retry path and the compose reaper.
+   */
+  async _backendForStorageSnapshot(arn, snapshot) {
+    if (!snapshot || !snapshot.destination) throw new Error('no storage snapshot');
+    let cfg = null;
+    try {
+      const ch = this.channelStore && typeof this.channelStore.get === 'function'
+        && await this.channelStore.get(arn);
+      cfg = (ch && ch.recordingConfiguration) || null;
+    } catch (_) { /* fall back to the snapshot */ }
+    if (!cfg || (cfg.destination || 'local') !== snapshot.destination) {
+      cfg = { destination: snapshot.destination, s3: snapshot.s3 };
+    }
+    return this._backendFor(cfg);
+  }
+
+  /**
+   * The credential-free storage snapshot a recording was written for: the
+   * `_storage` finalize stamped on its record.json, else one built from the
+   * channel's current recording config. Null when neither is available.
+   */
+  async _storageSnapshotForRecording(arn, recordingId, segDir = null) {
+    try {
+      const dir = segDir || this.recordingDir(arn, recordingId);
+      const rec = JSON.parse(fs.readFileSync(path.join(dir, 'record.json'), 'utf8'));
+      if (rec && rec._storage && rec._storage.destination) return rec._storage;
+    } catch (_) { /* no on-disk record */ }
+    try {
+      const ch = this.channelStore && typeof this.channelStore.get === 'function'
+        && await this.channelStore.get(arn);
+      const cfg = ch && ch.recordingConfiguration;
+      if (cfg) return buildStorageSnapshot(cfg.destination || 'local', cfg, this.outputDir);
+    } catch (_) { /* channel gone or store down */ }
+    return null;
+  }
+
+  /**
+   * Storage backend for a persisted record (the compose reaper's resumed
+   * jobs). Rebuilt from record._storage; a record without one falls back to
+   * the channel's config, and a local (or unlabelled) record to local disk.
+   * Null when an S3 record's storage cannot be determined.
+   */
+  async _backendForRecord(arn, record, segDir = null) {
+    let snapshot = record && record._storage && record._storage.destination ? record._storage : null;
+    if (!snapshot) snapshot = await this._storageSnapshotForRecording(arn, record && record.recordingId, segDir);
+    if (!snapshot && (!record || !record.destination || record.destination === 'local')) {
+      snapshot = { destination: 'local', outputDir: this.outputDir };
+    }
+    if (!snapshot) return null;
+    return this._backendForStorageSnapshot(arn, snapshot);
+  }
+
+  /**
+   * Upload-retry `upload` for entries this manager enqueued (segments, legs,
+   * composed output, thumbnail). Targets the storage the recording was
+   * written for (entry.storage).
    */
   async _uploadRetriedSegment(entry) {
     if (!entry || !entry.localPath || !entry.s3Key || !entry.storage) {
       throw new Error('malformed retry entry');
     }
     if (!fs.existsSync(entry.localPath)) throw new Error('local file missing');
-    const snapshot = entry.storage;
-    let cfg = null;
-    try {
-      const ch = this.channelStore && await this.channelStore.get(entry.arn);
-      cfg = (ch && ch.recordingConfiguration) || null;
-    } catch (_) { /* fall back to the snapshot */ }
-    if (!cfg || (cfg.destination || 'local') !== snapshot.destination) {
-      cfg = { destination: snapshot.destination, s3: snapshot.s3 };
-    }
-    return this._backendFor(cfg).putFile(entry.s3Key, entry.localPath, 'video/mp4');
+    const backend = await this._backendForStorageSnapshot(entry.arn, entry.storage);
+    return backend.putFile(entry.s3Key, entry.localPath, entry.contentType || 'video/mp4');
   }
 
   /**
-   * Upload-retry `onUploaded`: the segment is in storage now. A recording
-   * still capturing gets it in session.segments (finalize builds the record
-   * from those); otherwise the persisted record's segments[] is patched, the
-   * key leaves pendingUploads, and a held-back recording.completed is sent
-   * once nothing is pending. Throws when no record exists yet (the recording
-   * is mid-finalize) so the queue retries the entry later.
+   * Upload-retry `onUploaded`: the file is in storage now. A segment of a
+   * recording still capturing goes into session.segments (finalize builds
+   * the record from those). Otherwise the persisted record is patched by
+   * the entry's kind — segments[], the leg's tracks[] entry, composedSegment
+   * or thumbnailKey/thumbnailUrl — the key leaves pendingUploads, and a
+   * held-back recording.completed (and transcription) is released once no
+   * segment or leg upload is pending. Throws when no record exists yet (the
+   * recording is mid-finalize) so the queue retries the entry later.
    */
   async _onRetriedSegmentUploaded(entry, result) {
     if (!result || !result.url) throw new Error('retry upload returned no url');
+    const kind = UPLOAD_KINDS.has(entry.kind) ? entry.kind : 'segment';
     let size = Number.isFinite(result.size) ? result.size : null;
     if (size == null) { try { size = fs.statSync(entry.localPath).size; } catch (_) { size = 0; } }
-    const seg = { key: entry.s3Key, url: result.url, size };
+    const key = entry.s3Key;
     const file = entry.file || path.basename(entry.localPath);
 
-    const live = this._liveSessionForRetry(entry);
-    if (live) {
-      if (!live.segments.find((x) => x.file === file)) {
-        live.segments.push({ ...seg, file });
-        live.segments.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+    if (kind === 'segment') {
+      const live = this._liveSessionForRetry(entry);
+      if (live) {
+        if (!live.segments.find((x) => x.file === file)) {
+          live.segments.push({ key, url: result.url, size, file });
+          live.segments.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+        }
+        if (live.failedUploads) live.failedUploads.delete(file);
+        return;
       }
-      if (live.failedUploads) live.failedUploads.delete(file);
-      return;
     }
 
     let webhookProfile = null;
     const rec = await this._patchPersistedRecord(entry.arn, entry.recordingId, (r) => {
-      if (!Array.isArray(r.segments)) r.segments = [];
-      if (!r.segments.some((x) => x.key === seg.key)) {
-        r.segments.push(seg);
-        r.segments.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      if (kind === 'segment') {
+        const seg = { key, url: result.url, size };
+        if (!Array.isArray(r.segments)) r.segments = [];
+        if (!r.segments.some((x) => x.key === key)) {
+          r.segments.push(seg);
+          r.segments.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+        }
+        r.totalSize = r.segments.reduce((acc, x) => acc + (x.size || 0), 0);
+        r.sizeBytes = r.totalSize;
+        r.s3Url = r.segments[0] ? r.segments[0].url : null;
+      } else if (kind === 'leg') {
+        const t = (Array.isArray(r.tracks) ? r.tracks : [])
+          .find((x) => x && (x.key === key || (entry.legId && x.legId === entry.legId)));
+        if (t) {
+          t.key = key;
+          t.url = result.url;
+          t.size = size;
+          delete t.uploadStatus;
+        }
+      } else if (kind === 'composed') {
+        if (r.composedSegment && r.composedSegment.key === key) {
+          r.composedSegment.url = result.url;
+          r.composedSegment.size = size;
+          delete r.composedSegment.uploadStatus;
+        }
+      } else if (kind === 'thumbnail') {
+        r.thumbnailKey = key;
+        if (!String(result.url).startsWith('file://')) r.thumbnailUrl = result.url;
       }
-      if (Array.isArray(r.pendingUploads)) r.pendingUploads = r.pendingUploads.filter((k) => k !== seg.key);
-      if (Array.isArray(r.failedUploads)) r.failedUploads = r.failedUploads.filter((k) => k !== seg.key);
-      r.totalSize = r.segments.reduce((acc, x) => acc + (x.size || 0), 0);
-      r.sizeBytes = r.totalSize;
-      r.s3Url = r.segments[0] ? r.segments[0].url : null;
+      if (Array.isArray(r.pendingUploads)) r.pendingUploads = r.pendingUploads.filter((k) => k !== key);
+      if (Array.isArray(r.failedUploads)) r.failedUploads = r.failedUploads.filter((k) => k !== key);
       _settleUploadStatus(r);
       webhookProfile = _takeDeferredWebhookProfile(r);
     });
     if (!rec) throw new Error('recording record not found');
-    log.info({ arn: entry.arn, recordingId: entry.recordingId, key: seg.key, uploadStatus: rec.uploadStatus },
-      'retried segment stored; recording record patched');
-    if (webhookProfile) this._emitRecordingCompleted(entry.arn, rec, webhookProfile);
+    log.info({ arn: entry.arn, recordingId: entry.recordingId, kind, key, uploadStatus: rec.uploadStatus },
+      'retried upload stored; recording record patched');
+    if (webhookProfile) this._releaseDeferredCompletion(entry.arn, rec, webhookProfile);
     if (rec.uploadStatus === 'ok') {
       this._releaseUploadedLocalMedia(rec, rec.path || this.recordingDir(entry.arn, entry.recordingId));
     }
   }
 
   /**
-   * Upload-retry `onExhausted`: storage never accepted the segment. The local
-   * file is kept; the key moves from pendingUploads to failedUploads. If
-   * other segments did reach storage, the held-back recording.completed is
-   * sent with what is there.
+   * Upload-retry `onExhausted`: storage never accepted the file. The local
+   * file is kept; the key moves from pendingUploads to failedUploads (a leg
+   * or composed output is marked uploadStatus 'failed' on its own entry). If
+   * other media did reach storage, the held-back recording.completed is sent
+   * with what is there.
    */
   async _onRetriedSegmentExhausted(entry) {
+    const kind = UPLOAD_KINDS.has(entry.kind) ? entry.kind : 'segment';
     const file = entry.file || path.basename(entry.localPath || '');
-    const live = this._liveSessionForRetry(entry);
-    if (live) {
-      // Not queued any more: finalize's upload pass may enqueue it again.
-      const fu = live.failedUploads && live.failedUploads.get(file);
-      if (fu) fu.queued = false;
-      return;
+    if (kind === 'segment') {
+      const live = this._liveSessionForRetry(entry);
+      if (live) {
+        // Not queued any more: finalize's upload pass may enqueue it again.
+        const fu = live.failedUploads && live.failedUploads.get(file);
+        if (fu) fu.queued = false;
+        return;
+      }
     }
     let webhookProfile = null;
     const rec = await this._patchPersistedRecord(entry.arn, entry.recordingId, (r) => {
       if (!Array.isArray(r.pendingUploads) || !r.pendingUploads.includes(entry.s3Key)) return;
       r.pendingUploads = r.pendingUploads.filter((k) => k !== entry.s3Key);
       r.failedUploads = [...(r.failedUploads || []).filter((k) => k !== entry.s3Key), entry.s3Key];
+      if (kind === 'leg') {
+        const t = (Array.isArray(r.tracks) ? r.tracks : []).find((x) => x && x.key === entry.s3Key);
+        if (t && !t.url) t.uploadStatus = 'failed';
+      } else if (kind === 'composed' && r.composedSegment && r.composedSegment.key === entry.s3Key) {
+        r.composedSegment.uploadStatus = 'failed';
+      }
       _settleUploadStatus(r);
       webhookProfile = _takeDeferredWebhookProfile(r);
     });
     if (!rec) {
-      log.warn({ arn: entry.arn, recordingId: entry.recordingId, key: entry.s3Key },
+      log.warn({ arn: entry.arn, recordingId: entry.recordingId, kind, key: entry.s3Key },
         'upload retry exhausted for a recording with no persisted record');
       return;
     }
-    log.error({ arn: entry.arn, recordingId: entry.recordingId, key: entry.s3Key,
+    log.error({ arn: entry.arn, recordingId: entry.recordingId, kind, key: entry.s3Key,
                 localPath: entry.localPath, uploadStatus: rec.uploadStatus },
-      'segment never reached storage; local file kept');
-    if (webhookProfile) this._emitRecordingCompleted(entry.arn, rec, webhookProfile);
+      'upload never reached storage; local file kept');
+    if (webhookProfile) this._releaseDeferredCompletion(entry.arn, rec, webhookProfile);
+  }
+
+  /**
+   * Send the recording.completed webhook (and the transcription enqueue)
+   * that finalize held back while segment/leg uploads were pending.
+   */
+  _releaseDeferredCompletion(arn, rec, profile) {
+    this._emitRecordingCompleted(arn, rec, profile);
+    this._enqueueTranscription(arn, rec, profile);
   }
 
   /**
@@ -5274,13 +5737,29 @@ class RecordingManager {
     return this._localJanitor;
   }
 
+  /**
+   * Finalize every active recording (shutdown). Finalizes run concurrently:
+   * each one can wait 15-20 s for ffmpeg to flush, and the shutdown budget
+   * (SHUTDOWN_TEARDOWN_MS) is one such wait, not one per recording. Nothing
+   * a finalize touches is shared across recordings — the stop lock is per
+   * channel (`recording:<arn>`), the Redis index is a per-channel list,
+   * uploads and ffmpeg/ffprobe children are per recording, and the compose
+   * semaphore is only tried (never waited on) by the background compose
+   * kicked after persist — so they are not bounded. One failing finalize
+   * does not stop the others. Returns [{ arn, ok, error? }].
+   */
   async stopAll() {
     if (this._tickTimer) { clearInterval(this._tickTimer); this._tickTimer = null; }
     if (this._localJanitor) { this._localJanitor.stop(); this._localJanitor = null; }
     this.stopComposeReaper();
-    for (const arn of [...this.activeRecordings.keys()]) {
-      await this.stopRecording(arn).catch(() => {});
-    }
+    const arns = [...this.activeRecordings.keys()];
+    const settled = await Promise.allSettled(arns.map((arn) => this.stopRecording(arn)));
+    return settled.map((r, i) => {
+      if (r.status === 'fulfilled') return { arn: arns[i], ok: true };
+      const error = (r.reason && r.reason.message) || String(r.reason);
+      log.error({ arn: arns[i], err: error }, 'stopAll — finalize failed');
+      return { arn: arns[i], ok: false, error };
+    });
   }
 }
 

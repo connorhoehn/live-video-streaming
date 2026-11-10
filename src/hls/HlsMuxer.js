@@ -266,6 +266,13 @@ class HlsMuxer {
     // arn -> timestamp of last failed ensureChannel attempt. Prevents retry
     // storms where each 503 on playlist.m3u8 immediately triggers a new start.
     this._failedAt = new Map();
+    // arn -> { count, lastError, at } for consecutive ffmpeg spawn failures
+    // (missing / non-executable binary). Lengthens the start cooldown
+    // exponentially so playlist polls and the tick loop do not rebuild
+    // transports + consumers every 3s against a binary that is not there.
+    // Cleared when a session for the channel produces its first ffmpeg
+    // output.
+    this._spawnFailures = new Map();
     try { fs.mkdirSync(this.outputDir, { recursive: true }); } catch (_) {}
   }
 
@@ -296,14 +303,57 @@ class HlsMuxer {
 
   isRunning(arn) {
     const s = this.sessions.get(arn);
-    return !!(s && s.ffmpegProc && !s.ffmpegProc.killed);
+    return !!(s && !s.failed && s.ffmpegProc && !s.ffmpegProc.killed
+      && s.ffmpegProc.exitCode == null && s.ffmpegProc.signalCode == null);
+  }
+
+  /**
+   * How long after a failed start ensureChannel refuses to try again: 3s,
+   * doubling per consecutive ffmpeg spawn failure up to
+   * HLS_SPAWN_FAILURE_MAX_COOLDOWN_MS (default 300000).
+   */
+  _cooldownMs(arn) {
+    const f = this._spawnFailures.get(arn);
+    if (!f || f.count <= 0) return 3000;
+    const cap = parseInt(process.env.HLS_SPAWN_FAILURE_MAX_COOLDOWN_MS, 10) || 300000;
+    return Math.min(cap, 3000 * 2 ** Math.min(f.count, 20));
+  }
+
+  /** Last ffmpeg spawn failure for a channel ({ count, lastError, at }), or null. */
+  spawnFailure(arn) {
+    return this._spawnFailures.get(arn) || null;
+  }
+
+  /**
+   * ffmpeg could not be started for this channel (emitted 'error': binary
+   * missing, not executable, EAGAIN). Mark the session failed, tear it down
+   * and start the cooldown. Never throws.
+   */
+  _onFfmpegSpawnError(arn, ffmpegProc, err) {
+    const prev = this._spawnFailures.get(arn);
+    const failure = {
+      count: (prev ? prev.count : 0) + 1,
+      lastError: (err && (err.code || err.message)) || 'spawn failed',
+      at: Date.now(),
+    };
+    this._spawnFailures.set(arn, failure);
+    this._failedAt.set(arn, Date.now());
+    log.error({ arn, err: err && err.message, code: err && err.code, consecutiveFailures: failure.count,
+                cooldownMs: this._cooldownMs(arn) }, 'HLS ffmpeg failed to start — session marked failed');
+    const s = this.sessions.get(arn);
+    if (s && s.ffmpegProc === ffmpegProc) {
+      s.failed = true;
+      s.failure = failure;
+      this._cleanupSession(arn).catch((e) => log.error({ arn, err: e.message }, 'cleanup failed'));
+    }
   }
 
   async ensureChannel(arn) {
-    // Cooldown: if the last start attempt failed within 3s, reject immediately
-    // to avoid a retry storm where each playlist.m3u8 poll triggers a new attempt.
+    // Cooldown: if the last start attempt failed recently, reject immediately
+    // to avoid a retry storm where each playlist.m3u8 poll triggers a new
+    // attempt. 3s, longer after repeated ffmpeg spawn failures.
     const lastFailed = this._failedAt.get(arn);
-    if (lastFailed && (Date.now() - lastFailed) < 3000) {
+    if (lastFailed && (Date.now() - lastFailed) < this._cooldownMs(arn)) {
       const err = new Error('HLS session start on cooldown — too many failed attempts');
       err.code = 'HLS_COOLDOWN';
       throw err;
@@ -501,9 +551,17 @@ class HlsMuxer {
           );
         }
         const ffmpegProc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+        // A missing or non-executable ffmpeg emits 'error' on the next tick
+        // (and never 'exit'). Without a listener it reaches
+        // uncaughtException and takes the whole SFU down.
+        ffmpegProc.on('error', (err) => this._onFfmpegSpawnError(arn, ffmpegProc, err));
+        if (ffmpegProc.stdout) ffmpegProc.stdout.on('error', () => {});
+        if (ffmpegProc.stderr) ffmpegProc.stderr.on('error', () => {});
         log.info({ arn, pid: ffmpegProc.pid, outputDir: dir, codecArgs: ffmpegArgs.slice(0, 12).join(' ') }, 'HLS ffmpeg spawned');
         let stderrFirstLine = true;
         ffmpegProc.stderr.on('data', d => {
+          // ffmpeg is running: a previous spawn failure no longer applies.
+          if (this._spawnFailures.has(arn)) this._spawnFailures.delete(arn);
           const s = d.toString().trim();
           if (!s) return;
           const lastLine = s.split('\n').pop();
