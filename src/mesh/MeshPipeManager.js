@@ -45,6 +45,12 @@ function _metricsIncOpen(reason) {
 const SCAN_INTERVAL_MS = 3000;
 const MAX_PIPE_FAILURES = 3;
 
+// How long a receiver remembers a mesh.pipe.close for a producer it has not
+// (yet) piped. Covers the race where the origin producer closes while its
+// mesh.pipe.produce is still on the wire: the produce arriving after the
+// close must not resurrect a producer nobody will ever close.
+const CLOSED_AT_ORIGIN_TTL_MS = 60_000;
+
 // Idle-pipe sweep cadence + default TTL. Both are env-tunable:
 //   MESH_PIPE_IDLE_SWEEP_INTERVAL_MS  — how often we scan for cold pipes
 //   MESH_PIPE_IDLE_TTL_MS             — minimum quiet-time before a pipe
@@ -129,6 +135,18 @@ class MeshPipeManager extends EventEmitter {
     this._pipedByArn = new Map();
     // pipedProducerId -> Promise (Phase C idempotency, see handleRemoteProduce)
     this._inflightProduces = new Map();
+    // pipedProducerId -> mediasoup Producer created on the pipe transport.
+    // Kept apart from `pipedProducers` (whose plain info objects other
+    // modules iterate) so teardown/fencing can close the Producer itself:
+    // transportManager.getProducer() only indexes WebRTC transports and
+    // never finds a piped producer.
+    this._pipedProducerHandles = new Map();
+    // Origin side: local producerId -> Set<remoteNodeId> it was fanned out
+    // to, so its close can be announced with mesh.pipe.close.
+    this._fannedOutTo = new Map();
+    // Receiver side: `${sourceNodeId}|${producerId}` -> expiry (ms epoch)
+    // for closes that arrived before the produce. See CLOSED_AT_ORIGIN_TTL_MS.
+    this._closedAtOrigin = new Map();
 
     this.peerMessaging = peerMessaging || null;
     this.peerDispatcher = peerDispatcher || null;
@@ -308,7 +326,7 @@ class MeshPipeManager extends EventEmitter {
   }
 
   /**
-   * Register PeerMessageDispatcher handlers for the 3 mesh-pipe topics. Must
+   * Register PeerMessageDispatcher handlers for the mesh-pipe topics. Must
    * be called BEFORE peerDispatcher.start(); handlers added after start are
    * queued for the next start() and won't fire on currently-running channels.
    */
@@ -323,6 +341,18 @@ class MeshPipeManager extends EventEmitter {
     this.peerDispatcher.handle('mesh.pipe.reset', async (payload) => {
       if (payload && payload.sourceNodeId) {
         this.evictPipe(payload.sourceNodeId, 'reset from peer', { sendReset: false });
+      }
+    });
+    // Fire-and-forget like mesh.pipe.reset. A pod running an older build
+    // has no handler for this topic; PeerMessaging drops (and acks)
+    // messages for unknown topics, so the sender needs no version check,
+    // and the old pod falls back to its member-left / reset / room-teardown
+    // cleanup exactly as before.
+    this.peerDispatcher.handle('mesh.pipe.close', async (payload) => {
+      try {
+        await this.handleRemoteClose(payload || {});
+      } catch (err) {
+        log.warn({ err: err.message, producerId: payload && payload.id }, 'mesh.pipe.close handling failed');
       }
     });
   }
@@ -773,6 +803,10 @@ class MeshPipeManager extends EventEmitter {
       // carry DIFFERENT consumer UUIDs, both passing the idempotency guard
       // and creating two pipe producers on the remote transport for the same
       // source — double-delivery. Fix: use producer.id (audit F7).
+      //
+      // Recorded before the RPC so a close racing the produce is still
+      // announced (the receiver remembers it; see handleRemoteClose).
+      this._noteFannedOut(producer, remote.id, roomId);
       const result = await this._sendProduceRpc(remote, {
         sourceNodeId: this.nodeId,
         originalProducerId: producer.id,
@@ -805,6 +839,14 @@ class MeshPipeManager extends EventEmitter {
         // the room. Never evict the (shared) pipe for this.
         log.warn({ arn: roomId, remoteId: remote.id, producerId: producer.id, fenceToken, err: err.message },
           'fan-out rejected by peer: stale fencing token');
+        return;
+      }
+      if (/unsupported codec/i.test(err.message)) {
+        // Not a pipe fault either: the peer's router lacks this producer's
+        // codec (an older build during a rolling deploy). Counting it
+        // would evict the shared pipe and cut every other stream on it.
+        log.warn({ arn: roomId, remoteId: remote.id, producerId: producer.id, err: err.message },
+          'fan-out rejected by peer: codec not registered on its router');
         return;
       }
       pipe.failures = (pipe.failures || 0) + 1;
@@ -864,6 +906,13 @@ class MeshPipeManager extends EventEmitter {
     const token = fenceToken == null ? null : Number(fenceToken);
     if (token != null && Number.isSafeInteger(token) && token > 0) {
       await this._admitFencedProduce(roomId, sourceNodeId, token);
+    }
+    // The origin already announced this producer closed (the close
+    // overtook the produce). Producing now would leave a piped producer
+    // that no close will ever reach.
+    if (this._wasClosedAtOrigin(sourceNodeId, id)) {
+      log.info({ producerId: id, sourceNodeId, roomId }, 'handleRemoteProduce skipped — producer already closed at origin');
+      return { id, closedAtOrigin: true };
     }
     // Idempotency guard: covers two duplicate-delivery shapes that hit
     // mediasoup's "Channel request handler with ID ... already exists"
@@ -947,6 +996,11 @@ class MeshPipeManager extends EventEmitter {
       sourceNodeId, originalProducerId, kind, roomId, participantId,
       fenceToken: token,
     });
+    // The idempotent "already exists" path above yields a stand-in without
+    // close(); only a real Producer is kept for teardown.
+    if (typeof pipedProducer.close === 'function') {
+      this._pipedProducerHandles.set(pipedProducer.id, pipedProducer);
+    }
     // Secondary-index dual-write.
     let arnSet = this._pipedByArn.get(roomId);
     if (!arnSet) {
@@ -976,6 +1030,7 @@ class MeshPipeManager extends EventEmitter {
     });
     pipedProducer.observer.once('close', () => {
       this.pipedProducers.delete(pipedProducer.id);
+      this._pipedProducerHandles.delete(pipedProducer.id);
       // Secondary-index dual-write — remove from arn set, drop empty sets.
       const set = this._pipedByArn.get(roomId);
       if (set) {
@@ -1108,26 +1163,7 @@ class MeshPipeManager extends EventEmitter {
     for (const [producerId, info] of this.pipedProducers) {
       if (!info || info.sourceNodeId !== nodeId) continue;
 
-      // Try to close the live mediasoup producer so its observer fires and
-      // the `producerUnpiped` event is emitted (notifying RecordingManager).
-      const live = this.transportManager
-        && typeof this.transportManager.getProducer === 'function'
-        && this.transportManager.getProducer(producerId);
-      if (live && !live.closed) {
-        try { live.close(); } catch (_) {}
-      }
-
-      // Remove from primary map.
-      this.pipedProducers.delete(producerId);
-
-      // Remove from secondary ARN index.
-      if (info.roomId) {
-        const arnSet = this._pipedByArn.get(info.roomId);
-        if (arnSet) {
-          arnSet.delete(producerId);
-          if (arnSet.size === 0) this._pipedByArn.delete(info.roomId);
-        }
-      }
+      this._closePipedProducer(producerId, info);
       closedProducers += 1;
     }
 
@@ -1171,27 +1207,135 @@ class MeshPipeManager extends EventEmitter {
     let closed = 0;
     for (const [producerId, info] of this.pipedProducers) {
       if (!info || !predicate(info)) continue;
-      // Close the piped Producer via TransportManager so its observer
-      // fires and we get the same cleanup as a natural transport close.
-      const live = this.transportManager
-        && this.transportManager.getProducer
-        && this.transportManager.getProducer(producerId);
-      if (live && !live.closed) {
-        try { live.close(); } catch (_) {}
-      }
-      this.pipedProducers.delete(producerId);
-      // Bug #1 fix: maintain _pipedByArn secondary index. Without this,
-      // hasPipedProducerForArn(arn) returns true after teardown, causing
-      // WHEP fast-path to attempt consume() against a deleted producer →
-      // opaque mediasoup error → black screen.
-      const arnSet = this._pipedByArn.get(info.roomId);
-      if (arnSet) {
-        arnSet.delete(producerId);
-        if (arnSet.size === 0) this._pipedByArn.delete(info.roomId);
-      }
+      this._closePipedProducer(producerId, info);
       closed += 1;
     }
     return closed;
+  }
+
+  /**
+   * Close one piped Producer and drop its bookkeeping. Closing the real
+   * Producer fires its observer, which clears `pipedProducers` /
+   * `_pipedByArn` and emits `producerUnpiped` (RecordingManager closes the
+   * leg). The explicit removal below covers entries without a live
+   * Producer (the idempotent "already exists" path, or an already-closed
+   * one) and emits `producerUnpiped` for them so producerPiped and
+   * producerUnpiped stay paired. Idempotent.
+   */
+  _closePipedProducer(producerId, info) {
+    const handle = this._pipedProducerHandles.get(producerId);
+    this._pipedProducerHandles.delete(producerId);
+    if (handle && !handle.closed) {
+      try { handle.close(); } catch (err) {
+        log.warn({ producerId, err: err.message }, 'piped producer close() threw');
+      }
+    }
+    if (!this.pipedProducers.has(producerId)) return; // observer already cleaned up
+    this.pipedProducers.delete(producerId);
+    // Keep the _pipedByArn secondary index in step: a stale entry makes
+    // hasPipedProducerForArn() true and WHEP consumes a dead producer.
+    const arnSet = info && this._pipedByArn.get(info.roomId);
+    if (arnSet) {
+      arnSet.delete(producerId);
+      if (arnSet.size === 0) this._pipedByArn.delete(info.roomId);
+    }
+    if (info) {
+      this.emit('producerUnpiped', {
+        roomId: info.roomId,
+        participantId: info.participantId,
+        producerId,
+        kind: info.kind,
+        sourceNodeId: info.sourceNodeId,
+        originalProducerId: info.originalProducerId,
+      });
+    }
+  }
+
+  /**
+   * Receiver side of mesh.pipe.close: the origin's producer closed, so
+   * close our piped copy. Only the node that piped a producer may close
+   * it. Not fenced by token: it can only retract that node's own producer
+   * (which a newer owner's fence would retire anyway). Idempotent; a close
+   * that arrives before its produce is remembered for
+   * CLOSED_AT_ORIGIN_TTL_MS.
+   *
+   * @param {{ sourceNodeId: string, id: string, roomId?: string }} payload
+   * @returns {Promise<{ closed: boolean }>}
+   */
+  async handleRemoteClose({ sourceNodeId, id, roomId } = {}) {
+    if (!sourceNodeId || !id) return { closed: false };
+    const inflight = this._inflightProduces && this._inflightProduces.get(id);
+    if (inflight) {
+      try { await inflight; } catch (_) { /* the produce failed — nothing to close */ }
+    }
+    const info = this.pipedProducers.get(id);
+    if (!info) {
+      this._rememberClosedAtOrigin(sourceNodeId, id);
+      log.debug({ producerId: id, sourceNodeId, roomId }, 'mesh.pipe.close for unknown piped producer — remembered');
+      return { closed: false };
+    }
+    if (info.sourceNodeId !== sourceNodeId) {
+      log.warn({ producerId: id, sourceNodeId, owner: info.sourceNodeId, roomId: info.roomId },
+        'mesh.pipe.close from a node that did not pipe this producer — ignored');
+      return { closed: false };
+    }
+    this._closePipedProducer(id, info);
+    log.info({ producerId: id, sourceNodeId, roomId: info.roomId }, 'piped producer closed — origin producer closed');
+    return { closed: true };
+  }
+
+  _rememberClosedAtOrigin(sourceNodeId, id) {
+    const now = Date.now();
+    for (const [key, expires] of this._closedAtOrigin) {
+      if (expires <= now) this._closedAtOrigin.delete(key);
+    }
+    this._closedAtOrigin.set(`${sourceNodeId}|${id}`, now + CLOSED_AT_ORIGIN_TTL_MS);
+  }
+
+  _wasClosedAtOrigin(sourceNodeId, id) {
+    const key = `${sourceNodeId}|${id}`;
+    const expires = this._closedAtOrigin.get(key);
+    if (expires == null) return false;
+    if (expires <= Date.now()) {
+      this._closedAtOrigin.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Origin side: remember that `producer` was (or is being) piped to
+   * `remoteNodeId`, and on the producer's first fan-out hook its close to
+   * send mesh.pipe.close to every such peer.
+   */
+  _noteFannedOut(producer, remoteNodeId, roomId) {
+    if (!producer || !producer.id) return;
+    let remotes = this._fannedOutTo.get(producer.id);
+    if (!remotes) {
+      remotes = new Set();
+      this._fannedOutTo.set(producer.id, remotes);
+      const obs = producer.observer;
+      if (obs && typeof obs.once === 'function') {
+        obs.once('close', () => {
+          const targets = this._fannedOutTo.get(producer.id);
+          this._fannedOutTo.delete(producer.id);
+          if (targets) this._sendCloseToPeers(producer.id, roomId, targets);
+        });
+      }
+    }
+    remotes.add(remoteNodeId);
+  }
+
+  _sendCloseToPeers(producerId, roomId, remoteNodeIds) {
+    if (!this.peerMessaging) return;
+    for (const remoteNodeId of remoteNodeIds) {
+      // Best effort: a peer that never hears this still cleans up through
+      // member-left, pipe reset, or room teardown.
+      Promise.resolve()
+        .then(() => this.peerMessaging.sendToPeer(
+          remoteNodeId, 'mesh.pipe.close', { sourceNodeId: this.nodeId, id: producerId, roomId }))
+        .catch(err => log.warn({ remoteNodeId, producerId, err: err.message }, 'mesh.pipe.close send failed'));
+    }
   }
 
   evictPipe(remoteNodeId, reason, { sendReset = true } = {}) {

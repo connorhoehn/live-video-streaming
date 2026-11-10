@@ -1,10 +1,12 @@
 // Minimal SDP <-> mediasoup translation for WHIP/WHEP.
-// Supports single audio (opus) + single video (VP8/H264) m-lines.
+// Supports single audio + single video m-lines; the producer codec is the
+// first offered codec the router supports (negotiateProducerRtpParameters).
 // Not a generic implementation — assumes one ssrc per m-line (+ optional rtx),
 // rtcp-mux, BUNDLE, and DTLS-SRTP.
 const crypto = require('crypto');
 
 const sdpTransform = require('sdp-transform');
+const ortc = require('mediasoup/ortc');
 const { parseSimulcast } = require('./simulcastParser');
 
 // Hoisted to module scope (Wave 6 hot-path alloc audit): these were
@@ -85,8 +87,6 @@ function extractDtlsParameters(parsed) {
 // Build mediasoup rtpParameters for one m-line (one producer per kind)
 function buildRtpParameters(media, mid) {
   const codecs = [];
-  const rtpToCodec = new Map();
-  for (const r of media.rtp || []) rtpToCodec.set(r.payload, r);
   const fmtpByPt = new Map();
   for (const f of media.fmtp || []) fmtpByPt.set(f.payload, f.config);
   const fbByPt = new Map();
@@ -95,42 +95,42 @@ function buildRtpParameters(media, mid) {
     fbByPt.get(f.payload).push({ type: f.type, parameter: f.subtype || '' });
   }
 
-  // Pick the first non-rtx media codec, plus its rtx if any.
-  let mainPt = null;
-  let rtxPt = null;
+  // Every offered media codec, in the offer's preference order, each
+  // followed by its rtx (if offered). The router-side choice of ONE codec
+  // happens at produce time (negotiateProducerRtpParameters, called from
+  // TransportManager.createProducer) because only the transport's router
+  // knows its capabilities. Taking just the first codec here made any
+  // offer that leads with a codec the router lacks (Safari and OBS lead
+  // with H264 profiles) fail with 406 even when a later codec matched.
+  const rtxPtByApt = new Map();
   for (const r of media.rtp || []) {
-    if (/rtx/i.test(r.codec)) continue;
-    mainPt = r.payload;
-    break;
+    if (!/^rtx$/i.test(r.codec)) continue;
+    const apt = parseFmtp(fmtpByPt.get(r.payload) || '').apt;
+    if (apt != null && !rtxPtByApt.has(Number(apt))) rtxPtByApt.set(Number(apt), r.payload);
   }
-  if (mainPt == null) throw new Error('no usable codec in m-line');
   for (const r of media.rtp || []) {
-    if (/rtx/i.test(r.codec)) {
-      const cfg = fmtpByPt.get(r.payload) || '';
-      if (cfg.includes(`apt=${mainPt}`)) { rtxPt = r.payload; break; }
+    if (/^rtx$/i.test(r.codec)) continue;
+    const main = {
+      mimeType: `${media.type}/${r.codec}`,
+      payloadType: r.payload,
+      clockRate: r.rate,
+      parameters: parseFmtp(fmtpByPt.get(r.payload) || ''),
+      rtcpFeedback: fbByPt.get(r.payload) || []
+    };
+    if (media.type === 'audio' && r.encoding) main.channels = Number(r.encoding);
+    codecs.push(main);
+    const rtxPt = rtxPtByApt.get(r.payload);
+    if (rtxPt != null) {
+      codecs.push({
+        mimeType: `${media.type}/rtx`,
+        payloadType: rtxPt,
+        clockRate: r.rate,
+        parameters: { apt: r.payload },
+        rtcpFeedback: []
+      });
     }
   }
-
-  const mainRtp = rtpToCodec.get(mainPt);
-  const main = {
-    mimeType: `${media.type}/${mainRtp.codec}`,
-    payloadType: mainPt,
-    clockRate: mainRtp.rate,
-    parameters: parseFmtp(fmtpByPt.get(mainPt) || ''),
-    rtcpFeedback: fbByPt.get(mainPt) || []
-  };
-  if (media.type === 'audio' && mainRtp.encoding) main.channels = Number(mainRtp.encoding);
-  codecs.push(main);
-
-  if (rtxPt != null) {
-    codecs.push({
-      mimeType: `${media.type}/rtx`,
-      payloadType: rtxPt,
-      clockRate: mainRtp.rate,
-      parameters: { apt: mainPt },
-      rtcpFeedback: []
-    });
-  }
+  if (codecs.length === 0) throw new Error('no usable codec in m-line');
 
   // Validate an SSRC fits the RFC-3550 32-bit unsigned range. Adversarial
   // SDPs can carry numeric overflow into bigint territory which silently
@@ -227,9 +227,100 @@ function parseFmtp(line) {
     if (idx < 0) { out[t] = true; continue; }
     const k = t.slice(0, idx).trim();
     const v = t.slice(idx + 1).trim();
-    out[k] = isNaN(Number(v)) ? v : Number(v);
+    // profile-level-id is a 6-hex-digit string. Ids made only of decimal
+    // digits (640032 = High 5.0, 420029, ...) used to become numbers, and
+    // mediasoup's H264 matcher rejects a non-string id as "unsupported".
+    out[k] = (k === 'profile-level-id' || isNaN(Number(v))) ? v : Number(v);
   }
   return out;
+}
+
+function isRtxCodec(codec) {
+  return /\/rtx$/i.test(codec.mimeType);
+}
+
+function describeCodec(codec) {
+  const p = codec.parameters || {};
+  const bits = [codec.mimeType];
+  for (const k of ['profile-level-id', 'packetization-mode', 'profile-id']) {
+    if (p[k] != null) bits.push(`${k}=${p[k]}`);
+  }
+  return bits.join(' ');
+}
+
+// Probe one producer codec (plus its rtx) against router capabilities with
+// mediasoup's own matcher (ortc.getProducerRtpParametersMapping: strict
+// H264 profile + packetization-mode, VP9 profile-id, opus channels). Works
+// on clones because the matcher rewrites H264 profile-level-id in place.
+// Returns the router's matched codec payload type, or null.
+function routerPayloadTypeFor(codec, routerRtpCapabilities) {
+  try {
+    const probe = JSON.parse(JSON.stringify(codec));
+    if (!probe.parameters) probe.parameters = {};
+    const mapping = ortc.getProducerRtpParametersMapping(
+      { codecs: [probe], encodings: [] },
+      routerRtpCapabilities,
+    );
+    return mapping.codecs[0].mappedPayloadType;
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Reduce producer rtpParameters that list several candidate codecs (the
+ * offer's order, see buildRtpParameters) to the first one the router
+ * supports, plus that codec's rtx when both the offer and the router have
+ * one. Throws an Error named `UnsupportedError` whose message starts with
+ * "unsupported codec" when nothing matches — the WHIP handler maps that to
+ * 406 with the message as the body.
+ *
+ * @param {object} rtpParameters  producer rtpParameters ({ codecs, ... })
+ * @param {object} routerRtpCapabilities  router.rtpCapabilities
+ * @returns {object} a copy of rtpParameters with the chosen codecs only
+ */
+function negotiateProducerRtpParameters(rtpParameters, routerRtpCapabilities) {
+  const offered = (rtpParameters && rtpParameters.codecs) || [];
+  const capCodecs = (routerRtpCapabilities && routerRtpCapabilities.codecs) || [];
+  for (const codec of offered) {
+    if (isRtxCodec(codec)) continue;
+    const routerPt = routerPayloadTypeFor(codec, routerRtpCapabilities);
+    if (routerPt == null) continue;
+    const chosen = [codec];
+    const routerHasRtx = capCodecs.some(c => isRtxCodec(c) && c.parameters && c.parameters.apt === routerPt);
+    const rtx = offered.find(c => isRtxCodec(c) && c.parameters && c.parameters.apt === codec.payloadType);
+    if (rtx && routerHasRtx) chosen.push(rtx);
+    return { ...rtpParameters, codecs: chosen };
+  }
+  const kind = offered.length ? String(offered[0].mimeType).split('/')[0] : null;
+  const supported = capCodecs
+    .filter(c => !isRtxCodec(c) && (!kind || c.kind === kind))
+    .map(describeCodec);
+  const err = new Error(
+    `unsupported codec: none of the offered codecs is supported by the router `
+    + `(offered: ${offered.filter(c => !isRtxCodec(c)).map(describeCodec).join(', ') || 'none'}; `
+    + `supported: ${supported.join(', ') || 'none'})`
+  );
+  err.name = 'UnsupportedError';
+  throw err;
+}
+
+// True when the offer's rtpmap entry `r` (+ its fmtp) is the same codec as
+// `codec` under mediasoup's strict matching. Used by buildAnswer to keep the
+// exact payload type the offerer used for that codec.
+function offerEntryMatchesCodec(r, fmtpConfig, kind, codec) {
+  if (`${kind}/${r.codec}`.toLowerCase() !== String(codec.mimeType).toLowerCase()) return false;
+  if (r.rate !== codec.clockRate) return false;
+  const capCodec = {
+    kind,
+    mimeType: `${kind}/${r.codec}`,
+    preferredPayloadType: r.payload,
+    clockRate: r.rate,
+    parameters: parseFmtp(fmtpConfig || ''),
+    rtcpFeedback: [],
+  };
+  if (kind === 'audio' && r.encoding) capCodec.channels = Number(r.encoding);
+  return routerPayloadTypeFor(codec, { codecs: [capCodec], headerExtensions: [] }) != null;
 }
 
 function fmtpString(params) {
@@ -376,9 +467,21 @@ function buildAnswer({ transport, producers, parsedOffer }) {
     // The answer MUST use the offer's payload types. Chrome's depacketizer is
     // bound to the PT from the offer; if we use mediasoup's consumer PT, Chrome
     // routes the packets to the wrong codec (e.g. interprets VP8 as RTX).
-    // Find the offer's PT for the same codec name.
+    // Find the offer's PT for the same codec: first the offer entry at the
+    // producer's own PT when it is the SAME codec (strict mediasoup match —
+    // H264 profile + packetization-mode, VP9 profile-id). For WHIP that is
+    // always the codec negotiation picked (the producer was built from the
+    // offer's PTs), which matters when the offer lists several H264
+    // profiles: the first H264 by name is often not the chosen one. For
+    // WHEP the producer PT is the router's; it only hits here when the
+    // viewer offered that exact codec at that exact PT, so existing WHEP
+    // answers fall through to the legacy first-by-name lookup unchanged.
     const codecName = mainCodec.mimeType.split('/')[1].toLowerCase();
-    const offerMainRtp = (offerM.rtp || []).find(r => r.codec.toLowerCase() === codecName);
+    const offerFmtpByPt = new Map((offerM.fmtp || []).map(f => [f.payload, f.config]));
+    const offerMainRtp =
+      (offerM.rtp || []).find(r => r.payload === mainCodec.payloadType
+        && offerEntryMatchesCodec(r, offerFmtpByPt.get(r.payload), offerM.type, mainCodec))
+      || (offerM.rtp || []).find(r => r.codec.toLowerCase() === codecName);
     const mainPt = offerMainRtp ? offerMainRtp.payload : mainCodec.payloadType;
     let rtxPt = rtxCodec ? rtxCodec.payloadType : null;
     if (offerMainRtp) {
@@ -606,4 +709,4 @@ function injectMsidLines(sdp, msidByMid) {
   return out.join('\r\n');
 }
 
-module.exports = { parseOffer, buildAnswer };
+module.exports = { parseOffer, buildAnswer, negotiateProducerRtpParameters };

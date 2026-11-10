@@ -209,6 +209,53 @@ class Application {
               'level-asymmetry-allowed': 1,
               'x-google-start-bitrate': 1000
             }
+          },
+          // Entries below are appended AFTER the originals on purpose: the
+          // rtx payload types above are allocated dynamically in list
+          // order (100/101/102), so appending keeps every existing PT
+          // unchanged. The WHIP producer codec is the first OFFERED codec
+          // that matches one of these (H264 matches on profile +
+          // packetization-mode, VP9 on profile-id; level is free because
+          // of level-asymmetry-allowed).
+          //
+          // H264 Constrained Baseline — what OBS's WHIP output and
+          // Safari's second H264 entry offer; every browser decodes it.
+          {
+            kind: 'video',
+            mimeType: 'video/H264',
+            preferredPayloadType: 109,
+            clockRate: 90000,
+            parameters: {
+              'packetization-mode': 1,
+              'profile-level-id': '42e01f',
+              'level-asymmetry-allowed': 1,
+              'x-google-start-bitrate': 1000
+            }
+          },
+          // H264 High. Level 5.0 like the Main entry rather than the
+          // browser-conventional 3.1 (64001f): the level only matters when
+          // a publisher omits level-asymmetry-allowed, and then the answer
+          // takes min(offer, router) — 3.1 would cap a 1080p sender at 720p.
+          {
+            kind: 'video',
+            mimeType: 'video/H264',
+            preferredPayloadType: 119,
+            clockRate: 90000,
+            parameters: {
+              'packetization-mode': 1,
+              'profile-level-id': '640032',
+              'level-asymmetry-allowed': 1,
+              'x-google-start-bitrate': 1000
+            }
+          },
+          // VP9 profile 0 (8-bit) — the VP9 every encoder offers first;
+          // the profile 2 (10-bit) entry above alone never matched it.
+          {
+            kind: 'video',
+            mimeType: 'video/VP9',
+            preferredPayloadType: 121,
+            clockRate: 90000,
+            parameters: { 'profile-id': 0, 'x-google-start-bitrate': 1000 }
           }
         ]
       },

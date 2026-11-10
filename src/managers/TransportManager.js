@@ -8,6 +8,7 @@ const EventEmitter = require('events');
 const metrics = require('../observability/metrics');
 const ProducerReaper = require('./ProducerReaper');
 const { parseCapEnv } = require('../config/caps');
+const { negotiateProducerRtpParameters } = require('../whip/sdpUtils');
 
 // Grace window after ICE goes 'disconnected' before we force-close the transport.
 // Mediasoup's 'disconnected' is recoverable (consecutive STUN check failures); a
@@ -30,6 +31,45 @@ const ICE_DISCONNECT_GRACE_MS = parseInt(process.env.ICE_DISCONNECT_GRACE_MS, 10
 // faster than default, but well past the WiFi-rebind / wake-from-sleep window
 // that previously masqueraded as a dead publisher.
 const ICE_CONSENT_TIMEOUT_S = parseInt(process.env.ICE_CONSENT_TIMEOUT_S, 10) || 25;
+
+// Minimum gap mediasoup leaves between two key frame requests (PLI/FIR) it
+// sends to a publisher for one video producer (ProducerOptions
+// .keyFrameRequestDelay; mediasoup's default is 0 = forward every request).
+// Each WHEP join fires several requestKeyFrame() calls and loss recovery
+// adds more, so a join storm on a broadcast otherwise makes the publisher
+// emit key frames back to back — big bitrate spikes and a quality collapse
+// for everyone. With a delay the first request still goes out at once and
+// later ones inside the window collapse into one, sent when it ends; the
+// resulting key frame reaches every consumer. 1000 ms keeps a late joiner's
+// wait for its first decodable frame to about a second at worst (it shares
+// the key frame another join just asked for) while capping the publisher
+// at roughly one forced key frame per second. 0 disables the throttle.
+const KEYFRAME_REQUEST_DELAY_MS = (() => {
+  const raw = process.env.LVS_KEYFRAME_REQUEST_DELAY_MS;
+  if (raw === undefined || raw === '') return 1000;
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 0 ? n : 1000;
+})();
+
+// Floor for the outgoing (SFU → viewer) bandwidth estimate on consumer
+// transports. Default 0 = mediasoup's own estimate decides, so a viewer
+// with less downlink than the publisher's top layer gets a lower simulcast
+// layer instead of sustained loss. A floor only makes sense for local dev
+// over loopback TCP (kubectl port-forward), where transport-cc misreads
+// TCP-coalesced arrivals as heavy jitter and collapses the estimate to
+// ~10 kbps so only sparse key frames reach the browser; set
+// LVS_MIN_OUTGOING_BITRATE=2000000 there to restore the old 2 Mbps floor.
+// The value configured under webRtcTransport (app.js) is deliberately NOT
+// used: it is a hard-coded 2 Mbps that applied the dev workaround to every
+// deployment.
+function _resolveMinOutgoingBitrate(config) {
+  const raw = process.env.LVS_MIN_OUTGOING_BITRATE;
+  if (raw !== undefined && raw !== '') {
+    const n = parseInt(raw, 10);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+  return Number(config.minOutgoingBitrate) > 0 ? Number(config.minOutgoingBitrate) : 0;
+}
 
 // Per-pod admission control. Read on every admission so tests can bump the
 // ceiling by setting MAX_TRANSPORTS_PER_POD. We warn at 80% capacity and
@@ -252,24 +292,8 @@ class TransportManager extends EventEmitter {
       // full rationale). Callers that pin a value via config override win.
       initialAvailableOutgoingBitrate: config.initialAvailableOutgoingBitrate || nested.initialAvailableOutgoingBitrate || 2500000,
       minimumAvailableOutgoingBitrate: config.minimumAvailableOutgoingBitrate || nested.minimumAvailableOutgoingBitrate || 600000,
-      // 2026-06-03 — CONSUMER-side BWE floor + ceiling. The load-bearing fix
-      // for the loopback-TCP BWE collapse: mediasoup's transport-cc estimator
-      // mis-reads loopback TCP bursty-arrival as severe jitter, collapses to
-      // ~10kbps, and throttles WHEP fanout to ~1.5KB/s — only 2 keyframes
-      // make it to the subscriber in 30s, delta frames queue indefinitely.
-      // setMinOutgoingBitrate pins a hard floor regardless of estimator
-      // output so we always forward at least N bps. setMaxOutgoingBitrate
-      // caps the ceiling so a misconfigured publisher can't blow past it.
-      // Applied to consumer transports in createConsumerTransport().
-      // Env-tunable for the join-stutter investigation (2026-08-24).
-      // Hypothesis under test: the 2Mbps floor — added 2026-06-03 for a
-      // loopback-TCP BWE collapse — forces full-rate send into a consumer
-      // whose receive path hasn't warmed up, and the resulting burst
-      // loss IS the first-15s choppiness. LVS_MIN_OUTGOING_BITRATE=0
-      // disables the floor entirely; unset keeps the historical default.
-      minOutgoingBitrate: process.env.LVS_MIN_OUTGOING_BITRATE !== undefined
-        ? (parseInt(process.env.LVS_MIN_OUTGOING_BITRATE, 10) || 0)
-        : (config.minOutgoingBitrate || nested.minOutgoingBitrate || 2000000),
+      // CONSUMER-side BWE floor (minOutgoingBitrate) is resolved below,
+      // after the config spread — see _resolveMinOutgoingBitrate.
       maxOutgoingBitrate: config.maxOutgoingBitrate || nested.maxOutgoingBitrate || 5000000,
       listenIps: config.listenIps || nested.listenIps || [
         { ip: '0.0.0.0', announcedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1' },
@@ -280,6 +304,9 @@ class TransportManager extends EventEmitter {
       webRtcServer: config.webRtcServer || null,
       ...config,
     };
+    // Resolved after the spread so LVS_MIN_OUTGOING_BITRATE beats a
+    // top-level config value (the spread would otherwise re-apply it).
+    this.config.minOutgoingBitrate = _resolveMinOutgoingBitrate(config);
 
     // iceServers: optional TURN/STUN config. Surfaced to clients in transport
     // params / SDP so peers behind symmetric NAT can relay through coturn.
@@ -592,18 +619,12 @@ class TransportManager extends EventEmitter {
         }
       }
 
-      // 2026-06-03 — pin a CONSUMER-side BWE floor + ceiling. This is the
-      // load-bearing fix for the loopback-TCP BWE collapse documented in
-      // the config field comments. transport-cc on loopback TCP mis-reads
-      // bursty TCP-coalesced arrivals as severe network jitter and crashes
-      // the outgoing bitrate estimate to ~10kbps, throttling fanout below
-      // the publisher's encode rate so only sparse keyframes make it
-      // through and delta frames queue forever. setMinOutgoingBitrate sets
-      // a hard floor that mediasoup respects regardless of estimator
-      // output; setMaxOutgoingBitrate caps the ceiling. Together they make
-      // the consumer transport forward at line rate on loopback while
-      // still letting the estimator do its job in the float-range between
-      // the two on real networks.
+      // Consumer-side BWE floor + ceiling. The floor is off unless
+      // explicitly configured (LVS_MIN_OUTGOING_BITRATE, for the local-dev
+      // loopback-TCP estimator collapse — see _resolveMinOutgoingBitrate);
+      // with a floor set, mediasoup keeps sending at least that rate even
+      // when the estimate says the viewer cannot take it, so simulcast
+      // never steps down. setMaxOutgoingBitrate caps the ceiling.
       if (this.config.minOutgoingBitrate) {
         try {
           await transport.setMinOutgoingBitrate(this.config.minOutgoingBitrate);
@@ -799,8 +820,21 @@ class TransportManager extends EventEmitter {
     }
 
     try {
-      const producer = await transportInfo.transport.produce(producerOptions);
-      
+      const options = { ...producerOptions };
+      // WHIP hands over every offered codec in the offer's order (see
+      // sdpUtils.buildRtpParameters); keep the first one this transport's
+      // router supports. Throws UnsupportedError ("unsupported codec ...")
+      // when none does — the WHIP handler answers that with 406.
+      const routerCaps = transportInfo.router && transportInfo.router.rtpCapabilities;
+      if (routerCaps && options.rtpParameters && Array.isArray(options.rtpParameters.codecs)) {
+        options.rtpParameters = negotiateProducerRtpParameters(options.rtpParameters, routerCaps);
+      }
+      if (options.kind === 'video' && options.keyFrameRequestDelay === undefined
+          && KEYFRAME_REQUEST_DELAY_MS > 0) {
+        options.keyFrameRequestDelay = KEYFRAME_REQUEST_DELAY_MS;
+      }
+      const producer = await transportInfo.transport.produce(options);
+
       // Store producer in transport appData for easy retrieval
       if (!transportInfo.transport.appData) {
         transportInfo.transport.appData = {};
