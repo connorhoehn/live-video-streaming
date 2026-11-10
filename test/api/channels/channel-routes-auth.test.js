@@ -35,6 +35,7 @@ const A = `/api/channels/${enc(ARN)}`;
 let server;
 let base;
 let deleted = 0;
+const deletedTaps = [];
 
 before(async () => {
   const app = express();
@@ -47,7 +48,11 @@ before(async () => {
     },
     roomManager: { getRoom: () => null },
     transportManager: { transports: new Map(), getProducer: () => null },
-    tapManager: { listTaps: () => [], deleteTap: async () => true },
+    // Same record shape TapManager.listTaps() / createTap() return: `tapId`.
+    tapManager: {
+      listTaps: (arn) => (arn === ARN ? [{ tapId: 'tap_a1', arn: ARN, kinds: ['audio'] }] : []),
+      deleteTap: async (id) => { deletedTaps.push(id); return true; },
+    },
     hlsMuxer: { sessions: new Map() },
     viewerTracker: { getViewerCount: async () => 0 },
     metricsManager: {},
@@ -138,6 +143,25 @@ describe('credential levels', () => {
     assert.equal(deleted, 0);
     assert.equal(await call('DELETE', A, { token: ADMIN }), 204);
     assert.equal(deleted, 1);
+  });
+
+  it('only the stream key or admin token may rotate the stream key (the response carries the new key)', async () => {
+    const pub = sign({ arn: ARN, role: 'publisher', participantId: 'guest' });
+    assert.equal(await call('POST', `${A}/keys/rotate`, { token: pub }), 403);
+    const sub = sign({ arn: ARN, role: 'subscriber', participantId: 'v' });
+    assert.equal(await call('POST', `${A}/keys/rotate`, { token: sub }), 403);
+    assert.equal(await call('POST', `${A}/keys/rotate`, { token: ADMIN }), 200);
+  });
+
+  it('a tap is deleted by the tapId the API handed out', async () => {
+    assert.equal(await call('DELETE', `${A}/taps/tap_a1`, { token: ADMIN }), 204);
+    assert.deepEqual(deletedTaps, ['tap_a1']);
+  });
+
+  it("a tap id that is not this channel's is 404 and nothing is deleted", async () => {
+    deletedTaps.length = 0;
+    assert.equal(await call('DELETE', `${A}/taps/tap_other`, { token: ADMIN }), 404);
+    assert.deepEqual(deletedTaps, []);
   });
 
   it('the old HLS debug route is gone (it was shadowed and unauthenticated)', async () => {

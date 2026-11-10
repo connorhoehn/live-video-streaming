@@ -1051,6 +1051,28 @@ class TransportManager extends EventEmitter {
   }
 
   /**
+   * Close every WebRTC transport (publisher and viewer) this pod holds for
+   * `arn`. Used by channel DELETE. Each close goes through closeTransport(),
+   * so the per-transport observer chain removes the map/index entries, closes
+   * the transport's producers and consumers, and releases the worker placement.
+   * Pipe transports are not arn-scoped and are left to the mesh pipe manager.
+   *
+   * @param {string} arn
+   * @returns {Promise<number>} number of transports closed
+   */
+  async closeRoomTransports(arn) {
+    if (!arn) return 0;
+    // Snapshot: each close mutates _transportsByArn via the observer handler.
+    const ids = Array.from(this._transportsByArn.get(arn) || []);
+    let closed = 0;
+    for (const id of ids) {
+      if (await this.closeTransport(id)) closed++;
+    }
+    if (closed > 0) log.info({ arn, closed }, 'closed all transports for channel');
+    return closed;
+  }
+
+  /**
    * Get transport by ID
    */
   getTransport(transportId) {

@@ -351,7 +351,13 @@ class TapManager {
     return 'tap_' + crypto.randomBytes(8).toString('hex');
   }
 
-  async createTap({ arn, kinds = ['audio'], destination, transcode }) {
+  /**
+   * @param {object} spec  { arn, kinds, destination, transcode } (the API body)
+   * @param {object} [restore]  restoreFromRedis() only: { tapId, createdAt }
+   *   of the persisted record, so a re-armed tap keeps the id the client was
+   *   given by POST /taps and can still DELETE it.
+   */
+  async createTap({ arn, kinds = ['audio'], destination, transcode }, restore = null) {
     if (!arn) throw new Error('arn required');
     if (!destination || !destination.type) throw new Error('destination.type required');
     if (!Array.isArray(kinds) || kinds.length === 0) throw new Error('kinds[] required');
@@ -359,8 +365,8 @@ class TapManager {
       if (k !== 'audio' && k !== 'video') throw new Error(`invalid kind: ${k}`);
     }
 
-    const tapId = this._newTapId();
-    const createdAt = new Date().toISOString();
+    const tapId = (restore && restore.tapId) || this._newTapId();
+    const createdAt = (restore && restore.createdAt) || new Date().toISOString();
 
     let session;
     if (destination.type === 'rtp') {
@@ -1068,13 +1074,13 @@ class TapManager {
       const hasAny = rec.kinds.some(k => producers[k]);
       if (!hasAny) continue;
       try {
+        // Same tapId (and createdAt) as the persisted record: createTap
+        // re-persists over the same key, and the id the client holds from
+        // POST /taps still works for DELETE.
         await this.createTap({
           arn: rec.arn, kinds: rec.kinds,
           destination: rec.destination, transcode: rec.transcode
-        });
-        // createTap re-persists with a NEW tapId. Drop the stale key so we
-        // don't leak phantom entries on every restart.
-        await this._unpersist(rec.tapId);
+        }, { tapId: rec.tapId, createdAt: rec.createdAt });
         restored += 1;
       } catch (err) {
         log.warn({ tapId: rec.tapId, err: err.message }, 'restore failed');

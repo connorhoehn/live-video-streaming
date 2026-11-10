@@ -837,13 +837,20 @@ async function testProducerChurnReArm() {
   assert.strictEqual(mgr2.taps.size, 1);
 
   const reArmed = mgr2.listTaps('arn:churn')[0];
-  assert.notStrictEqual(reArmed.tapId, originalTapId, 're-armed tap has a fresh id');
+  // The id the client got from POST /taps must still work for DELETE.
+  assert.strictEqual(reArmed.tapId, originalTapId, 're-armed tap keeps its original id');
+  assert.strictEqual(reArmed.createdAt, tap.createdAt, 're-armed tap keeps its original createdAt');
   assert.strictEqual(reArmed.arn, 'arn:churn');
   assert.deepStrictEqual(reArmed.kinds, ['audio']);
-  // Stale Redis row is dropped (restoreFromRedis unpersists after re-create).
+  // Still exactly one Redis record, under the original id.
   const keysAfterRearm = await redisMesh.client.keys('tap:*');
-  assert.strictEqual(keysAfterRearm.length, 1, 'one fresh record, one stale dropped');
-  assert.ok(keysAfterRearm[0].endsWith(reArmed.tapId), 'remaining record matches the fresh tapId');
+  assert.strictEqual(keysAfterRearm.length, 1, 'one record, no phantom left behind');
+  assert.ok(keysAfterRearm[0].endsWith(originalTapId), 'remaining record is the original tapId');
+
+  // And deleting by that id tears the restored tap down and unpersists it.
+  assert.strictEqual(await mgr2.deleteTap(originalTapId), true);
+  assert.strictEqual(mgr2.taps.size, 0);
+  assert.strictEqual((await redisMesh.client.keys('tap:*')).length, 0);
 }
 
 // ── Wave 8 Stream 8.2 bucket-index tests ─────────────────────────────────────

@@ -911,6 +911,51 @@ describe('TransportManager', () => {
     });
   });
 
+  // ── closeRoomTransports: channel DELETE teardown ────────────────────────────
+  // DELETE /api/channels/:arn calls this to drop every publisher and viewer on
+  // the channel. Before it existed the route's typeof-guard silently skipped
+  // the step and a deleted channel kept streaming.
+
+  describe('closeRoomTransports', () => {
+    it('closes every producer and consumer transport for the arn and nothing else', async () => {
+      const made = [];
+      const router = makeFakeRouter(() => { const t = makeFakeTransport(); made.push(t); return t; });
+      const mgr = makeManager(router);
+      const pub = await mgr.createProducerTransport({ roomId: 'arn-del', participantId: 'p1' });
+      const sub = await mgr.createConsumerTransport({ roomId: 'arn-del', participantId: 'v1' });
+      const keep = await mgr.createProducerTransport({ roomId: 'arn-keep', participantId: 'p2' });
+
+      const closed = await mgr.closeRoomTransports('arn-del');
+
+      assert.strictEqual(closed, 2);
+      const byId = new Map(made.map((t) => [t.id, t]));
+      assert.strictEqual(byId.get(pub.id)._closed, true);
+      assert.strictEqual(byId.get(sub.id)._closed, true);
+      assert.strictEqual(byId.get(keep.id)._closed, false, 'other channels are untouched');
+      // The observer close chain did the bookkeeping.
+      assert.strictEqual(mgr.transports.has(pub.id), false);
+      assert.strictEqual(mgr.transports.has(sub.id), false);
+      assert.strictEqual(mgr.hasTransportForArn('arn-del'), false);
+      assert.strictEqual(mgr.hasTransportForArn('arn-keep'), true);
+    });
+
+    it('emits transportClosed for each closed transport', async () => {
+      const mgr = makeManager();
+      const ids = [];
+      mgr.on('transportClosed', (e) => ids.push(e.transportId));
+      const a = await mgr.createProducerTransport({ roomId: 'arn-evt' });
+      const b = await mgr.createConsumerTransport({ roomId: 'arn-evt' });
+      await mgr.closeRoomTransports('arn-evt');
+      assert.deepStrictEqual(ids.sort(), [a.id, b.id].sort());
+    });
+
+    it('returns 0 for an unknown or empty arn', async () => {
+      const mgr = makeManager();
+      assert.strictEqual(await mgr.closeRoomTransports('nope'), 0);
+      assert.strictEqual(await mgr.closeRoomTransports(null), 0);
+    });
+  });
+
   // ── BUG-2 fix: getProducerCount / getConsumerCount correct level ──────────────
   // createProducer() stores producers on transportInfo.transport.appData.producers
   // (the inner mediasoup transport), not on the wrapper transportInfo.appData.

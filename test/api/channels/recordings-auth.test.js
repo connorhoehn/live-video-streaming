@@ -14,6 +14,11 @@
  * cannot send headers); everything else must be a Bearer header. The SSE
  * stream spans every channel, so it is admin-only.
  *
+ * The media routes also must not let `:recordingId` (Express decodes %2F in
+ * params) or the arn walk out of the channel's own recording directory: a
+ * credential for channel A used to read channel B's transcript via
+ * `..%2F<B's dir>%2F<id>`.
+ *
  * Run: node --test test/api/channels/recordings-auth.test.js
  */
 
@@ -35,16 +40,29 @@ const apiRouter = require('../../../src/handlers/api/index');
 
 const ARN = 'arn:aws:ivs:us-east-1:000000000000:channel/rec-a';
 const OTHER = 'arn:aws:ivs:us-east-1:000000000000:channel/rec-b';
-const REC = 'rec-1';
+// Same shape RecordingManager mints: ISO start time with ':' and '.' → '-', then 8 hex.
+const REC = '2026-11-09T10-00-00-000Z-0a1b2c3d';
+const OTHER_REC = '2026-11-09T11-00-00-000Z-deadbeef';
+const safe = (arn) => arn.replace(/[^a-zA-Z0-9._-]/g, '_');
 const STREAM_KEY = 'sk_us-east-1_recA';
 const enc = encodeURIComponent;
 
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lvs-rec-auth-'));
-const recDir = path.join(dir, ARN.replace(/[^a-zA-Z0-9._-]/g, '_'), REC);
+// The recording root sits one level below a scratch dir we own, so an
+// escape to its parent lands on a decoy file instead of the real tmpdir.
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'lvs-rec-auth-'));
+const dir = path.join(scratch, 'recordings');
+const recDir = path.join(dir, safe(ARN), REC);
 fs.mkdirSync(recDir, { recursive: true });
 fs.writeFileSync(path.join(recDir, 'composed.mp4'), Buffer.alloc(64, 1));
 fs.writeFileSync(path.join(recDir, 'transcript.json'), '{"segments":[]}');
 fs.writeFileSync(path.join(recDir, 'thumbnail.jpg'), Buffer.alloc(16, 2));
+const otherRecDir = path.join(dir, safe(OTHER), OTHER_REC);
+fs.mkdirSync(otherRecDir, { recursive: true });
+fs.writeFileSync(path.join(otherRecDir, 'transcript.json'), '{"secret":"channel-b"}');
+fs.writeFileSync(path.join(otherRecDir, 'thumbnail.jpg'), Buffer.alloc(16, 3));
+const decoyDir = path.join(scratch, REC);
+fs.mkdirSync(decoyDir, { recursive: true });
+fs.writeFileSync(path.join(decoyDir, 'transcript.json'), '{"secret":"outside-root"}');
 
 let server;
 let base;
@@ -68,7 +86,7 @@ before(async () => {
 
 after(async () => {
   await new Promise((r) => server.close(r));
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(scratch, { recursive: true, force: true });
 });
 
 async function get(p, token) {
@@ -149,5 +167,68 @@ describe('response headers', () => {
       assert.equal(out.headers.get('access-control-allow-origin'), null, p);
       assert.doesNotMatch(out.headers.get('cache-control') || '', /public/, p);
     }
+  });
+});
+
+// Raw request so neither fetch nor the URL parser normalises dot segments.
+function rawGet(rawPath, token) {
+  const http = require('http');
+  const { port } = server.address();
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port, path: rawPath, method: 'GET',
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+    }, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+describe('recording media paths stay inside the channel directory', () => {
+  const sub = () => sign({ arn: ARN, role: 'subscriber', participantId: 'p' });
+  const escapeId = `..%2F${enc(safe(OTHER))}%2F${OTHER_REC}`;
+
+  it("a credential for channel A cannot read channel B's transcript through recordingId", async () => {
+    for (const token of [STREAM_KEY, sub(), ADMIN]) {
+      const out = await rawGet(`/api/channels/${enc(ARN)}/recordings/${escapeId}/segments/transcript.json`, token);
+      assert.equal(out.status, 400, token);
+      assert.doesNotMatch(out.body, /channel-b/);
+    }
+  });
+
+  it("a credential for channel A cannot read channel B's recording thumbnail through recordingId", async () => {
+    const out = await rawGet(`/api/channels/${enc(ARN)}/recordings/${escapeId}/thumbnail.jpg`, STREAM_KEY);
+    assert.equal(out.status, 400);
+  });
+
+  it('a playback token in ?token= cannot escape either', async () => {
+    const tok = generatePlaybackToken(ARN);
+    const out = await rawGet(
+      `/api/channels/${enc(ARN)}/recordings/${escapeId}/segments/transcript.json?token=${enc(tok)}`);
+    assert.equal(out.status, 400);
+  });
+
+  it('recording ids that are not in the RecordingManager format are refused', async () => {
+    for (const id of ['rec-1', '..', '.', `${REC}%2F..`, `${REC}%00`]) {
+      const out = await rawGet(`/api/channels/${enc(ARN)}/recordings/${id}/segments/transcript.json`, ADMIN);
+      assert.equal(out.status, 400, id);
+    }
+  });
+
+  it('an arn that maps to the recording root or its parent is refused', async () => {
+    for (const arn of ['%2E%2E', '%2E']) {
+      const out = await rawGet(`/api/channels/${arn}/recordings/${REC}/segments/transcript.json`, ADMIN);
+      assert.equal(out.status, 400, arn);
+      assert.doesNotMatch(out.body, /outside-root/);
+    }
+  });
+
+  it('a well-formed id for this channel still streams', async () => {
+    const out = await rawGet(`/api/channels/${enc(ARN)}/recordings/${REC}/segments/transcript.json`, STREAM_KEY);
+    assert.equal(out.status, 200);
   });
 });

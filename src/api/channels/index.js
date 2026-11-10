@@ -818,6 +818,29 @@ async function resolveChannelAuth(channelStore, arn, authHeader) {
   return (ch && ch.arn === arn) ? ch : null;
 }
 
+// RecordingManager mints recording ids as the start time's ISO string with
+// ':' and '.' replaced by '-', then '-' and 8 hex chars, e.g.
+// 2026-11-09T10-00-00-000Z-0a1b2c3d.
+const RECORDING_ID_RE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[0-9a-f]{8}$/;
+
+function isRecordingId(id) {
+  return typeof id === 'string' && RECORDING_ID_RE.test(id);
+}
+
+// Resolve `<root>/<arn's directory>/...segments` (same arn → directory
+// mapping as RecordingManager), or null when the result would leave the
+// channel's directory, or the channel directory would be the root or outside
+// it (an arn of '.' or '..' survives the character filter). Route params are
+// already percent-decoded, so `..%2F` arrives here as `../`.
+function channelRecordingPath(root, arn, ...segments) {
+  const base = path.resolve(root);
+  const channelDir = path.resolve(base, String(arn).replace(/[^a-zA-Z0-9._-]/g, '_'));
+  if (path.dirname(channelDir) !== base || channelDir === base) return null;
+  const p = path.resolve(channelDir, ...segments);
+  if (p !== channelDir && !p.startsWith(channelDir + path.sep)) return null;
+  return p;
+}
+
 function dvrCors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', '*');
@@ -1540,10 +1563,11 @@ module.exports = (deps) => {
       const arn = decodeURIComponent(req.params.arn);
       const recordingId = req.params.recordingId;
       req.log = req.log.child({ arn, recordingId });
+      if (!isRecordingId(recordingId)) return res.status(400).type('text/plain').send('invalid recording id');
       const dir = recordingDir || (recordingManager && recordingManager.outputDir);
       if (!dir) return res.status(503).type('text/plain').send('recording-dir not configured');
-      const arnSafe = arn.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const p = path.join(dir, arnSafe, recordingId, 'thumbnail.jpg');
+      const p = channelRecordingPath(dir, arn, recordingId, 'thumbnail.jpg');
+      if (!p) return res.status(400).type('text/plain').send('invalid recording path');
       if (!fs.existsSync(p)) return res.status(404).type('text/plain').send('thumbnail not found');
       res.setHeader('Content-Type', 'image/jpeg');
       res.setHeader('Cache-Control', 'private, no-store');
@@ -1577,10 +1601,11 @@ module.exports = (deps) => {
       if (!/^(recording_\d{5}|peer_leg-\d{3}|composed)\.mp4$|^transcript\.json$/.test(filename)) {
         return res.status(400).type('text/plain').send('invalid segment filename');
       }
+      if (!isRecordingId(recordingId)) return res.status(400).type('text/plain').send('invalid recording id');
       const dir = recordingDir || (recordingManager && recordingManager.outputDir);
       if (!dir) return res.status(503).type('text/plain').send('recording-dir not configured');
-      const arnSafe = arn.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const p = path.join(dir, arnSafe, recordingId, filename);
+      const p = channelRecordingPath(dir, arn, recordingId, filename);
+      if (!p) return res.status(400).type('text/plain').send('invalid recording path');
       if (!fs.existsSync(p)) return res.status(404).type('text/plain').send('segment not found');
 
       const stat = fs.statSync(p);
@@ -1794,8 +1819,10 @@ module.exports = (deps) => {
 
         const dir = recordingDir || recordingManager.outputDir;
         if (!dir) return res.status(503).json({ error: 'recording-dir not configured' });
-        const arnSafe = arn.replace(/[^a-zA-Z0-9._-]/g, '_');
-        const segDir = path.join(dir, arnSafe, recordingId);
+        // recordingId matched a stored row above, but the path guard is
+        // cheap and keeps every recording route on the same rule.
+        const segDir = isRecordingId(recordingId) ? channelRecordingPath(dir, arn, recordingId) : null;
+        if (!segDir) return res.status(400).json({ error: 'invalid recording id' });
 
         const body = (req.body && typeof req.body === 'object') ? req.body : {};
         const force = !!body.force;
@@ -2090,18 +2117,22 @@ module.exports = (deps) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
 
+      // 0. Nothing is torn down or removed for a channel that does not exist.
+      if (!(await channelStore.get(arn))) return res.status(404).json({ error: 'not found' });
+
       // 1. Stop any active recording first so ffmpeg finalizes before its
       //    output files are deleted (avoids a half-written mp4 lingering).
       if (deps.recordingManager) {
         try { await deps.recordingManager.stopRecording(arn); } catch (_) {}
       }
 
-      // 2. Close transports + their consumers/producers for this channel.
-      //    transportManager has roomId-keyed helpers; closing the transport
-      //    cascades to its producers and consumers via mediasoup.
+      // 2. Close this channel's publisher and viewer transports; closing a
+      //    transport closes its producers and consumers.
       const tm = deps.transportManager;
       if (tm && typeof tm.closeRoomTransports === 'function') {
-        try { await tm.closeRoomTransports(arn); } catch (_) {}
+        try { await tm.closeRoomTransports(arn); } catch (e) {
+          req.log.warn({ arn, err: e.message }, 'channel delete: closing transports failed');
+        }
       }
 
       // 3. Tear down the room (participants + producer map) in roomManager.
@@ -2130,10 +2161,11 @@ module.exports = (deps) => {
       }
       const recordingDir = deps.recordingDir
         || (deps.recordingManager && deps.recordingManager.outputDir);
-      if (recordingDir) {
-        const arnSafe = arn.replace(/[^a-zA-Z0-9._-]/g, '_');
-        const dir = path.join(recordingDir, arnSafe);
-        try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+      // channelRecordingPath() is null when the arn maps to the root or
+      // outside it (e.g. '..'), so this never removes more than one channel.
+      const channelDir = recordingDir && channelRecordingPath(recordingDir, arn);
+      if (channelDir) {
+        try { fs.rmSync(channelDir, { recursive: true, force: true }); } catch (_) {}
       }
 
       // 6. Finally remove the channel itself.
@@ -2198,8 +2230,13 @@ module.exports = (deps) => {
   });
 
   // Returns the new stream key, so only its current holder or an operator.
+  // publisherAuth also admits a participant JWT with role=publisher (a guest
+  // co-host); that credential must not be able to take over the channel.
   r.post('/:arn/keys/rotate', publisherAuth, express.json({ limit: '4kb' }), async (req, res) => {
     try {
+      if (req.authMode !== 'streamKey' && req.authMode !== 'admin') {
+        return res.status(403).json({ error: 'stream key or admin token required' });
+      }
       const ch = await channelStore.rotateKey(decodeURIComponent(req.params.arn));
       if (!ch) return res.status(404).json({ error: 'not found' });
       res.json(ch);
@@ -2245,7 +2282,8 @@ module.exports = (deps) => {
       if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
-      const own = (tapManager.listTaps(arn) || []).some((t) => t && t.id === req.params.id);
+      // POST /taps and listTaps() identify a tap by `tapId`.
+      const own = (tapManager.listTaps(arn) || []).some((t) => t && t.tapId === req.params.id);
       if (!own) return res.status(404).json({ error: 'not found' });
       const ok = await tapManager.deleteTap(req.params.id);
       if (!ok) return res.status(404).json({ error: 'not found' });
