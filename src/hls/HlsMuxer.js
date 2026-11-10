@@ -545,8 +545,14 @@ class HlsMuxer {
               '-hls_segment_filename', path.join(dir, 'seg_%05d.ts')
             );
           }
+          // Timed metadata is served as EXT-X-DATERANGE, which a playlist
+          // may only carry together with EXT-X-PROGRAM-DATE-TIME (RFC 8216
+          // §4.4.5.1); players place the tag on the media timeline through
+          // it. (The LL-HLS branch above always sets program_date_time.)
           ffmpegArgs.push(
-            '-hls_flags', 'delete_segments+independent_segments',
+            '-hls_flags', this.timedMetadataQueue
+              ? 'delete_segments+independent_segments+program_date_time'
+              : 'delete_segments+independent_segments',
             path.join(dir, 'playlist.m3u8')
           );
         }

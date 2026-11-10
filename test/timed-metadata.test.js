@@ -21,8 +21,10 @@ const SAMPLE_PLAYLIST = `#EXTM3U
 #EXT-X-VERSION:6
 #EXT-X-TARGETDURATION:2
 #EXT-X-MEDIA-SEQUENCE:42
+#EXT-X-PROGRAM-DATE-TIME:2024-01-01T00:00:00.000Z
 #EXTINF:2.000,
 seg_00042.ts
+#EXT-X-PROGRAM-DATE-TIME:2024-01-01T00:00:02.000Z
 #EXTINF:2.000,
 seg_00043.ts
 `;
@@ -69,7 +71,7 @@ async function testStaleEntriesPruned() {
   list[0].startMs = Date.now() - 1000;
   const active = q.active('arn:a');
   assert.strictEqual(active.length, 0, 'stale entry should be pruned');
-  assert.strictEqual(q._byArn.get('arn:a').length, 0, 'internal list should be drained');
+  assert.ok(!q._byArn.has('arn:a'), 'internal list should be drained');
 }
 
 async function testInvalidInputRejected() {
@@ -89,9 +91,10 @@ async function testRenderDaterange() {
   assert.ok(out.includes('#EXT-X-DATERANGE'));
   assert.ok(out.includes('ID="a1"'));
   assert.ok(out.includes('ID="a2"'));
-  // Quote-escape should preserve the value as a valid HLS attribute.
-  assert.ok(out.includes('with \\"quotes\\"'),
-    `expected escaped quotes; got: ${out}`);
+  // An HLS quoted-string cannot contain '"' and has no escape syntax
+  // (RFC 8216 §4.2), so the payload is percent-encoded.
+  assert.ok(out.includes('X-COM-LIVE-VIDEO-PAYLOAD="with%20%22quotes%22"'),
+    `expected a percent-encoded payload; got: ${out}`);
   // ISO timestamp present.
   assert.ok(out.includes('START-DATE="2023-11-14T'));
 }
@@ -106,7 +109,7 @@ async function testInjectInsertsBeforeFirstExtinf() {
     { id: 'x1', payload: 'foo', startMs: Date.parse('2024-01-01T00:00:00Z') },
   ];
   const out = injectDateranges(SAMPLE_PLAYLIST, entries);
-  // The DATERANGE block must appear before the first #EXTINF.
+  // The DATERANGE block must appear before the first segment.
   const drIdx = out.indexOf('#EXT-X-DATERANGE');
   const extInfIdx = out.indexOf('#EXTINF');
   assert.ok(drIdx > 0, 'DATERANGE should be present');

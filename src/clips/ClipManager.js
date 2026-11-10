@@ -1,385 +1,462 @@
 const log = require('../log').child({ subsystem: 'clips' });
 const path = require('path');
 const fs = require('fs');
+const fsp = require('fs').promises;
+const os = require('os');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { pipeline } = require('stream/promises');
 
 /**
- * ClipManager - Create clips from live streams and recordings
+ * ClipManager: cut a VOD clip out of a finished recording.
  *
- * Clips are trimmed segments from either:
- * 1. Live HLS segments (buffered in memory for CLIP_BUFFER_MINUTES)
- * 2. Recorded segments from storage
+ *   createClip(arn, { recordingId, startSeconds, endSeconds, accurate?, name? })
+ *     1. finds the recording in the channel's recordings list and picks its
+ *        playable file: the composed grid (`composedSegment`) when there is
+ *        one, else the single-file recording (`segments[0]`). A per-peer
+ *        recording without a composed output is refused;
+ *     2. reads that file from the recording directory on this pod's disk,
+ *        or downloads it from the recording's storage backend when it is
+ *        not here;
+ *     3. ffmpeg cuts [startSeconds, endSeconds): stream copy by default
+ *        (fast; the cut starts at the keyframe at or before startSeconds),
+ *        or a frame-accurate H.264/AAC re-encode with `accurate: true`;
+ *     4. uploads the clip with `putFile` to the recording's storage backend
+ *        under `clips/<channel>/<clipId>.mp4` (outside the recording's own
+ *        prefix, so recording GC does not take clips with it);
+ *     5. stores the clip record in Redis (`clip:<arn>:<clipId>` JSON, plus
+ *        the `clips:<arn>` sorted set by creation time).
+ *   listClips / getClip / openClipStream / deleteClip.
  *
- * Clips are stored as MP4 files via the storage backend (local/S3/GCS/Azure)
- * and metadata is persisted in Redis.
+ * Work happens in a fresh directory under the OS temp dir, removed in every
+ * outcome. ffmpeg and ffprobe run with a timeout and their spawn errors are
+ * handled. At most one clip per channel is cut at a time (cluster-wide
+ * through `coordination.lock` when one exists; a lock backend that is down
+ * means the clip is refused, never cut unlocked) and at most
+ * `maxConcurrency` per pod.
+ *
+ * Errors carry `code` and an HTTP `status` for the route.
  */
+
+const RECORDING_ID_RE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[0-9a-f]{8}$/;
+const CLIP_ID_RE = /^clip_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const MAX_NAME_LENGTH = 128;
+// ffprobe's container duration and the cut points are both rounded; allow
+// an end offset this far past the probed end.
+const DURATION_TOLERANCE_SECONDS = 0.1;
+
+function clipError(message, code, status) {
+  const err = new Error(message);
+  err.code = code;
+  err.status = status;
+  return err;
+}
+
+function envInt(name, fallback) {
+  const n = parseInt(process.env[name], 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function arnSafe(arn) {
+  return String(arn).replace(/[^a-zA-Z0-9._-]/g, '_');
+}
+
+function isRecordingId(id) {
+  return typeof id === 'string' && RECORDING_ID_RE.test(id);
+}
+
+function isClipId(id) {
+  return typeof id === 'string' && CLIP_ID_RE.test(id);
+}
+
+/**
+ * Run a process to completion. Resolves { stdout, stderr }; rejects with
+ * FFMPEG_UNAVAILABLE (could not start), FFMPEG_TIMEOUT or FFMPEG_FAILED.
+ */
+function runProcess(spawnImpl, cmd, args, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+    let stdout = '';
+    let stderr = '';
+    const settle = (fn, v) => { if (!settled) { settled = true; clearTimeout(timer); fn(v); } };
+    let child;
+    try {
+      child = spawnImpl(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      reject(clipError(`${cmd} could not be started: ${err.message}`, 'FFMPEG_UNAVAILABLE', 503));
+      return;
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill('SIGKILL'); } catch (_) { /* already gone */ }
+    }, timeoutMs);
+    if (child.stdout) {
+      child.stdout.on('error', () => {});
+      child.stdout.on('data', (d) => { if (stdout.length < 65536) stdout += d.toString(); });
+    }
+    if (child.stderr) {
+      child.stderr.on('error', () => {});
+      child.stderr.on('data', (d) => { stderr = (stderr + d.toString()).slice(-4096); });
+    }
+    child.on('error', (err) => {
+      settle(reject, clipError(`${cmd} could not be started: ${err.message}`, 'FFMPEG_UNAVAILABLE', 503));
+    });
+    child.on('close', (code, signal) => {
+      if (timedOut) {
+        settle(reject, clipError(`${cmd} did not finish within ${timeoutMs} ms`, 'FFMPEG_TIMEOUT', 504));
+      } else if (code !== 0) {
+        const tail = stderr.trim().split('\n').slice(-3).join(' | ');
+        settle(reject, clipError(`${cmd} failed (${signal || `exit ${code}`}): ${tail}`, 'FFMPEG_FAILED', 500));
+      } else {
+        settle(resolve, { stdout, stderr });
+      }
+    });
+  });
+}
+
 class ClipManager {
   /**
    * @param {object} config
-   * @param {object} config.channelStore - Channel metadata store
-   * @param {object} config.hlsMuxer - HLS muxer for live segment access
-   * @param {object} config.recordingManager - Recording manager for recorded segments
-   * @param {object} config.storage - Storage backend (from src/storage/index.js)
-   * @param {object} config.redis - Redis client
-   * @param {object} [config.coordination] - Cluster coordination facade (for distributed locks)
-   * @param {string} [config.clipBufferMinutes=5] - Minutes of live segments to buffer for clipping
-   * @param {string} [config.tempDir] - Temporary directory for clip processing
+   * @param {object} config.channelStore      - `.get(arn)`
+   * @param {object} config.recordingManager  - `.listRecordings(arn)`,
+   *        `._backendForRecord(arn, record)`, `.outputDir`
+   * @param {object} config.redis             - RedisMeshState: `{ client, connected }`
+   * @param {object|function} [config.coordination] - coordination façade, or
+   *        a function returning it (it is built after the clip manager)
+   * @param {string} [config.nodeId]
+   * @param {string} [config.tempDir=os.tmpdir()]
+   * @param {number} [config.maxDurationSeconds]  - CLIP_MAX_DURATION_SECONDS, default 60
+   * @param {number} [config.maxConcurrency]      - CLIP_MAX_CONCURRENCY per pod, default 2
+   * @param {number} [config.timeoutMs]           - CLIP_FFMPEG_TIMEOUT_MS per step, default 120000
+   * @param {function} [config.spawnImpl]         - child_process.spawn (tests)
    */
-  constructor(config) {
+  constructor(config = {}) {
     this.channelStore = config.channelStore;
-    this.hlsMuxer = config.hlsMuxer;
     this.recordingManager = config.recordingManager;
-    this.storage = config.storage;
     this.redis = config.redis;
-    this.coordination = config.coordination;
-    this.clipBufferMinutes = parseInt(config.clipBufferMinutes || process.env.CLIP_BUFFER_MINUTES, 10) || 5;
-    this.tempDir = config.tempDir || path.join(process.cwd(), 'tmp', 'clips');
+    this._coordination = config.coordination || null;
+    this.nodeId = config.nodeId || process.env.NODE_ID || null;
+    this.tempDir = config.tempDir || os.tmpdir();
+    this.maxDurationSeconds = config.maxDurationSeconds || envInt('CLIP_MAX_DURATION_SECONDS', 60);
+    this.maxConcurrency = config.maxConcurrency || envInt('CLIP_MAX_CONCURRENCY', 2);
+    this.timeoutMs = config.timeoutMs || envInt('CLIP_FFMPEG_TIMEOUT_MS', 120000);
+    this.spawnImpl = config.spawnImpl || spawn;
+    this._active = 0;
+    this._activeChannels = new Set();
+  }
 
-    if (!fs.existsSync(this.tempDir)) {
-      fs.mkdirSync(this.tempDir, { recursive: true });
+  get coordination() {
+    return typeof this._coordination === 'function' ? this._coordination() : this._coordination;
+  }
+
+  _redisClient() {
+    const r = this.redis;
+    if (!r || !r.client || r.connected === false) {
+      throw clipError('clip store (Redis) is not available', 'STORE_UNAVAILABLE', 503);
     }
+    return r.client;
+  }
+
+  _validateCreate(input) {
+    const { recordingId, startSeconds, endSeconds, accurate, name } = input || {};
+    if (!isRecordingId(recordingId)) {
+      throw clipError('recordingId must be a recording id', 'INVALID_INPUT', 400);
+    }
+    if (typeof startSeconds !== 'number' || typeof endSeconds !== 'number'
+      || !Number.isFinite(startSeconds) || !Number.isFinite(endSeconds)) {
+      throw clipError('startSeconds and endSeconds must be numbers', 'INVALID_INPUT', 400);
+    }
+    if (startSeconds < 0) throw clipError('startSeconds must be >= 0', 'INVALID_RANGE', 400);
+    if (endSeconds <= startSeconds) throw clipError('endSeconds must be after startSeconds', 'INVALID_RANGE', 400);
+    if (endSeconds - startSeconds > this.maxDurationSeconds) {
+      throw clipError(`a clip can be at most ${this.maxDurationSeconds} seconds long`, 'DURATION_TOO_LONG', 400);
+    }
+    if (accurate !== undefined && typeof accurate !== 'boolean') {
+      throw clipError('accurate must be a boolean', 'INVALID_INPUT', 400);
+    }
+    if (name !== undefined && (typeof name !== 'string' || name.length > MAX_NAME_LENGTH)) {
+      throw clipError(`name must be a string of at most ${MAX_NAME_LENGTH} characters`, 'INVALID_INPUT', 400);
+    }
+    return { recordingId, startSeconds, endSeconds, accurate: accurate === true, name };
   }
 
   /**
-   * Create a clip from a time range
-   * @param {object} options
-   * @param {string} options.arn - Channel ARN
-   * @param {string} options.startTime - ISO 8601 start time
-   * @param {string} options.endTime - ISO 8601 end time
-   * @param {string} [options.name] - Clip name
-   * @returns {Promise<object>} Clip metadata
+   * The file a clip is cut from: { key, localPath, kind }. Throws
+   * NOT_CLIPPABLE (409) for a recording that has no single playable file.
    */
-  async createClip(options) {
-    const { arn, startTime, endTime, name } = options;
-
-    // Validate time range
-    const start = new Date(startTime);
-    const end = new Date(endTime);
-    if (isNaN(start.getTime()) || isNaN(end.getTime())) {
-      const err = new Error('Invalid startTime or endTime');
-      err.code = 'INVALID_TIME';
-      throw err;
+  _sourceFor(rec) {
+    const recDir = typeof rec.path === 'string' && rec.path ? path.resolve(rec.path) : null;
+    const root = this.recordingManager && this.recordingManager.outputDir
+      ? path.resolve(this.recordingManager.outputDir) : null;
+    // Only read local files from inside the recordings root.
+    const localDir = recDir && (!root || recDir.startsWith(root + path.sep)) ? recDir : null;
+    const composed = rec.composedSegment;
+    if (composed && typeof composed.key === 'string' && composed.key) {
+      return { kind: 'composed', key: composed.key, localPath: localDir && path.join(localDir, 'composed.mp4') };
     }
-
-    const durationMs = end - start;
-    if (durationMs <= 0) {
-      const err = new Error('endTime must be after startTime');
-      err.code = 'INVALID_RANGE';
-      throw err;
+    if (Array.isArray(rec.tracks) && rec.tracks.length > 0) {
+      throw clipError(
+        `recording is per-participant and has no composed output (composeStatus: ${rec.composeStatus || 'none'}); compose it first`,
+        'NOT_CLIPPABLE', 409);
     }
-    if (durationMs > 60000) {
-      const err = new Error('Clip duration cannot exceed 60 seconds');
-      err.code = 'DURATION_TOO_LONG';
-      throw err;
+    const segs = Array.isArray(rec.segments) ? rec.segments.filter((s) => s && typeof s.key === 'string' && s.key) : [];
+    if (segs.length === 1) {
+      return { kind: 'recording', key: segs[0].key, localPath: localDir && path.join(localDir, path.basename(segs[0].key)) };
     }
+    if (segs.length === 0) throw clipError('recording has no stored media', 'NOT_CLIPPABLE', 409);
+    throw clipError('recording is split into several files; clips need a single-file recording', 'NOT_CLIPPABLE', 409);
+  }
 
-    // Check if channel exists
-    const channel = await this.channelStore.get(arn);
-    if (!channel) {
-      const err = new Error('Channel not found');
-      err.code = 'CHANNEL_NOT_FOUND';
-      throw err;
+  async _backend(arn, rec) {
+    const rm = this.recordingManager;
+    if (!rm || typeof rm._backendForRecord !== 'function') return null;
+    try { return await rm._backendForRecord(arn, rec); } catch (err) {
+      log.warn({ arn, recordingId: rec && rec.recordingId, err: err.message }, 'clip: storage backend unavailable');
+      return null;
     }
+  }
 
-    // DC Phase 5: distributed lock to prevent concurrent clip creation for the
-    // same channel+time range across pods. Use tryAcquire (non-blocking) so
-    // concurrent requests fail fast with 409 instead of queuing.
-    // Lock ID scoped to channel+startTime to allow parallel clips with different
-    // time ranges on the same channel.
-    let lockHandle = null;
-    const useLock = this.coordination && this.coordination.lock && this.coordination.lock.isAvailable();
-
-    if (useLock) {
+  async _acquire(arn) {
+    if (this._activeChannels.has(arn)) {
+      throw clipError('a clip is already being cut for this channel', 'CLIP_IN_PROGRESS', 409);
+    }
+    if (this._active >= this.maxConcurrency) {
+      throw clipError('too many clips are being cut on this node; retry shortly', 'BUSY', 429);
+    }
+    // Reserve the local slot before awaiting the cluster lock, so two calls
+    // on this pod cannot both pass the check above.
+    this._activeChannels.add(arn);
+    this._active += 1;
+    const releaseLocal = () => {
+      this._activeChannels.delete(arn);
+      this._active -= 1;
+    };
+    let handle = null;
+    const coord = this.coordination;
+    const lock = coord && coord.lock;
+    if (lock && typeof lock.isAvailable === 'function' && lock.isAvailable()) {
       try {
-        lockHandle = await this.coordination.lock.tryAcquire(`clip:${arn}:${startTime}`, { ttlMs: 30000 });
-        if (!lockHandle) {
-          const err = new Error('clip creation already in progress for this time range');
-          err.code = 'CONFLICT';
-          throw err;
-        }
+        handle = await lock.tryAcquire(`clip:${arn}`, { ttlMs: 30000 });
       } catch (err) {
-        if (err.code === 'CONFLICT') throw err;
-        // Lock unavailable (coordination not wired, cluster down) — log and proceed without lock
-        log.warn({ arn, startTime, err: err.message }, 'lock unavailable, proceeding without fence');
+        releaseLocal();
+        // LOCK_UNAVAILABLE (Redis down) or any other lock failure: without
+        // the lock another pod may be cutting the same channel, so refuse.
+        throw clipError(`clip lock unavailable: ${err.message}`, 'LOCK_UNAVAILABLE', 503);
+      }
+      if (!handle) {
+        releaseLocal();
+        throw clipError('a clip is already being cut for this channel', 'CLIP_IN_PROGRESS', 409);
       }
     }
-
-    try {
-      // Generate clip ID
-      const clipId = `clip_${crypto.randomUUID()}`;
-
-      // Find source segments (try live first, then recordings)
-      let segments = await this._findLiveSegments(arn, start, end);
-      let source = 'live';
-
-      if (segments.length === 0) {
-        segments = await this._findRecordedSegments(arn, start, end);
-        source = 'recording';
+    return async () => {
+      releaseLocal();
+      if (handle) {
+        try { await lock.release(handle); } catch (err) {
+          log.warn({ arn, err: err.message }, 'clip lock release failed');
+        }
       }
+    };
+  }
 
-      if (segments.length === 0) {
-        const err = new Error('No segments found for the specified time range');
-        err.code = 'NO_SEGMENTS';
-        throw err;
-      }
+  async _probeDurationSeconds(file) {
+    const { stdout } = await runProcess(this.spawnImpl, 'ffprobe',
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', file],
+      this.timeoutMs);
+    const d = parseFloat(stdout.trim());
+    if (!Number.isFinite(d) || d <= 0) {
+      throw clipError('source media has no readable duration', 'SOURCE_UNREADABLE', 422);
+    }
+    return d;
+  }
 
-      // Create clip via FFmpeg
-      const tempClipPath = path.join(this.tempDir, `${clipId}.mp4`);
-      await this._trimSegments(segments, start, end, tempClipPath);
-
-      // Upload to storage
-      const storageKey = `clips/${arn}/${clipId}.mp4`;
-      await this.storage.upload(storageKey, tempClipPath);
-
-      // Clean up temp file
+  async _fetchSource(arn, rec, source, workDir) {
+    if (source.localPath) {
       try {
-        fs.unlinkSync(tempClipPath);
-      } catch (_) {}
+        const st = await fsp.stat(source.localPath);
+        if (st.isFile() && st.size > 0) return source.localPath;
+      } catch (_) { /* not on this pod: fetch from storage */ }
+    }
+    const backend = await this._backend(arn, rec);
+    if (!backend || typeof backend.getReadStream !== 'function') {
+      throw clipError('recording media is not on this node and its storage cannot be read', 'SOURCE_UNAVAILABLE', 409);
+    }
+    const dst = path.join(workDir, `source${path.extname(source.key) || '.mp4'}`);
+    try {
+      const rs = await backend.getReadStream(source.key);
+      await pipeline(rs, fs.createWriteStream(dst), { signal: AbortSignal.timeout(this.timeoutMs) });
+    } catch (err) {
+      const where = rec.nodeId && rec.nodeId !== this.nodeId ? ` (recorded on node ${rec.nodeId})` : '';
+      const e = clipError(`recording media could not be read from storage${where}: ${err.message}`, 'SOURCE_UNAVAILABLE', 409);
+      if (rec.nodeId) e.nodeId = rec.nodeId;
+      throw e;
+    }
+    return dst;
+  }
 
-      // Store metadata in Redis
+  _trimArgs(src, out, { startSeconds, endSeconds, accurate }) {
+    const ss = startSeconds.toFixed(3);
+    const t = (endSeconds - startSeconds).toFixed(3);
+    const common = ['-hide_banner', '-nostdin', '-loglevel', 'error', '-ss', ss, '-i', src, '-t', t,
+      '-map', '0:v?', '-map', '0:a?'];
+    const codec = accurate
+      // Input seeking while transcoding is frame-accurate.
+      ? ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k']
+      // Stream copy starts at the keyframe at or before -ss.
+      : ['-c', 'copy', '-avoid_negative_ts', 'make_zero'];
+    return [...common, ...codec, '-movflags', '+faststart', '-f', 'mp4', '-y', out];
+  }
+
+  /**
+   * Cut a clip from a recording. See the class comment.
+   * @returns {Promise<object>} the stored clip record
+   */
+  async createClip(arn, input) {
+    const req = this._validateCreate(input);
+    const client = this._redisClient();
+    const channel = await this.channelStore.get(arn);
+    if (!channel) throw clipError('channel not found', 'CHANNEL_NOT_FOUND', 404);
+    if (!this.recordingManager || typeof this.recordingManager.listRecordings !== 'function') {
+      throw clipError('recordings are not available on this node', 'RECORDINGS_UNAVAILABLE', 503);
+    }
+    const rec = (await this.recordingManager.listRecordings(arn)).find((r) => r && r.recordingId === req.recordingId);
+    if (!rec) throw clipError('recording not found', 'RECORDING_NOT_FOUND', 404);
+    const source = this._sourceFor(rec);
+    // Cheap check before any media is read: the recorded duration is
+    // wall-clock, so allow a little slack; the probe below is exact.
+    if (Number.isFinite(rec.durationMs) && rec.durationMs > 0 && req.startSeconds >= rec.durationMs / 1000) {
+      throw clipError(`startSeconds is past the end of the recording (${(rec.durationMs / 1000).toFixed(1)} s)`, 'OUT_OF_RANGE', 400);
+    }
+
+    const release = await this._acquire(arn);
+    let workDir = null;
+    try {
+      workDir = await fsp.mkdtemp(path.join(this.tempDir, 'lvs-clip-'));
+      const src = await this._fetchSource(arn, rec, source, workDir);
+      const sourceSeconds = await this._probeDurationSeconds(src);
+      if (req.endSeconds > sourceSeconds + DURATION_TOLERANCE_SECONDS) {
+        throw clipError(`endSeconds is past the end of the recording (${sourceSeconds.toFixed(3)} s)`, 'OUT_OF_RANGE', 400);
+      }
+      const out = path.join(workDir, 'clip.mp4');
+      await runProcess(this.spawnImpl, 'ffmpeg', this._trimArgs(src, out, req), this.timeoutMs);
+      const st = await fsp.stat(out).catch(() => null);
+      if (!st || st.size === 0) throw clipError('ffmpeg produced no output', 'FFMPEG_FAILED', 500);
+      const durationSeconds = await this._probeDurationSeconds(out);
+
+      const backend = await this._backend(arn, rec);
+      if (!backend || typeof backend.putFile !== 'function') {
+        throw clipError('the recording\'s storage backend is not available', 'STORAGE_UNAVAILABLE', 503);
+      }
+      const clipId = `clip_${crypto.randomUUID()}`;
+      const storageKey = `clips/${arnSafe(arn)}/${clipId}.mp4`;
+      const put = await backend.putFile(storageKey, out, 'video/mp4');
+      const now = new Date();
       const clip = {
-        id: clipId,
+        clipId,
         arn,
-        name: name || `Clip ${new Date().toISOString()}`,
-        startTime: start.toISOString(),
-        endTime: end.toISOString(),
-        durationMs,
-        source,
+        recordingId: rec.recordingId,
+        name: req.name || null,
+        source: source.kind,
+        startSeconds: req.startSeconds,
+        endSeconds: req.endSeconds,
+        durationSeconds: Math.round(durationSeconds * 1000) / 1000,
+        mode: req.accurate ? 'accurate' : 'copy',
+        sizeBytes: (put && put.size) || st.size,
         storageKey,
-        createdAt: new Date().toISOString(),
+        destination: (rec._storage && rec._storage.destination) || rec.destination || 'local',
+        storage: rec._storage || null,
+        nodeId: this.nodeId,
+        createdAt: now.toISOString(),
       };
-
-      await this.redis.hSet(`clips:${arn}:${clipId}`, clip);
-      await this.redis.sAdd(`clips-index:${arn}`, clipId);
-
-      log.info({ clipId, arn, source, durationMs }, 'clip created');
-
+      try {
+        await client.set(`clip:${arn}:${clipId}`, JSON.stringify(clip));
+        await client.zAdd(`clips:${arn}`, { score: now.getTime(), value: clipId });
+      } catch (err) {
+        try { await backend.delete(storageKey); } catch (_) { /* best effort */ }
+        try { await client.del(`clip:${arn}:${clipId}`); } catch (_) { /* best effort */ }
+        throw clipError(`clip could not be saved: ${err.message}`, 'STORE_UNAVAILABLE', 503);
+      }
+      log.info({ arn, clipId, recordingId: rec.recordingId, mode: clip.mode, durationSeconds: clip.durationSeconds }, 'clip created');
       return clip;
     } finally {
-      if (lockHandle && useLock) {
-        try {
-          await this.coordination.lock.release(lockHandle);
-        } catch (err) {
-          log.warn({ arn, startTime, err: err.message }, 'lock release failed');
-        }
-      }
+      if (workDir) await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+      await release();
     }
   }
 
-  /**
-   * List clips for a channel
-   * @param {string} arn - Channel ARN
-   * @returns {Promise<Array>} List of clip metadata
-   */
+  /** Clips of a channel, newest first. */
   async listClips(arn) {
-    const clipIds = await this.redis.sMembers(`clips-index:${arn}`);
+    const client = this._redisClient();
+    const ids = await client.zRange(`clips:${arn}`, 0, -1);
+    if (!ids || ids.length === 0) return [];
+    const raws = await client.mGet(ids.map((id) => `clip:${arn}:${id}`));
     const clips = [];
-
-    for (const clipId of clipIds) {
-      const data = await this.redis.hGetAll(`clips:${arn}:${clipId}`);
-      if (data && data.id) {
-        clips.push(data);
-      }
-    }
-
-    return clips.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-  }
-
-  /**
-   * Get clip metadata
-   * @param {string} arn - Channel ARN
-   * @param {string} clipId - Clip ID
-   * @returns {Promise<object|null>} Clip metadata with download URL
-   */
-  async getClip(arn, clipId) {
-    const data = await this.redis.hGetAll(`clips:${arn}:${clipId}`);
-    if (!data || !data.id) return null;
-
-    // Generate presigned download URL if using cloud storage
-    if (this.storage.getDownloadUrl) {
-      data.downloadUrl = await this.storage.getDownloadUrl(data.storageKey);
-    } else {
-      // For local storage, use direct path
-      data.downloadUrl = `/api/channels/${encodeURIComponent(arn)}/clips/${clipId}/download`;
-    }
-
-    return data;
-  }
-
-  /**
-   * Delete a clip
-   * @param {string} arn - Channel ARN
-   * @param {string} clipId - Clip ID
-   * @returns {Promise<boolean>} True if deleted
-   */
-  async deleteClip(arn, clipId) {
-    const clip = await this.redis.hGetAll(`clips:${arn}:${clipId}`);
-    if (!clip || !clip.id) return false;
-
-    // Delete from storage
-    try {
-      await this.storage.delete(clip.storageKey);
-    } catch (err) {
-      log.warn({ err: err.message, storageKey: clip.storageKey }, 'clip storage delete failed');
-    }
-
-    // Delete from Redis
-    await this.redis.del(`clips:${arn}:${clipId}`);
-    await this.redis.sRem(`clips-index:${arn}`, clipId);
-
-    log.info({ clipId, arn }, 'clip deleted');
-
-    return true;
-  }
-
-  /**
-   * Find live HLS segments in time range
-   * @private
-   */
-  async _findLiveSegments(arn, start, end) {
-    if (!this.hlsMuxer) return [];
-
-    const channelDir = this.hlsMuxer.channelDir(arn);
-    if (!fs.existsSync(channelDir)) return [];
-
-    const files = fs.readdirSync(channelDir).filter(f => f.endsWith('.ts'));
-    const segments = [];
-
-    for (const file of files) {
-      const filePath = path.join(channelDir, file);
-      const stat = fs.statSync(filePath);
-      const fileTime = new Date(stat.mtime);
-
-      // Check if segment overlaps with requested range
-      // Assuming each segment is ~2s (this is approximate)
-      const segmentDuration = 2000;
-      const segmentStart = new Date(fileTime.getTime() - segmentDuration);
-      const segmentEnd = fileTime;
-
-      if (segmentEnd >= start && segmentStart <= end) {
-        segments.push({
-          path: filePath,
-          startTime: segmentStart,
-          endTime: segmentEnd,
-        });
-      }
-    }
-
-    return segments.sort((a, b) => a.startTime - b.startTime);
-  }
-
-  /**
-   * Find recorded segments in time range
-   * @private
-   */
-  async _findRecordedSegments(arn, start, end) {
-    if (!this.recordingManager) return [];
-
-    try {
-      const recordings = await this.recordingManager.listRecordings(arn);
-      const segments = [];
-
-      for (const rec of recordings) {
-        const recStart = new Date(rec.startedAt);
-        const recEnd = new Date(rec.endedAt || Date.now());
-
-        // Check if recording overlaps with requested range
-        if (recEnd >= start && recStart <= end) {
-          // Get recording segments
-          const recPath = rec.path || rec.outputPath;
-          if (fs.existsSync(recPath)) {
-            segments.push({
-              path: recPath,
-              startTime: recStart,
-              endTime: recEnd,
-            });
-          }
-        }
-      }
-
-      return segments;
-    } catch (err) {
-      log.warn({ err: err.message }, 'failed to find recorded segments');
-      return [];
-    }
-  }
-
-  /**
-   * Trim segments using FFmpeg
-   * @private
-   */
-  async _trimSegments(segments, start, end, outputPath) {
-    return new Promise((resolve, reject) => {
-      // Build FFmpeg command
-      // If multiple segments, concat them first, then trim
-      const inputFiles = segments.map(s => s.path);
-
-      let ffmpegArgs;
-      if (inputFiles.length === 1) {
-        // Single input - simple trim
-        const segmentStart = segments[0].startTime;
-        const seekOffset = Math.max(0, (start - segmentStart) / 1000);
-        const duration = (end - start) / 1000;
-
-        ffmpegArgs = [
-          '-ss', seekOffset.toFixed(3),
-          '-i', inputFiles[0],
-          '-t', duration.toFixed(3),
-          '-c', 'copy',
-          '-movflags', '+faststart',
-          '-y',
-          outputPath
-        ];
-      } else {
-        // Multiple inputs - concat then trim
-        const concatList = path.join(this.tempDir, `concat_${Date.now()}.txt`);
-        fs.writeFileSync(concatList, inputFiles.map(f => `file '${f}'`).join('\n'));
-
-        const firstSegmentStart = segments[0].startTime;
-        const seekOffset = Math.max(0, (start - firstSegmentStart) / 1000);
-        const duration = (end - start) / 1000;
-
-        ffmpegArgs = [
-          '-f', 'concat',
-          '-safe', '0',
-          '-i', concatList,
-          '-ss', seekOffset.toFixed(3),
-          '-t', duration.toFixed(3),
-          '-c', 'copy',
-          '-movflags', '+faststart',
-          '-y',
-          outputPath
-        ];
-      }
-
-      log.debug({ ffmpegArgs }, 'running FFmpeg for clip trim');
-
-      const ffmpeg = spawn('ffmpeg', ffmpegArgs);
-      let stderr = '';
-
-      ffmpeg.stderr.on('data', (data) => {
-        stderr += data.toString();
-      });
-
-      ffmpeg.on('close', (code) => {
-        if (code !== 0) {
-          log.error({ code, stderr }, 'FFmpeg clip trim failed');
-          return reject(new Error(`FFmpeg failed with code ${code}`));
-        }
-
-        if (!fs.existsSync(outputPath) || fs.statSync(outputPath).size === 0) {
-          return reject(new Error('FFmpeg produced empty output'));
-        }
-
-        resolve();
-      });
-
-      ffmpeg.on('error', (err) => {
-        reject(new Error(`FFmpeg spawn failed: ${err.message}`));
-      });
+    const missing = [];
+    ids.forEach((id, i) => {
+      try {
+        const c = raws[i] ? JSON.parse(raws[i]) : null;
+        if (c && c.clipId) clips.push(c); else missing.push(id);
+      } catch (_) { missing.push(id); }
     });
+    if (missing.length) await client.zRem(`clips:${arn}`, missing).catch(() => {});
+    return clips.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  }
+
+  /** One clip record, or null (also for an id that is not a clip id). */
+  async getClip(arn, clipId) {
+    if (!isClipId(clipId)) return null;
+    const raw = await this._redisClient().get(`clip:${arn}:${clipId}`);
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch (_) { return null; }
+  }
+
+  async _clipBackend(arn, clip) {
+    return this._backend(arn, { recordingId: clip.recordingId, destination: clip.destination, _storage: clip.storage });
+  }
+
+  // A clip on local storage lives on the disk of the pod that cut it.
+  _assertReachable(clip) {
+    if (clip.destination === 'local' && clip.nodeId && this.nodeId && clip.nodeId !== this.nodeId) {
+      const err = clipError(`clip is stored on node ${clip.nodeId}`, 'CLIP_ON_OTHER_NODE', 409);
+      err.nodeId = clip.nodeId;
+      throw err;
+    }
+  }
+
+  /**
+   * Readable stream of the clip's media: { clip, stream } or null when the
+   * clip does not exist.
+   */
+  async openClipStream(arn, clipId) {
+    const clip = await this.getClip(arn, clipId);
+    if (!clip) return null;
+    this._assertReachable(clip);
+    const backend = await this._clipBackend(arn, clip);
+    if (!backend || typeof backend.getReadStream !== 'function') {
+      throw clipError('the clip\'s storage backend is not available', 'STORAGE_UNAVAILABLE', 503);
+    }
+    const stream = await backend.getReadStream(clip.storageKey);
+    return { clip, stream };
+  }
+
+  /** Delete the clip's media and record. False when there is no such clip. */
+  async deleteClip(arn, clipId) {
+    const clip = await this.getClip(arn, clipId);
+    if (!clip) return false;
+    this._assertReachable(clip);
+    const backend = await this._clipBackend(arn, clip);
+    if (!backend || typeof backend.delete !== 'function') {
+      throw clipError('the clip\'s storage backend is not available', 'STORAGE_UNAVAILABLE', 503);
+    }
+    await backend.delete(clip.storageKey);
+    const client = this._redisClient();
+    await client.del(`clip:${arn}:${clipId}`);
+    await client.zRem(`clips:${arn}`, clipId);
+    log.info({ arn, clipId }, 'clip deleted');
+    return true;
   }
 }
 
 module.exports = ClipManager;
+module.exports.isClipId = isClipId;
+module.exports._internal = { runProcess, RECORDING_ID_RE, CLIP_ID_RE };

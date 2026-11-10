@@ -60,7 +60,7 @@ describe('hls/TimedMetadata', () => {
         assert.ok(entry1.id);
         assert.ok(entry2.id);
         assert.notStrictEqual(entry1.id, entry2.id);
-        assert.strictEqual(entry1.id.length, 12); // 6 bytes hex = 12 chars
+        assert.match(entry1.id, /^[0-9a-f]{16}$/); // 8 random bytes, hex
       });
 
       it('should use explicit ID when provided', () => {
@@ -264,25 +264,23 @@ describe('hls/TimedMetadata', () => {
       assert.ok(result.includes('marker-2'));
     });
 
-    it('should escape quotes in payload', () => {
+    it('should percent-encode the payload (HLS quoted-strings cannot hold quotes, CR or LF)', () => {
       const entries = [
-        { id: 'ad-1', payload: 'message with "quotes"', startMs: Date.now() },
+        { id: 'ad-1', payload: 'message with "quotes"\nand a newline', startMs: Date.now() },
       ];
 
       const result = renderDaterange(entries);
 
-      assert.ok(result.includes('message with \\"quotes\\"'));
-      assert.ok(!result.includes('message with "quotes"')); // unescaped quotes should not appear
+      assert.ok(result.includes('X-COM-LIVE-VIDEO-PAYLOAD="message%20with%20%22quotes%22%0Aand%20a%20newline"'));
+      assert.strictEqual(result.split('\n').filter(Boolean).length, 1, 'one tag line, no injected lines');
     });
 
-    it('should escape backslashes in payload', () => {
-      const entries = [
-        { id: 'ad-1', payload: 'path\\to\\file', startMs: Date.now() },
-      ];
-
-      const result = renderDaterange(entries);
-
-      assert.ok(result.includes('path\\\\to\\\\file'));
+    it('should round-trip a JSON payload through decodeURIComponent', () => {
+      const payload = JSON.stringify({ poll: 'Who wins?', options: ['A', 'B'], note: 'back\\slash' });
+      const result = renderDaterange([{ id: 'p-1', payload, startMs: Date.now() }]);
+      const m = result.match(/X-COM-LIVE-VIDEO-PAYLOAD="([^"]*)"/);
+      assert.ok(m);
+      assert.strictEqual(decodeURIComponent(m[1]), payload);
     });
 
     it('should return empty string for empty array', () => {
@@ -297,40 +295,40 @@ describe('hls/TimedMetadata', () => {
   });
 
   describe('injectDateranges()', () => {
-    it('should inject DATERANGE before first EXTINF', () => {
+    it('should inject DATERANGE before the first segment', () => {
       const playlist = `#EXTM3U
 #EXT-X-VERSION:3
+#EXT-X-PROGRAM-DATE-TIME:2021-01-01T00:00:00.000Z
 #EXTINF:2.000,
 segment-0.ts
 #EXTINF:2.000,
 segment-1.ts`;
 
       const entries = [
-        { id: 'ad-1', payload: 'marker', startMs: Date.now() },
+        { id: 'ad-1', payload: 'marker', startMs: Date.parse('2021-01-01T00:00:01.000Z') },
       ];
 
       const result = injectDateranges(playlist, entries);
 
-      const extinfIdx = result.indexOf('\n#EXTINF');
+      const pdtIdx = result.indexOf('#EXT-X-PROGRAM-DATE-TIME');
       const daterangeIdx = result.indexOf('#EXT-X-DATERANGE');
 
       assert.ok(daterangeIdx > 0);
-      assert.ok(daterangeIdx < extinfIdx);
+      assert.ok(daterangeIdx < pdtIdx);
       assert.ok(result.includes('ID="ad-1"'));
     });
 
-    it('should append DATERANGE if no EXTINF found', () => {
+    it('should leave a playlist without PROGRAM-DATE-TIME unchanged (RFC 8216 §4.4.5.1)', () => {
       const playlist = `#EXTM3U
-#EXT-X-VERSION:3`;
+#EXT-X-VERSION:3
+#EXTINF:2.000,
+segment-0.ts`;
 
       const entries = [
         { id: 'ad-1', payload: 'marker', startMs: Date.now() },
       ];
 
-      const result = injectDateranges(playlist, entries);
-
-      assert.ok(result.includes('#EXT-X-DATERANGE:ID="ad-1"'));
-      assert.ok(result.includes('X-COM-LIVE-VIDEO-PAYLOAD="marker"'));
+      assert.strictEqual(injectDateranges(playlist, entries), playlist);
     });
 
     it('should return unchanged playlist for empty entries', () => {

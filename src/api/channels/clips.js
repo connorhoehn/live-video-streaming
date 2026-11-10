@@ -1,156 +1,115 @@
 const log = require('../../log').child({ subsystem: 'api-clips' });
-const fs = require('fs');
 
-/**
- * POST /api/channels/:arn/clips
- * Create a clip from a time range
- */
+// Clips: VOD cuts of a finished recording (src/clips/ClipManager.js).
+//
+//   POST   /:arn/clips                       { recordingId, startSeconds, endSeconds,
+//                                              accurate?: boolean, name?: string }
+//                                             → 201 clip
+//   GET    /:arn/clips                       → clips, newest first
+//   GET    /:arn/clips/:clipId               → clip
+//   GET    /:arn/clips/:clipId/download      → video/mp4
+//   DELETE /:arn/clips/:clipId               → 204
+//
+// Auth is applied where the routes are mounted (./index.js): create and
+// delete take a publisher credential, list/get any channel credential, and
+// download any channel credential including ?token= playback tokens.
+// Errors are JSON { error, code }; the status comes from the ClipManager
+// error (`err.status`), 500 otherwise.
+
+// What a caller sees of a clip record (the storage snapshot stays inside).
+function publicClip(arn, clip) {
+  const { storage, ...rest } = clip; // eslint-disable-line no-unused-vars
+  return {
+    ...rest,
+    downloadUrl: `/api/channels/${encodeURIComponent(arn)}/clips/${encodeURIComponent(clip.clipId)}/download`,
+  };
+}
+
+function sendError(req, res, err, what) {
+  if (err && err.status) {
+    if (err.nodeId) res.setHeader('X-SFU-Owner-Node', err.nodeId);
+    return res.status(err.status).json({ error: err.message, code: err.code });
+  }
+  (req.log || log).error({ err: err && err.message }, `${what} failed`);
+  return res.status(500).json({ error: 'internal error', code: 'INTERNAL' });
+}
+
+function unavailable(res) {
+  return res.status(503).json({ error: 'clips are not available on this node', code: 'CLIPS_UNAVAILABLE' });
+}
+
 const createClip = (deps) => async (req, res) => {
   const arn = decodeURIComponent(req.params.arn);
+  if (!deps.clipManager) return unavailable(res);
   try {
-    const { startTime, endTime, name } = req.body || {};
-
-    if (!startTime || !endTime) {
-      return res.status(400).json({ error: 'startTime and endTime required' });
-    }
-
-    if (!deps.clipManager) {
-      return res.status(503).json({ error: 'Clip manager not available' });
-    }
-
-    const clip = await deps.clipManager.createClip({
-      arn,
-      startTime,
-      endTime,
-      name,
-    });
-
-    res.status(201).json(clip);
+    const clip = await deps.clipManager.createClip(arn, req.body || {});
+    res.status(201).json(publicClip(arn, clip));
   } catch (err) {
-    if (err.code === 'CHANNEL_NOT_FOUND') {
-      return res.status(404).json({ error: 'Channel not found' });
-    }
-    if (err.code === 'NO_SEGMENTS') {
-      return res.status(404).json({ error: 'No segments found for time range' });
-    }
-    if (err.code === 'INVALID_TIME' || err.code === 'INVALID_RANGE') {
-      return res.status(400).json({ error: err.message });
-    }
-    if (err.code === 'DURATION_TOO_LONG') {
-      return res.status(400).json({ error: err.message });
-    }
-
-    log.error({ err: err.message, arn }, 'clip creation failed');
-    res.status(500).json({ error: err.message });
+    sendError(req, res, err, 'clip creation');
   }
 };
 
-/**
- * GET /api/channels/:arn/clips
- * List clips for a channel
- */
 const listClips = (deps) => async (req, res) => {
+  const arn = decodeURIComponent(req.params.arn);
+  if (!deps.clipManager) return unavailable(res);
   try {
-    const arn = decodeURIComponent(req.params.arn);
-
-    if (!deps.clipManager) {
-      return res.json([]);
-    }
-
     const clips = await deps.clipManager.listClips(arn);
-    res.json(clips);
+    res.json(clips.map((c) => publicClip(arn, c)));
   } catch (err) {
-    log.error({ err: err.message }, 'list clips failed');
-    res.status(500).json({ error: err.message });
+    sendError(req, res, err, 'list clips');
   }
 };
 
-/**
- * GET /api/channels/:arn/clips/:clipId
- * Get clip metadata and download URL
- */
 const getClip = (deps) => async (req, res) => {
+  const arn = decodeURIComponent(req.params.arn);
+  if (!deps.clipManager) return unavailable(res);
   try {
-    const arn = decodeURIComponent(req.params.arn);
-    const { clipId } = req.params;
-
-    if (!deps.clipManager) {
-      return res.status(503).json({ error: 'Clip manager not available' });
-    }
-
-    const clip = await deps.clipManager.getClip(arn, clipId);
-    if (!clip) {
-      return res.status(404).json({ error: 'Clip not found' });
-    }
-
-    res.json(clip);
+    const clip = await deps.clipManager.getClip(arn, req.params.clipId);
+    if (!clip) return res.status(404).json({ error: 'clip not found', code: 'CLIP_NOT_FOUND' });
+    res.json(publicClip(arn, clip));
   } catch (err) {
-    log.error({ err: err.message }, 'get clip failed');
-    res.status(500).json({ error: err.message });
+    sendError(req, res, err, 'get clip');
   }
 };
 
-/**
- * GET /api/channels/:arn/clips/:clipId/download
- * Download clip file (for local storage only)
- */
 const downloadClip = (deps) => async (req, res) => {
+  const arn = decodeURIComponent(req.params.arn);
+  if (!deps.clipManager) return unavailable(res);
+  let opened;
   try {
-    const arn = decodeURIComponent(req.params.arn);
-    const { clipId } = req.params;
-
-    if (!deps.clipManager) {
-      return res.status(503).json({ error: 'Clip manager not available' });
-    }
-
-    const clip = await deps.clipManager.getClip(arn, clipId);
-    if (!clip) {
-      return res.status(404).json({ error: 'Clip not found' });
-    }
-
-    // Only works for local storage
-    if (!deps.clipManager.storage.localPath) {
-      return res.status(400).json({ error: 'Download not available for cloud storage' });
-    }
-
-    const filePath = deps.clipManager.storage.localPath(clip.storageKey);
-    if (!fs.existsSync(filePath)) {
-      return res.status(404).json({ error: 'Clip file not found' });
-    }
-
-    res.setHeader('Content-Type', 'video/mp4');
-    res.setHeader('Content-Disposition', `attachment; filename="${clipId}.mp4"`);
-    res.setHeader('Cache-Control', 'public, max-age=3600');
-
-    fs.createReadStream(filePath).pipe(res);
+    opened = await deps.clipManager.openClipStream(arn, req.params.clipId);
   } catch (err) {
-    log.error({ err: err.message }, 'download clip failed');
-    res.status(500).json({ error: err.message });
+    return sendError(req, res, err, 'download clip');
   }
+  if (!opened) return res.status(404).json({ error: 'clip not found', code: 'CLIP_NOT_FOUND' });
+  const { clip, stream } = opened;
+  stream.on('error', (err) => {
+    if (!res.headersSent) {
+      for (const h of ['Content-Type', 'Content-Length', 'Content-Disposition', 'Cache-Control']) res.removeHeader(h);
+      res.status(404).json({ error: 'clip media not found', code: 'CLIP_MEDIA_MISSING' });
+    } else {
+      (req.log || log).warn({ arn, clipId: clip.clipId, err: err.message }, 'clip download interrupted');
+      res.destroy(err);
+    }
+  });
+  res.setHeader('Content-Type', 'video/mp4');
+  if (Number.isFinite(clip.sizeBytes) && clip.sizeBytes > 0) res.setHeader('Content-Length', String(clip.sizeBytes));
+  res.setHeader('Content-Disposition', `attachment; filename="${clip.clipId}.mp4"`);
+  // Served only to an authenticated caller: never to shared caches.
+  res.setHeader('Cache-Control', 'private, max-age=3600');
+  res.on('close', () => { if (typeof stream.destroy === 'function') stream.destroy(); });
+  stream.pipe(res);
 };
 
-/**
- * DELETE /api/channels/:arn/clips/:clipId
- * Delete a clip
- */
 const deleteClip = (deps) => async (req, res) => {
+  const arn = decodeURIComponent(req.params.arn);
+  if (!deps.clipManager) return unavailable(res);
   try {
-    const arn = decodeURIComponent(req.params.arn);
-    const { clipId } = req.params;
-
-    if (!deps.clipManager) {
-      return res.status(503).json({ error: 'Clip manager not available' });
-    }
-
-    const ok = await deps.clipManager.deleteClip(arn, clipId);
-    if (!ok) {
-      return res.status(404).json({ error: 'Clip not found' });
-    }
-
+    const ok = await deps.clipManager.deleteClip(arn, req.params.clipId);
+    if (!ok) return res.status(404).json({ error: 'clip not found', code: 'CLIP_NOT_FOUND' });
     res.status(204).end();
   } catch (err) {
-    log.error({ err: err.message }, 'delete clip failed');
-    res.status(500).json({ error: err.message });
+    sendError(req, res, err, 'delete clip');
   }
 };
 

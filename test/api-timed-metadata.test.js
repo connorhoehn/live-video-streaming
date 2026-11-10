@@ -17,7 +17,12 @@ const assert = require('assert');
 // the route module so its env reads see a configured value during tests.
 process.env.ADMIN_TOKEN = 'admin';
 
-const { post } = require('../src/api/channels/timedMetadata');
+const { post: rawPost } = require('../src/api/channels/timedMetadata');
+
+// These tests exercise auth, validation and the response shape; the channel
+// is live on this pod (its HLS muxer runs here) unless a test says otherwise.
+const LIVE_MUXER = { isRunning: () => true };
+const post = (deps) => rawPost({ hlsMuxer: LIVE_MUXER, ...deps });
 
 // ── Test doubles ─────────────────────────────────────────────────────────────
 
@@ -299,8 +304,9 @@ async function testWhenParameterIso8601() {
 async function testWhenParameterEpochMs() {
   console.log('  when=epochMs parameter passed to queue');
 
+  const epochMs = Date.now() + 1000;
   const queue = mockTimedMetadataQueue({
-    returnEntry: { id: 'epoch-test', startMs: 1234567890, arn: 'arn' },
+    returnEntry: { id: 'epoch-test', startMs: epochMs, arn: 'arn' },
   });
 
   const deps = {
@@ -314,14 +320,14 @@ async function testWhenParameterEpochMs() {
   const req = makeReq({
     arn: 'arn',
     headers: { authorization: 'Bearer admin' },
-    body: { payload: 'ad', when: 1234567890 },
+    body: { payload: 'ad', when: epochMs },
   });
   const res = makeRes();
 
   await handler(req, res);
 
   assert.strictEqual(res.statusCode, 202);
-  assert.strictEqual(queue._enqueued[0].payload.when, 1234567890);
+  assert.strictEqual(queue._enqueued[0].payload.when, epochMs);
 }
 
 async function testUrlEncodedArnDecoded() {

@@ -9,7 +9,12 @@ const assert = require('assert');
 // the route module so its env reads see a configured value during tests.
 process.env.ADMIN_TOKEN = 'admin';
 
-const { post } = require('../../../src/api/channels/timedMetadata');
+const { post: rawPost } = require('../../../src/api/channels/timedMetadata');
+
+// These tests exercise auth, validation and the response shape; the channel
+// is live on this pod (its HLS muxer runs here) unless a test says otherwise.
+const LIVE_MUXER = { isRunning: () => true };
+const post = (deps) => rawPost({ hlsMuxer: LIVE_MUXER, ...deps });
 
 // ── Test doubles ──────────────────────────────────────────────────────────────
 

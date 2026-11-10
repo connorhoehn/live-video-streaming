@@ -52,6 +52,8 @@ const ViewerTracker = require('./services/ViewerTracker');
 const ThumbnailManager = require('./thumbnails/ThumbnailManager');
 const TapManager = require('./taps/TapManager');
 const HlsMuxer = require('./hls/HlsMuxer');
+const { TimedMetadataQueue } = require('./hls/TimedMetadata');
+const ClipManager = require('./clips/ClipManager');
 
 // Diagnostics
 const { startTransportHealthLog, stopTransportHealthLog } = require('./diagnostics/transportHealthLog');
@@ -1065,8 +1067,13 @@ class Application {
     });
     this.dependencies.thumbnailManager.startTickLoop(5000);
 
+    // Timed metadata (IVS PutMetadata): POST /:arn/timed-metadata queues,
+    // the HLS playlist route renders the queue as EXT-X-DATERANGE.
+    this.dependencies.timedMetadataQueue = new TimedMetadataQueue();
+
     // HlsMuxer — per-channel LL-HLS pipeline (PlainTransport → FFmpeg → .m3u8)
     this.dependencies.hlsMuxer = new HlsMuxer({
+      timedMetadataQueue: this.dependencies.timedMetadataQueue,
       router: this.dependencies.router,
       routerFor: (arn) => this.dependencies.transportManager.routerForRoom(arn),
       transportManager: this.dependencies.transportManager,
@@ -1081,6 +1088,18 @@ class Application {
     // first GET /hls/playlist.m3u8 created an empty session that never
     // recovered when DTLS finally connected.
     this.dependencies.hlsMuxer.startTickLoop(3000);
+
+    // Clips: VOD cuts of finished recordings. The coordination façade is
+    // built later (initializeCluster), so it is looked up per clip.
+    if (this.dependencies.recordingManager) {
+      this.dependencies.clipManager = new ClipManager({
+        channelStore: this.dependencies.channelStore,
+        recordingManager: this.dependencies.recordingManager,
+        redis: this.dependencies.channelRedis,
+        coordination: () => this.dependencies.coordination,
+        nodeId: this.config.nodeId,
+      });
+    }
 
     log.info('services initialized');
   }

@@ -94,8 +94,10 @@ async function testDrainForSegmentRemovesEntries() {
 async function testDrainForSegmentLeavesFutureEntries() {
   const q = new TimedMetadataQueue();
   const now = Date.parse('2024-06-01T00:00:00Z');
-  q.enqueue('arn:a', { payload: 'past', when: now - 1000 });
-  q.enqueue('arn:a', { payload: 'future', when: now + 5000 });
+  // Pass the synthetic clock to enqueue too: enqueue prunes entries past
+  // retention relative to `now`, and 2024 is long past the real clock.
+  q.enqueue('arn:a', { payload: 'past', when: now - 1000 }, now);
+  q.enqueue('arn:a', { payload: 'future', when: now + 5000 }, now);
   const out = q.drainForSegment('arn:a', now);
   assert.strictEqual(out.length, 1);
   assert.strictEqual(out[0].payload, 'past');
@@ -167,7 +169,7 @@ async function testInjectorRunsRemuxOnNewSegment() {
   assert.ok(!fsMock.files.has(id3Path), 'id3 sidecar should be cleaned up');
 
   // Queue is now empty (drained).
-  assert.strictEqual(q._byArn.get('arn:test').length, 0);
+  assert.strictEqual((q._byArn.get('arn:test') || []).length, 0);
 
   inj.stop();
 }
