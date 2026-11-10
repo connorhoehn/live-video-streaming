@@ -77,6 +77,9 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | OPS-13 | 9494141 | `coordination.lock` (recording start/stop, clips) is now a self-renewing fenced Redis lease. The previous default backend gave no exclusion at all with the CRDT registry. With Redis down, acquire fails with `LOCK_UNAVAILABLE`; `startRecording` and `createClip` currently treat that as "proceed without the lock" (follow-up queued). |
 | MED-7 | 9494141 | Taps re-attach after a publisher reconnect (`listTaps` now reports `state: active/waiting/failed`), run only on the channel's owner pod, and are adopted within about 30s when their owner goes away. Also fixed: drain was deleting every tap's stored record. Tap GET/DELETE on a non-owner pod still return empty/404. |
 | MED-11 | 9494141 | The reaper deletes only channels that have a session record (created via `POST /api/sessions`); channels from `POST /api/channels` are never reaped. Each pod now sweeps its own zombie leases. The admin prune endpoint still uses the old rule. |
+| API-1 (mounting) | ef9a07f | The new rate-limit profiles are mounted ahead of auth on 14 route families; server credentials (admin, ops, service token) are exempt. Metric `lvs_http_rate_limited_total`. |
+| INT-2 (part) | ef9a07f | Slow mode has an API: `PUT/DELETE/GET /api/channels/:arn/chat/slow-mode` (stream key or admin to change; guest publishers get 403). Metric `lvs_chat_limit_violations_total`. Pinned comments not done. |
+| (follow-ups) | ef9a07f | Channel DELETE purges chat history, slow-mode and ban keys; StopStream leaves the right room; the router proxy, pickoff and signaling proxy share one forwarded-header list and the signaling hop is signed; the cluster snapshot's WHIP success ratio matches the alert. |
 
 ## Skipped
 
