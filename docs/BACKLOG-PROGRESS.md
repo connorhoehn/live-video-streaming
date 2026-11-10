@@ -99,6 +99,8 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | IVS-3 | 80ff32e | `PATCH /api/channels/:arn` for `name`, `type`, `authorized`, `tags`, `webhookUrl`, `thumbnailConfig`; tags follow IVS limits and are owner-only. Latency mode, ingest bitrate caps and transcode presets are not implemented (they would be fields with no effect). |
 | IVS-10 | a249d71 | HTTP DeleteMessage/DisconnectUser, a per-channel message review webhook (allow, deny, rewrite; signed; fallback; breaker), a capped moderation log. Route mounting is in the final wiring pass. Logging configuration not done. |
 | INT-2 | a249d71 | One pinned message per channel, announced with an `EVENT` frame (`chat:pinned`/`chat:unpinned`) and replayed to late joiners. Slow mode was done earlier. |
+| IVS-4 | fb7f79b | Stream sessions: one per channel from first publisher track to last (publishers are sub-records), stored in Redis, capped by `LVS_STREAM_SESSIONS_MAX` (100). `GET /:arn/stream-sessions` and `/:streamId` (stream key or admin). GetStream is owner-routed and adds `streamId` plus `ingestHealth` (bitrate, loss, jitter, score, NACK/PLI/FIR, RTT) for owner credentials. No resolution, fps or keyframe interval: an SFU that does not decode cannot know them — which also means `StreamHealthMonitor`'s fps and keyframe checks can never fire. Health-change events are not in the session event list. |
+| IVS-10 (mount) | fb7f79b | Chat moderation, review-handler, moderation-log and pin routes are mounted and rate-limited; bans, slow-mode changes and admin disconnects are logged with their actor. `docs/chat-client-contract.md` is the spec a chat SDK should be built against. |
 
 ## Skipped
 
