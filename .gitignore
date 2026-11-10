@@ -231,7 +231,6 @@ coverage/
 
 # Deployment files
 docker-compose.override.yml
-.dockerignore
 
 # Local configuration overrides
 config.local.json

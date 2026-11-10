@@ -1,0 +1,44 @@
+# Applies to every build whose context is the repo root: Dockerfile (sfu),
+# Dockerfile.tester and Dockerfile.wcli (Tiltfile, docker-compose.test.yml).
+# Only exclude what none of them COPY. Kept OUT of this list on purpose:
+#   test/           Dockerfile.tester runs `COPY test ./test`
+#   .ui-components/ Dockerfile ui-build stage copies it (synced by the Tiltfile)
+#   ui/ public/ scripts/ src/ hack/ wcli/ config.json package*.json
+
+# VCS and dependencies (installed inside the image)
+.git
+**/node_modules
+ui/dist
+
+# Scratch, caches and test output
+.tmp
+tmp
+temp
+.cache
+coverage
+test-results
+test-output
+*.log
+
+# Docs and agent state
+docs
+.agent
+.agent-hub
+.claude
+
+# Local env files and secrets (proxy-ca.pem is passed as a BuildKit secret,
+# never through the context)
+.env
+.env.*
+*.pem
+*.key
+
+# Sibling-repo snapshot the Tiltfile may leave behind (not copied by any build)
+distributed-core
+
+# Editor / OS junk
+.vscode
+.idea
+*.swp
+*.swo
+.DS_Store

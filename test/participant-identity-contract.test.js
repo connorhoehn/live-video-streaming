@@ -1,5 +1,5 @@
 /**
- * Wave 5 contract test — JWT shape + dual-emission identifier reform.
+ * Participant identity contract — JWT shape + dual-emission identifier reform.
  *
  * Proves the end-to-end story (see `.agent/WAVE-PLAN-LVS-REACT-2026-06-01.md`):
  *
@@ -10,7 +10,7 @@
  *   4. SessionStore owner-claim is server-arbitrated (first tab wins; sibling
  *      tab of same userId sees isOwner=false).
  *
- * Run: node test/wave5-contract.test.js
+ * Run: node test/participant-identity-contract.test.js
  */
 
 'use strict';

@@ -5,7 +5,7 @@
     "node": ">=20"
   },
   "description": "Multi-node MediaSoup SFU cluster with signaling, monitoring, and streaming",
-  "main": "src/cluster-coordinator.js",
+  "main": "src/server.js",
   "scripts": {
     "start": "node scripts/start-all.js",
     "dev:single": "NODE_ID=sfu1 PORT=3010 SEED_NODES= IS_DASHBOARD=true ADMIN_TOKEN=${ADMIN_TOKEN:?export ADMIN_TOKEN first} node src/server.js",
@@ -29,10 +29,8 @@
     "@opentelemetry/sdk-node": "^0.219.0",
     "cors": "^2.8.5",
     "distributed-core": "github:connorhoehn/distributed-core#5ff83f5c77a9dd4da0d55437b128a847e1c77a79",
-    "eventemitter3": "^5.0.0",
     "express": "^4.18.2",
     "jose": "^6.2.3",
-    "js-yaml": "^4.1.0",
     "jsonwebtoken": "^9.0.2",
     "lz4": "^0.6.5",
     "mediasoup": "^3.12.16",
@@ -43,13 +41,13 @@
     "redis": "^5.6.0",
     "sdp-transform": "^3.0.0",
     "socket.io": "^4.7.2",
-    "socket.io-client": "^4.8.1",
     "ws": "^8.14.2",
     "zstd-codec": "^0.1.5"
   },
   "devDependencies": {
     "@playwright/test": "^1.49.1",
-    "playwright": "^1.49.1"
+    "playwright": "^1.49.1",
+    "socket.io-client": "^4.8.1"
   },
   "keywords": [
     "mediasoup",
@@ -58,6 +56,6 @@
     "cluster",
     "streaming"
   ],
-  "author": "Your Name",
+  "author": "Connor Hoehn",
   "license": "MIT"
 }

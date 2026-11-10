@@ -6,7 +6,8 @@ set -euo pipefail
 
 SFU_PORT=${SFU_PORT:-3000}
 BASE_URL=${BASE_URL:-http://localhost:$SFU_PORT}
-ADMIN_TOKEN=${ADMIN_TOKEN:-test-admin-token-123}
+# No default token: the admin token must come from the environment.
+: "${ADMIN_TOKEN:?set ADMIN_TOKEN (the SFU's admin bearer token)}"
 
 echo "=== Quota Enforcement Validation (hub#798) ==="
 echo "Base URL: $BASE_URL"

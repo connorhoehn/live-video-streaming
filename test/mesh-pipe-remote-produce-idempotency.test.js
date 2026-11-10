@@ -10,7 +10,7 @@
  * — which was the load-bearing defect blocking dcore-mode cross-pod media
  * (.agent/DCORE-FLIP-FINDINGS-2026-05-12.md, defect 2).
  *
- * Run with: node test/mesh-pipe-idempotency.test.js
+ * Run with: node test/mesh-pipe-remote-produce-idempotency.test.js
  */
 
 'use strict';
