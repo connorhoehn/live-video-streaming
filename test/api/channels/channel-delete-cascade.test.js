@@ -6,7 +6,9 @@
  * did not exist, so publishers kept publishing and viewers kept watching a
  * deleted channel. It also removed `<recordingDir>/<arn's dir>` before checking
  * the channel existed, and an arn of '..' passes the directory-name filter,
- * so an operator call could remove the recording root's parent.
+ * so an operator call could remove the recording root's parent. It also left
+ * the channel's taps running, so their ffmpeg processes and plain transports
+ * outlived the channel.
  *
  * Uses the real TransportManager over a fake mediasoup router.
  *
@@ -71,6 +73,16 @@ fs.writeFileSync(path.join(scratch, 'sentinel'), 'keep');
 
 const known = new Set([ARN, OTHER, '..']);
 const deletedFromStore = [];
+// TapManager stand-in with the same listTaps(arn) / deleteTap(tapId) contract.
+const taps = new Map([
+  ['tap_a1', { tapId: 'tap_a1', arn: ARN }],
+  ['tap_a2', { tapId: 'tap_a2', arn: ARN }],
+  ['tap_b1', { tapId: 'tap_b1', arn: OTHER }],
+]);
+const tapManager = {
+  listTaps: (arn) => [...taps.values()].filter((t) => !arn || t.arn === arn),
+  deleteTap: async (id) => taps.delete(id),
+};
 let tm;
 let server;
 
@@ -86,6 +98,7 @@ before(async () => {
     },
     roomManager: { getRoom: () => null },
     transportManager: tm,
+    tapManager,
     recordingManager: { outputDir: recRoot, stopRecording: async () => {}, listRecordings: async () => [] },
     metricsManager: {},
   }));
@@ -125,6 +138,11 @@ describe('DELETE /api/channels/:arn', () => {
     assert.equal(tm.hasTransportForArn(OTHER), true);
     assert.equal(fs.existsSync(path.join(recRoot, safe(ARN))), false, 'recording dir removed');
     assert.equal(fs.existsSync(path.join(recRoot, safe(OTHER))), true, "other channel's recordings kept");
+  });
+
+  it("deletes the channel's taps, and only those", async () => {
+    // The first test already deleted ARN; its taps went with it.
+    assert.deepEqual([...taps.keys()], ['tap_b1']);
   });
 
   it('an unknown channel is 404 and nothing is torn down or removed', async () => {

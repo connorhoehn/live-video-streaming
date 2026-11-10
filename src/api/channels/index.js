@@ -41,6 +41,52 @@ function withoutStreamKey(ch) {
   const { streamKey: _streamKey, stream_key: _streamKeySnake, ...rest } = ch;
   return rest;
 }
+
+// Credential fields a storage backend config may carry. The recording
+// pipeline reads them from the stored row; no API response returns them.
+// The destinations createBackend() in src/storage can build a backend for.
+const RECORDING_DESTINATIONS = ['local', 's3'];
+
+const STORAGE_SECRET_FIELDS = [
+  'accessKey', 'secretKey', 'accessKeyId', 'secretAccessKey', 'sessionToken',
+  'credentials', 'privateKey', 'accountKey', 'connectionString', 'sasToken',
+];
+
+function withoutStorageSecrets(cfg) {
+  if (!cfg || typeof cfg !== 'object') return cfg;
+  const out = { ...cfg };
+  for (const backend of ['s3', 'gcs', 'azure']) {
+    if (!out[backend] || typeof out[backend] !== 'object') continue;
+    const b = { ...out[backend] };
+    for (const f of STORAGE_SECRET_FIELDS) delete b[f];
+    out[backend] = b;
+  }
+  return out;
+}
+
+/** A channel row as its owner (stream key or admin token) may read it: no storage credentials. */
+function withoutSecrets(ch) {
+  if (!ch || typeof ch !== 'object' || !ch.recordingConfiguration) return ch;
+  return { ...ch, recordingConfiguration: withoutStorageSecrets(ch.recordingConfiguration) };
+}
+
+/**
+ * A channel as a participant or playback-token holder may read it: identity,
+ * endpoints and whether it records — not its webhook target, recording
+ * destination or storage config.
+ */
+function viewerChannelView(ch) {
+  const out = {};
+  for (const k of ['arn', 'name', 'type', 'authorized', 'createdAt', 'ingestEndpoint', 'playbackUrl', 'thumbnailConfig']) {
+    if (ch[k] !== undefined) out[k] = ch[k];
+  }
+  const rc = ch.recordingConfiguration;
+  if (rc && typeof rc === 'object') {
+    out.recordingConfiguration = { enabled: Boolean(rc.enabled) };
+    if (rc.recordingProfile !== undefined) out.recordingConfiguration.recordingProfile = rc.recordingProfile;
+  }
+  return out;
+}
 const opsAuth = require('../../auth/opsAuth');
 const metrics = require('../../observability/metrics');
 const clusterMetrics = require('../../observability/cluster-metrics');
@@ -918,6 +964,19 @@ function serveFileRange(req, res, filePath, contentType) {
  *
  * Exported on module.exports for unit tests; not part of the public API.
  */
+/**
+ * Whether a verified participant JWT names the participant a publisher
+ * transport was created for. WHIP clients publish under the token's memberId
+ * (`mid`) or its legacy `participantId` claim, and screen-share under
+ * `<that id>:screen`, so the transport's participant id with any `:screen`
+ * suffix removed must equal one of those two claims.
+ */
+function tokenOwnsParticipant(token, participantId) {
+  if (!token || typeof participantId !== 'string' || !participantId) return false;
+  const base = participantId.endsWith(':screen') ? participantId.slice(0, -':screen'.length) : participantId;
+  return [token.mid, token.participantId].some((id) => typeof id === 'string' && id !== '' && id === base);
+}
+
 function shouldReleaseArnOnDelete(room) {
   if (!room) return true;
   for (const p of room.participants.values()) {
@@ -1086,6 +1145,53 @@ module.exports = (deps) => {
   // overrides DNS in tests).
   const webhookTargetCheck = (url) => validateWebhookTarget(url,
     deps.webhookTargetLookup ? { lookup: deps.webhookTargetLookup } : {});
+  // Recording-config input checks shared by channel create and PUT
+  // /recording-config. Returns an error message, or null when acceptable.
+  // An s3.endpoint is a URL the recording pipeline uploads to (with the
+  // channel's or the pod's credentials), so it gets the webhook-target rule;
+  // LVS_WEBHOOK_ALLOWED_HOSTS admits an in-cluster object store.
+  async function recordingConfigInputError({ destination, s3 } = {}) {
+    if (destination !== undefined && !RECORDING_DESTINATIONS.includes(destination)) {
+      return `destination must be one of: ${RECORDING_DESTINATIONS.join(', ')}`;
+    }
+    if (s3 !== undefined && s3 !== null && (typeof s3 !== 'object' || Array.isArray(s3))) {
+      return 's3 must be an object';
+    }
+    if (s3 && s3.endpoint !== undefined && s3.endpoint !== null && s3.endpoint !== '') {
+      if (typeof s3.endpoint !== 'string') return 's3.endpoint must be a URL';
+      const target = await webhookTargetCheck(s3.endpoint);
+      if (!target.ok) return `s3.endpoint: ${target.reason}`;
+    }
+    return null;
+  }
+  // Tap destinations: the SFU sends media to them, so the same rule as
+  // webhook targets. URL destinations (webhook-pcm, whip) go through the
+  // validator as-is; an RTP `host:port` target (parsed exactly as
+  // TapManager._createRtpTap does) is checked as the host of an http URL,
+  // which applies the identical address rule and LVS_WEBHOOK_ALLOWED_HOSTS.
+  // Returns an error message, or null when acceptable.
+  async function tapDestinationError(destination) {
+    if (destination.type === 'rtp') {
+      const [host, portStr] = String(destination.target || '').split(':');
+      const port = Number(portStr);
+      if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+        return 'destination.target must be host:port';
+      }
+      // Refuse spellings the URL parser rewrites (127.1, 2130706433, …):
+      // what is checked must be the host TapManager connects to.
+      let parsedHost = null;
+      try { parsedHost = new URL(`http://${host}/`).hostname; } catch (_) { /* invalid */ }
+      if (parsedHost !== host.toLowerCase()) return 'destination.target host is not a valid hostname or IPv4 address';
+      const target = await webhookTargetCheck(`http://${host}/`);
+      return target.ok ? null : `destination.target: ${target.reason}`;
+    }
+    if (destination.type === 'webhook-pcm' || destination.type === 'whip') {
+      if (typeof destination.url !== 'string' || !destination.url) return 'destination.url required';
+      const target = await webhookTargetCheck(destination.url);
+      return target.ok ? null : `destination.url: ${target.reason}`;
+    }
+    return `unsupported destination.type: ${destination.type}`;
+  }
   const mediaReadAuth = channelAuth(channelStore, { playback: true, queryToken: true });
   const publisherAuth = channelAuth(channelStore, { publisher: true });
 
@@ -1114,21 +1220,34 @@ module.exports = (deps) => {
       // clients from logging cleanup-after-cleanup as a 4xx error.
       if (!entry) { req.log.info({}, 'WHIP DELETE already-gone'); return res.status(204).end(); }
       // The transport must belong to :arn — a credential for channel A must
-      // not tear down a publisher in channel B (the admin wildcard included).
-      if (entry.roomId !== arn) return res.status(404).type('text/plain').send('transport not found');
+      // not tear down a publisher in channel B (the admin wildcard included) —
+      // and must be a publisher transport (viewers go through WHEP DELETE).
+      if (entry.roomId !== arn || entry.type !== 'producer') {
+        return res.status(404).type('text/plain').send('transport not found');
+      }
       const { participantId } = entry;
+      // A participant JWT may only tear down its own publisher; the stream key
+      // and the admin token act for the channel owner.
+      if (req.authMode !== 'streamKey' && req.authMode !== 'admin'
+          && !tokenOwnsParticipant(req.token, participantId)) {
+        return res.status(403).json({ error: 'transport belongs to another participant' });
+      }
+      // Close only the producers on THIS transport. The participant may have
+      // republished on a newer transport (a DELETE for the old one can land
+      // after the new WHIP), and that session must survive.
+      const ownProducers = (entry.transport && entry.transport.appData && entry.transport.appData.producers) || new Map();
+      for (const [prodId, prod] of Array.from(ownProducers.entries())) {
+        try { prod.close(); } catch (_) {}
+        if (participantId && typeof roomManager.removeProducer === 'function') {
+          try { roomManager.removeProducer(arn, participantId, prodId); } catch (_) {}
+        }
+      }
       if (participantId) {
         const room = roomManager.getRoom(arn);
-        if (room) {
-          const part = room.participants.get(participantId);
-          if (part) {
-            for (const [prodId] of part.producers) {
-              const prod = transportManager.getProducer(prodId);
-              if (prod) { try { prod.close(); } catch (_) {} }
-            }
-          }
+        const part = room && room.participants.get(participantId);
+        if (part && (!part.producers || part.producers.size === 0)) {
+          await roomManager.leaveRoom(participantId).catch(() => {});
         }
-        await roomManager.leaveRoom(participantId).catch(() => {});
       }
       try { entry.transport.close(); } catch (_) {}
       transportManager.transports.delete(transportId);
@@ -1396,7 +1515,7 @@ module.exports = (deps) => {
         if (err.code === 'NO_SEGMENTS') {
           return res.status(404).type('text/plain').send('no recordings overlap [from, to]');
         }
-        if (err.code === 'BAD_RANGE') {
+        if (err.code === 'BAD_RANGE' || err.code === 'BAD_ARN') {
           return res.status(400).type('text/plain').send(err.message);
         }
         throw err;
@@ -1432,6 +1551,7 @@ module.exports = (deps) => {
         });
       } catch (err) {
         if (err.code === 'NO_SEGMENTS') return res.status(404).type('text/plain').send('no segments');
+        if (err.code === 'BAD_ARN') return res.status(400).type('text/plain').send(err.message);
         throw err;
       }
       const seg = result.segments[idx];
@@ -1471,6 +1591,13 @@ module.exports = (deps) => {
         const target = await webhookTargetCheck(body.webhookUrl);
         if (!target.ok) return res.status(400).json({ error: target.reason });
       }
+      if (body.recordingConfiguration !== undefined && body.recordingConfiguration !== null) {
+        if (typeof body.recordingConfiguration !== 'object' || Array.isArray(body.recordingConfiguration)) {
+          return res.status(400).json({ error: 'recordingConfiguration must be an object' });
+        }
+        const inputError = await recordingConfigInputError(body.recordingConfiguration);
+        if (inputError) return res.status(400).json({ error: inputError });
+      }
       const channel = await createWithRetry(channelStore, {
         name: body.name,
         webhookUrl: body.webhookUrl,
@@ -1505,7 +1632,7 @@ module.exports = (deps) => {
           (err) => log.warn({ arn: channel.arn, err: err && err.message }, 'channel-create pre-claim failed (lazy claim will retry)'),
         );
       }
-      res.status(201).json(channel);
+      res.status(201).json(withoutSecrets(channel));
     } catch (e) {
       res.status(500).json({ error: e && e.message });
     }
@@ -1663,7 +1790,7 @@ module.exports = (deps) => {
       if (!enabled && thumbnailManager) {
         thumbnailManager.stop(arn).catch(() => {});
       }
-      res.json(updated);
+      res.json(withoutSecrets(updated));
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
@@ -1976,23 +2103,29 @@ module.exports = (deps) => {
   });
 
   // PUT /:arn/recording-config   Bearer streamKey or admin token
-  // body { enabled, destination: 'local'|'s3'|'gcs'|'azure', s3?, gcs?, azure? }
+  // body { enabled, destination?: 'local'|'s3', s3? }
+  // Merges onto the stored configuration: fields not in the body
+  // (recordingProfile, startWhenParticipants, overrides, …) are kept, a
+  // missing destination keeps the stored one, and `s3` is merged key by key
+  // so an update without credentials keeps the stored ones (no response
+  // returns them, so a client cannot echo them back).
   r.put('/:arn/recording-config', express.json({ limit: '8kb' }), async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
       if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
-      const { enabled, destination, s3, gcs, azure } = req.body || {};
+      const { enabled, destination, s3 } = req.body || {};
       if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'enabled (boolean) required' });
-      const dest = ['s3', 'gcs', 'azure', 'local'].includes(destination) ? destination : 'local';
-      if (dest === 's3' && (!s3 || !s3.bucket || !s3.region)) {
+      const inputError = await recordingConfigInputError({ destination, s3 });
+      if (inputError) return res.status(400).json({ error: inputError });
+      const { resolved: _resolved, ...current } = ch.recordingConfiguration || {};
+      const cfg = { ...current, enabled };
+      if (destination !== undefined) cfg.destination = destination;
+      if (s3) cfg.s3 = { ...(current.s3 && typeof current.s3 === 'object' ? current.s3 : {}), ...s3 };
+      if (cfg.destination === 's3' && (!cfg.s3 || !cfg.s3.bucket || !cfg.s3.region)) {
         return res.status(400).json({ error: 's3 destination requires {bucket, region}' });
       }
-      const cfg = { enabled, destination: dest };
-      if (s3) cfg.s3 = s3;
-      if (gcs) cfg.gcs = gcs;
-      if (azure) cfg.azure = azure;
       const updated = await channelStore.setRecordingConfiguration(arn, cfg);
       if (!updated) return res.status(404).json({ error: 'not found' });
       if (deps.webhookDispatcher) {
@@ -2010,7 +2143,7 @@ module.exports = (deps) => {
       } else if (!enabled && recordingManager) {
         recordingManager.stopRecording(arn).catch(() => {});
       }
-      res.json(updated);
+      res.json(withoutSecrets(updated));
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
@@ -2034,7 +2167,7 @@ module.exports = (deps) => {
       if (deps.webhookDispatcher) {
         deps.webhookDispatcher.emit(arn, 'channel.updated', { field: 'webhookUrl' }).catch(() => {});
       }
-      res.json(updated);
+      res.json(withoutSecrets(updated));
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
@@ -2045,7 +2178,7 @@ module.exports = (deps) => {
   // routes through platform-api (or presents an ADMIN_TOKEN), it will receive
   // 401.  See WSG-INTEGRATION-SCOPE-2026-06-13.md §3b + §5 Q1.
   r.get('/', adminAuth, async (req, res) => {
-    try { res.json(await channelStore.list()); }
+    try { res.json((await channelStore.list()).map(withoutSecrets)); }
     catch (e) { res.status(500).json({ error: e.message }); }
   });
 
@@ -2056,7 +2189,13 @@ module.exports = (deps) => {
       if (!stored) return res.status(404).json({ error: 'not found' });
       // The stream key mints publisher tokens (POST /:arn/participant-tokens accepts it as a
       // bearer), so this read never returns it to a participant; only the admin token sees it.
-      const ch = presentsAdminToken(req) ? stored : withoutStreamKey(stored);
+      // The configuration (webhook target, recording destination) is the
+      // owner's; anyone else gets the viewer projection. Storage credentials
+      // go to nobody.
+      let ch;
+      if (presentsAdminToken(req)) ch = withoutSecrets(stored);
+      else if (req.authMode === 'streamKey') ch = withoutSecrets(withoutStreamKey(stored));
+      else ch = viewerChannelView(stored);
 
       // Add concurrent_viewers if viewerTracker is available (hub#800)
       if (deps.viewerTracker) {
@@ -2124,6 +2263,18 @@ module.exports = (deps) => {
       //    output files are deleted (avoids a half-written mp4 lingering).
       if (deps.recordingManager) {
         try { await deps.recordingManager.stopRecording(arn); } catch (_) {}
+      }
+
+      // 1b. Delete this channel's taps on this pod: deleteTap() kills the
+      //     tap's ffmpeg, closes its plain transports (which are not in the
+      //     arn transport index closeRoomTransports() walks) and removes
+      //     the persisted tap record.
+      if (tapManager && typeof tapManager.listTaps === 'function') {
+        for (const tap of tapManager.listTaps(arn) || []) {
+          try { await tapManager.deleteTap(tap.tapId); } catch (e) {
+            req.log.warn({ arn, tapId: tap.tapId, err: e.message }, 'channel delete: deleting tap failed');
+          }
+        }
       }
 
       // 2. Close this channel's publisher and viewer transports; closing a
@@ -2202,7 +2353,7 @@ module.exports = (deps) => {
       }
       const updated = await channelStore.setAuthorized(arn, authorized);
       if (!updated) return res.status(404).json({ error: 'not found' });
-      res.json(updated);
+      res.json(withoutSecrets(updated));
     } catch (e) {
       res.status(500).json({ error: e.message });
     }
@@ -2223,7 +2374,7 @@ module.exports = (deps) => {
       }
       const updated = await channelStore.setType(arn, type);
       if (!updated) return res.status(404).json({ error: 'not found' });
-      res.json(updated);
+      res.json(withoutSecrets(updated));
     } catch (e) {
       res.status(500).json({ error: e.message });
     }
@@ -2239,7 +2390,7 @@ module.exports = (deps) => {
       }
       const ch = await channelStore.rotateKey(decodeURIComponent(req.params.arn));
       if (!ch) return res.status(404).json({ error: 'not found' });
-      res.json(ch);
+      res.json(withoutSecrets(ch));
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
@@ -2254,6 +2405,8 @@ module.exports = (deps) => {
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       const { destination, kinds, transcode } = req.body || {};
       if (!destination || !destination.type) return res.status(400).json({ error: 'destination.type required' });
+      const destError = await tapDestinationError(destination);
+      if (destError) return res.status(400).json({ error: destError });
       try {
         const tap = await tapManager.createTap({ arn, kinds, destination, transcode });
         res.status(201).json(tap);

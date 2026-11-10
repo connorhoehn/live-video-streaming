@@ -357,5 +357,37 @@ describe('DvrPlaylist', () => {
       assert.strictEqual(result.segments[0].path, seg1);
       assert.strictEqual(result.segments[1].path, seg2);
     });
+
+    // An arn of '.' or '..' survives arnSafe() and would make the channel
+    // directory the recording root itself or its parent, exposing every
+    // channel's (or unrelated) .mp4 files through /dvr/segments/:idx.
+    for (const arn of ['.', '..']) {
+      it(`refuses an arn of '${arn}' instead of walking outside the channel directory`, async () => {
+        const recRoot = path.join(tmpDir, 'recordings');
+        const now = Date.now();
+        createTestFile(path.join(tmpDir, 'outside.mp4'), now - 30000);
+        createTestFile(path.join(recRoot, 'other-channel', 'r1', 'recording_001.mp4'), now - 30000);
+
+        await assert.rejects(
+          synthesize({
+            arn,
+            fromIso: new Date(now - 60000).toISOString(),
+            toIso: new Date(now).toISOString(),
+            channelStore: makeMockChannelStore([]),
+            recordingDir: recRoot,
+          }),
+          (err) => err.code === 'BAD_ARN',
+        );
+      });
+    }
+
+    it('channelDir maps an arn inside the root and refuses the root or its parent', () => {
+      const { channelDir } = require('../../src/dvr/DvrPlaylist');
+      const root = path.join(tmpDir, 'recordings');
+      assert.strictEqual(channelDir(root, 'arn:a/b'), path.join(root, 'arn_a_b'));
+      assert.strictEqual(channelDir(root, '.'), null);
+      assert.strictEqual(channelDir(root, '..'), null);
+      assert.strictEqual(channelDir(root, ''), null);
+    });
   });
 });

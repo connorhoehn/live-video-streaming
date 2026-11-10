@@ -21,6 +21,16 @@ function arnSafe(arn) {
   return arn.replace(/[^a-zA-Z0-9._-]/g, '_');
 }
 
+// `<recordingDir>/<arnSafe(arn)>`, or null when that is the root itself or
+// lies outside it — an arn of '.' or '..' survives arnSafe(). Same rule as
+// channelRecordingPath() in src/api/channels/index.js.
+function channelDir(recordingDir, arn) {
+  const base = path.resolve(recordingDir);
+  const dir = path.resolve(base, arnSafe(String(arn)));
+  if (dir === base || path.dirname(dir) !== base) return null;
+  return dir;
+}
+
 function parseIso(s, fallback) {
   if (!s) return fallback;
   const t = Date.parse(s);
@@ -35,7 +45,8 @@ function overlaps(aStart, aEnd, bStart, bEnd) {
 // that wasn't already represented by a Redis recordings entry (path match).
 function discoverFiles({ recordingDir, arn, fromMs, toMs, knownPaths }) {
   if (!recordingDir) return [];
-  const root = path.join(recordingDir, arnSafe(arn));
+  const root = channelDir(recordingDir, arn);
+  if (!root) return [];
   // Layout (Phase F4): root/<recordingId>/recording_NNNNN.mp4 — walk one level.
   // Legacy layout: root/<recordingId>.mp4 — also tolerated.
   const out = [];
@@ -65,6 +76,12 @@ function discoverFiles({ recordingDir, arn, fromMs, toMs, knownPaths }) {
 }
 
 async function synthesize({ arn, fromIso, toIso, channelStore, recordingDir }) {
+  const safe = arnSafe(String(arn || ''));
+  if (safe === '' || safe === '.' || safe === '..' || (recordingDir && !channelDir(recordingDir, arn))) {
+    const err = new Error('invalid channel arn');
+    err.code = 'BAD_ARN';
+    throw err;
+  }
   const now = new Date();
   const from = parseIso(fromIso, new Date(now.getTime() - 60 * 60 * 1000));
   const to = parseIso(toIso, now);
@@ -206,4 +223,4 @@ async function synthesize({ arn, fromIso, toIso, channelStore, recordingDir }) {
   return { body: lines.join('\n') + '\n', segments };
 }
 
-module.exports = { synthesize, arnSafe };
+module.exports = { synthesize, arnSafe, channelDir };

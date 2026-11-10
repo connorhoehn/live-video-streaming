@@ -154,6 +154,8 @@ describe('credential levels', () => {
   });
 
   it('a tap is deleted by the tapId the API handed out', async () => {
+    // The channel delete above also deleted the channel's taps.
+    deletedTaps.length = 0;
     assert.equal(await call('DELETE', `${A}/taps/tap_a1`, { token: ADMIN }), 204);
     assert.deepEqual(deletedTaps, ['tap_a1']);
   });
