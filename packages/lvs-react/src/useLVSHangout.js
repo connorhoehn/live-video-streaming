@@ -27,6 +27,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LvsClient } from '@connorhoehn/lvs-client';
+import { EMPTY_SPEAKER_STATE, reduceSpeakerState, speakingParticipantIds } from './activeSpeaker.js';
 import { useSafeLVSContext } from './LVSProvider.js';
 import { decodeArn, jwtSecondsRemaining } from './jwt.js';
 import { makeLazyRefreshGetAuthToken } from './tokenRefresh.js';
@@ -646,6 +647,9 @@ export function useLVSHangout(opts) {
   // signal was isJoined, so a broadcaster with a dead uplink was still shown
   // as live.
   const [localConnectionQuality, setLocalConnectionQuality] = useState('unknown');
+  // Server-side dominant speaker + audio levels (LVS active-speaker frames
+  // via lvs-client >= 0.5.x). Stays empty against an older SDK or server.
+  const [speakers, setSpeakers] = useState(EMPTY_SPEAKER_STATE);
   const [, setNowTick] = useState(0);  // forces re-render for subscriberMs
 
   // ── refs ─────────────────────────────────────────────────────────────
@@ -987,6 +991,20 @@ export function useLVSHangout(opts) {
     client.on('trackPublished', onChange);
     client.on('trackUnpublished', onChange);
     client.on('error', onError);
+    // Server-side speaker detection. Ids are LvsParticipant ids — the same
+    // value as SessionMember.participantId.
+    client.on('activeSpeakerChanged', (e) => {
+      if (cancelled || effectEpochRef.current !== epoch) return;
+      setSpeakers((s) => reduceSpeakerState(s, { type: 'dominant', participantId: e && e.participantId }));
+    });
+    client.on('audioLevels', (e) => {
+      if (cancelled || effectEpochRef.current !== epoch) return;
+      const levels = ((e && e.levels) || []).map((l) => ({
+        participantId: l.participant && l.participant.id,
+        audioLevel: l.audioLevel,
+      }));
+      setSpeakers((s) => reduceSpeakerState(s, { type: 'levels', levels }));
+    });
     // Connection quality. lvs-client has emitted this since the quality
     // monitor shipped and NOTHING consumed it — the same shape of dead
     // signal as the 'recovering' leg state above. Two distinct jobs here:
@@ -1116,6 +1134,7 @@ export function useLVSHangout(opts) {
       setConnectionState('idle');
       // A stall reading must not outlive the session it described.
       setLocalConnectionQuality('unknown');
+      setSpeakers(EMPTY_SPEAKER_STATE);
     };
   // We intentionally exclude refreshParticipants from deps — it's
   // ref-stable enough for our purposes via useCallback above.
@@ -1552,6 +1571,8 @@ export function useLVSHangout(opts) {
     };
   }, []);
 
+  const speakingIds = useMemo(() => speakingParticipantIds(speakers), [speakers]);
+
   return {
     // Canonical SessionMember[]. Carries memberId, userId, isSelf, isOwner,
     // tracks: SessionTrack[]. Replaced the legacy v0.1 `participants` field
@@ -1576,6 +1597,15 @@ export function useLVSHangout(opts) {
      * means SIGNALLING joined and stays true through a dead uplink.
      */
     mediaStalled: localConnectionQuality === 'stalled',
+    /**
+     * participantId (SessionMember.participantId) of the server's dominant
+     * speaker — the tile to feature — or null. Can be the local member.
+     */
+    dominantSpeakerId: speakers.dominantSpeakerId,
+    /** participantId -> 0..1 level for members speaking right now; absent = silent. */
+    audioLevels: speakers.audioLevels,
+    /** participantIds speaking right now, loudest first. */
+    speakingParticipantIds: speakingIds,
     toggleMute,
     toggleCamera,
     enableCamera,

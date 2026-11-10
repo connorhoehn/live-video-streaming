@@ -4,6 +4,7 @@
 
 export { LVSProvider, useLVSContext, useSafeLVSContext, resolveLVSConfig } from './LVSProvider.js';
 export { useLVSHangout } from './useLVSHangout.js';
+export { reduceSpeakerState, speakingParticipantIds, EMPTY_SPEAKER_STATE } from './activeSpeaker.js';
 export {
   LVSHangoutSessionContext,
   LVSHangoutSessionProvider,

@@ -9,6 +9,7 @@ const metrics = require('../observability/metrics');
 const ProducerReaper = require('./ProducerReaper');
 const { parseCapEnv } = require('../config/caps');
 const { negotiateProducerRtpParameters } = require('../whip/sdpUtils');
+const { ActiveSpeakerManager } = require('./ActiveSpeakerManager');
 
 // Grace window after ICE goes 'disconnected' before we force-close the transport.
 // Mediasoup's 'disconnected' is recoverable (consecutive STUN check failures); a
@@ -344,6 +345,10 @@ class TransportManager extends EventEmitter {
     // and holds a placement reference until it closes. Without a pool
     // (unit tests, legacy callers) every transport uses this.router.
     this.workerPool = null;
+    // Server-side active speaker + audio levels, per room, for the local
+    // audio producers made by createProducer. Inert until a frame sink is
+    // set (stageWsServer.attach points it at streamEventsHub).
+    this.activeSpeakers = new ActiveSpeakerManager();
   }
 
   setWorkerPool(workerPool) {
@@ -865,6 +870,17 @@ class TransportManager extends EventEmitter {
         log.info({ producerId: producer.id, kind: producer.kind }, 'producer closed');
       });
 
+      if (producer.kind === 'audio' && this.activeSpeakers.active) {
+        const appData = producer.appData || {};
+        this.activeSpeakers.addProducer({
+          roomId: transportInfo.roomId,
+          router: transportInfo.router || this.router,
+          producer,
+          participantId: appData.participantId || transportInfo.participantId,
+          userId: appData.userId,
+        }).catch(() => { /* addProducer never throws; belt and braces */ });
+      }
+
       this.emit('producerCreated', {
         producerId: producer.id,
         transportId,
@@ -1368,6 +1384,7 @@ class TransportManager extends EventEmitter {
 
     // Clear the pipe transports map
     this.pipeTransports.clear();
+    this.activeSpeakers.closeAll();
 
     log.info('all transports cleaned up');
   }

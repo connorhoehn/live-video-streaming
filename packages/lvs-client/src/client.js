@@ -183,6 +183,12 @@ export class LvsClient extends TypedEmitter {
     this._publisherPcDown = false;
     this._localProducerIds = new Map(); // kind -> producerId (for local mute)
     this._localMuteIntent = new Map();  // kind -> boolean (explicit user intent)
+    // Server-side speaker detection (LVS ActiveSpeakerManager). Once the
+    // server has sent one batched `audio.level` frame it is the source of
+    // `participant.audioLevel`; the per-subscriber getStats() sampling stops
+    // writing it, so the two sources never fight over the same field.
+    this._serverAudioLevels = false;
+    this._activeSpeakerId = null;   // normalized wire id, or null
   }
 
   get participantId() { return this._participantId; }
@@ -193,6 +199,14 @@ export class LvsClient extends TypedEmitter {
   get memberId() { return this._memberId; }
   /** Wave 6: userId (Cognito sub) from JWT. Null on legacy tokens. */
   get userId() { return this._userId; }
+  /**
+   * The participant the server last named dominant speaker (the local
+   * participant included), or null. Null too when the server named someone
+   * this client has no participant for yet — `activeSpeakerId` still has it.
+   */
+  get activeSpeaker() { return this._activeSpeakerId ? this._resolveParticipant(this._activeSpeakerId) : null; }
+  /** Base participant id of the server's dominant speaker, or null. */
+  get activeSpeakerId() { return this._activeSpeakerId; }
 
   /**
    * Iterable view of remote participants in the channel (excludes local).
@@ -645,6 +659,7 @@ export class LvsClient extends TypedEmitter {
     d.on('participant.left', (msg) => this._handleParticipantLeft(msg));
     d.on('recording.state.changed', (msg) => this.emit('recordingStateChanged', msg));
     d.on('audio.level', (msg) => this._handleAudioLevel(msg));
+    d.on('active-speaker.changed', (msg) => this._handleActiveSpeaker(msg));
     // Forward generic `message` events for any frame type the discovery
     // WS didn't promote to a named verb. Wave 6 of the lvs-react
     // migration relies on this for `member.owner.changed` propagation
@@ -989,6 +1004,7 @@ export class LvsClient extends TypedEmitter {
       }
     });
     if (level == null) return;
+    if (this._serverAudioLevels) return;
     entry.participant.audioLevel = level;
     this.emit('audioLevelChanged', { participant: entry.participant, audioLevel: level });
   }
@@ -1315,7 +1331,61 @@ export class LvsClient extends TypedEmitter {
     }
   }
 
+  /** Local participant for any of our own identities, else the roster entry. */
+  _resolveParticipant(rawId) {
+    if (!rawId) return null;
+    if (this._isSelfIdentity(rawId)) return this._localParticipant;
+    return this._participants.get(normalizeParticipantId(rawId)) || null;
+  }
+
+  /**
+   * `audio.level` from LVS's server-side observers: one frame per room
+   * carrying every participant above the threshold (`levels: [{
+   * participantId, producerId, volume, level }]`). Anyone not listed is
+   * silent; an empty list is "nobody speaking".
+   */
+  _handleServerAudioLevels(msg) {
+    this._serverAudioLevels = true;
+    const byParticipant = new Map(); // LvsParticipant -> { level, volume }
+    for (const l of msg.levels) {
+      if (!l || typeof l.level !== 'number') continue;
+      const participant = this._resolveParticipant(l.participantId);
+      if (!participant) continue;
+      const prev = byParticipant.get(participant);
+      if (!prev || l.level > prev.level) {
+        byParticipant.set(participant, { level: l.level, volume: typeof l.volume === 'number' ? l.volume : null });
+      }
+    }
+    for (const participant of this._participants.values()) {
+      const next = byParticipant.has(participant) ? byParticipant.get(participant).level : 0;
+      if (participant.audioLevel === next) continue;
+      participant.audioLevel = next;
+      this.emit('audioLevelChanged', { participant, audioLevel: next });
+    }
+    const levels = [];
+    for (const [participant, { level, volume }] of byParticipant) {
+      levels.push({ participant, audioLevel: level, volume });
+    }
+    this.emit('audioLevels', { levels });
+  }
+
+  _handleActiveSpeaker(msg) {
+    const rawId = msg && typeof msg.participantId === 'string' && msg.participantId ? msg.participantId : null;
+    const nextId = rawId ? normalizeParticipantId(rawId) : null;
+    const selfNext = rawId && this._isSelfIdentity(rawId) ? this._localParticipant.id : nextId;
+    if (selfNext === this._activeSpeakerId) return;
+    this._activeSpeakerId = selfNext;
+    this.emit('activeSpeakerChanged', {
+      participant: rawId ? this._resolveParticipant(rawId) : null,
+      participantId: selfNext,
+    });
+  }
+
   _handleAudioLevel(msg) {
+    if (msg && Array.isArray(msg.levels)) {
+      this._handleServerAudioLevels(msg);
+      return;
+    }
     const rawId = extractParticipantId(msg);
     if (!rawId) return;
     const baseId = normalizeParticipantId(rawId);

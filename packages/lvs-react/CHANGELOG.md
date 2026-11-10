@@ -20,6 +20,14 @@ recording hooks change shape.
   `{ channelArn, fromIso, toIso, playbackToken?, baseUrl? }`, result
   `{ playlistUrl, tokenExpiresInSec, ready }` — the realtime-modules shape
   (the stub took `{ src }` and returned `videoRef` / `state`).
+- `useLVSHangout` returns the server-side speaker state: `dominantSpeakerId`
+  (the `participantId` of the member to feature, or null), `audioLevels`
+  (`participantId` -> 0..1 for members speaking now) and
+  `speakingParticipantIds` (loudest first). Fed by lvs-client's
+  `activeSpeakerChanged` / `audioLevels` events; stays empty against an
+  older lvs-client or LVS. The reducer behind it is exported as
+  `reduceSpeakerState`, `speakingParticipantIds`, `EMPTY_SPEAKER_STATE`.
+  Additive.
 - `refreshStageToken` failures no longer retry on every SDK request. A
   404 / 409 / 410 status on the error (LVS refresh-token's unknown
   participant / role mismatch / session ended) stops refreshing for that

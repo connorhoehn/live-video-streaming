@@ -5,6 +5,14 @@
 Not yet versioned; additive except where noted. A minor bump (0.6.0) fits
 the publish-identity change.
 
+- Server-side active speaker (LVS `active-speaker.changed` and batched
+  `audio.level` stage frames). New client events `activeSpeakerChanged`
+  `{ participant, participantId }` and `audioLevels` `{ levels }`, and
+  getters `activeSpeaker` / `activeSpeakerId`. A batched `audio.level`
+  updates every participant's `audioLevel` (0 when absent, including the
+  local participant) and emits `audioLevelChanged` for each change; after
+  the first one, per-subscription getStats() sampling stops writing
+  `audioLevel`. The older per-participant `audio.level` frame still works.
 - `server.going-away` (LVS pod drain): the stage socket moves to another pod
   after the frame's `retryAfterMs` plus jitter (up to half again, at least
   250 ms; hint capped at 30 s) — no `'reconnecting'`, no `error`. New client

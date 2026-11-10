@@ -482,6 +482,61 @@ const declarations = [
       additionalProperties: false,
     },
   },
+  {
+    namespace: 'sfu',
+    name: 'sfu.active-speaker.changed',
+    transport: 'signal',
+    producer: SFU_PRODUCER,
+    description: 'The dominant speaker of a stage changed, as chosen by the mediasoup ActiveSpeakerObserver for the room. Emitted only on change, from ActiveSpeakerManager._recomputeDominant and _dropRoom (src/managers/ActiveSpeakerManager.js), on the pod where the audio producers were published. participantId / producerId are both null when nobody is dominant (the dominant producer closed or was muted, or the room stopped being observed). Screen-share audio (`<pid>:screen`) is never a candidate. Live-only on the stage WS: never gap-replayed; stageWsServer briefs a newly subscribed socket with the current speaker instead.',
+    tags: ['sfu', 'control-plane', 'audio', 'active-speaker'],
+    channel: 'stream-events',
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        participantId: { type: ['string', 'null'] },
+        producerId: { type: ['string', 'null'] },
+        // Present only when the publisher's token carried a user id
+        // (WHIP appData.userId).
+        userId: { type: 'string' },
+      },
+      required: ['channelArn', 'participantId', 'producerId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    namespace: 'sfu',
+    name: 'sfu.audio.level',
+    transport: 'signal',
+    producer: SFU_PRODUCER,
+    description: 'Per-participant audio levels for a stage, from the room\'s mediasoup AudioLevelObserver. At most one frame per observer interval (LVS_AUDIO_LEVEL_INTERVAL_MS, default 500, floor 350), only producers above LVS_AUDIO_LEVEL_THRESHOLD_DBOV (default -60), loudest first, capped at LVS_AUDIO_LEVEL_MAX_ENTRIES (default 10); paused (muted) producers and screen-share audio are excluded. An empty `levels` array is the "nobody speaking" transition, sent once. `volume` is averaged dBov (-127..0); `level` is the same value as linear amplitude 0..1, the scale of RTCInboundRtpStreamStats.audioLevel. Emitted from ActiveSpeakerManager._emitLevels and _dropRoom (src/managers/ActiveSpeakerManager.js). Live-only on the stage WS: never gap-replayed.',
+    tags: ['sfu', 'control-plane', 'audio', 'active-speaker'],
+    channel: 'stream-events',
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        levels: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              // Null only for a producer created without any participant
+              // identity, which no current publish path does.
+              participantId: { type: ['string', 'null'] },
+              producerId: { type: 'string' },
+              volume: { type: 'integer', minimum: -127, maximum: 0 },
+              level: { type: 'number', minimum: 0, maximum: 1 },
+            },
+            required: ['participantId', 'producerId', 'volume', 'level'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['channelArn', 'levels'],
+      additionalProperties: false,
+    },
+  },
 
   // ── Chat-bus (signal) events ─────────────────────────────────────────
   //

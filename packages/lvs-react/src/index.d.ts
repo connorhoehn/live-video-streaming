@@ -183,6 +183,16 @@ export interface UseLVSHangoutResult {
    * completely dead uplink.
    */
   mediaStalled: boolean;
+  /**
+   * participantId (SessionMember.participantId) of the dominant speaker LVS
+   * computed server-side — the tile to feature — or null. Can be the local
+   * member. Always null against an LVS or lvs-client without the feature.
+   */
+  dominantSpeakerId: string | null;
+  /** participantId -> 0..1 level (linear amplitude) for members speaking now; absent = silent. */
+  audioLevels: Readonly<Record<string, number>>;
+  /** participantIds speaking now, loudest first. */
+  speakingParticipantIds: string[];
   toggleMute: (muted: boolean) => void;
   toggleCamera: (off: boolean) => void;
   enableCamera: () => Promise<void>;
@@ -230,6 +240,20 @@ export interface UseLVSHangoutResult {
 }
 
 export function useLVSHangout(opts: UseLVSHangoutOptions): UseLVSHangoutResult;
+
+/** Speaker state behind useLVSHangout's dominantSpeakerId / audioLevels. */
+export interface SpeakerState {
+  dominantSpeakerId: string | null;
+  audioLevels: Readonly<Record<string, number>>;
+}
+export type SpeakerEvent =
+  | { type: 'dominant'; participantId: string | null }
+  | { type: 'levels'; levels: Array<{ participantId: string; audioLevel: number }> }
+  | { type: 'reset' };
+export const EMPTY_SPEAKER_STATE: SpeakerState;
+/** Pure reducer; returns the same object when nothing changed. */
+export function reduceSpeakerState(state: SpeakerState, event: SpeakerEvent): SpeakerState;
+export function speakingParticipantIds(state: SpeakerState): string[];
 
 // -----------------------------------------------------------------------------
 // useLVSHangoutShared — context-shared session

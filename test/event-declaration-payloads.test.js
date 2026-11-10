@@ -340,6 +340,32 @@ const FIXTURES = [
       reason: 'no-tracks',
     },
   },
+  {
+    event: 'sfu.active-speaker.changed',
+    site: 'managers/ActiveSpeakerManager.js _recomputeDominant — new dominant speaker, token carried a user id',
+    payload: { channelArn: ARN, participantId: 'member-1', producerId: 'p-a1', userId: 'user-1' },
+  },
+  {
+    event: 'sfu.active-speaker.changed',
+    site: 'managers/ActiveSpeakerManager.js _recomputeDominant / _dropRoom — nobody dominant',
+    payload: { channelArn: ARN, participantId: null, producerId: null },
+  },
+  {
+    event: 'sfu.audio.level',
+    site: 'managers/ActiveSpeakerManager.js _emitLevels — two speakers above threshold, loudest first',
+    payload: {
+      channelArn: ARN,
+      levels: [
+        { participantId: 'member-1', producerId: 'p-a1', volume: -18, level: 0.126 },
+        { participantId: 'member-2', producerId: 'p-a2', volume: -41, level: 0.009 },
+      ],
+    },
+  },
+  {
+    event: 'sfu.audio.level',
+    site: 'managers/ActiveSpeakerManager.js _emitLevels / _dropRoom — nobody speaking transition',
+    payload: { channelArn: ARN, levels: [] },
+  },
 
   // ── Chat bus (signal) ────────────────────────────────────────────────
   {

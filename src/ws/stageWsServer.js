@@ -13,6 +13,9 @@
 //   server -> { type: 'producer.added',  channelArn, eventId, producerId, ... }
 //   server -> { type: 'producer.removed', channelArn, eventId, producerId, ... }
 //   server -> { type: 'participant.left', channelArn, eventId, participantId, ... }
+//   server -> { type: 'active-speaker.changed', channelArn, eventId, participantId|null, producerId|null, userId? }
+//   server -> { type: 'audio.level', channelArn, eventId, levels: [{ participantId, producerId, volume, level }] }
+//             (both live-only: never gap-replayed; see LIVE_ONLY_FRAME_TYPES)
 //
 // Resilience features (hub#1245):
 //   - Server-side ws ping heartbeat (default 25s); clients that miss a pong
@@ -67,6 +70,14 @@ const REPLAY_BUFFER_TTL_MS = Math.max(
   1,
   parseInt(process.env.STAGE_WS_REPLAY_BUFFER_TTL_MS, 10) || 5 * 60 * 1000
 );
+// Live-only frames from the active-speaker observers
+// (src/managers/ActiveSpeakerManager.js). They describe "now": a replayed
+// audio level or stale dominant speaker is wrong, and at ~2 frames/s per
+// speaking room they would push every producer.added out of the replay
+// buffer within minutes. Not buffered for gap-replay; a subscribing socket
+// is briefed with the current dominant speaker instead.
+const LIVE_ONLY_FRAME_TYPES = new Set(['audio.level', 'active-speaker.changed']);
+
 const PING_INTERVAL_MS = Math.max(
   1,
   parseInt(process.env.STAGE_WS_PING_INTERVAL_MS, 10) || 25 * 1000
@@ -217,9 +228,12 @@ function makeHubSubscriber(ws, arn, selfId) {
       // _localProducerIds stays empty on fresh sessions and every
       // camera-off / mute PATCH silently queues forever, so peers keep
       // rendering live video after the sender disabled the camera.
+      // active-speaker.changed is delivered to self too: the speaker's own
+      // client must agree with everyone else about who is featured.
       const data = msg.data || {};
       if (selfId && _eventBelongsToSelf(data.participantId, selfId)
-          && msg.type !== 'producer.added' && msg.type !== 'producer.removed') return;
+          && msg.type !== 'producer.added' && msg.type !== 'producer.removed'
+          && msg.type !== 'active-speaker.changed') return;
 
       try { ws.send(JSON.stringify(_toWireFrame(msg))); } catch (_) { /* */ }
     },
@@ -236,7 +250,10 @@ function _makeBufferSubscriber(arn, bufferRegistry) {
   return {
     arn,
     _isInternal: true,
-    emit(_event, msg) { bufferRegistry.append(arn, msg); },
+    emit(_event, msg) {
+      if (msg && LIVE_ONLY_FRAME_TYPES.has(msg.type)) return;
+      bufferRegistry.append(arn, msg);
+    },
   };
 }
 
@@ -257,6 +274,14 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
   // prefix against our own. Falls back to the hub's nodeId (set in
   // setClusterAdapter) when not passed explicitly.
   const localNodeId = nodeId || streamEventsHub._nodeId || null;
+
+  // Server-side active speaker / audio levels: TransportManager observes
+  // its local audio producers and needs somewhere to send the frames. The
+  // hub fans them out to this pod's stage sockets and cluster-wide.
+  const activeSpeakers = transportManager && transportManager.activeSpeakers;
+  if (activeSpeakers && typeof activeSpeakers.setSink === 'function') {
+    activeSpeakers.setSink((arn, type, data) => streamEventsHub.emit(arn, type, data));
+  }
 
   const wss = new WebSocketServer({ noServer: true });
   attachedServers.add(wss);
@@ -525,6 +550,23 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
             participantId: selfId,
           });
         } catch (_) { /* defensive */ }
+      }
+
+      // Who is featured right now, for a socket that joins mid-call. Only
+      // known when the speaker publishes on this pod (where the observers
+      // run); otherwise the next change frame arrives over the hub.
+      if (activeSpeakers && typeof activeSpeakers.getDominantSpeaker === 'function') {
+        const speaker = activeSpeakers.getDominantSpeaker(arn);
+        if (speaker) {
+          try {
+            ws.send(JSON.stringify({
+              type: 'active-speaker.changed',
+              channelArn: arn,
+              occurredAt: new Date().toISOString(),
+              ...speaker,
+            }));
+          } catch (_) { /* */ }
+        }
       }
 
       // Release the owner lock on disconnect — sibling tab can take over.

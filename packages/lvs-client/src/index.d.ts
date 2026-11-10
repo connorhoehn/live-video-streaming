@@ -170,6 +170,32 @@ export interface LvsAudioLevelEvent {
   audioLevel: number;
 }
 
+/**
+ * The server's dominant speaker changed (LVS `active-speaker.changed`).
+ * `participantId` is the base id (the local participant's id when it is
+ * us); null when nobody is dominant. `participant` is null when the id is
+ * not (yet) in this client's roster.
+ */
+export interface LvsActiveSpeakerEvent {
+  participant: LvsParticipant | null;
+  participantId: string | null;
+}
+
+/**
+ * One server-side level report (LVS `audio.level`): every participant
+ * above the server's threshold, loudest first. Anyone absent is silent; an
+ * empty array means nobody is speaking.
+ */
+export interface LvsAudioLevelsEvent {
+  levels: Array<{
+    participant: LvsParticipant;
+    /** Linear amplitude 0..1, the scale of RTCInboundRtpStreamStats.audioLevel. */
+    audioLevel: number;
+    /** Averaged dBov (-127..0), or null when the frame carried none. */
+    volume: number | null;
+  }>;
+}
+
 export interface LvsConnectionQualityStats {
   /** Fraction of packets lost (0–1). */
   packetLossRate: number;
@@ -255,7 +281,16 @@ export interface LvsClientEvents {
   participantUpdated: (e: LvsParticipantEvent) => void;
   trackPublished: (e: LvsTrackEvent) => void;
   trackUnpublished: (e: LvsTrackEvent) => void;
+  /**
+   * A participant's `audioLevel` changed. From LVS's server-side levels when
+   * the server sends them (then 0 for anyone not speaking), otherwise from
+   * sampling each subscription's getStats() at `audioLevelHz`.
+   */
   audioLevelChanged: (e: LvsAudioLevelEvent) => void;
+  /** Server-side level report, ~2 per second while anyone speaks. */
+  audioLevels: (e: LvsAudioLevelsEvent) => void;
+  /** The server's dominant speaker changed (the local participant included). */
+  activeSpeakerChanged: (e: LvsActiveSpeakerEvent) => void;
   connectionQualityChanged: (e: LvsConnectionQualityEvent) => void;
   connectionStateChanged: (state: LvsConnectionState) => void;
   recordingStateChanged: (e: LvsRecordingStateEvent) => void;
@@ -348,6 +383,13 @@ export class LvsClient {
   readonly channelArn: string;
   readonly connectionState: LvsConnectionState;
   readonly localParticipant: LvsParticipant;
+  /**
+   * The participant LVS last named dominant speaker (possibly the local
+   * participant), or null — also null while that id is not in the roster.
+   */
+  readonly activeSpeaker: LvsParticipant | null;
+  /** Base participant id of LVS's dominant speaker, or null. */
+  readonly activeSpeakerId: string | null;
   /**
    * Wave 6 (Track B of the lvs-react migration): deterministic
    * per-(channelArn, userId) seat key from the JWT `mid` claim. Same

@@ -116,7 +116,9 @@ if (screen) {
 | `participantLeft`           | `{ participant }`                               |
 | `trackPublished`            | `{ participant, track }`                        |
 | `trackUnpublished`          | `{ participant, track }`                        |
-| `audioLevelChanged`         | `{ participant, audioLevel: 0..1 }`             |
+| `audioLevelChanged`         | `{ participant, audioLevel: 0..1 }` — from LVS's server-side levels when the server sends them, else from getStats() sampling |
+| `audioLevels`               | `{ levels: [{ participant, audioLevel, volume }] }` — server report, loudest first; absent = silent, `[]` = nobody speaking |
+| `activeSpeakerChanged`      | `{ participant \| null, participantId \| null }` — LVS's dominant speaker (may be the local participant); also `client.activeSpeaker` / `client.activeSpeakerId` |
 | `connectionQualityChanged`  | `{ participant, connectionQuality }`            |
 | `connectionStateChanged`    | `state: 'disconnected' \| 'connecting' \| ...`  |
 | `recordingStateChanged`     | `{ state, recordingId?, channelArn? }`          |
