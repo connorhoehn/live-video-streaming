@@ -74,10 +74,17 @@ function generatePlaybackToken(channelArn, options = {}) {
  */
 function verifyPlaybackToken(token) {
   try {
-    const keyData = keys.load();
+    // A kid selects its key; an unknown kid is fetched from the shared key
+    // set in the background (rate-limited) and this attempt fails. Tokens
+    // without a kid are tried against every key.
+    const header = (jwt.decode(token, { complete: true }) || {}).header || {};
+    const kid = typeof header.kid === 'string' && header.kid !== '' ? header.kid : null;
+    const keyData = keys.load(kid ? { kid } : undefined);
+    const candidates = kid
+      ? keyData.allPublicKeys.filter((k) => k.kid === kid)
+      : keyData.allPublicKeys;
 
-    // Try each public key (supports rotation)
-    for (const keyInfo of keyData.allPublicKeys) {
+    for (const keyInfo of candidates) {
       try {
         const decoded = jwt.verify(token, keyInfo.publicKey, {
           algorithms: ['RS256'],

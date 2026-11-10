@@ -234,15 +234,24 @@ function verify(token, opts) {
     throw new Error(`unknown tokenType expectation: ${expected}`);
   }
   const header = decodeHeader(token) || {};
-  const keys = allPublicKeys();
-  const ordered = [];
-  if (header.kid) {
-    const match = keys.find((k) => k.kid === header.kid);
-    if (match) ordered.push(match);
-  }
-  for (const k of keys) if (!ordered.includes(k)) ordered.push(k);
-
+  // A token with a kid is checked against that key only; an unknown kid is
+  // looked up in the shared key set in the background (rate-limited) and
+  // this call fails with err.code KID_UNKNOWN. Tokens without a kid (none are
+  // minted here) are tried against every key.
+  const hasKid = typeof header.kid === 'string' && header.kid !== '';
+  const keys = allPublicKeys(hasKid ? { kid: header.kid } : undefined);
+  let ordered = keys;
   let lastErr;
+  if (hasKid) {
+    const match = keys.find((k) => k.kid === header.kid);
+    ordered = match ? [match] : [];
+    if (!match) {
+      lastErr = new Error(`unknown signing key id ${String(header.kid).slice(0, 64)}`);
+      lastErr.code = 'KID_UNKNOWN';
+      lastErr.kid = header.kid;
+    }
+  }
+
   let decoded;
   let kid;
   for (const k of ordered) {

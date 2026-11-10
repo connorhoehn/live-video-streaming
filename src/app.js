@@ -269,15 +269,12 @@ class Application {
         // 2026-06-03 — see TransportManager.js header comments for the
         // consumer-side BWE collapse this set of knobs defends against.
         // Producer max bumped 1.5Mbps→5Mbps so the SFU's receive-half
-        // doesn't cap a publisher's burst (simulcast + screen-share). The
-        // min/max OUTGOING pair pins the WHEP consumer transport to a
-        // hard floor of 2Mbps regardless of mediasoup's transport-cc
-        // estimator output — without this floor, loopback-TCP fanout
-        // collapses to ~10kbps and only sparse keyframes reach subscribers.
+        // doesn't cap a publisher's burst (simulcast + screen-share). There
+        // is no outgoing floor here: TransportManager applies one only when
+        // LVS_MIN_OUTGOING_BITRATE is set (local dev over loopback TCP).
         maxIncomingBitrate: 5000000,
         initialAvailableOutgoingBitrate: 2500000,
         minimumAvailableOutgoingBitrate: 600000,
-        minOutgoingBitrate: 2000000,
         maxOutgoingBitrate: 5000000,
         ...resolveIceTransportPolicy()
       }
@@ -572,6 +569,14 @@ class Application {
     } catch (error) {
       log.warn({ err: error.message }, 'channel metadata Redis connection failed');
     }
+
+    // Publish this pod's signing public key to the fleet-wide key set so a
+    // token minted here verifies on every pod. Outside the try above: in
+    // production a pod that could not share its key must fail boot.
+    await require('./auth/keys').attachSharedKeyring({
+      redis: this.dependencies.channelRedis,
+      nodeId: this.config.nodeId,
+    });
 
     this.dependencies.channelStore = new ChannelStore({
       redisMesh: this.dependencies.channelRedis,

@@ -7,16 +7,17 @@
  *   POST /api/admin/keys/rotate
  *
  * Validates: opsAuth wiring (missing/wrong bearer, server misconfig
- * posture), happy-path response shape, KEY_GRACE_PERIOD env coercion
- * (default 3600, custom positive integer, NaN-fallback, 0-fallback),
- * rotateKey() throw → 500 with error body, deprecatedKid=null pass-
- * through, and the kids array reflecting allPublicKeys() output order.
+ * posture), happy-path response shape, grace period and scope from the
+ * keyring, 409 when the keyring is not shared in production, 503 when the
+ * shared key set is unreachable, other failures → 500, deprecatedKid=null
+ * pass-through, and the kids array reflecting allPublicKeys() output order.
+ * KEY_GRACE_PERIOD parsing is covered in test/auth/shared-keyring.test.js.
  *
  * Key rotation is a write mutation gated by OPS_TOKEN (Wave 7 two-tier auth).
  * When OPS_TOKEN is unset, opsAuth falls back to ADMIN_TOKEN (backward-compat).
  *
- * Mocks src/auth/keys so the endpoint's destructured (rotateKey,
- * allPublicKeys) bindings are replaced per-test via require.cache
+ * Mocks src/auth/keys so the endpoint's (rotateSigningKeys,
+ * allPublicKeys, retentionSeconds) bindings are replaced per-test via require.cache
  * injection, then re-requires src/api/admin/keys against the stub.
  */
 
@@ -30,14 +31,14 @@ const OPS_AUTH_MODULE_PATH = require.resolve('../../../src/auth/opsAuth');
 
 // ── Module mocking ────────────────────────────────────────────────────────────
 
-function loadAdminKeysWith({ rotateKey, allPublicKeys }) {
+function loadAdminKeysWith({ rotateSigningKeys, allPublicKeys, retentionSeconds = () => 3600 }) {
   require.cache[KEYS_MODULE_PATH] = {
     id: KEYS_MODULE_PATH,
     filename: KEYS_MODULE_PATH,
     loaded: true,
     children: [],
     paths: [],
-    exports: { rotateKey, allPublicKeys },
+    exports: { rotateSigningKeys, allPublicKeys, retentionSeconds },
   };
   // Re-require opsAuth so it picks up the current env vars.
   delete require.cache[OPS_AUTH_MODULE_PATH];
@@ -88,13 +89,17 @@ function req(app, { method, path, token, body = null }) {
 
 // ── Stub helpers ─────────────────────────────────────────────────────────────
 
-function happyStubs({ activeKid = 'kid-new', deprecatedKid = 'kid-old', kids = ['kid-new', 'kid-old'], onRotate } = {}) {
+function happyStubs({
+  activeKid = 'kid-new', deprecatedKid = 'kid-old', kids = ['kid-new', 'kid-old'], onRotate,
+  scope = 'fleet', retireAfter = null, graceSeconds = 3600,
+} = {}) {
   return {
-    rotateKey: () => {
+    rotateSigningKeys: async () => {
       if (typeof onRotate === 'function') onRotate();
-      return { activeKid, deprecatedKid };
+      return { activeKid, deprecatedKid, scope, retireAfter };
     },
     allPublicKeys: () => kids.map((kid) => ({ kid, publicKey: `pub-${kid}` })),
+    retentionSeconds: () => graceSeconds,
   };
 }
 
@@ -154,7 +159,7 @@ async function main() {
 
     // ── Happy-path response shape ────────────────────────────────────────────
 
-    await t('valid token + KEY_GRACE_PERIOD unset → 200 with default 3600s grace', async () => {
+    await t('valid token → 200 with rotation result', async () => {
       let rotateCalled = 0;
       const factory = loadAdminKeysWith(happyStubs({
         activeKid: 'aaaaaaaaaaaaaaaa', deprecatedKid: 'bbbbbbbbbbbbbbbb',
@@ -165,10 +170,10 @@ async function main() {
         method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
       });
       assert.strictEqual(res.status, 200);
-      assert.strictEqual(rotateCalled, 1, 'rotateKey() should be invoked exactly once');
+      assert.strictEqual(rotateCalled, 1, 'rotateSigningKeys() should be invoked exactly once');
       assert.strictEqual(res.body.activeKid, 'aaaaaaaaaaaaaaaa');
       assert.strictEqual(res.body.deprecatedKid, 'bbbbbbbbbbbbbbbb');
-      assert.strictEqual(res.body.gracePeriodSeconds, 3600, 'default grace must be 3600s');
+      assert.strictEqual(res.body.gracePeriodSeconds, 3600, 'grace comes from keys.retentionSeconds()');
       assert.deepStrictEqual(res.body.kids, ['aaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbb']);
       restoreModuleCache();
     });
@@ -186,61 +191,66 @@ async function main() {
       restoreModuleCache();
     });
 
-    // ── KEY_GRACE_PERIOD env coercion ────────────────────────────────────────
+    // ── Grace period and rotation scope ──────────────────────────────────────
 
-    await t('KEY_GRACE_PERIOD=7200 → 200 with gracePeriodSeconds 7200', async () => {
-      process.env.KEY_GRACE_PERIOD = '7200';
-      const factory = loadAdminKeysWith(happyStubs());
+    await t('gracePeriodSeconds and scope come from the keyring', async () => {
+      const factory = loadAdminKeysWith(happyStubs({ graceSeconds: 7200, scope: 'pod' }));
       const res = await req(makeApp(factory), {
         method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
       });
       assert.strictEqual(res.status, 200);
       assert.strictEqual(res.body.gracePeriodSeconds, 7200);
-      delete process.env.KEY_GRACE_PERIOD;
+      assert.strictEqual(res.body.scope, 'pod');
       restoreModuleCache();
     });
 
-    await t('KEY_GRACE_PERIOD="not-a-number" → falls back to 3600 (parseInt NaN || 3600)', async () => {
-      process.env.KEY_GRACE_PERIOD = 'not-a-number';
-      const factory = loadAdminKeysWith(happyStubs());
+    await t('fleet rotation reports scope fleet and the old key retire time', async () => {
+      const retireAfter = Date.UTC(2030, 0, 1);
+      const factory = loadAdminKeysWith(happyStubs({ scope: 'fleet', retireAfter }));
       const res = await req(makeApp(factory), {
         method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
       });
       assert.strictEqual(res.status, 200);
-      assert.strictEqual(res.body.gracePeriodSeconds, 3600);
-      delete process.env.KEY_GRACE_PERIOD;
+      assert.strictEqual(res.body.scope, 'fleet');
+      assert.strictEqual(res.body.retireAfter, new Date(retireAfter).toISOString());
       restoreModuleCache();
     });
 
-    await t('KEY_GRACE_PERIOD="0" → falls back to 3600 (0 is falsy under || coercion)', async () => {
-      process.env.KEY_GRACE_PERIOD = '0';
-      const factory = loadAdminKeysWith(happyStubs());
-      const res = await req(makeApp(factory), {
-        method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
-      });
-      assert.strictEqual(res.status, 200);
-      assert.strictEqual(res.body.gracePeriodSeconds, 3600);
-      delete process.env.KEY_GRACE_PERIOD;
-      restoreModuleCache();
-    });
-
-    await t('KEY_GRACE_PERIOD="60.9" → parseInt yields 60 (decimal truncated)', async () => {
-      process.env.KEY_GRACE_PERIOD = '60.9';
-      const factory = loadAdminKeysWith(happyStubs());
-      const res = await req(makeApp(factory), {
-        method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
-      });
-      assert.strictEqual(res.status, 200);
-      assert.strictEqual(res.body.gracePeriodSeconds, 60);
-      delete process.env.KEY_GRACE_PERIOD;
-      restoreModuleCache();
-    });
-
-    // ── rotateKey error paths ────────────────────────────────────────────────
-
-    await t('rotateKey() throws → 500 with error body', async () => {
+    await t('keyring not shared in production → 409 KEYRING_NOT_SHARED', async () => {
       const factory = loadAdminKeysWith({
-        rotateKey: () => { throw new Error('keypair-generation-failed'); },
+        ...happyStubs(),
+        rotateSigningKeys: async () => {
+          const e = new Error('signing keys are pod-local'); e.code = 'KEYRING_NOT_SHARED'; throw e;
+        },
+      });
+      const res = await req(makeApp(factory), {
+        method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
+      });
+      assert.strictEqual(res.status, 409);
+      assert.strictEqual(res.body.code, 'KEYRING_NOT_SHARED');
+      restoreModuleCache();
+    });
+
+    await t('shared key set unreachable → 503 KEYSET_UNAVAILABLE', async () => {
+      const factory = loadAdminKeysWith({
+        ...happyStubs(),
+        rotateSigningKeys: async () => {
+          const e = new Error('shared key set unavailable: redis not connected'); e.code = 'KEYSET_UNAVAILABLE'; throw e;
+        },
+      });
+      const res = await req(makeApp(factory), {
+        method: 'POST', path: '/api/admin/keys/rotate', token: TOKEN, body: {},
+      });
+      assert.strictEqual(res.status, 503);
+      assert.strictEqual(res.body.code, 'KEYSET_UNAVAILABLE');
+      restoreModuleCache();
+    });
+
+    // ── rotateSigningKeys error paths ────────────────────────────────────────────────
+
+    await t('rotateSigningKeys() throws → 500 with error body', async () => {
+      const factory = loadAdminKeysWith({
+        rotateSigningKeys: async () => { throw new Error('keypair-generation-failed'); },
         allPublicKeys: () => [],
       });
       const res = await req(makeApp(factory), {
@@ -251,10 +261,10 @@ async function main() {
       restoreModuleCache();
     });
 
-    await t('rotateKey() throws → catch swallows before allPublicKeys() is touched', async () => {
+    await t('rotateSigningKeys() throws → catch swallows before allPublicKeys() is touched', async () => {
       let allPubKeysCalled = 0;
       const factory = loadAdminKeysWith({
-        rotateKey: () => { throw new Error('boom'); },
+        rotateSigningKeys: async () => { throw new Error('boom'); },
         allPublicKeys: () => { allPubKeysCalled++; return []; },
       });
       const res = await req(makeApp(factory), {
@@ -262,11 +272,11 @@ async function main() {
       });
       assert.strictEqual(res.status, 500);
       assert.strictEqual(allPubKeysCalled, 0,
-        'allPublicKeys() must NOT be called when rotateKey() throws — guard against double work in the failure path');
+        'allPublicKeys() must NOT be called when rotateSigningKeys() throws — guard against double work in the failure path');
       restoreModuleCache();
     });
 
-    // ── Edge cases on the rotateKey return shape ─────────────────────────────
+    // ── Edge cases on the rotation result shape ─────────────────────────────
 
     await t('deprecatedKid=null (no prior key, first rotation) → 200 with null pass-through', async () => {
       const factory = loadAdminKeysWith(happyStubs({
@@ -284,7 +294,7 @@ async function main() {
 
     await t('allPublicKeys() empty → 200 with kids: []', async () => {
       const factory = loadAdminKeysWith({
-        rotateKey: () => ({ activeKid: 'kx', deprecatedKid: null }),
+        rotateSigningKeys: async () => ({ activeKid: 'kx', deprecatedKid: null, scope: 'pod' }),
         allPublicKeys: () => [],
       });
       const res = await req(makeApp(factory), {

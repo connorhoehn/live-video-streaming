@@ -464,6 +464,8 @@ function createProbes(deps = {}, opts = {}) {
       if (!clusterJoined(deps)) return { ok: false, reason: 'cluster_not_joined' };
       const redisOk = await cached('redis', () => redisReady(deps));
       if (!redisOk) return { ok: false, reason: 'redis_unavailable' };
+      // Do not take traffic until peers can verify tokens this pod signs.
+      if (!require('../auth/keys').signingKeysReady()) return { ok: false, reason: 'signing_keys_unpublished' };
       // Re-check: a drain may have started while the probes were in flight.
       if (lifecycle.isDraining()) return { ok: false, reason: 'draining' };
       return { ok: true };
