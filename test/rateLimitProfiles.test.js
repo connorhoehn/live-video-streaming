@@ -1,39 +1,43 @@
 /**
- * Tests for the v3.1 RateLimitProfile system.
+ * Rate-limit profiles (src/middleware/rateLimitProfiles/profiles.js) and the
+ * route limiters built from them (createRouteLimiter):
  *
- * Covers:
- *   - Profile resolution (channel → env → default)
- *   - Key strategies (ip / arn+mid / cold-or-warm / transportId)
- *   - createRouteLimiter mount + invocation (cold + warm gates)
- *   - Legacy backwards-compat (in-memory limiter still works)
+ *   - profile resolution (channel → env → production)
+ *   - every route is defined by every profile; unknown names fail at build
+ *   - each route limits at its configured max, keyed as configured, and
+ *     answers 429 with Retry-After and the { error, retryAfter } body
+ *   - addressMax applies to unauthenticated / failed-auth requests
+ *   - whep.patch limits per transport with a per-address ceiling
+ *   - hangout-dev scales limits; legacy-ip and internal-test turn gates off
  */
 
 'use strict';
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
-const jwt = require('jsonwebtoken');
-const { strategies, getStrategy } = require('../src/middleware/rateLimitProfiles/keyStrategies');
-const { profiles, resolveProfile, production, hangoutDev, legacyIp } = require('../src/middleware/rateLimitProfiles/profiles');
-const { createRouteLimiter, _InMemoryRateLimiter } = require('../src/middleware/rateLimit');
+const { sign } = require('../src/auth/participantTokens');
+const { profiles, resolveProfile, production, hangoutDev, legacyIp, internalTest, ROUTES } = require('../src/middleware/rateLimitProfiles/profiles');
+const { createRouteLimiter } = require('../src/middleware/rateLimit');
 
-function mockReq({ ip = '1.2.3.4', arn, mid, params = {}, body = {} } = {}) {
-  const req = {
-    ip,
-    socket: { remoteAddress: ip },
-    params: { ...params, ...(arn ? { arn: encodeURIComponent(arn) } : {}) },
-    body,
+let seq = 0;
+function uniqueAddr() {
+  seq += 1;
+  return `100.64.${(seq >> 8) & 255}.${seq & 255}`;
+}
+
+function mockReq({ addr, arn, token, params = {} } = {}) {
+  const r = {
+    socket: { remoteAddress: addr || uniqueAddr() },
     headers: {},
+    params: { ...params, ...(arn ? { arn: encodeURIComponent(arn) } : {}) },
+    query: {},
   };
-  if (mid) {
-    const token = jwt.sign({ mid, arn: arn || 'arn:t:c:1' }, 'test-secret');
-    req.headers.authorization = `Bearer ${token}`;
-  }
-  return req;
+  if (token) r.headers.authorization = `Bearer ${token}`;
+  return r;
 }
 
 function mockRes() {
-  const res = {
+  return {
     statusCode: 200,
     headers: {},
     body: null,
@@ -41,67 +45,29 @@ function mockRes() {
     set(k, v) { this.headers[k] = v; return this; },
     json(b) { this.body = b; return this; },
   };
-  return res;
 }
 
-describe('keyStrategies', () => {
-  it('ip strategy keys by client IP', () => {
-    const fn = getStrategy('ip');
-    assert.strictEqual(fn(mockReq({ ip: '10.0.0.1' })), 'ip:10.0.0.1');
-    // IPv6 mapped IPv4 prefix is stripped
-    assert.strictEqual(fn(mockReq({ ip: '::ffff:10.0.0.1' })), 'ip:10.0.0.1');
-  });
+async function drive(mw, makeReq, n) {
+  let passed = 0;
+  let last = null;
+  for (let i = 0; i < n; i++) {
+    const res = mockRes();
+    await mw(makeReq(i), res, () => { passed += 1; });
+    last = res;
+  }
+  return { passed, last };
+}
 
-  it('arn+mid uses warm key when JWT mid present', () => {
-    const fn = getStrategy('arn+mid');
-    const key = fn(mockReq({ ip: '1.1.1.1', arn: 'arn:t:c:99', mid: 'm-abc' }));
-    assert.strictEqual(key, 'warm:arn:t:c:99:m-abc');
-  });
+function assertRefused(res, cfg) {
+  assert.strictEqual(res.statusCode, 429);
+  const retryAfter = Number(res.headers['Retry-After']);
+  assert.ok(Number.isInteger(retryAfter) && retryAfter >= 1 && retryAfter <= Math.ceil(cfg.windowMs / 1000),
+    `Retry-After ${res.headers['Retry-After']} within the window`);
+  assert.deepStrictEqual(res.body, { error: cfg.message, retryAfter });
+  assert.strictEqual(res.headers['X-RateLimit-Remaining'], '0');
+}
 
-  it('arn+mid falls back to cold when no JWT', () => {
-    const fn = getStrategy('arn+mid');
-    const key = fn(mockReq({ ip: '1.1.1.1', arn: 'arn:t:c:99' }));
-    assert.strictEqual(key, 'cold:arn:t:c:99:1.1.1.1');
-  });
-
-  it('cold-or-warm returns null for authenticated requests (skip gate)', () => {
-    const fn = getStrategy('cold-or-warm');
-    assert.strictEqual(fn(mockReq({ mid: 'm-x', arn: 'arn:t:c:1' })), null);
-  });
-
-  it('cold-or-warm returns IP-keyed bucket for unauthenticated requests', () => {
-    const fn = getStrategy('cold-or-warm');
-    assert.strictEqual(fn(mockReq({ ip: '5.5.5.5' })), 'cold-whip:5.5.5.5');
-  });
-
-  it('cold-or-warm treats admin token as cold (no mid)', () => {
-    const fn = getStrategy('cold-or-warm');
-    const req = mockReq({ ip: '5.5.5.5' });
-    req.headers.authorization = 'Bearer admin';
-    assert.strictEqual(fn(req), 'cold-whip:5.5.5.5');
-  });
-
-  it('transportId keys by route param', () => {
-    const fn = getStrategy('transportId');
-    assert.strictEqual(fn(mockReq({ params: { transportId: 't-xyz' } })), 'tid:t-xyz');
-  });
-
-  it('transportId falls back to ip when not in params', () => {
-    const fn = getStrategy('transportId');
-    assert.strictEqual(fn(mockReq({ ip: '7.7.7.7' })), 'ip:7.7.7.7');
-  });
-
-  it('arn+mid ignores forged signatures (used for keying only)', () => {
-    // Forged JWT — keyer just decodes claims, doesn't verify. Bearer
-    // auth downstream still rejects. Key bucket is still mid-based
-    // so a forged-but-unique bucket is fine.
-    const forged = jwt.sign({ mid: 'm-forged', arn: 'arn:t:c:1' }, 'wrong-secret');
-    const req = mockReq({ ip: '1.1.1.1', arn: 'arn:t:c:1' });
-    req.headers.authorization = `Bearer ${forged}`;
-    const fn = getStrategy('arn+mid');
-    assert.strictEqual(fn(req), 'warm:arn:t:c:1:m-forged');
-  });
-});
+const limiter = (route, opts = {}) => createRouteLimiter({}, route, { trust: {}, redis: null, ...opts });
 
 describe('resolveProfile', () => {
   it('returns production by default', () => {
@@ -112,151 +78,157 @@ describe('resolveProfile', () => {
     assert.strictEqual(resolveProfile({ envName: 'hangout-dev' }).name, 'hangout-dev');
   });
 
-  it('falls back to production when env name is unknown', () => {
+  it('falls back to production when the env name is unknown', () => {
     assert.strictEqual(resolveProfile({ envName: 'no-such-profile' }).name, 'production');
   });
 
-  it('honors channel.rateLimitProfile override over env', () => {
-    const channel = { rateLimitProfile: 'hangout-dev' };
-    assert.strictEqual(resolveProfile({ channel, envName: 'production' }).name, 'hangout-dev');
+  it('honours channel.rateLimitProfile over env', () => {
+    assert.strictEqual(resolveProfile({ channel: { rateLimitProfile: 'hangout-dev' }, envName: 'production' }).name, 'hangout-dev');
   });
 });
 
 describe('profile shapes', () => {
-  it('production gates whip.warm at 30/min keyed on arn+mid', () => {
-    assert.strictEqual(production.routes['whip.warm'].max, 30);
-    assert.strictEqual(production.routes['whip.warm'].key, 'arn+mid');
-    assert.strictEqual(production.routes['whip.warm'].windowMs, 60_000);
+  it('every profile defines every route (null = gate off)', () => {
+    for (const p of Object.values(profiles)) {
+      assert.deepStrictEqual(Object.keys(p.routes).sort(), [...ROUTES].sort(), p.name);
+    }
   });
 
-  it('production gates whip.cold at 10/min keyed on cold-or-warm', () => {
-    assert.strictEqual(production.routes['whip.cold'].max, 10);
-    assert.strictEqual(production.routes['whip.cold'].key, 'cold-or-warm');
+  it('every profile exempts server credentials', () => {
+    for (const p of Object.values(profiles)) assert.strictEqual(p.exempt.serverCredentials, true, p.name);
   });
 
-  it('production gates whep.create at 60/min keyed on arn+mid', () => {
-    assert.strictEqual(production.routes['whep.create'].max, 60);
-    assert.strictEqual(production.routes['whep.create'].key, 'arn+mid');
+  it('production keeps the WHIP/WHEP limits and keys them on verified identity', () => {
+    assert.deepStrictEqual(
+      ['whip.cold', 'whip.warm', 'whep.create'].map((r) => [production.routes[r].max, production.routes[r].key]),
+      [[10, 'cold-or-warm'], [30, 'arn+identity'], [60, 'arn+identity']],
+    );
   });
 
-  it('hangout-dev bumps maxes 10x without changing key strategies', () => {
-    assert.strictEqual(hangoutDev.routes['whep.create'].max, 600);
-    assert.strictEqual(hangoutDev.routes['whep.create'].key, production.routes['whep.create'].key);
+  it('there is no WHIP PATCH gate (no WHIP PATCH route exists)', () => {
+    assert.ok(!ROUTES.includes('whip.patch'));
+    assert.throws(() => createRouteLimiter({}, 'whip.patch'), /unknown rate-limit route/);
   });
 
-  it('legacy-ip mirrors pre-v3.1 IP-keyed behavior', () => {
-    assert.strictEqual(legacyIp.routes['whip.cold'].max, 5);
+  it('hangout-dev scales every limit 10x and keeps key strategies', () => {
+    for (const route of ROUTES) {
+      const p = production.routes[route];
+      const h = hangoutDev.routes[route];
+      assert.strictEqual(h.max, p.max * 10, route);
+      assert.strictEqual(h.key, p.key, route);
+      if (p.addressMax) assert.strictEqual(h.addressMax, p.addressMax * 10, route);
+    }
+  });
+
+  it('legacy-ip keeps the old address-keyed WHIP/WHEP gates and nothing else', () => {
     assert.strictEqual(legacyIp.routes['whip.cold'].key, 'ip');
     assert.strictEqual(legacyIp.routes['whep.create'].max, 30);
-    assert.strictEqual(legacyIp.routes['whep.create'].key, 'ip');
+    for (const route of ROUTES.filter((r) => !['whip.cold', 'whip.warm', 'whep.create'].includes(r))) {
+      assert.strictEqual(legacyIp.routes[route], null, route);
+    }
+  });
+
+  it('internal-test turns every gate off', async () => {
+    for (const route of ROUTES) {
+      const mw = createRouteLimiter({}, route, { profile: internalTest, trust: {}, redis: null });
+      const r = await drive(mw, () => mockReq({}), 3);
+      assert.strictEqual(r.passed, 3, route);
+    }
   });
 });
 
-describe('createRouteLimiter', () => {
-  function nextCalled() {
-    const cb = { count: 0 };
-    cb.fn = () => { cb.count += 1; };
-    return cb;
+const IDENTITY_ROUTES = ROUTES.filter((r) => production.routes[r].key === 'identity');
+
+describe('identity-keyed route limits', () => {
+  it('covers the control-plane routes', () => {
+    assert.deepStrictEqual(IDENTITY_ROUTES.sort(), [
+      'channel.create', 'channel.delete', 'chat.ban', 'chat.event', 'key.rotate',
+      'recording.compose', 'session.lifecycle', 'tap.create',
+      'token.chat', 'token.participant', 'token.playback',
+    ]);
+  });
+
+  for (const route of IDENTITY_ROUTES) {
+    const cfg = production.routes[route];
+
+    it(`${route}: a verified caller gets ${cfg.max}/${cfg.windowMs / 1000}s, then 429 + Retry-After`, async () => {
+      const arn = `arn:t:c:${route}-${Date.now()}`;
+      const tok = sign({ arn, role: 'publisher', userId: `u-${route}` });
+      const mw = limiter(route);
+      const r = await drive(mw, () => mockReq({ arn, token: tok }), cfg.max + 1);
+      assert.strictEqual(r.passed, cfg.max);
+      assertRefused(r.last, cfg);
+    });
+
+    it(`${route}: unauthenticated callers get addressMax ${cfg.addressMax} per address`, async () => {
+      const addr = uniqueAddr();
+      const mw = limiter(route);
+      const r = await drive(mw, () => mockReq({ addr, arn: 'arn:t:c:anon' }), cfg.addressMax + 1);
+      assert.strictEqual(r.passed, cfg.addressMax);
+      assertRefused(r.last, cfg);
+    });
   }
+});
 
-  it('production whip.warm allows authenticated requests up to 30/min', async () => {
-    const deps = {};
-    const mw = createRouteLimiter(deps, 'whip.warm');
-    // Distinct (arn, mid) per request to avoid coupling to the shared
-    // in-memory backend across tests.
-    const arn = `arn:t:c:warm-${Date.now()}`;
-    let passed = 0;
-    let blocked = 0;
-    for (let i = 0; i < 31; i++) {
-      const req = mockReq({ ip: '1.1.1.1', arn, mid: 'm-warm' });
-      // Express decodeURIComponent happens upstream; mirror it:
-      req.params.arn = arn;
-      const res = mockRes();
-      const next = nextCalled();
-      await mw(req, res, next.fn);
-      if (res.statusCode === 429) blocked += 1; else passed += 1;
-    }
-    assert.strictEqual(passed, 30, 'first 30 pass');
-    assert.strictEqual(blocked, 1, '31st is 429');
+describe('WHIP / WHEP gates', () => {
+  it('whip.cold limits unauthenticated publishes per address at 10/min', async () => {
+    const addr = uniqueAddr();
+    const r = await drive(limiter('whip.cold'), () => mockReq({ addr }), 11);
+    assert.strictEqual(r.passed, 10);
+    assertRefused(r.last, production.routes['whip.cold']);
   });
 
-  it('production whip.cold skips gate when authenticated (cold-or-warm returns null)', async () => {
-    const deps = {};
-    const mw = createRouteLimiter(deps, 'whip.cold');
-    // Authenticated: cold-or-warm strategy returns null, gate skipped.
-    const arn = `arn:t:c:cold-skip-${Date.now()}`;
-    let passed = 0;
-    for (let i = 0; i < 50; i++) {
-      const req = mockReq({ ip: '2.2.2.2', arn, mid: 'm-skip' });
-      req.params.arn = arn;
-      const res = mockRes();
-      const next = nextCalled();
-      await mw(req, res, next.fn);
-      if (res.statusCode !== 429) passed += 1;
-    }
-    assert.strictEqual(passed, 50, 'all 50 pass when authenticated (cold gate skipped)');
+  it('whep.create limits anonymous viewers per (channel, address)', async () => {
+    const addr = uniqueAddr();
+    const mw = limiter('whep.create');
+    const a = await drive(mw, () => mockReq({ addr, arn: 'arn:t:c:pub-a' }), 61);
+    const b = await drive(mw, () => mockReq({ addr, arn: 'arn:t:c:pub-b' }), 1);
+    assert.strictEqual(a.passed, 60);
+    assertRefused(a.last, production.routes['whep.create']);
+    assert.strictEqual(b.passed, 1, 'another channel has its own bucket');
   });
 
-  it('production whip.cold gates unauthenticated requests at 10/min per IP', async () => {
-    const deps = {};
-    const mw = createRouteLimiter(deps, 'whip.cold');
-    let passed = 0;
-    let blocked = 0;
-    const distinctIp = `9.9.9.${Math.floor(Math.random() * 256)}`;
-    for (let i = 0; i < 11; i++) {
-      const req = mockReq({ ip: distinctIp });
-      const res = mockRes();
-      const next = nextCalled();
-      await mw(req, res, next.fn);
-      if (res.statusCode === 429) blocked += 1; else passed += 1;
-    }
-    assert.strictEqual(passed, 10, 'first 10 pass');
-    assert.strictEqual(blocked, 1, '11th is 429');
+  it('whep.patch limits per transport (20 per 10s)', async () => {
+    const addr = uniqueAddr();
+    const mw = limiter('whep.patch');
+    const t1 = await drive(mw, () => mockReq({ addr, params: { transportId: 't-one' } }), 21);
+    const t2 = await drive(mw, () => mockReq({ addr, params: { transportId: 't-two' } }), 1);
+    assert.strictEqual(t1.passed, 20);
+    assertRefused(t1.last, production.routes['whep.patch']);
+    assert.strictEqual(t2.passed, 1, 'a neighbouring transport is unaffected');
   });
 
-  it('hangout-dev profile lifts the gate 10x', async () => {
-    const deps = {};
-    const mw = createRouteLimiter(deps, 'whip.warm', { profile: hangoutDev });
+  it('whep.patch caps made-up transport ids with the per-address ceiling', async () => {
+    const addr = uniqueAddr();
+    const small = {
+      ...production,
+      routes: { ...production.routes, 'whep.patch': { ...production.routes['whep.patch'], ceiling: { windowMs: 60_000, max: 5 } } },
+    };
+    const mw = createRouteLimiter({}, 'whep.patch', { profile: small, trust: {}, redis: null });
+    const r = await drive(mw, (i) => mockReq({ addr, params: { transportId: `fake-${i}` } }), 6);
+    assert.strictEqual(r.passed, 5);
+    assert.strictEqual(r.last.statusCode, 429);
+    assert.ok(Number(r.last.headers['Retry-After']) >= 1);
+  });
+
+  it('hangout-dev lifts the WHIP warm gate 10x', async () => {
     const arn = `arn:t:c:hd-${Date.now()}`;
-    let passed = 0;
-    for (let i = 0; i < 60; i++) {
-      const req = mockReq({ ip: '3.3.3.3', arn, mid: 'm-hd' });
-      req.params.arn = arn;
-      const res = mockRes();
-      const next = nextCalled();
-      await mw(req, res, next.fn);
-      if (res.statusCode !== 429) passed += 1;
-    }
-    assert.strictEqual(passed, 60, 'first 60 all pass under hangout-dev');
+    const tok = sign({ arn, role: 'publisher', userId: 'u-hd' });
+    const mw = createRouteLimiter({}, 'whip.warm', { profile: hangoutDev, trust: {}, redis: null });
+    const r = await drive(mw, () => mockReq({ arn, token: tok }), 60);
+    assert.strictEqual(r.passed, 60);
   });
 
-  it('routes configured null in the profile become no-ops', async () => {
-    const deps = {};
-    const mw = createRouteLimiter(deps, 'whip.patch', { profile: legacyIp });
-    const req = mockReq({ ip: '4.4.4.4' });
+  it('routes configured null in the profile become pass-throughs', async () => {
+    const mw = createRouteLimiter({}, 'token.participant', { profile: legacyIp, trust: {}, redis: null });
+    const r = await drive(mw, () => mockReq({}), 50);
+    assert.strictEqual(r.passed, 50);
+  });
+
+  it('allowed responses carry X-RateLimit-Limit / Remaining', async () => {
     const res = mockRes();
-    const next = nextCalled();
-    await mw(req, res, next.fn);
-    assert.strictEqual(next.count, 1, 'no-op middleware calls next()');
-    assert.strictEqual(res.statusCode, 200);
-  });
-
-  it('two-tab dev case: same IP, distinct mids → distinct buckets', async () => {
-    const deps = {};
-    const mw = createRouteLimiter(deps, 'whep.create');
-    const arn = `arn:t:c:two-tab-${Date.now()}`;
-    let passedA = 0; let passedB = 0;
-    for (let i = 0; i < 60; i++) {
-      const reqA = mockReq({ ip: '1.1.1.1', arn, mid: 'm-tabA' });
-      const reqB = mockReq({ ip: '1.1.1.1', arn, mid: 'm-tabB' });
-      reqA.params.arn = arn; reqB.params.arn = arn;
-      const resA = mockRes(); const resB = mockRes();
-      await mw(reqA, resA, () => {});
-      await mw(reqB, resB, () => {});
-      if (resA.statusCode !== 429) passedA += 1;
-      if (resB.statusCode !== 429) passedB += 1;
-    }
-    assert.strictEqual(passedA, 60, 'tab A all pass — its own bucket');
-    assert.strictEqual(passedB, 60, 'tab B all pass — separate bucket');
+    await limiter('whip.cold')(mockReq({}), res, () => {});
+    assert.strictEqual(res.headers['X-RateLimit-Limit'], '10');
+    assert.strictEqual(res.headers['X-RateLimit-Remaining'], '9');
   });
 });
