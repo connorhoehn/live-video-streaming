@@ -37,6 +37,18 @@ function mockRedisClient() {
     sIsMember: async (key, userId) => {
       return banSets[key] ? banSets[key].has(userId) : false;
     },
+    // node-redis MULTI: queue commands, run them in order on exec().
+    multi() {
+      const client = this;
+      const queued = [];
+      const m = new Proxy({}, {
+        get(_, name) {
+          if (name === 'exec') return async () => { const out = []; for (const [n, a] of queued) out.push(await client[n](...a)); return out; };
+          return (...args) => { queued.push([name, args]); return m; };
+        },
+      });
+      return m;
+    },
     sMembers: async (key) => {
       return banSets[key] ? Array.from(banSets[key]) : [];
     },

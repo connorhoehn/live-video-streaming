@@ -158,6 +158,14 @@ spec:
                   name: sfu-secrets
                   key: pickoff-secret
                   optional: true
+            # Authenticates entries in the shared signing-key set in Redis, so
+            # write access to Redis is not enough to add a verification key.
+            - name: JWT_KEYSET_MAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: sfu-secrets
+                  key: keyset-mac-secret
+                  optional: true
             # Webhook signing. The image runs NODE_ENV=production, where no
             # webhook is sent at all without it.
             - name: LVS_WEBHOOK_SECRET

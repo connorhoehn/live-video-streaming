@@ -120,6 +120,7 @@ Each Secret is referenced the same way: `secretKeyRef` per env var (no
 | Key | Env var | Without it | Needed for |
 |---|---|---|---|
 | `pickoff-secret` | `LVS_PICKOFF_SECRET` | inter-pod hop markers are never trusted: a proxied WHIP/WHEP that lands on a non-owner pod gets 503, and load-aware placement redirects and 307 pickoff never happen. Boot fails if `LVS_ADMISSION_PICKOFF_307=true` | **any cluster with more than one SFU pod** (ec2) |
+| `keyset-mac-secret` | `JWT_KEYSET_MAC_SECRET` | entries in the shared signing-key set in Redis are not authenticated, so anyone who can write to Redis (it runs without auth) could add a key and mint tokens | **any cluster with more than one SFU pod** (ec2) |
 | `webhook-secret` | `LVS_WEBHOOK_SECRET` | the image runs `NODE_ENV=production`, where no webhook is sent at all | any environment that consumes webhooks (gateway, platform-api) — local too |
 | `ops-token` | `OPS_TOKEN` | mutations (channel create/delete, drain, quotas, disconnects) accept `ADMIN_TOKEN` instead; the preStop drain falls back to it too | separating the ops credential from the admin one (recommended, not required) |
 | `service-token` | `LVS_SERVICE_TOKEN` | `/api/sessions` answers 401 to everyone | platform-api (it must send the same value as its `VIDEO_SERVICE_TOKEN`) |
@@ -131,6 +132,7 @@ leaves the variable unset). Every SFU pod must see the same values:
 ```
 kubectl -n live-streaming create secret generic sfu-secrets \
   --from-literal=pickoff-secret="$(openssl rand -hex 32)" \
+  --from-literal=keyset-mac-secret="$(openssl rand -hex 32)" \
   --from-literal=webhook-secret="$(openssl rand -hex 32)" \
   --from-literal=ops-token="$(openssl rand -hex 32)" \
   --from-literal=service-token='<platform-api VIDEO_SERVICE_TOKEN>' \
