@@ -19,6 +19,8 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | SEC-4 | 0e500f5 | SendEvent accepts only the admin token, service token or the channel's stream key; participant and chat tokens get 403. No known caller found in this or the sibling repos. No rate limit added yet (API-1). |
 | SEC-14 | 0e500f5 | Token TTLs must be positive integers and are clamped: participant 14 days, playback 1 day, chat 180 minutes (`LVS_PARTICIPANT_TOKEN_MAX_TTL_SECONDS`, `LVS_PLAYBACK_TOKEN_MAX_TTL_SECONDS`, `LVS_CHAT_TOKEN_MAX_SESSION_MINUTES`). Bad values now return 400. |
 | SEC-9 | 0e500f5 | Session token refresh mints with the role recorded at join. A different `role` in the body returns 409. Side effect: a publisher refreshing without `role` now keeps publisher (it used to be downgraded to subscriber). |
+| REC-1 | ed6609a | A failed segment upload no longer deletes the recording. The record is persisted with `uploadStatus: pending`, the local file is kept, and a successful retry fills in `segments[]` and then sends `recording.completed`. If the retry gives up the record shows `uploadStatus: failed`, the local file stays, and no completed webhook is sent. |
+| REC-5 | ed6609a | Lease bookkeeping only: the heartbeat refreshes leases by recording id and per-peer recordings register one. Recovering an orphaned recording's media is still open (needs REC-4). |
 
 ## Skipped
 
@@ -30,5 +32,6 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | ID | Decision required |
 |---|---|
 | CI-1 | GitHub Actions is disabled in the repo settings. Not changed overnight because it is an account-level setting; enable it under Settings → Actions once the runner changes (CI-2, CI-3) are in. |
+| REC-2 | **Should a channel with no recording profile record?** Not fixed. An explicit `recordingProfile: 'none'` and "no profile set" are stored identically, because `channelStore.js:98` writes the resolved default (`none`) back onto the config. Gating on `none` would stop every channel created without a profile from recording; today those channels do record. Decide: (a) `none` means off for everyone, or (b) stop persisting the filled-in default so explicit `none` can be told apart. The sessions API always sets `dm` or `hangout`, so this mainly affects channels created directly. |
 | SEC-9 | Check platform-api `videoSessions.ts:1020,1055`: it forwards the browser's `role` on refresh. That is now refused with 409 when it differs from the joined role. If viewer-to-publisher promotion should exist, it needs an explicit promote endpoint (IVS-11 / INT-4). |
 | SEC-12 | **Action in platform-api (sibling repo, not edited):** `src/routes/voiceCapture.ts:139-150` and its `/dictate/*` calls must send `X-Live-Captions-Secret`. Until then run the live-captions sidecar with `INSECURE_DEV_MODE=true` or dictation gets 401. The LVS tap sender (`src/taps/TapManager.js:504,664`) is being updated in this repo as a follow-up. |
