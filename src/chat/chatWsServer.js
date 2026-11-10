@@ -3,6 +3,14 @@ const url = require('url');
 const { WebSocketServer } = require('ws');
 const { verify, hasCapability, hasChatCapability } = require('../auth/participantTokens');
 const { CLOSE_BANNED } = require('./ChatHub');
+const {
+  ChatLimitError,
+  MAX_IDENTIFIER_LENGTH,
+  errorFrame,
+  readChatLimits,
+  validateDeleteInput,
+  validateDisconnectInput,
+} = require('./chatLimits');
 const log = require('../log').child({ subsystem: 'chat-ws' });
 const { traceContextFromHeader } = require('../middleware/traceContext');
 const { incAuthQueryToken } = require('../observability/metrics');
@@ -70,8 +78,18 @@ function extractToken(req, query) {
   return { token: null, queryParamDisabled: false };
 }
 
-function attach(httpServer, { chatHub, secret, historyLimit = 50 }) {
-  const wss = new WebSocketServer({ noServer: true });
+// ws's own default, used when CHAT_MAX_PAYLOAD_BYTES is set to "no limit":
+// ws treats 0 as truly unbounded, which is never wanted on a public socket.
+const WS_DEFAULT_MAX_PAYLOAD = 100 * 1024 * 1024;
+
+function attach(httpServer, { chatHub, secret, historyLimit = 50, limits }) {
+  const chatLimits = limits || (chatHub && chatHub.limits) || readChatLimits();
+  // A frame larger than this is refused by ws itself: the socket is closed
+  // with 1009 (message too big) before the frame is buffered or parsed.
+  const maxPayload = Number.isFinite(chatLimits.maxPayloadBytes)
+    ? chatLimits.maxPayloadBytes
+    : WS_DEFAULT_MAX_PAYLOAD;
+  const wss = new WebSocketServer({ noServer: true, maxPayload });
 
   httpServer.on('upgrade', (req, socket, head) => {
     const parsed = parseUrl(req.url);
@@ -172,28 +190,43 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50 }) {
       let msg;
       try { msg = JSON.parse(raw.toString()); }
       catch { return ws.send(ERR_MALFORMED); }
-      const action = String(msg.Action || '').toUpperCase();
-      const requestId = msg.RequestId;
+      // Valid JSON that is not an object (`null`, `42`, `[]`) is as
+      // malformed as invalid JSON; reading msg.Action off null would throw
+      // outside the try below.
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return ws.send(ERR_MALFORMED);
+      // Only a short string RequestId is echoed back; anything else is
+      // rejected by the per-action validation.
+      const requestId = (typeof msg.RequestId === 'string' && msg.RequestId.length <= MAX_IDENTIFIER_LENGTH) ? msg.RequestId : undefined;
+      const action = typeof msg.Action === 'string' && msg.Action.length <= 64 ? msg.Action.toUpperCase() : '';
       try {
         if (action === 'SEND_MESSAGE') {
           if (!hasCapability(payload, 'SEND_MESSAGE')) {
             return ws.send(JSON.stringify({ Type: 'ERROR', RequestId: requestId, ErrorCode: 403, ErrorMessage: 'capability denied' }));
           }
-          await chatHub.sendMessage({ arn, userInfo, content: String(msg.Content || ''), attributes: msg.Attributes, requestId });
+          const content = msg.Content === undefined || msg.Content === null ? '' : msg.Content;
+          await chatHub.sendMessage({ arn, userInfo, content, attributes: msg.Attributes, requestId: msg.RequestId });
         } else if (action === 'DELETE_MESSAGE') {
           if (!hasCapability(payload, 'DELETE_MESSAGE')) {
             return ws.send(JSON.stringify({ Type: 'ERROR', RequestId: requestId, ErrorCode: 403, ErrorMessage: 'capability denied' }));
           }
+          validateDeleteInput({ messageId: msg.Id, reason: msg.Reason, requestId: msg.RequestId }, chatLimits);
           await chatHub.deleteMessage({ arn, messageId: msg.Id, reason: msg.Reason });
         } else if (action === 'DISCONNECT_USER') {
           if (!hasCapability(payload, 'DISCONNECT_USER')) {
             return ws.send(JSON.stringify({ Type: 'ERROR', RequestId: requestId, ErrorCode: 403, ErrorMessage: 'capability denied' }));
           }
+          validateDisconnectInput({ userId: msg.UserId, reason: msg.Reason, requestId: msg.RequestId }, chatLimits);
           await chatHub.disconnectUser({ arn, userId: msg.UserId, reason: msg.Reason });
         } else {
           ws.send(JSON.stringify({ Type: 'ERROR', RequestId: requestId, ErrorCode: 400, ErrorMessage: `unknown action ${action}` }));
         }
       } catch (e) {
+        if (e instanceof ChatLimitError) {
+          connLog.debug({ action, violation: e.violation, errorCode: e.errorCode }, 'chat limit violation');
+          return ws.send(JSON.stringify(errorFrame({
+            requestId, errorCode: e.errorCode, errorMessage: e.message, retryAfterMs: e.retryAfterMs,
+          })));
+        }
         ws.send(JSON.stringify({ Type: 'ERROR', RequestId: requestId, ErrorCode: 500, ErrorMessage: e.message }));
       }
     });

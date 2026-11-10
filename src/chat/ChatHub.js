@@ -5,6 +5,14 @@
 
 const crypto = require('crypto');
 const log = require('../log').child({ subsystem: 'chat-hub' });
+const {
+  ChatLimitError,
+  ChatSendLimiter,
+  VERDICT_SLOW_MODE,
+  errorFrame,
+  readChatLimits,
+  validateSendInput,
+} = require('./chatLimits');
 
 const HISTORY_CAP = 100;
 const BUS_NAMESPACE = 'chat-bus:'; // bus channel = `chat-bus:<arn>`
@@ -20,14 +28,23 @@ const BUS_NONCE_FIELD = '_busNonce';
 // WebSocket close codes sent to chat clients.
 const CLOSE_DISCONNECTED_BY_ADMIN = 4001;
 const CLOSE_BANNED = 4003;
+// Closed because the same user opened more sockets on this channel than
+// CHAT_MAX_CONNECTIONS_PER_USER allows; the newest socket stays open.
+// Clients should not auto-reconnect on this code.
+const CLOSE_TOO_MANY_CONNECTIONS = 4029;
+
+// Token capabilities that make a user a moderator: exempt from slow mode.
+const MODERATOR_CAPABILITIES = ['DELETE_MESSAGE', 'DISCONNECT_USER'];
 
 function busChannelFor(arn) {
   return BUS_NAMESPACE + arn;
 }
 
 class ChatHub {
-  constructor({ redisMesh } = {}) {
+  constructor({ redisMesh, limits } = {}) {
     this.redisMesh = redisMesh;
+    this.limits = limits || readChatLimits();
+    this.sendLimiter = new ChatSendLimiter({ getRedis: () => this.redisMesh, limits: this.limits });
     this.channels = new Map(); // arn -> Set<{ws, userInfo}>
     this._busSubscriber = null;
     this._busSubArns = new Set();           // arns we've SUBSCRIBE'd on the bus
@@ -60,6 +77,13 @@ class ChatHub {
         throw err;
       }
     }
+    // Connection cap: the oldest socket goes, the new one stays. With no
+    // server-side heartbeat a dropped network leaves half-open sockets that
+    // linger until TCP gives up; refusing the newest would lock a user out
+    // of their own reconnect for that long. Counted per pod: the cap guards
+    // this pod's memory and file descriptors, and message allowance is
+    // bounded cluster-wide by the send limiter, not by socket count.
+    if (userId) this._evictOldestUserSockets(arn, userId, this.limits.maxConnectionsPerUser - 1);
     const entry = { ws, userInfo: userInfo || {} };
     this._set(arn).add(entry);
     ws._chatEntry = entry;
@@ -121,6 +145,34 @@ class ChatHub {
     }
     if (s.size === 0) this.channels.delete(arn);
     return closed;
+  }
+
+  /**
+   * Close `userId`'s oldest local sockets on `arn` until at most `keep`
+   * remain. Each closed socket gets an ERROR frame first, then close code
+   * 4029. Returns the number closed.
+   */
+  _evictOldestUserSockets(arn, userId, keep) {
+    if (!Number.isFinite(keep)) return 0;
+    const s = this.channels.get(arn);
+    if (!s) return 0;
+    const mine = [];
+    for (const entry of s) {
+      if (entry.userInfo && entry.userInfo.userId === userId) mine.push(entry);
+    }
+    const excess = mine.length - Math.max(0, keep);
+    if (excess <= 0) return 0;
+    const frame = JSON.stringify(errorFrame({
+      errorCode: 429,
+      errorMessage: `connection limit of ${this.limits.maxConnectionsPerUser} per user reached; closed in favour of a newer connection`,
+    }));
+    for (const entry of mine.slice(0, excess)) {
+      try { if (entry.ws.readyState === 1) entry.ws.send(frame); } catch (_) {}
+      try { entry.ws.close(CLOSE_TOO_MANY_CONNECTIONS, 'too many connections'); } catch (_) {}
+      s.delete(entry);
+    }
+    log.debug({ arn, userId, closed: excess, violation: 'connections' }, 'chat connection cap: closed oldest sockets');
+    return excess;
   }
 
   /**
@@ -239,8 +291,47 @@ class ChatHub {
     }
   }
 
+  /**
+   * Throw a ChatLimitError when `userId` may not send on `arn` now (token
+   * bucket or slow mode). Moderators are exempt from slow mode only.
+   */
+  async _enforceSendLimits(arn, userId, userInfo) {
+    const caps = (userInfo && Array.isArray(userInfo.capabilities)) ? userInfo.capabilities : [];
+    const exemptSlowMode = MODERATOR_CAPABILITIES.some((c) => caps.includes(c));
+    const r = await this.sendLimiter.check({ arn, userId, exemptSlowMode });
+    if (r.allowed) return;
+    if (r.verdict === VERDICT_SLOW_MODE) {
+      throw new ChatLimitError('slow mode is on; wait before sending again', {
+        errorCode: 429, violation: 'slow_mode', retryAfterMs: r.retryAfterMs,
+      });
+    }
+    throw new ChatLimitError('message rate limit exceeded', {
+      errorCode: 429, violation: 'rate', retryAfterMs: r.retryAfterMs,
+    });
+  }
+
+  /**
+   * Set (seconds > 0) or clear (0) slow mode on `arn`: the minimum interval
+   * between two messages from the same non-moderator user. Persisted in
+   * Redis so every pod enforces it from the next send.
+   * Resolves { arn, intervalSeconds, persisted }.
+   */
+  setSlowMode(arn, intervalSeconds) {
+    return this.sendLimiter.setSlowMode(arn, intervalSeconds);
+  }
+
+  clearSlowMode(arn) {
+    return this.sendLimiter.setSlowMode(arn, 0);
+  }
+
+  /** Slow-mode interval for `arn` in seconds; 0 when off. */
+  getSlowMode(arn) {
+    return this.sendLimiter.getSlowMode(arn);
+  }
+
   async sendMessage({ arn, userInfo, content, attributes, requestId }) {
-    if (!arn || typeof content !== 'string') throw new Error('arn and content required');
+    if (!arn) throw new Error('arn required');
+    validateSendInput({ content, attributes, requestId }, this.limits);
     const userId = (userInfo && userInfo.userId) || null;
     // Check if user is banned before allowing message send (hub#799)
     if (userId && this.redisMesh && this.redisMesh.connected) {
@@ -252,6 +343,8 @@ class ChatHub {
         throw err;
       }
     }
+    // Server-originated messages (no user) are not rate limited.
+    if (userId) await this._enforceSendLimits(arn, userId, userInfo);
     const id = crypto.randomBytes(12).toString('hex');
     const message = {
       Type: 'MESSAGE',
@@ -341,3 +434,4 @@ module.exports = ChatHub;
 // prefix instead of going through the helper.
 module.exports.busChannelFor = busChannelFor;
 module.exports.CLOSE_BANNED = CLOSE_BANNED;
+module.exports.CLOSE_TOO_MANY_CONNECTIONS = CLOSE_TOO_MANY_CONNECTIONS;
