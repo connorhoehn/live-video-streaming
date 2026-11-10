@@ -21,6 +21,11 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | SEC-9 | 0e500f5 | Session token refresh mints with the role recorded at join. A different `role` in the body returns 409. Side effect: a publisher refreshing without `role` now keeps publisher (it used to be downgraded to subscriber). |
 | REC-1 | ed6609a | A failed segment upload no longer deletes the recording. The record is persisted with `uploadStatus: pending`, the local file is kept, and a successful retry fills in `segments[]` and then sends `recording.completed`. If the retry gives up the record shows `uploadStatus: failed`, the local file stays, and no completed webhook is sent. |
 | REC-5 | ed6609a | Lease bookkeeping only: the heartbeat refreshes leases by recording id and per-peer recordings register one. Recovering an orphaned recording's media is still open (needs REC-4). |
+| SEC-8 | 91926cc | A participant token can only delete its own publisher transport (403 otherwise); teardown is scoped to the transport in the URL. Fully closed only once WHIP identity is bound to the token (SEC-6, in progress). |
+| SEC-10 | 91926cc | S3 credentials are stripped from every channel response. Participant and playback tokens get a reduced view of the channel. `s3.endpoint` is validated like a webhook URL, so an in-cluster endpoint such as `http://minio:9000` needs `LVS_WEBHOOK_ALLOWED_HOSTS`. |
+| SEC-13 | 91926cc | Tap destinations are checked against internal addresses. Follow-up in progress: admin-token callers are exempt so platform-api's captions tap to `localhost:3915` keeps working. |
+| REC-3 | 91926cc | `PUT recording-config` merges onto the stored config; destinations other than `local`/`s3` return 400. |
+| (follow-up) | 91926cc | DVR routes refuse ARNs resolving outside the recording root; channel DELETE now deletes the channel's taps (local pod only). |
 
 ## Skipped
 
@@ -33,5 +38,6 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 |---|---|
 | CI-1 | GitHub Actions is disabled in the repo settings. Not changed overnight because it is an account-level setting; enable it under Settings → Actions once the runner changes (CI-2, CI-3) are in. |
 | REC-2 | **Should a channel with no recording profile record?** Not fixed. An explicit `recordingProfile: 'none'` and "no profile set" are stored identically, because `channelStore.js:98` writes the resolved default (`none`) back onto the config. Gating on `none` would stop every channel created without a profile from recording; today those channels do record. Decide: (a) `none` means off for everyone, or (b) stop persisting the filled-in default so explicit `none` can be told apart. The sessions API always sets `dm` or `hangout`, so this mainly affects channels created directly. |
+| SEC-10 | **Pod AWS credentials on owner-chosen buckets.** `S3Backend` falls back to the pod's `AWS_*` credentials when a channel has no keys of its own, so a channel owner can aim the pod's credentials at any bucket name. Needs a bucket allowlist or per-tenant credentials — a product decision. |
 | SEC-9 | Check platform-api `videoSessions.ts:1020,1055`: it forwards the browser's `role` on refresh. That is now refused with 409 when it differs from the joined role. If viewer-to-publisher promotion should exist, it needs an explicit promote endpoint (IVS-11 / INT-4). |
 | SEC-12 | **Action in platform-api (sibling repo, not edited):** `src/routes/voiceCapture.ts:139-150` and its `/dictate/*` calls must send `X-Live-Captions-Secret`. Until then run the live-captions sidecar with `INSECURE_DEV_MODE=true` or dictation gets 401. The LVS tap sender (`src/taps/TapManager.js:504,664`) is being updated in this repo as a follow-up. |
