@@ -1,6 +1,7 @@
 'use strict';
 /**
- * Unit tests for src/api/jwks.js and src/api/metrics.js (hub task #2107).
+ * Unit tests for src/api/jwks.js (hub task #2107). The /api/metrics route is
+ * served by src/observability/metricsMiddleware.js and tested with it.
  */
 
 const assert = require('assert');
@@ -30,18 +31,6 @@ require.cache[require.resolve('../../src/auth/keys')] = {
 };
 
 const jwksHandler = require('../../src/api/jwks');
-
-// ── Stub qoeCollector module before loading metrics ───────────────────────────
-
-const PROM_CONTENT_TYPE = 'text/plain; version=0.0.4; charset=utf-8';
-require.cache[require.resolve('../../src/services/qoeCollector')] = {
-  id: require.resolve('../../src/services/qoeCollector'),
-  filename: require.resolve('../../src/services/qoeCollector'),
-  loaded: true,
-  exports: Object.assign(function QoeCollector() {}, { PROM_CONTENT_TYPE }),
-};
-
-const metricsHandler = require('../../src/api/metrics');
 
 // ── Test doubles ──────────────────────────────────────────────────────────────
 
@@ -101,35 +90,6 @@ async function main() {
     allPublicKeysShouldThrow = false;
     assert.strictEqual(res.statusCode, 500);
     assert.ok(res.body.error);
-  });
-
-  // ── metrics.js ────────────────────────────────────────────────────────────────
-
-  console.log('metrics.js — GET /metrics');
-
-  await test('503 when qoeCollector is absent', async () => {
-    const h = metricsHandler({ qoeCollector: null });
-    const res = makeRes();
-    h({}, res);
-    assert.strictEqual(res.statusCode, 503);
-  });
-
-  await test('200 with prometheus content-type and formatted text', async () => {
-    const collector = { formatPrometheus: () => '# HELP test_metric\ntest_metric 1\n' };
-    const h = metricsHandler({ qoeCollector: collector });
-    const res = makeRes();
-    await h({}, res);
-    assert.strictEqual(res.statusCode, 200);
-    assert.strictEqual(res._contentType, PROM_CONTENT_TYPE);
-    assert.ok(res.body.includes('test_metric'));
-  });
-
-  await test('500 on unexpected error', async () => {
-    const collector = { formatPrometheus: () => { throw new Error('format crash'); } };
-    const h = metricsHandler({ qoeCollector: collector });
-    const res = makeRes();
-    await h({}, res);
-    assert.strictEqual(res.statusCode, 500);
   });
 
   // ── Summary ─────────────────────────────────────────────────────────────────

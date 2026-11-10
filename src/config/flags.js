@@ -1,8 +1,9 @@
 // Feature-flag registry for live-video-streaming.
 //
 // Migration flags (COORDINATION_KERNEL, COORDINATION_MEMBERSHIP,
-// COORDINATION_WORKERS, IS_COORDINATOR) have been removed — distributed-core
-// is the only coordination mode. The flags below are permanent runtime
+// COORDINATION_WORKERS, IS_COORDINATOR) and the never-consulted
+// COORDINATION_PLACEMENT / COORDINATION_WAL / COORDINATION_RECORDINGS_S3 have
+// been removed — distributed-core is the only coordination mode. The flags below are permanent runtime
 // toggles, not migration gates.
 //
 // IMPORTANT: this module exposes parsed values at require-time. Tests that
@@ -16,28 +17,7 @@ function flag(name, defaultValue) {
   return t === 'on' || t === 'true' || t === '1' || t === 'yes';
 }
 
-function strFlag(name, defaultValue, allowed) {
-  const v = process.env[name];
-  if (v == null) return defaultValue;
-  if (allowed && !allowed.includes(v)) {
-    throw new Error(`flags: ${name}=${v} not in [${allowed.join(',')}]`);
-  }
-  return v;
-}
-
 module.exports = {
-  // Placement strategy for channel → node assignment.
-  // 'local'        — always assign to the receiving pod (single-node or testing)
-  // 'hash'         — consistent-hash by ARN (stable across restarts)
-  // 'least-loaded' — route to the pod with the lowest peerLoad score
-  COORDINATION_PLACEMENT: strFlag('COORDINATION_PLACEMENT', 'local', ['local', 'hash', 'least-loaded']),
-
-  // WAL-backed registry (phase-4 upgrade). Default off until explicitly rolled.
-  COORDINATION_WAL:           flag('COORDINATION_WAL', false),
-
-  // S3 recording backend (requires AWS_* env credentials).
-  COORDINATION_RECORDINGS_S3: flag('COORDINATION_RECORDINGS_S3', false),
-
   // Feature toggles
   HLS_INBAND_METADATA_ENABLED: flag('HLS_INBAND_METADATA_ENABLED', false),
   RECORDING_GC_ENABLED:        flag('RECORDING_GC_ENABLED', true),

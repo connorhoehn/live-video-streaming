@@ -20,9 +20,8 @@ describe('config/flags', () => {
   beforeEach(() => {
     originalEnv = { ...process.env };
     // Clear all flag-related env vars
-    delete process.env.COORDINATION_PLACEMENT;
-    delete process.env.COORDINATION_WAL;
-    delete process.env.COORDINATION_RECORDINGS_S3;
+    delete process.env.LVS_JWT_HS256_ALLOWED;
+    delete process.env.LVS_LEGACY_QUERY_TOKEN_ENABLED;
     delete process.env.HLS_INBAND_METADATA_ENABLED;
     delete process.env.RECORDING_GC_ENABLED;
     delete process.env.WHEP_REQUIRE_AUTH;
@@ -37,15 +36,15 @@ describe('config/flags', () => {
 
   describe('boolean flag parsing', () => {
     it('should parse "on" as true', () => {
-      process.env.COORDINATION_WAL = 'on';
+      process.env.LVS_JWT_HS256_ALLOWED = 'on';
       const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_WAL, true);
+      assert.strictEqual(flags.LVS_JWT_HS256_ALLOWED, true);
     });
 
     it('should parse "1" as true', () => {
-      process.env.COORDINATION_RECORDINGS_S3 = '1';
+      process.env.LVS_LEGACY_QUERY_TOKEN_ENABLED = '1';
       const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_RECORDINGS_S3, true);
+      assert.strictEqual(flags.LVS_LEGACY_QUERY_TOKEN_ENABLED, true);
     });
 
     it('should parse "yes" as true', () => {
@@ -55,45 +54,45 @@ describe('config/flags', () => {
     });
 
     it('should parse "TRUE" (uppercase) as true', () => {
-      process.env.COORDINATION_WAL = 'TRUE';
+      process.env.LVS_JWT_HS256_ALLOWED = 'TRUE';
       const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_WAL, true);
+      assert.strictEqual(flags.LVS_JWT_HS256_ALLOWED, true);
     });
 
     it('should parse "false" as false', () => {
-      process.env.COORDINATION_WAL = 'false';
+      process.env.LVS_JWT_HS256_ALLOWED = 'false';
       const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_WAL, false);
+      assert.strictEqual(flags.LVS_JWT_HS256_ALLOWED, false);
     });
 
     it('should parse "off" as false', () => {
-      process.env.COORDINATION_WAL = 'off';
+      process.env.LVS_JWT_HS256_ALLOWED = 'off';
       const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_WAL, false);
+      assert.strictEqual(flags.LVS_JWT_HS256_ALLOWED, false);
     });
 
     it('should parse "0" as false', () => {
-      process.env.COORDINATION_WAL = '0';
+      process.env.LVS_JWT_HS256_ALLOWED = '0';
       const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_WAL, false);
+      assert.strictEqual(flags.LVS_JWT_HS256_ALLOWED, false);
     });
 
     it('should parse "no" as false', () => {
-      process.env.COORDINATION_WAL = 'no';
+      process.env.LVS_JWT_HS256_ALLOWED = 'no';
       const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_WAL, false);
+      assert.strictEqual(flags.LVS_JWT_HS256_ALLOWED, false);
     });
 
     it('should parse unknown value as false', () => {
-      process.env.COORDINATION_WAL = 'maybe';
+      process.env.LVS_JWT_HS256_ALLOWED = 'maybe';
       const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_WAL, false);
+      assert.strictEqual(flags.LVS_JWT_HS256_ALLOWED, false);
     });
 
     it('should use default false when env var unset', () => {
       const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_WAL, false);
-      assert.strictEqual(flags.COORDINATION_RECORDINGS_S3, false);
+      assert.strictEqual(flags.LVS_JWT_HS256_ALLOWED, false);
+      assert.strictEqual(flags.LVS_LEGACY_QUERY_TOKEN_ENABLED, false);
       assert.strictEqual(flags.HLS_INBAND_METADATA_ENABLED, false);
       assert.strictEqual(flags.RECORDING_GC_ENABLED, true);
       // Default flipped to true by 4a877ee (WHEP requires a credential).
@@ -101,45 +100,11 @@ describe('config/flags', () => {
     });
   });
 
-  describe('string flag parsing', () => {
-    it('should parse COORDINATION_PLACEMENT with valid value "local"', () => {
-      process.env.COORDINATION_PLACEMENT = 'local';
-      const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_PLACEMENT, 'local');
-    });
-
-    it('should parse COORDINATION_PLACEMENT with valid value "hash"', () => {
-      process.env.COORDINATION_PLACEMENT = 'hash';
-      const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_PLACEMENT, 'hash');
-    });
-
-    it('should parse COORDINATION_PLACEMENT with valid value "least-loaded"', () => {
-      process.env.COORDINATION_PLACEMENT = 'least-loaded';
-      const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_PLACEMENT, 'least-loaded');
-    });
-
-    it('should throw when COORDINATION_PLACEMENT has invalid value', () => {
-      process.env.COORDINATION_PLACEMENT = 'random';
-      assert.throws(
-        () => require('../../src/config/flags'),
-        /flags: COORDINATION_PLACEMENT=random not in \[local,hash,least-loaded\]/
-      );
-    });
-
-    it('should use default "local" when COORDINATION_PLACEMENT unset', () => {
-      const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_PLACEMENT, 'local');
-    });
-  });
-
   describe('all exported flags', () => {
     it('should export all current feature flags', () => {
       const flags = require('../../src/config/flags');
-      assert.strictEqual(typeof flags.COORDINATION_PLACEMENT, 'string');
-      assert.strictEqual(typeof flags.COORDINATION_WAL, 'boolean');
-      assert.strictEqual(typeof flags.COORDINATION_RECORDINGS_S3, 'boolean');
+      assert.strictEqual(typeof flags.LVS_JWT_HS256_ALLOWED, 'boolean');
+      assert.strictEqual(typeof flags.LVS_LEGACY_QUERY_TOKEN_ENABLED, 'boolean');
       assert.strictEqual(typeof flags.HLS_INBAND_METADATA_ENABLED, 'boolean');
       assert.strictEqual(typeof flags.RECORDING_GC_ENABLED, 'boolean');
       assert.strictEqual(typeof flags.WHEP_REQUIRE_AUTH, 'boolean');
@@ -152,16 +117,19 @@ describe('config/flags', () => {
       assert.strictEqual(flags.COORDINATION_WORKERS, undefined);
       assert.strictEqual(flags.COORDINATION_OWNERSHIP, undefined);
       assert.strictEqual(flags.IS_COORDINATOR, undefined);
+      assert.strictEqual(flags.COORDINATION_PLACEMENT, undefined);
+      assert.strictEqual(flags.COORDINATION_WAL, undefined);
+      assert.strictEqual(flags.COORDINATION_RECORDINGS_S3, undefined);
     });
 
     it('should parse multiple flags simultaneously', () => {
-      process.env.COORDINATION_PLACEMENT = 'hash';
+      process.env.LVS_JWT_HS256_ALLOWED = 'on';
       process.env.HLS_INBAND_METADATA_ENABLED = '1';
       process.env.RECORDING_GC_ENABLED = 'yes';
 
       const flags = require('../../src/config/flags');
 
-      assert.strictEqual(flags.COORDINATION_PLACEMENT, 'hash');
+      assert.strictEqual(flags.LVS_JWT_HS256_ALLOWED, true);
       assert.strictEqual(flags.HLS_INBAND_METADATA_ENABLED, true);
       assert.strictEqual(flags.RECORDING_GC_ENABLED, true);
     });
@@ -169,21 +137,21 @@ describe('config/flags', () => {
 
   describe('edge cases', () => {
     it('should handle empty string env var as false for boolean flags', () => {
-      process.env.COORDINATION_WAL = '';
+      process.env.LVS_JWT_HS256_ALLOWED = '';
       const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_WAL, false);
+      assert.strictEqual(flags.LVS_JWT_HS256_ALLOWED, false);
     });
 
     it('should handle whitespace-only env var as false for boolean flags', () => {
-      process.env.COORDINATION_WAL = '   ';
+      process.env.LVS_JWT_HS256_ALLOWED = '   ';
       const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_WAL, false);
+      assert.strictEqual(flags.LVS_JWT_HS256_ALLOWED, false);
     });
 
     it('should handle mixed case values correctly', () => {
-      process.env.COORDINATION_WAL = 'TrUe';
+      process.env.LVS_JWT_HS256_ALLOWED = 'TrUe';
       const flags = require('../../src/config/flags');
-      assert.strictEqual(flags.COORDINATION_WAL, true);
+      assert.strictEqual(flags.LVS_JWT_HS256_ALLOWED, true);
     });
   });
 });
