@@ -1,7 +1,7 @@
 # transcription-worker
 
 Python service that processes hangout-recording transcription jobs. Consumes
-`transcription-jobs` from the in-cluster message-queue, fetches per-peer
+`transcription-job-queued` from the in-cluster message-queue, fetches per-peer
 mp4s from LVS, runs faster-whisper per leg, merges segments by speaker,
 writes `transcript.json` to blob storage, and publishes
 `transcription:transcript.ready` downstream to its configured consumers.
@@ -12,17 +12,23 @@ stores and summarizes its own transcript; it does not need this MQ consumer.
 ## Data flow
 
 ```
-MQ transcription-jobs                          MQ transcription-summaries
+MQ transcription-job-queued                    MQ transcription-transcript-ready
         │                                                  ▲
         │ {recordingId,callId,channelArn,tracks[]}         │ {recordingId,transcriptKey,...}
         ▼                                                  │
-   worker.py main loop ──► for each audio-bearing track:   │
-                              fetch mp4 (storage.fetch)    │
-                              audio.extract_wav (ffmpeg)   │
-                              transcribe.transcribe        │
-                                  (faster-whisper)         │
+   worker.py main loop ──► job record says done? → delete  │
+                           for each audio-bearing track:   │
+                              stream mp4 to temp file      │
+                                (storage.fetch, size cap)  │
+                              ffprobe (audio? duration?)   │
+                              audio.extract_wav (ffmpeg,   │
+                                duration-scaled timeout)   │
+                              transcribe (faster-whisper)  │
                            merge.merge ──► TranscriptDoc   │
-                           storage.put transcript.json ────┘
+                           storage.put transcript.json     │
+                           storage.put transcript.job.json │
+                           publish transcript.ready ───────┘
+                           (lease heartbeat runs throughout)
 ```
 
 ## Speaker attribution
@@ -44,9 +50,21 @@ explicit estimate rather than per-person timing.
 | Var | Default | Notes |
 |---|---|---|
 | `MQ_URL` | `http://mq-message-queue:3000` | In-cluster MQ service URL |
-| `MQ_JOBS_QUEUE` | `transcription-jobs` | Inbound queue |
-| `MQ_SUMMARIES_QUEUE` | `transcription-summaries` | Outbound queue |
-| `MQ_VISIBILITY_TIMEOUT` | `3600` | Seconds — generous so a long recording can finish before redelivery |
+| `MQ_JOBS_QUEUE` | `transcription-job-queued` | Inbound queue |
+| `MQ_JOBS_DLQ` | `<MQ_JOBS_QUEUE>-dlq` | Where failed jobs go. The default is the name event-catalog derives, so the worker's dead-lettering and the service's own redrive land in one queue |
+| `MQ_SUMMARIES_QUEUE` | `transcription-transcript-ready` | Outbound queue |
+| `MQ_WAIT_SECONDS` | `20` | Long-poll wait per receive (service maximum 20) |
+| `MQ_VISIBILITY_TIMEOUT` | `600` | Lease length requested on every receive and on every heartbeat renewal. Short on purpose: a crashed worker's job returns within this many seconds |
+| `MQ_HEARTBEAT_SECONDS` | `120` | How often a running job renews its lease. Must be shorter than `MQ_VISIBILITY_TIMEOUT` |
+| `TRANSCRIPTION_MAX_ATTEMPTS` | `3` | Receives after which a transiently failing job is dead-lettered. Also sent as the jobs queue's redrive `max_receive_count`; keep it equal to platform-api's `dlqAfterAttempts` (3) or the startup ensure logs a `queue_config_conflict` |
+| `TRANSCRIPTION_RETRY_BASE_SECONDS` | `30` | Backoff before retry n is `base × 2^(n-1)`… |
+| `TRANSCRIPTION_RETRY_MAX_SECONDS` | `600` | …capped here |
+| `TRANSCRIPTION_MAX_LEGS` | `64` | Tracks a job may list |
+| `TRANSCRIPTION_MAX_AUDIO_SECONDS` | `43200` | Measured audio summed across a job's legs (12 h). A job's declared `durationMs` is checked against it before any download |
+| `TRANSCRIPTION_MAX_LEG_BYTES` | `4294967296` | Download cap per leg (4 GiB) |
+| `TRANSCRIPTION_FFMPEG_TIMEOUT_PER_MEDIA_SECOND` | `0.25` | ffmpeg timeout = leg duration × this… |
+| `TRANSCRIPTION_FFMPEG_TIMEOUT_MIN_SECONDS` | `60` | …at least this… |
+| `TRANSCRIPTION_FFMPEG_TIMEOUT_MAX_SECONDS` | `3600` | …at most this; a leg of unknown duration gets the maximum. `scripts/speech-cli.py` uses this as its ffmpeg timeout |
 | `RECORDING_DESTINATION` | `local` | `local` or `s3` |
 | `RECORDING_DIR` | `/recordings` | Hostpath mount when `local` |
 | `S3_BUCKET`, `S3_ENDPOINT`, `S3_REGION`, `S3_PREFIX` | — | When `s3` |
@@ -60,6 +78,7 @@ explicit estimate rather than per-person timing.
 | `WHISPER_LANGUAGE` | empty | Empty = auto-detect |
 | `HF_HOME` | `/models` | Where the model cache lives (pre-baked in image) |
 | `MAX_MESSAGES_BEFORE_EXIT` | `0` | 0 = run forever; useful for graceful pod recycle |
+| `TMPDIR` | system default | Legs and WAVs are written to a per-job directory here and removed when the job ends; size it for the largest leg plus its WAV |
 | `LOG_LEVEL` | `INFO` | DEBUG / INFO / WARN / ERROR |
 
 ### What a queued job can make the worker read
@@ -73,20 +92,77 @@ Track URLs and ids come off the queue, so the worker treats them as untrusted:
   `S3_BUCKET` (s3).
 - `recordingId` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, and
   `channelArn` must not sanitise to `''`, `.` or `..`. A job that fails
-  either check is logged as `malformed_message` and deleted.
+  either check is dead-lettered with reason `invalid_job_ids`.
 
 ## Failure handling
 
-- **Recoverable** (`StorageError`, `AudioError`, network timeouts): message
-  NOT deleted — MQ redelivers after visibility timeout. After 3 receives
-  the MQ redrive policy moves it to the DLQ.
-- **Malformed payload** (missing `recordingId` or `tracks`, or an unsafe
-  `recordingId` / `channelArn`): message
-  deleted immediately to avoid an infinite loop. Look for
-  `malformed_message` log lines.
-- **Unexpected exceptions**: caught at the loop level. Logged with stack;
-  message stays in flight (will redeliver) unless the issue is a code bug
-  in which case operator should pause the worker and inspect.
+Every failure is classified, logged once as `transcription_failed` (with
+`message_id`, `recording_id`, `call_id`, `channel_arn`, `receive_count`,
+`reason`, `permanent`) and then acted on:
+
+| Class | Reasons | What happens |
+|---|---|---|
+| Permanent | `malformed_job`, `invalid_job_ids`, `too_many_legs`, `media_too_long`, `media_too_large`, `source_missing` (404/410, NoSuchKey, missing file), `source_refused` (outside the trust rules above), `source_rejected` (other 4xx), `unsupported_media` (ffmpeg cannot decode a leg, or no audio leg can be read) | Dead-lettered on the first attempt |
+| Transient | `storage_unavailable` (network, timeouts, 5xx, 401/403/408/429, S3 throttling), `ffmpeg_timeout`, `ffmpeg_unavailable`, `engine_error`, `queue_unavailable`, `unexpected_error` | Message made visible again after `TRANSCRIPTION_RETRY_BASE_SECONDS × 2^(attempt-1)` (capped at `TRANSCRIPTION_RETRY_MAX_SECONDS`): 30 s, then 60 s. On the `TRANSCRIPTION_MAX_ATTEMPTS`-th receive it is dead-lettered instead |
+
+Dead-lettering sends the original message body, unchanged, to `MQ_JOBS_DLQ`
+with message attributes `FailureReason`, `FailureDetail`, `FailurePermanent`,
+`ReceiveCount`, `SourceQueue`, `OriginalMessageId`, `FailedAt`, `FailedBy`,
+then deletes the original. Because the body is untouched, the service's
+`POST /api/v1/queues/<dlq>/redrive` replays it as a normal job. If the DLQ
+send fails the original is left alone and comes back when its lease expires.
+
+The jobs queue also carries a service-side redrive policy (same DLQ,
+`max_receive_count` = `TRANSCRIPTION_MAX_ATTEMPTS`), which catches a job the
+worker never got to fail — for example a pod OOM-killed mid-job. The
+service dead-letters on the receive *after* the limit, so the worker's own
+dead-lettering normally gets there first and attaches the reason.
+
+A single unreadable leg (ffprobe cannot parse it) is skipped with
+`leg_unreadable_skipped` so the other speakers still get a transcript.
+
+Log lines and DLQ attributes never carry the LVS token, and every URL in
+them is reduced to scheme, host, port and path — presigned query strings
+and userinfo are stripped. Unexpected errors log a scrubbed traceback.
+
+### Leases
+
+Each receive asks for `MQ_VISIBILITY_TIMEOUT` seconds. While the job runs,
+a heartbeat thread renews the lease every `MQ_HEARTBEAT_SECONDS`, following
+the receipt handle the service returns (it rotates on each renewal). The
+heartbeat is stopped before the job touches the message again (delete,
+backoff, dead-letter, release). If the service reports the handle gone
+(`lease_lost`), the worker leaves the message alone at the end of the job.
+
+### Idempotency
+
+Next to `transcript.json` the worker writes `transcript.job.json`:
+`{jobFingerprint, state, transcriptKey, transcriptUrl, durationMs,
+speakerCount, languages, updatedAt}`. The fingerprint covers the job's set
+of legs (legId, participantId, kind, file name — not host or query string).
+`state` is `written` once the transcript is stored and `published` once
+`transcript.ready` went out. On a redelivery with the same fingerprint:
+
+- `published` → `transcription_already_complete`, message deleted, no work;
+- `written` → `transcript.ready` is published from the record without
+  re-transcribing (`transcription_ready_republished`).
+
+A different set of legs is transcribed afresh. To force a re-run of the
+same job, delete `transcript.job.json`. A crash between the publish and
+the `published` mark republishes once; consumers must tolerate a duplicate
+`transcript.ready`.
+
+### Shutdown
+
+SIGTERM/SIGINT stops new receives (the in-flight long-poll returns within
+`MQ_WAIT_SECONDS`). A message that arrives after the signal is handed back
+untouched. A running job stops at the next leg boundary, its temp files are
+removed, and its message is made visible again immediately (visibility 0)
+so another worker picks it up; that costs one receive count. A job past its
+last leg finishes. The leg being transcribed when the signal lands runs to
+completion, so the pod's termination grace period should cover one leg's
+transcription; if the pod is killed first, the lease simply expires within
+`MQ_VISIBILITY_TIMEOUT` and the job is redelivered.
 
 ## Local dev
 
@@ -178,9 +254,10 @@ LVS_BASE_URL=http://127.0.0.1:3901 \
 # current recording pipeline owns its own transcript and summary instead.
 ```
 
-Ordering does not matter: the worker creates both queues at startup, and
-re-creates them on any 404 (the in-memory store loses them on an MQ
-restart).
+Ordering does not matter: the worker ensures its queues and their
+dead-letter queues at startup (`PUT /api/v1/queues/<name>`), and again when
+a receive answers `QueueDoesNotExist` (the in-memory store loses them on an
+MQ restart).
 
 #### Historical MQ integration
 
@@ -220,5 +297,6 @@ unit-tested in isolation:
 - `transcribe` — gated behind model download; integration test only.
 - `storage` — Local + S3 backends both have a contract test.
 
-`worker.py` itself is thin glue and tested via end-to-end run against a
-local mq-message-queue + LVS fixture.
+`worker.py` is tested with in-memory fakes for the queue, storage, engine
+and ffmpeg (`tests/fakes.py`): failure policy, idempotency, limits,
+leases and shutdown each have their own `tests/test_worker_*.py`.

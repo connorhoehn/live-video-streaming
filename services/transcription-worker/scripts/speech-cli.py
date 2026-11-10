@@ -70,6 +70,10 @@ def main(argv: list[str] | None = None) -> int:
         language = os.environ.get("WHISPER_LANGUAGE", "").strip()
         vad_filter = boolean_env("WHISPER_VAD_FILTER", False)
         suppress = boolean_env("WHISPER_SUPPRESS_LOW_CONFIDENCE", False)
+        # The worker's ffmpeg ceiling; a composed file has no per-leg budget.
+        ffmpeg_timeout_s = float(os.environ.get("TRANSCRIPTION_FFMPEG_TIMEOUT_MAX_SECONDS", "3600"))
+        if not ffmpeg_timeout_s > 0:
+            raise ValueError("TRANSCRIPTION_FFMPEG_TIMEOUT_MAX_SECONDS must be positive")
     except (OSError, ValueError) as error:
         print(f"speech-cli: {error}", file=sys.stderr)
         return 2
@@ -88,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
                 previous_tmpdir = os.environ.get("TMPDIR")
                 os.environ["TMPDIR"] = temp_dir
                 try:
-                    wav = extract_wav(media.read_bytes())
+                    wav = extract_wav(str(media), timeout_s=ffmpeg_timeout_s, out_dir=temp_dir)
                     segments, _meta = engine.transcribe(
                         wav, vad_filter=vad_filter, suppress_low_confidence=suppress,
                     )

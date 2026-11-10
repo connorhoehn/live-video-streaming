@@ -2,8 +2,9 @@
 
 `recordingId` and the sanitised `channelArn` are joined into the
 transcript's storage key (`<arnSafe>/<recordingId>/transcript.json`). A job
-that smuggles path syntax through either one must be rejected as malformed
-(deleted, never written) instead of steering the write elsewhere.
+that smuggles path syntax through either one must be rejected as a permanent
+failure (dead-lettered, never written) instead of steering the write
+elsewhere.
 """
 
 from __future__ import annotations
@@ -17,64 +18,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src import worker  # noqa: E402
 from src.config import load as load_config  # noqa: E402
-from src.mq_client import Message  # noqa: E402
+from tests.fakes import (  # noqa: E402
+    TRANSCRIPT_KEY,
+    FakeMQ,
+    FakeStorage,
+    FakeTranscriber,
+    install_media,
+    job,
+    message,
+)
+from src.audio import MediaInfo  # noqa: E402
 
 
-class _FakeStorage:
-    def __init__(self) -> None:
-        self.fetched: list[str] = []
-        self.puts: list[str] = []
-
-    def fetch(self, url: str) -> bytes:
-        self.fetched.append(url)
-        return b""
-
-    def put(self, key: str, body, content_type: str = "application/json") -> str:
-        self.puts.append(key)
-        return f"file:///recordings/{key}"
-
-
-class _FakeMQ:
-    def __init__(self) -> None:
-        self.deleted: list[str] = []
-        self.sent: list[tuple[str, dict]] = []
-
-    def delete(self, queue: str, receipt: str) -> None:
-        self.deleted.append(receipt)
-
-    def send(self, queue: str, body: dict) -> None:
-        self.sent.append((queue, body))
-
-
-class _NoTranscriber:
-    engine_name = "test"
-
-    def transcribe(self, wav_path: str):  # pragma: no cover — never reached
-        raise AssertionError("must not transcribe")
-
-
-VALID_ID = "2026-08-23T20-14-20-466Z-ca6a924e"
-
-
-def _run(body: dict, monkeypatch) -> tuple[_FakeStorage, _FakeMQ]:
-    # The audio probe would shell out to ffprobe; every leg is "silent" here
-    # so the job reaches the transcript write without real media.
-    monkeypatch.setattr(worker, "probe_has_audio", lambda _b: False)
-    storage, mq = _FakeStorage(), _FakeMQ()
-    msg = Message(message_id="m1", receipt_handle="rh-1", body=body, receive_count=1)
-    worker._process_message(msg, load_config(), storage, _NoTranscriber(), mq)
-    return storage, mq
-
-
-def _job(**overrides) -> dict:
-    job = {
-        "recordingId": VALID_ID,
-        "callId": "call-1",
-        "channelArn": "arn:local:ivs:channel/abc",
-        "tracks": [{"legId": "leg-001", "url": "file:///r/peer_leg-001.mp4", "kind": "audio"}],
-    }
-    job.update(overrides)
-    return job
+def _run(body: dict, monkeypatch) -> tuple[FakeStorage, FakeMQ, str]:
+    # Every leg is "silent" so the job reaches the transcript write without
+    # real media.
+    install_media(monkeypatch, info=MediaInfo(has_audio=False, duration_s=None))
+    storage, mq = FakeStorage(), FakeMQ()
+    outcome = worker._process_message(message(body), load_config(), storage, FakeTranscriber(), mq)
+    return storage, mq, outcome
 
 
 @pytest.mark.parametrize(
@@ -82,23 +44,28 @@ def _job(**overrides) -> dict:
     ["../../etc", "..", ".", "a/b", "/abs", "a\\b", "rec\x00id", "-leading-dash", "x" * 200],
 )
 def test_unsafe_recording_id_is_rejected_without_io(recording_id, monkeypatch):
-    storage, mq = _run(_job(recordingId=recording_id), monkeypatch)
+    storage, mq, outcome = _run(job(recordingId=recording_id), monkeypatch)
+    assert outcome == "dead_lettered"
     assert storage.fetched == []
     assert storage.puts == []
     assert mq.deleted == ["rh-1"]
-    assert mq.sent == []
+    [dead] = mq.sent
+    assert dead["queue"] == "transcription-job-queued-dlq"
+    assert dead["attributes"]["FailureReason"] == "invalid_job_ids"
 
 
 @pytest.mark.parametrize("arn", ["", ".", ".."])
 def test_channel_arn_that_sanitises_to_a_path_token_is_rejected(arn, monkeypatch):
-    storage, mq = _run(_job(channelArn=arn), monkeypatch)
+    storage, mq, outcome = _run(job(channelArn=arn), monkeypatch)
+    assert outcome == "dead_lettered"
     assert storage.puts == []
     assert mq.deleted == ["rh-1"]
-    assert mq.sent == []
+    assert [s["queue"] for s in mq.sent] == ["transcription-job-queued-dlq"]
 
 
 def test_valid_job_writes_transcript_under_expected_key(monkeypatch):
-    storage, mq = _run(_job(), monkeypatch)
-    assert storage.puts == [f"arn_local_ivs_channel_abc/{VALID_ID}/transcript.json"]
+    storage, mq, outcome = _run(job(), monkeypatch)
+    assert outcome == "completed"
+    assert storage.puts[0] == TRANSCRIPT_KEY
     assert mq.deleted == ["rh-1"]
-    assert len(mq.sent) == 1
+    assert [s["queue"] for s in mq.sent] == ["transcription-transcript-ready"]

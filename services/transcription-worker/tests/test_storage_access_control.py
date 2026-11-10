@@ -15,7 +15,9 @@ Network and S3 are mocked; nothing here touches a real service.
 from __future__ import annotations
 
 import io
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 import httpx
@@ -24,6 +26,15 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.storage import LocalBackend, S3Backend, StorageError, origin_of  # noqa: E402
+
+
+def fetch_bytes(backend, url_or_key: str, max_bytes: int = 1 << 30) -> bytes:
+    """fetch() streams to a file; read it back for byte-level assertions."""
+    with tempfile.TemporaryDirectory() as d:
+        dest = os.path.join(d, "leg.media")
+        backend.fetch(url_or_key, dest, max_bytes)
+        with open(dest, "rb") as f:
+            return f.read()
 
 
 TOKEN = "admin-secret"
@@ -105,21 +116,21 @@ def test_origin_of_rejects_non_http_and_hostless():
 def test_local_token_not_sent_to_non_allowlisted_host(tmp_path):
     seen: list = []
     backend = _local(tmp_path, _recording_handler(seen))
-    backend.fetch("http://attacker.example/steal.mp4")
+    fetch_bytes(backend, "http://attacker.example/steal.mp4")
     assert seen == [("http://attacker.example/steal.mp4", None)]
 
 
 def test_local_token_not_sent_on_port_mismatch(tmp_path):
     seen: list = []
     backend = _local(tmp_path, _recording_handler(seen))
-    backend.fetch("http://lvs:9999/x.mp4")
+    fetch_bytes(backend, "http://lvs:9999/x.mp4")
     assert seen[0][1] is None
 
 
 def test_local_token_not_sent_on_scheme_mismatch(tmp_path):
     seen: list = []
     backend = _local(tmp_path, _recording_handler(seen), lvs_base_url="https://lvs:3901")
-    backend.fetch("http://lvs:3901/x.mp4")
+    fetch_bytes(backend, "http://lvs:3901/x.mp4")
     assert seen[0][1] is None
 
 
@@ -127,7 +138,7 @@ def test_local_token_not_sent_to_userinfo_lookalike(tmp_path):
     # "http://lvs:3901@attacker.example/" has host attacker.example.
     seen: list = []
     backend = _local(tmp_path, _recording_handler(seen))
-    backend.fetch("http://lvs:3901@attacker.example/x.mp4")
+    fetch_bytes(backend, "http://lvs:3901@attacker.example/x.mp4")
     # httpx turns URL userinfo into its own Basic header; what matters is
     # that our bearer never goes along.
     assert seen and all(TOKEN not in (auth or "") for _url, auth in seen)
@@ -140,32 +151,32 @@ def test_local_token_sent_to_explicit_allowlist_entry(tmp_path):
         _recording_handler(seen),
         token_origins=["http://lvs-0.lvs:3901", "http://lvs-1.lvs:3901"],
     )
-    backend.fetch("http://lvs-1.lvs:3901/api/channels/a/recordings/r/segments/p.mp4")
+    fetch_bytes(backend, "http://lvs-1.lvs:3901/api/channels/a/recordings/r/segments/p.mp4")
     assert seen[0][1] == f"Bearer {TOKEN}"
     # The explicit list replaces the LVS_BASE_URL default.
-    backend.fetch("http://lvs:3901/x.mp4")
+    fetch_bytes(backend, "http://lvs:3901/x.mp4")
     assert seen[1][1] is None
 
 
 def test_s3_token_not_sent_on_lvs_substring(tmp_path):
     seen: list = []
     backend, _ = _s3(_recording_handler(seen), token_origins=["http://lvs:3901"])
-    backend.fetch("http://evil-lvs.example/x.mp4")
-    backend.fetch("http://attacker.example/?q=lvs")
+    fetch_bytes(backend, "http://evil-lvs.example/x.mp4")
+    fetch_bytes(backend, "http://attacker.example/?q=lvs")
     assert [auth for _u, auth in seen] == [None, None]
 
 
 def test_s3_token_sent_to_allowlisted_origin():
     seen: list = []
     backend, _ = _s3(_recording_handler(seen), token_origins=["http://lvs:3901"])
-    backend.fetch("http://lvs:3901/api/channels/a/recordings/r/segments/p.mp4")
+    fetch_bytes(backend, "http://lvs:3901/api/channels/a/recordings/r/segments/p.mp4")
     assert seen[0][1] == f"Bearer {TOKEN}"
 
 
 def test_s3_no_token_without_allowlist():
     seen: list = []
     backend, _ = _s3(_recording_handler(seen))
-    backend.fetch("http://lvs:3901/x.mp4")
+    fetch_bytes(backend, "http://lvs:3901/x.mp4")
     assert seen[0][1] is None
 
 
@@ -185,7 +196,7 @@ def test_redirect_to_foreign_origin_is_refused_with_token(tmp_path, make):
     else:
         backend, _ = _s3(handler, token_origins=["http://lvs:3901"])
     with pytest.raises(StorageError):
-        backend.fetch("http://lvs:3901/x.mp4")
+        fetch_bytes(backend, "http://lvs:3901/x.mp4")
     assert [u for u, _a in seen] == ["http://lvs:3901/x.mp4"]
 
 
@@ -201,7 +212,7 @@ def test_redirect_within_allowlist_is_followed_with_token(tmp_path):
         _recording_handler(seen, routes),
         token_origins=["http://lvs-0:3901", "http://lvs-1:3901"],
     )
-    assert backend.fetch("http://lvs-0:3901/x.mp4") == b"bytes"
+    assert fetch_bytes(backend, "http://lvs-0:3901/x.mp4") == b"bytes"
     assert seen == [
         ("http://lvs-0:3901/x.mp4", f"Bearer {TOKEN}"),
         ("http://lvs-1:3901/x.mp4", f"Bearer {TOKEN}"),
@@ -214,7 +225,7 @@ def test_relative_redirect_stays_on_origin_with_token(tmp_path):
         "http://lvs:3901/a.mp4": httpx.Response(302, headers={"location": "/b.mp4"})
     }
     backend = _local(tmp_path, _recording_handler(seen, routes))
-    assert backend.fetch("http://lvs:3901/a.mp4") == b"bytes"
+    assert fetch_bytes(backend, "http://lvs:3901/a.mp4") == b"bytes"
     assert seen[1] == ("http://lvs:3901/b.mp4", f"Bearer {TOKEN}")
 
 
@@ -224,7 +235,7 @@ def test_redirect_loop_is_bounded(tmp_path):
 
     backend = _local(tmp_path, handler)
     with pytest.raises(StorageError):
-        backend.fetch("http://lvs:3901/loop.mp4")
+        fetch_bytes(backend, "http://lvs:3901/loop.mp4")
 
 
 # ── file:// and bare keys stay inside the recording dir ──────────────────────
@@ -236,7 +247,7 @@ def test_file_url_outside_recording_dir_is_refused(tmp_path):
     secret.write_bytes(b"do not read")
     backend = _local(root)
     with pytest.raises(StorageError):
-        backend.fetch(f"file://{secret}")
+        fetch_bytes(backend, f"file://{secret}")
 
 
 def test_file_url_short_absolute_path_is_refused(tmp_path):
@@ -246,7 +257,7 @@ def test_file_url_short_absolute_path_is_refused(tmp_path):
     # absolute /etc/hosts again.
     backend = _local(tmp_path)
     with pytest.raises(StorageError):
-        backend.fetch("file:///etc/hosts")
+        fetch_bytes(backend, "file:///etc/hosts")
 
 
 def test_bare_key_traversal_is_refused(tmp_path):
@@ -255,9 +266,9 @@ def test_bare_key_traversal_is_refused(tmp_path):
     (tmp_path / "secret.txt").write_bytes(b"do not read")
     backend = _local(root)
     with pytest.raises(StorageError):
-        backend.fetch("../secret.txt")
+        fetch_bytes(backend, "../secret.txt")
     with pytest.raises(StorageError):
-        backend.fetch(str(tmp_path / "secret.txt"))
+        fetch_bytes(backend, str(tmp_path / "secret.txt"))
 
 
 def test_symlink_out_of_recording_dir_is_refused(tmp_path):
@@ -268,7 +279,7 @@ def test_symlink_out_of_recording_dir_is_refused(tmp_path):
     (root / "arn" / "rec" / "peer_leg-001.mp4").symlink_to(secret)
     backend = _local(root)
     with pytest.raises(StorageError):
-        backend.fetch(f"file://{root}/arn/rec/peer_leg-001.mp4")
+        fetch_bytes(backend, f"file://{root}/arn/rec/peer_leg-001.mp4")
 
 
 def test_host_absolute_file_url_is_remapped_into_recording_dir(tmp_path):
@@ -279,7 +290,7 @@ def test_host_absolute_file_url_is_remapped_into_recording_dir(tmp_path):
     leg.parent.mkdir(parents=True)
     leg.write_bytes(b"AV")
     backend = _local(root)
-    data = backend.fetch(
+    data = fetch_bytes(backend, 
         "file:///Users/someone/lvs/recordings/arn_local_chan/"
         "2026-08-23T20-14-20-466Z-ca6a924e/peer_leg-001.mp4"
     )
@@ -295,8 +306,8 @@ def test_file_inside_symlinked_recording_dir_is_allowed(tmp_path):
     link = tmp_path / "link"
     link.symlink_to(real)
     backend = _local(link)
-    assert backend.fetch(f"file://{link}/a/r/p.mp4") == b"AV"
-    assert backend.fetch(f"file://{real}/a/r/p.mp4") == b"AV"
+    assert fetch_bytes(backend, f"file://{link}/a/r/p.mp4") == b"AV"
+    assert fetch_bytes(backend, f"file://{real}/a/r/p.mp4") == b"AV"
 
 
 def test_put_outside_recording_dir_is_refused(tmp_path):
@@ -316,23 +327,23 @@ def test_put_outside_recording_dir_is_refused(tmp_path):
 def test_s3_url_for_other_bucket_is_refused():
     backend, fake = _s3()
     with pytest.raises(StorageError):
-        backend.fetch("s3://someone-elses-bucket/secrets.json")
+        fetch_bytes(backend, "s3://someone-elses-bucket/secrets.json")
     assert fake.gets == []
 
 
 def test_s3_url_for_configured_bucket_is_read():
     backend, fake = _s3()
-    assert backend.fetch("s3://recordings/arn/r/peer_leg-001.mp4") == b"s3-bytes"
+    assert fetch_bytes(backend, "s3://recordings/arn/r/peer_leg-001.mp4") == b"s3-bytes"
     assert fake.gets == [("recordings", "arn/r/peer_leg-001.mp4")]
 
 
 def test_s3_url_for_extra_allowed_bucket_is_read():
     backend, fake = _s3(allowed_buckets=["recordings", "legacy-recordings"])
-    backend.fetch("s3://legacy-recordings/k.mp4")
+    fetch_bytes(backend, "s3://legacy-recordings/k.mp4")
     assert fake.gets == [("legacy-recordings", "k.mp4")]
 
 
 def test_s3_bare_key_reads_configured_bucket():
     backend, fake = _s3()
-    backend.fetch("arn/r/peer_leg-001.mp4")
+    fetch_bytes(backend, "arn/r/peer_leg-001.mp4")
     assert fake.gets == [("recordings", "arn/r/peer_leg-001.mp4")]

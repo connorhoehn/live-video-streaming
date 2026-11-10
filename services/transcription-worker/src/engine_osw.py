@@ -43,9 +43,8 @@ DEFAULT_BIN = "/Applications/OpenSuperWhisper.app/Contents/MacOS/opensuperwhispe
 
 
 class EngineError(Exception):
-    """Recoverable engine failure — the worker treats this like
-    StorageError/AudioError: message is NOT deleted, MQ redelivers,
-    DLQ after 3 attempts."""
+    """Transient engine failure — the worker retries the job with backoff
+    and dead-letters it after TRANSCRIPTION_MAX_ATTEMPTS receives."""
 
 
 class OpenSuperWhisperTranscriber:

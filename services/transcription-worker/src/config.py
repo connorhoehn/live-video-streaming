@@ -17,13 +17,45 @@ class Config:
     # to this long, returning as soon as a message lands. 20s is the
     # maximum supported by the MQ service.
     mq_wait_seconds: int
-    # Visibility timeout. Generous so a 30-min recording on slow CPU can
-    # finish before the message becomes visible to another worker.
+    # Visibility timeout requested on every receive, and the lease length
+    # each heartbeat renews to. Kept short so a crashed worker's job comes
+    # back within minutes; the heartbeat keeps a long job leased.
     mq_visibility_timeout: int
+    # How often a running job renews its lease. Must be shorter than
+    # mq_visibility_timeout.
+    mq_heartbeat_seconds: int
     # Inbound queue name (jobs to process).
     jobs_queue: str
+    # Dead-letter queue for jobs. Default `<jobs_queue>-dlq`, the name
+    # event-catalog's DurableTransport derives for the same queue, so the
+    # worker and the service's own redrive land in one place.
+    jobs_dlq: str
     # Outbound queue name (publish transcript.ready events here).
     summaries_queue: str
+
+    # ----- Retry / dead-letter policy --------------------------------------
+    # Receives after which a transiently failing job is dead-lettered.
+    # Also sent as the jobs queue's redrive max_receive_count; platform-api
+    # declares the same queue with dlqAfterAttempts=3, so a different value
+    # here makes the ensure call report a conflict (logged, not fatal).
+    max_attempts: int
+    # Backoff before a transiently failed job is retried:
+    # min(retry_base_seconds * 2^(attempt-1), retry_max_seconds).
+    retry_base_seconds: int
+    retry_max_seconds: int
+
+    # ----- Cost and resource limits ---------------------------------------
+    # Tracks a job may list. More is a permanent failure.
+    max_legs: int
+    # Summed measured audio duration across a job's legs.
+    max_audio_seconds: int
+    # Bytes one leg may download to disk.
+    max_leg_bytes: int
+    # ffmpeg timeout = clamp(duration * per_media_second, min, max). An
+    # unknown duration gets the maximum.
+    ffmpeg_timeout_per_media_second: float
+    ffmpeg_timeout_min_seconds: int
+    ffmpeg_timeout_max_seconds: int
 
     # ----- Storage ----------------------------------------------------------
     # Where recordings live. 'local' → mounted hostPath at recording_dir.
@@ -100,6 +132,11 @@ def _env_int(key: str, default: int) -> int:
     return int(raw) if raw else default
 
 
+def _env_float(key: str, default: float) -> float:
+    raw = os.environ.get(key)
+    return float(raw) if raw else default
+
+
 def _env_list(key: str) -> tuple[str, ...] | None:
     """Comma-separated list, or None when the var is unset/blank."""
     raw = os.environ.get(key, "").strip()
@@ -134,18 +171,32 @@ def _allowed_buckets(s3_bucket: str) -> tuple[str, ...]:
 def load() -> Config:
     lvs_base_url = _env("LVS_BASE_URL", "http://host.docker.internal:3901")
     s3_bucket = _env("S3_BUCKET", "")
-    return Config(
+    jobs_queue = _env("MQ_JOBS_QUEUE", "transcription-job-queued")
+    cfg = Config(
         mq_url=_env("MQ_URL", "http://mq-message-queue:3000"),
         mq_wait_seconds=_env_int("MQ_WAIT_SECONDS", 20),
-        mq_visibility_timeout=_env_int("MQ_VISIBILITY_TIMEOUT", 3600),
+        mq_visibility_timeout=_env_int("MQ_VISIBILITY_TIMEOUT", 600),
+        mq_heartbeat_seconds=_env_int("MQ_HEARTBEAT_SECONDS", 120),
         # Queue names match event-catalog's auto-derivation from the
         # declared event names:
         #   transcription:job.queued      → transcription-job-queued
         #   transcription:transcript.ready → transcription-transcript-ready
         # The `queue:` field on catalog.declare() is informational only;
         # the durable transport routes by name-derived queue.
-        jobs_queue=_env("MQ_JOBS_QUEUE", "transcription-job-queued"),
+        jobs_queue=jobs_queue,
+        jobs_dlq=_env("MQ_JOBS_DLQ", f"{jobs_queue}-dlq"),
         summaries_queue=_env("MQ_SUMMARIES_QUEUE", "transcription-transcript-ready"),
+        max_attempts=_env_int("TRANSCRIPTION_MAX_ATTEMPTS", 3),
+        retry_base_seconds=_env_int("TRANSCRIPTION_RETRY_BASE_SECONDS", 30),
+        retry_max_seconds=_env_int("TRANSCRIPTION_RETRY_MAX_SECONDS", 600),
+        max_legs=_env_int("TRANSCRIPTION_MAX_LEGS", 64),
+        max_audio_seconds=_env_int("TRANSCRIPTION_MAX_AUDIO_SECONDS", 12 * 3600),
+        max_leg_bytes=_env_int("TRANSCRIPTION_MAX_LEG_BYTES", 4 * 1024**3),
+        ffmpeg_timeout_per_media_second=_env_float(
+            "TRANSCRIPTION_FFMPEG_TIMEOUT_PER_MEDIA_SECOND", 0.25
+        ),
+        ffmpeg_timeout_min_seconds=_env_int("TRANSCRIPTION_FFMPEG_TIMEOUT_MIN_SECONDS", 60),
+        ffmpeg_timeout_max_seconds=_env_int("TRANSCRIPTION_FFMPEG_TIMEOUT_MAX_SECONDS", 3600),
         destination=_env("RECORDING_DESTINATION", "local"),
         recording_dir=_env("RECORDING_DIR", "/recordings"),
         s3_bucket=s3_bucket,
@@ -168,3 +219,33 @@ def load() -> Config:
         whisper_cache_dir=_env("HF_HOME", "/models"),
         max_messages_before_exit=_env_int("MAX_MESSAGES_BEFORE_EXIT", 0),
     )
+    _validate(cfg)
+    return cfg
+
+
+def _validate(cfg: Config) -> None:
+    if not 0 < cfg.mq_heartbeat_seconds < cfg.mq_visibility_timeout:
+        raise ValueError(
+            "MQ_HEARTBEAT_SECONDS must be positive and shorter than MQ_VISIBILITY_TIMEOUT "
+            f"(got {cfg.mq_heartbeat_seconds} and {cfg.mq_visibility_timeout})"
+        )
+    if cfg.max_attempts < 1:
+        raise ValueError("TRANSCRIPTION_MAX_ATTEMPTS must be at least 1")
+    if cfg.retry_base_seconds < 0 or cfg.retry_max_seconds < cfg.retry_base_seconds:
+        raise ValueError(
+            "TRANSCRIPTION_RETRY_BASE_SECONDS must be >= 0 and <= TRANSCRIPTION_RETRY_MAX_SECONDS"
+        )
+    for name, value in (
+        ("TRANSCRIPTION_MAX_LEGS", cfg.max_legs),
+        ("TRANSCRIPTION_MAX_AUDIO_SECONDS", cfg.max_audio_seconds),
+        ("TRANSCRIPTION_MAX_LEG_BYTES", cfg.max_leg_bytes),
+        ("TRANSCRIPTION_FFMPEG_TIMEOUT_MIN_SECONDS", cfg.ffmpeg_timeout_min_seconds),
+    ):
+        if value <= 0:
+            raise ValueError(f"{name} must be positive")
+    if cfg.ffmpeg_timeout_per_media_second <= 0:
+        raise ValueError("TRANSCRIPTION_FFMPEG_TIMEOUT_PER_MEDIA_SECOND must be positive")
+    if cfg.ffmpeg_timeout_max_seconds < cfg.ffmpeg_timeout_min_seconds:
+        raise ValueError(
+            "TRANSCRIPTION_FFMPEG_TIMEOUT_MAX_SECONDS must be >= TRANSCRIPTION_FFMPEG_TIMEOUT_MIN_SECONDS"
+        )

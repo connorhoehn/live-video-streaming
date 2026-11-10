@@ -11,13 +11,26 @@ pattern LVS uses (src/storage/index.js). Two implementations:
 
 Both expose the same surface:
 
-  fetch(url_or_key) -> bytes
+  fetch(url_or_key, dest_path, max_bytes) -> int
+                                        # streams the object to dest_path,
+                                          never more than max_bytes; returns
+                                          the byte count
+  read(key) -> bytes | None             # small object under the worker's own
+                                          keyspace (None when absent)
   put(key, body, content_type) -> str   # returns the URL/key consumers should
                                           serve from
 
-We deliberately keep the surface narrow because the worker only does
-two things: fetch input mp4s and write transcript JSON. No listing,
-no signed-URL generation, no multipart.
+Inputs are streamed to disk, never held in memory: a per-peer mp4 can be
+gigabytes. No listing, no signed-URL generation, no multipart.
+
+Errors
+------
+StorageError.permanent is True when retrying cannot help: the object does
+not exist (404/410, NoSuchKey, missing file), the job named a location the
+trust rules below refuse, the request was otherwise rejected as a client
+error, or the object exceeds the size cap. Network failures, timeouts, 5xx,
+401/403/408/429 are transient. Error messages carry URLs with their query
+string and credentials removed, so a presigned signature never reaches a log.
 
 Trust boundary
 --------------
@@ -53,8 +66,104 @@ MAX_TOKEN_REDIRECTS = 5
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
+# Streamed copy chunk size.
+CHUNK_BYTES = 1024 * 1024
+
+# Client errors a retry can fix: auth misconfiguration, timeouts, throttling.
+_TRANSIENT_4XX = frozenset({401, 403, 408, 425, 429})
+
+
 class StorageError(Exception):
-    pass
+    def __init__(self, message: str, *, permanent: bool = False, reason: str = "storage_unavailable") -> None:
+        super().__init__(message)
+        self.permanent = permanent
+        self.reason = reason
+
+
+def _refused(message: str) -> StorageError:
+    return StorageError(message, permanent=True, reason="source_refused")
+
+
+def _missing(message: str) -> StorageError:
+    return StorageError(message, permanent=True, reason="source_missing")
+
+
+def _too_large(what: str, max_bytes: int) -> StorageError:
+    return StorageError(
+        f"{what} exceeds the {max_bytes}-byte download cap",
+        permanent=True,
+        reason="media_too_large",
+    )
+
+
+def redact_url(url: str) -> str:
+    """URL without userinfo, query string or fragment — safe to log."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "<unparseable url>"
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    return urllib.parse.urlunsplit((parts.scheme, host, parts.path, "", ""))
+
+
+def _status_error(what: str, status: int) -> StorageError:
+    if status in (404, 410):
+        return _missing(f"{what} → {status}")
+    if 400 <= status < 500 and status not in _TRANSIENT_4XX:
+        return StorageError(f"{what} → {status}", permanent=True, reason="source_rejected")
+    return StorageError(f"{what} → {status}")
+
+
+def _copy_capped(chunks: Iterable[bytes], dest_path: str, max_bytes: int, what: str) -> int:
+    written = 0
+    with open(dest_path, "wb") as out:
+        for chunk in chunks:
+            if not chunk:
+                continue
+            written += len(chunk)
+            if written > max_bytes:
+                raise _too_large(what, max_bytes)
+            out.write(chunk)
+    return written
+
+
+def _check_declared_length(r: httpx.Response, max_bytes: int, what: str) -> None:
+    declared = r.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > max_bytes:
+        raise _too_large(what, max_bytes)
+
+
+def _stream_http(
+    client: httpx.Client,
+    url: str,
+    token: str,
+    token_origins: frozenset[str],
+    dest_path: str,
+    max_bytes: int,
+    *,
+    follow_untrusted_redirects: bool,
+) -> int:
+    what = f"http fetch {redact_url(url)}"
+    try:
+        r = _http_fetch(
+            client,
+            url,
+            token,
+            token_origins,
+            follow_untrusted_redirects=follow_untrusted_redirects,
+        )
+        try:
+            if r.status_code != 200:
+                raise _status_error(what, r.status_code)
+            _check_declared_length(r, max_bytes, what)
+            return _copy_capped(r.iter_bytes(CHUNK_BYTES), dest_path, max_bytes, what)
+        finally:
+            r.close()
+    except httpx.HTTPError as e:
+        # `from None`: httpx exception text can echo the full request URL.
+        raise StorageError(f"{what} failed: {type(e).__name__}") from None
 
 
 def origin_of(url: str) -> str | None:
@@ -96,24 +205,48 @@ def _http_fetch(
 
     Token-bearing requests follow redirects by hand and only within the
     allowlist, so the Authorization header can never be replayed to another
-    origin. Requests that carry no token behave as before for each backend."""
+    origin. Requests that carry no token behave as before for each backend.
+
+    The response is returned unread (streaming); the caller closes it."""
     if not token or origin_of(url) not in token_origins:
-        return client.get(url, follow_redirects=follow_untrusted_redirects)
+        return client.send(
+            client.build_request("GET", url),
+            stream=True,
+            follow_redirects=follow_untrusted_redirects,
+        )
 
     headers = {"Authorization": f"Bearer {token}"}
     current = httpx.URL(url)
     for _ in range(MAX_TOKEN_REDIRECTS + 1):
-        r = client.get(current, headers=headers, follow_redirects=False)
+        r = client.send(
+            client.build_request("GET", current, headers=headers),
+            stream=True,
+            follow_redirects=False,
+        )
         if not r.is_redirect:
             return r
+        r.close()
         target = current.join(r.headers["location"])
         if origin_of(str(target)) not in token_origins:
-            raise StorageError(
-                f"refusing token-bearing redirect from {current} to "
+            raise _refused(
+                f"refusing token-bearing redirect from {redact_url(str(current))} to "
                 f"non-allowlisted origin {origin_of(str(target))}"
             )
         current = target
-    raise StorageError(f"too many redirects fetching {url}")
+    raise _refused(f"too many redirects fetching {redact_url(url)}")
+
+
+def _s3_error(what: str, e: Exception) -> StorageError:
+    """Classify a boto3 failure. NoSuchKey/404 is permanent; everything
+    else (throttling, 5xx, connection errors, AccessDenied while IAM is
+    being fixed) is transient."""
+    error = (getattr(e, "response", None) or {}).get("Error") or {}
+    code = str(error.get("Code") or "")
+    if code in ("NoSuchKey", "404", "NotFound"):
+        return _missing(f"{what}: {code}")
+    if code in ("NoSuchBucket", "InvalidBucketName", "InvalidObjectState"):
+        return StorageError(f"{what}: {code}", permanent=True, reason="source_rejected")
+    return StorageError(f"{what}: {code or type(e).__name__}")
 
 
 def _contained(path: str, root_real: str) -> str | None:
@@ -153,7 +286,7 @@ class LocalBackend:
     def _root(self) -> str:
         return os.path.realpath(self._dir)
 
-    def fetch(self, url_or_key: str) -> bytes:
+    def fetch(self, url_or_key: str, dest_path: str, max_bytes: int) -> int:
         # Absolute URL → HTTP fetch (LVS segments endpoint). The track
         # URLs in `tracks[]` are either:
         #   - http://<host>:<port>/api/channels/<arn>/recordings/<id>/segments/<file>
@@ -161,28 +294,22 @@ class LocalBackend:
         #   - file:///recordings/<arnSafe>/<id>/peer_leg-NNN.mp4
         #     (legacy local-mode passthrough, rare)
         if url_or_key.startswith(("http://", "https://")):
-            return self._fetch_http(url_or_key)
+            return _stream_http(
+                self._http,
+                url_or_key,
+                self._lvs_token,
+                self._token_origins,
+                dest_path,
+                max_bytes,
+                follow_untrusted_redirects=False,
+            )
         if url_or_key.startswith("file://"):
             path = urllib.parse.urlparse(url_or_key).path
-            return self._fetch_file(path)
+            return self._fetch_file(path, dest_path, max_bytes)
         # Bare key — relative to recording_dir
-        return self._fetch_file(os.path.join(self._dir, url_or_key))
+        return self._fetch_file(os.path.join(self._dir, url_or_key), dest_path, max_bytes)
 
-    def _fetch_http(self, url: str) -> bytes:
-        r = _http_fetch(
-            self._http,
-            url,
-            self._lvs_token,
-            self._token_origins,
-            follow_untrusted_redirects=False,
-        )
-        if r.status_code != 200:
-            raise StorageError(
-                f"LVS fetch {url} → {r.status_code}: {r.text[:200]}"
-            )
-        return r.content
-
-    def _fetch_file(self, path: str) -> bytes:
+    def _resolve_input(self, path: str) -> str:
         root = self._root()
         resolved = _contained(path, root)
         if resolved is None or not os.path.isfile(resolved):
@@ -198,27 +325,63 @@ class LocalBackend:
                 if candidate is not None and os.path.isfile(candidate):
                     resolved = candidate
         if resolved is None:
-            raise StorageError(f"local read outside recording dir: {path}")
+            raise _refused(f"local read outside recording dir: {path}")
         if not os.path.isfile(resolved):
-            raise StorageError(f"local read miss: {path}")
-        with open(resolved, "rb") as f:
-            return f.read()
+            raise _missing(f"local read miss: {path}")
+        return resolved
+
+    def _fetch_file(self, path: str, dest_path: str, max_bytes: int) -> int:
+        resolved = self._resolve_input(path)
+        what = f"local file {path}"
+        try:
+            if os.path.getsize(resolved) > max_bytes:
+                raise _too_large(what, max_bytes)
+            with open(resolved, "rb") as src:
+                return _copy_capped(iter(lambda: src.read(CHUNK_BYTES), b""), dest_path, max_bytes, what)
+        except OSError as e:
+            raise StorageError(f"{what}: {e.strerror or type(e).__name__}") from None
+
+    def _own_path(self, key: str) -> str:
+        abs_path = os.path.join(self._dir, key)
+        # Resolve the parent (the file itself may not exist yet) and require
+        # it to stay under the recording dir.
+        parent = _contained(os.path.dirname(abs_path), self._root())
+        if parent is None or os.path.basename(abs_path) in ("", ".", ".."):
+            raise _refused(f"local path outside recording dir: {key}")
+        return abs_path
+
+    def read(self, key: str) -> bytes | None:
+        """Small object the worker itself wrote, or None when absent."""
+        abs_path = self._own_path(key)
+        try:
+            with open(abs_path, "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise StorageError(f"local read {key}: {e.strerror or type(e).__name__}") from None
 
     def put(self, key: str, body: bytes | str, content_type: str = "application/json") -> str:
         """Write to <recording_dir>/<key>. Returns the absolute file
-        URL (useful for serving via LVS's segments endpoint later)."""
-        abs_path = os.path.join(self._dir, key)
-        root = self._root()
-        # Resolve the parent (the file itself may not exist yet) and require
-        # it to stay under the recording dir.
-        parent = _contained(os.path.dirname(abs_path), root)
-        if parent is None or os.path.basename(abs_path) in ("", ".", ".."):
-            raise StorageError(f"local write outside recording dir: {key}")
-        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+        URL (useful for serving via LVS's segments endpoint later).
+
+        Written to a sibling temp file and renamed, so a reader (or a
+        restarted worker) never sees a half-written object."""
+        abs_path = self._own_path(key)
         if isinstance(body, str):
             body = body.encode("utf-8")
-        with open(abs_path, "wb") as f:
-            f.write(body)
+        tmp_path = f"{abs_path}.tmp-{os.getpid()}"
+        try:
+            os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+            with open(tmp_path, "wb") as f:
+                f.write(body)
+            os.replace(tmp_path, abs_path)
+        except OSError as e:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise StorageError(f"local write {key}: {e.strerror or type(e).__name__}") from None
         return f"file://{abs_path}"
 
     def close(self) -> None:
@@ -258,43 +421,72 @@ class S3Backend:
             )
         self._s3 = s3_client
 
-    def fetch(self, url_or_key: str) -> bytes:
+    def fetch(self, url_or_key: str, dest_path: str, max_bytes: int) -> int:
         if url_or_key.startswith(("http://", "https://")):
             # Presigned and S3-endpoint URLs need no token and may redirect;
             # only allowlisted LVS origins get the bearer.
-            r = _http_fetch(
+            return _stream_http(
                 self._http,
                 url_or_key,
                 self._lvs_token,
                 self._token_origins,
+                dest_path,
+                max_bytes,
                 follow_untrusted_redirects=True,
             )
-            if r.status_code != 200:
-                raise StorageError(
-                    f"http fetch {url_or_key} → {r.status_code}"
-                )
-            return r.content
         if url_or_key.startswith("s3://"):
             without_scheme = url_or_key[5:]
             bucket, _, key = without_scheme.partition("/")
             if bucket not in self._allowed_buckets:
-                raise StorageError(f"s3 bucket not allowed: {bucket!r}")
+                raise _refused(f"s3 bucket not allowed: {bucket!r}")
+        else:
+            bucket, key = self._bucket, url_or_key
+        what = f"s3://{bucket}/{key}"
+        try:
             obj = self._s3.get_object(Bucket=bucket, Key=key)
+            length = obj.get("ContentLength")
+            if isinstance(length, int) and length > max_bytes:
+                obj["Body"].close()
+                raise _too_large(what, max_bytes)
+            body = obj["Body"]
+            try:
+                return _copy_capped(iter(lambda: body.read(CHUNK_BYTES), b""), dest_path, max_bytes, what)
+            finally:
+                body.close()
+        except StorageError:
+            raise
+        except Exception as e:  # noqa: BLE001 — botocore errors are not importable without boto3
+            raise _s3_error(what, e) from None
+
+    def read(self, key: str) -> bytes | None:
+        """Small object the worker itself wrote, or None when absent."""
+        full_key = self._full_key(key)
+        what = f"s3://{self._bucket}/{full_key}"
+        try:
+            obj = self._s3.get_object(Bucket=self._bucket, Key=full_key)
             return obj["Body"].read()
-        # Bare key
-        obj = self._s3.get_object(Bucket=self._bucket, Key=url_or_key)
-        return obj["Body"].read()
+        except Exception as e:  # noqa: BLE001
+            err = _s3_error(what, e)
+            if err.reason == "source_missing":
+                return None
+            raise err from None
+
+    def _full_key(self, key: str) -> str:
+        return f"{self._prefix}/{key}" if self._prefix else key
 
     def put(self, key: str, body: bytes | str, content_type: str = "application/json") -> str:
-        full_key = f"{self._prefix}/{key}" if self._prefix else key
+        full_key = self._full_key(key)
         if isinstance(body, str):
             body = body.encode("utf-8")
-        self._s3.put_object(
-            Bucket=self._bucket,
-            Key=full_key,
-            Body=body,
-            ContentType=content_type,
-        )
+        try:
+            self._s3.put_object(
+                Bucket=self._bucket,
+                Key=full_key,
+                Body=body,
+                ContentType=content_type,
+            )
+        except Exception as e:  # noqa: BLE001
+            raise StorageError(f"s3 put {full_key}: {type(e).__name__}") from None
         return f"s3://{self._bucket}/{full_key}"
 
     def close(self) -> None:

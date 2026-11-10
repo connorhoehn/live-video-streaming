@@ -19,7 +19,18 @@ def test_defaults_when_env_unset():
         cfg = config.load()
     assert cfg.mq_url == "http://mq-message-queue:3000"
     assert cfg.mq_wait_seconds == 20
-    assert cfg.mq_visibility_timeout == 3600
+    assert cfg.mq_visibility_timeout == 600
+    assert cfg.mq_heartbeat_seconds == 120
+    assert cfg.jobs_dlq == "transcription-job-queued-dlq"
+    assert cfg.max_attempts == 3
+    assert cfg.retry_base_seconds == 30
+    assert cfg.retry_max_seconds == 600
+    assert cfg.max_legs == 64
+    assert cfg.max_audio_seconds == 12 * 3600
+    assert cfg.max_leg_bytes == 4 * 1024**3
+    assert cfg.ffmpeg_timeout_per_media_second == 0.25
+    assert cfg.ffmpeg_timeout_min_seconds == 60
+    assert cfg.ffmpeg_timeout_max_seconds == 3600
     assert cfg.jobs_queue == "transcription-job-queued"
     assert cfg.summaries_queue == "transcription-transcript-ready"
     assert cfg.destination == "local"
@@ -35,6 +46,7 @@ def test_overrides():
         "MQ_URL": "http://test-mq:9999",
         "MQ_WAIT_SECONDS": "10",
         "MQ_VISIBILITY_TIMEOUT": "120",
+        "MQ_HEARTBEAT_SECONDS": "40",
         "MQ_JOBS_QUEUE": "test-jobs",
         "RECORDING_DESTINATION": "s3",
         "RECORDING_DIR": "/data",

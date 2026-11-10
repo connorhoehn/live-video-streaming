@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -12,6 +13,15 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.storage import LocalBackend, StorageError, build  # noqa: E402
+
+
+def fetch_bytes(backend, url_or_key: str, max_bytes: int = 1 << 30) -> bytes:
+    """fetch() streams to a file; read it back for byte-level assertions."""
+    with tempfile.TemporaryDirectory() as d:
+        dest = os.path.join(d, "leg.media")
+        backend.fetch(url_or_key, dest, max_bytes)
+        with open(dest, "rb") as f:
+            return f.read()
 
 
 class _StubConfig:
@@ -44,7 +54,7 @@ def test_local_backend_fetch_file_url(tmp_path):
     target = tmp_path / "leg.mp4"
     target.write_bytes(b"\x00\x01\x02\x03")
     backend = LocalBackend(recording_dir=str(tmp_path), lvs_base_url="", lvs_admin_token="")
-    data = backend.fetch(f"file://{target}")
+    data = fetch_bytes(backend, f"file://{target}")
     assert data == b"\x00\x01\x02\x03"
 
 
@@ -53,14 +63,14 @@ def test_local_backend_fetch_relative_key(tmp_path):
     target.parent.mkdir(parents=True)
     target.write_bytes(b"AV")
     backend = LocalBackend(recording_dir=str(tmp_path), lvs_base_url="", lvs_admin_token="")
-    data = backend.fetch("rec/peer_leg-001.mp4")
+    data = fetch_bytes(backend, "rec/peer_leg-001.mp4")
     assert data == b"AV"
 
 
 def test_local_backend_fetch_missing_file_raises(tmp_path):
     backend = LocalBackend(recording_dir=str(tmp_path), lvs_base_url="", lvs_admin_token="")
     with pytest.raises(StorageError):
-        backend.fetch("file:///does/not/exist.mp4")
+        fetch_bytes(backend, "file:///does/not/exist.mp4")
 
 
 def test_local_backend_fetch_http_uses_admin_token(tmp_path):
@@ -79,7 +89,7 @@ def test_local_backend_fetch_http_uses_admin_token(tmp_path):
     backend._http.close()
     backend._http = httpx.Client(transport=httpx.MockTransport(handler))
 
-    data = backend.fetch("http://lvs:3901/api/channels/arn/recordings/r1/segments/peer_leg-001.mp4")
+    data = fetch_bytes(backend, "http://lvs:3901/api/channels/arn/recordings/r1/segments/peer_leg-001.mp4")
     assert data == b"video-bytes"
     assert seen["auth"] == "Bearer t-secret"
 
@@ -93,7 +103,7 @@ def test_local_backend_fetch_http_4xx_raises(tmp_path):
     backend._http = httpx.Client(transport=httpx.MockTransport(handler))
 
     with pytest.raises(StorageError):
-        backend.fetch("http://lvs:3901/missing.mp4")
+        fetch_bytes(backend, "http://lvs:3901/missing.mp4")
 
 
 def test_build_local_when_destination_local(tmp_path):

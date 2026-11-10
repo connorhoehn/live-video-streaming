@@ -71,8 +71,12 @@ class SpeechCliContract(unittest.TestCase):
 
     def test_native_engine_output_is_pipeable_and_cleanup_restores_tmpdir(self):
         calls = {}
-        def extract(data):
-            self.assertEqual(data, self.media.read_bytes())
+        def extract(path, **kwargs):
+            # The CLI hands ffmpeg the file itself, never its bytes, and
+            # always bounds the run.
+            self.assertEqual(Path(path), self.media.resolve())
+            self.assertGreater(kwargs["timeout_s"], 0)
+            self.assertEqual(kwargs["out_dir"], os.environ["TMPDIR"])
             calls["temp"] = Path(os.environ["TMPDIR"])
             self.assertTrue(calls["temp"].is_dir())
             wav = calls["temp"] / "native.wav"
@@ -108,7 +112,7 @@ class SpeechCliContract(unittest.TestCase):
                 pass
             def transcribe(self, path, **kwargs):
                 return [], {}
-        modules = {"src.audio": SimpleNamespace(extract_wav=lambda data: "native.wav"),
+        modules = {"src.audio": SimpleNamespace(extract_wav=lambda path, **kwargs: "native.wav"),
                    "src.transcribe": SimpleNamespace(Transcriber=Engine)}
         code, stdout, _stderr = self.invoke(modules=modules)
         self.assertEqual(code, 0)
@@ -125,7 +129,7 @@ class SpeechCliContract(unittest.TestCase):
             def transcribe(self, path, **kwargs):
                 return [SimpleNamespace(start=2.5, end=5.5, text="Unmodified recognized words.")], {}
         code, stdout, _stderr = self.invoke(["transcribe", str(self.media)], modules={
-            "src.audio": SimpleNamespace(extract_wav=lambda data: "native.wav"),
+            "src.audio": SimpleNamespace(extract_wav=lambda path, **kwargs: "native.wav"),
             "src.transcribe": SimpleNamespace(Transcriber=Engine),
         })
         self.assertEqual(code, 0)
@@ -140,7 +144,7 @@ class SpeechCliContract(unittest.TestCase):
                     def transcribe(self, path, **kwargs):
                         return [SimpleNamespace(start=start, end=end, text="Raw words.")], {}
                 code, stdout, stderr = self.invoke(modules={
-                    "src.audio": SimpleNamespace(extract_wav=lambda data: "native.wav"),
+                    "src.audio": SimpleNamespace(extract_wav=lambda path, **kwargs: "native.wav"),
                     "src.transcribe": SimpleNamespace(Transcriber=Engine),
                 })
                 self.assertEqual(code, 1)
@@ -149,7 +153,7 @@ class SpeechCliContract(unittest.TestCase):
 
     def test_engine_failure_cleans_up_without_success_json(self):
         calls = {}
-        def extract(data):
+        def extract(path, **kwargs):
             calls["temp"] = Path(os.environ["TMPDIR"])
             raise RuntimeError("corrupt media")
         class Engine:

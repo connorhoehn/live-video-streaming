@@ -14,7 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.mq_client import Message, MQClient  # noqa: E402
+from src.mq_client import Message, MQClient, MQError  # noqa: E402
 
 
 def _client_with(handler):
@@ -28,12 +28,17 @@ def _client_with(handler):
 
 def test_receive_parses_messages():
     def handler(req: httpx.Request) -> httpx.Response:
-        # MQ uses GET with query params (SQS-style), NOT POST body.
-        assert req.method == "GET"
-        assert req.url.path == "/api/v1/queues/jobs/messages"
-        params = dict(req.url.params)
-        assert params["max_messages"] == "1"
-        assert params["wait_time_seconds"] == "20"
+        # POST /messages/receive with a snake_case body is the form the
+        # service's route honours (its GET form reads camelCase query keys
+        # and silently ignored the snake_case ones this client used to send).
+        assert req.method == "POST"
+        assert req.url.path == "/api/v1/queues/jobs/messages/receive"
+        sent = json.loads(req.content)
+        assert sent == {
+            "max_number_of_messages": 1,
+            "wait_time_seconds": 20,
+            "visibility_timeout": 600,
+        }
         return httpx.Response(
             200,
             json={
@@ -43,14 +48,14 @@ def test_receive_parses_messages():
                         "message_id": "01ABCD",
                         # Field name is `body`, not `message_body`.
                         "body": json.dumps({"recordingId": "r1"}),
-                        "attributes": {"ApproximateReceiveCount": "1"},
+                        "approximate_receive_count": 1,
                     }
                 ]
             },
         )
 
     c = _client_with(handler)
-    msgs = c.receive("jobs", wait_seconds=20, max_messages=1)
+    msgs = c.receive("jobs", wait_seconds=20, visibility_timeout=600, max_messages=1)
     assert len(msgs) == 1
     assert msgs[0].receipt_handle == "rh-1"
     assert msgs[0].body == {"recordingId": "r1"}
@@ -80,7 +85,7 @@ def test_receive_malformed_body_keeps_raw():
                         "receipt_handle": "rh-1",
                         "message_id": "01",
                         "body": "{not valid json",
-                        "attributes": {"ApproximateReceiveCount": "2"},
+                        "approximate_receive_count": 2,
                     }
                 ]
             },
@@ -90,6 +95,7 @@ def test_receive_malformed_body_keeps_raw():
     msgs = c.receive("jobs")
     assert msgs[0].body.get("_parse_error") is True
     assert msgs[0].body.get("_raw") == "{not valid json"
+    assert msgs[0].raw_body == "{not valid json"
     assert msgs[0].receive_count == 2
 
 
@@ -141,5 +147,113 @@ def test_receive_raises_on_5xx():
         return httpx.Response(503, text="mq down")
 
     c = _client_with(handler)
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(MQError) as info:
         c.receive("jobs")
+    assert info.value.status == 503
+
+
+# ── wire contract of the message-queue service ──────────────────────────────
+
+def test_receive_count_comes_from_the_service_field_not_sender_attributes():
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"messages": [
+            {
+                "receipt_handle": "rh",
+                "message_id": "m",
+                "body": "{}",
+                # `attributes` are the sender's own message attributes.
+                "attributes": {"receive_count": "1"},
+                "system_attributes": {"ApproximateReceiveCount": "4"},
+                "approximate_receive_count": 4,
+            }
+        ]})
+
+    assert _client_with(handler).receive("jobs")[0].receive_count == 4
+
+
+def test_receive_count_falls_back_to_system_attributes():
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"messages": [
+            {"receipt_handle": "rh", "message_id": "m", "body": "{}",
+             "system_attributes": {"ApproximateReceiveCount": "3"}}
+        ]})
+
+    assert _client_with(handler).receive("jobs")[0].receive_count == 3
+
+
+def test_receive_keeps_the_raw_body():
+    raw = '{"recordingId":  "r1"}'
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"messages": [
+            {"receipt_handle": "rh", "message_id": "m", "body": raw, "approximate_receive_count": 1}
+        ]})
+
+    assert _client_with(handler).receive("jobs")[0].raw_body == raw
+
+
+def test_change_visibility_returns_rotated_handle():
+    seen: dict[str, Any] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["method"], seen["path"], seen["body"] = req.method, req.url.path, json.loads(req.content)
+        return httpx.Response(200, json={"success": True, "new_receipt_handle": "rh-2"})
+
+    assert _client_with(handler).change_visibility("jobs", "rh-1", 600) == "rh-2"
+    assert seen == {"method": "PATCH", "path": "/api/v1/queues/jobs/messages/rh-1", "body": {"visibility_timeout": 600}}
+
+
+def test_change_visibility_keeps_handle_when_service_does_not_rotate():
+    c = _client_with(lambda req: httpx.Response(200, json={"success": True}))
+    assert c.change_visibility("jobs", "rh-1", 0) == "rh-1"
+
+
+@pytest.mark.parametrize(
+    "status, payload",
+    [
+        (404, {"error_code": "InvalidReceiptHandle", "error_message": "Invalid receipt handle"}),
+        (500, {"error_code": "InternalError", "error_message": "Receipt handle has expired"}),
+    ],
+)
+def test_change_visibility_reports_a_lost_receipt(status, payload):
+    c = _client_with(lambda req: httpx.Response(status, json=payload))
+    with pytest.raises(MQError) as info:
+        c.change_visibility("jobs", "rh-1", 600)
+    assert info.value.lost_receipt
+
+
+def test_delete_encodes_the_receipt_handle():
+    seen: dict[str, Any] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["raw_path"] = req.url.raw_path
+        return httpx.Response(200, json={"success": True})
+
+    _client_with(handler).delete("jobs", "grp:g1:abc/def")
+    assert seen["raw_path"] == b"/api/v1/queues/jobs/messages/grp%3Ag1%3Aabc%2Fdef"
+
+
+def test_ensure_queue_puts_configuration_and_reports_conflicts():
+    seen: dict[str, Any] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["method"], seen["path"], seen["body"] = req.method, req.url.path, json.loads(req.content)
+        return httpx.Response(409, json={"status": "conflict", "conflicts": [{"field": "redrive_policy"}]})
+
+    result = _client_with(handler).ensure_queue("jobs", {"fifo_queue": False})
+    assert seen == {"method": "PUT", "path": "/api/v1/queues/jobs", "body": {"configuration": {"fifo_queue": False}}}
+    assert result == {"status": "conflict", "conflicts": [{"field": "redrive_policy"}]}
+
+
+def test_send_raw_body_with_attributes():
+    seen: dict[str, Any] = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(req.content)
+        return httpx.Response(201, json={"message_id": "d1"})
+
+    _client_with(handler).send("jobs-dlq", "{not json", attributes={"FailureReason": "malformed_job"})
+    assert seen["body"] == {
+        "message_body": "{not json",
+        "message_attributes": {"FailureReason": {"string_value": "malformed_job", "data_type": "String"}},
+    }
