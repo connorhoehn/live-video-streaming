@@ -28,6 +28,7 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | (follow-up) | 91926cc | DVR routes refuse ARNs resolving outside the recording root; channel DELETE now deletes the channel's taps (local pod only). |
 | CI-3 | 3271922 | The runner discovers `*.test.js` under `test/` and `scripts/` and detects `node:test` files from their source. 45 files that were never run now run; six of them were stale and were updated. Full run at that point: 281 passed, 3 known-failing, 0 unexpected, of 284 files. |
 | CI-2 | 3271922 | `KNOWN_FAILING` (runs, reported, does not fail the run) and `FLAKY` (one retry) lists with reasons. The six failures named in the backlog all pass now. Known-failing today are three stale tests: `api-cluster-singletons`, `cluster/RoomMembership-sweep`, `services/redis-mesh-state-indexes`. |
+| API-2 | 0cb3b8f | Chat limits: 8 KiB frames, 500-character messages, bounded attributes, per-user rate (burst 5 then 1/s, cluster-wide via Redis), 5 sockets per user per channel per pod. Slow mode exists on `ChatHub` (`setSlowMode`/`clearSlowMode`) with moderators exempt. The Redis script was checked against a throwaway Redis. Still to do: HTTP route for slow mode, a violations metric, and deleting the slow-mode key on channel delete. |
 
 ## Skipped
 
