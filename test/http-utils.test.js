@@ -294,3 +294,64 @@ describe('singleton circuitBreaker', () => {
     assert.strictEqual(circuitBreaker.getStats()[key].failures, 3);
   });
 });
+
+describe('makeHttpRequest transport selection', () => {
+  const http = require('node:http');
+  const https = require('node:https');
+  const { EventEmitter } = require('node:events');
+  const { makeHttpRequest } = require('../src/utils/http');
+
+  // Replace http.request / https.request with a stub that records which
+  // module was used and answers with an empty 200 body.
+  async function whichModule(...args) {
+    const origHttp = http.request;
+    const origHttps = https.request;
+    let used = null;
+    const stub = (name) => (opts, onResponse) => {
+      used = name;
+      const req = new EventEmitter();
+      req.setTimeout = () => req;
+      req.write = () => true;
+      req.end = () => {
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        onResponse(res);
+        process.nextTick(() => { res.emit('data', 'ok'); res.emit('end'); });
+      };
+      req.destroy = () => {};
+      return req;
+    };
+    http.request = stub('http');
+    https.request = stub('https');
+    try {
+      await makeHttpRequest(...args);
+    } finally {
+      http.request = origHttp;
+      https.request = origHttps;
+    }
+    return used;
+  }
+
+  it('uses https for an https:// URL on the default port', async () => {
+    assert.strictEqual(await whichModule('https://hooks.example.test/scale'), 'https');
+  });
+
+  it('uses https for an https:// URL on a non-443 port', async () => {
+    assert.strictEqual(await whichModule('https://hooks.example.test:8443/scale'), 'https');
+  });
+
+  it('uses http for an http:// URL', async () => {
+    assert.strictEqual(await whichModule('http://10.0.0.5:3010/api/diag'), 'http');
+  });
+
+  it('honours protocol on the options-object form', async () => {
+    assert.strictEqual(
+      await whichModule({ protocol: 'https:', hostname: 'h.example.test', port: 9443, path: '/' }),
+      'https'
+    );
+  });
+
+  it('keeps treating port 443 as https on the options-object form', async () => {
+    assert.strictEqual(await whichModule({ hostname: 'h.example.test', port: 443, path: '/' }), 'https');
+  });
+});

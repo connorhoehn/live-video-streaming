@@ -19,7 +19,8 @@ const path = require('path');
 const adminAuth = require('../../auth/adminAuth');
 const opsAuth = require('../../auth/opsAuth');
 
-async function pruneStaleNodes(deps, { staleAfterSec = 30 } = {}) {
+// dryRun: report what would be removed without deleting anything.
+async function pruneStaleNodes(deps, { staleAfterSec = 30, dryRun = false } = {}) {
   const { redisMesh } = deps;
   if (!redisMesh || !redisMesh.client) return { removed: [], kept: [] };
   const nodes = await redisMesh.getActiveNodes().catch(() => []);
@@ -37,6 +38,10 @@ async function pruneStaleNodes(deps, { staleAfterSec = 30 } = {}) {
     const ageSec = lastSeen > 0 ? (now - lastSeen) / 1000 : Infinity;
     const nodeId = n.id || n.nodeId;
     if (lastSeen && ageSec > staleAfterSec) {
+      if (dryRun) {
+        removed.push({ nodeId, ageSec: Math.round(ageSec) });
+        continue;
+      }
       try {
         await redisMesh.client.del(`nodes:${nodeId}`);
         // Legacy mesh-pipe key cleanup (cleanupStaleNodePipes) was removed
@@ -114,12 +119,11 @@ module.exports = (deps) => {
 
   r.get('/dry-run', adminAuth, async (_req, res) => {
     try {
-      // Dry-run: don't mutate. Simulate stale-node check by reading; simulate
-      // orphan-recording check by scanning all recordings:* keys in Redis.
-      const staleNodes = await pruneStaleNodes({ ...deps, redisMesh: {
-        client: deps.redisMesh?.client,
-        async getActiveNodes() { return deps.redisMesh ? deps.redisMesh.getActiveNodes() : []; },
-      }}, { staleAfterSec: 30 }).catch(e => ({ error: e.message }));
+      // Dry-run: don't mutate (this route only needs the read-only admin
+      // token). Stale nodes are listed, not deleted; orphan recordings are
+      // previewed by scanning all recordings:* keys in Redis.
+      const staleNodes = await pruneStaleNodes(deps, { staleAfterSec: 30, dryRun: true })
+        .catch(e => ({ error: e.message }));
       const redis = deps.channelStore && deps.channelStore.redis;
       const orphanPreview = [];
       let totalKeys = 0;

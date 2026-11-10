@@ -309,10 +309,13 @@ function createHealthHandler(dependencies) {
         connections,
         router: routerInfo,
         transports: transportCounts,
-        // Per-worker placement balance (rooms + transports per mediasoup
-        // worker) so an operator can see whether load is spread.
-        workers: workerPlacement,
+        // Number of mediasoup workers that passed the probe.
         workers: probe.workers,
+        // Per-worker placement balance (rooms + transports per mediasoup
+        // worker) so an operator can see whether load is spread. Its own
+        // key: it once shared `workers` with the count above and was
+        // silently overwritten.
+        workerPlacement,
         redis: probe.redis || 'skipped',
         ffmpeg,
         system: {

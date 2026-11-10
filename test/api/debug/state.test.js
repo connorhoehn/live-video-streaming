@@ -612,6 +612,7 @@ describe('api/debug/state', () => {
       // Make roomManager.rooms iteration throw synchronously.
       const roomManager = {
         rooms: {
+          // eslint-disable-next-line require-yield -- a generator that throws on first next() is the fixture
           [Symbol.iterator]: function* () {
             throw new Error('synthetic rooms-iteration failure');
           },

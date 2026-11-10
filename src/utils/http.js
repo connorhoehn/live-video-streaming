@@ -101,12 +101,13 @@ exports.makeHttpRequest = (urlOrOptions, bodyOrOptions = {}) => {
   return new Promise((resolve, reject) => {
     let requestOptions;
     let timeout;
+    let isHttps;
 
     // Handle both parameter styles
     if (typeof urlOrOptions === 'string') {
       // New style: makeHttpRequest(url, options)
       const urlObj = new URL(urlOrOptions);
-      const httpModule = urlObj.protocol === 'https:' ? https : http;
+      isHttps = urlObj.protocol === 'https:';
       timeout = bodyOrOptions.timeout != null ? bodyOrOptions.timeout : 10000;
 
       requestOptions = {
@@ -121,7 +122,7 @@ exports.makeHttpRequest = (urlOrOptions, bodyOrOptions = {}) => {
       };
     } else {
       // Old style: makeHttpRequest(options, body)
-      const httpModule = urlOrOptions.protocol === 'https:' ? https : http;
+      isHttps = urlOrOptions.protocol === 'https:';
       timeout = urlOrOptions.timeout != null ? urlOrOptions.timeout : 10000;
 
       requestOptions = {
@@ -136,7 +137,11 @@ exports.makeHttpRequest = (urlOrOptions, bodyOrOptions = {}) => {
       };
     }
 
-    const httpModule = requestOptions.port === 443 ? https : http;
+    // The scheme picks the module; an explicit port 443 also means TLS (the
+    // options-object form often omits `protocol`). Selecting on the port
+    // alone sent https:// URLs on the default port as plaintext to :80.
+    const port = requestOptions.port;
+    const httpModule = (isHttps || port === 443 || port === '443') ? https : http;
     const circuitKey = `${requestOptions.hostname}:${requestOptions.port || (httpModule === https ? 443 : 80)}`;
 
     // Circuit breaker: reject immediately if circuit is open
@@ -145,10 +150,6 @@ exports.makeHttpRequest = (urlOrOptions, bodyOrOptions = {}) => {
         new Error(`Circuit breaker is OPEN for ${circuitKey} — requests are temporarily blocked`)
       );
     }
-
-    const timeoutMs = (typeof urlOrOptions === 'string')
-      ? (bodyOrOptions.timeout || 0)
-      : (urlOrOptions.timeout || 0);
 
     const req = httpModule.request(requestOptions, (res) => {
       let data = '';

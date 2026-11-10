@@ -791,12 +791,13 @@ class WebhookDispatcher {
           return { migrated, lists: listsSeen };
         }
       }
+      let keys;
       if (Array.isArray(reply)) {
         cursor = String(reply[0]);
-        var keys = reply[1] || [];
+        keys = reply[1] || [];
       } else {
         cursor = String(reply.cursor);
-        var keys = reply.keys || [];
+        keys = reply.keys || [];
       }
       for (const key of keys) {
         if (seen.has(key)) continue;

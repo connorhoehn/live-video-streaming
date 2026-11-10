@@ -12,22 +12,24 @@ const { forwardedRequestHeaders } = require('../utils/constants');
  * @param {object} o
  * @param {string} [o.senderNodeId]  this pod's node id (default NODE_ID)
  */
-function proxySignalingRequest(req, res, { coordination, targetNodeId, path, senderNodeId = process.env.NODE_ID || '' }) {
-  return new Promise(async (resolve, reject) => {
-    try {
-      if (!coordination || !coordination.isConnected()) {
-        log.warn({ targetNodeId, path }, 'proxy: coordination unavailable');
-        res.status(503).type('text/plain').send('cluster coordination unavailable');
-        return resolve();
-      }
+async function proxySignalingRequest(req, res, { coordination, targetNodeId, path, senderNodeId = process.env.NODE_ID || '' }) {
+  try {
+    if (!coordination || !coordination.isConnected()) {
+      log.warn({ targetNodeId, path }, 'proxy: coordination unavailable');
+      res.status(503).type('text/plain').send('cluster coordination unavailable');
+      return;
+    }
 
-      const node = await coordination.getMember(targetNodeId);
-      if (!node) {
-        log.warn({ targetNodeId, path }, 'proxy: target node unknown');
-        res.status(502).type('text/plain').send(`owner node ${targetNodeId} not reachable`);
-        return resolve();
-      }
+    const node = await coordination.getMember(targetNodeId);
+    if (!node) {
+      log.warn({ targetNodeId, path }, 'proxy: target node unknown');
+      res.status(502).type('text/plain').send(`owner node ${targetNodeId} not reachable`);
+      return;
+    }
 
+    // Settles when the upstream response ends or the hop fails; a synchronous
+    // throw inside (e.g. from http.request) rejects into the catch below.
+    await new Promise((resolve) => {
       const qs = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '';
 
       const headers = {
@@ -76,12 +78,11 @@ function proxySignalingRequest(req, res, { coordination, targetNodeId, path, sen
         if (payload) upstream.write(payload);
       }
       upstream.end();
-    } catch (err) {
-      log.error({ err: err.message, targetNodeId, path }, 'proxy error');
-      if (!res.headersSent) res.status(500).type('text/plain').send(err.message);
-      resolve();
-    }
-  });
+    });
+  } catch (err) {
+    log.error({ err: err.message, targetNodeId, path }, 'proxy error');
+    if (!res.headersSent) res.status(500).type('text/plain').send(err.message);
+  }
 }
 
 module.exports = { proxySignalingRequest };

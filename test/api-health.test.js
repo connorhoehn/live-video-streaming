@@ -408,6 +408,25 @@ async function run() {
     });
   }
 
+  console.log('  ✓ createHealthHandler reports both the worker count and per-worker placement');
+  {
+    // Both used to be written under the same `workers` key, so the
+    // placement block was silently overwritten by the count.
+    const worker = makeWorker();
+    const perWorker = [{ pid: 1001, rooms: 2, transports: 7 }];
+    const workerPool = {
+      workers: [worker],
+      getLoadSnapshot: () => perWorker,
+      getPlacementPolicy: () => 'spread',
+    };
+    const handler = createHealthHandler({ workerPool });
+    const res = makeRes();
+    await handler(makeReq(), res);
+    assert.strictEqual(res.statusCode, 200);
+    assert.strictEqual(res.body.workers, 1);
+    assert.deepStrictEqual(res.body.workerPlacement, { policy: 'spread', perWorker });
+  }
+
   console.log('  ✓ createHealthHandler includes ffmpeg snapshot when recordingManager available');
   {
     const worker = makeWorker();

@@ -348,6 +348,30 @@ async function testAuthFailsWhenAdminTokenUnset() {
   assert.ok(res.body && res.body.error && res.body.error.includes('ADMIN_TOKEN'), 'expected misconfig error');
 }
 
+async function testDryRunDoesNotDeleteStaleNodes() {
+  console.log('  GET /dry-run previews stale nodes without deleting them');
+  delete require.cache[require.resolve('../src/api/admin/cleanup')];
+  const createCleanupRouter = require('../src/api/admin/cleanup');
+  const nowMs = Date.now();
+  const redisMesh = mockRedisMesh({
+    nodes: [
+      { id: 'node-fresh', lastSeen: nowMs - 10_000 },
+      { id: 'node-stale', lastSeen: nowMs - 60_000 },
+    ],
+  });
+  const router = createCleanupRouter({ redisMesh });
+  const layer = router.stack.find((l) => l.route && l.route.path === '/dry-run' && l.route.methods.get);
+  assert.ok(layer, 'expected a GET /dry-run route');
+  // Last handler in the route stack (the first is adminAuth).
+  const handler = layer.route.stack[layer.route.stack.length - 1].handle;
+  const res = makeRes();
+  await handler(makeReq({ method: 'GET' }), res);
+
+  assert.strictEqual(res.statusCode, 200);
+  assert.deepStrictEqual(res.body.stale_nodes.removed.map((n) => n.nodeId), ['node-stale']);
+  assert.deepStrictEqual(redisMesh._deletedKeys, [], 'dry-run must not delete node keys');
+}
+
 // ── Runner ───────────────────────────────────────────────────────────────────
 
 async function run() {
@@ -364,6 +388,7 @@ async function run() {
   await testPruneOrphanRecordingsSkipsOtherNodesRecords();
   await testPruneOrphanRecordingsFilterByArns();
   await testPruneOrphanRecordingsNoRedis();
+  await testDryRunDoesNotDeleteStaleNodes();
 
   // HTTP endpoint tests
   await testAuthRequired();

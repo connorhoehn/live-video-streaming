@@ -13,6 +13,7 @@
     "sfu2": "NODE_ID=sfu2 PORT=3011 SEED_NODES=localhost:4110 ADMIN_TOKEN=${ADMIN_TOKEN:?export ADMIN_TOKEN first} node src/server.js",
     "sfu3": "NODE_ID=sfu3 PORT=3012 SEED_NODES=localhost:4110 ADMIN_TOKEN=${ADMIN_TOKEN:?export ADMIN_TOKEN first} node src/server.js",
     "lint": "node scripts/lint.js",
+    "lint:strict": "node scripts/lint.js --strict",
     "test": "npm run lint && node test/run-unit-tests.js",
     "test:e2e": "playwright test",
     "smoke:browser": "playwright test --config test/browser/playwright.config.js",
@@ -44,7 +45,10 @@
     "zstd-codec": "^0.1.5"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@playwright/test": "^1.49.1",
+    "eslint": "^9.39.5",
+    "globals": "^17.14.0",
     "playwright": "^1.49.1",
     "socket.io-client": "^4.8.1"
   },

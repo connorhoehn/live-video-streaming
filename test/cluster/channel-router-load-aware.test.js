@@ -51,11 +51,8 @@ try {
   if (!fs.existsSync(PLACEMENT_PATH)) {
     loadError = new Error(`placement.js missing at ${PLACEMENT_PATH}`);
   } else {
-    // eslint-disable-next-line global-require, import/no-dynamic-require
     placement = require(PLACEMENT_PATH);
-    // eslint-disable-next-line global-require, import/no-dynamic-require
     constants = require(CONSTANTS_PATH);
-    // eslint-disable-next-line global-require, import/no-dynamic-require
     ChannelRouter = require(ROUTER_PATH);
     if (typeof placement.pickLeastLoadedPeer !== 'function') {
       loadError = new Error('placement.pickLeastLoadedPeer is not a function');
