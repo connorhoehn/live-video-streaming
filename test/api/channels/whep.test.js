@@ -241,6 +241,69 @@ async function main() {
     assert.strictEqual(res.statusCode, 500);
   });
 
+  // ── Participant-token viewers: denylist + transport identity ───────────────
+
+  // A verified token as playbackAuth/channelAuth leave it on req.token, for a
+  // user who was kicked under an earlier per-call participantId.
+  const viewerToken = { arn: 'arn:test:channel', role: 'subscriber', mid: 'mid-1', participantId: 'user-1-k2', sub: 'user-1' };
+  function denyDeps(deniedIds) {
+    const deps = makeDeps();
+    const created = [];
+    const orig = deps.transportManager.createConsumerTransport;
+    deps.transportManager.createConsumerTransport = async (opts) => {
+      created.push(opts);
+      const t = await orig(opts);
+      deps.transportManager.transports.set(t.id, { transport: t.transport, type: 'consumer', ...opts });
+      return t;
+    };
+    deps.denyList = {
+      connected: true,
+      isDenied: async (arn, id) => deniedIds.includes(`${arn}|${id}`),
+    };
+    return { deps, created };
+  }
+
+  await test('a denylisted user id (sub) refuses a viewer token for that user', async () => {
+    const { deps, created } = denyDeps(['arn:test:channel|user-1']);
+    const res = makeRes();
+    await whepFactory(deps)[1]({ ...makeReq(), query: { participantId: 'p1' }, token: viewerToken }, res);
+    assert.strictEqual(res.statusCode, 403);
+    assert.strictEqual(created.length, 0, 'no transport created');
+  });
+
+  await test('a denylisted memberId refuses a re-minted viewer token', async () => {
+    const { deps } = denyDeps(['arn:test:channel|mid-1']);
+    const res = makeRes();
+    await whepFactory(deps)[1]({ ...makeReq(), query: { participantId: 'p1' }, token: { ...viewerToken, participantId: 'user-1-k9' } }, res);
+    assert.strictEqual(res.statusCode, 403);
+  });
+
+  await test('a kick in another channel does not refuse the viewer here', async () => {
+    const { deps } = denyDeps(['arn:other|user-1']);
+    const res = makeRes();
+    await whepFactory(deps)[1]({ ...makeReq(), query: { participantId: 'p1' }, token: viewerToken }, res);
+    assert.strictEqual(res.statusCode, 201);
+  });
+
+  await test('a token viewer transport is labelled with the member id and carries the token identities', async () => {
+    const { deps, created } = denyDeps([]);
+    const res = makeRes();
+    await whepFactory(deps)[1]({ ...makeReq(), query: { participantId: 'p1' }, token: viewerToken }, res);
+    assert.strictEqual(res.statusCode, 201);
+    assert.strictEqual(created[0].participantId, 'mid-1');
+    const entry = deps.transportManager.transports.get('consumer-transport-1');
+    assert.deepStrictEqual(entry.tokenIdentities, ['mid-1', 'user-1-k2', 'user-1']);
+  });
+
+  await test('an anonymous viewer keeps a synthetic transport id and no token identities', async () => {
+    const { deps, created } = denyDeps([]);
+    const res = makeRes();
+    await whepFactory(deps)[1](makeReq(), res);
+    assert.strictEqual(res.statusCode, 201);
+    assert.ok(/^whep-\d+$/.test(created[0].participantId));
+    assert.strictEqual(deps.transportManager.transports.get('consumer-transport-1').tokenIdentities, undefined);
+  });
+
   // ── Summary ─────────────────────────────────────────────────────────────────
 
   if (failed > 0) {

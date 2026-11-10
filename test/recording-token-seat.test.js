@@ -114,12 +114,18 @@ test('camera and separate screen keep signed exact seat in producer metadata and
   assert.ok(f.streams.filter(event => event.type === 'producer.added').every(event => event.tokenParticipantId === 'seat-a'));
 });
 
-test('forged query, member alias and apparent screen parent never replace signed seat', async () => {
+test('forged query, member alias and apparent screen parent are refused for a participant token', async () => {
   const f = fixture();
   const token = sign({ arn, role: 'publisher', userId: 'actor-a', participantId: 'opaque-seat-a' });
+  // A participant JWT fixes the media id (SEC-6): a query id that is not the
+  // token's own (or its :screen sub-publisher) is a 403, so no producer is
+  // ever keyed under a forged id.
   assert.equal((await f.publish(token, { memberId: 'forged-seat-b:screen', participantId: 'also-forged',
+    tokenParticipantId: 'forged-parent-field' })).statusCode, 403);
+  assert.equal(f.producers.size, 0);
+  assert.equal((await f.publish(token, { participantId: 'opaque-seat-a:screen',
     tokenParticipantId: 'forged-parent-field' })).statusCode, 201);
-  assert.ok(f.events.every(event => event.participantId === 'forged-seat-b:screen'
+  assert.ok(f.events.every(event => event.participantId === 'opaque-seat-a:screen'
     && event.tokenParticipantId === 'opaque-seat-a' && event.userId === 'actor-a'));
 });
 
@@ -127,9 +133,15 @@ test('non-JWT admission or absent signed seat/user cannot infer recording seat f
   const key = activeKey();
   const memberOnlyToken = jwt.sign({ arn, role: 'publisher', sub: 'actor-a', mid: 'derived-member' }, key.privateKey,
     { algorithm: 'RS256', expiresIn: 60, keyid: key.kid });
-  for (const token of ['fixture-stream-key', sign({ arn, role: 'publisher', participantId: 'seat-without-user' }), memberOnlyToken]) {
+  // Each caller publishes a :screen id it is allowed to use (a participant
+  // token only its own).
+  for (const [token, participantId] of [
+    ['fixture-stream-key', 'seat-a:screen'],
+    [sign({ arn, role: 'publisher', participantId: 'seat-without-user' }), 'seat-without-user:screen'],
+    [memberOnlyToken, 'derived-member:screen'],
+  ]) {
     const f = fixture();
-    assert.equal((await f.publish(token, { participantId: 'seat-a:screen' })).statusCode, 201);
+    assert.equal((await f.publish(token, { participantId })).statusCode, 201);
     assert.ok(f.events.every(event => !Object.hasOwn(event, 'tokenParticipantId')));
     assert.ok([...f.producers.values()].every(producer => !Object.hasOwn(producer.appData, 'tokenParticipantId')));
   }

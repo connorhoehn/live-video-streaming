@@ -418,7 +418,27 @@ function makeWhipHandler(deps) {
       // Either resolves to the same identity in roomManager; new clients
       // pass memberId, legacy clients pass participantId. The two never
       // need to coexist on the same request — first non-empty wins.
-      const participantId = req.query.memberId || req.query.participantId || `whip-${Date.now()}`;
+      //
+      // A participant JWT fixes the identity (SEC-6): the query may only
+      // repeat the token's own id (or its `:screen` sub-publisher), so a
+      // guest cannot publish as — and supersede — the host, and a kicked
+      // publisher cannot come back under a new id. Stream-key and admin
+      // callers (encoders, operators) choose the id as before.
+      let participantId;
+      if (req.authMode === 'jwt') {
+        const resolved = whipParticipantFromToken(req.token, req.query);
+        if (!resolved.ok) {
+          req.log.warn({ arn, error: resolved.error }, 'WHIP rejected — participant identity');
+          whipOutcome = 'rejected';
+          if (idempotency) {
+            releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
+          }
+          return res.status(403).json({ error: resolved.error });
+        }
+        participantId = resolved.participantId;
+      } else {
+        participantId = req.query.memberId || req.query.participantId || `whip-${Date.now()}`;
+      }
       // F4 (2026-08-21): the JWT claim is the ONLY server-side hop that
       // knows the human name — surface it on producer.added so SDKs can
       // label remote tiles instead of rendering raw memberId UUIDs.
@@ -445,11 +465,30 @@ function makeWhipHandler(deps) {
       // (arn, participantId) is denylisted. Without this gate, the
       // transport gets created and the watcher closes it ~1 RTT later —
       // wasted handshake. Reject upfront is cleaner.
+      //
+      // Checked ids: the publish id, its camera id when this is a `:screen`
+      // sub-publisher (kicking the person covers their screen share), and
+      // for a participant JWT every identity the token carries (mid,
+      // participantId, sub), so a re-minted token is still refused.
+      const publisherIdentities = [participantId];
+      if (typeof participantId === 'string' && participantId.endsWith(':screen')) publisherIdentities.push(participantId.slice(0, -':screen'.length));
+      if (req.authMode === 'jwt') {
+        for (const id of tokenIdentities(req.token)) {
+          if (!publisherIdentities.includes(id)) publisherIdentities.push(id);
+        }
+      }
       if (deps.denyList && deps.denyList.connected) {
         try {
-          const denied = await deps.denyList.isDenied(arn, participantId);
+          let denied = false;
+          for (const id of publisherIdentities) {
+            if (await deps.denyList.isDenied(arn, id)) { denied = true; break; }
+          }
           if (denied) {
             req.log.warn({ arn, participantId }, 'WHIP rejected — participant denylisted');
+            whipOutcome = 'rejected';
+            if (idempotency) {
+              releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
+            }
             return res.status(403).json({
               error: 'participant denylisted',
               participantId,
@@ -512,19 +551,36 @@ function makeWhipHandler(deps) {
       if (deps.webhookDispatcher) {
         deps.webhookDispatcher.emit(arn, 'session.created', { sessionId, participantId }).catch(() => {});
       }
-      // Stash the quota account on the transport entry so the explicit
-      // DELETE handler can decrement the SAME account the increment
-      // applied to (previously hardcoded 'default').
-      tInfo._quotaAccount = quotaAccount;
+      // Stream-quota release: decrements the account this publish
+      // incremented, at most once, and only if the increment happened. Hung
+      // on the transport-map entry (the object WHIP DELETE reads — `tInfo`
+      // is a different object) and called by both DELETE and the close
+      // observer below, so whichever runs first releases and the other is a
+      // no-op.
+      const streamQuota = { incremented: false, released: false };
+      const releaseStreamQuota = () => {
+        if (!streamQuota.incremented || streamQuota.released || !deps.quotaEnforcer) return null;
+        streamQuota.released = true;
+        return deps.quotaEnforcer.decrementStreams(quotaAccount);
+      };
+      {
+        const tEntry = deps.transportManager.transports && typeof deps.transportManager.transports.get === 'function'
+          ? deps.transportManager.transports.get(tInfo.id) : null;
+        if (tEntry) {
+          tEntry.releaseStreamQuota = releaseStreamQuota;
+          // Verified token identities, so a denylist entry for any of them
+          // (see src/workers/denyListWatcher.js) closes this transport and
+          // extends the kick to the others.
+          if (req.authMode === 'jwt') tEntry.tokenIdentities = tokenIdentities(req.token);
+        }
+      }
 
       // W6 — increment + observer.close listener must be ADJACENT with no
-      // awaits between them. The increment carries the quotaIncremented flag
-      // so the observer can know whether to decrement on close.
-      let quotaIncremented = false;
+      // awaits between them.
       if (deps.quotaEnforcer) {
         try {
           await deps.quotaEnforcer.incrementStreams(quotaAccount);
-          quotaIncremented = true;
+          streamQuota.incremented = true;
         } catch (err) {
           req.log.warn({ err: err && err.message }, 'WHIP stream increment failed (continuing)');
         }
@@ -540,12 +596,11 @@ function makeWhipHandler(deps) {
           // timeout, browser tab close, ICE failure). Without this the
           // counter only fell on a clean DELETE — every dropped tab
           // leaked a slot until pod restart (root cause of WHIP 429
-          // "Concurrent stream limit exceeded"). Idempotent via the
-          // _quotaDecremented flag so explicit DELETE doesn't double-
-          // decrement.
-          if (quotaIncremented && deps.quotaEnforcer && !tInfo._quotaDecremented) {
-            tInfo._quotaDecremented = true;
-            deps.quotaEnforcer.decrementStreams(quotaAccount).catch((e) => {
+          // "Concurrent stream limit exceeded"). Idempotent via
+          // releaseStreamQuota, shared with WHIP DELETE.
+          const released = releaseStreamQuota();
+          if (released) {
+            released.catch((e) => {
               req.log.warn({ err: e && e.message }, 'WHIP auto-decrement failed');
             });
           }
@@ -864,6 +919,14 @@ async function resolveChannelAuth(channelStore, arn, authHeader) {
   return (ch && ch.arn === arn) ? ch : null;
 }
 
+// True when the Bearer credential is ADMIN_TOKEN (the operator), as opposed
+// to a channel's stream key. Same rule as resolveChannelAuth's admin branch.
+function isAdminBearer(authHeader) {
+  const m = (authHeader || '').match(/^Bearer\s+(.+)$/);
+  const adminToken = process.env.ADMIN_TOKEN;
+  return Boolean(m && adminToken && safeEqual(m[1].trim(), adminToken));
+}
+
 // RecordingManager mints recording ids as the start time's ISO string with
 // ':' and '.' replaced by '-', then '-' and 8 hex chars, e.g.
 // 2026-11-09T10-00-00-000Z-0a1b2c3d.
@@ -975,6 +1038,45 @@ function tokenOwnsParticipant(token, participantId) {
   if (!token || typeof participantId !== 'string' || !participantId) return false;
   const base = participantId.endsWith(':screen') ? participantId.slice(0, -':screen'.length) : participantId;
   return [token.mid, token.participantId].some((id) => typeof id === 'string' && id !== '' && id === base);
+}
+
+/**
+ * Every identity a verified participant JWT carries: memberId (`mid`), the
+ * legacy `participantId` claim and the app user id (`sub`). The denylist is
+ * keyed by participant id, so a kick is checked against all of them — a
+ * fresh token for the same user keeps `mid` and `sub` even when its
+ * per-call `participantId` changes.
+ */
+function tokenIdentities(token) {
+  if (!token) return [];
+  const out = [];
+  for (const id of [token.mid, token.participantId, token.sub]) {
+    if (typeof id === 'string' && id.trim() && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+/**
+ * The participant id a WHIP publish is keyed under when the caller holds a
+ * participant JWT. The identity comes from the token: `?memberId=` /
+ * `?participantId=` (first non-empty wins, as for other callers) may only
+ * name the token's `mid` or `participantId` claim, optionally with the
+ * `:screen` suffix the screen-share sub-publisher uses. Without a query id
+ * the token's `participantId` claim (else `mid`) is used.
+ *
+ * @returns {{ ok: true, participantId: string } | { ok: false, error: string }}
+ */
+function whipParticipantFromToken(token, query) {
+  const claimed = [token && token.participantId, token && token.mid]
+    .find((id) => typeof id === 'string' && id.trim());
+  if (!claimed) return { ok: false, error: 'participant token carries no participant identity' };
+  const q = query || {};
+  const requested = q.memberId || q.participantId;
+  if (requested === undefined || requested === '') return { ok: true, participantId: claimed };
+  if (typeof requested !== 'string' || !tokenOwnsParticipant(token, requested)) {
+    return { ok: false, error: 'participant identity does not match token' };
+  }
+  return { ok: true, participantId: requested };
 }
 
 function shouldReleaseArnOnDelete(room) {
@@ -1170,7 +1272,13 @@ module.exports = (deps) => {
   // TapManager._createRtpTap does) is checked as the host of an http URL,
   // which applies the identical address rule and LVS_WEBHOOK_ALLOWED_HOSTS.
   // Returns an error message, or null when acceptable.
-  async function tapDestinationError(destination) {
+  //
+  // `operator: true` (the caller presented ADMIN_TOKEN) keeps the shape
+  // checks but skips the internal-address rule: the rule stops a channel
+  // owner (stream-key holder) aiming the pod at its own network, while the
+  // operator legitimately points taps at in-cluster sinks — platform-api
+  // creates the live-captions tap at http://localhost:3915/pcm by default.
+  async function tapDestinationError(destination, { operator = false } = {}) {
     if (destination.type === 'rtp') {
       const [host, portStr] = String(destination.target || '').split(':');
       const port = Number(portStr);
@@ -1182,11 +1290,20 @@ module.exports = (deps) => {
       let parsedHost = null;
       try { parsedHost = new URL(`http://${host}/`).hostname; } catch (_) { /* invalid */ }
       if (parsedHost !== host.toLowerCase()) return 'destination.target host is not a valid hostname or IPv4 address';
+      if (operator) return null;
       const target = await webhookTargetCheck(`http://${host}/`);
       return target.ok ? null : `destination.target: ${target.reason}`;
     }
     if (destination.type === 'webhook-pcm' || destination.type === 'whip') {
       if (typeof destination.url !== 'string' || !destination.url) return 'destination.url required';
+      if (operator) {
+        let u;
+        try { u = new URL(destination.url); } catch (_) { return 'destination.url: url must be a valid URL'; }
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return 'destination.url: url must be http or https';
+        if (u.username || u.password) return 'destination.url: url must not carry credentials';
+        if (!u.hostname) return 'destination.url: url has no host';
+        return null;
+      }
       const target = await webhookTargetCheck(destination.url);
       return target.ok ? null : `destination.url: ${target.reason}`;
     }
@@ -1271,16 +1388,15 @@ module.exports = (deps) => {
         }
       }
 
-      // Decrement stream counter on teardown (hub#798). Idempotent —
-      // the transport.observer.close listener installed in the WHIP POST
-      // may have already decremented (e.g. DTLS dropped before the
-      // browser sent DELETE). Use the same quotaAccount that was
-      // incremented; the old code hardcoded 'default' and would leak the
-      // counter for any non-default tier.
-      if (deps.quotaEnforcer && entry && !entry._quotaDecremented) {
-        entry._quotaDecremented = true;
-        const acct = entry._quotaAccount || 'default';
-        await deps.quotaEnforcer.decrementStreams(acct);
+      // Decrement stream counter on teardown (hub#798) through the release
+      // the WHIP POST hung on this entry: it targets the account that was
+      // incremented and runs at most once, so the close observer (which may
+      // fire on the close above, or later) cannot decrement again.
+      // Transports not created by WHIP POST carry no release and were never
+      // counted.
+      if (typeof entry.releaseStreamQuota === 'function') {
+        const released = entry.releaseStreamQuota();
+        if (released) await released;
       }
 
       req.log.info({ participantId }, 'WHIP DELETE');
@@ -2405,7 +2521,7 @@ module.exports = (deps) => {
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       const { destination, kinds, transcode } = req.body || {};
       if (!destination || !destination.type) return res.status(400).json({ error: 'destination.type required' });
-      const destError = await tapDestinationError(destination);
+      const destError = await tapDestinationError(destination, { operator: isAdminBearer(req.headers.authorization) });
       if (destError) return res.status(400).json({ error: destError });
       try {
         const tap = await tapManager.createTap({ arn, kinds, destination, transcode });

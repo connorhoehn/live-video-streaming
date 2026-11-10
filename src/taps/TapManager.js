@@ -177,6 +177,34 @@ function buildSdp({ consumers, ports }) {
   return lines.join('\n') + '\n';
 }
 
+// URL origin (scheme://host[:port]) with default ports dropped and the host
+// lower-cased (WHATWG URL does both); null when unparseable.
+function urlOrigin(raw) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    return u.origin;
+  } catch (_) { return null; }
+}
+
+/**
+ * Extra headers for a webhook-pcm POST to the live-captions sidecar, which
+ * requires X-Live-Captions-Secret on every POST. Sent only when
+ * LIVE_CAPTIONS_SHARED_SECRET and LIVE_CAPTIONS_ORIGIN are both set and the
+ * tap URL's origin equals the configured origin exactly (after default-port
+ * normalisation), so no other destination ever sees the secret. Read from
+ * the environment per tap and kept out of the tap record.
+ */
+function liveCaptionsHeaders(url) {
+  const secret = process.env.LIVE_CAPTIONS_SHARED_SECRET;
+  const configured = process.env.LIVE_CAPTIONS_ORIGIN;
+  if (!secret || !configured) return {};
+  const want = urlOrigin(configured);
+  const got = urlOrigin(url);
+  if (!want || !got || want !== got) return {};
+  return { 'X-Live-Captions-Secret': secret };
+}
+
 function postBinary(url, body, headers) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
@@ -512,7 +540,8 @@ class TapManager {
         'X-Channel-Arn': arn,
         'X-Sample-Rate': String(sampleRate),
         'X-Encoding': 'pcm_s16le',
-        'X-Channels': '1'
+        'X-Channels': '1',
+        ...liveCaptionsHeaders(destination.url)
       };
       ffmpegProc.stdout.on('data', (chunk) => {
         buf = Buffer.concat([buf, chunk]);
@@ -674,7 +703,8 @@ class TapManager {
         'X-Encoding': 'pcm_s16le',
         'X-Channels': '1',
         'X-Participant-Id': participantId != null ? String(participantId) : '',
-        'X-Producer-Id': String(producerId)
+        'X-Producer-Id': String(producerId),
+        ...liveCaptionsHeaders(destination.url)
       };
       let buf = Buffer.alloc(0);
       ffmpegProc.stdout.on('data', (chunk) => {
@@ -1101,3 +1131,4 @@ module.exports = TapManager;
 // Pure helpers exported for unit tests (per-participant churn diffing).
 module.exports._desiredAudioProducers = _desiredAudioProducers;
 module.exports._diffChildren = _diffChildren;
+module.exports._liveCaptionsHeaders = liveCaptionsHeaders;

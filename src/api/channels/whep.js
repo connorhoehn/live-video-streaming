@@ -589,11 +589,21 @@ module.exports = (deps) => {
       req.log.info({ preferLayer }, 'WHEP Prefer-Layer header received');
     }
 
+    // Identities of a verified participant JWT (set by playbackAuth on
+    // private channels): mid, legacy participantId, sub.
+    const tokenIds = [];
+    if (req.token) {
+      for (const id of [req.token.mid, req.token.participantId, req.token.sub]) {
+        if (typeof id === 'string' && id.trim() && !tokenIds.includes(id)) tokenIds.push(id);
+      }
+    }
     // The WHEP requester's OWN participant identity (used to track the
     // consumer transport in the room). This is distinct from the OPTIONAL
     // ?participantId= query param that tells us which PUBLISHER they want
-    // to consume from (next).
-    const participantId = `whep-${Date.now()}`;
+    // to consume from (next). A verified token's member id labels the
+    // transport so admin disconnect and the denylist watcher find viewer
+    // transports too; anonymous viewers keep a synthetic id.
+    const participantId = (req.token && (req.token.mid || req.token.participantId)) || `whep-${Date.now()}`;
     // ?participantId=X / ?memberId=X (or JWT participantId / mid claim)
     // selects a specific publisher to consume. Wave 5 added memberId as
     // an alias — same identity, two URL names during the compat window.
@@ -627,13 +637,24 @@ module.exports = (deps) => {
     // producers to consume; the request can complete cleanly with an
     // empty answer SDP. Subscribers querying a denied publisher learn
     // via the 0-producer answer rather than 403.
+    //
+    // A participant token is checked under every identity it carries, so a
+    // re-minted token (new per-call participantId, same mid/sub) is still
+    // refused.
     const requesterIdentity =
       (req.token && (req.token.mid || req.token.participantId))
       || excludeParticipantId
       || null;
-    if (requesterIdentity && deps.denyList && deps.denyList.connected) {
+    const requesterIdentities = tokenIds.length ? tokenIds.slice() : [];
+    if (excludeParticipantId && !requesterIdentities.includes(excludeParticipantId)) {
+      requesterIdentities.push(excludeParticipantId);
+    }
+    if (requesterIdentities.length && deps.denyList && deps.denyList.connected) {
       try {
-        const denied = await deps.denyList.isDenied(arn, requesterIdentity);
+        let denied = false;
+        for (const id of requesterIdentities) {
+          if (await deps.denyList.isDenied(arn, id)) { denied = true; break; }
+        }
         if (denied) {
           req.log.warn({ arn, requesterIdentity }, 'WHEP rejected — requester denylisted');
           return res.status(403).json({
@@ -650,6 +671,13 @@ module.exports = (deps) => {
     const tInfo = await deps.transportManager.createConsumerTransport({
       roomId: arn, participantId
     });
+    // Verified token identities on the transport-map entry, so a denylist
+    // entry for any of them closes this viewer (src/workers/denyListWatcher.js).
+    if (tokenIds.length && deps.transportManager.transports
+        && typeof deps.transportManager.transports.get === 'function') {
+      const cEntry = deps.transportManager.transports.get(tInfo.id);
+      if (cEntry) cEntry.tokenIdentities = tokenIds;
+    }
     // hub#1233 — fold transportId / sessionId / participantId into every
     // subsequent log on this request so on-call can `jq` a single set of
     // fields to follow the session through DTLS / consume / cleanup. The

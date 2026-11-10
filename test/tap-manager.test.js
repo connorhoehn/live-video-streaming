@@ -1407,6 +1407,121 @@ async function testPerParticipantIncludesMeshPipedProducers() {
   await mgr.deleteTap(tap.tapId);
 }
 
+// Live-captions shared secret: X-Live-Captions-Secret goes only to the
+// configured LIVE_CAPTIONS_ORIGIN, on both the mixed and the per-participant
+// PCM paths, and never into the tap record (memory, listTaps, Redis).
+async function testLiveCaptionsSecretOnlyToConfiguredOrigin() {
+  const http = require('http');
+  const SECRET = 'captions-secret-value';
+  function sink() {
+    const received = [];
+    const server = http.createServer((req, res) => {
+      req.on('data', () => {});
+      req.on('end', () => { received.push(req.headers); res.writeHead(200); res.end(); });
+    });
+    return { server, received };
+  }
+  const captions = sink();
+  const other = sink();
+  await new Promise(resolve => captions.server.listen(0, '127.0.0.1', resolve));
+  await new Promise(resolve => other.server.listen(0, '127.0.0.1', resolve));
+  const captionsUrl = `http://127.0.0.1:${captions.server.address().port}/pcm`;
+  const otherUrl = `http://127.0.0.1:${other.server.address().port}/pcm`;
+
+  const prevSecret = process.env.LIVE_CAPTIONS_SHARED_SECRET;
+  const prevOrigin = process.env.LIVE_CAPTIONS_ORIGIN;
+  process.env.LIVE_CAPTIONS_SHARED_SECRET = SECRET;
+  // Trailing slash + upper-case host: compared as a normalised origin.
+  process.env.LIVE_CAPTIONS_ORIGIN = `HTTP://127.0.0.1:${captions.server.address().port}/`;
+  try {
+    delete require.cache[require.resolve('../src/taps/TapManager')];
+    const TapManager = withMocks({ spawn: mockSpawn }, () => require('../src/taps/TapManager'));
+    const redisMesh = mockRedisMesh();
+    const mgr = new TapManager({
+      router: new MockRouter(), transportManager: mockTransportManager(), channelStore: mockChannelStore(),
+      roomManager: mockRoomManager({
+        'arn:cap': { participants: new Map([
+          ['alice', { producers: new Map([['prod_audio_alice', { id: 'prod_audio_alice', kind: 'audio' }]]) }],
+        ]) }
+      }),
+      meshPipeManager: mockMeshPipeManager([]), redisMesh, defaultPcmSampleRate: 16000,
+    });
+    const chunkMs = 100;
+    const bytesPerChunk = Math.round(16000 * (chunkMs / 1000)) * 2;
+
+    const toCaptions = await mgr.createTap({ arn: 'arn:cap', kinds: ['audio'],
+      destination: { type: 'webhook-pcm', url: captionsUrl, chunkMs } });
+    const toOther = await mgr.createTap({ arn: 'arn:cap', kinds: ['audio'],
+      destination: { type: 'webhook-pcm', url: otherUrl, chunkMs } });
+    const perPart = await mgr.createTap({ arn: 'arn:cap', kinds: ['audio'],
+      destination: { type: 'webhook-pcm', url: captionsUrl, chunkMs, perParticipant: true } });
+
+    mgr.taps.get(toCaptions.tapId).ffmpegProc.stdout.emit('data', Buffer.alloc(bytesPerChunk, 1));
+    mgr.taps.get(toOther.tapId).ffmpegProc.stdout.emit('data', Buffer.alloc(bytesPerChunk, 2));
+    mgr.taps.get(perPart.tapId).children.get('prod_audio_alice').ffmpegProc.stdout.emit('data', Buffer.alloc(bytesPerChunk, 3));
+
+    const deadline = Date.now() + 2000;
+    while ((captions.received.length < 2 || other.received.length < 1) && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.strictEqual(captions.received.length, 2, 'mixed + per-participant POSTs reach the captions sink');
+    for (const h of captions.received) {
+      assert.strictEqual(h['x-live-captions-secret'], SECRET, 'secret sent to the configured origin');
+    }
+    assert.strictEqual(other.received.length, 1);
+    assert.strictEqual(other.received[0]['x-live-captions-secret'], undefined, 'secret never sent to another origin');
+
+    // The secret is never part of tap state.
+    const serialised = JSON.stringify([
+      mgr.listTaps('arn:cap'),
+      [...redisMesh._store.values()],
+      toCaptions, toOther, perPart,
+    ]);
+    assert.ok(!serialised.includes(SECRET), 'secret absent from listTaps / Redis records / createTap result');
+
+    for (const t of [toCaptions, toOther, perPart]) await mgr.deleteTap(t.tapId);
+  } finally {
+    if (prevSecret === undefined) delete process.env.LIVE_CAPTIONS_SHARED_SECRET; else process.env.LIVE_CAPTIONS_SHARED_SECRET = prevSecret;
+    if (prevOrigin === undefined) delete process.env.LIVE_CAPTIONS_ORIGIN; else process.env.LIVE_CAPTIONS_ORIGIN = prevOrigin;
+    await new Promise(resolve => captions.server.close(resolve));
+    await new Promise(resolve => other.server.close(resolve));
+  }
+}
+
+// Origin matching for the captions secret: scheme + host + port, default
+// ports normalised; nothing is sent unless both env vars are set.
+async function testLiveCaptionsOriginMatching() {
+  delete require.cache[require.resolve('../src/taps/TapManager')];
+  const { _liveCaptionsHeaders: headersFor } = require('../src/taps/TapManager');
+  const prevSecret = process.env.LIVE_CAPTIONS_SHARED_SECRET;
+  const prevOrigin = process.env.LIVE_CAPTIONS_ORIGIN;
+  try {
+    process.env.LIVE_CAPTIONS_SHARED_SECRET = 's3';
+    process.env.LIVE_CAPTIONS_ORIGIN = 'http://captions.local';
+    assert.deepStrictEqual(headersFor('http://captions.local:80/pcm'), { 'X-Live-Captions-Secret': 's3' });
+    assert.deepStrictEqual(headersFor('http://CAPTIONS.local/pcm?x=1'), { 'X-Live-Captions-Secret': 's3' });
+    for (const url of [
+      'https://captions.local/pcm',           // scheme differs
+      'http://captions.local:3915/pcm',       // port differs
+      'http://captions.local.evil.com/pcm',   // suffix host
+      'http://evil.com/captions.local/pcm',   // path, not host
+      'not a url',
+    ]) {
+      assert.deepStrictEqual(headersFor(url), {}, url);
+    }
+    process.env.LIVE_CAPTIONS_ORIGIN = 'https://captions.local:443';
+    assert.deepStrictEqual(headersFor('https://captions.local/pcm'), { 'X-Live-Captions-Secret': 's3' });
+    delete process.env.LIVE_CAPTIONS_ORIGIN;
+    assert.deepStrictEqual(headersFor('https://captions.local/pcm'), {}, 'no origin configured → nothing sent');
+    process.env.LIVE_CAPTIONS_ORIGIN = 'https://captions.local';
+    delete process.env.LIVE_CAPTIONS_SHARED_SECRET;
+    assert.deepStrictEqual(headersFor('https://captions.local/pcm'), {}, 'no secret configured → nothing sent');
+  } finally {
+    if (prevSecret === undefined) delete process.env.LIVE_CAPTIONS_SHARED_SECRET; else process.env.LIVE_CAPTIONS_SHARED_SECRET = prevSecret;
+    if (prevOrigin === undefined) delete process.env.LIVE_CAPTIONS_ORIGIN; else process.env.LIVE_CAPTIONS_ORIGIN = prevOrigin;
+  }
+}
+
 async function main() {
   console.log('\n=== TapManager tests (hub#490, self-driven) ===');
   const results = [];
@@ -1440,6 +1555,10 @@ async function main() {
   results.push(await runTest('perParticipant tap: DELETE + Redis round-trip/restore', testPerParticipantDeleteAndRestore));
   results.push(await runTest('perParticipant tap: NO_PRODUCERS when screen-only', testPerParticipantNoProducers));
   results.push(await runTest('perParticipant tap: mesh-piped producers included', testPerParticipantIncludesMeshPipedProducers));
+
+  // Live-captions shared secret
+  results.push(await runTest('captions secret sent only to LIVE_CAPTIONS_ORIGIN, never stored', testLiveCaptionsSecretOnlyToConfiguredOrigin));
+  results.push(await runTest('captions secret origin matching', testLiveCaptionsOriginMatching));
 
   const passed = results.filter(Boolean).length;
   const total = results.length;

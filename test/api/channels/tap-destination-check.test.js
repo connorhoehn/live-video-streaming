@@ -137,6 +137,55 @@ describe('operator allowlist', () => {
   });
 });
 
+describe('operator (admin token) callers', () => {
+  // platform-api creates the live-captions tap with the admin token and an
+  // in-cluster/loopback sink (default http://localhost:3915/pcm). The address
+  // rule guards against channel owners, not the operator.
+  async function postTapAs(token, destination) {
+    const res = await fetch(`${base}/api/channels/${enc(ARN)}/taps`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ destination }),
+    });
+    return { status: res.status, body: await res.json() };
+  }
+
+  it('the admin token may aim a tap at the loopback live-captions sink', async () => {
+    const res = await postTapAs(ADMIN, { type: 'webhook-pcm', url: 'http://localhost:3915/pcm' });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    assert.deepEqual(created, [{ type: 'webhook-pcm', url: 'http://localhost:3915/pcm' }]);
+  });
+
+  it('the admin token may use private and in-cluster addresses for every destination type', async () => {
+    assert.equal((await postTapAs(ADMIN, { type: 'webhook-pcm', url: 'http://transcriber.internal/pcm' })).status, 201);
+    assert.equal((await postTapAs(ADMIN, { type: 'whip', url: 'http://10.0.0.5:8889/whip' })).status, 201);
+    assert.equal((await postTapAs(ADMIN, { type: 'rtp', target: '127.0.0.1:5004' })).status, 201);
+    assert.equal(created.length, 3);
+  });
+
+  it('the stream key is still refused the same loopback sink', async () => {
+    const res = await postTapAs(STREAM_KEY, { type: 'webhook-pcm', url: 'http://localhost:3915/pcm' });
+    assert.equal(res.status, 400, JSON.stringify(res.body));
+    assert.deepEqual(created, []);
+  });
+
+  for (const [label, destination] of [
+    ['a non-http url', { type: 'whip', url: 'ftp://10.0.0.5/whip' }],
+    ['an unparseable url', { type: 'webhook-pcm', url: 'not a url' }],
+    ['a url with credentials', { type: 'webhook-pcm', url: 'http://user:pw@localhost:3915/pcm' }],
+    ['a missing url', { type: 'webhook-pcm' }],
+    ['an rtp target without a port', { type: 'rtp', target: '127.0.0.1' }],
+    ['an rtp target the URL parser rewrites', { type: 'rtp', target: '127.1:5004' }],
+    ['an unknown type', { type: 'carrier-pigeon', url: 'http://localhost/' }],
+  ]) {
+    it(`the admin token still gets shape checks: refuses ${label}`, async () => {
+      const res = await postTapAs(ADMIN, destination);
+      assert.equal(res.status, 400, JSON.stringify(res.body));
+      assert.deepEqual(created, []);
+    });
+  }
+});
+
 describe('other destination types', () => {
   it('an unknown destination type is a 400, not a 500', async () => {
     assert.equal((await postTap({ type: 'carrier-pigeon', url: 'https://example.com' })).status, 400);
