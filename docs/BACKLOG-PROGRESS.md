@@ -41,6 +41,8 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | SEC-13 (follow-up) | 5d050af | Admin-token tap creation may target internal addresses again, so platform-api's captions tap to `localhost:3915` works. |
 | SEC-12 (follow-up) | 5d050af | LVS sends `X-Live-Captions-Secret` on PCM taps when `LIVE_CAPTIONS_SHARED_SECRET` and `LIVE_CAPTIONS_ORIGIN` are set and the tap's origin matches. |
 | (found tonight) | 5d050af | WHIP stream quota was decremented twice and against the wrong account; it is now released once against the account charged. |
+| API-3 | d0cad60 | Event subscriptions live in Redis; other pods pick up a change within about 5 seconds. Without Redis they stay in one pod's memory, as before. |
+| API-4 | d0cad60 | Dead-letter list (1000 entries) with `GET /api/admin/webhooks/dead-letters` and `POST .../:id/replay`; new `X-LVS-Signature-V2: t=,v1=` header signing timestamp + body (old header unchanged); per-channel `sequence` field and `X-LVS-Sequence` header; unsigned sends refused when `NODE_ENV=production`. The admin route file is committed; its two-line mount lands with the pod-lifecycle batch. |
 
 ## Skipped
 
@@ -53,6 +55,7 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 |---|---|
 | CI-1 | GitHub Actions is disabled in the repo settings. Not changed overnight because it is an account-level setting; enable it under Settings → Actions once the runner changes (CI-2, CI-3) are in. |
 | OPS-5 | **Before applying the EC2 overlay:** SFU nodes must now be at least 4 vCPU / 8 GiB (c5.xlarge class) or pods stay Pending. The HPA can reach 8 replicas but the EIP ConfigMap example has 3 entries and the default EIP quota is 5 (OPS-6). |
+| API-4 | Receivers (gateway, platform-api) should move to verifying `X-LVS-Signature-V2`; the old body-only `X-LVS-Signature` can be removed once they have. In production, webhooks now stop entirely if `LVS_WEBHOOK_SECRET` is unset — confirm it is set in the EC2 Secret. |
 | REC-2 | **Should a channel with no recording profile record?** Not fixed. An explicit `recordingProfile: 'none'` and "no profile set" are stored identically, because `channelStore.js:98` writes the resolved default (`none`) back onto the config. Gating on `none` would stop every channel created without a profile from recording; today those channels do record. Decide: (a) `none` means off for everyone, or (b) stop persisting the filled-in default so explicit `none` can be told apart. The sessions API always sets `dm` or `hangout`, so this mainly affects channels created directly. |
 | SEC-10 | **Pod AWS credentials on owner-chosen buckets.** `S3Backend` falls back to the pod's `AWS_*` credentials when a channel has no keys of its own, so a channel owner can aim the pod's credentials at any bucket name. Needs a bucket allowlist or per-tenant credentials — a product decision. |
 | SEC-9 | Check platform-api `videoSessions.ts:1020,1055`: it forwards the browser's `role` on refresh. That is now refused with 409 when it differs from the joined role. If viewer-to-publisher promotion should exist, it needs an explicit promote endpoint (IVS-11 / INT-4). |
