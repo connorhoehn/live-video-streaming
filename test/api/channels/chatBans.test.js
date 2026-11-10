@@ -37,7 +37,14 @@ function makeMockRedis() {
       return 1;
     },
     async hSet(key, data) {
-      storage.hashes[key] = data;
+      // node-redis v5 encodes every argument as string | Buffer and throws
+      // a TypeError on anything else (null, undefined, numbers in objects).
+      for (const [field, value] of Object.entries(data)) {
+        if (typeof value !== 'string' && !Buffer.isBuffer(value)) {
+          throw new TypeError(`hSet ${key}.${field} must be of type "string | Buffer", got ${value === null ? 'null' : typeof value}`);
+        }
+      }
+      storage.hashes[key] = { ...(storage.hashes[key] || {}), ...data };
       return 1;
     },
     async publish(channel, message) {
@@ -143,6 +150,42 @@ describe('src/api/channels/chatBans.js', () => {
       assert.strictEqual(await redis.sIsMember('chatbans:arn:channel:test', 'user123'), true);
       const storedBan = await redis.hGetAll('chatban:arn:channel:test:user123');
       assert.strictEqual(storedBan.userId, 'user123');
+    });
+
+    it('permanent ban persists in Redis and is returned by listBans', async () => {
+      const redis = makeMockRedis();
+      const deps = { redisMesh: { client: redis } };
+      const res = makeMockResponse();
+      await chatBans.banUser(deps)(
+        makeMockRequest({ arn: 'arn:channel:test' }, { userId: 'perma' }),
+        res
+      );
+      assert.strictEqual(res.getStatus(), 200, JSON.stringify(res.getBody()));
+      assert.strictEqual(res.getBody().expiresAt, null);
+
+      const listRes = makeMockResponse();
+      await chatBans.listBans(deps)(makeMockRequest({ arn: 'arn:channel:test' }), listRes);
+      assert.strictEqual(listRes.getStatus(), 200);
+      const bans = listRes.getBody();
+      assert.strictEqual(bans.length, 1);
+      assert.strictEqual(bans[0].userId, 'perma');
+      assert.strictEqual(bans[0].expiresAt, null, 'permanent ban lists with expiresAt: null');
+    });
+
+    it('closes the banned user\'s local chat sockets via chatHub', async () => {
+      const redis = makeMockRedis();
+      const kicked = [];
+      const deps = {
+        redisMesh: { client: redis },
+        chatHub: { kickBannedUser(arn, userId) { kicked.push({ arn, userId }); return 1; } }
+      };
+      const res = makeMockResponse();
+      await chatBans.banUser(deps)(
+        makeMockRequest({ arn: 'arn%3Achannel%3Atest' }, { userId: 'spammer', reason: 'x' }),
+        res
+      );
+      assert.strictEqual(res.getStatus(), 200);
+      assert.deepStrictEqual(kicked, [{ arn: 'arn:channel:test', userId: 'spammer' }]);
     });
 
     it('creates timed ban with expiry when durationSeconds provided', async () => {
@@ -322,8 +365,7 @@ describe('src/api/channels/chatBans.js', () => {
       await redis.hSet('chatban:arn:channel:test:user1', {
         userId: 'user1',
         reason: 'spam',
-        bannedAt: '2026-05-01T00:00:00Z',
-        expiresAt: null
+        bannedAt: '2026-05-01T00:00:00Z'
       });
       await redis.hSet('chatban:arn:channel:test:user2', {
         userId: 'user2',

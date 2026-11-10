@@ -2,6 +2,7 @@
 const url = require('url');
 const { WebSocketServer } = require('ws');
 const { verify, hasCapability, hasChatCapability } = require('../auth/participantTokens');
+const { CLOSE_BANNED } = require('./ChatHub');
 const log = require('../log').child({ subsystem: 'chat-ws' });
 const { traceContextFromHeader } = require('../middleware/traceContext');
 const { incAuthQueryToken } = require('../observability/metrics');
@@ -95,6 +96,15 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50 }) {
       socket.destroy();
       return;
     }
+    // A chat token is minted for exactly one channel (signChat requires
+    // `arn`). Without this check a token for channel A could read, post and
+    // moderate in any channel by changing the URL.
+    if (typeof payload.arn !== 'string' || payload.arn !== parsed.arn) {
+      log.warn({ arn: parsed.arn, tokenArn: payload.arn }, 'chat token channel mismatch');
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     // hub#1233 — bind a per-connection child logger at upgrade time so the
     // traceparent / requestId arrive with the very first connect log line,
     // not after the first chat frame. WSG injects `traceparent` on its
@@ -121,11 +131,28 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50 }) {
       attributes: payload.attributes || payload.Attributes || {},
       capabilities: payload.capabilities || payload.Capabilities || []
     };
-    chatHub.subscribe(arn, ws, userInfo);
     // hub#1233 — fold userId into the connection log once identity is
     // established so every chat record carries {traceparent, requestId,
     // arn, userId} without re-passing fields on each call.
     const connLog = (ctx.connLog || log.child({ arn })).child({ userId: userInfo.userId });
+    try {
+      await chatHub.subscribe(arn, ws, userInfo);
+    } catch (e) {
+      if (e && e.code === 'USER_BANNED') {
+        connLog.info('banned user refused');
+        ws.close(CLOSE_BANNED, 'banned');
+      } else {
+        connLog.error({ err: e && e.message }, 'subscribe failed');
+        ws.close(1011, 'subscribe failed');
+      }
+      return;
+    }
+    // The client may have gone away during the ban lookup; the close
+    // listener below is not attached yet, so drop the subscription here.
+    if (ws.readyState !== 1) {
+      chatHub.unsubscribe(arn, ws);
+      return;
+    }
     connLog.info('connect');
 
     // Send historical messages.

@@ -54,14 +54,30 @@ function makeMockBus() {
   };
 }
 
-function makeRedisMesh(bus, isPubSub = false) {
+// `lists` (optional) is a Map shared between pods to model the Redis
+// history list; without it history writes are dropped.
+function makeRedisMesh(bus, isPubSub = false, lists = null) {
   let _pendingChannels = [];
   const client = {
     isOpen: true,
     async publish(channel, payload) { return bus.publish(channel, payload); },
-    async rPush() { return 1; },
+    async rPush(key, value) {
+      if (!lists) return 1;
+      if (!lists.has(key)) lists.set(key, []);
+      lists.get(key).push(value);
+      return lists.get(key).length;
+    },
     async lTrim() { return 'OK'; },
-    async lRange() { return []; },
+    async lRange(key) { return lists ? (lists.get(key) || []).slice() : []; },
+    async lRem(key, count, value) {
+      if (!lists) return 0;
+      const l = lists.get(key) || [];
+      let removed = 0;
+      for (let i = 0; i < l.length && (count === 0 || removed < Math.abs(count));) {
+        if (l[i] === value) { l.splice(i, 1); removed++; } else i++;
+      }
+      return removed;
+    },
     async subscribe(channel, cb) {
       // Real redis@5 SUBSCRIBE: callback fires for each message on `channel`.
       bus._addSubscriber(channel, cb);
@@ -311,6 +327,83 @@ async function testThreePodsPartitionRecovery() {
   assert.strictEqual(cMsgsFinal[2].Content, 'after heal');
 }
 
+async function testCrossPodDeleteReachesSenderPod() {
+  // alice sends on pod A; a moderator on pod B deletes the message within
+  // the 60s bus dedup window. alice (pod A) must receive MESSAGE_DELETED —
+  // the delete reuses the message id, so dedup must not key on Id.
+  const bus = makeMockBus();
+  const podA = new ChatHub({ redisMesh: makeRedisMesh(bus) });
+  const podB = new ChatHub({ redisMesh: makeRedisMesh(bus) });
+  const arn = 'arn:room:delete-cross-pod';
+  const wsA = makeWs();
+  const wsB = makeWs();
+  podA.subscribe(arn, wsA, { userId: 'alice' });
+  podB.subscribe(arn, wsB, { userId: 'mod' });
+  await sleep(10);
+
+  const { id } = await podA.sendMessage({ arn, userInfo: { userId: 'alice' }, content: 'oops' });
+  await sleep(20);
+  await podB.deleteMessage({ arn, messageId: id, reason: 'spam' });
+  await sleep(20);
+
+  const aMsgs = wsA.sent.map((s) => JSON.parse(s));
+  const bMsgs = wsB.sent.map((s) => JSON.parse(s));
+  const del = aMsgs.find((m) => m.Type === 'MESSAGE_DELETED' && m.Id === id);
+  assert.ok(del, `sender pod missed MESSAGE_DELETED; got ${JSON.stringify(aMsgs)}`);
+  assert.strictEqual(aMsgs.filter((m) => m.Type === 'MESSAGE_DELETED').length, 1, 'exactly one delete on pod A');
+  assert.strictEqual(bMsgs.filter((m) => m.Type === 'MESSAGE_DELETED').length, 1, 'exactly one delete on pod B (no echo double)');
+  // Frames reaching clients keep the IVS wire shape (no bus bookkeeping).
+  for (const m of [...aMsgs, ...bMsgs]) {
+    assert.deepStrictEqual(Object.keys(m).filter((k) => k.startsWith('_')), [], `internal field leaked: ${JSON.stringify(m)}`);
+  }
+}
+
+async function testDeleteRemovesMessageFromHistory() {
+  const bus = makeMockBus();
+  const lists = new Map();
+  const podA = new ChatHub({ redisMesh: makeRedisMesh(bus, false, lists) });
+  const podB = new ChatHub({ redisMesh: makeRedisMesh(bus, false, lists) });
+  const arn = 'arn:room:delete-history';
+
+  const keep = await podA.sendMessage({ arn, userInfo: { userId: 'alice' }, content: 'keep me' });
+  const drop = await podA.sendMessage({ arn, userInfo: { userId: 'alice' }, content: 'delete me' });
+  await podB.deleteMessage({ arn, messageId: drop.id, reason: 'spam' });
+
+  const history = await podA.getHistory(arn, 50);
+  assert.deepStrictEqual(history.map((m) => m.Id), [keep.id], `late joiner history: ${JSON.stringify(history)}`);
+}
+
+async function testBusBanFrameKicksWithoutBroadcast() {
+  // The ban API publishes an internal `user.banned` frame on chat-bus.
+  // Pods must close the banned user's sockets (4003) and must NOT forward
+  // the frame (it carries the moderator's reason) to clients.
+  const bus = makeMockBus();
+  const podA = new ChatHub({ redisMesh: makeRedisMesh(bus) });
+  const podB = new ChatHub({ redisMesh: makeRedisMesh(bus) });
+  const arn = 'arn:room:ban-bus';
+  const wsVictim = makeWs();
+  const closes = [];
+  wsVictim.close = function (code, reason) { closes.push({ code, reason }); this.readyState = 3; };
+  const wsOther = makeWs();
+  const wsA = makeWs();
+  podA.subscribe(arn, wsA, { userId: 'admin' });
+  podB.subscribe(arn, wsVictim, { userId: 'spammer' });
+  podB.subscribe(arn, wsOther, { userId: 'lurker' });
+  await sleep(10);
+
+  await bus.publish(busChannelFor(arn), JSON.stringify({
+    type: 'user.banned', userId: 'spammer', reason: 'private note', durationSeconds: null,
+  }));
+  await bus.publish(busChannelFor(arn), JSON.stringify({ type: 'user.unbanned', userId: 'someone' }));
+  await sleep(20);
+
+  assert.deepStrictEqual(closes.map((c) => c.code), [4003], 'victim closed once with 4003');
+  assert.strictEqual(wsOther.readyState, 1, 'other user stays connected');
+  assert.deepStrictEqual(wsOther.sent, [], 'ban/unban frames must not reach clients');
+  assert.deepStrictEqual(wsA.sent, [], 'ban/unban frames must not reach clients');
+  assert.ok(![...(podB.channels.get(arn) || [])].some((e) => e.userInfo.userId === 'spammer'), 'victim unsubscribed');
+}
+
 async function main() {
   console.log('\n=== ChatHub multi-pod fan-out (hub#151) ===');
   const results = [];
@@ -320,6 +413,9 @@ async function main() {
   results.push(await runTest('no redisMesh is benign (single-pod mode)', testNoRedisIsBenign));
   results.push(await runTest('busChannelFor helper', testBusChannelHelper));
   results.push(await runTest('three-pod partition recovery', testThreePodsPartitionRecovery));
+  results.push(await runTest('cross-pod MESSAGE_DELETED reaches the sender pod within the dedup window', testCrossPodDeleteReachesSenderPod));
+  results.push(await runTest('deleteMessage removes the message from stored history', testDeleteRemovesMessageFromHistory));
+  results.push(await runTest('bus user.banned frame kicks the user and is not broadcast', testBusBanFrameKicksWithoutBroadcast));
 
   const passed = results.filter(Boolean).length;
   const total = results.length;

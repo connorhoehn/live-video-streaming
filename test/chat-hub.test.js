@@ -236,26 +236,26 @@ async function main() {
   if (await runTest('_gcRecentBus: deletes expired ids', () => {
     const hub = new ChatHub();
     const now = 100_000;
-    hub._recentBusIds.set('id-1', now - 1000); // expired
-    hub._recentBusIds.set('id-2', now + 10_000); // not expired
+    hub._recentBusNonces.set('id-1', now - 1000); // expired
+    hub._recentBusNonces.set('id-2', now + 10_000); // not expired
     hub._recentBusGcAt = 0; // force GC to run
 
     hub._gcRecentBus(now);
 
-    assert.strictEqual(hub._recentBusIds.has('id-1'), false, 'expired id should be deleted');
-    assert.strictEqual(hub._recentBusIds.has('id-2'), true, 'non-expired id should remain');
+    assert.strictEqual(hub._recentBusNonces.has('id-1'), false, 'expired id should be deleted');
+    assert.strictEqual(hub._recentBusNonces.has('id-2'), true, 'non-expired id should remain');
   })) pass++; else fail++;
 
   if (await runTest('_gcRecentBus: throttles to once per 30s', () => {
     const hub = new ChatHub();
     const now = 100_000;
-    hub._recentBusIds.set('id-1', now - 1000); // expired
+    hub._recentBusNonces.set('id-1', now - 1000); // expired
     hub._recentBusGcAt = now - 10_000; // GC ran 10s ago
 
     hub._gcRecentBus(now);
 
     // GC should NOT run because throttle < 30s
-    assert.strictEqual(hub._recentBusIds.has('id-1'), true, 'expired id should NOT be deleted (throttled)');
+    assert.strictEqual(hub._recentBusNonces.has('id-1'), true, 'expired id should NOT be deleted (throttled)');
   })) pass++; else fail++;
 
   if (await runTest('_gcRecentBus: updates _recentBusGcAt when GC runs', () => {
@@ -303,17 +303,32 @@ async function main() {
     assert.strictEqual(ws._sentMessages.length, 0, 'non-object payload should be ignored');
   })) pass++; else fail++;
 
-  if (await runTest('_onBusMessage: skips deduped ids', () => {
+  if (await runTest('_onBusMessage: skips frames carrying a nonce this pod published', () => {
     const hub = new ChatHub();
     const ws = mockWebSocket(1);
     hub.subscribe('arn:channel:123', ws);
     const now = Date.now();
-    hub._recentBusIds.set('msg-1', now + 60_000);
+    hub._recentBusNonces.set('nonce-1', now + 60_000);
 
-    const payload = { Type: 'MESSAGE', Id: 'msg-1', Content: 'deduped' };
+    const payload = { Type: 'MESSAGE', Id: 'msg-1', Content: 'deduped', _busNonce: 'nonce-1' };
     hub._onBusMessage('arn:channel:123', JSON.stringify(payload));
 
-    assert.strictEqual(ws._sentMessages.length, 0, 'deduped id should be skipped');
+    assert.strictEqual(ws._sentMessages.length, 0, 'own echo should be skipped');
+  })) pass++; else fail++;
+
+  if (await runTest('_onBusMessage: a peer frame sharing an Id is broadcast with the nonce stripped', () => {
+    const hub = new ChatHub();
+    const ws = mockWebSocket(1);
+    hub.subscribe('arn:channel:123', ws);
+    hub._recentBusNonces.set('nonce-mine', Date.now() + 60_000);
+
+    const payload = { Type: 'MESSAGE_DELETED', Id: 'msg-1', Reason: '', DeleteTime: new Date().toISOString(), _busNonce: 'nonce-peer' };
+    hub._onBusMessage('arn:channel:123', JSON.stringify(payload));
+
+    assert.strictEqual(ws._sentMessages.length, 1, 'peer frame must be delivered');
+    const parsed = JSON.parse(ws._sentMessages[0]);
+    assert.strictEqual(parsed.Type, 'MESSAGE_DELETED');
+    assert.strictEqual('_busNonce' in parsed, false, 'nonce must not reach clients');
   })) pass++; else fail++;
 
   if (await runTest('_onBusMessage: calls _gcRecentBus', () => {
@@ -321,13 +336,13 @@ async function main() {
     const ws = mockWebSocket(1);
     hub.subscribe('arn:channel:123', ws);
     const now = Date.now();
-    hub._recentBusIds.set('expired-id', now - 70_000);
+    hub._recentBusNonces.set('expired-id', now - 70_000);
     hub._recentBusGcAt = 0; // force GC to run
 
     const payload = { Type: 'MESSAGE', Content: 'trigger-gc' };
     hub._onBusMessage('arn:channel:123', JSON.stringify(payload));
 
-    assert.strictEqual(hub._recentBusIds.has('expired-id'), false, 'expired id should be GC-ed');
+    assert.strictEqual(hub._recentBusNonces.has('expired-id'), false, 'expired id should be GC-ed');
   })) pass++; else fail++;
 
   if (await runTest('_onBusMessage: USER_DISCONNECTED closes matching local sockets', () => {

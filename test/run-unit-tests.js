@@ -91,6 +91,8 @@ const UNIT_TESTS = [
   'channel-ownership-router.test.js',
   'chat-ws-server.test.js',
   'chat-ws.test.js',
+  'chat-ws-token-channel-binding.test.js',
+  'chat-ws-ban-enforcement.test.js',
   'cluster-metrics.test.js',
   'api/admin/disconnect.test.js',
   'auth-edge-cases.test.js',

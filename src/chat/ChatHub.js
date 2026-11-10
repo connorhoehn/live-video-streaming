@@ -8,6 +8,18 @@ const log = require('../log').child({ subsystem: 'chat-hub' });
 
 const HISTORY_CAP = 100;
 const BUS_NAMESPACE = 'chat-bus:'; // bus channel = `chat-bus:<arn>`
+const BUS_DEDUP_TTL_MS = 60_000;
+
+// Field added to every frame this pod publishes on the chat bus. Each
+// publish gets a fresh nonce, so the dedup that drops our own echo cannot
+// swallow a different frame that happens to share an `Id` (a
+// MESSAGE_DELETED reuses the deleted message's Id). Stripped before the
+// frame is broadcast to clients.
+const BUS_NONCE_FIELD = '_busNonce';
+
+// WebSocket close codes sent to chat clients.
+const CLOSE_DISCONNECTED_BY_ADMIN = 4001;
+const CLOSE_BANNED = 4003;
 
 function busChannelFor(arn) {
   return BUS_NAMESPACE + arn;
@@ -19,7 +31,7 @@ class ChatHub {
     this.channels = new Map(); // arn -> Set<{ws, userInfo}>
     this._busSubscriber = null;
     this._busSubArns = new Set();           // arns we've SUBSCRIBE'd on the bus
-    this._recentBusIds = new Map();         // id -> expiresAtMs (dedup window)
+    this._recentBusNonces = new Map();      // nonce -> expiresAtMs (own-echo dedup)
     this._recentBusGcAt = 0;
   }
 
@@ -83,13 +95,42 @@ class ChatHub {
     return sent;
   }
 
-  /** Garbage-collect dedup ids older than 60s. Called opportunistically. */
+  /** Garbage-collect dedup nonces older than 60s. Called opportunistically. */
   _gcRecentBus(now) {
     if (now - this._recentBusGcAt < 30_000) return;
     this._recentBusGcAt = now;
-    for (const [id, exp] of this._recentBusIds) {
-      if (exp <= now) this._recentBusIds.delete(id);
+    for (const [nonce, exp] of this._recentBusNonces) {
+      if (exp <= now) this._recentBusNonces.delete(nonce);
     }
+  }
+
+  /**
+   * Close every local socket `userId` holds on `arn` and drop its
+   * subscription. Returns the number of sockets closed.
+   */
+  _closeUserSockets(arn, userId, code, reason) {
+    const s = this.channels.get(arn);
+    if (!s || !userId) return 0;
+    let closed = 0;
+    for (const entry of Array.from(s)) {
+      if (entry.userInfo && entry.userInfo.userId === userId) {
+        try { entry.ws.close(code, reason); } catch (_) {}
+        s.delete(entry);
+        closed++;
+      }
+    }
+    if (s.size === 0) this.channels.delete(arn);
+    return closed;
+  }
+
+  /**
+   * Disconnect a banned user's local sockets with close code 4003. Sends
+   * nothing to the rest of the channel — the ban (and its reason) is
+   * moderator-only. Called by the ban API on the pod that handled the
+   * request and by every pod on the bus `user.banned` frame.
+   */
+  kickBannedUser(arn, userId) {
+    return this._closeUserSockets(arn, userId, CLOSE_BANNED, 'banned');
   }
 
   /**
@@ -125,40 +166,48 @@ class ChatHub {
     catch (_) { return; }
     if (!payload || typeof payload !== 'object') return;
 
-    // Dedup: if WE published this id, skip. The local broadcast already fired.
+    // Internal moderation frames from src/api/channels/chatBans.js (lowercase
+    // `type`). Never forwarded to clients: the ban frame carries the
+    // moderator's reason.
+    if (payload.type === 'user.banned') {
+      if (typeof payload.userId === 'string') this.kickBannedUser(arn, payload.userId);
+      return;
+    }
+    if (payload.type === 'user.unbanned') return;
+
+    // Dedup: if WE published this frame, skip. The local broadcast already
+    // fired. Keyed on the per-publish nonce, not the IVS `Id`.
     const now = Date.now();
     this._gcRecentBus(now);
-    if (payload.Id && this._recentBusIds.has(payload.Id)) return;
+    const nonce = payload[BUS_NONCE_FIELD];
+    if (nonce !== undefined) {
+      if (this._recentBusNonces.has(nonce)) return;
+      delete payload[BUS_NONCE_FIELD];
+    }
 
     this._broadcast(arn, payload);
 
     // For USER_DISCONNECTED, also close any local sockets for that user
     // (mirrors the locally-originated path).
     if (payload.Type === 'USER_DISCONNECTED' && payload.UserId) {
-      const s = this.channels.get(arn);
-      if (s) {
-        for (const entry of Array.from(s)) {
-          if (entry.userInfo && entry.userInfo.userId === payload.UserId) {
-            try { entry.ws.close(4001, payload.Reason || 'disconnected by admin'); } catch (_) {}
-            s.delete(entry);
-          }
-        }
-        if (s.size === 0) this.channels.delete(arn);
-      }
+      this._closeUserSockets(arn, payload.UserId, CLOSE_DISCONNECTED_BY_ADMIN, payload.Reason || 'disconnected by admin');
     }
   }
 
   /**
-   * Fan a payload out across the cluster. Records the payload's id in the
-   * dedup window so the bus echo we'll see for our own publish doesn't
-   * double-broadcast.
+   * Fan a payload out across the cluster. Tags the bus frame with a fresh
+   * nonce and records it in the dedup window so the bus echo we'll see for
+   * our own publish doesn't double-broadcast.
    */
   async _publishCluster(arn, payload) {
     if (!this.redisMesh || !this.redisMesh.connected) return;
-    const id = payload && payload.Id;
-    if (id) this._recentBusIds.set(id, Date.now() + 60_000);
+    const nonce = crypto.randomBytes(12).toString('hex');
+    this._recentBusNonces.set(nonce, Date.now() + BUS_DEDUP_TTL_MS);
     try {
-      await this.redisMesh.client.publish(busChannelFor(arn), JSON.stringify(payload));
+      await this.redisMesh.client.publish(
+        busChannelFor(arn),
+        JSON.stringify({ ...payload, [BUS_NONCE_FIELD]: nonce })
+      );
     } catch (e) {
       // Bus publish failed; local broadcast already happened. The other pods
       // miss the message — better than throwing into the WS path.
@@ -223,7 +272,30 @@ class ChatHub {
     return { id, sent, message };
   }
 
+  /**
+   * Remove the stored copy of `messageId` from the history list so late
+   * joiners are not replayed a deleted message. Best-effort, like _persist.
+   */
+  async _unpersist(arn, messageId) {
+    if (!messageId || !this.redisMesh || !this.redisMesh.connected) return;
+    try {
+      const key = this._arnKey(arn);
+      const items = await this.redisMesh.client.lRange(key, 0, -1);
+      for (const raw of items) {
+        let m;
+        try { m = JSON.parse(raw); } catch { continue; }
+        if (m && m.Id === messageId) {
+          // LREM matches the exact stored string, so pass it back verbatim.
+          await this.redisMesh.client.lRem(key, 0, raw);
+        }
+      }
+    } catch (e) {
+      log.warn({ arn, err: e.message }, 'history delete failed');
+    }
+  }
+
   async deleteMessage({ arn, messageId, reason }) {
+    await this._unpersist(arn, messageId);
     const payload = {
       Type: 'MESSAGE_DELETED',
       Id: messageId,
@@ -243,16 +315,7 @@ class ChatHub {
       DisconnectTime: new Date().toISOString()
     };
     const sent = this._broadcast(arn, payload);
-    const s = this.channels.get(arn);
-    if (s) {
-      for (const entry of Array.from(s)) {
-        if (entry.userInfo && entry.userInfo.userId === userId) {
-          try { entry.ws.close(4001, 'disconnected by admin'); } catch (_) {}
-          s.delete(entry);
-        }
-      }
-      if (s.size === 0) this.channels.delete(arn);
-    }
+    this._closeUserSockets(arn, userId, CLOSE_DISCONNECTED_BY_ADMIN, 'disconnected by admin');
     this._publishCluster(arn, payload).catch(() => {});
     return sent;
   }
@@ -277,3 +340,4 @@ module.exports = ChatHub;
 // public channel name. Removing the raw export avoids callers hardcoding the
 // prefix instead of going through the helper.
 module.exports.busChannelFor = busChannelFor;
+module.exports.CLOSE_BANNED = CLOSE_BANNED;

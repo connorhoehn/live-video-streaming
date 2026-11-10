@@ -18,34 +18,45 @@ const banUser = (deps) => async (req, res) => {
       return res.status(503).json({ error: 'Redis not available' });
     }
 
+    const now = Date.now();
+    const timed = durationSeconds > 0;
+    const expiryTimestamp = timed ? now + durationSeconds * 1000 : null;
+
     // Add to permanent ban set
     await redis.sAdd(`chatbans:${arn}`, userId);
 
     // If duration specified, also add to timed ban sorted set
-    if (durationSeconds && durationSeconds > 0) {
-      const expiryTimestamp = Date.now() + (durationSeconds * 1000);
+    if (timed) {
       await redis.zAdd(`chatbans:${arn}:timed`, {
         score: expiryTimestamp,
         value: userId
       });
     }
 
-    // Store ban metadata
+    // Store ban metadata. node-redis v5 rejects null hash values, so a
+    // permanent ban stores no `expiresAt` field; the API reports it as null.
     const banData = {
       userId,
       reason: reason || '',
-      bannedAt: new Date().toISOString(),
-      expiresAt: durationSeconds ? new Date(Date.now() + durationSeconds * 1000).toISOString() : null
+      bannedAt: new Date(now).toISOString(),
+      expiresAt: timed ? new Date(expiryTimestamp).toISOString() : null
     };
-    await redis.hSet(`chatban:${arn}:${userId}`, banData);
+    const stored = { userId: banData.userId, reason: banData.reason, bannedAt: banData.bannedAt };
+    if (banData.expiresAt) stored.expiresAt = banData.expiresAt;
+    await redis.hSet(`chatban:${arn}:${userId}`, stored);
 
-    // Publish ban event to chat bus for cross-pod propagation
+    // Disconnect the user's sockets on this pod, then tell the other pods.
+    // ChatHub consumes the bus frame itself and never forwards it to
+    // clients, so the reason stays moderator-only.
     if (deps.chatHub) {
+      if (typeof deps.chatHub.kickBannedUser === 'function') {
+        deps.chatHub.kickBannedUser(arn, userId);
+      }
       await redis.publish(`chat-bus:${arn}`, JSON.stringify({
         type: 'user.banned',
         userId,
         reason: reason || '',
-        durationSeconds: durationSeconds || null
+        durationSeconds: timed ? durationSeconds : null
       }));
     }
 
@@ -136,7 +147,7 @@ const listBans = (deps) => async (req, res) => {
             continue;
           }
         }
-        bans.push(banData);
+        bans.push({ ...banData, expiresAt: banData.expiresAt || null });
       }
     }
 

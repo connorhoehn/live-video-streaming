@@ -35,8 +35,10 @@ require.cache[require.resolve('../../src/config/flags')] = { exports: mockFlags 
 const CHAT_CAPS = new Set(['SEND_MESSAGE', 'DELETE_MESSAGE', 'DISCONNECT_USER', 'VIEW_MESSAGES']);
 const mockAuth = {
   verify(token) {
-    if (token === 'valid-bearer') return { sub: 'u1', capabilities: ['SEND_MESSAGE'] };
-    if (token === 'valid-query') return { sub: 'u2', capabilities: ['VIEW_MESSAGES'] };
+    // Chat tokens carry the channel they were minted for; it must match
+    // BASE_PATH's arn for the upgrade to proceed.
+    if (token === 'valid-bearer') return { arn: 'arn:chat:p0', sub: 'u1', capabilities: ['SEND_MESSAGE'] };
+    if (token === 'valid-query') return { arn: 'arn:chat:p0', sub: 'u2', capabilities: ['VIEW_MESSAGES'] };
     throw new Error('invalid token');
   },
   hasCapability(payload, cap) {
