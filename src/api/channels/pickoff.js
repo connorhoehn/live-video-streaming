@@ -321,10 +321,11 @@ async function tryEmit307Pickoff({
 /**
  * Picker-pod path: this pod received a WHIP/WHEP with hops>0, meaning a
  * saturated owner 307'd to us. Instead of going through ChannelRouter's
- * generic proxy (which doesn't propagate `traceparent` and doesn't mint
- * the pickoff token), forward the request to the owner pod directly
- * with:
- *   - traceparent propagation (so req.requestId matches on the owner)
+ * generic proxy (which doesn't mint the pickoff token), forward the
+ * request to the owner pod directly with:
+ *   - the shared end-to-end header allowlist
+ *     (constants.FORWARDED_REQUEST_HEADERS)
+ *   - this pod's derived traceparent (so req.requestId matches on the owner)
  *   - X-SFU-Pickoff-Token header (HMAC of arn|requestId)
  *   - X-SFU-Pickoff-Hops / Trail propagation (for cap + loop guard)
  *   - X-Sfu-Proxied: 1 (so the owner's ownership middleware doesn't
@@ -367,22 +368,22 @@ async function proxyWithPickoffToken({ scope, arn, req, res, deps }) {
   const { hops, trail } = parsePickoffHeaders(req);
   const originalUrl = req.originalUrl || req.url || `/api/channels/${encodeURIComponent(arn)}/${scope}`;
 
+  // End-to-end request headers: the one list every forwarder uses
+  // (constants.FORWARDED_REQUEST_HEADERS). The pickoff relay authenticates
+  // itself with its own HMAC token, so the raw X-Sfu-Proxied marker here
+  // is honoured only alongside a valid token (hasValidPickoffBypass).
   const headers = {
+    ...constants.forwardedRequestHeaders(req),
     'X-Sfu-Proxied': '1',
     [constants.PICKOFF_TOKEN_HEADER]: token,
     [constants.PICKOFF_HOPS_HEADER]: String(hops),
     [constants.PICKOFF_TRAIL_HEADER]: trail.join(','),
   };
-  // Propagate traceparent so the owner's traceContext middleware
-  // derives the SAME req.requestId we minted the token for. Without
-  // this the owner generates a fresh traceparent and verifyPickoffToken
-  // fails.
+  // Propagate the traceparent this pod derived so the owner's traceContext
+  // middleware derives the SAME req.requestId we minted the token for.
+  // Without this the owner generates a fresh traceparent and
+  // verifyPickoffToken fails.
   if (req.traceparent) headers['traceparent'] = req.traceparent;
-  else if (req.headers && req.headers['traceparent']) headers['traceparent'] = req.headers['traceparent'];
-  if (req.headers['content-type']) headers['Content-Type'] = req.headers['content-type'];
-  if (req.headers['authorization']) headers['Authorization'] = req.headers['authorization'];
-  if (req.headers['idempotency-key']) headers['Idempotency-Key'] = req.headers['idempotency-key'];
-  if (req.headers['if-match']) headers['If-Match'] = req.headers['if-match'];
 
   if (req.log) {
     req.log.info({ arn, ownerNodeId, hops, scope, host: addr.host, port: addr.port },
@@ -438,7 +439,7 @@ async function proxyWithPickoffToken({ scope, arn, req, res, deps }) {
       else if (Buffer.isBuffer(req.body)) payload = req.body;
       else if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
         payload = JSON.stringify(req.body);
-        if (!headers['Content-Type']) {
+        if (!headers['content-type']) {
           try { upstream.setHeader && upstream.setHeader('Content-Type', 'application/json'); } catch (_) {}
         }
       }

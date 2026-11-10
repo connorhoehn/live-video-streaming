@@ -9,6 +9,8 @@
  *   - slow mode refuses a viewer's second message but not a moderator's
  *   - a user's oldest socket is closed with 4029 past the connection cap
  *   - a JSON frame that is not an object gets the malformed-frame error
+ *   - each refused action and each socket closed by the cap increments
+ *     lvs_chat_limit_violations_total{violation}
  */
 
 'use strict';
@@ -21,6 +23,12 @@ const pt = require('../src/auth/participantTokens');
 const chatWsServer = require('../src/chat/chatWsServer');
 const ChatHub = require('../src/chat/ChatHub');
 const { readChatLimits } = require('../src/chat/chatLimits');
+const metrics = require('../src/observability/metrics');
+
+async function violations(violation) {
+  const m = await metrics.register.getSingleMetric('lvs_chat_limit_violations_total').get();
+  return m.values.filter((v) => v.labels.violation === violation).reduce((a, v) => a + v.value, 0);
+}
 
 const unhandled = [];
 process.on('unhandledRejection', (err) => { unhandled.push(err); });
@@ -108,6 +116,8 @@ async function testContentAndReasonViolationsGetErrorFrames() {
     await Promise.all([mod.openPromise, bystander.openPromise]);
     assert.ok(await subscribed(arn, 2));
 
+    const lengthBefore = await violations('content_length');
+    const reasonBefore = await violations('reason_length');
     send(mod, { Action: 'SEND_MESSAGE', RequestId: 'req-long', Content: 'y'.repeat(501) });
     send(mod, { Action: 'DELETE_MESSAGE', RequestId: 'req-del-noid', Reason: 'spam' });
     send(mod, { Action: 'DELETE_MESSAGE', RequestId: 'req-del-reason', Id: 'abc', Reason: 'r'.repeat(257) });
@@ -121,6 +131,8 @@ async function testContentAndReasonViolationsGetErrorFrames() {
     assert.strictEqual(byReq['req-del-noid'].ErrorCode, 400);
     assert.strictEqual(byReq['req-del-reason'].ErrorCode, 400);
     assert.strictEqual(byReq['req-dc-reason'].ErrorCode, 400);
+    assert.strictEqual(await violations('content_length') - lengthBefore, 1, 'content_length violation counted');
+    assert.strictEqual(await violations('reason_length') - reasonBefore, 2, 'reason_length violations counted');
 
     await sleep(30);
     assert.deepStrictEqual(bystander.received.map((m) => m.Type), [], 'no violation is fanned out');
@@ -168,6 +180,7 @@ async function testSlowModeOverSocketExemptsModerators() {
     send(viewer, { Action: 'SEND_MESSAGE', Content: 'v1' });
     send(mod, { Action: 'SEND_MESSAGE', Content: 'm1' });
     assert.ok(await waitFor(() => messages(viewer).length === 2));
+    const slowBefore = await violations('slow_mode');
     send(viewer, { Action: 'SEND_MESSAGE', RequestId: 'v2', Content: 'v2' });
     send(mod, { Action: 'SEND_MESSAGE', Content: 'm2' });
     assert.ok(await waitFor(() => errors(viewer).length === 1 && messages(viewer).length === 3));
@@ -176,12 +189,14 @@ async function testSlowModeOverSocketExemptsModerators() {
     assert.match(e.ErrorMessage, /slow mode/);
     assert.ok(e.RetryAfterMs > 29_000 && e.RetryAfterMs <= 30_000);
     assert.deepStrictEqual(messages(viewer).map((m) => m.Content), ['v1', 'm1', 'm2']);
+    assert.strictEqual(await violations('slow_mode') - slowBefore, 1, 'slow_mode violation counted');
   });
 }
 
 async function testConnectionCapClosesOldestSocket() {
   await withServer({ maxConnectionsPerUser: 1 }, async ({ connect, subscribed }) => {
     const arn = 'arn:ws:conn';
+    const connBefore = await violations('connections');
     const first = connect(arn, 'tabby');
     await first.openPromise;
     assert.ok(await subscribed(arn, 1));
@@ -190,6 +205,7 @@ async function testConnectionCapClosesOldestSocket() {
     const closed = await Promise.race([first.closedPromise, sleep(1500).then(() => null)]);
     assert.ok(closed, 'the older socket must be closed');
     assert.strictEqual(closed.code, 4029);
+    assert.strictEqual(await violations('connections') - connBefore, 1, 'connections violation counted');
     assert.strictEqual(errors(first)[0] && errors(first)[0].ErrorCode, 429);
     assert.ok(await subscribed(arn, 1));
     send(second, { Action: 'SEND_MESSAGE', Content: 'still here' });

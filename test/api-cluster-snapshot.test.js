@@ -95,7 +95,7 @@ function mockClusterMetrics({ values = {}, appMetrics = [] } = {}) {
 
 /**
  * Build mock prom-client metric rows matching what the live registry emits.
- *  - whip: { success, fail } total counts on sfu_whip_duration_seconds_count.
+ *  - whip: { <outcome>: count } total counts on sfu_whip_duration_seconds_count.
  *  - fanout: array of skew values across active arn_hash series.
  *  - finalize: array of { le, count } cumulative bucket rows on the
  *    sfu_recording_finalize_seconds histogram, plus the matching _count.
@@ -104,20 +104,11 @@ function mockClusterMetrics({ values = {}, appMetrics = [] } = {}) {
 function mockAppMetricRows({ whip, fanout, finalize, podCount, composeQueueDepth, screenSharePublishersActive } = {}) {
   const rows = [];
   if (whip) {
+    // One _count row per outcome label observeWhip() records.
     const whipVals = [];
-    if (typeof whip.success === 'number') {
-      whipVals.push({
-        metricName: 'sfu_whip_duration_seconds_count',
-        labels: { outcome: 'success' },
-        value: whip.success,
-      });
-    }
-    if (typeof whip.fail === 'number') {
-      whipVals.push({
-        metricName: 'sfu_whip_duration_seconds_count',
-        labels: { outcome: 'fail' },
-        value: whip.fail,
-      });
+    for (const [outcome, value] of Object.entries(whip)) {
+      if (typeof value !== 'number') continue;
+      whipVals.push({ metricName: 'sfu_whip_duration_seconds_count', labels: { outcome }, value });
     }
     rows.push({ name: 'sfu_whip_duration_seconds', values: whipVals });
   }
@@ -338,19 +329,33 @@ async function testIntegrationHealthEmpty() {
   assert.strictEqual(ih.screenSharePublishersActive, 0, 'no screen-share gauge → 0 (idle)');
 }
 
-async function testWhipSuccessRateCalculation() {
-  console.log('  whipSuccessRate computed from success/fail counts');
-  const rows = mockAppMetricRows({ whip: { success: 95, fail: 5 } });
+async function whipRateFor(whip) {
+  const rows = mockAppMetricRows({ whip });
   const deps = {
     kernel: mockKernel({ members: [{ id: 'n', status: 'ALIVE' }] }),
     clusterMetrics: mockClusterMetrics(),
     appMetrics: { register: { async getMetricsAsJSON() { return rows; } } },
   };
-  const handler = snapshotHandler(deps);
   const res = makeRes();
-  await handler(makeReq(), res);
-  assert.ok(Math.abs(res.body.integrationHealth.whipSuccessRate - 0.95) < 1e-9,
-    `expected 0.95, got ${res.body.integrationHealth.whipSuccessRate}`);
+  await snapshotHandler(deps)(makeReq(), res);
+  return res.body.integrationHealth.whipSuccessRate;
+}
+
+async function testWhipSuccessRateCalculation() {
+  console.log('  whipSuccessRate = success / (success + server_error + rejected_capacity)');
+  const rate = await whipRateFor({ success: 90, server_error: 6, rejected_capacity: 4 });
+  assert.ok(Math.abs(rate - 0.9) < 1e-9, `expected 0.9, got ${rate}`);
+}
+
+async function testWhipSuccessRateIgnoresRoutingAndClientOutcomes() {
+  console.log('  whipSuccessRate ignores client_error, unavailable, redirected and proxied');
+  const rate = await whipRateFor({
+    success: 95, server_error: 5,
+    client_error: 50, unavailable: 20, redirected: 30, proxied: 40,
+  });
+  assert.ok(Math.abs(rate - 0.95) < 1e-9, `expected 0.95 (routing and client outcomes excluded), got ${rate}`);
+  const onlyRouting = await whipRateFor({ proxied: 10, redirected: 3, client_error: 2 });
+  assert.strictEqual(onlyRouting, 1, 'no success/failure outcomes counted → 1.0');
 }
 
 async function testFanoutSkewMaxReportsWorstChannel() {
@@ -559,6 +564,8 @@ async function run() {
   await testMetricsUnavailableGracefulDefault();
   await testCorsHeaders();
   await testStableJsonShape();
+  await testWhipSuccessRateCalculation();
+  await testWhipSuccessRateIgnoresRoutingAndClientOutcomes();
   await testComposeQueueDepthGauge();
   await testComposeQueueDepthMissingGaugeIsZero();
   await testComposeQueueDepthNegativeIsClamped();

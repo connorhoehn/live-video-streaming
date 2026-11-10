@@ -28,6 +28,51 @@ exports.CORS_EXPOSED_HEADERS = [
   exports.LVS_LEASE_EXPIRES_HEADER,
 ];
 
+// End-to-end request headers a pod forwards when it relays a request to a
+// peer (owner proxy, pickoff relay, legacy signaling proxy, /api/proxy):
+// everything the channel/recording handlers read (grep `req.headers[` under
+// src/api and src/auth), conditional-request and idempotency headers (WHEP
+// ICE restart keys on If-Match, WHEP layer preference on Prefer-Layer), and
+// trace context. Lower-case, as Node presents inbound header names.
+// Hop-by-hop headers and inter-pod hop markers are never in this list: the
+// forwarding pod signs its own (src/cluster/interPodHop.js).
+// src/api/proxy.js still declares an identical FORWARDED_HEADERS; it should
+// import this list instead so the four forwarders cannot drift.
+exports.FORWARDED_REQUEST_HEADERS = Object.freeze([
+  'content-type',
+  'authorization',
+  'range',
+  'if-match',
+  'if-none-match',
+  'idempotency-key',
+  'traceparent',
+  'tracestate',
+  'prefer-layer',
+  'x-sfu-direct',
+  'accept',
+  'user-agent',
+  (process.env.OTLP_HEAD_SAMPLE_HEADER || 'x-trace-sample').toLowerCase(),
+]);
+
+/**
+ * Headers for a relayed request: the FORWARDED_REQUEST_HEADERS present on
+ * `req` (lower-case names) plus `x-forwarded-for` extended with this hop's
+ * peer address, so the receiving pod still sees the client address (rate
+ * limits, logs; trusted only per RATE_LIMIT_TRUSTED_HOPS/_PROXIES).
+ */
+exports.forwardedRequestHeaders = function forwardedRequestHeaders(req) {
+  const out = {};
+  const inbound = (req && req.headers) || {};
+  for (const name of exports.FORWARDED_REQUEST_HEADERS) {
+    const v = inbound[name];
+    if (v !== undefined && v !== null && v !== '') out[name] = v;
+  }
+  const peer = req && req.socket && req.socket.remoteAddress;
+  const xff = inbound['x-forwarded-for'];
+  if (xff || peer) out['x-forwarded-for'] = [xff, peer].filter(Boolean).join(', ');
+  return out;
+};
+
 // Placement-aware claim (D1) — hub#1365. Constants baked in 2026-06-09;
 // LVS_PLACEMENT_AWARE_CLAIM / LVS_PLACEMENT_MAX_HOPS / LVS_PLACEMENT_REDIRECT_MARGIN
 // env flags deleted. Tune in code, not at deploy time.

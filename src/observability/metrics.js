@@ -1510,44 +1510,58 @@ function clearConsumersPerPod(arn) {
   }
 }
 
-// Wave 9 Layer 2 — per-tenant rate-limit observability.
-//
-// tenant_id_hash uses arnHash() so cardinality is bounded regardless of
-// how many tenants are active. The raw tenantId is never stored as a label.
-//
-// Both counters carry node_id (via default labels) and tenant_id_hash.
-const tenantRateLimitAllowed = new promClient.Counter({
-  name: 'lvs_tenant_rate_limit_allowed_total',
-  help: 'Requests that passed the per-tenant sliding-window rate limit',
-  labelNames: ['node_id', 'tenant_id_hash'],
+// HTTP route rate limiting (src/middleware/rateLimit.js). One increment per
+// 429. Every label is a closed set: `route` is a profile route name
+// (rateLimitProfiles/profiles.js ROUTES), `key_kind` is how the bucket was
+// keyed (identity = verified credential, address = no or failed credential,
+// transport = per WHEP transport, ceiling = per-address ceiling), `backend`
+// is where the decision was made (redis = cluster-wide, memory = per-pod
+// fallback, custom = an injected limiter). Anything else collapses to
+// 'other' and bumps sfu_metric_label_dropped_total.
+const { ROUTES: _RATE_LIMIT_ROUTES } = require('../middleware/rateLimitProfiles/profiles');
+const _HTTP_RL_ROUTES = closedSet([..._RATE_LIMIT_ROUTES, 'other'], { fallback: 'other' });
+const _HTTP_RL_KEY_KINDS = closedSet(['identity', 'address', 'transport', 'ceiling', 'other'], { fallback: 'other' });
+const _HTTP_RL_BACKENDS = closedSet(['redis', 'memory', 'custom', 'other'], { fallback: 'other' });
+const httpRateLimited = new promClient.Counter({
+  name: 'lvs_http_rate_limited_total',
+  help: 'HTTP requests refused with 429 by a route rate limiter',
+  labelNames: ['node_id', 'route', 'key_kind', 'backend'],
   registers: [register],
 });
 
-const tenantRateLimitOver = new promClient.Counter({
-  name: 'lvs_tenant_rate_limit_over_total',
-  help: 'Requests that exceeded the per-tenant sliding-window rate limit (429 returned)',
-  labelNames: ['node_id', 'tenant_id_hash'],
-  registers: [register],
-});
-
-/**
- * Increment the allowed counter for a tenant.
- * @param {object} opts
- * @param {string} opts.tenantId - Raw tenant ID string; hashed before labelling.
- */
-function incTenantRateLimitAllowed({ tenantId } = {}) {
-  const h = arnHash(tenantId);
-  try { tenantRateLimitAllowed.labels(nodeLabel(), h).inc(); } catch (_) { /* defensive */ }
+function _closed(set, value, metric, label) {
+  if (set.isValid(value)) return value;
+  try { metricLabelDropped.labels(nodeLabel(), metric, label).inc(); } catch (_) { /* defensive */ }
+  return set.coerce(value);
 }
 
-/**
- * Increment the over-limit counter for a tenant (paired with a 429 response).
- * @param {object} opts
- * @param {string} opts.tenantId - Raw tenant ID string; hashed before labelling.
- */
-function incTenantRateLimitOver({ tenantId } = {}) {
-  const h = arnHash(tenantId);
-  try { tenantRateLimitOver.labels(nodeLabel(), h).inc(); } catch (_) { /* defensive */ }
+function incHttpRateLimited({ route, keyKind, backend } = {}) {
+  const r = _closed(_HTTP_RL_ROUTES, route, 'http_rate_limited', 'route');
+  const k = _closed(_HTTP_RL_KEY_KINDS, keyKind, 'http_rate_limited', 'key_kind');
+  const b = _closed(_HTTP_RL_BACKENDS, backend, 'http_rate_limited', 'backend');
+  try { httpRateLimited.labels(nodeLabel(), r, k, b).inc(); } catch (_) { /* defensive */ }
+}
+
+// Chat limit violations (src/chat/chatLimits.js): one increment per refused
+// chat action or per socket closed by the per-user connection cap.
+// `violation` is restricted to chatLimits.VIOLATIONS; an unknown value is
+// not counted (it would misattribute) and bumps
+// sfu_metric_label_dropped_total instead.
+const { VIOLATIONS: _CHAT_VIOLATIONS } = require('../chat/chatLimits');
+const _CHAT_VIOLATION_SET = closedSet(_CHAT_VIOLATIONS, { fallback: _CHAT_VIOLATIONS[0] });
+const chatLimitViolations = new promClient.Counter({
+  name: 'lvs_chat_limit_violations_total',
+  help: 'Chat actions refused, or sockets closed, for breaking a chat limit',
+  labelNames: ['node_id', 'violation'],
+  registers: [register],
+});
+
+function incChatLimitViolation(violation, count = 1) {
+  if (!_CHAT_VIOLATION_SET.isValid(violation)) {
+    try { metricLabelDropped.labels(nodeLabel(), 'chat_limit_violations', 'violation').inc(); } catch (_) { /* defensive */ }
+    return;
+  }
+  try { chatLimitViolations.labels(nodeLabel(), violation).inc(count); } catch (_) { /* defensive */ }
 }
 
 module.exports = {
@@ -1590,9 +1604,8 @@ module.exports = {
     authQueryTokenTotal,
     // Audit F1+F10 — DTLS fingerprint echo guard
     dtlsFingerprintEcho,
-    // Wave 9 Layer 2 — per-tenant rate-limit SLI
-    tenantRateLimitAllowed,
-    tenantRateLimitOver,
+    httpRateLimited,
+    chatLimitViolations,
   },
   histograms: {
     dtlsHandshakeDuration, whipDuration, whepDuration, recordingDuration,
@@ -1684,8 +1697,7 @@ module.exports = {
   observeQoeRtt,
   // Audit F1+F10 — DTLS fingerprint echo guard
   incDtlsFingerprintEcho,
-  // Wave 9 Layer 2 — per-tenant rate-limit SLI
-  incTenantRateLimitAllowed,
-  incTenantRateLimitOver,
+  incHttpRateLimited,
+  incChatLimitViolation,
   nodeLabel
 };

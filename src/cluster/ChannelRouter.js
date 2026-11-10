@@ -58,6 +58,7 @@ const {
   MAX_PLACEMENT_HOPS,
   REDIRECT_MARGIN,
   PLACEMENT_HOP_HEADER,
+  forwardedRequestHeaders,
 } = require('../utils/constants');
 const interPodHop = require('./interPodHop');
 
@@ -1241,11 +1242,9 @@ class ChannelRouter extends EventEmitter {
     // short-circuit so it skips the placement consult and goes straight
     // to the lease race). Regular owner-proxy hops keep stamping the
     // header — the receiver already owns the channel and handles locally.
-    const headers = {};
-    if (req.headers['content-type']) headers['Content-Type'] = req.headers['content-type'];
-    if (req.headers['authorization']) headers['Authorization'] = req.headers['authorization'];
-    if (req.headers['idempotency-key']) headers['Idempotency-Key'] = req.headers['idempotency-key'];
-    if (req.headers['if-match']) headers['If-Match'] = req.headers['if-match'];
+    // End-to-end request headers: the one list every forwarder uses
+    // (src/utils/constants.js FORWARDED_REQUEST_HEADERS), lower-case names.
+    const headers = forwardedRequestHeaders(req);
     // Caller-supplied headers (placement-hop stamp etc). Merged last so a
     // caller can intentionally override a forwarded request header — e.g.
     // bump X-Sfu-Placement-Hop without the caller re-forwarding it from
@@ -1259,6 +1258,9 @@ class ChannelRouter extends EventEmitter {
           placementHop = parseInt(v, 10) || 0;
           continue;
         }
+        // Replace any forwarded copy whatever its case, so the peer never
+        // sees the header twice.
+        delete headers[k.toLowerCase()];
         headers[k] = String(v);
       }
     }

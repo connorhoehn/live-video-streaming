@@ -261,9 +261,28 @@ to `false` to disable.
 
 LVS has three layers of protection against burst traffic:
 
-1. **`whipRateLimit` / `whepRateLimit` middleware** — per-IP throttle
-   on signaling endpoints. Currently in-process (will drift across
-   replicas — known limitation, see `src/middleware/rateLimit.js`).
+1. **Route rate limits** (`src/middleware/rateLimit.js`) — a sliding
+   window per route on WHIP/WHEP signaling and the control-plane routes
+   (token minting, SendEvent, bans and slow mode, taps, compose, key
+   rotation, channel create/delete, session create/join/refresh). The
+   decision is made atomically in Redis, so the budget is shared by every
+   pod; if Redis is unreachable each pod falls back to an in-memory window
+   (each pod then admits the full budget) and logs a warning. Callers with
+   a verified credential (stage/chat/playback token, stream key) get their
+   own bucket; requests with no credential or one that fails verification
+   are charged to the client address at a stricter limit, so failed auth
+   is throttled too. `ADMIN_TOKEN`, `OPS_TOKEN` and `LVS_SERVICE_TOKEN`
+   callers are exempt. A refused request gets 429 with `Retry-After`.
+   Limits per route are in `src/middleware/rateLimitProfiles/profiles.js`;
+   `RATE_LIMIT_PROFILE` picks the set: `production` (default),
+   `hangout-dev` (every limit ×10, for local multi-tab testing) or
+   `legacy-ip` (the old per-address WHIP/WHEP limits only). The client
+   address is the TCP peer unless proxies are trusted:
+   `RATE_LIMIT_TRUSTED_HOPS=N` trusts up to N `X-Forwarded-For` hops and
+   `RATE_LIMIT_TRUSTED_PROXIES` (IPs/CIDRs) limits trust to those
+   addresses. Behind an ingress set both (e.g. `1` and the VPC CIDR), or
+   every client shares the ingress's bucket. Refusals are counted in
+   `lvs_http_rate_limited_total{route,key_kind,backend}`.
 2. **AdmissionGate** — cluster-wide cap on in-flight signaling
    negotiations. Configurable via `ADMISSION_GATE_CAPACITY` (default
    100). Saturated requests return 503 + `Retry-After: 1`.

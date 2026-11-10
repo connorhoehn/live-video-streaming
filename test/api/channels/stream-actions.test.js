@@ -15,6 +15,8 @@
  *  10.  StopStream: 409 when channel has no active stream on this pod
  *  11.  StopStream: 401 with no admin token
  *  12.  StopStream: producers closed + leaveRoom called
+ *  13.  StopStream: a participant id also live in another channel is
+ *       removed from this channel and kept in the other
  */
 
 'use strict';
@@ -437,6 +439,42 @@ async function testStopStreamClosesAllProducers() {
   assert.strictEqual(leftIds.length, 2, 'both participants must be evicted via leaveRoom');
 }
 
+async function testStopStreamSharedParticipantId() {
+  console.log(' 13. StopStream: participant id shared with another channel leaves this channel only');
+
+  const RoomManager = require('../../../src/managers/RoomManager');
+  const arn = TEST_ARN;
+  const other = 'arn:aws:ivs:us-east-1:123456789012:channel/otherchan';
+  const roomManager = new RoomManager();
+  await roomManager.createRoom({ roomId: arn });
+  await roomManager.createRoom({ roomId: other });
+  await roomManager.joinRoom(arn, 'host');
+  await roomManager.joinRoom(other, 'host');
+  await roomManager.joinRoom(other, 'viewer'); // keeps the other room open
+  const prod = { id: 'host-video', closed: false, close() { this.closed = true; } };
+  const hostHere = roomManager.getParticipant(arn, 'host');
+  if (!hostHere.producers) hostHere.producers = new Map();
+  hostHere.producers.set(prod.id, { kind: 'video' });
+
+  const deps = {
+    channelStore: mockChannelStore({ channels: { [arn]: { arn } } }),
+    roomManager,
+    transportManager: { getProducer(id) { return id === prod.id ? prod : null; }, transports: new Map() },
+    channelRouter: {
+      async getOwnerNodeId() { return 'node-local'; },
+      resolveRoute() { return { arn, ownerNodeId: 'node-local', claimedAt: null }; },
+      async release() {},
+    },
+  };
+
+  const res = makeRes();
+  await stopStream(deps)(makeReq({ arn, headers: ADMIN_HDR }), res);
+
+  assert.strictEqual(res.statusCode, 200, `expected 200 got ${res.statusCode}: ${JSON.stringify(res.body)}`);
+  assert.ok(!roomManager.getParticipant(arn, 'host'), 'host must leave the stopped channel');
+  assert.ok(roomManager.getParticipant(other, 'host'), 'host must stay in the other channel');
+}
+
 // ── Runner ────────────────────────────────────────────────────────────────────
 
 async function run() {
@@ -455,8 +493,9 @@ async function run() {
   await testStopStream409AlreadyOffline();
   await testStopStream401NoToken();
   await testStopStreamClosesAllProducers();
+  await testStopStreamSharedParticipantId();
 
-  console.log('All stream-actions tests passed (13 tests)\n');
+  console.log('All stream-actions tests passed (14 tests)\n');
 }
 
 if (require.main === module) {

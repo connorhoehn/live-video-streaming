@@ -92,7 +92,7 @@ const metrics = require('../../observability/metrics');
 const clusterMetrics = require('../../observability/cluster-metrics');
 const { computeFanoutSnapshot, computePipeOrphanTargets } = require('../../observability/fanoutSnapshot');
 const { checkStreamQuota, checkViewerQuota } = require('../../middleware/quotaMiddleware');
-const { createWhipRateLimit, createWhepRateLimit, createRouteLimiter } = require('../../middleware/rateLimit');
+const { createRouteLimiter } = require('../../middleware/rateLimit');
 const {
   tryClaimIdempotency,
   completeIdempotency,
@@ -1185,22 +1185,34 @@ module.exports = (deps) => {
   const { channelStore, recordingManager, thumbnailManager, tapManager, recordingDir, channelOwnership, nodeId } = deps;
   const r = express.Router();
 
-  // v3.1 — route-level rate-limiters built from the active
-  // RateLimitProfile (production / hangout-dev / legacy-ip /
-  // internal-test). Cold + warm gates are mounted in sequence on the
-  // WHIP path: cold's keyStrategy returns null for authenticated
-  // requests, so each request passes through exactly one gate.
-  // RATE_LIMIT_PROFILE env var picks the profile; production is the
-  // default. Per-channel overrides via `channel.rateLimitProfile` are
-  // a planned follow-up.
-  // WHIP gets BOTH cold + warm gates as a middleware tuple: cold's
-  // keyStrategy returns null for authenticated requests (skip), so
-  // each request hits exactly one gate. WHEP uses one warm-style gate.
+  // Route rate limiters from the active profile (RATE_LIMIT_PROFILE:
+  // production by default, hangout-dev, legacy-ip; limits and the reasoning
+  // behind each are in src/middleware/rateLimitProfiles/profiles.js). Each is
+  // mounted as the FIRST middleware of its route, before body parsing and
+  // auth: the limiter verifies the credential itself, keys verified callers
+  // on their identity and charges everything else (no credential, or one
+  // that fails) to the client address, so failed auth is limited too.
+  // Server credentials (admin / ops / service token) are exempt.
+  // createRouteLimiter throws on an unknown route name, so a typo fails at
+  // boot. WHIP gets cold + warm gates in sequence: cold skips verified
+  // callers, so each request passes exactly one. Teardown routes (WHIP,
+  // WHEP and tap DELETE) are deliberately ungated.
   const whipRateLimit = [
     createRouteLimiter(deps, 'whip.cold'),
     createRouteLimiter(deps, 'whip.warm'),
   ];
   const whepRateLimit = createRouteLimiter(deps, 'whep.create');
+  const whepPatchRateLimit = createRouteLimiter(deps, 'whep.patch');
+  const chatTokenRateLimit = createRouteLimiter(deps, 'token.chat');
+  const channelCreateRateLimit = createRouteLimiter(deps, 'channel.create');
+  const channelDeleteRateLimit = createRouteLimiter(deps, 'channel.delete');
+  const composeRateLimit = createRouteLimiter(deps, 'recording.compose');
+  const participantTokenRateLimit = createRouteLimiter(deps, 'token.participant');
+  const playbackTokenRateLimit = createRouteLimiter(deps, 'token.playback');
+  const keyRotateRateLimit = createRouteLimiter(deps, 'key.rotate');
+  const tapCreateRateLimit = createRouteLimiter(deps, 'tap.create');
+  const chatBanRateLimit = createRouteLimiter(deps, 'chat.ban');
+  const chatEventRateLimit = createRouteLimiter(deps, 'chat.event');
 
   // Phase 3: redirect ARN-scoped requests to the owning pod if different.
   // Applies ONLY to routes that reach live producer/recording/thumbnail state;
@@ -1605,7 +1617,7 @@ module.exports = (deps) => {
   // require('./whep-patch')(deps) → [authMiddleware, handler].
   const [whepPatchAuth, whepPatchHandler] = require('./whep-patch')(deps);
   r.patch('/:arn/whep/:transportId',
-    whepRateLimit,
+    whepPatchRateLimit,
     express.text({ type: ['application/trickle-ice-sdpfrag'], limit: '32kb' }),
     playbackAuthMiddleware(deps),
     whepPatchAuth,
@@ -1615,7 +1627,7 @@ module.exports = (deps) => {
   // (B5): a shelf tile asks for the lowest layer, a large window for the
   // top one, with no re-subscribe. Same auth as PATCH / DELETE.
   r.post('/:arn/whep/:transportId/layers',
-    whepRateLimit,
+    whepPatchRateLimit,
     express.json({ limit: '1kb' }),
     playbackAuthMiddleware(deps),
     whepPatchAuth,
@@ -1705,7 +1717,7 @@ module.exports = (deps) => {
 
   // Chat tokens (hub#140): mints short-lived RS256 JWTs with chat capabilities
   // (SEND_MESSAGE/DELETE_MESSAGE/DISCONNECT_USER). Admin-token gated.
-  r.post('/:arn/chat-tokens', express.json({ limit: '4kb' }), chatTokensPost(deps));
+  r.post('/:arn/chat-tokens', chatTokenRateLimit, express.json({ limit: '4kb' }), chatTokensPost(deps));
 
   // DVR / time-shifted playback (Phase F6) — synthesize HLS m3u8 from past
   // recordings overlapping [from, to]. Defaults: from = now-1h, to = now.
@@ -1799,7 +1811,7 @@ module.exports = (deps) => {
   // true` swallowing errors) is fixed separately in
   // `scripts/validate-sustained-load.sh`.
   // POST / — channel creation is a write mutation; requires OPS_TOKEN (or ADMIN_TOKEN fallback).
-  r.post('/', opsAuth, express.json({ limit: '16kb' }), async (req, res) => {
+  r.post('/', channelCreateRateLimit, opsAuth, express.json({ limit: '16kb' }), async (req, res) => {
     const body = req.body || {};
     try {
       if (body.webhookUrl) {
@@ -2120,6 +2132,7 @@ module.exports = (deps) => {
   }
 
   r.post('/:arn/recordings/:recordingId/compose',
+    composeRateLimit,
     express.json({ limit: '8kb' }),
     async (req, res) => {
       if (!req.log) req.log = log;
@@ -2466,7 +2479,7 @@ module.exports = (deps) => {
   // Designed so the operator never has to chase down stranded Redis keys or
   // pod-local files when nuking a room — the demo's "delete this room and
   // all of its history" button maps cleanly to this one endpoint.
-  r.delete('/:arn', opsOrAdmin, async (req, res) => {
+  r.delete('/:arn', channelDeleteRateLimit, opsOrAdmin, async (req, res) => {
     if (!req.log) req.log = log;
     try {
       const arn = decodeURIComponent(req.params.arn);
@@ -2534,6 +2547,13 @@ module.exports = (deps) => {
         try { fs.rmSync(channelDir, { recursive: true, force: true }); } catch (_) {}
       }
 
+      // 5b. Chat state stored for the channel (history, slow mode, bans).
+      if (deps.chatHub && typeof deps.chatHub.purgeChannel === 'function') {
+        try { await deps.chatHub.purgeChannel(arn); } catch (e) {
+          req.log.warn({ arn, err: e.message }, 'channel delete: purging chat state failed');
+        }
+      }
+
       // 6. Finally remove the channel itself.
       const ok = await channelStore.delete(arn);
       if (!ok) return res.status(404).json({ error: 'not found' });
@@ -2548,10 +2568,10 @@ module.exports = (deps) => {
     }
   });
 
-  r.post('/:arn/participant-tokens', express.json({ limit: '4kb' }), participantTokensHandler(deps));
+  r.post('/:arn/participant-tokens', participantTokenRateLimit, express.json({ limit: '4kb' }), participantTokensHandler(deps));
 
   // Playback tokens for authorized channels (hub#790)
-  r.post('/:arn/playback-tokens', express.json({ limit: '4kb' }), playbackTokensHandler(deps));
+  r.post('/:arn/playback-tokens', playbackTokenRateLimit, express.json({ limit: '4kb' }), playbackTokensHandler(deps));
 
   // PUT /:arn/authorized   Bearer streamKey or admin token, body { authorized: true|false }
   r.put('/:arn/authorized', express.json({ limit: '4kb' }), async (req, res) => {
@@ -2598,7 +2618,7 @@ module.exports = (deps) => {
   // Returns the new stream key, so only its current holder or an operator.
   // publisherAuth also admits a participant JWT with role=publisher (a guest
   // co-host); that credential must not be able to take over the channel.
-  r.post('/:arn/keys/rotate', publisherAuth, express.json({ limit: '4kb' }), async (req, res) => {
+  r.post('/:arn/keys/rotate', keyRotateRateLimit, publisherAuth, express.json({ limit: '4kb' }), async (req, res) => {
     try {
       if (req.authMode !== 'streamKey' && req.authMode !== 'admin') {
         return res.status(403).json({ error: 'stream key or admin token required' });
@@ -2611,7 +2631,7 @@ module.exports = (deps) => {
 
   // Tap API (Phase F3) — fan-out producers to RTP / webhook-PCM / WHIP sinks.
   // POST /:arn/taps   Bearer streamKey or admin token, body { destination, kinds?, transcode? }
-  r.post('/:arn/taps', express.json({ limit: '8kb' }), async (req, res) => {
+  r.post('/:arn/taps', tapCreateRateLimit, express.json({ limit: '8kb' }), async (req, res) => {
     try {
       if (!tapManager) return res.status(503).json({ error: 'tap manager not available' });
       const arn = decodeURIComponent(req.params.arn);
@@ -2668,16 +2688,27 @@ module.exports = (deps) => {
 
   // Chat bans API (hub#799) — ban/unban users, list bans
   const { banUser, unbanUser, listBans } = require('./chatBans');
-  r.post('/:arn/chat/ban', publisherAuth, express.json({ limit: '4kb' }), banUser(deps));
-  r.delete('/:arn/chat/ban/:userId', publisherAuth, unbanUser(deps));
+  r.post('/:arn/chat/ban', chatBanRateLimit, publisherAuth, express.json({ limit: '4kb' }), banUser(deps));
+  r.delete('/:arn/chat/ban/:userId', chatBanRateLimit, publisherAuth, unbanUser(deps));
   r.get('/:arn/chat/bans', readAuth, listBans(deps));
+
+  // Chat slow mode. Setting it is room configuration (IVS UpdateRoom), a
+  // control-plane call: stream key or admin only, so the guest-publisher JWT
+  // that publisherAuth admits (and that may ban) cannot change it. Shares
+  // the chat.ban budget; reading it takes any credential, like the ban list.
+  const slowMode = require('./chatSlowMode');
+  r.put('/:arn/chat/slow-mode', chatBanRateLimit, publisherAuth, slowMode.channelOwnerOnly,
+    express.json({ limit: '1kb' }), slowMode.setSlowMode(deps));
+  r.delete('/:arn/chat/slow-mode', chatBanRateLimit, publisherAuth, slowMode.channelOwnerOnly,
+    slowMode.clearSlowMode(deps));
+  r.get('/:arn/chat/slow-mode', readAuth, slowMode.getSlowMode(deps));
 
   // IVS SendEvent parity (G6 — Wave 7 Stream 4.2).
   // Publishes a typed `chat:event` frame to all stage-WS subscribers for the
   // channel. Admin token or channel-scoped JWT required.
   // Unblocks 33 VNL callsites for moderation/lobby/promo events — see
   // .agent/WAVE-7-AUDIT-CONSUMER.md G6.
-  r.post('/:arn/chat/events', express.json({ limit: '4kb' }), postChatEvent(deps));
+  r.post('/:arn/chat/events', chatEventRateLimit, express.json({ limit: '4kb' }), postChatEvent(deps));
 
   // Producers list API (hub#1063) — enumerate active producers for multi-stream WHEP
   const producersModule = require('./producers');

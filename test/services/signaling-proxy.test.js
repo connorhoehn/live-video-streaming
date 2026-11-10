@@ -346,6 +346,58 @@ async function testGetMemberThrowsHandledAs500() {
   assert.ok(/cluster lookup blew up/.test(captured.body.toString()));
 }
 
+async function testHopIsSignedAndOwnerTrustsIt() {
+  const interPodHop = require('../../src/cluster/interPodHop');
+  const prevSecret = process.env.LVS_PICKOFF_SECRET;
+  process.env.LVS_PICKOFF_SECRET = 'signaling-proxy-test-secret';
+  let trust = null;
+  let seen = null;
+  const upstream = await startUpstream((req, res) => {
+    // The owner pod's view: Node's IncomingMessage carries method, url
+    // (path + query) and lower-case headers, which is what verify() reads.
+    trust = interPodHop.verify({ method: req.method, url: req.url, headers: req.headers });
+    seen = req.headers;
+    res.statusCode = 201;
+    res.end();
+  });
+  try {
+    const { res, captured } = makeRes();
+    await proxySignalingRequest(
+      makeReq({
+        method: 'POST',
+        originalUrl: '/api/channels/arn%3A1/whep?direct=0',
+        headers: {
+          'content-type': 'application/sdp',
+          'prefer-layer': 'low',
+          'if-none-match': '*',
+          traceparent: '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01',
+          // A client-supplied marker is never relayed as-is.
+          'x-sfu-hop-signature': 'v1;ts=0;node=evil;sig=00',
+        },
+        body: 'v=0\r\n',
+      }),
+      res,
+      {
+        coordination: { isConnected: () => true, getMember: async () => ({ host: upstream.host, port: upstream.port }) },
+        targetNodeId: 'sfu-owner',
+        path: '/api/channels/arn%3A1/whep',
+        senderNodeId: 'sfu-sender',
+      }
+    );
+    assert.equal(captured.statusCode, 201);
+    assert.equal(trust.verified, true, `owner must verify the hop, got ${trust.reason}`);
+    assert.equal(trust.proxied, true);
+    assert.equal(trust.sender, 'sfu-sender');
+    assert.equal(seen['prefer-layer'], 'low');
+    assert.equal(seen['if-none-match'], '*');
+    assert.equal(seen.traceparent, '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01');
+  } finally {
+    if (prevSecret === undefined) delete process.env.LVS_PICKOFF_SECRET;
+    else process.env.LVS_PICKOFF_SECRET = prevSecret;
+    await stopUpstream(upstream.server);
+  }
+}
+
 // ---------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------
@@ -363,6 +415,7 @@ async function testGetMemberThrowsHandledAs500() {
   await runTest('PATCH object body forwarded as JSON', testPostBodyForwardedAsJsonObject);
   await runTest('DELETE empty-object body not forwarded', testPostEmptyObjectBodyNotForwarded);
   await runTest('coordination.getMember throw → 500', testGetMemberThrowsHandledAs500);
+  await runTest('hop is signed so the owner trusts it; Prefer-Layer, If-None-Match, traceparent forwarded', testHopIsSignedAndOwnerTrustsIt);
 
   if (process.exitCode) {
     console.error('signaling-proxy.test.js — FAIL');

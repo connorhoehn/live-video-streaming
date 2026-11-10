@@ -22,6 +22,9 @@ const ADMIN = 'tap-destination-admin';
 process.env.ADMIN_TOKEN = ADMIN;
 delete process.env.OPS_TOKEN;
 delete process.env.LVS_WEBHOOK_ALLOWED_HOSTS;
+// This suite sends dozens of stream-key tap creates from one address, past
+// the tap.create rate limit (route-rate-limits.test.js covers the limit).
+process.env.RATE_LIMIT_PROFILE = 'internal-test';
 
 const apiRouter = require('../../../src/handlers/api/index');
 

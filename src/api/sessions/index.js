@@ -27,6 +27,7 @@ const { insecureDevMode } = require('../../config/insecureDev');
 const { sign: signParticipantToken } = require('../../auth/participantTokens');
 const { isServiceToken } = require('../../middleware/cognito-auth');
 const { validateWebhookTarget } = require('../../utils/webhookTarget');
+const { createRouteLimiter } = require('../../middleware/rateLimit');
 const log = require('../../log').child({ subsystem: 'api-sessions' });
 
 const crypto = require('crypto');
@@ -96,6 +97,14 @@ module.exports = (deps) => {
   // stream keys, so the gates must stay disjoint.
   const serviceAuth = requireServiceToken;
 
+  // Rate limit (session.lifecycle, src/middleware/rateLimitProfiles/
+  // profiles.js) mounted before the service gate so failed auth is charged
+  // to the client address. The service token itself is exempt, so this
+  // bounds callers without it. One budget shared by create, join and
+  // refresh-token; end is not limited (throttling teardown leaves sessions
+  // open).
+  const lifecycleRateLimit = createRouteLimiter(deps, 'session.lifecycle');
+
   // Per-route body parser — there is no app-level express.json() (a global
   // parser would defeat route-level {limit} caps elsewhere), so the four
   // lifecycle routes mount their own. 8kb covers the largest legit payload
@@ -108,7 +117,7 @@ module.exports = (deps) => {
   // Body: { name?, type? ('PRIVATE' default | 'STANDARD'), creatorId, metadata?, lobbyName?, findOrCreate?, expiresInSec? }
   // Returns: { sessionId, channelArn, createdAt, joinUrl, viewerUrl, hostToken,
   //            lobbyName?, sessionFound? }
-  router.post('/', serviceAuth, jsonBody, async (req, res) => {
+  router.post('/', lifecycleRateLimit, serviceAuth, jsonBody, async (req, res) => {
     try {
       const {
         name, type, creatorId, metadata,
@@ -296,7 +305,7 @@ module.exports = (deps) => {
   // ── POST /api/sessions/:id/join ────────────────────────────────────────────
   // Body: { userId, displayName, role? }
   // Returns: { token, websocketUrl, expiresAt, participantId, role, displayName }
-  router.post('/:id/join', serviceAuth, jsonBody, async (req, res) => {
+  router.post('/:id/join', lifecycleRateLimit, serviceAuth, jsonBody, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.id);
       const { userId, displayName, role } = req.body || {};
@@ -380,7 +389,7 @@ module.exports = (deps) => {
   // path. `role` is still accepted for compatibility — omitted or equal to
   // the stored role is fine; a different role is a 409, and anything other
   // than 'publisher'/'subscriber' is a 400.
-  router.post('/:id/refresh-token', serviceAuth, jsonBody, async (req, res) => {
+  router.post('/:id/refresh-token', lifecycleRateLimit, serviceAuth, jsonBody, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.id);
       const { participantId, role } = req.body || {};

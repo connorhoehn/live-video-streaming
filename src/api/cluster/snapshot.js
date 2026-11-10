@@ -13,7 +13,7 @@
 //     "duplicateClaimTotal": int,
 //     "lockHeldLocally": int,
 //     "integrationHealth": {
-//       "whipSuccessRate": number in [0,1],         // success_count / total
+//       "whipSuccessRate": number in [0,1],         // success / (success + server_error + rejected_capacity)
 //       "consumerWiringSkewMax": number in [0,1],   // max(1 - actual/expected)
 //       "fanoutSkewMax": number in [0,1],           // DEPRECATED JSON alias of consumerWiringSkewMax (Prometheus gauge alias removed Wave 7 Stream 2.3)
 //       "recordingFinalizeP95Sec": number,          // p95 from histogram buckets
@@ -133,26 +133,35 @@ async function _allMetricsAsJSON(appMetrics) {
 }
 
 /**
- * Compute success ratio of the WHIP histogram by reading its cumulative
- * `_count` labelled by outcome. Counts include every bucket boundary's
- * tally, so we filter on `metricName === histogram_name + '_count'` (this is
- * how prom-client renders a Histogram in JSON). When no requests have been
- * recorded yet, return 1.0 — "no traffic means no problem" matches the alert
- * rule semantics (rate(...) over 5m is undefined → does not fire).
+ * WHIP success ratio from the histogram's cumulative `_count` by outcome,
+ * with the same definition as the SfuWhipSuccessRateLow alert
+ * (k8s/base/prometheus-rules.yaml):
+ *
+ *   success / (success + server_error + rejected_capacity)
+ *
+ * observeWhip records one outcome per request: success, client_error,
+ * rejected_capacity, unavailable, redirected, proxied, server_error. Routing
+ * outcomes (proxied, redirected), client errors and transient `unavailable`
+ * are in neither term. prom-client renders a Histogram's count rows with
+ * `metricName === <name> + '_count'`. With no counted requests the ratio is
+ * 1.0 ("no traffic means no problem", as the alert does not fire).
  */
+const WHIP_FAILURE_OUTCOMES = new Set(['server_error', 'rejected_capacity']);
+
 function _computeWhipSuccessRate(allMetrics) {
   const hist = allMetrics.find((m) => m.name === 'sfu_whip_duration_seconds');
   if (!hist || !Array.isArray(hist.values)) return 1.0;
   let success = 0;
-  let total = 0;
+  let failed = 0;
   for (const v of hist.values) {
     if (!v.metricName) continue;
     if (!v.metricName.endsWith('_count')) continue;
     const labels = v.labels || {};
     const n = Number(v.value) || 0;
-    total += n;
     if (labels.outcome === 'success') success += n;
+    else if (WHIP_FAILURE_OUTCOMES.has(labels.outcome)) failed += n;
   }
+  const total = success + failed;
   if (total <= 0) return 1.0;
   return Math.max(0, Math.min(1, success / total));
 }

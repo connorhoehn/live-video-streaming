@@ -13,7 +13,7 @@ const {
 } = require('./chatLimits');
 const log = require('../log').child({ subsystem: 'chat-ws' });
 const { traceContextFromHeader } = require('../middleware/traceContext');
-const { incAuthQueryToken } = require('../observability/metrics');
+const { incAuthQueryToken, incChatLimitViolation } = require('../observability/metrics');
 const flags = require('../config/flags');
 
 const PATH_RE = /^\/api\/channels\/([^/]+)\/chat\/socket\/?$/;
@@ -223,6 +223,7 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50, limits }) {
       } catch (e) {
         if (e instanceof ChatLimitError) {
           connLog.debug({ action, violation: e.violation, errorCode: e.errorCode }, 'chat limit violation');
+          incChatLimitViolation(e.violation);
           return ws.send(JSON.stringify(errorFrame({
             requestId, errorCode: e.errorCode, errorMessage: e.message, retryAfterMs: e.retryAfterMs,
           })));

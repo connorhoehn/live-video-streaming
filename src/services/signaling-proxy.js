@@ -1,7 +1,18 @@
 const http = require('http');
 const log = require('../log').child({ subsystem: 'signaling-proxy' });
+const interPodHop = require('../cluster/interPodHop');
+const { forwardedRequestHeaders } = require('../utils/constants');
 
-function proxySignalingRequest(req, res, { coordination, targetNodeId, path }) {
+/**
+ * Relay a signaling request to the channel's owner pod. The hop is marked
+ * `X-Sfu-Proxied: 1` and signed (src/cluster/interPodHop.js) so the owner
+ * serves it instead of routing it again; without LVS_PICKOFF_SECRET the
+ * marker goes unsigned and the owner treats the request as a fresh one.
+ *
+ * @param {object} o
+ * @param {string} [o.senderNodeId]  this pod's node id (default NODE_ID)
+ */
+function proxySignalingRequest(req, res, { coordination, targetNodeId, path, senderNodeId = process.env.NODE_ID || '' }) {
   return new Promise(async (resolve, reject) => {
     try {
       if (!coordination || !coordination.isConnected()) {
@@ -20,10 +31,9 @@ function proxySignalingRequest(req, res, { coordination, targetNodeId, path }) {
       const qs = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?')) : '';
 
       const headers = {
-        'X-Sfu-Proxied': '1',
+        ...forwardedRequestHeaders(req),
+        ...interPodHop.signHeaders({ method: req.method, path: path + qs, proxied: true, senderNodeId }),
       };
-      if (req.headers['content-type']) headers['Content-Type'] = req.headers['content-type'];
-      if (req.headers['authorization']) headers['Authorization'] = req.headers['authorization'];
 
       log.info({ targetNodeId, host: node.host, port: node.port, path: path + qs }, 'proxying signaling request');
 

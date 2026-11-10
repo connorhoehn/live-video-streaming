@@ -296,6 +296,10 @@ async function testProxyHopVerbatim() {
       'content-type': 'application/sdp',
       'authorization': 'Bearer test-key',
       'idempotency-key': 'idem-1',
+      'if-none-match': '*',
+      'prefer-layer': 'spatial=0',
+      'traceparent': '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01',
+      'connection': 'keep-alive',
     },
     body: VALID_WHIP_OFFER,
     originalUrl: `/api/channels/${encodeURIComponent(arn)}/whip`,
@@ -314,6 +318,10 @@ async function testProxyHopVerbatim() {
   assert.strictEqual(got.headers['x-sfu-proxied'], '1', 'loop-protection header stamped');
   assert.strictEqual(got.headers['authorization'], 'Bearer test-key', 'authorization forwarded');
   assert.strictEqual(got.headers['idempotency-key'], 'idem-1', 'idempotency-key forwarded');
+  // Same allowlist as /api/proxy (constants.FORWARDED_REQUEST_HEADERS).
+  assert.strictEqual(got.headers['if-none-match'], '*', 'if-none-match forwarded');
+  assert.strictEqual(got.headers['prefer-layer'], 'spatial=0', 'prefer-layer forwarded');
+  assert.strictEqual(got.headers['traceparent'], '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01', 'traceparent forwarded');
   assert.ok(got.body.includes('v=0'), 'body forwarded');
 
   await upstream.close();

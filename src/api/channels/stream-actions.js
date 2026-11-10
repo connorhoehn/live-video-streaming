@@ -303,7 +303,9 @@ function stopStream(deps) {
       }
 
       // Evict participant from room (cascades DTLS + observer.close cleanup).
-      await roomManager.leaveRoom(participantId).catch(() => {});
+      // Name the room: participant ids are unique only within a channel, and
+      // RoomManager refuses to guess when the id is in two rooms.
+      await roomManager.leaveRoom(participantId, arn).catch(() => {});
     }
 
     // Release channel ownership so peers can re-claim on the next publish.

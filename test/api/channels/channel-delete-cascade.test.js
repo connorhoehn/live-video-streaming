@@ -8,7 +8,8 @@
  * the channel existed, and an arn of '..' passes the directory-name filter,
  * so an operator call could remove the recording root's parent. It also left
  * the channel's taps running, so their ffmpeg processes and plain transports
- * outlived the channel.
+ * outlived the channel. Its chat history, slow-mode setting and ban list
+ * stayed in Redis.
  *
  * Uses the real TransportManager over a fake mediasoup router.
  *
@@ -29,6 +30,8 @@ delete process.env.OPS_TOKEN;
 process.env.REAPER_TICK_INTERVAL_MS = '30000';
 
 const TransportManager = require('../../../src/managers/TransportManager');
+const ChatHub = require('../../../src/chat/ChatHub');
+const { slowModeKey } = require('../../../src/chat/chatLimits');
 const apiRouter = require('../../../src/handlers/api/index');
 
 const ARN = 'arn:aws:ivs:us-east-1:000000000000:channel/del-a';
@@ -83,6 +86,26 @@ const tapManager = {
   listTaps: (arn) => [...taps.values()].filter((t) => !arn || t.arn === arn),
   deleteTap: async (id) => taps.delete(id),
 };
+// Connected Redis mesh with the commands ChatHub uses here.
+const kv = new Map();
+const chatMesh = {
+  connected: true,
+  client: {
+    async get(k) { return kv.has(k) ? kv.get(k) : null; },
+    async set(k, v) { kv.set(k, String(v)); return 'OK'; },
+    async del(keys) {
+      let n = 0;
+      for (const k of [].concat(keys)) if (kv.delete(k)) n += 1;
+      return n;
+    },
+    async rPush(k, v) { const l = kv.get(k) || []; l.push(v); kv.set(k, l); return l.length; },
+    async lTrim() { return 'OK'; },
+    async sAdd(k, v) { const st = kv.get(k) || new Set(); st.add(v); kv.set(k, st); return 1; },
+    async sMembers(k) { return [...(kv.get(k) || [])]; },
+  },
+};
+const chatHub = new ChatHub({ redisMesh: chatMesh });
+
 let tm;
 let server;
 
@@ -99,6 +122,7 @@ before(async () => {
     roomManager: { getRoom: () => null },
     transportManager: tm,
     tapManager,
+    chatHub,
     recordingManager: { outputDir: recRoot, stopRecording: async () => {}, listRecordings: async () => [] },
     metricsManager: {},
   }));
@@ -124,6 +148,19 @@ function del(rawPath) {
 }
 
 describe('DELETE /api/channels/:arn', () => {
+  it('setup: both channels have chat history, slow mode and bans', async () => {
+    // Runs first: the next test deletes ARN.
+    for (const arn of [ARN, OTHER]) {
+      await chatHub.setSlowMode(arn, 30);
+      await chatHub._persist(arn, { Type: 'MESSAGE', Id: `m-${arn}` });
+      await chatMesh.client.sAdd(`chatbans:${arn}`, 'troll');
+      await chatMesh.client.set(`chatban:${arn}:troll`, 'meta');
+    }
+    const keysFor = (arn) => [slowModeKey(arn), chatHub._arnKey(arn), `chatbans:${arn}`, `chatban:${arn}:troll`];
+    assert.ok(keysFor(ARN).every((k) => kv.has(k)), 'fixture seeded');
+    assert.equal(await chatHub.getSlowMode(ARN), 30);
+  });
+
   it("closes the channel's publisher and viewer transports, and only those", async () => {
     const pub = await tm.createProducerTransport({ roomId: ARN, participantId: 'p' });
     const sub = await tm.createConsumerTransport({ roomId: ARN, participantId: 'v' });
@@ -138,6 +175,16 @@ describe('DELETE /api/channels/:arn', () => {
     assert.equal(tm.hasTransportForArn(OTHER), true);
     assert.equal(fs.existsSync(path.join(recRoot, safe(ARN))), false, 'recording dir removed');
     assert.equal(fs.existsSync(path.join(recRoot, safe(OTHER))), true, "other channel's recordings kept");
+  });
+
+  it("deletes the channel's chat history, slow mode and bans, and only those", async () => {
+    for (const k of [slowModeKey(ARN), chatHub._arnKey(ARN), `chatbans:${ARN}`, `chatban:${ARN}:troll`]) {
+      assert.equal(kv.has(k), false, `${k} deleted`);
+    }
+    assert.equal(await chatHub.getSlowMode(ARN), 0, "this pod's slow-mode copy cleared too");
+    for (const k of [slowModeKey(OTHER), chatHub._arnKey(OTHER), `chatbans:${OTHER}`, `chatban:${OTHER}:troll`]) {
+      assert.equal(kv.has(k), true, `${k} kept`);
+    }
   });
 
   it("deletes the channel's taps, and only those", async () => {

@@ -14,6 +14,8 @@ const {
   validateSendInput,
 } = require('./chatLimits');
 
+const { incChatLimitViolation } = require('../observability/metrics');
+
 const HISTORY_CAP = 100;
 const BUS_NAMESPACE = 'chat-bus:'; // bus channel = `chat-bus:<arn>`
 const BUS_DEDUP_TTL_MS = 60_000;
@@ -172,6 +174,7 @@ class ChatHub {
       s.delete(entry);
     }
     log.debug({ arn, userId, closed: excess, violation: 'connections' }, 'chat connection cap: closed oldest sockets');
+    incChatLimitViolation('connections', excess);
     return excess;
   }
 
@@ -411,6 +414,28 @@ class ChatHub {
     this._closeUserSockets(arn, userId, CLOSE_DISCONNECTED_BY_ADMIN, 'disconnected by admin');
     this._publishCluster(arn, payload).catch(() => {});
     return sent;
+  }
+
+  /**
+   * Delete everything chat stores for a deleted channel: the message
+   * history, the slow-mode setting (Redis and this pod's copy) and the ban
+   * list. Per-user send-rate state expires on its own. Local sockets are
+   * left to the channel teardown. Throws when the chat store is configured
+   * but unreachable, so the caller can log that the keys were left behind.
+   */
+  async purgeChannel(arn) {
+    if (!arn || typeof arn !== 'string') throw new Error('arn required');
+    const mesh = this.redisMesh;
+    if (mesh && mesh.connected && mesh.client) {
+      const client = mesh.client;
+      const keys = [this._arnKey(arn), `chatbans:${arn}`, `chatbans:${arn}:timed`];
+      const banned = await client.sMembers(`chatbans:${arn}`);
+      for (const userId of banned || []) keys.push(`chatban:${arn}:${userId}`);
+      await client.del(keys);
+    }
+    // Clears the slow-mode key in Redis and this pod's in-memory copy; throws
+    // (503) when a mesh exists but is disconnected.
+    await this.sendLimiter.setSlowMode(arn, 0);
   }
 
   closeAll() {
