@@ -26,6 +26,8 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | SEC-13 | 91926cc | Tap destinations are checked against internal addresses. Follow-up in progress: admin-token callers are exempt so platform-api's captions tap to `localhost:3915` keeps working. |
 | REC-3 | 91926cc | `PUT recording-config` merges onto the stored config; destinations other than `local`/`s3` return 400. |
 | (follow-up) | 91926cc | DVR routes refuse ARNs resolving outside the recording root; channel DELETE now deletes the channel's taps (local pod only). |
+| CI-3 | 3271922 | The runner discovers `*.test.js` under `test/` and `scripts/` and detects `node:test` files from their source. 45 files that were never run now run; six of them were stale and were updated. Full run at that point: 281 passed, 3 known-failing, 0 unexpected, of 284 files. |
+| CI-2 | 3271922 | `KNOWN_FAILING` (runs, reported, does not fail the run) and `FLAKY` (one retry) lists with reasons. The six failures named in the backlog all pass now. Known-failing today are three stale tests: `api-cluster-singletons`, `cluster/RoomMembership-sweep`, `services/redis-mesh-state-indexes`. |
 
 ## Skipped
 
