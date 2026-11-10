@@ -33,6 +33,10 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | OPS-8 | 63bcc05 | SFU PodDisruptionBudget (`maxUnavailable: 1`) and soft zone/host spread. No PDBs on the single-replica services, where one would block node drains. |
 | OPS-11 | 63bcc05 | `SingletonLeaderMissing` now fires when no pod leads; Alertmanager added with a receiver that sends nothing (configure a real one); QoE and routing dashboards ship from base. The WHIP success alert is only exact once the metric stops folding routing outcomes into `fail` (follow-up in `src/`). Redis/coturn/node exporters not added. |
 | HYG-7 (k8s) | 63bcc05 | Deleted five unreferenced duplicate manifests, the coordinator scrape target, and `COORDINATOR_URL`, `MESH_HOST`, `MEDIASOUP_DTLS_*`. `k8s/sfu-rtmp.yaml` left in place pending the RTMP decision. |
+| REC-6 | c776d43 | GC deletes a recording's legs, composed output, thumbnail and transcript by prefix (guarded so the prefix must end at the recording id). Assumes the transcription worker's `S3_PREFIX` matches the channel's `s3.prefix`. |
+| REC-11 | c776d43 | Short-term fix only: GC removes each expired index entry with `LREM`, so recordings persisted mid-sweep survive. The capped Redis list is unchanged. |
+| REC-10 | c776d43 | Repair queue is per node (`recording-repair:<nodeId>`); a file missing on this pod drops the entry without marking the recording truncated. Per-peer legs are still never probed (needs `src/app.js` repair-function changes). |
+| REC-7 | c776d43 | Local files can be released once storage verifiably holds them, plus a per-pod janitor. **Both are off by default** (`RECORDING_DELETE_LOCAL_AFTER_UPLOAD=true`, `RECORDING_LOCAL_JANITOR_ENABLED=true` to enable) because the media routes still serve from pod disk; enable after REC-8. GC now honours `RECORDING_DIR`. No mid-recording disk watchdog. |
 
 ## Skipped
 
