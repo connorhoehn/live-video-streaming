@@ -1,0 +1,91 @@
+version: 2
+
+# The root package-lock.json pins private repos as git+ssh github: URLs.
+# Dependabot needs a token to clone them while it re-resolves the lockfile:
+# add a Dependabot secret (Settings > Secrets and variables > Dependabot)
+# named GH_PACKAGES_TOKEN with read access to those repos.
+registries:
+  github-private:
+    type: git
+    url: https://github.com
+    username: x-access-token
+    password: ${{ secrets.GH_PACKAGES_TOKEN }}
+
+updates:
+  - package-ecosystem: npm
+    directory: /
+    registries:
+      - github-private
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    # Pinned to GitHub commit SHAs (or pulled in by those pins) and bumped by hand.
+    ignore:
+      - dependency-name: distributed-core
+      - dependency-name: "@connorhoehn/event-catalog"
+      - dependency-name: "@connorhoehn/message-queue"
+      - dependency-name: "@connorhoehn/service-runtime"
+    groups:
+      npm-minor-patch:
+        update-types: [minor, patch]
+
+  # ui/ links realtime-modules and ui-components with file:../../ paths to
+  # sibling checkouts; those are bumped by hand. Updates for ui/ will fail to
+  # resolve until those links are pinned to GitHub SHAs.
+  - package-ecosystem: npm
+    directory: /ui
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    ignore:
+      - dependency-name: "@connorhoehn/realtime-modules"
+      - dependency-name: "@connorhoehn/ui-components"
+    groups:
+      ui-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directories:
+      - /packages/*
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    ignore:
+      # lvs-react's devDependency is the sibling package (file:../lvs-client).
+      - dependency-name: "@connorhoehn/lvs-client"
+    groups:
+      sdk-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: pip
+    directories:
+      - /services/transcription-worker
+      - /services/live-captions
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      pip-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: gomod
+    directory: /wcli
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    ignore:
+      # wcli/go.mod replaces pion/dtls/v3 with v3.0.11 on purpose (Go 1.22
+      # compatibility and a DTLS ClientHello race); see the comment there.
+      - dependency-name: github.com/pion/dtls/v3
+    groups:
+      go-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    groups:
+      actions-minor-patch:
+        update-types: [minor, patch]

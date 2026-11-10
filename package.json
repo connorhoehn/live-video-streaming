@@ -14,7 +14,6 @@
     "sfu3": "NODE_ID=sfu3 PORT=3012 SEED_NODES=localhost:4110 ADMIN_TOKEN=${ADMIN_TOKEN:?export ADMIN_TOKEN first} node src/server.js",
     "lint": "node scripts/lint.js",
     "test": "npm run lint && node test/run-unit-tests.js",
-    "test:integration": "node test/cluster-test.js",
     "test:e2e": "playwright test",
     "smoke:browser": "playwright test --config test/browser/playwright.config.js",
     "stop": "pkill -f 'node.*server\\.js'"

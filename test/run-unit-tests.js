@@ -20,8 +20,7 @@
  *
  * UNIT_TEST_TIMEOUT_MS overrides the per-file timeout (default 5 minutes).
  *
- * Integration tests that need a live cluster are run separately:
- *   npm run test:integration   (test/cluster-test.js)
+ * Suites that need a live cluster or a browser are run separately:
  *   npm run test:e2e           (Playwright, test/e2e/*.spec.js)
  *   npm run smoke:browser      (Playwright, test/browser/)
  */
@@ -47,7 +46,6 @@ const SKIP_DIR_NAMES = new Set(['node_modules', '.git', 'fixtures']);
 // entry must match at least one file or directory on disk, or the run fails.
 //
 // Files the `*.test.js` pattern never matches need no entry:
-// test/cluster-test.js (live-cluster integration, `npm run test:integration`),
 // test/e2e/*.spec.js (Playwright, `npm run test:e2e`) and test/helpers/*.js.
 const EXCLUDE = {
   'test/browser/':
@@ -279,8 +277,7 @@ async function main(argv) {
   }
 
   console.log('\n✅ All unit tests passed (known failures excepted).');
-  console.log('\nTo run integration tests (requires live cluster):');
-  console.log('  npm run test:integration');
+  console.log('\nBrowser suites (need a running SFU): npm run test:e2e, npm run smoke:browser');
   return 0;
 }
 

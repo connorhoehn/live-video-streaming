@@ -23,11 +23,12 @@ services:
       REDIS_URL: redis://redis:6379
       MEDIASOUP_ANNOUNCED_IP: sfu1
       NODE_ENV: test
-
-      CLUSTER_SEEDS: sfu1:4000,sfu2:4000,sfu3:4000
+      # The server reads SEED_NODES (src/app.js loadConfig). Its gossip port is
+      # baseClusterPort (config.json, 4100) + PORT - 3000 = 4101 for PORT=3001.
+      SEED_NODES: sfu1:4101,sfu2:4101,sfu3:4101
     ports:
       - "3001:3001"
-      - "4001:4000"
+      - "4001:4101"
     depends_on:
       redis:
         condition: service_healthy
@@ -50,11 +51,12 @@ services:
       REDIS_URL: redis://redis:6379
       MEDIASOUP_ANNOUNCED_IP: sfu2
       NODE_ENV: test
-
-      CLUSTER_SEEDS: sfu1:4000,sfu2:4000,sfu3:4000
+      # The server reads SEED_NODES (src/app.js loadConfig). Its gossip port is
+      # baseClusterPort (config.json, 4100) + PORT - 3000 = 4101 for PORT=3001.
+      SEED_NODES: sfu1:4101,sfu2:4101,sfu3:4101
     ports:
       - "3002:3001"
-      - "4002:4000"
+      - "4002:4101"
     depends_on:
       redis:
         condition: service_healthy
@@ -77,11 +79,12 @@ services:
       REDIS_URL: redis://redis:6379
       MEDIASOUP_ANNOUNCED_IP: sfu3
       NODE_ENV: test
-
-      CLUSTER_SEEDS: sfu1:4000,sfu2:4000,sfu3:4000
+      # The server reads SEED_NODES (src/app.js loadConfig). Its gossip port is
+      # baseClusterPort (config.json, 4100) + PORT - 3000 = 4101 for PORT=3001.
+      SEED_NODES: sfu1:4101,sfu2:4101,sfu3:4101
     ports:
       - "3003:3001"
-      - "4003:4000"
+      - "4003:4101"
     depends_on:
       redis:
         condition: service_healthy

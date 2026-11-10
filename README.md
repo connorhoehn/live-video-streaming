@@ -48,7 +48,6 @@ npm run stop           # kill any local `node ... server.js` process
 ```bash
 npm run lint
 npm test                 # lint plus the unit tests (no Redis or cluster needed)
-npm run test:integration # needs a running cluster
 npm run test:e2e         # Playwright
 npm run smoke:browser    # browser publish smoke test
 ```

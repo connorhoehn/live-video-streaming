@@ -1,7 +1,18 @@
 name: CI
-# Lint and the node unit suite (`npm test`) on push and PRs. The dashboard UI
-# vitest suite (ui/) is not part of `npm test` and has 44 known failures, so
-# CI does not run it. The docker-compose cluster tests are manual-only.
+# Independent jobs on push and PRs:
+#   test             lint + the node unit suite (test/run-unit-tests.js)
+#   k8s-render       kubectl kustomize for k8s/base and every overlay
+#   python-services  pytest for services/transcription-worker and services/live-captions
+#   sdk-tests        node --test for packages/lvs-client and packages/lvs-react
+#
+# Not here yet (each would be red on day one; see docs/BACKLOG.md HYG-3):
+#   wcli go build    wcli/go.sum is not committed, so `go build` needs network
+#                    module resolution (`go mod tidy`). Commit go.sum first.
+#   ui typecheck     ui/package.json links realtime-modules and ui-components
+#                    with file:../../ paths to sibling checkouts that do not
+#                    exist on a runner. Pin them to GitHub SHAs first.
+# The ui/ vitest suite has known failures and is not run. The docker-compose
+# cluster stack is not run in CI.
 on:
   push:
     branches: [main]
@@ -15,6 +26,12 @@ permissions:
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  # The single place to change the CI Node version. Keep it equal to the
+  # node:<major> base images in Dockerfile and Dockerfile.tester (20 is past
+  # end of life; move all three together, docs/BACKLOG.md HYG-6).
+  NODE_VERSION: '20'
 
 jobs:
   test:
@@ -34,55 +51,117 @@ jobs:
             echo "::error::GH_PACKAGES_TOKEN secret is not set. npm ci cannot fetch the private github: dependencies without it."
             exit 1
           fi
-          echo "token account: $(curl -s -H "Authorization: token $GH_PACKAGES_TOKEN" https://api.github.com/user | sed -n 's/.*"login": *"\([^"]*\)".*/\1/p')"
-          echo "token scopes: $(curl -s -I -H "Authorization: token $GH_PACKAGES_TOKEN" https://api.github.com/user | grep -i '^x-oauth-scopes' | tr -d '\r')"
-      - name: "Let npm fetch github: dependencies"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+      # package-lock.json resolves the private pins (distributed-core,
+      # event-catalog, and their message-queue / service-runtime deps) to
+      # git+ssh://git@github.com/... URLs, and npm clones them with git. The
+      # GIT_CONFIG_* variables add url.<https+token>.insteadOf rewrites to git's
+      # config for this step's processes only: nothing is written to
+      # ~/.gitconfig, and later steps (lint, tests) never see the token.
+      - name: npm ci
         env:
           GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
         run: |
-          git config --global url."https://x-access-token:${GH_PACKAGES_TOKEN}@github.com/".insteadOf "ssh://git@github.com/"
-          git config --global --add url."https://x-access-token:${GH_PACKAGES_TOKEN}@github.com/".insteadOf "git@github.com:"
-          git config --global --add url."https://x-access-token:${GH_PACKAGES_TOKEN}@github.com/".insteadOf "https://github.com/"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: '20'
-          cache: 'npm'
-      - run: npm ci
-      # npm test = lint + node test/run-unit-tests.js
-      - name: Lint and unit tests
-        run: npm test
+          base="url.https://x-access-token:${GH_PACKAGES_TOKEN}@github.com/.insteadOf"
+          export GIT_CONFIG_COUNT=3
+          export GIT_CONFIG_KEY_0="$base" GIT_CONFIG_VALUE_0="ssh://git@github.com/"
+          export GIT_CONFIG_KEY_1="$base" GIT_CONFIG_VALUE_1="git@github.com:"
+          export GIT_CONFIG_KEY_2="$base" GIT_CONFIG_VALUE_2="https://github.com/"
+          npm ci --no-audit --no-fund
+      - name: Lint
+        run: npm run lint
+      # The runner's exit code is the result: non-zero only for an unexpected
+      # failure or a stale KNOWN_FAILING/FLAKY entry. KNOWN_FAILING files still
+      # run and are listed in their own section of the summary.
+      - name: Unit tests
+        run: node test/run-unit-tests.js
         env:
           NODE_ENV: test
 
-  integration-tests:
-    if: github.event_name == 'workflow_dispatch'
+  k8s-render:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-
-      - name: Clone distributed-core dependency
+      # kubectl (with built-in kustomize) is preinstalled on ubuntu-latest.
+      # Renders every directory under k8s/ that has a kustomization, so a new
+      # overlay is covered without editing this file.
+      - name: Render every kustomization
         run: |
-          git clone --depth 1 https://github.com/connorhoehn/distributed-core.git ../distributed-core || echo "distributed-core clone failed, assuming private or unavailable"
+          set -euo pipefail
+          kubectl version --client
+          dirs=$(find k8s -name 'kustomization.yaml' -o -name 'kustomization.yml' -o -name 'Kustomization' | xargs -n1 dirname | sort -u)
+          [ -n "$dirs" ] || { echo "::error::no kustomization found under k8s/"; exit 1; }
+          for d in $dirs; do
+            echo "::group::kubectl kustomize $d"
+            kubectl kustomize "$d" > /dev/null
+            echo "ok: $d"
+            echo "::endgroup::"
+          done
 
-      - name: Build and run test cluster
-        run: docker compose -f docker-compose.test.yml up --build --abort-on-container-exit --exit-code-from test-runner
-
-      - name: Upload test logs on failure
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+  python-services:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [transcription-worker, live-captions]
+    defaults:
+      run:
+        working-directory: services/${{ matrix.service }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          name: test-logs
-          path: |
-            test-output/
-            *.log
-          retention-days: 7
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          # Matches the python:3.11-slim base of the service images.
+          python-version: '3.11'
+      # The unit suites stub the Whisper model, so faster-whisper (ctranslate2,
+      # onnxruntime, av, tokenizers, huggingface_hub) is never imported and is
+      # left out. transcription-worker: requirements.txt + requirements-dev.txt
+      # minus faster-whisper and the `-r` include. live-captions:
+      # requirements-dev.txt is already the test-only set (pytest + numpy).
+      - name: Install test dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          if [ "${{ matrix.service }}" = "transcription-worker" ]; then
+            grep -hvE '^[[:space:]]*(-r|faster-whisper)' requirements.txt requirements-dev.txt > "$RUNNER_TEMP/requirements-test.txt"
+            python -m pip install -r "$RUNNER_TEMP/requirements-test.txt"
+          else
+            python -m pip install -r requirements-dev.txt
+          fi
+      - name: pytest
+        run: python -m pytest -q
 
-      - name: Cleanup
-        if: always()
-        run: docker compose -f docker-compose.test.yml down -v
+  sdk-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      # lvs-client has no dependencies.
+      - name: lvs-client
+        working-directory: packages/lvs-client
+        run: npm test
+      # lvs-react has no lockfile: it needs its file:../lvs-client devDependency
+      # and its react peer. react is pinned to the 18.x line the suite was
+      # verified against. compat.test.js compares exports with a sibling
+      # realtime-modules checkout and logs "SKIP: realtime-modules not at ..."
+      # when that checkout is absent, which it always is here; its other test
+      # (the 3-consumer export surface) still runs.
+      - name: lvs-react
+        working-directory: packages/lvs-react
+        run: |
+          npm install --no-save --no-package-lock --no-audit --no-fund react@18.3.1
+          npm test
