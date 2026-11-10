@@ -37,6 +37,10 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | REC-11 | c776d43 | Short-term fix only: GC removes each expired index entry with `LREM`, so recordings persisted mid-sweep survive. The capped Redis list is unchanged. |
 | REC-10 | c776d43 | Repair queue is per node (`recording-repair:<nodeId>`); a file missing on this pod drops the entry without marking the recording truncated. Per-peer legs are still never probed (needs `src/app.js` repair-function changes). |
 | REC-7 | c776d43 | Local files can be released once storage verifiably holds them, plus a per-pod janitor. **Both are off by default** (`RECORDING_DELETE_LOCAL_AFTER_UPLOAD=true`, `RECORDING_LOCAL_JANITOR_ENABLED=true` to enable) because the media routes still serve from pod disk; enable after REC-8. GC now honours `RECORDING_DIR`. No mid-recording disk watchdog. |
+| SEC-6 | 5d050af | A participant token can only publish under its own identity (403 otherwise), and the denylist is checked against every identity the token carries on WHIP and WHEP. A kick closes that person's transports in that channel only, viewers and screen share included. Still open: tokens have no `jti`, so a kicked user's token still works on other routes until it expires, and a kicked viewer can watch a public channel anonymously. |
+| SEC-13 (follow-up) | 5d050af | Admin-token tap creation may target internal addresses again, so platform-api's captions tap to `localhost:3915` works. |
+| SEC-12 (follow-up) | 5d050af | LVS sends `X-Live-Captions-Secret` on PCM taps when `LIVE_CAPTIONS_SHARED_SECRET` and `LIVE_CAPTIONS_ORIGIN` are set and the tap's origin matches. |
+| (found tonight) | 5d050af | WHIP stream quota was decremented twice and against the wrong account; it is now released once against the account charged. |
 
 ## Skipped
 
