@@ -4,9 +4,9 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 
 ## Summary (2026-11-10, loop ended)
 
-**Where it stands.** 71 local commits on top of `668d95d`, nothing pushed. Every P0 item is done except the two that need you (CI-1, REC-2). Every P1 item is done except the ones that need a cluster or a decision. From P3 and P4, the small and medium items are done; the large ones are listed below.
+**Where it stands.** 73 local commits on top of `668d95d`, nothing pushed. Every P0 item is done except the two that need you (CI-1, REC-2). Every P1 item is done except the ones that need a cluster or a decision. From P3 and P4, the small and medium items are done; the large ones are listed below.
 
-**Tests.** The last full unit run was 340 files passed, 3 known-failing (stale tests listed in `test/run-unit-tests.js`), and 1 failure — an older bans test whose Redis mock lacked `MULTI`; fixed and re-run green on its own, so the suite should exit 0. `npm run lint` (now ESLint): 0 errors, about 277 warnings. Both Python suites pass (194 and 71). All three kustomize overlays render.
+**Tests.** The final full unit run exits 0: 341 files passed, 3 known-failing (stale tests listed in `test/run-unit-tests.js`). One run before it failed on `test/hls/timed-metadata-playlist.test.js`, which waits a fixed 300 ms for a stand-in ffmpeg and missed under full-suite load; it passes alone and is now on the runner's one-retry flaky list. `npm run lint` (now ESLint): 0 errors, about 277 warnings. Both Python suites pass (194 and 71). All three kustomize overlays render.
 
 **What was never run.**
 - Playwright (`npm run test:e2e`, `npm run smoke:browser`): they need a running SFU stack, and one spec targets pages that no longer exist. Not run at all tonight.

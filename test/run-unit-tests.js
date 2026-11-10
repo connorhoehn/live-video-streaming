@@ -76,6 +76,8 @@ const FLAKY = {
     'Retry/backoff assertions measure wall-clock delays and miss under CPU load.',
   'test/singletons.test.js':
     'The deposed-leader handler test waits on short lease TTL/heartbeat timers and can lose the race under load.',
+  'test/hls/timed-metadata-playlist.test.js':
+    'Two cases wait a fixed ~300 ms for a stand-in ffmpeg to be spawned and can miss it under full-suite CPU load.',
 };
 
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
