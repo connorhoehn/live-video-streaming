@@ -14,7 +14,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 
-import { makeLazyRefreshGetAuthToken, REFRESH_THRESHOLD_SECONDS } from '../src/tokenRefresh.js';
+import {
+  makeLazyRefreshGetAuthToken,
+  REFRESH_THRESHOLD_SECONDS,
+  REFRESH_RETRY_BASE_MS,
+  refreshErrorStatus,
+} from '../src/tokenRefresh.js';
 
 // Build a fake JWT whose `exp` claim is `now + secsAhead`. Body-only — we
 // don't sign because jwtSecondsRemaining only decodes the payload.
@@ -186,4 +191,94 @@ test('caller-supplied threshold overrides default', async () => {
   const out = await get();
   assert.equal(out, next);
   assert.equal(calls, 1);
+});
+
+// LVS refresh-token answers 409 when the role differs from the joined one
+// (and 404/410 for an unknown participant / ended session). Retrying those
+// on every SDK request — the stage socket reconnects every second during an
+// outage — hammers platform-api with calls that cannot succeed.
+for (const status of [409, 404, 410]) {
+  test(`a ${status} from the refresh hook stops refreshing for that token (no retry loop)`, async () => {
+    const initial = jwtWithExp(30);
+    const store = makeStorage(initial);
+    const logs = [];
+    let calls = 0;
+    const get = makeLazyRefreshGetAuthToken({
+      ...store,
+      refreshStageToken: async () => {
+        calls += 1;
+        const err = new Error(`refresh-token ${status}`);
+        err.status = status;
+        throw err;
+      },
+      log: (msg, level) => logs.push({ msg, level }),
+    });
+    for (let i = 0; i < 10; i += 1) assert.equal(await get(), initial, 'stale token still served');
+    assert.equal(calls, 1, 'refused once, never retried');
+    assert.match(logs[0].msg, /not retrying/);
+  });
+}
+
+test('the status is read from statusCode and response.status too', async () => {
+  for (const shape of [{ statusCode: 409 }, { response: { status: 409 } }]) {
+    const store = makeStorage(jwtWithExp(30));
+    let calls = 0;
+    const get = makeLazyRefreshGetAuthToken({
+      ...store,
+      refreshStageToken: async () => { calls += 1; throw Object.assign(new Error('no'), shape); },
+    });
+    await get(); await get(); await get();
+    assert.equal(calls, 1, JSON.stringify(shape));
+  }
+});
+
+test('a permanent refusal is forgotten when a new token arrives', async () => {
+  const store = makeStorage(jwtWithExp(30));
+  let calls = 0;
+  const get = makeLazyRefreshGetAuthToken({
+    ...store,
+    refreshStageToken: async () => { calls += 1; throw Object.assign(new Error('role'), { status: 409 }); },
+  });
+  await get(); await get();
+  assert.equal(calls, 1);
+  store.setCurrent(jwtWithExp(45)); // the app re-joined and passed a fresh stageToken
+  await get();
+  assert.equal(calls, 2, 'the new token gets its own refresh attempt');
+});
+
+test('a transient failure backs off instead of retrying on every request', async () => {
+  const store = makeStorage(jwtWithExp(30));
+  let t = 1_000_000;
+  let calls = 0;
+  let fail = true;
+  const fresh = jwtWithExp(3600);
+  const get = makeLazyRefreshGetAuthToken({
+    ...store,
+    now: () => t,
+    refreshStageToken: async () => {
+      calls += 1;
+      if (fail) throw Object.assign(new Error('platform-api down'), { status: 503 });
+      return fresh;
+    },
+  });
+  await get(); await get(); await get();
+  assert.equal(calls, 1, 'no retry inside the backoff window');
+  t += REFRESH_RETRY_BASE_MS;
+  await get();
+  assert.equal(calls, 2, 'retried once the window passed');
+  t += REFRESH_RETRY_BASE_MS; // second window is 2x — not yet
+  await get();
+  assert.equal(calls, 2);
+  t += REFRESH_RETRY_BASE_MS;
+  fail = false;
+  assert.equal(await get(), fresh);
+  assert.equal(calls, 3);
+});
+
+test('refreshErrorStatus reads the common error shapes', () => {
+  assert.equal(refreshErrorStatus({ status: 409 }), 409);
+  assert.equal(refreshErrorStatus({ statusCode: 410 }), 410);
+  assert.equal(refreshErrorStatus({ response: { status: 404 } }), 404);
+  assert.equal(refreshErrorStatus(new Error('x')), null);
+  assert.equal(refreshErrorStatus(null), null);
 });

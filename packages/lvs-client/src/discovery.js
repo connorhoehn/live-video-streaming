@@ -21,7 +21,43 @@ import { TypedEmitter } from './emitter.js';
  * refresh that fails because platform-api is down with it) do not emit
  * `error` — the client folds the outage into its connection state instead
  * of apps reading a dropped socket as a fatal session error.
+ *
+ * A draining pod sends `server.going-away` (`{ reason, reconnect: true,
+ * retryAfterMs }`) before it closes its sockets. That is a planned move,
+ * not an outage: discovery emits `going-away` with the delay it chose,
+ * waits `retryAfterMs` plus jitter (so every socket on the pod does not
+ * land on the next one in the same instant), closes the old socket itself
+ * and re-subscribes at once — the load balancer has already taken the
+ * draining pod out of rotation, so the new socket lands elsewhere. Neither
+ * `transport: 'down'` nor `error` fires for the move; if the replacement
+ * socket then fails, that IS an outage and is reported as one.
  */
+
+/** Upper bound on a server-suggested going-away delay. */
+const GOING_AWAY_MAX_DELAY_MS = 30000;
+/** Delay used when the frame carries no usable `retryAfterMs`. */
+const GOING_AWAY_DEFAULT_DELAY_MS = 1000;
+/** Smallest jitter window, so a `retryAfterMs: 0` still spreads the herd. */
+const GOING_AWAY_MIN_JITTER_MS = 250;
+
+/**
+ * How long to wait before moving off a draining pod: the server's
+ * `retryAfterMs` (sanitized, capped) plus up to half of it again — at
+ * least GOING_AWAY_MIN_JITTER_MS — of random jitter.
+ *
+ * @param {unknown} retryAfterMs
+ * @param {() => number} [random=Math.random]
+ * @returns {number}
+ */
+export function goingAwayDelayMs(retryAfterMs, random = Math.random) {
+  const n = Number(retryAfterMs);
+  const base = Number.isFinite(n) && n >= 0
+    ? Math.min(n, GOING_AWAY_MAX_DELAY_MS)
+    : GOING_AWAY_DEFAULT_DELAY_MS;
+  const span = Math.max(GOING_AWAY_MIN_JITTER_MS, base / 2);
+  const r = Math.min(Math.max(Number(random()) || 0, 0), 1);
+  return Math.round(base + r * span);
+}
 export class StageDiscovery extends TypedEmitter {
   /**
    * @param {object} opts
@@ -35,6 +71,8 @@ export class StageDiscovery extends TypedEmitter {
    *        When absent, the static `opts.token` is used (back-compat).
    * @param {typeof WebSocket} [opts.WebSocketImpl]
    * @param {number} [opts.reconnectMs]
+   * @param {() => number} [opts.random]  Jitter source for the going-away
+   *        move (default Math.random); injectable for tests.
    */
   constructor(opts) {
     super();
@@ -61,6 +99,11 @@ export class StageDiscovery extends TypedEmitter {
     // back in subscribe-channel on reconnect so the server can replay any
     // frames we missed during the gap (hub#1245).
     this._lastEventId = null;
+    this._random = typeof opts.random === 'function' ? opts.random : Math.random;
+    // Planned move off a draining pod (`server.going-away`): while set, a
+    // socket close is part of the move, not an outage.
+    this._moving = false;
+    this._moveTimer = null;
   }
 
   async start() {
@@ -139,6 +182,7 @@ export class StageDiscovery extends TypedEmitter {
         if (msg && msg.type === 'subscribed' && !settled) {
           settled = true;
           this._subscribedOnce = true;
+          this._moving = false;
           if (this._transportDown) {
             this._transportDown = false;
             this.emit('transport', 'up');
@@ -159,6 +203,13 @@ export class StageDiscovery extends TypedEmitter {
         if (!settled) { settled = true; reject(new Error('stage socket closed before subscribed')); }
         if (this._ws === ws) this._ws = null;
         if (this._stopped) return;
+        if (this._moving) {
+          // Part of a going-away move: either we closed it (the move timer
+          // fired) or the draining pod closed it first (1001). No outage;
+          // reconnect now, or when the pending move timer fires.
+          if (!this._moveTimer) this._scheduleReconnect(0);
+          return;
+        }
         if (this._subscribedOnce && !this._transportDown) {
           this._transportDown = true;
           this.emit('transport', 'down');
@@ -168,21 +219,67 @@ export class StageDiscovery extends TypedEmitter {
     });
   }
 
-  _scheduleReconnect() {
+  _scheduleReconnect(delayMs = this._reconnectMs) {
     if (this._stopped || this._reconnectTimer) return;
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
+      // The move gets ONE free reconnect. If it fails, the close that
+      // follows is a real outage (transport 'down', normal retry cadence),
+      // not another zero-delay planned reconnect.
+      this._moving = false;
       this.start().catch((err) => {
         if (!this._subscribedOnce) { this.emit('error', err); return; }
         // A failure before the socket even opened (the token refresh
         // threw) has no onclose to retry from — keep trying from here.
         if (!this._ws) this._scheduleReconnect();
       });
-    }, this._reconnectMs);
+    }, delayMs);
+  }
+
+  /**
+   * `server.going-away`: the pod is draining. Tell the app, then move the
+   * subscription to another pod after the server's hint plus jitter.
+   * `reconnect: false` is reported but not acted on — the socket's normal
+   * close handling still applies.
+   */
+  _handleGoingAway(msg) {
+    const reconnect = msg.reconnect !== false;
+    const retryAfterMs = Number.isFinite(Number(msg.retryAfterMs)) ? Number(msg.retryAfterMs) : null;
+    const delayMs = reconnect ? goingAwayDelayMs(msg.retryAfterMs, this._random) : null;
+    this.emit('going-away', {
+      reason: typeof msg.reason === 'string' ? msg.reason : 'unknown',
+      reconnect,
+      retryAfterMs,
+      reconnectInMs: delayMs,
+    });
+    if (!reconnect || this._stopped || this._moveTimer) return;
+    this._moving = true;
+    this._moveTimer = setTimeout(() => {
+      this._moveTimer = null;
+      if (this._stopped) return;
+      const ws = this._ws;
+      if (ws) {
+        // onclose sees _moving and reconnects immediately.
+        try { ws.close(1000, 'server going away'); } catch (_e) { /* */ }
+        if (this._ws === ws) {
+          // A close() that did not synchronously or eventually fire
+          // onclose must not strand the subscription.
+          this._ws = null;
+          this._scheduleReconnect(0);
+        }
+      } else {
+        this._scheduleReconnect(0);
+      }
+    }, delayMs);
+    if (typeof this._moveTimer.unref === 'function') this._moveTimer.unref();
   }
 
   stop() {
     this._stopped = true;
+    if (this._moveTimer) {
+      clearTimeout(this._moveTimer);
+      this._moveTimer = null;
+    }
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;
@@ -252,6 +349,9 @@ export class StageDiscovery extends TypedEmitter {
         break;
       case 'recording.state.changed':
         this.emit('recording.state.changed', msg);
+        break;
+      case 'server.going-away':
+        this._handleGoingAway(msg);
         break;
       case 'audio.level':
       case 'audioLevel':

@@ -87,6 +87,18 @@ export class LvsClient extends TypedEmitter {
     this._userId = (typeof this._claims.sub === 'string' && this._claims.sub)
       ? this._claims.sub
       : null;
+    // The identity LVS will let this token publish under. A participant
+    // JWT fixes the WHIP identity server-side: `?memberId=` /
+    // `?participantId=` must name the token's `mid` or `participantId`
+    // claim (optionally `:screen`), anything else is a 403. So publishes
+    // key on the token's claims, never on an `opts.participantId` override
+    // — the override still names the local participant in the SDK surface.
+    // Null for a token that carries neither claim (a stream key, where the
+    // caller chooses the id): publishes then use `_participantId`.
+    this._tokenParticipantId = (typeof this._claims.participantId === 'string' && this._claims.participantId.trim())
+      ? this._claims.participantId
+      : null;
+    this._publishIdentity = this._memberId || this._tokenParticipantId || null;
 
     this._rtcConfig = opts.rtcConfig;
     this._autoSubscribe = opts.autoSubscribe !== false;
@@ -296,7 +308,7 @@ export class LvsClient extends TypedEmitter {
       channelArn: this._channelArn,
       token: this._token,
       getAuthToken: this._getAuthToken,
-      participantId: this._participantId,
+      participantId: this._tokenParticipantId || this._publishIdentity || this._participantId,
       // Wave 6+ memberId — when present in the JWT, lets the SFU pin the
       // producer to the cross-tab seat identity. Null on legacy tokens;
       // the URL just omits the param and the SFU keys by participantId.
@@ -420,7 +432,7 @@ export class LvsClient extends TypedEmitter {
     // named like the sharer next to their real tile. `${mid}:screen`
     // collapses to the same base participant on subscribers while
     // keeping the `:screen` suffix every downstream check keys on.
-    const screenPid = `${this._memberId || this._participantId}:screen`;
+    const screenPid = `${this._publishIdentity || this._participantId}:screen`;
     const publisher = new WhipPublisher({
       httpOrigin: this._httpOrigin,
       channelArn: this._channelArn,
@@ -644,6 +656,10 @@ export class LvsClient extends TypedEmitter {
     d.on('producer.state-changed', (msg) => this._handleProducerStateChanged(msg));
     d.on('error', (err) => this._emitError(err));
     d.on('transport', (state) => this._onStageTransport(state));
+    // The pod is draining. Discovery moves the stage socket to another pod
+    // on its own (no 'reconnecting', no error); this is the app's notice —
+    // the WHIP/WHEP transports on that pod end when it finishes draining.
+    d.on('going-away', (info) => this.emit('serverGoingAway', info));
   }
 
   /**
@@ -737,11 +753,7 @@ export class LvsClient extends TypedEmitter {
     // participant for every local-tab producer, doubling the member
     // count and inflating fanout consumers (skew=2).
     const baseId = normalizeParticipantId(rawId);
-    const isSelfId = (
-      rawId === this._participantId
-      || baseId === this._participantId
-      || (this._memberId && (rawId === this._memberId || baseId === this._memberId))
-    );
+    const isSelfId = this._isSelfIdentity(rawId);
     if (isSelfId) {
       // Our own published producer surfaced back to us — capture the
       // producerId by kind so setProducerState({muted}) can PATCH it.
@@ -841,7 +853,7 @@ export class LvsClient extends TypedEmitter {
     // exclude check must match against the same key — otherwise WHEP
     // ends up subscribing to OUR OWN producer too, doubling consumers
     // (fanout skew=2) and adding a phantom self-remote tile.
-    const excludeId = this._memberId || this._participantId;
+    const excludeId = this._publishIdentity || this._participantId;
     const subscriber = new WhepSubscriber({
       httpOrigin: this._httpOrigin,
       channelArn: this._channelArn,
@@ -1006,8 +1018,7 @@ export class LvsClient extends TypedEmitter {
     // the teardown, re-subscribe immediately.
     {
       const baseForResub = normalizeParticipantId(rawId);
-      const isSelfResub = baseForResub === this._participantId
-        || (this._memberId && baseForResub === this._memberId);
+      const isSelfResub = this._isSelfIdentity(baseForResub);
       if (!isSelfResub && this._autoSubscribe) {
         // Coalesce: a participant's audio and video removals arrive
         // back-to-back, so deciding on the FIRST one re-subscribes while
@@ -1050,8 +1061,7 @@ export class LvsClient extends TypedEmitter {
     // participant-left so consumers drop the dead tile. Self is exempt
     // (local producers are managed by the publish path).
     const baseId = normalizeParticipantId(rawId);
-    if (baseId === this._participantId) return;
-    if (this._memberId && baseId === this._memberId) return;
+    if (this._isSelfIdentity(baseId)) return;
     if (!this._participants.has(baseId)) return;
     if (this._hasLiveProducers(baseId)) return;
     if (this._orphanTimers.has(baseId)) return;
@@ -1065,6 +1075,21 @@ export class LvsClient extends TypedEmitter {
     // Don't hold the process open for a grace timer (Node consumers/tests).
     if (typeof timer.unref === 'function') timer.unref();
     this._orphanTimers.set(baseId, timer);
+  }
+
+  /**
+   * Is this wire id (or its `:screen` base) one of OUR identities? LVS keys
+   * our producers under whatever the WHIP named — memberId when the token
+   * has one, else the token's participantId, else the local id — so all
+   * three count as self.
+   */
+  _isSelfIdentity(rawId) {
+    if (!rawId) return false;
+    const baseId = normalizeParticipantId(rawId);
+    for (const id of [this._participantId, this._memberId, this._tokenParticipantId]) {
+      if (id && (rawId === id || baseId === id)) return true;
+    }
+    return false;
   }
 
   /** F6 — does the producer index still carry any producer for this baseId? */

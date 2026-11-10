@@ -128,7 +128,7 @@ export function IntegrationHealth({ health }: IntegrationHealthProps) {
   return (
     <div className="mb-4" data-testid="integration-health">
       <h3 className="m-0 mb-2 text-sm font-semibold">Integration Health</h3>
-      <KPIGrid columns={6} dense data-testid="integration-health-grid">
+      <KPIGrid columns={3} dense data-testid="integration-health-grid">
         <StatCard
           data-testid="ih-whip"
           danger={whipT === 'danger'}

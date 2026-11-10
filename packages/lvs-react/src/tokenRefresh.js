@@ -7,6 +7,18 @@
  * in-flight promise instead of a boolean so callers awaiting the refresh
  * receive the new token (not the stale one).
  *
+ * A failed refresh is not retried on every request. LVS's
+ * `POST /api/sessions/:id/refresh-token` answers 409 when the body's role
+ * differs from the joined one, 404 when the participant is not registered
+ * and 410 when the session has ended — none of which a retry can fix — so
+ * when the hook's error carries one of those statuses (`err.status`,
+ * `err.statusCode` or `err.response.status`) refreshing stops for the
+ * cached token until a new one arrives (a new `stageToken` prop). Any
+ * other failure backs off (5 s, doubling, capped at 60 s). Either way the
+ * stale token is served, exactly as before: the call survives until LVS
+ * itself refuses it. The hook should not send a `role` at all — the server
+ * mints the joined role — and must never send a different one.
+ *
  * Pure factory — no React. Hook layer holds the storage refs.
  */
 
@@ -15,6 +27,20 @@
 import { jwtSecondsRemaining } from './jwt.js';
 
 export const REFRESH_THRESHOLD_SECONDS = 90;
+
+/** Refresh statuses a retry cannot fix (role mismatch, unknown participant, ended session). */
+export const PERMANENT_REFRESH_STATUSES = Object.freeze([404, 409, 410]);
+export const REFRESH_RETRY_BASE_MS = 5000;
+export const REFRESH_RETRY_MAX_MS = 60000;
+
+/** HTTP status carried by a refresh-hook error, if any. */
+export function refreshErrorStatus(err) {
+  if (!err || typeof err !== 'object') return null;
+  for (const v of [err.status, err.statusCode, err.response && err.response.status]) {
+    if (typeof v === 'number') return v;
+  }
+  return null;
+}
 
 /**
  * Build a getAuthToken function that lazy-refreshes the cached token.
@@ -29,6 +55,7 @@ export const REFRESH_THRESHOLD_SECONDS = 90;
  *        returns a static getter that never refreshes.
  * @param {(msg: string, level?: string) => void} [deps.log]
  * @param {number} [deps.thresholdSeconds=REFRESH_THRESHOLD_SECONDS]
+ * @param {() => number} [deps.now=Date.now]  Clock, injectable for tests.
  * @returns {() => Promise<string>}
  */
 export function makeLazyRefreshGetAuthToken(deps) {
@@ -36,9 +63,21 @@ export function makeLazyRefreshGetAuthToken(deps) {
     ? deps.thresholdSeconds
     : REFRESH_THRESHOLD_SECONDS;
 
+  const now = typeof deps.now === 'function' ? deps.now : Date.now;
+  // Failure memory, keyed to the token it was about: a new cached token
+  // (fresh prop, successful refresh) clears it.
+  let failedFor = null;    // token whose refresh failed
+  let permanent = false;   // that failure cannot be retried
+  let retryAt = 0;         // earliest next attempt for a transient failure
+  let failures = 0;        // consecutive transient failures (backoff exponent)
+
   return async function getAuthToken() {
     const cur = deps.getCurrent() || '';
     if (!deps.refreshStageToken || !cur) return cur;
+    if (failedFor !== null && failedFor !== cur) {
+      failedFor = null; permanent = false; retryAt = 0; failures = 0;
+    }
+    if (failedFor === cur && (permanent || now() < retryAt)) return cur;
 
     const secsLeft = jwtSecondsRemaining(cur);
     // Refresh when the JWT has no comparable exp (null) only if it's a
@@ -56,9 +95,19 @@ export function makeLazyRefreshGetAuthToken(deps) {
           deps.setCurrent(next);
           if (deps.log) deps.log('stage token refreshed', 'info');
         }
+        failedFor = null; permanent = false; retryAt = 0; failures = 0;
         return deps.getCurrent();
       } catch (err) {
-        if (deps.log) deps.log(`refreshStageToken failed: ${err && err.message ? err.message : err}`, 'warn');
+        const status = refreshErrorStatus(err);
+        failedFor = cur;
+        if (status !== null && PERMANENT_REFRESH_STATUSES.includes(status)) {
+          permanent = true;
+          if (deps.log) deps.log(`refreshStageToken refused (${status}); not retrying for this token: ${err && err.message ? err.message : err}`, 'warn');
+        } else {
+          failures += 1;
+          retryAt = now() + Math.min(REFRESH_RETRY_BASE_MS * 2 ** (failures - 1), REFRESH_RETRY_MAX_MS);
+          if (deps.log) deps.log(`refreshStageToken failed: ${err && err.message ? err.message : err}`, 'warn');
+        }
         return deps.getCurrent();
       } finally {
         deps.setInFlight(null);

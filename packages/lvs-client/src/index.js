@@ -14,6 +14,8 @@
  *   WhepSubscriber   — direct WHEP signaling
  *   StageDiscovery   — channel WebSocket bridge (producer.added/removed, etc.)
  *   TypedEmitter     — small event emitter the SDK uses internally
+ *   ConnectionQualityMonitor / computeQualityTier / extractQualityStats
+ *                    — the getStats()-driven quality tiers the client emits
  *
  * The package ships as ESM source only — no build step, no CJS entry.
  * Modern Node (>=20) and bundlers consume it directly via the exports map.
@@ -24,10 +26,13 @@ export { LvsParticipant, normalizeParticipantId, isScreenSuffix } from './partic
 export { LvsTrack } from './track.js';
 export { WhipPublisher, DEFAULT_SIMULCAST_ENCODINGS, simulcastEncodingsFor } from './whip.js';
 export { WhepSubscriber } from './whep.js';
-export { StageDiscovery } from './discovery.js';
+export { StageDiscovery, goingAwayDelayMs } from './discovery.js';
 export { TypedEmitter } from './emitter.js';
 export { decodeJwtClaims } from './jwt.js';
 export { normalizeHttpOrigin, httpToWs, resolveResourceUrl, waitForIceGather } from './sdp.js';
 export { ConnectionQualityMonitor, computeQualityTier, extractQualityStats } from './quality-monitor.js';
 
-export const VERSION = '0.5.0';
+// Must equal package.json "version" — test/exports-match-typings.test.js
+// enforces it. A literal rather than a JSON import so the package stays
+// plain ESM that every bundler and Node >=20 loads without import attributes.
+export const VERSION = '0.5.1';

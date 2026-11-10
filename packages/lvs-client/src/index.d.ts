@@ -67,6 +67,13 @@ export class LvsTrack {
   readonly id: string | null;
   readonly isScreenShare: boolean;
   readonly muted: boolean;
+  /**
+   * Server-declared mute only (producer-state envelope). Unlike `muted` it
+   * ignores W3C decoder starvation, so camera-off UI should key on this.
+   */
+  readonly serverMuted: boolean;
+  /** The receiver-grouped MediaStream the browser delivered with a remote track; null for local tracks. */
+  readonly inboundStream: MediaStream | null;
   setMuted(muted: boolean): void;
   getStats(): Promise<RTCStatsReport>;
   stop(): void;
@@ -222,9 +229,30 @@ export interface LvsProducerStateChangedEvent {
   state: LvsProducerState;
 }
 
+/**
+ * The pod serving this session is draining (LVS `server.going-away`).
+ * The client moves its stage socket to another pod by itself after
+ * `reconnectInMs` (the server's `retryAfterMs` plus jitter) — no
+ * `'reconnecting'` state and no `error`. Publish/subscribe transports on
+ * the draining pod end when it finishes draining; apps that want to move
+ * media early can leave() and rejoin on this event.
+ */
+export interface LvsServerGoingAwayEvent {
+  /** Server-supplied reason, e.g. `'draining'`; `'unknown'` when absent. */
+  reason: string;
+  /** False only when the server said not to reconnect; the client then does not move. */
+  reconnect: boolean;
+  /** The server's hint, or null when the frame carried none. */
+  retryAfterMs: number | null;
+  /** When the client will re-open the stage socket (ms from now); null when `reconnect` is false. */
+  reconnectInMs: number | null;
+}
+
 export interface LvsClientEvents {
   participantJoined: (e: LvsParticipantEvent) => void;
   participantLeft: (e: LvsParticipantEvent) => void;
+  /** A remote participant's attributes changed (displayName / userId arrived later), or its screen share ended. */
+  participantUpdated: (e: LvsParticipantEvent) => void;
   trackPublished: (e: LvsTrackEvent) => void;
   trackUnpublished: (e: LvsTrackEvent) => void;
   audioLevelChanged: (e: LvsAudioLevelEvent) => void;
@@ -232,6 +260,9 @@ export interface LvsClientEvents {
   connectionStateChanged: (state: LvsConnectionState) => void;
   recordingStateChanged: (e: LvsRecordingStateEvent) => void;
   producerStateChanged: (e: LvsProducerStateChangedEvent) => void;
+  serverGoingAway: (e: LvsServerGoingAwayEvent) => void;
+  /** Any stage-WS frame the SDK has no named event for (forward-compat path). */
+  message: (msg: { type: string; [key: string]: unknown }) => void;
   error: (err: unknown) => void;
 }
 
@@ -252,7 +283,11 @@ export interface LvsClientOptions {
    * omitted, all transports reuse `token`.
    */
   getAuthToken?: () => string | Promise<string>;
-  /** Override the JWT-derived participant id. */
+  /**
+   * Override the JWT-derived local participant id. Publishing still uses
+   * the token's own identity (`mid`, else `participantId` claim): LVS
+   * refuses a WHIP under any other id for a participant token.
+   */
   participantId?: string;
   /** Override the JWT-derived channel ARN. */
   channelArn?: string;
@@ -429,7 +464,10 @@ export interface WhipPublisherOptions {
   token: string;
   /** Async refresh hook invoked before each POST / DELETE. */
   getAuthToken?: () => string | Promise<string>;
+  /** Wire identity (may carry the `:screen` suffix). Must match the participant token's `mid`/`participantId`. */
   participantId: string;
+  /** JWT `mid` claim; sent as `?memberId=`, which LVS prefers over `participantId`. */
+  memberId?: string | null;
   tracks: Iterable<MediaStreamTrack>;
   /** Send the video track as simulcast layers (`true` → the default ladder). */
   simulcast?: boolean | RTCRtpEncodingParameters[];
@@ -477,6 +515,10 @@ export class WhepSubscriber {
    * 'failed'     — unrecoverable.
    */
   state: 'idle' | 'connecting' | 'open' | 'recovering' | 'closed' | 'failed';
+  /** HTTP status of the re-POST that ended recovery in 'failed' (401/403 → token refused), else null. */
+  readonly failureStatus?: number | null;
+  /** Register the remote-track handler; events that fired before registration are flushed to it. */
+  onTrack(handler: (ev: RTCTrackEvent) => void): void;
   /** Change the simulcast layer this live subscription receives (LVS `POST <resource>/layers`). */
   setPreferredLayers(layers: LvsVideoLayers | null): Promise<boolean>;
   start(): Promise<RTCPeerConnection>;
@@ -505,14 +547,68 @@ export interface StageDiscoveryOptions {
   participantId: string;
   WebSocketImpl?: typeof WebSocket;
   reconnectMs?: number;
+  /** Jitter source for the going-away move (default Math.random). */
+  random?: () => number;
 }
 
+/**
+ * Events: `producer.added`, `producer.removed`, `participant.left`,
+ * `producer.state-changed`, `recording.state.changed`, `audio.level`,
+ * `subscribed`, `message` (any other frame), `transport` (`'down' | 'up'`),
+ * `going-away` (LvsServerGoingAwayEvent), `error`.
+ */
 export class StageDiscovery {
   constructor(opts: StageDiscoveryOptions);
   start(): Promise<void>;
   stop(): void;
   on(event: string, handler: (...args: unknown[]) => void): this;
   off(event: string, handler: (...args: unknown[]) => void): this;
+}
+
+/**
+ * Delay before moving off a draining pod: `retryAfterMs` (default 1000,
+ * capped at 30000) plus up to half of it again — at least 250 ms — of jitter.
+ */
+export function goingAwayDelayMs(retryAfterMs: unknown, random?: () => number): number;
+
+// -----------------------------------------------------------------------------
+// Connection quality
+// -----------------------------------------------------------------------------
+
+/** A quality tier as computed by the monitor (`unknown`/`lost` are never produced here). */
+export type LvsQualityTier = 'excellent' | 'good' | 'fair' | 'poor' | 'stalled';
+
+/**
+ * Tier from rates: excellent < 1% loss, < 30 ms jitter, < 150 ms rtt;
+ * good < 3% / 60 / 300; fair < 8% / 100 / 500; else poor. Never `stalled`
+ * — that comes from counters not advancing, which only the monitor sees.
+ */
+export function computeQualityTier(stats: { packetLossRate: number; jitter: number; rtt: number }): 'excellent' | 'good' | 'fair' | 'poor';
+
+/**
+ * Reduce an RTCStatsReport to the quality inputs for one leg: inbound-rtp
+ * (video preferred) when present, else outbound-rtp with the receiver's
+ * remote-inbound-rtp report. Null when the report has neither.
+ */
+export function extractQualityStats(statsReport: RTCStatsReport | null | undefined): LvsConnectionQualityStats | null;
+
+export interface ConnectionQualityMonitorOptions {
+  pc: RTCPeerConnection;
+  /** Called only when the tier changes. `stats` is the reading that produced it. */
+  onChange: (quality: LvsQualityTier, stats: LvsConnectionQualityStats) => void;
+  /** Poll interval (default 2000 ms). */
+  intervalMs?: number;
+}
+
+/** Polls `pc.getStats()` and reports tier transitions, including `stalled`. */
+export class ConnectionQualityMonitor {
+  constructor(opts: ConnectionQualityMonitorOptions);
+  /** Idempotent. */
+  start(): void;
+  /** Safe before start() and after a previous stop(). */
+  stop(): void;
+  /** The last computed tier, or null before the first poll. */
+  readonly currentTier: LvsQualityTier | null;
 }
 
 // -----------------------------------------------------------------------------

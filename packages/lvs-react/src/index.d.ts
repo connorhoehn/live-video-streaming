@@ -58,7 +58,14 @@ export interface UseLVSHangoutOptions {
    *
    * Concurrent SDK requests share one in-flight refresh; the hook is
    * called at most once per refresh window. Failures are logged via
-   * the LVSProvider's `log` and don't tear down the call.
+   * the LVSProvider's `log` and don't tear down the call; the stale token
+   * keeps being served. An error whose `status` (or `statusCode` /
+   * `response.status`) is 404, 409 or 410 — LVS's unknown-participant,
+   * role-mismatch and session-ended answers — stops refreshing for that
+   * token until a new `stageToken` arrives; any other failure is retried
+   * with backoff (5 s doubling to 60 s), not on every request. Do not send
+   * a `role` in the refresh body: LVS mints the joined role and 409s a
+   * different one.
    */
   refreshStageToken?: () => Promise<string>;
   /**
@@ -316,42 +323,64 @@ export interface UseLVSSubscriberResult {
 export function useLVSSubscriber(opts: UseLVSSubscriberOptions): UseLVSSubscriberResult;
 
 // -----------------------------------------------------------------------------
-// Stubs (parity surface; no consumers today)
+// Recordings + DVR playback (same signatures as realtime-modules/client/video)
 // -----------------------------------------------------------------------------
 
+export interface LVSRecordingSegment {
+  key: string;
+  url: string;
+  size: number;
+}
+/** One RecordingManager record from `GET /api/channels/:arn/recordings`. */
 export interface LVSRecording {
   recordingId: string;
-  channelArn: string;
   startedAt: string;
-  endedAt: string | null;
+  endedAt: string;
+  durationMs: number;
   segments: LVSRecordingSegment[];
+  destination: 'local' | 's3' | string;
+  totalSize?: number;
+  channelArn?: string;
+  [extra: string]: unknown;
 }
-export interface LVSRecordingSegment { url: string; startMs: number; durationMs: number; }
-export interface UseLVSRecordingsOptions { channelArn: string | null; baseUrl?: string; }
+export interface UseLVSRecordingsOptions {
+  /** Channel to list. Null = idle, no fetch. */
+  channelArn: string | null;
+  /** Override base URL (else LVSProvider's). */
+  baseUrl?: string;
+  /** Bearer credential for the arn: admin token, stream key, or a participant JWT for the channel. */
+  authToken?: string;
+}
 export interface UseLVSRecordingsResult {
   recordings: LVSRecording[];
-  loading: boolean;
+  isLoading: boolean;
+  /** `HTTP <status>` or the network error's message. */
   error: string | null;
-  refresh: () => Promise<void>;
+  refetch: () => void;
 }
+/** Lists a channel's recordings via LVS `GET /api/channels/:arn/recordings`. */
 export function useLVSRecordings(opts: UseLVSRecordingsOptions): UseLVSRecordingsResult;
 
-export interface UseLVSHlsPlayerOptions { src: string | null; }
-export interface UseLVSHlsPlayerResult {
-  videoRef: null;
-  state: 'idle' | 'loading' | 'playing' | 'error';
-  error: string | null;
-  retry: () => void;
+export interface UseLVSHlsPlayerOptions {
+  /** Channel for DVR playback. Null = idle. */
+  channelArn: string | null;
+  /** Window start/end (ISO 8601). Both required. */
+  fromIso: string | null;
+  toIso: string | null;
+  /** Channel credential sent as `?token=` (e.g. from `POST /api/channels/:arn/playback-tokens`). */
+  playbackToken?: string | null;
+  /** Override base URL (else LVSProvider's). */
+  baseUrl?: string;
 }
+export interface UseLVSHlsPlayerResult {
+  /** `…/api/channels/:arn/dvr/playlist.m3u8?from&to[&token]`, or null while inputs are incomplete. */
+  playlistUrl: string | null;
+  /** Seconds until `playbackToken` expires; null without a token or an `exp` claim. */
+  tokenExpiresInSec: number | null;
+  ready: boolean;
+}
+/** Composes the LVS DVR playlist URL for a time window. No network, no DOM. */
 export function useLVSHlsPlayer(opts: UseLVSHlsPlayerOptions): UseLVSHlsPlayerResult;
-
-export interface CaptionLine { id: string; text: string; ts: number; speakerId?: string; }
-export interface UseLiveCaptionsOptions { channelArn: string | null; }
-export function useLiveCaptions(opts: UseLiveCaptionsOptions): {
-  captions: CaptionLine[];
-  partial: string | null;
-  error: string | null;
-};
 
 // -----------------------------------------------------------------------------
 // Transport / SDP / JWT helpers

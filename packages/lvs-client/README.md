@@ -120,6 +120,10 @@ if (screen) {
 | `connectionQualityChanged`  | `{ participant, connectionQuality }`            |
 | `connectionStateChanged`    | `state: 'disconnected' \| 'connecting' \| ...`  |
 | `recordingStateChanged`     | `{ state, recordingId?, channelArn? }`          |
+| `participantUpdated`        | `{ participant }` (name/userId arrived, screen share ended) |
+| `producerStateChanged`      | `{ producerId, participantId, kind, state }`    |
+| `serverGoingAway`           | `{ reason, reconnect, retryAfterMs, reconnectInMs }` — the pod is draining; the stage socket moves by itself, no error |
+| `message`                   | any stage-WS frame without a named event        |
 | `error`                     | `err: Error`                                    |
 
 Listeners follow Node-style `on / off / once`. Throwing listeners are

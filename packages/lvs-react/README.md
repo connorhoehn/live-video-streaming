@@ -70,8 +70,9 @@ peer dependency without touching the registry.
   exponential-backoff stage-WS reconnect, JWT expiry preemption, StrictMode epoch tagging and a
   normalized stats stream.
 - `useLVSPublisher`, `useLVSSubscriber` — light-touch parity.
-- `useLVSRecordings`, `useLVSHlsPlayer`, `useLiveCaptions` — stubbed; to be filled in when a
-  consumer needs them.
+- `useLVSRecordings` (LVS `GET /api/channels/:arn/recordings`) and `useLVSHlsPlayer` (DVR
+  playlist URL for a time window) — same signatures as realtime-modules. `useLiveCaptions` is
+  not provided: captions come from the gateway, use realtime-modules' hook.
 - Transport re-exports (`whipPublish`, `whepPublish`, `fetchIceServers`, `LVSApiError`,
   `waitForIceGather`, `formatBitrate`, `classifyNetQ`, `decodeJwt`, `decodeArn`) — proxy to
   `@connorhoehn/lvs-client` helpers (or thin local helpers where lvs-client doesn't cover).

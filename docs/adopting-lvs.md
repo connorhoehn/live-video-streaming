@@ -156,7 +156,7 @@ DELETE /api/channels/:arn/whep/:transportId         # tear down WHEP session (§
 GET  /api/channels/:arn/hls/playlist.m3u8           # HLS pull
 GET  /api/channels/:arn/recordings                  # list recordings
 POST /api/channels/:arn/timed-metadata              # inject metadata
-WS   /api/channels/:arn/chat                        # IVS Chat wire-protocol
+WS   /api/channels/:arn/chat/socket                 # IVS Chat wire-protocol
 WS   /api/channels/:arn/ws                          # Stage SDK discovery
 ```
 
@@ -180,7 +180,7 @@ LVS supports three credential types:
 3. **JWT** — RS256 (HS256 only with `LVS_JWT_HS256_ALLOWED=true`). Issued
    by `/api/channels/:arn/participant-tokens` (and `/api/sessions/:id/join`)
    and verified by WHIP (publisher role) and WHEP (either role). Public keys
-   are served at `/.well-known/jwks.json`. `ADMIN_TOKEN` is not accepted as a
+   are served at `/api/.well-known/jwks.json`. `ADMIN_TOKEN` is not accepted as a
    stage token when `NODE_ENV=production`.
 
 4. **Playback token** — short-lived, per-channel, audience `playback`.
@@ -283,11 +283,15 @@ Metrics for each:
 
 ### Admin endpoints (`Authorization: Bearer $ADMIN_TOKEN`)
 
-- `GET /api/admin/channels` — list all channels across the cluster
-- `POST /api/admin/cleanup/all` — drain orphan transports + room state
-- `POST /api/admin/disconnect-participant` — IVS-shaped admin disconnect
-- `POST /api/admin/disconnect-user` — disconnect a user from chat
-- `GET /api/admin/diagnose` — per-pod diagnostic (transports, producers, rooms)
+- `GET /api/channels` — list all channels
+- `POST /api/admin/cleanup/all` — prune stale cluster nodes + orphan
+  recordings; needs `OPS_TOKEN` (or `ADMIN_TOKEN` while `OPS_TOKEN` is unset)
+- `DELETE /api/admin/channels/:arn/participants/:participantId` — admin
+  disconnect; needs `OPS_TOKEN` (or `ADMIN_TOKEN` while `OPS_TOKEN` is unset)
+- `DELETE /api/admin/channels/:arn/chat-users/:userId` — disconnect a user
+  from chat; needs `OPS_TOKEN` (or `ADMIN_TOKEN` while `OPS_TOKEN` is unset)
+- `GET /api/admin/diagnose/:arn` — one channel's state across all pods
+  (transports, producers, viewers)
 - `GET /api/admin/webhooks/dead-letters?limit=N` — webhook deliveries that
   will not be retried any more (see "Webhooks" below)
 - `POST /api/admin/webhooks/dead-letters/:id/replay` — redeliver one; needs
@@ -353,16 +357,16 @@ leaders. Polled by the admin UI cluster dashboard every 5 s.
 
 ### Health probes
 
-- `GET /api/health` — liveness. Calls `mediasoup.worker.getDump()` with
+- `GET /api/health/live` — liveness. Calls `mediasoup.worker.getDump()` with
   1 s timeout; a wedged worker → 503. Suitable for k8s `livenessProbe`.
-- `GET /api/health` is the same for `readinessProbe`; it also short-
+- `GET /api/health/ready` is for `readinessProbe`; it also short-
   circuits to 503 when the pod is draining.
 
 ### Metrics (Prometheus)
 
-`GET /metrics` returns the full SFU surface plus `dcore_*` cluster
+`GET /api/metrics` returns the full SFU surface plus `dcore_*` cluster
 metrics. See `src/observability/cluster-metrics.js` for the inventory.
-The Grafana dashboard lives at `k8s/grafana.yaml`.
+The Grafana dashboard lives at `k8s/base/grafana.yaml`.
 
 ---
 
@@ -376,8 +380,8 @@ The Grafana dashboard lives at `k8s/grafana.yaml`.
 | Playback URL | `GET /api/channels/:arn/hls/playlist.m3u8` | Standard HLS pull |
 | `PutMetadata` | `POST /api/channels/:arn/timed-metadata` | DATERANGE + in-band ID3 |
 | `CreateRecordingConfiguration` | `recordingConfiguration` on `POST /api/channels` | Local + S3 destinations |
-| `DisconnectParticipant` | `POST /api/admin/disconnect-participant` | Same payload shape |
-| IVS Chat | `WS /api/channels/:arn/chat` | IVS Chat wire-protocol; auth via chat-token endpoint |
+| `DisconnectParticipant` | `DELETE /api/admin/channels/:arn/participants/:participantId` | Participant id in the path; optional `reason` in the body |
+| IVS Chat | `WS /api/channels/:arn/chat/socket` | IVS Chat wire-protocol; auth via chat-token endpoint |
 | `GetStream` | `GET /api/channels/:arn` + `/producers` | Live state from the SFU |
 | EventBridge events | `webhookUrl` per channel | LVS dispatches `stream.started`, `stream.ended`, `recording.completed`, etc. |
 
@@ -430,7 +434,7 @@ coordination mode, mesh-pipe RPC always rides PeerMessaging.
 | WHIP / WHEP / HLS / Recording | ✅ always on |
 | IVS Chat WS | ✅ always on |
 | Stage SDK discovery WS | ✅ always on |
-| JWKS endpoint (`/.well-known/jwks.json`) | ✅ always on |
+| JWKS endpoint (`/api/.well-known/jwks.json`) | ✅ always on |
 | Cross-pod stream-events fan-out | ✅ always on (clusterAdapter.pubsub) |
 | `recording-gc` retention worker | ✅ always on (leader-elected) |
 | In-process `channel-reaper` singleton | ✅ always on (leader-elected) |

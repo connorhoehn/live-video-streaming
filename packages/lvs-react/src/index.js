@@ -11,7 +11,8 @@ export {
 } from './useLVSHangoutShared.js';
 export { useLVSPublisher } from './useLVSPublisher.js';
 export { useLVSSubscriber } from './useLVSSubscriber.js';
-export { useLVSRecordings, useLVSHlsPlayer, useLiveCaptions } from './stubs.js';
+export { useLVSRecordings } from './useLVSRecordings.js';
+export { useLVSHlsPlayer } from './useLVSHlsPlayer.js';
 
 // Transport / SDP / JWT helpers — proxy to lvs-client where possible.
 export { whipPublish, whepPublish, whepTeardown, fetchIceServers, LVSApiError } from './transport.js';

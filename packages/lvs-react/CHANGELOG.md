@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased (recordings + DVR hooks, refresh backoff) — breaking
+
+Needs a minor bump (0.8.0): `useLiveCaptions` is removed and the two
+recording hooks change shape.
+
+- **Removed `useLiveCaptions`** (and its `CaptionLine` /
+  `UseLiveCaptionsOptions` types). It was a no-op; captions are relayed by
+  the gateway, not LVS, so this package has nothing to implement it with.
+  Use realtime-modules' `useLiveCaptions`. Nothing in live-video-streaming,
+  websocket-gateway, realtime-modules, platform-api or realtime-examples
+  imported it from here.
+- **`useLVSRecordings` is real**: lists `GET /api/channels/:arn/recordings`.
+  Options `{ channelArn, baseUrl?, authToken? }`, result
+  `{ recordings, isLoading, error, refetch }` — the realtime-modules shape
+  (the stub's `loading` / `refresh` are gone).
+- **`useLVSHlsPlayer` is real**: composes the LVS DVR playlist URL
+  (`/api/channels/:arn/dvr/playlist.m3u8?from&to[&token]`). Options
+  `{ channelArn, fromIso, toIso, playbackToken?, baseUrl? }`, result
+  `{ playlistUrl, tokenExpiresInSec, ready }` — the realtime-modules shape
+  (the stub took `{ src }` and returned `videoRef` / `state`).
+- `refreshStageToken` failures no longer retry on every SDK request. A
+  404 / 409 / 410 status on the error (LVS refresh-token's unknown
+  participant / role mismatch / session ended) stops refreshing for that
+  token until a new `stageToken` arrives; other failures back off 5 s,
+  doubling to 60 s. The stale token is still served meanwhile.
+
 ## 0.7.0 — 2026-09-28 (simulcast layer preference)
 
 - `setPreferredVideoLayers(layers | null)` on the hook (and the shared

@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased (draining pods, token-bound publish identity)
+
+Not yet versioned; additive except where noted. A minor bump (0.6.0) fits
+the publish-identity change.
+
+- `server.going-away` (LVS pod drain): the stage socket moves to another pod
+  after the frame's `retryAfterMs` plus jitter (up to half again, at least
+  250 ms; hint capped at 30 s) — no `'reconnecting'`, no `error`. New client
+  event `serverGoingAway` `{ reason, reconnect, retryAfterMs, reconnectInMs }`.
+  A failed replacement socket is reported as a normal outage. Media
+  transports on the draining pod are not moved; they end with the pod.
+- WHIP identity comes from the token. LVS now 403s a participant-token WHIP
+  whose `memberId`/`participantId` is not the token's `mid`/`participantId`
+  claim. The camera and screen publishes used `options.participantId` when
+  set, so an override that differed from the token was refused; they now
+  use the token's claims (`mid`, else `participantId`). The override still
+  names the local participant. Tokens with neither claim (stream keys) are
+  unchanged.
+- Typings: the quality-monitor exports (`ConnectionQualityMonitor`,
+  `computeQualityTier`, `extractQualityStats`) are declared, plus
+  `goingAwayDelayMs`, `LvsServerGoingAwayEvent`, the `participantUpdated`,
+  `message` and `serverGoingAway` client events, `LvsTrack.serverMuted` /
+  `inboundStream`, `WhipPublisherOptions.memberId`, `WhepSubscriber.onTrack`
+  / `failureStatus`. `test/exports-match-typings.test.js` fails when a
+  runtime export and the `.d.ts` disagree.
+- `VERSION` read `0.5.0` in the 0.5.1 package; it now matches package.json
+  and a test keeps it there.
+
 ## 0.5.1 — 2026-09-30 (a peer who leaves mid-subscribe is not a session error)
 
 Fix. `_handleProducerAdded` starts a WHEP subscribe, but the POST only goes
