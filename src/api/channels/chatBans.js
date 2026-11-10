@@ -1,4 +1,5 @@
 const log = require('../../log').child({ subsystem: 'api-chat-bans' });
+const pagination = require('./pagination');
 
 /**
  * POST /api/channels/:arn/chat/ban
@@ -115,11 +116,24 @@ const unbanUser = (deps) => async (req, res) => {
 
 /**
  * GET /api/channels/:arn/chat/bans
- * List banned users
+ * List banned users.
+ *
+ * Paginated with maxResults / nextToken (./pagination.js); without either,
+ * the bare array as before, capped at pagination.UNPAGINATED_LIMIT.
+ *
+ * Walk order is by userId; the cursor is the last userId returned. A ban
+ * present for the whole walk is returned once; a ban added during the walk
+ * is returned only if its userId sorts after the cursor; a lifted or expired
+ * ban is not returned. Only the page's ban records are read, in one MULTI.
  */
 const listBans = (deps) => async (req, res) => {
   try {
     const arn = decodeURIComponent(req.params.arn);
+
+    const page = pagination.parsePageRequest(req.query, 'bans', {
+      validatePosition: (p) => typeof p.u === 'string',
+    });
+    if (!page.ok) return res.status(400).json({ error: page.error });
 
     const redis = deps.redisMesh?.client;
     if (!redis) {
@@ -130,28 +144,46 @@ const listBans = (deps) => async (req, res) => {
     const now = Date.now();
     await redis.zRemRangeByScore(`chatbans:${arn}:timed`, '-inf', now);
 
-    // Get all banned users
-    const bannedUsers = await redis.sMembers(`chatbans:${arn}`);
-    const bans = [];
+    const userIds = (await redis.sMembers(`chatbans:${arn}`)).slice().sort(pagination.compareStrings);
+    const after = page.position ? page.position.u : null;
+    let start = after === null ? 0 : userIds.findIndex((u) => u > after);
+    if (start < 0) start = userIds.length;
 
-    for (const userId of bannedUsers) {
-      const banData = await redis.hGetAll(`chatban:${arn}:${userId}`);
-      if (banData && banData.userId) {
-        // Check if ban has expired
-        if (banData.expiresAt) {
-          const expiresAt = new Date(banData.expiresAt);
-          if (expiresAt < new Date()) {
-            // Expired - remove it
-            await redis.sRem(`chatbans:${arn}`, userId);
-            await redis.del(`chatban:${arn}:${userId}`);
-            continue;
-          }
+    // Read ban records a page at a time; an expired one is dropped (and
+    // removed) and the next id takes its place, so a page is short only at
+    // the end of the list.
+    const bans = [];
+    const expired = [];
+    let lastUserId = null;
+    let i = start;
+    while (i < userIds.length && bans.length < page.maxResults) {
+      const chunk = userIds.slice(i, i + (page.maxResults - bans.length));
+      i += chunk.length;
+      const multi = redis.multi();
+      for (const userId of chunk) multi.hGetAll(`chatban:${arn}:${userId}`);
+      const rows = await multi.exec();
+      chunk.forEach((userId, j) => {
+        const banData = rows[j];
+        if (!banData || !banData.userId) return;
+        if (banData.expiresAt && new Date(banData.expiresAt).getTime() < now) {
+          expired.push(userId);
+          return;
         }
         bans.push({ ...banData, expiresAt: banData.expiresAt || null });
+        lastUserId = userId;
+      });
+    }
+    if (expired.length) {
+      const cleanup = redis.multi();
+      for (const userId of expired) {
+        cleanup.sRem(`chatbans:${arn}`, userId);
+        cleanup.del(`chatban:${arn}:${userId}`);
       }
+      await cleanup.exec();
     }
 
-    res.json(bans);
+    const next = i < userIds.length && lastUserId !== null ? { u: lastUserId } : null;
+    pagination.sendPage(res, 'bans', page, bans, next);
   } catch (err) {
     log.error({ err: err.message }, 'list bans failed');
     res.status(500).json({ error: err.message });

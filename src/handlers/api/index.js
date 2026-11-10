@@ -5,8 +5,7 @@ const router = express.Router();
 // Per-route body parsers. There is deliberately NO app-level express.json()
 // (a global parser consumes the body first and silently disables every
 // route-level {limit} cap — body-parser skips when req._body is set), so
-// every body-reading route/mount below attaches one explicitly (mediasoup
-// signalling bodies get their own 32kb parser in api/channels/transports.js).
+// every body-reading route/mount below attaches one explicitly.
 // Oversize → 413, malformed → 400, both classified + counted by the
 // bodyErrorHandler mounted last in src/app.js.
 const jsonBodySmall = express.json({ limit: '4kb' });
@@ -27,9 +26,11 @@ const { createProbes, probeHandler } = require('../../api/health');
 // /api/transports/produce (hub#1007), then /api/transports/producer|consumer|
 // connect|consume, /api/rooms/* and /api/streams/* (security review
 // 2026-11-06 — none of them took auth, and a producer id was enough to
-// receive anyone's media). Cross-pod fan-out rides MeshPipeManager + dcore
-// PeerMessaging; WHIP/WHEP and the token-gated /api/channels/:arn/transports
-// routes own the producer/consumer surfaces.
+// receive anyone's media), and finally /api/channels/:arn/transports* and
+// /api/channels/:arn/rtpCapabilities (no client used them; they trusted a
+// caller-chosen participant id and skipped WHIP's quota, rate limit and
+// denylist). Cross-pod fan-out rides MeshPipeManager + dcore PeerMessaging;
+// WHIP/WHEP own the producer/consumer surfaces.
 
 const cleanupAdmin = require('../../api/admin/cleanup');
 const quotasAdmin = require('../../api/admin/quotas');

@@ -6,7 +6,6 @@ const tracing = require('../../observability/tracing');
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
-const channelTransports = require('./transports');
 const whepHandler = require('./whep');
 const { patchProducerState, defaultState: defaultProducerState } = require('./producerState');
 const participantTokensHandler = require('./participantTokens');
@@ -102,6 +101,8 @@ const {
   DEFAULT_TTL_MS: IDEMPOTENCY_TTL_MS,
 } = require('../../middleware/idempotency');
 const { createWithRetry } = require('./createRetry');
+const { validateTags: validateChannelTags } = require('../../services/channelStore');
+const pagination = require('./pagination');
 const pickoff = require('./pickoff');
 const interPodHop = require('../../cluster/interPodHop');
 const lifecycle = require('../../cluster/lifecycle');
@@ -509,7 +510,25 @@ function makeWhipHandler(deps) {
         }
         participantId = resolved.participantId;
       } else {
-        participantId = req.query.memberId || req.query.participantId || `whip-${Date.now()}`;
+        // Stream-key and admin callers name their own id. Without one, a
+        // single-publisher channel (see isSinglePublisherChannel) keys its
+        // encoder under one stable id, so an encoder that drops and
+        // reconnects supersedes its previous session at once instead of
+        // leaving it live until ICE consent expires. Other channels may
+        // carry several stream-key publishers at once, so each anonymous
+        // publish stays its own participant there.
+        const requested = req.query.memberId || req.query.participantId;
+        if (requested) {
+          participantId = requested;
+        } else {
+          let channelForId = req.channel || null;
+          if (!channelForId && deps.channelStore) {
+            try { channelForId = await deps.channelStore.get(arn); } catch (_) { channelForId = null; }
+          }
+          participantId = isSinglePublisherChannel(channelForId)
+            ? STREAM_KEY_PUBLISHER_ID
+            : `whip-${Date.now()}`;
+        }
       }
       // F4 (2026-08-21): the JWT claim is the ONLY server-side hop that
       // knows the human name — surface it on producer.added so SDKs can
@@ -1180,6 +1199,28 @@ function whipParticipantFromToken(token, query) {
   return { ok: true, participantId: requested };
 }
 
+/**
+ * The participant id an anonymous stream-key (or admin) WHIP is keyed under on
+ * a single-publisher channel. One stable id per channel is what lets a
+ * reconnecting encoder supersede its previous session (supersedePublisher.js).
+ */
+const STREAM_KEY_PUBLISHER_ID = 'whip-publisher';
+
+/**
+ * Whether a channel is single-publisher by its own configuration: its
+ * recording profile resolves to `broadcast` (one publisher, one recorded
+ * leg; set explicitly, or synthesized from the legacy
+ * `composePerPeer: false, transcribe: false` flags). Channels with the
+ * `hangout` or `dm` profile, stages (`POST /api/stages`) and channels with
+ * no profile (`none`) are treated as possibly multi-publisher.
+ */
+function isSinglePublisherChannel(channel) {
+  const rc = channel && channel.recordingConfiguration;
+  if (!rc || typeof rc !== 'object') return false;
+  const profile = (rc.resolved && rc.resolved.profile) || rc.recordingProfile;
+  return profile === 'broadcast';
+}
+
 function shouldReleaseArnOnDelete(room) {
   if (!room) return true;
   for (const p of room.participants.values()) {
@@ -1282,6 +1323,8 @@ module.exports = (deps) => {
   // only the owner holds (GET /:arn reads Redis and stays local).
   const OWNED_METHOD_PATTERNS = [
     { method: 'DELETE', re: /^\/[^\/]+\/?$/ },
+    // PATCH /:arn may disable thumbnails, whose pipeline runs on the owner.
+    { method: 'PATCH', re: /^\/[^\/]+\/?$/ },
   ];
   const isOwnedRoute = (req) => OWNED_PATTERNS.some((re) => re.test(req.path))
     || OWNED_METHOD_PATTERNS.some((p) => p.method === req.method && p.re.test(req.path));
@@ -1410,6 +1453,43 @@ module.exports = (deps) => {
     }
     return null;
   }
+  // Channel field validators, shared by the piecemeal PUT routes and
+  // PATCH /:arn so their rules cannot diverge. Each returns an error
+  // message, or null when the value is acceptable.
+  const channelFieldErrors = {
+    name(v) {
+      if (typeof v !== 'string' || !v.trim()) return 'name must be a non-empty string';
+      if (v.length > 128) return 'name must be at most 128 characters';
+      return null;
+    },
+    type(v) {
+      return v === 'STANDARD' || v === 'PRIVATE' ? null : 'type must be STANDARD or PRIVATE';
+    },
+    authorized(v) {
+      return typeof v === 'boolean' ? null : 'authorized (boolean) required';
+    },
+    tags(v) {
+      return validateChannelTags(v);
+    },
+    // { enabled: boolean, intervalSeconds: positive integer }
+    thumbnailConfig(v) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return 'thumbnailConfig must be an object';
+      if (typeof v.enabled !== 'boolean') return 'enabled (boolean) required';
+      const interval = parseInt(v.intervalSeconds, 10);
+      if (!Number.isFinite(interval) || interval < 1) return 'intervalSeconds (positive integer) required';
+      return null;
+    },
+    // A string; '' clears the webhook, anything else must be a public
+    // http(s) target (see utils/webhookTarget).
+    async webhookUrl(v) {
+      if (typeof v !== 'string') return 'url required';
+      if (v === '') return null;
+      const target = await webhookTargetCheck(v);
+      return target.ok ? null : target.reason;
+    },
+  };
+  const normalizeThumbnailConfig = (v) => ({ enabled: v.enabled, intervalSeconds: parseInt(v.intervalSeconds, 10) });
+
   // Tap destinations: the SFU sends media to them, so the same rule as
   // webhook targets. URL destinations (webhook-pcm, whip) go through the
   // validator as-is; an RTP `host:port` target (parsed exactly as
@@ -1858,13 +1938,18 @@ module.exports = (deps) => {
         const inputError = await recordingConfigInputError(body.recordingConfiguration);
         if (inputError) return res.status(400).json({ error: inputError });
       }
+      if (body.tags !== undefined) {
+        const tagsError = channelFieldErrors.tags(body.tags);
+        if (tagsError) return res.status(400).json({ error: tagsError });
+      }
       const channel = await createWithRetry(channelStore, {
         name: body.name,
         webhookUrl: body.webhookUrl,
         recordingConfiguration: body.recordingConfiguration,
         thumbnailConfig: body.thumbnailConfig,
         authorized: body.authorized,
-        type: body.type
+        type: body.type,
+        tags: body.tags,
       }, {
         onRetry: (attempt, retryAfterMs, err) => log.warn({
           attempt, retryAfterMs, err: err && err.message
@@ -2050,16 +2135,14 @@ module.exports = (deps) => {
       if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
-      const { enabled, intervalSeconds } = req.body || {};
-      if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'enabled (boolean) required' });
-      const interval = parseInt(intervalSeconds, 10);
-      if (!Number.isFinite(interval) || interval < 1) {
-        return res.status(400).json({ error: 'intervalSeconds (positive integer) required' });
-      }
-      const updated = await channelStore.setThumbnailConfig(arn, { enabled, intervalSeconds: interval });
+      const body = req.body || {};
+      const fieldError = channelFieldErrors.thumbnailConfig(body);
+      if (fieldError) return res.status(400).json({ error: fieldError });
+      const thumbCfg = normalizeThumbnailConfig(body);
+      const updated = await channelStore.setThumbnailConfig(arn, thumbCfg);
       if (!updated) return res.status(404).json({ error: 'not found' });
       // If disabled, tear down any running pipeline.
-      if (!enabled && thumbnailManager) {
+      if (!thumbCfg.enabled && thumbnailManager) {
         thumbnailManager.stop(arn).catch(() => {});
       }
       res.json(withoutSecrets(updated));
@@ -2070,9 +2153,34 @@ module.exports = (deps) => {
   r.get('/:arn/recordings', recordingListAuth, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
-      if (!recordingManager) return res.json([]);
-      const items = await recordingManager.listRecordings(arn);
-      res.json(items);
+      const page = pagination.parsePageRequest(req.query, 'recordings', {
+        validatePosition: (p) => typeof p.id === 'string' && p.id.length > 0,
+      });
+      if (!page.ok) return res.status(400).json({ error: page.error });
+      if (!recordingManager) return pagination.sendPage(res, 'recordings', page, [], null);
+      // Walk order is the index order: oldest finished first (the Redis
+      // list `recordings:<arn>`, capped at LVS_RECORDING_LIST_MAX_ENTRIES).
+      // The cursor is the last recording id returned. Recordings finished
+      // during a walk are appended after it, so they are included; every
+      // recording present for the whole walk is returned once. If the
+      // cursor's own recording is removed meanwhile (retention GC or the
+      // list cap, both of which remove the oldest entries), the walk resumes
+      // at the first recording that started after it.
+      const all = await recordingManager.listRecordings(arn);
+      let rest = all;
+      if (page.position) {
+        const after = page.position.id;
+        let idx = all.findIndex((r) => r && r.recordingId === after);
+        if (idx < 0) {
+          const resume = all.findIndex((r) => r && typeof r.recordingId === 'string' && r.recordingId > after);
+          idx = resume < 0 ? all.length : resume - 1;
+        }
+        rest = all.slice(idx + 1);
+      }
+      const items = rest.slice(0, page.maxResults);
+      const last = items[items.length - 1];
+      const next = rest.length > page.maxResults && last && last.recordingId ? { id: last.recordingId } : null;
+      pagination.sendPage(res, 'recordings', page, items, next);
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
@@ -2474,13 +2582,8 @@ module.exports = (deps) => {
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       const url = req.body && req.body.url;
-      if (typeof url !== 'string') return res.status(400).json({ error: 'url required' });
-      // An empty string clears the webhook; anything else must be a public
-      // http(s) target (see utils/webhookTarget).
-      if (url !== '') {
-        const target = await webhookTargetCheck(url);
-        if (!target.ok) return res.status(400).json({ error: target.reason });
-      }
+      const fieldError = await channelFieldErrors.webhookUrl(url);
+      if (fieldError) return res.status(400).json({ error: fieldError });
       const updated = await channelStore.setWebhookUrl(arn, url);
       if (!updated) return res.status(404).json({ error: 'not found' });
       if (deps.webhookDispatcher) {
@@ -2496,9 +2599,76 @@ module.exports = (deps) => {
   // WSG gatewayApi.ts currently calls this browser-direct; until that path
   // routes through platform-api (or presents an ADMIN_TOKEN), it will receive
   // 401.  See WSG-INTEGRATION-SCOPE-2026-06-13.md §3b + §5 Q1.
+  //
+  // Paginated with maxResults / nextToken (./pagination.js); without either,
+  // the bare array as before, capped at pagination.UNPAGINATED_LIMIT.
+  // Order and consistency: ChannelStore.listPage.
   r.get('/', adminAuth, async (req, res) => {
-    try { res.json((await channelStore.list()).map(withoutSecrets)); }
-    catch (e) { res.status(500).json({ error: e.message }); }
+    try {
+      const page = pagination.parsePageRequest(req.query, 'channels', {
+        validatePosition: (p) => Number.isInteger(p.b) && p.b >= 0 && typeof p.a === 'string',
+      });
+      if (!page.ok) return res.status(400).json({ error: page.error });
+      const { items, next } = await channelStore.listPage({ maxResults: page.maxResults, after: page.position });
+      pagination.sendPage(res, 'channels', page, items.map(withoutSecrets), next);
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // PATCH /:arn — update several mutable channel fields at once.
+  //
+  // Body: any of { name, type, authorized, tags, webhookUrl, thumbnailConfig }.
+  // Each is validated by the same rule as its piecemeal route (PUT /type,
+  // /authorized, /webhook, /thumbnail-config); `tags` replaces the whole map
+  // ({} clears it). Every field is checked before anything is written, and
+  // the write is one HSET. Unknown fields and recordingConfiguration (whose
+  // PUT starts and stops recordings) are refused with 400.
+  //
+  // Auth: the channel's stream key, the admin token, or the ops token —
+  // the piecemeal routes' credentials plus the channel-create credential.
+  // Answered by the owner pod (OWNED_METHOD_PATTERNS) so disabling
+  // thumbnails stops the pipeline where it runs.
+  const PATCHABLE_CHANNEL_FIELDS = ['name', 'type', 'authorized', 'tags', 'webhookUrl', 'thumbnailConfig'];
+  r.patch('/:arn', channelCreateRateLimit, express.json({ limit: '16kb' }), async (req, res) => {
+    try {
+      const arn = decodeURIComponent(req.params.arn);
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
+      const operator = presentsAdminToken(req) || opsAuth.isOpsAuthorized(req);
+      if (!operator && !(await resolveChannelAuth(channelStore, arn, req.headers.authorization))) {
+        return res.status(403).json({ error: 'invalid credentials' });
+      }
+      const body = req.body;
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return res.status(400).json({ error: 'body must be a JSON object' });
+      }
+      const keys = Object.keys(body);
+      const unknown = keys.filter((k) => !PATCHABLE_CHANNEL_FIELDS.includes(k));
+      if (unknown.length) {
+        return res.status(400).json({
+          error: `not updatable here: ${unknown.join(', ')} (updatable: ${PATCHABLE_CHANNEL_FIELDS.join(', ')})`,
+        });
+      }
+      if (keys.length === 0) return res.status(400).json({ error: 'no fields to update' });
+      for (const k of keys) {
+        const fieldError = await channelFieldErrors[k](body[k]);
+        if (fieldError) return res.status(400).json({ error: `${k}: ${fieldError}` });
+      }
+      const fields = { ...body };
+      if (fields.thumbnailConfig) fields.thumbnailConfig = normalizeThumbnailConfig(fields.thumbnailConfig);
+      const updated = await channelStore.update(arn, fields);
+      if (!updated) return res.status(404).json({ error: 'not found' });
+      if (fields.thumbnailConfig && !fields.thumbnailConfig.enabled && thumbnailManager) {
+        thumbnailManager.stop(arn).catch(() => {});
+      }
+      if (deps.webhookDispatcher) {
+        for (const field of keys) {
+          deps.webhookDispatcher.emit(arn, 'channel.updated', { field }).catch(() => {});
+        }
+      }
+      // Same projection as GET /:arn for these credentials: the admin token
+      // sees everything but storage secrets; the stream key and ops token
+      // never get the stream key back.
+      res.json(presentsAdminToken(req) ? withoutSecrets(updated) : withoutSecrets(withoutStreamKey(updated)));
+    } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
   r.get('/:arn', readAuth, async (req, res) => {
@@ -2612,9 +2782,8 @@ module.exports = (deps) => {
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       const { authorized } = req.body || {};
-      if (typeof authorized !== 'boolean') {
-        return res.status(400).json({ error: 'authorized (boolean) required' });
-      }
+      const fieldError = channelFieldErrors.authorized(authorized);
+      if (fieldError) return res.status(400).json({ error: fieldError });
       const updated = await channelStore.setAuthorized(arn, authorized);
       if (!updated) return res.status(404).json({ error: 'not found' });
       res.json(withoutSecrets(updated));
@@ -2633,9 +2802,8 @@ module.exports = (deps) => {
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       const { type } = req.body || {};
-      if (type !== 'STANDARD' && type !== 'PRIVATE') {
-        return res.status(400).json({ error: 'type must be STANDARD or PRIVATE' });
-      }
+      const fieldError = channelFieldErrors.type(type);
+      if (fieldError) return res.status(400).json({ error: fieldError });
       const updated = await channelStore.setType(arn, type);
       if (!updated) return res.status(404).json({ error: 'not found' });
       res.json(withoutSecrets(updated));
@@ -2709,8 +2877,33 @@ module.exports = (deps) => {
   });
 
   // Clips API (hub#791) — trim segments from live or recorded streams
+  // Clip list pagination. listClips (./clips.js) answers with the full
+  // array, newest first; this wraps its res.json to cut one page from it.
+  // Walk order is newest first by (createdAt, clipId), both fixed for a
+  // clip, and the cursor is the last pair returned: every clip present for
+  // the whole walk is returned once, a clip deleted meanwhile is skipped,
+  // and clips created during the walk are newer than the cursor and so are
+  // not part of it (start a new walk to see them).
+  function paginateClipList(req, res, next) {
+    const page = pagination.parsePageRequest(req.query, 'clips', {
+      validatePosition: (p) => typeof p.c === 'string' && typeof p.i === 'string',
+    });
+    if (!page.ok) return res.status(400).json({ error: page.error });
+    const json = res.json.bind(res);
+    res.json = (body) => {
+      res.json = json;
+      if (!Array.isArray(body) || res.statusCode >= 300) return json(body);
+      const key = (c) => [String(c.createdAt || ''), String(c.clipId || '')];
+      const desc = (x, y) => (x[0] !== y[0] ? (x[0] < y[0] ? 1 : -1) : x[1] < y[1] ? 1 : x[1] > y[1] ? -1 : 0);
+      const sorted = body.slice().sort((a, b) => desc(key(a), key(b)));
+      const after = page.position ? [page.position.c, page.position.i] : null;
+      const { items, lastKey, more } = pagination.pageSortedByKey(sorted, key, desc, after, page.maxResults);
+      return pagination.sendPage(res, 'clips', page, items, more && lastKey ? { c: lastKey[0], i: lastKey[1] } : null);
+    };
+    return next();
+  }
   r.post('/:arn/clips', clipCreateRateLimit, publisherAuth, express.json({ limit: '4kb' }), createClip(deps));
-  r.get('/:arn/clips', readAuth, listClips(deps));
+  r.get('/:arn/clips', readAuth, paginateClipList, listClips(deps));
   r.get('/:arn/clips/:clipId', readAuth, getClip(deps));
   r.get('/:arn/clips/:clipId/download', mediaReadAuth, downloadClip(deps));
   r.delete('/:arn/clips/:clipId', publisherAuth, deleteClip(deps));
@@ -2754,9 +2947,6 @@ module.exports = (deps) => {
   // presents an ADMIN_TOKEN.  See WSG-INTEGRATION-SCOPE-2026-06-13.md §5 Q1.
   r.get('/:arn/ready', adminAuth, producersModule.readinessHandler(deps));
 
-  // Channel-scoped media transport API (mediasoup-client compatible).
-  r.use('/:arn', channelTransports(deps));
-
   return r;
 };
 
@@ -2764,3 +2954,5 @@ module.exports = (deps) => {
 // constructing the full express router (auth + rate-limit + quota stack).
 module.exports.makeWhipHandler = makeWhipHandler;
 module.exports.shouldReleaseArnOnDelete = shouldReleaseArnOnDelete;
+module.exports.isSinglePublisherChannel = isSinglePublisherChannel;
+module.exports.STREAM_KEY_PUBLISHER_ID = STREAM_KEY_PUBLISHER_ID;

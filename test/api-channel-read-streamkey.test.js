@@ -49,6 +49,8 @@ async function main() {
   const channelStore = {
     get: async (arn) => (arn === ARN ? clone() : null),
     list: async () => [clone()],
+    // GET /api/channels reads one page (ChannelStore.listPage).
+    listPage: async () => ({ items: [clone()], next: null }),
     resolveByKey: async (key) => (key === 'sk_secret' ? clone() : null),
   };
   const router = require('../src/api/channels/index.js')({ channelStore });

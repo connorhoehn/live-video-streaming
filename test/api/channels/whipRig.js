@@ -66,15 +66,19 @@ function makeWhipRig(arn) {
         const id = `transport-${++serial}`;
         const observer = new EventEmitter();
         const transport = {
-          id, observer, closed: false, appData: { producers: new Map() },
+          id, observer, closed: false, dtlsState: 'connected', appData: { producers: new Map() },
           close() {
             if (this.closed) return;
             this.closed = true;
+            // As in mediasoup, closing a transport closes its producers.
+            for (const p of this.appData.producers.values()) p.close();
             const fire = () => observer.emit('close');
             if (rig.deferClose) deferred.push(fire); else fire();
           },
         };
-        transports.set(id, { transport, type: 'producer', roomId, participantId });
+        // createdAt is strictly increasing so "newest session" is
+        // deterministic even when two publishes land in the same millisecond.
+        transports.set(id, { transport, type: 'producer', roomId, participantId, createdAt: new Date(Date.now() + serial) });
         observer.once('close', () => transports.delete(id));
         return {
           id,
@@ -87,7 +91,7 @@ function makeWhipRig(arn) {
       async connectTransport() {},
       async createProducer(transportId, data) {
         const producer = {
-          id: `producer-${++serial}`, ...data, closed: false,
+          id: `producer-${++serial}`, ...data, closed: false, transportId,
           observer: new EventEmitter(), on() {}, off() {}, async enableTraceEvent() {},
           close() { if (!this.closed) { this.closed = true; this.observer.emit('close'); } },
         };
@@ -98,7 +102,10 @@ function makeWhipRig(arn) {
       },
       getProducer(id) { return producers.get(id); },
       getTransport(id) { return transports.get(id); },
-      getTransportForProducer() { return { transport: { dtlsState: 'connected' } }; },
+      getTransportForProducer(producerId) {
+        const p = producers.get(producerId);
+        return (p && transports.get(p.transportId)) || null;
+      },
       getTransportsByParticipant() {
         const out = {};
         for (const [id, e] of transports) {

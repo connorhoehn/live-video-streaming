@@ -146,15 +146,16 @@ resources). Pass the ARN URL-encoded in every channel-scoped endpoint:
 
 ```
 POST /api/channels                                  # create
-GET  /api/channels                                  # list
+GET  /api/channels                                  # list (paginated, below)
 GET  /api/channels/:arn                             # get
+PATCH /api/channels/:arn                            # update name, type, authorized, tags, webhookUrl, thumbnailConfig
 DELETE /api/channels/:arn                           # delete
 POST /api/channels/:arn/whip                        # publish (SDP body)
 POST /api/channels/:arn/whep                        # subscribe (SDP body)
 PATCH  /api/channels/:arn/whep/:transportId         # trickle ICE / ICE restart (draft-ietf-wish-whep-03 §4.4)
 DELETE /api/channels/:arn/whep/:transportId         # tear down WHEP session (§4.2)
 GET  /api/channels/:arn/hls/playlist.m3u8           # HLS pull
-GET  /api/channels/:arn/recordings                  # list recordings
+GET  /api/channels/:arn/recordings                  # list recordings (paginated, below)
 POST /api/channels/:arn/timed-metadata              # inject metadata
 POST /api/channels/:arn/clips                       # cut a clip from a recording
 POST /api/channels/:arn/stream/stop                 # StopStream (ops token)
@@ -171,6 +172,73 @@ that does not own it replies `307` with `Location:
 needs `-L`). `POST /api/sessions/:id/end` and `DELETE
 /api/admin/channels/:arn/participants/:participantId` are relayed to the
 owner server-side, so the caller sees one response.
+
+### Updating a channel and tags
+
+`PATCH /api/channels/:arn` with any of `{ name, type, authorized, tags,
+webhookUrl, thumbnailConfig }` updates those fields in one write. Each field
+follows the same rule as its single-field route (`PUT /:arn/type`,
+`/authorized`, `/webhook`, `/thumbnail-config`); a body with any invalid
+field changes nothing. `recordingConfiguration` is not accepted here (its
+`PUT /:arn/recording-config` starts and stops recordings), and neither is any
+other field: both are `400`. Credential: the channel's stream key, the admin
+token or the ops token. Each changed field sends a `channel.updated` webhook.
+
+`tags` is a string-to-string map with IVS's limits: at most 50 entries, keys
+1–128 characters and not starting with `aws:`, values up to 256 characters.
+It can be set at `POST /api/channels` and with `PATCH`, where it replaces the
+whole map (`{}` clears it). Tags are returned to the channel's owner (stream
+key, admin token, `GET /api/channels`), not to participant or playback
+tokens, which get the reduced viewer view of the channel.
+
+Not implemented: IVS channel types for latency mode, ingest bitrate caps and
+transcode presets. Those fields would have no effect, so they are refused.
+
+### Pagination
+
+`GET /api/channels`, `GET /:arn/recordings`, `GET /:arn/clips` and
+`GET /:arn/chat/bans` take IVS-style `maxResults` (1–100, default 50) and
+`nextToken` query parameters:
+
+- **With either parameter** the answer is `{ "<channels|recordings|clips|bans>": [...], "nextToken": "..." }`;
+  `nextToken` is present only when there are more items. Pass it back
+  unchanged; it is opaque and only valid for the list that issued it. A page
+  may hold fewer than `maxResults` items while a `nextToken` is present.
+- **With neither** the answer is the bare array these endpoints always
+  returned, so existing callers keep working, but it is capped at 1000 items.
+  When the cap cuts it short the response carries `X-LVS-Truncated: true`
+  and `X-LVS-Next-Token: <token>`; pass that as `nextToken` to continue.
+
+Order and what a walk sees while the list changes:
+
+| List | Order | Guarantee |
+|---|---|---|
+| channels | fixed internal order (bucket, ARN) | Each channel that exists for the whole walk appears exactly once; one created mid-walk may or may not appear; a deleted one disappears. |
+| recordings | oldest finished first (the index order) | Each recording present for the whole walk appears once, and recordings finished during the walk are included at the end. If the recording a token points at is removed by retention or the 500-entry index cap, the walk resumes at the next later recording. |
+| clips | newest first | Each clip present for the whole walk appears once; clips created during the walk are not part of it. |
+| bans | by user id | Each ban present for the whole walk appears once; a ban added mid-walk appears only if its user id sorts after the last one returned; lifted or expired bans disappear. |
+
+### Encoder reconnects
+
+A WHIP publish with the stream key (or admin token) and no `?participantId=`
+is keyed under one stable participant id, `whip-publisher`, **when the
+channel is single-publisher by its configuration**: its recording profile is
+`broadcast` (set it at create with `recordingConfiguration.recordingProfile`).
+An encoder that drops and publishes again then replaces its previous session
+immediately: the old transport closes, its producers send
+`producer.removed`, its stream-quota slot is released, and new WHEP viewers
+get the new session. On every other channel (no profile, `hangout`, `dm`,
+stages) each anonymous stream-key publish is its own participant
+`whip-<ms timestamp>`, so several encoders can publish at once; the old
+session of a reconnecting encoder there lives on until ICE consent expires.
+An explicit `?participantId=` always wins, and a second publish under the
+same id replaces the first on any channel.
+
+WHEP picks the newest live publisher session, and takes audio and video from
+the same session when one has both. A viewer already attached to the old
+session loses media when it is replaced: its consumers close. Viewers on the
+stage socket (lvs-client) see `producer.removed` and re-subscribe on their
+own; a plain WHEP player has to POST a new WHEP offer.
 
 ### Timed metadata
 
@@ -371,7 +439,7 @@ Metrics for each:
 
 ### Admin endpoints (`Authorization: Bearer $ADMIN_TOKEN`)
 
-- `GET /api/channels` — list all channels
+- `GET /api/channels` — list channels (paginated, see Pagination above)
 - `POST /api/admin/cleanup/all` — prune stale cluster nodes + orphan
   recordings; needs `OPS_TOKEN` (or `ADMIN_TOKEN` while `OPS_TOKEN` is unset)
 - `DELETE /api/admin/channels/:arn/participants/:participantId` — admin

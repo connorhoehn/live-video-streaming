@@ -92,6 +92,18 @@ function makeMockRedis() {
       if (!storage.sortedSets[key]) return null;
       const item = storage.sortedSets[key].find(i => i.value === value);
       return item ? item.score : null;
+    },
+    // MULTI: queue commands, run them in order on exec (node-redis shape).
+    multi() {
+      const client = this;
+      const queued = [];
+      const m = new Proxy({}, {
+        get(_, name) {
+          if (name === 'exec') return async () => { const out = []; for (const [n, a] of queued) out.push(await client[n](...a)); return out; };
+          return (...args) => { queued.push([name, args]); return m; };
+        },
+      });
+      return m;
     }
   };
 }

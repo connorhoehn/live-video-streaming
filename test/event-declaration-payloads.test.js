@@ -73,25 +73,9 @@ const FIXTURES = [
     payload: { channelArn: ARN, participantId: 'member-1', kind: 'video', producerId: 'p-1' },
   },
   {
-    event: 'sfu.stream.started',
-    site: 'api/channels/transports.js produce — participantId omitted from the body, recovered from the transport',
-    payload: { channelArn: ARN, participantId: 'anon-1757000000000-42', kind: 'audio', producerId: 'p-2' },
-  },
-  {
-    event: 'sfu.stream.started',
-    site: 'api/channels/transports.js produce — defensive: neither the body nor the transport had one '
-      + '(unreachable via POST /transports, which always assigns; the emit site logs a warning and sends nothing)',
-    payload: { channelArn: ARN, participantId: undefined, kind: 'audio', producerId: 'p-2' },
-  },
-  {
     event: 'sfu.stream.ended',
     site: 'api/channels/index.js:644 — producer observer close',
     payload: { channelArn: ARN, participantId: 'member-1', kind: 'video', producerId: 'p-1' },
-  },
-  {
-    event: 'sfu.stream.ended',
-    site: 'api/channels/transports.js produce-close — participantId recovered from the transport',
-    payload: { channelArn: ARN, participantId: 'anon-1757000000000-42', kind: 'audio', producerId: 'p-2' },
   },
   {
     event: 'sfu.stream.health.degraded',
@@ -277,26 +261,9 @@ const FIXTURES = [
     },
   },
   {
-    event: 'sfu.producer.added',
-    site: 'api/channels/transports.js produce — no userId, no state; participantId from the transport when the body omits it',
-    payload: {
-      channelArn: ARN,
-      producerId: 'p-2',
-      kind: 'audio',
-      participantId: 'anon-1757000000000-42',
-      displayName: undefined,
-      isPiped: false,
-    },
-  },
-  {
     event: 'sfu.producer.removed',
     site: 'api/channels/index.js:624',
     payload: { channelArn: ARN, producerId: 'p-1', kind: 'video', participantId: 'member-1' },
-  },
-  {
-    event: 'sfu.producer.removed',
-    site: 'api/channels/transports.js produce-close — participantId from the transport',
-    payload: { channelArn: ARN, producerId: 'p-2', kind: 'audio', participantId: 'anon-1757000000000-42' },
   },
   {
     event: 'sfu.recording.state.changed',

@@ -1,10 +1,10 @@
 // Redis-backed Channels store (IVS-shaped resource).
 // Key layout:
-//   channel:<arn>            HASH of {arn, name, streamKey, createdAt, ingestEndpoint, playbackUrl, webhookUrl?, recordingConfiguration?, thumbnailConfig?}
+//   channel:<arn>            HASH of {arn, name, streamKey, createdAt, ingestEndpoint, playbackUrl, webhookUrl?, recordingConfiguration?, thumbnailConfig?, tags?}
 //   streamkey:<key>          STRING -> arn (reverse lookup for ingest auth)
 //   channel:bucket:<n>       SET of arns assigned to this bucket (0-63, dual-write)
 //
-// recordingConfiguration / thumbnailConfig are stored as JSON strings; decoded on read.
+// recordingConfiguration / thumbnailConfig / tags are stored as JSON strings; decoded on read.
 //
 // Bucket index (Wave 8 Stream 8.1 — T2-1 fix):
 //
@@ -133,15 +133,53 @@ function decodeThumbnailConfig(raw) {
   }
 }
 
+// Tags: a string→string map (IVS limits, enforced at the API by
+// validateTags). Stored as a JSON string; a missing or unreadable field
+// reads as {} so every channel has a tags object.
+function decodeTags(raw) {
+  if (!raw) return {};
+  try {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(parsed)) if (typeof v === 'string') out[k] = v;
+    return out;
+  } catch (_) {
+    return {};
+  }
+}
+
+const TAG_LIMITS = Object.freeze({ maxTags: 50, maxKeyLength: 128, maxValueLength: 256 });
+
+/**
+ * Validate a channel `tags` value against IVS's limits: an object of at most
+ * 50 string→string entries, keys 1–128 characters, values 0–256 characters,
+ * and no key starting with `aws:` (reserved in IVS). Returns an error
+ * message, or null when valid.
+ */
+function validateTags(tags) {
+  if (!tags || typeof tags !== 'object' || Array.isArray(tags)) return 'tags must be an object of string keys to string values';
+  const entries = Object.entries(tags);
+  if (entries.length > TAG_LIMITS.maxTags) return `tags may hold at most ${TAG_LIMITS.maxTags} entries`;
+  for (const [k, v] of entries) {
+    if (k.length < 1 || k.length > TAG_LIMITS.maxKeyLength) return `tag keys must be 1-${TAG_LIMITS.maxKeyLength} characters`;
+    if (k.toLowerCase().startsWith('aws:')) return 'tag keys may not start with "aws:"';
+    if (typeof v !== 'string') return `tag "${k}" must have a string value`;
+    if (v.length > TAG_LIMITS.maxValueLength) return `tag values must be at most ${TAG_LIMITS.maxValueLength} characters`;
+  }
+  return null;
+}
+
 function normalizeChannel(data) {
   if (!data || !data.arn) return null;
-  const { recordingConfiguration, thumbnailConfig, authorized, type, ...rest } = data;
+  const { recordingConfiguration, thumbnailConfig, authorized, type, tags, ...rest } = data;
   return {
     ...rest,
     recordingConfiguration: decodeRecordingConfig(recordingConfiguration),
     thumbnailConfig: decodeThumbnailConfig(thumbnailConfig),
     authorized: authorized === 'true' || authorized === true,
-    type: type === 'PRIVATE' ? 'PRIVATE' : 'STANDARD'
+    type: type === 'PRIVATE' ? 'PRIVATE' : 'STANDARD',
+    tags: decodeTags(tags),
   };
 }
 
@@ -162,13 +200,14 @@ class ChannelStore {
   get connected() { return this.redis && this.redis.connected; }
   get client() { return this.redis.client; }
 
-  async create({ name, webhookUrl, recordingConfiguration, thumbnailConfig, authorized, type }) {
+  async create({ name, webhookUrl, recordingConfiguration, thumbnailConfig, authorized, type, tags }) {
     if (!this.connected) throw new Error('Redis not connected');
     const arn = newArn();
     const streamKey = newStreamKey();
     const recCfg = decodeRecordingConfig(recordingConfiguration);
     const thumbCfg = decodeThumbnailConfig(thumbnailConfig);
     const channelType = type === 'PRIVATE' ? 'PRIVATE' : 'STANDARD';
+    const channelTags = decodeTags(tags);
     const channel = {
       arn,
       name: name || arn.split('/').pop(),
@@ -180,7 +219,8 @@ class ChannelStore {
       recordingConfiguration: JSON.stringify(serializeRecordingConfig(recCfg)),
       thumbnailConfig: JSON.stringify(thumbCfg),
       authorized: authorized ? 'true' : 'false',
-      type: channelType
+      type: channelType,
+      tags: JSON.stringify(channelTags),
     };
     await this.client.hSet(`channel:${arn}`, channel);
     await this.client.set(`streamkey:${streamKey}`, arn);
@@ -189,7 +229,32 @@ class ChannelStore {
     // (the channel HASH is the source of truth; the bucket SET is a fast-path
     // index for list()).
     try { await this.client.sAdd(bucketKey(arn), arn); } catch (_) { /* best-effort */ }
-    return { ...channel, recordingConfiguration: recCfg, thumbnailConfig: thumbCfg, authorized: Boolean(authorized), type: channelType };
+    return { ...channel, recordingConfiguration: recCfg, thumbnailConfig: thumbCfg, authorized: Boolean(authorized), type: channelType, tags: channelTags };
+  }
+
+  /**
+   * Apply several mutable fields in one HSET (atomic in Redis), for
+   * PATCH /api/channels/:arn. Accepts name, type, authorized, tags,
+   * webhookUrl and thumbnailConfig; the caller validates the values
+   * (src/api/channels/index.js). Other keys are ignored. Recording
+   * configuration is not accepted: its own route has side effects.
+   *
+   * @returns {Promise<object|null>} the updated channel, null if not found
+   */
+  async update(arn, fields) {
+    if (!this.connected) return null;
+    const ch = await this.get(arn);
+    if (!ch) return null;
+    const f = fields || {};
+    const write = {};
+    if (f.name !== undefined) write.name = String(f.name);
+    if (f.type !== undefined) write.type = f.type === 'PRIVATE' ? 'PRIVATE' : 'STANDARD';
+    if (f.authorized !== undefined) write.authorized = f.authorized ? 'true' : 'false';
+    if (f.tags !== undefined) write.tags = JSON.stringify(decodeTags(f.tags));
+    if (f.webhookUrl !== undefined) write.webhookUrl = f.webhookUrl || '';
+    if (f.thumbnailConfig !== undefined) write.thumbnailConfig = JSON.stringify(decodeThumbnailConfig(f.thumbnailConfig));
+    if (Object.keys(write).length) await this.client.hSet(`channel:${arn}`, write);
+    return this.get(arn);
   }
 
   async setWebhookUrl(arn, url) {
@@ -352,6 +417,87 @@ class ChannelStore {
     return out;
   }
 
+  /**
+   * One page of channels, without the stream key, for GET /api/channels.
+   *
+   * Walk order is (bucket index, ARN): both are fixed for a channel's
+   * lifetime, so the cursor `{ b, a }` (the last bucket and ARN returned)
+   * stays valid however channels are created or deleted in between. A
+   * channel that exists for the whole walk is returned exactly once; one
+   * created during the walk is returned only if it sorts after the cursor;
+   * a deleted one is not returned once its row is gone. Only the ARNs of the
+   * buckets walked are read, plus one HGETALL per channel on the page (sent
+   * together, so node-redis pipelines them). A page can hold fewer than
+   * maxResults channels when bucket members have no row (dual-write skew);
+   * the cursor still advances.
+   *
+   * @param {{ maxResults: number, after?: { b: number, a: string } | null }} opts
+   * @returns {Promise<{ items: object[], next: { b: number, a: string } | null }>}
+   */
+  async listPage({ maxResults, after = null }) {
+    if (!this.connected) return { items: [], next: null };
+    if (!CHANNEL_STORE_USE_BUCKET) return this._pageInMemory(await this._listLegacy(), maxResults, after);
+
+    const refs = [];
+    let anyMember = false;
+    const firstBucket = after ? after.b : 0;
+    // Fetch bucket memberships a few at a time until the page (+1, to know
+    // whether there is more) is filled.
+    const CHUNK = 8;
+    for (let b = firstBucket; b < BUCKET_COUNT && refs.length <= maxResults; b += CHUNK) {
+      const ids = [];
+      for (let i = b; i < Math.min(b + CHUNK, BUCKET_COUNT); i++) ids.push(i);
+      const sets = await Promise.all(ids.map((i) => this.client.sMembers(`${BUCKET_KEY_PREFIX}${i}`)));
+      for (let j = 0; j < ids.length && refs.length <= maxResults; j++) {
+        const members = (Array.isArray(sets[j]) ? sets[j] : []).slice().sort();
+        if (members.length) anyMember = true;
+        for (const arn of members) {
+          if (after && ids[j] === after.b && arn <= after.a) continue;
+          refs.push({ b: ids[j], a: arn });
+          if (refs.length > maxResults) break;
+        }
+      }
+    }
+
+    // Same migration guard as _listBucket: an empty index while channel rows
+    // exist means old pods are not dual-writing yet; serve from the rows.
+    if (!after && !anyMember) {
+      let legacyCount = 0;
+      try {
+        legacyCount = (await this.client.keys('channel:*'))
+          .filter((k) => k.startsWith('channel:') && !k.startsWith(BUCKET_KEY_PREFIX)).length;
+      } catch (_) { /* best-effort */ }
+      if (legacyCount > 0) return this._pageInMemory(await this._listLegacy(), maxResults, null);
+    }
+
+    const pageRefs = refs.slice(0, maxResults);
+    const rows = await Promise.all(pageRefs.map((r) => this.client.hGetAll(`channel:${r.a}`)));
+    const items = [];
+    for (const data of rows) {
+      const ch = normalizeChannel(data);
+      if (!ch) continue;
+      const { streamKey, ...rest } = ch;
+      items.push(rest);
+    }
+    const last = pageRefs[pageRefs.length - 1];
+    return { items, next: refs.length > maxResults && last ? { b: last.b, a: last.a } : null };
+  }
+
+  // Page an already-loaded channel list in the same (bucket, ARN) order.
+  _pageInMemory(all, maxResults, after) {
+    const keyed = all.map((ch) => ({ b: fnv1a32(ch.arn) % BUCKET_COUNT, a: ch.arn, ch }))
+      .sort((x, y) => (x.b - y.b) || (x.a < y.a ? -1 : x.a > y.a ? 1 : 0));
+    const rest = after
+      ? keyed.filter((k) => k.b > after.b || (k.b === after.b && k.a > after.a))
+      : keyed;
+    const page = rest.slice(0, maxResults);
+    const last = page[page.length - 1];
+    return {
+      items: page.map((k) => k.ch),
+      next: rest.length > maxResults && last ? { b: last.b, a: last.a } : null,
+    };
+  }
+
   async delete(arn) {
     if (!this.connected) return false;
     const ch = await this.get(arn);
@@ -402,3 +548,5 @@ module.exports.BUCKET_COUNT = BUCKET_COUNT;
 module.exports.BUCKET_KEY_PREFIX = BUCKET_KEY_PREFIX;
 module.exports.bucketKey = bucketKey;
 module.exports.fnv1a32 = fnv1a32;
+module.exports.validateTags = validateTags;
+module.exports.TAG_LIMITS = TAG_LIMITS;

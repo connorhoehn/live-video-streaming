@@ -30,9 +30,10 @@ const interPodHop = require('../../cluster/interPodHop');
  * Find a producer of `kind` for the channel, optionally restricted to a
  * specific publisher's `participantId`.
  *
- * Without participantId: returns the first matching producer (legacy
- *   behavior — fine for single-publisher channels, ambiguous for IVS Stages
- *   multi-publisher scenarios).
+ * Without participantId: returns the newest matching producer (the most
+ *   recent publisher session) — right for single-publisher channels, where an
+ *   older session is a dead one, and ambiguous for IVS Stages multi-publisher
+ *   scenarios, which name the publisher.
  *
  * With participantId: returns only that participant's producer. This is what
  *   IVS Stages auto-subscribe flows need — Stage SDK shim consumers WHEP
@@ -240,58 +241,102 @@ function adaptRtpCapabilitiesToOffer(routerCaps, parsedMedia) {
   return { ...routerCaps, codecs, headerExtensions };
 }
 
+// When a producer's publisher session started: the creation time of its
+// WebRTC transport (one transport per WHIP), else when the producer was
+// registered in the room. 0 when neither is known.
+function _sessionStartMs(tInfo, roomProducer) {
+  const at = tInfo && tInfo.createdAt;
+  if (at instanceof Date) return at.getTime();
+  if (typeof at === 'number') return at;
+  const ts = roomProducer && roomProducer.timestamp;
+  if (ts instanceof Date) return ts.getTime();
+  if (typeof ts === 'number') return ts;
+  return 0;
+}
+
+/**
+ * Every live, DTLS-usable local producer of `kind` for the channel that
+ * passes the target / exclude filters, NEWEST publisher session first.
+ * Each entry: { producerId, participantId, sessionId } where sessionId is the
+ * publisher's transport id (null when unknown).
+ *
+ * Newest first because an encoder or browser that reconnects publishes a new
+ * session while the old one can linger until ICE consent expires (or until
+ * supersedePublisher.js retires it); the old one is the dead one.
+ */
+function _localProducerCandidates(deps, arn, kind, participantId, exclude, diag) {
+  const room = deps.roomManager.getRoom(arn);
+  if (!room) return [];
+  const out = [];
+  let seq = 0;
+  for (const [pid, part] of room.participants) {
+    if (participantId && pid !== participantId) {
+      diag.filteredByTarget = true;
+      continue;
+    }
+    if (_matchesExcluded(pid, exclude)) {
+      diag.filteredByExclude = true;
+      continue;
+    }
+    for (const p of part.producers.values()) {
+      if (p.kind !== kind) continue;
+      const live = deps.transportManager && deps.transportManager.getProducer(p.id);
+      if (!live || live.closed) continue;
+      // Skip producers whose transport hasn't started DTLS yet ('new').
+      // Accept 'connecting' — mediasoup's consume() waits for DTLS to
+      // complete before forwarding RTP, so we don't need to gate here.
+      const tInfo = deps.transportManager.getTransportForProducer(p.id);
+      const dtlsState = tInfo && tInfo.transport ? tInfo.transport.dtlsState : null;
+      if (dtlsState) diag.dtlsStatesSeen.push(dtlsState);
+      if (dtlsState && dtlsState !== 'connected' && dtlsState !== 'connecting') {
+        // Producer present for the requested target+kind but its
+        // PeerConnection is `new` (or `closed`/`failed`). The CALLER
+        // should differentiate: if `participantId` was set and we saw
+        // a `new` dtlsState here, this is a transient race not a
+        // missing producer.
+        diag.foundButNotReady = true;
+        continue;
+      }
+      out.push({
+        producerId: p.id,
+        participantId: pid,
+        sessionId: (tInfo && tInfo.transport && tInfo.transport.id) || null,
+        _at: _sessionStartMs(tInfo, p),
+        _seq: seq++,
+      });
+    }
+  }
+  // Newest session first; among equal start times, the later-registered one.
+  out.sort((a, b) => (b._at - a._at) || (b._seq - a._seq));
+  return out;
+}
+
 function findProducerOfKind(deps, arn, kind, participantId, opts) {
   const exclude = opts && opts.exclude;
-  const room = deps.roomManager.getRoom(arn);
+  const preferSessionId = opts && opts.preferSessionId;
   const diag = {
     foundButNotReady: false,
     dtlsStatesSeen: [],
     filteredByExclude: false,
     filteredByTarget: false,
   };
-  if (room) {
-    for (const [pid, part] of room.participants) {
-      if (participantId && pid !== participantId) {
-        diag.filteredByTarget = true;
-        continue;
-      }
-      if (_matchesExcluded(pid, exclude)) {
-        diag.filteredByExclude = true;
-        continue;
-      }
-      for (const p of part.producers.values()) {
-        if (p.kind !== kind) continue;
-        const live = deps.transportManager && deps.transportManager.getProducer(p.id);
-        if (!live || live.closed) continue;
-        // Skip producers whose transport hasn't started DTLS yet ('new').
-        // Accept 'connecting' — mediasoup's consume() waits for DTLS to
-        // complete before forwarding RTP, so we don't need to gate here.
-        const tInfo = deps.transportManager.getTransportForProducer(p.id);
-        const dtlsState = tInfo && tInfo.transport ? tInfo.transport.dtlsState : null;
-        if (dtlsState) diag.dtlsStatesSeen.push(dtlsState);
-        if (dtlsState && dtlsState !== 'connected' && dtlsState !== 'connecting') {
-          // Producer present for the requested target+kind but its
-          // PeerConnection is `new` (or `closed`/`failed`). The CALLER
-          // should differentiate: if `participantId` was set and we saw
-          // a `new` dtlsState here, this is a transient race not a
-          // missing producer.
-          diag.foundButNotReady = true;
-          continue;
-        }
-        return [{ producerId: p.id, participantId: pid }, diag];
-      }
-    }
+  const candidates = _localProducerCandidates(deps, arn, kind, participantId, exclude, diag);
+  if (candidates.length) {
+    const pick = (preferSessionId && candidates.find((c) => c.sessionId === preferSessionId)) || candidates[0];
+    return [{ producerId: pick.producerId, participantId: pick.participantId }, diag];
   }
-  // Fallback: piped producers from other nodes (registered in meshPipeManager).
+  // Fallback: piped producers from other nodes (registered in meshPipeManager),
+  // newest pipe first (pipes are registered in arrival order).
   // Fast path: O(per-arn pipes) via the Wave 6 Stream A6 secondary arn index.
   if (deps.meshPipeManager) {
     const mpm = deps.meshPipeManager;
+    let newest = null;
     if (typeof mpm.pipedProducersForArn === 'function') {
       for (const { producerId: id, info } of mpm.pipedProducersForArn(arn)) {
         if (info.kind !== kind) continue;
         if (participantId && info.participantId !== participantId) continue;
         if (_matchesExcluded(info.participantId, exclude)) continue;
-        return [{ producerId: id, participantId: info.participantId }, diag];
+        newest = { producerId: id, participantId: info.participantId };
       }
     } else if (mpm.pipedProducers) {
       // Back-compat fallback for older test mocks.
@@ -299,11 +344,33 @@ function findProducerOfKind(deps, arn, kind, participantId, opts) {
         if (info.roomId !== arn || info.kind !== kind) continue;
         if (participantId && info.participantId !== participantId) continue;
         if (_matchesExcluded(info.participantId, exclude)) continue;
-        return [{ producerId: id, participantId: info.participantId }, diag];
+        newest = { producerId: id, participantId: info.participantId };
       }
     }
+    if (newest) return [newest, diag];
   }
   return [null, diag];
+}
+
+/**
+ * The publisher session a WHEP should take all of its kinds from: the newest
+ * local session that has a usable producer for EVERY kind in `kinds`, so a
+ * viewer never gets audio from one session and video from another while a
+ * consistent pair exists. Null when no single session covers every kind
+ * (each kind then falls back to its own newest producer).
+ */
+function choosePublisherSession(deps, arn, kinds, participantId, opts) {
+  const exclude = opts && opts.exclude;
+  const wanted = [...new Set(kinds)].filter((k) => k === 'audio' || k === 'video');
+  if (wanted.length === 0) return null;
+  const scratch = { foundButNotReady: false, dtlsStatesSeen: [], filteredByExclude: false, filteredByTarget: false };
+  const perKind = wanted.map((k) => _localProducerCandidates(deps, arn, k, participantId, exclude, scratch));
+  // Sessions in newest-first order, as seen for the first kind.
+  for (const c of perKind[0]) {
+    if (!c.sessionId) continue;
+    if (perKind.every((list) => list.some((o) => o.sessionId === c.sessionId))) return c.sessionId;
+  }
+  return null;
 }
 
 // Close the consumer transport of a WHEP that did not answer 201. Closing it
@@ -663,8 +730,8 @@ module.exports = (deps) => {
     // ?participantId=X / ?memberId=X (or JWT participantId / mid claim)
     // selects a specific publisher to consume. Wave 5 added memberId as
     // an alias — same identity, two URL names during the compat window.
-    // Without either, findProducerOfKind returns the first matching
-    // producer in the room — fine for single-publisher channels,
+    // Without either, findProducerOfKind returns the newest matching
+    // producer in the room — right for single-publisher channels,
     // ambiguous for multi-publisher.
     const targetParticipantId =
       (req.query && typeof req.query.memberId === 'string' && req.query.memberId.trim())
@@ -795,6 +862,17 @@ module.exports = (deps) => {
     await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
     req.log.info('WHEP DTLS connect success');
 
+    // Take every kind from one publisher session when one has them all
+    // (choosePublisherSession): the newest. A reconnected publisher's old
+    // session may still be live for a moment and must not supply one kind.
+    const publisherSessionId = choosePublisherSession(
+      deps, arn,
+      parsed.media
+        .filter((m) => (m.type === 'audio' || m.type === 'video') && m.port !== 0 && m.direction !== 'inactive')
+        .map((m) => m.type),
+      targetParticipantId, { exclude: excludeParticipantId },
+    );
+
     // For each m-line in the offer, find a matching producer and consume.
     const consumers = [];
     const producerSurrogates = []; // shape buildAnswer expects
@@ -836,7 +914,9 @@ module.exports = (deps) => {
         producerSurrogates.push(null);
         continue;
       }
-      const [found, diag] = findProducerOfKind(deps, arn, m.type, targetParticipantId, { exclude: excludeParticipantId });
+      const [found, diag] = findProducerOfKind(deps, arn, m.type, targetParticipantId, {
+        exclude: excludeParticipantId, preferSessionId: publisherSessionId,
+      });
       if (!found) {
         // W5 — distinguish "no producers exist" from "all producers filtered
         // by exclude" from "producer there but DTLS not ready". The
@@ -1550,3 +1630,5 @@ module.exports = (deps) => {
 
 module.exports.computeSustainedPliInterval = computeSustainedPliInterval;
 module.exports.parsePreferLayer = parsePreferLayer;
+module.exports.findProducerOfKind = findProducerOfKind;
+module.exports.choosePublisherSession = choosePublisherSession;

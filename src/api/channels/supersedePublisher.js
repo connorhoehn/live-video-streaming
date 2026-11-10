@@ -10,9 +10,9 @@
  * its transport lingers until ICE consent expires (~30–45 s), and until then
  * the participant carries TWO video producers: the dead one first.
  *
- * WHEP's findProducerOfKind returns a participant's first producer of a kind,
- * so every subscriber made in that window consumed the dead producer and the
- * person's tile stayed blank — measured in realtime-examples as "apply B&W
+ * WHEP's findProducerOfKind used to return a participant's first producer of
+ * a kind (it now prefers the newest session), so every subscriber made in
+ * that window consumed the dead producer and the person's tile stayed blank — measured in realtime-examples as "apply B&W
  * right after the call connects and the peer sees nothing" (e2e
  * calls/media-effects-lifecycle T2/T4, audit A10): the previous test in the
  * worker had hard-closed the same two identities in the same DM channel
@@ -22,7 +22,9 @@
  * other producer transports on this channel: they are closed, which closes
  * their producers (producer.removed fans out, and subscribers re-subscribe to
  * the live producer). A `:screen` share is its own participantId, so a camera
- * publish never touches it. Call AFTER the new producers are registered, so
+ * publish never touches it. A stream-key encoder on a single-publisher
+ * channel publishes under one stable id (index.js STREAM_KEY_PUBLISHER_ID),
+ * so its reconnect supersedes the previous session the same way. Call AFTER the new producers are registered, so
  * the participant never drops to zero producers and leaves the room.
  *
  * @param {object} args

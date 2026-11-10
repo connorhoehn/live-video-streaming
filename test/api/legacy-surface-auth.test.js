@@ -1,7 +1,7 @@
 'use strict';
 /**
- * The pre-WHIP HTTP signalling surface is gone, and what remains of the
- * mediasoup-client transport API needs a token scoped to the channel.
+ * The pre-WHIP HTTP signalling surface is gone, including the channel-scoped
+ * mediasoup-client transport API (/api/channels/:arn/transports*).
  *
  * Before: POST /api/transports/consumer|connect|consume took no auth, so a
  * producer id (which the open socket.io dashboard handed out) was enough to
@@ -127,57 +127,41 @@ describe('legacy signalling routes are removed', () => {
   });
 });
 
-describe('channel-scoped transports need a participant token for that channel', () => {
-  const consumePath = (arn, tid) => `/api/channels/${enc(arn)}/transports/${tid}/consume`;
-  const body = (producerId) => ({ producerId, rtpCapabilities: { codecs: [] } });
-  let tokenA;
-  let tokenB;
+describe('the channel-scoped raw transport API is removed', () => {
+  // POST /api/channels/:arn/transports* took the participant id from the
+  // request body, skipped WHIP's stream quota, rate limit and denylist, and
+  // left room participants behind. No client used it; WHIP/WHEP replace it.
+  const tid = 't-a';
+  let publisherToken;
+  let viewerToken;
 
-  before(async () => {
-    tokenA = sign({ arn: ARN, role: 'subscriber', participantId: 'viewer-a' });
-    tokenB = sign({ arn: OTHER_ARN, role: 'subscriber', participantId: 'viewer-b' });
+  before(() => {
+    publisherToken = sign({ arn: ARN, role: 'publisher', participantId: 'alice' });
+    viewerToken = sign({ arn: ARN, role: 'subscriber', participantId: 'viewer-a' });
     calls.createConsumer = 0;
     calls.createConsumerTransport = 0;
     calls.connect = 0;
   });
 
-  it('unauthenticated consume → 401 and no consumer is created', async () => {
-    assert.equal(await call('POST', consumePath(ARN, 't-a'), { body: body('p-alice') }), 401);
-    assert.equal(calls.createConsumer, 0);
-  });
+  for (const [method, suffix, body] of [
+    ['POST', '/transports', { role: 'consumer' }],
+    ['POST', '/transports', { role: 'producer', participantId: 'mallory' }],
+    ['POST', `/transports/${tid}/connect`, { dtlsParameters: {} }],
+    ['POST', `/transports/${tid}/produce`, { kind: 'audio', rtpParameters: {} }],
+    ['POST', `/transports/${tid}/consume`, { producerId: 'p-alice', rtpCapabilities: { codecs: [] } }],
+    ['GET', '/rtpCapabilities', undefined],
+  ]) {
+    it(`${method} /api/channels/:arn${suffix} is gone (404) even with a valid publisher or viewer token`, async () => {
+      const path = `/api/channels/${enc(ARN)}${suffix}`;
+      assert.equal(await call(method, path, { token: publisherToken, body }), 404);
+      assert.equal(await call(method, path, { token: viewerToken, body }), 404);
+      assert.equal(await call(method, path, { token: ADMIN, body }), 404);
+    });
+  }
 
-  it('unauthenticated consumer-transport create → 401', async () => {
-    assert.equal(await call('POST', `/api/channels/${enc(ARN)}/transports`, { body: { role: 'consumer' } }), 401);
+  it('nothing reached the transport manager', () => {
     assert.equal(calls.createConsumerTransport, 0);
-  });
-
-  it('unauthenticated connect → 401', async () => {
-    assert.equal(await call('POST', `/api/channels/${enc(ARN)}/transports/t-a/connect`, { body: { dtlsParameters: {} } }), 401);
     assert.equal(calls.connect, 0);
-  });
-
-  it('a token for another channel → 403', async () => {
-    assert.equal(await call('POST', consumePath(ARN, 't-a'), { token: tokenB, body: body('p-alice') }), 403);
     assert.equal(calls.createConsumer, 0);
-  });
-
-  it('a transport from another channel → 403', async () => {
-    assert.equal(await call('POST', consumePath(ARN, 't-b'), { token: tokenA, body: body('p-alice') }), 403);
-    assert.equal(calls.createConsumer, 0);
-  });
-
-  it("a producer from another channel → 403 (a producer id alone is not enough)", async () => {
-    assert.equal(await call('POST', consumePath(ARN, 't-a'), { token: tokenA, body: body('p-bob') }), 403);
-    assert.equal(calls.createConsumer, 0);
-  });
-
-  it('a scoped token, own transport, own producer → 200', async () => {
-    assert.equal(await call('POST', consumePath(ARN, 't-a'), { token: tokenA, body: body('p-alice') }), 200);
-    assert.equal(calls.createConsumer, 1);
-  });
-
-  it('a scoped token can create a consumer transport', async () => {
-    assert.equal(await call('POST', `/api/channels/${enc(ARN)}/transports`, { token: tokenA, body: { role: 'consumer' } }), 200);
-    assert.equal(calls.createConsumerTransport, 1);
   });
 });
