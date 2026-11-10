@@ -523,3 +523,102 @@ describe('src/api/channels/chatBans.js', () => {
     });
   });
 });
+
+// ── Moderation log ───────────────────────────────────────────────────────────
+// Ban and unban land in the channel's moderation log with the caller as the
+// actor; the log is a record, never a precondition, so a failing log write
+// (rejected promise or synchronous throw) never fails the ban.
+
+describe('chatBans moderation log', () => {
+  const ARN = 'arn:channel:modlog';
+
+  function hubRecording() {
+    const entries = [];
+    return {
+      entries,
+      kickBannedUser() {},
+      async recordModerationAction(arn, entry) { entries.push({ arn, ...entry }); return entry; },
+    };
+  }
+
+  it('a timed ban is logged as BAN_USER with actor, target, reason and duration', async () => {
+    const hub = hubRecording();
+    const deps = { redisMesh: { client: makeMockRedis() }, chatHub: hub };
+    const req = makeMockRequest({ arn: ARN }, { userId: 'carol', reason: 'spam', durationSeconds: 600 });
+    req.authMode = 'streamKey';
+    const res = makeMockResponse();
+    await chatBans.banUser(deps)(req, res);
+    assert.strictEqual(res.getStatus(), 200);
+    assert.deepStrictEqual(hub.entries, [{
+      arn: ARN,
+      action: 'BAN_USER',
+      actor: { userId: 'server', credential: 'streamKey' },
+      target: { userId: 'carol' },
+      reason: 'spam',
+      details: { durationSeconds: 600 },
+    }]);
+  });
+
+  it('a permanent ban by a publisher JWT records the participant and a null duration', async () => {
+    const hub = hubRecording();
+    const deps = { redisMesh: { client: makeMockRedis() }, chatHub: hub };
+    const req = makeMockRequest({ arn: ARN }, { userId: 'dave' });
+    req.authMode = 'jwt';
+    req.token = { sub: 'host-1' };
+    const res = makeMockResponse();
+    await chatBans.banUser(deps)(req, res);
+    assert.strictEqual(res.getStatus(), 200);
+    assert.deepStrictEqual(hub.entries[0].actor, { userId: 'host-1', credential: 'participantToken' });
+    assert.deepStrictEqual(hub.entries[0].details, { durationSeconds: null });
+    assert.strictEqual(hub.entries[0].reason, '');
+  });
+
+  it('an unban is logged as UNBAN_USER', async () => {
+    const hub = hubRecording();
+    const redis = makeMockRedis();
+    await redis.sAdd(`chatbans:${ARN}`, 'erin');
+    const deps = { redisMesh: { client: redis }, chatHub: hub };
+    const req = makeMockRequest({ arn: ARN, userId: 'erin' });
+    req.authMode = 'admin';
+    const res = makeMockResponse();
+    await chatBans.unbanUser(deps)(req, res);
+    assert.strictEqual(res.getStatus(), 204);
+    assert.deepStrictEqual(hub.entries, [{
+      arn: ARN, action: 'UNBAN_USER', actor: { userId: 'server', credential: 'admin' }, target: { userId: 'erin' },
+    }]);
+  });
+
+  it('an unban of a user who is not banned logs nothing', async () => {
+    const hub = hubRecording();
+    const deps = { redisMesh: { client: makeMockRedis() }, chatHub: hub };
+    const res = makeMockResponse();
+    await chatBans.unbanUser(deps)(makeMockRequest({ arn: ARN, userId: 'nobody' }), res);
+    assert.strictEqual(res.getStatus(), 404);
+    assert.strictEqual(hub.entries.length, 0);
+  });
+
+  for (const [label, recordModerationAction] of [
+    ['rejects', async () => { throw new Error('log store down'); }],
+    ['throws synchronously', () => { throw new Error('log store down'); }],
+  ]) {
+    it(`a log write that ${label} does not fail the ban or the unban`, async () => {
+      const redis = makeMockRedis();
+      const deps = { redisMesh: { client: redis }, chatHub: { kickBannedUser() {}, recordModerationAction } };
+      const ban = makeMockResponse();
+      await chatBans.banUser(deps)(makeMockRequest({ arn: ARN }, { userId: 'frank' }), ban);
+      assert.strictEqual(ban.getStatus(), 200);
+      assert.strictEqual(await redis.sIsMember(`chatbans:${ARN}`, 'frank'), true);
+      const unban = makeMockResponse();
+      await chatBans.unbanUser(deps)(makeMockRequest({ arn: ARN, userId: 'frank' }), unban);
+      assert.strictEqual(unban.getStatus(), 204);
+    });
+  }
+
+  it('the real ChatHub.recordModerationAction never rejects, even with its store failing', async () => {
+    const ChatHub = require('../../../src/chat/ChatHub');
+    const hub = new ChatHub({});
+    hub.moderationLog.record = async () => { throw new Error('boom'); };
+    assert.strictEqual(await hub.recordModerationAction(ARN, { action: 'BAN_USER' }), null);
+    hub.closeAll();
+  });
+});

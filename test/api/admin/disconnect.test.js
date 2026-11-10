@@ -74,8 +74,8 @@ function makeMockChatHub() {
 
   return {
     disconnected,
-    async disconnectUser({ arn, userId, reason }) {
-      disconnected.push({ arn, userId, reason });
+    async disconnectUser({ arn, userId, reason, actor }) {
+      disconnected.push({ arn, userId, reason, actor });
       return 1; // Number of connections closed
     }
   };
@@ -385,6 +385,8 @@ describe('src/api/admin/disconnect.js', () => {
       assert.strictEqual(hub.disconnected.length, 1);
       assert.strictEqual(hub.disconnected[0].userId, 'u456');
       assert.strictEqual(hub.disconnected[0].reason, 'violation');
+      // The moderation log attributes the kick to the operator credential.
+      assert.deepStrictEqual(hub.disconnected[0].actor, { userId: 'server', credential: 'admin' });
     });
 
     it('uses default reason when not provided', async () => {

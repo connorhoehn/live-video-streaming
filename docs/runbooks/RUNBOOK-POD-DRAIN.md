@@ -84,9 +84,13 @@ curl -s -H "Authorization: Bearer $ADMIN_TOKEN" localhost:3901/api/debug/state \
 curl -sX POST -H "Authorization: Bearer ${OPS_TOKEN:-$ADMIN_TOKEN}" localhost:3901/api/admin/lifecycle/drain
 
 # 3. Optional: end busy streams first so their recordings finalize while you
-#    watch, instead of inside the shutdown budget. Acts on this pod's state
-#    (404 if no owner is known, 409 if the channel is already offline here).
-curl -sX POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+#    watch, instead of inside the shutdown budget. StopStream needs the ops
+#    credential (OPS_TOKEN, or ADMIN_TOKEN while OPS_TOKEN is unset; the admin
+#    token gets 401 once OPS_TOKEN is set). It acts on the channel owner's
+#    state: if this pod does not own the channel it answers 307 to
+#    /api/proxy/<owner>/..., which -L follows (curl keeps POST on a 307).
+#    404 if no owner is known, 409 if the channel is already offline.
+curl -sLX POST -H "Authorization: Bearer ${OPS_TOKEN:-$ADMIN_TOKEN}" \
   "localhost:3901/api/channels/$(printf %s "$ARN" | jq -sRr @uri)/stream/stop"
 
 # 4. Delete the pod (preStop + SIGTERM follow), or roll the whole set.

@@ -110,7 +110,7 @@ const disconnectChatUser = (deps) => async (req, res) => {
       return res.status(503).json({ error: 'chatHub not wired' });
     }
 
-    const sent = await hub.disconnectUser({ arn, userId, reason });
+    const sent = await hub.disconnectUser({ arn, userId, reason, actor: { userId: 'server', credential: 'admin' } });
     res.status(200).json({ ok: true, arn, userId, broadcast: sent, reason });
   } catch (err) {
     log.error({ err: err.message }, 'disconnect chat user failed');

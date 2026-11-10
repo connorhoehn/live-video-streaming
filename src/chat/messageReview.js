@@ -40,12 +40,12 @@
 
 const http = require('http');
 const https = require('https');
-const crypto = require('crypto');
 const { URL } = require('url');
 const log = require('../log').child({ subsystem: 'chat-review' });
 const { validateWebhookTarget } = require('../utils/webhookTarget');
 const { insecureDevMode } = require('../config/insecureDev');
 const { ChatLimitError, validateSendInput } = require('./chatLimits');
+const { signV2, resolveHmacSecret } = require('../services/webhookDispatcher');
 
 const REVIEW_ALLOW = 'ALLOW';
 const REVIEW_DENY = 'DENY';
@@ -132,18 +132,14 @@ function parseStoredConfig(raw) {
 }
 
 /**
- * Signature headers for `bodyBuf`, the same scheme webhookDispatcher._deliver
- * uses for X-LVS-Signature-V2 (Stripe style: HMAC-SHA256 over "<t>.<body>").
+ * Signature headers for `bodyBuf`: X-LVS-Signature-V2 from
+ * webhookDispatcher.signV2, the same function outbound webhooks use.
  * The legacy body-only X-LVS-Signature is not sent: it can be replayed with a
  * fresh timestamp, and no existing receiver depends on it here.
  */
 function signatureHeaders(secret, bodyBuf, now = new Date()) {
   const headers = { 'X-Webhook-Timestamp': now.toISOString() };
-  if (secret) {
-    const t = Math.floor(now.getTime() / 1000);
-    const v1 = crypto.createHmac('sha256', secret).update(`${t}.`).update(bodyBuf).digest('hex');
-    headers['X-LVS-Signature-V2'] = `t=${t},v1=${v1}`;
-  }
+  if (secret) headers['X-LVS-Signature-V2'] = signV2(secret, bodyBuf, now.getTime());
   return headers;
 }
 
@@ -151,7 +147,6 @@ let _secretMemo;
 function defaultGetSecret() {
   if (_secretMemo === undefined) {
     // Same resolution (and the same env var precedence) as outbound webhooks.
-    const { resolveHmacSecret } = require('../services/webhookDispatcher');
     _secretMemo = resolveHmacSecret().secret || null;
   }
   return _secretMemo;

@@ -392,6 +392,36 @@ const FIXTURES = [
     },
   },
   {
+    event: 'sfu.chat.event',
+    site: 'chat/ChatHub.js pinnedEventFrame — chat:pinned, attributes are strings',
+    payload: {
+      Type: 'EVENT',
+      Id: '0f1e2d3c4b5a69788796a5b4',
+      EventName: 'chat:pinned',
+      Attributes: {
+        MessageId: 'a1b2c3d4e5f60718293a4b5c',
+        Content: 'welcome!',
+        SenderUserId: 'dev-alice',
+        SenderAttributes: '{}',
+        MessageAttributes: '{}',
+        MessageSendTime: '2026-09-07T12:00:00.000Z',
+        PinTime: '2026-09-07T12:01:00.000Z',
+      },
+      SendTime: '2026-09-07T12:01:00.000Z',
+    },
+  },
+  {
+    event: 'sfu.chat.event',
+    site: 'chat/ChatHub.js unpinMessage — chat:unpinned',
+    payload: {
+      Type: 'EVENT',
+      Id: '1f1e2d3c4b5a69788796a5b4',
+      EventName: 'chat:unpinned',
+      Attributes: { MessageId: 'a1b2c3d4e5f60718293a4b5c', Reason: 'UNPINNED' },
+      SendTime: '2026-09-07T12:02:00.000Z',
+    },
+  },
+  {
     event: 'sfu.chat.user.banned',
     site: 'api/channels/chatBans.js:44 — timed ban',
     payload: { type: 'user.banned', userId: 'dev-carol', reason: 'spam', durationSeconds: 600 },

@@ -16,12 +16,14 @@ RUN npm install --no-audit --no-fund
 
 COPY test ./test
 COPY src ./src
-# `npm test` runs scripts/lint.js and discovers tests under scripts/; src/app.js
+# `npm test` runs scripts/lint.js (syntax check, then ESLint with
+# eslint.config.js) and discovers tests under scripts/; src/app.js
 # reads config.json; test/web-broadcast-reconnect.test.js and
 # test/integration/producer-state-loop.test.js import web-broadcast-shim/ and
 # packages/lvs-client/.
 COPY scripts ./scripts
 COPY config.json ./
+COPY eslint.config.js ./
 COPY web-broadcast-shim ./web-broadcast-shim
 COPY packages/lvs-client ./packages/lvs-client
 

@@ -20,6 +20,7 @@
 
 const log = require('../../log').child({ subsystem: 'api-chat-slow-mode' });
 const { MAX_SLOW_MODE_SECONDS } = require('../../chat/chatLimits');
+const { actorFromRequest } = require('../../chat/moderationLog');
 
 /** After publisherAuth: only the stream key or the admin token. */
 function channelOwnerOnly(req, res, next) {
@@ -56,7 +57,7 @@ const setSlowMode = (deps) => async (req, res) => {
   const hub = hubOr503(deps, res);
   if (!hub) return undefined;
   try {
-    const r = await hub.setSlowMode(arn, intervalSeconds);
+    const r = await hub.setSlowMode(arn, intervalSeconds, { actor: actorFromRequest(req) });
     log.info({ arn, intervalSeconds }, 'chat slow mode set');
     return res.status(200).json({ arn, intervalSeconds: r && Number.isInteger(r.intervalSeconds) ? r.intervalSeconds : intervalSeconds });
   } catch (err) {
@@ -69,7 +70,7 @@ const clearSlowMode = (deps) => async (req, res) => {
   const hub = hubOr503(deps, res);
   if (!hub) return undefined;
   try {
-    await hub.clearSlowMode(arn);
+    await hub.clearSlowMode(arn, { actor: actorFromRequest(req) });
     log.info({ arn }, 'chat slow mode cleared');
     return res.status(204).end();
   } catch (err) {

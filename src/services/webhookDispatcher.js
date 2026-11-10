@@ -113,6 +113,19 @@ const DEAD_LETTER_LOCAL_MAX = 100;
 const SEQUENCE_KEY_PREFIX = 'webhook:seq:';
 const SEQUENCE_TTL_SEC = 30 * 86400;
 
+/**
+ * X-LVS-Signature-V2 header value for `bodyBuf` (Stripe style):
+ * `t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">`, so the timestamp
+ * a receiver checks is the one signed. The one implementation, shared by
+ * outbound webhooks (_deliver) and the chat message review handler
+ * (src/chat/messageReview.js).
+ */
+function signV2(secret, bodyBuf, nowMs = Date.now()) {
+  const t = Math.floor(nowMs / 1000);
+  const v1 = crypto.createHmac('sha256', secret).update(`${t}.`).update(bodyBuf).digest('hex');
+  return `t=${t},v1=${v1}`;
+}
+
 function dedupField(url, filter) { return `${filter}\n${url}`; }
 
 function isOne(reply) { return reply === true || Number(reply) === 1; }
@@ -554,12 +567,7 @@ class WebhookDispatcher {
         // header is a later step, coordinated with every receiver.
         const sig = crypto.createHmac('sha256', _hmacSecret).update(bodyBuf).digest('hex');
         headers['X-LVS-Signature'] = `sha256=${sig}`;
-        // V2 (Stripe style): HMAC-SHA256 over `<t>.<body>` where t is unix
-        // seconds, so the timestamp a receiver checks is the one signed.
-        const t = Math.floor(now.getTime() / 1000);
-        const v1 = crypto.createHmac('sha256', _hmacSecret)
-          .update(`${t}.`).update(bodyBuf).digest('hex');
-        headers['X-LVS-Signature-V2'] = `t=${t},v1=${v1}`;
+        headers['X-LVS-Signature-V2'] = signV2(_hmacSecret, bodyBuf, now.getTime());
       }
       if (event && event.sequence !== undefined) {
         headers['X-LVS-Sequence'] = String(event.sequence);
@@ -888,6 +896,7 @@ module.exports.RETRY_ZSET = RETRY_ZSET;
 module.exports.LEGACY_KEY_PREFIX = LEGACY_KEY_PREFIX;
 module.exports.DRAIN_BATCH_MAX = DRAIN_BATCH_MAX;
 module.exports.resolveHmacSecret = resolveHmacSecret;
+module.exports.signV2 = signV2;
 module.exports.SUBSCRIPTIONS_HASH = SUBSCRIPTIONS_HASH;
 module.exports.SUBSCRIPTIONS_DEDUP_HASH = SUBSCRIPTIONS_DEDUP_HASH;
 module.exports.SUBSCRIPTION_CACHE_MS = SUBSCRIPTION_CACHE_MS;

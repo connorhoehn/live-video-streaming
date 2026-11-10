@@ -2,7 +2,7 @@
 
 Every environment variable the code reads, with its default, what it does, and where it is set.
 
-**How this list was produced.** A throwaway script grepped `src/`, `services/*/src`, `services/transcription-worker/scripts` and `packages/*/src` (tests excluded) for `process.env.X`, `process.env['X']`, `const { X } = process.env`, `env.X`, the helper calls that take a variable name (`flag`, `strFlag`, `parseCapEnv`, `_envBool`, `_envInt`, `_intEnv`, `_boolEnv`, `_quotaEnv`, `num`, `assertDevShortcutAllowed`, and the Python `_env`, `_env_int`, `_env_float`, `_env_list`, `boolean_env`, `os.environ`, `os.getenv`), and separately listed every variable set in `k8s/`, `.env.example`, the Dockerfiles and the Tiltfile. Defaults and descriptions were then read from the code around each match. It was generated at commit `6004a20` and updated by hand to commit `1d8a69b` (the variables introduced since were found with `git diff 6004a20 1d8a69b -- src services` plus a grep of `src/` for every name read through `process.env` or an env helper, and each row checked against the reading code); other people's in-flight work may add a few variables. Count at generation: **239 variables read in code** (195 by the SFU in `src/`, the rest by the two Python services; a few are read by both). Before this document, 21 of them appeared in `.env.example` and 68 in either `.env.example` or `docs/adopting-lvs.md`; **171 were documented nowhere**.
+**How this list was produced.** A throwaway script grepped `src/`, `services/*/src`, `services/transcription-worker/scripts` and `packages/*/src` (tests excluded) for `process.env.X`, `process.env['X']`, `const { X } = process.env`, `env.X`, the helper calls that take a variable name (`flag`, `strFlag`, `parseCapEnv`, `_envBool`, `_envInt`, `_intEnv`, `_boolEnv`, `_quotaEnv`, `num`, `assertDevShortcutAllowed`, and the Python `_env`, `_env_int`, `_env_float`, `_env_list`, `boolean_env`, `os.environ`, `os.getenv`), and separately listed every variable set in `k8s/`, `.env.example`, the Dockerfiles and the Tiltfile. Defaults and descriptions were then read from the code around each match. It was generated at commit `6004a20` and updated by hand to commit `5daedc2` (the variables introduced since were found with `git diff 6004a20 5daedc2 -- src services` plus a grep of `src/` for every name read through `process.env` or an env helper, and each row checked against the reading code); other people's in-flight work may add a few variables. Count at generation: **239 variables read in code** (195 by the SFU in `src/`, the rest by the two Python services; a few are read by both). Before this document, 21 of them appeared in `.env.example` and 68 in either `.env.example` or `docs/adopting-lvs.md`; **171 were documented nowhere**.
 
 **Reading the tables.** "Set in" names where a value is supplied: `base` = `k8s/base/sfu.yaml`, `ec2` = `k8s/overlays/ec2/*`, `local` = `k8s/overlays/local/*`, `env.example` = `.env.example`, `Dockerfile` = the SFU image. A blank means the code default applies everywhere in this repo. Booleans parsed by `flag()` accept `true`, `1`, `on`, `yes`; most others accept only `true`. Cap variables parsed by `parseCapEnv` treat `0`, `unlimited`, `none`, `off` as "no cap".
 
@@ -218,6 +218,11 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `CHAT_SEND_BURST` | `5` | Per-user send burst. | SFU | |
 | `CHAT_SEND_REFILL_MS` | `1000` | Per-user token refill interval. | SFU | |
 | `CHAT_MAX_CONNECTIONS_PER_USER` | `5` | Sockets per user per channel per pod. | SFU | |
+| `CHAT_REVIEW_MAX_TIMEOUT_MS` | `3000` | Ceiling for a channel's message review handler `timeoutMs` (integer 50 to 10000; larger values are clamped to 10000). A channel that sets no `timeoutMs` gets 1000 ms, or this ceiling if it is lower. | SFU | |
+| `CHAT_REVIEW_MAX_IN_FLIGHT` | `32` | Review handler calls in flight per channel per pod; a message beyond this gets the handler's fallback result without a call (1 to 10000). | SFU | |
+| `CHAT_REVIEW_BREAKER_FAILURES` | `5` | Consecutive review handler failures (per channel and handler URL, per pod) that open the circuit breaker (1 to 1000). | SFU | |
+| `CHAT_REVIEW_BREAKER_COOLDOWN_MS` | `30000` | How long an open breaker applies the fallback result without calling; then one trial call decides (100 to 3600000). | SFU | |
+| `CHAT_MODERATION_LOG_MAX` | `1000` | Moderation log entries kept per channel, newest kept (1 to 10000; larger values are clamped). Invalid values fall back to the default. | SFU | |
 
 ## Webhooks, taps and events
 
@@ -277,6 +282,7 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 |---|---|---|---|---|
 | `DRAIN_TIMEOUT_MS` | `20000` | On SIGTERM, wait this long for client transports and recordings to reach zero. | SFU | |
 | `SHUTDOWN_TEARDOWN_MS` | `25000` | Added to `DRAIN_TIMEOUT_MS` for the force-exit timer; alone, the force-exit after an uncaught exception. | SFU | |
+| `LVS_STREAM_SESSIONS_MAX` | `100` (1–1000) | Stream sessions kept per channel (`GET /:arn/stream-sessions`); the oldest are deleted when a new one opens. | SFU | |
 | `WORKER_SIGNAL_EXIT_GRACE_MS` | `1000` | A mediasoup worker that exits on a signal sent to it waits this long before being respawned, so the process's own handler for the same signal can begin shutdown first. | SFU | |
 | `IS_DASHBOARD` | `false` | `true` starts the legacy dashboard web server. | SFU | |
 | `WEB_PORT` | `2020` | Port of that dashboard. | SFU | |

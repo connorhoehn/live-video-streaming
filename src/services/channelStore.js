@@ -28,6 +28,7 @@ const {
   RECORDING_PROFILE_REGISTRY_VERSION,
 } = require('@connorhoehn/event-catalog');
 const { CHANNEL_STORE_USE_BUCKET } = require('../config/flags');
+const { purgeStreamSessions } = require('./streamSessionStore');
 
 // ── Bucket index constants ────────────────────────────────────────────────────
 const BUCKET_COUNT = 64;
@@ -513,6 +514,9 @@ class ChannelStore {
     catch (_) { /* tombstone is best-effort; missing it falls back to 404 */ }
     // Bucket dual-write — remove from bucket SET. Always-on, best-effort.
     try { await this.client.sRem(bucketKey(arn), arn); } catch (_) { /* best-effort */ }
+    // Stream session history belongs to the channel. Purged here so every
+    // deletion path (DELETE, session end, the reaper, admin prune) drops it.
+    try { await purgeStreamSessions(this.client, arn); } catch (_) { /* best-effort */ }
     return true;
   }
 

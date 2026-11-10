@@ -10,7 +10,7 @@ default token.
 
 ## Build, test and local dev
 
-- `lint.js` — `node --check` over every file in `src/`; run by `npm run lint` / `npm test`. Needs nothing.
+- `lint.js` — two stages: `node --check` over every file in `src/`, then ESLint (`eslint .` with `eslint.config.js`; errors fail, warnings are printed). `--strict` makes warnings fail (`npm run lint:strict`), `--syntax-only` skips ESLint. ESLint is skipped with a notice when `eslint.config.js` is absent; if the config is present but the `eslint` package is not installed, that is an error. Run by `npm run lint` / `npm test` and CI.
 - `start-all.js` — boots a 3-node SFU cluster on localhost (`npm start`). Needs Redis.
 - `fuzz/whip-sdp-fuzz.js` — WHIP SDP fuzzer: `--local` mutates SDPs against the parser in-process, otherwise POSTs them at an SFU. Local mode needs nothing; remote needs a running SFU.
 - `fuzz/whip-sdp-fuzz.test.js` — self-test for the fuzzer; discovered by `test/run-unit-tests.js`. Needs nothing. Corpus lives in `fuzz/whip-sdp-corpus/`; `fuzz/findings/` is local output (gitignored).

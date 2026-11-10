@@ -20,6 +20,7 @@
 const fs = require('fs');
 const path = require('path');
 const defaultLog = require('../../log').child({ subsystem: 'channel-teardown' });
+const { streamSessionsFor } = require('../../services/streamSessionStore');
 
 // Resolve `<root>/<arn's directory>/...segments` (same arn → directory
 // mapping as RecordingManager), or null when the result would leave the
@@ -38,7 +39,7 @@ function channelRecordingPath(root, arn, ...segments) {
 /**
  * Tear a channel down on this pod and remove its row.
  *
- * Steps, in order: stop the active recording (awaited, so ffmpeg finalizes
+ * Steps, in order: stop tracking the channel's stream session, stop the active recording (awaited, so ffmpeg finalizes
  * and the recording record is persisted before anything else goes), delete
  * the channel's taps, close its transports (closing a transport closes its
  * producers and consumers), tear down the room, release the ownership
@@ -59,6 +60,11 @@ function channelRecordingPath(root, arn, ...segments) {
  */
 async function teardownChannel(deps, arn, { removeRecordings = false, log = defaultLog } = {}) {
   const out = { deleted: false, recordingStopped: false, tapsDeleted: 0, transportsClosed: 0 };
+
+  // 0. Stop recording stream session history for the channel on this pod:
+  //    the track closes below must not write into the history that the
+  //    channel row's deletion (ChannelStore.delete) purges.
+  try { streamSessionsFor(deps).forgetChannel(arn); } catch (_) { /* best-effort */ }
 
   // 1. Stop any active recording first so ffmpeg finalizes before the
   //    transports feeding it close (and, for a channel delete, before its

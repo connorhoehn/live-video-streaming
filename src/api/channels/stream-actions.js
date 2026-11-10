@@ -7,13 +7,20 @@
 //   .agent/WAVE-7-AUDIT-CONSUMER.md G10
 //
 // GetStream — read-only LIVE/OFFLINE query:
-//   Returns { arn, state, startTime, viewerCount, channel } where:
+//   Returns { stream, arn, state, startTime, viewerCount, channel } where:
 //     state       = 'LIVE' if the room has at least one active local or piped
 //                   producer, 'OFFLINE' otherwise.
-//     startTime   = ISO8601 claim time from ChannelRouter when LIVE, else null.
-//     viewerCount = concurrent viewer count via ViewerTracker (best-effort; 0
-//                   on unavailability).
+//     startTime   = when LIVE: the stream session's start
+//                   (src/services/streamSessionStore.js), else the ChannelRouter
+//                   claim time; null when OFFLINE.
+//     viewerCount = concurrent viewer count via ViewerTracker (best-effort;
+//                   null when not measured).
 //     channel     = { arn } — IVS shape envelope.
+//   `stream` additionally carries `streamId` (the open stream session, null
+//   when none is open on this pod) and, for the stream key or admin token
+//   only, `ingestHealth`: this pod's publisher tracks measured with
+//   producer.getStats() (cached ~2s), or null. Viewers and participants do
+//   not get ingest metrics.
 //
 //   Auth: admin token OR any valid bearer (stream key / JWT) — same as
 //   GET /api/channels/:arn which is permissive-read.
@@ -32,14 +39,17 @@
 // multi-pod cluster a request that lands on a non-owner pod is redirected
 // (307 → /api/proxy/<owner>/...) to the pod that holds the producers. The
 // 409 "no active stream on this pod" below remains for the cases where the
-// redirect cannot run (Redis down, an owner that is not alive). GetStream is
-// not routed: it reads channelStore plus local room and piped-producer state.
+// redirect cannot run (Redis down, an owner that is not alive). GetStream is in
+// OWNED_PATTERNS too: the open session and the producers whose health it
+// reports live on the owner. Where the redirect cannot run it reports this
+// pod's local view (a piped-only pod: LIVE, no streamId, no ingestHealth).
 
 'use strict';
 
 const { safeEqual } = require('../../auth/safeEqual');
 const log = require('../../log').child({ subsystem: 'api-stream-actions' });
 const { isOpsAuthorized } = require('../../auth/opsAuth');
+const { streamSessionsFor } = require('../../services/streamSessionStore');
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -167,7 +177,19 @@ function getStream(deps) {
     }
 
     // Liveness check.
-    const { live, startTime } = inspectLiveness(deps, arn);
+    const { live, startTime: claimTime } = inspectLiveness(deps, arn);
+    const sessions = streamSessionsFor(deps);
+    const session = live ? sessions.liveSession(arn) : null;
+    const startTime = session ? session.startTime : claimTime;
+    let ingestHealth;
+    if (req.authMode === 'admin' || req.authMode === 'streamKey' || isAdmin) {
+      ingestHealth = null;
+      if (live) {
+        try { ingestHealth = await sessions.ingestHealth(arn); } catch (err) {
+          req.log.warn({ err: err && err.message }, 'ingest health sample failed');
+        }
+      }
+    }
 
     // Viewer count (best-effort).
     //
@@ -191,7 +213,9 @@ function getStream(deps) {
       startTime: live ? startTime : null,
       viewerCount,
       channelArn: arn,
+      streamId: session ? session.streamId : null,
     };
+    if (ingestHealth !== undefined) streamEnvelope.ingestHealth = ingestHealth;
     return res.status(200).json({
       stream: streamEnvelope,
       // back-compat: top-level mirror of the envelope fields.
@@ -287,6 +311,9 @@ function stopStream(deps) {
 
     const stoppedAt = new Date().toISOString();
     let closedProducers = 0;
+    // The stream session this ends is recorded as stopped, not as a
+    // publisher leaving.
+    streamSessionsFor(deps).setEndReason(arn, 'stopped');
 
     // Snapshot participant IDs before iteration to guard against mutation
     // during the async close cascade (leaveRoom removes from room.participants).

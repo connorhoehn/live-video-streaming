@@ -95,7 +95,7 @@ override.
 | `RECORDING_DIR` | `./recordings` | — | Local filesystem destination when `destination: 'local'` |
 | `RECORDING_TTL_DAYS` | `7` | — | Sweep cutoff for the `recording-gc` worker |
 | `RECORDING_GC_TICK_MS` | `300000` | — | GC sweep interval (5 min) |
-| `RECORDING_SEGMENT_SECONDS` | `4` | — | HLS segment duration |
+| `RECORDING_SEGMENT_SECONDS` | `30` | — | No effect: parsed but unused. Single-file recordings are one fragmented MP4, not segments. (HLS segment length is not set by this variable either.) |
 | `RECORDING_MIN_FREE_GB` | `5` | — | Reject new recordings when disk below this threshold |
 | `RECORDING_GC_ENABLED` | `true` | — | Kill-switch for the leader-elected GC worker; set to `false` to disable |
 | `S3_ENDPOINT` | — | required for S3 destination | S3-compatible endpoint URL |
@@ -158,13 +158,16 @@ GET  /api/channels/:arn/hls/playlist.m3u8           # HLS pull
 GET  /api/channels/:arn/recordings                  # list recordings (paginated, below)
 POST /api/channels/:arn/timed-metadata              # inject metadata
 POST /api/channels/:arn/clips                       # cut a clip from a recording
+GET  /api/channels/:arn/stream                      # GetStream: LIVE/OFFLINE, streamId, ingest health
 POST /api/channels/:arn/stream/stop                 # StopStream (ops token)
-WS   /api/channels/:arn/chat/socket                 # IVS Chat wire-protocol
+GET  /api/channels/:arn/stream-sessions             # ListStreamSessions (paginated, below)
+GET  /api/channels/:arn/stream-sessions/:streamId   # GetStreamSession
+WS   /api/channels/:arn/chat/socket                 # IVS Chat wire-protocol (see Chat below)
 WS   /api/channels/:arn/ws                          # Stage SDK discovery
 ```
 
 On a multi-pod cluster, calls that act on a channel's live state — WHIP,
-WHEP, recordings, taps, timed metadata, StopStream and `DELETE
+WHEP, recordings, taps, timed metadata, GetStream, StopStream and `DELETE
 /api/channels/:arn` — are answered by the pod that owns the channel. A pod
 that does not own it replies `307` with `Location:
 /api/proxy/<owner>/<same path>`; re-send the same method and body there
@@ -196,11 +199,11 @@ transcode presets. Those fields would have no effect, so they are refused.
 
 ### Pagination
 
-`GET /api/channels`, `GET /:arn/recordings`, `GET /:arn/clips` and
-`GET /:arn/chat/bans` take IVS-style `maxResults` (1–100, default 50) and
+`GET /api/channels`, `GET /:arn/recordings`, `GET /:arn/clips`,
+`GET /:arn/chat/bans` and `GET /:arn/stream-sessions` take IVS-style `maxResults` (1–100, default 50) and
 `nextToken` query parameters:
 
-- **With either parameter** the answer is `{ "<channels|recordings|clips|bans>": [...], "nextToken": "..." }`;
+- **With either parameter** the answer is `{ "<channels|recordings|clips|bans|streamSessions>": [...], "nextToken": "..." }`;
   `nextToken` is present only when there are more items. Pass it back
   unchanged; it is opaque and only valid for the list that issued it. A page
   may hold fewer than `maxResults` items while a `nextToken` is present.
@@ -217,6 +220,110 @@ Order and what a walk sees while the list changes:
 | recordings | oldest finished first (the index order) | Each recording present for the whole walk appears once, and recordings finished during the walk are included at the end. If the recording a token points at is removed by retention or the 500-entry index cap, the walk resumes at the next later recording. |
 | clips | newest first | Each clip present for the whole walk appears once; clips created during the walk are not part of it. |
 | bans | by user id | Each ban present for the whole walk appears once; a ban added mid-walk appears only if its user id sorts after the last one returned; lifted or expired bans disappear. |
+| stream sessions | newest first (start time) | Each session present for the whole walk appears once; a session started during the walk is not part of it; one trimmed by the history cap disappears. |
+
+### Stream sessions and ingest health
+
+The IVS `ListStreamSessions` / `GetStreamSession` history and the ingest
+side of `GetStream`.
+
+**What a session is.** A stream session opens when a channel's first
+publisher track starts on the pod that owns the channel (the moment the
+`stream.started` webhook fires) and ends when the last publisher track
+closes. On a stage with several publishers it runs from the first publisher
+in to the last publisher out; each publisher is a sub-record of the one
+session (`publishers[]`, with `joinedAt`, `leftAt` and its own negotiated
+ingest), so publishers joining and leaving never start new sessions. If the
+channel goes empty and someone publishes again, that is a new session. An
+encoder reconnect on a `broadcast` channel replaces the old publisher before
+it closes (see Encoder reconnects), so it stays in the same session.
+
+**Routes.** Both take the channel's stream key or the admin token;
+participant and playback tokens get 403. Without Redis they answer 503.
+
+- `GET /api/channels/:arn/stream-sessions` — newest first, paginated as
+  above (`streamSessions`). Items: `{ streamId, channelArn, startTime,
+  endTime, endReason, publisher }`.
+- `GET /api/channels/:arn/stream-sessions/:streamId` — the full record:
+
+```json
+{
+  "streamId": "st-4f0c…", "channelArn": "arn:…", "nodeId": "sfu-0",
+  "startTime": "…", "endTime": null, "endReason": null, "lastSeenAt": "…",
+  "publisher": { "participantId": "host", "credential": "streamKey" },
+  "publishers": [{ "participantId": "host", "credential": "streamKey", "joinedAt": "…", "leftAt": null,
+                   "ingest": { "video": { … }, "audio": { … } } }],
+  "ingest": {
+    "video": { "codec": "video/H264", "clockRate": 90000, "parameters": { "profile-level-id": "42e01f", "packetization-mode": 1 }, "layers": 1 },
+    "audio": { "codec": "audio/opus", "clockRate": 48000, "channels": 2 }
+  },
+  "ingestSummary": { "sampleIntervalSeconds": 30, "samples": 12,
+    "video": { "minBitrateBps": …, "avgBitrateBps": …, "maxBitrateBps": …, "samples": 12 },
+    "audio": { … }, "packetsReceived": …, "packetsLost": …, "lossFraction": 0.0012, "lastSampleAt": "…" },
+  "events": [{ "name": "stream.started", "eventTime": "…", "participantId": "host", "kind": "video", "producerId": "…" }],
+  "eventsTruncated": false,
+  "ingestHealth": { … }
+}
+```
+
+`credential` is `streamKey`, `participantToken` or `admin`. `ingest` is the
+first publisher's; it holds only what WHIP negotiation fixed: codec, RTP
+clock rate, codec parameters, and for video the number of simulcast layers,
+their rids and the scalability mode. `channels` is the negotiated value
+(Opus always negotiates 2). There is no width, height or frame rate: the
+negotiated parameters do not carry them. `ingestSummary` comes from sampling
+the producers every 30 seconds (per-kind bitrate across all publishers, and
+packet totals as of the last sample); it is null until the first sample.
+`events` keeps the newest 200: `stream.started` / `stream.ended` per track,
+and `recording.started` / `recording.ended` (with `recordingId`) from the
+owner pod's recorder. Stream health changes (`stream.health.*` webhooks) are
+not in the list yet. `endReason` is `publisher_left`, `stopped` (StopStream)
+or `owner_lost` (below). `ingestHealth` is present only while the session
+is live; the read is relayed to the owner pod, which samples it on demand.
+
+**GetStream.** `GET /api/channels/:arn/stream` now also returns
+`stream.streamId` (the open session, or null) and, to the stream key or the
+admin token only, `stream.ingestHealth`:
+
+```json
+{
+  "sampledAt": "…",
+  "video": { "bitrateBps": 2480000, "packetsReceived": 91234, "packetsLost": 12, "packetLossFraction": 0.0039,
+             "jitterMs": 4.2, "score": 10, "nackCount": 3, "pliCount": 1, "firCount": 0, "producers": 1 },
+  "audio": { … },
+  "producers": [{ "producerId": "…", "participantId": "host", "kind": "video", "codec": "video/H264",
+                  "bitrateBps": 2480000, "packetLossFraction": 0.0039, "jitterMs": 4.2, "score": 10,
+                  "roundTripTimeMs": null, "streams": 1, … }]
+}
+```
+
+It is measured with mediasoup `producer.getStats()` when asked and cached
+for 2 seconds, so polling does not reach the media worker more often than
+that. `packetLossFraction` is the most recent RTCP interval's loss (worst
+layer), `jitterMs` the interarrival jitter converted from RTP units, `score`
+mediasoup's 0–10 stream score (worst layer). Resolution, frame rate and
+keyframe interval are not reported: the SFU forwards RTP without decoding
+it and the receive statistics have no frame counters. GetStream is
+owner-routed (307 from a non-owner pod), so the answer is the owner's view.
+Viewers (playback or subscriber tokens) get the same response without
+`ingestHealth`.
+
+**Lifecycle.**
+
+- A pod that crashes leaves its session open. It is closed with
+  `endReason: "owner_lost"` and `endTime` set to its last heartbeat
+  (`lastSeenAt`, refreshed every 30 seconds) when the next session for the
+  channel opens, or when it is read and its pod no longer holds the channel
+  (the channel's owner lease names another pod or nobody, the pod has left
+  the cluster, or it is the reading pod after a restart).
+- History is kept per channel up to `LVS_STREAM_SESSIONS_MAX` sessions
+  (default 100, at most 1000); the oldest are deleted when a new one opens.
+- Deleting a channel (`DELETE /api/channels/:arn`, ending a session through
+  `/api/sessions`, the reaper, admin prune) deletes its session history.
+- Publishers of one channel split across pods (only possible when owner
+  routing is bypassed, for example `X-SFU-Direct`) join the session the
+  owner opened as sub-records; the session's summary, health and end are the
+  owner pod's.
 
 ### Encoder reconnects
 
@@ -294,6 +401,91 @@ listed:
 | `audio.level` | `levels: [{ participantId, producerId, volume, level }]` | Batched, about 2 per second per room; an empty list means nobody is speaking. Live only |
 | `timed.metadata` | `id`, `payload` (raw string), `startDate` | Timed metadata (above) |
 | `server.going-away` | `reason`, `reconnect`, `retryAfterMs`, `occurredAt` | The pod is draining: re-open the socket after `retryAfterMs` (it lands on another pod) and re-publish / re-subscribe |
+
+### Chat
+
+`WS /api/channels/:arn/chat/socket` speaks the AWS IVS Chat wire protocol.
+What a client has to implement (tokens, frames, error codes, close codes and
+which of them must not auto-reconnect, the HTTP control-plane routes and
+their credentials) is in [docs/chat-client-contract.md](chat-client-contract.md).
+Two server-side features need setup by the channel owner:
+
+**Message review handler** (IVS room `messageReviewHandler`, here a webhook
+URL instead of a Lambda). `PUT /api/channels/:arn/chat/message-review-handler`
+with `{ "uri": "https://...", "fallbackResult": "ALLOW", "timeoutMs": 1000 }`
+(admin token, service token or the channel's stream key). `uri` is required
+(at most 2048 characters) and is checked like a webhook target: it must
+resolve to a public address unless its host is in
+`LVS_WEBHOOK_ALLOWED_HOSTS`, and it is checked again before every call, with
+the connection pinned to the checked address. `fallbackResult` is `ALLOW`
+(default) or `DENY`. `timeoutMs` is an integer from 50 to
+`CHAT_REVIEW_MAX_TIMEOUT_MS` (default 3000); unset it is 1000. `GET` returns
+the configuration, `DELETE` removes it. It is stored in Redis, so every pod
+applies it from the next message.
+
+Every message sent on the channel is then POSTed to the handler before it is
+stored or delivered:
+
+```json
+{ "MessageId": "<24 hex>", "Content": "hi", "Attributes": {}, "RoomArn": "<channel arn>",
+  "Sender": { "UserId": "alice", "Attributes": {} } }
+```
+
+The handler answers 2xx with JSON:
+
+```json
+{ "ReviewResult": "ALLOW", "Content": "hi (optional rewrite)", "Attributes": {} }
+```
+
+`ReviewResult` is `ALLOW` or `DENY`. On `ALLOW`, `Content` and `Attributes`
+replace the message's when present (they must still pass the chat message
+limits). On `DENY` the message is dropped and only the sender gets
+`ERROR 406`. The request is signed like webhooks: `X-Webhook-Timestamp` and
+`X-LVS-Signature-V2: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>." + body)>`
+with `LVS_WEBHOOK_SECRET` (verify it as shown under Webhooks). The body-only
+`X-LVS-Signature` is not sent. With `NODE_ENV=production` and no secret no
+call is made.
+
+The fallback result is applied instead when the handler does not answer
+within `timeoutMs`, answers non-2xx, non-JSON, more than 16 KB, an unknown
+`ReviewResult` or a rewrite that breaks the limits; when its address fails
+the check; when an unsigned call is refused; when this pod already has
+`CHAT_REVIEW_MAX_IN_FLIGHT` (32) calls in flight for the channel; and while
+the circuit breaker is open. The breaker opens after
+`CHAT_REVIEW_BREAKER_FAILURES` (5) consecutive failures and skips the handler
+for `CHAT_REVIEW_BREAKER_COOLDOWN_MS` (30 s); then one trial call decides
+whether it closes. In-flight counts and the breaker are per pod. Send limits
+are applied before the handler is called, and one sender's messages are
+delivered in the order they were accepted.
+
+**Moderation log.** Every moderation action on a channel is recorded:
+message deletes and user disconnects (WS actions and HTTP), bans and
+unbans, slow-mode changes, review-handler changes, pins and unpins. Read it
+with `GET /api/channels/:arn/chat/moderation-log?maxResults=&nextToken=`
+(admin token, service token or the channel's stream key), newest first;
+`maxResults` is 1–100 (default 50) and `nextToken` is returned while there
+are more. An entry:
+
+```json
+{ "seq": 42, "time": "<ISO-8601>", "action": "BAN_USER",
+  "actor": { "userId": "server", "credential": "streamKey" },
+  "target": { "userId": "bob" }, "reason": "spam", "details": { "durationSeconds": 600 } }
+```
+
+`action` is one of `DELETE_MESSAGE`, `DISCONNECT_USER`, `BAN_USER`,
+`UNBAN_USER`, `SET_SLOW_MODE`, `CLEAR_SLOW_MODE`, `SET_REVIEW_HANDLER`,
+`CLEAR_REVIEW_HANDLER`, `PIN_MESSAGE`, `UNPIN_MESSAGE`. `actor.credential`
+is how the actor authenticated: `chatToken` (a moderator's chat token; the
+`userId` is theirs), `admin`, `service`, `streamKey`, `participantToken` (a
+publisher stage token on the ban routes; the `userId` is the token's
+subject), or `unknown`. Server credentials have `userId: "server"`.
+`target` holds `messageId` and/or `userId`; `reason` and `details` are
+present when there is something to say. `seq` numbers the channel's entries
+and is the paging cursor, so pages do not shift while new entries arrive.
+The newest `CHAT_MODERATION_LOG_MAX` (default 1000) entries are kept per
+channel, in Redis (in pod memory without Redis); an entry that cannot be
+written is dropped with a warning and never fails the action. Channel
+deletion removes the log.
 
 The full API surface is exercised by `scripts/validate-full-lifecycle.sh`
 (end-to-end WHIP → mesh → recording → WHEP loop) and the shapes are
@@ -543,8 +735,9 @@ The Grafana dashboard lives at `k8s/base/grafana.yaml`.
 | `StopStream` | `POST /api/channels/:arn/stream/stop` | Ops token |
 | `CreateRecordingConfiguration` | `recordingConfiguration` on `POST /api/channels` | Local + S3 destinations |
 | `DisconnectParticipant` | `DELETE /api/admin/channels/:arn/participants/:participantId` | Participant id in the path; optional `reason` in the body |
-| IVS Chat | `WS /api/channels/:arn/chat/socket` | IVS Chat wire-protocol; auth via chat-token endpoint |
-| `GetStream` | `GET /api/channels/:arn` + `/producers` | Live state from the SFU |
+| IVS Chat | `WS /api/channels/:arn/chat/socket` | IVS Chat wire-protocol; auth via chat-token endpoint; client contract in [chat-client-contract.md](chat-client-contract.md) |
+| `GetStream` | `GET /api/channels/:arn/stream` | LIVE/OFFLINE, `streamId`, viewer count; `ingestHealth` (bitrate, loss, jitter, score, NACK/PLI) for owner credentials. No resolution or frame rate |
+| `ListStreamSessions` / `GetStreamSession` | `GET /api/channels/:arn/stream-sessions[/:streamId]` | Stream key or admin. See Stream sessions and ingest health |
 | EventBridge events | `webhookUrl` per channel | LVS dispatches `stream.started`, `stream.ended`, `recording.completed`, etc. |
 
 ### Web Broadcast SDK shim (deprecated)

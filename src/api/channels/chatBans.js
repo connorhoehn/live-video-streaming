@@ -1,5 +1,23 @@
 const log = require('../../log').child({ subsystem: 'api-chat-bans' });
 const pagination = require('./pagination');
+const { actorFromRequest } = require('../../chat/moderationLog');
+
+/**
+ * Append a ban/unban to the channel's moderation log. The log is a record
+ * of what happened, never a precondition: ChatHub.recordModerationAction
+ * already swallows store errors, and anything else (a hub without the
+ * method, a synchronous throw) is caught here so the ban itself never fails
+ * because of logging.
+ */
+async function logModeration(deps, arn, entry) {
+  const hub = deps.chatHub;
+  if (!hub || typeof hub.recordModerationAction !== 'function') return;
+  try {
+    await hub.recordModerationAction(arn, entry);
+  } catch (err) {
+    log.warn({ arn, action: entry.action, err: err && err.message }, 'moderation log write failed');
+  }
+}
 
 /**
  * POST /api/channels/:arn/chat/ban
@@ -62,6 +80,13 @@ const banUser = (deps) => async (req, res) => {
     }
 
     log.info({ arn, userId, durationSeconds }, 'user banned');
+    await logModeration(deps, arn, {
+      action: 'BAN_USER',
+      actor: actorFromRequest(req),
+      target: { userId },
+      reason: reason || '',
+      details: { durationSeconds: timed ? durationSeconds : null },
+    });
 
     res.status(200).json(banData);
   } catch (err) {
@@ -106,6 +131,7 @@ const unbanUser = (deps) => async (req, res) => {
     }
 
     log.info({ arn, userId }, 'user unbanned');
+    await logModeration(deps, arn, { action: 'UNBAN_USER', actor: actorFromRequest(req), target: { userId } });
 
     res.status(204).end();
   } catch (err) {

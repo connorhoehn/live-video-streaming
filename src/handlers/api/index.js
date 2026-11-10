@@ -62,9 +62,8 @@ const { disconnectSession } = require('../../api/admin/disconnect-session');
 // JWKS endpoint — publishes RS256 public keys so external services
 // (platform-api, websocket-gateway) can verify SFU-minted participant tokens.
 const jwksHandler = require('../../api/jwks');
-// Prometheus scrape target — text-format /api/metrics.
-// metricsMiddleware is the extracted factory; the legacy src/api/metrics.js
-// handler is kept for reference but no longer mounted (see route below).
+// Prometheus scrape target — text-format /api/metrics, served by the
+// metricsMiddleware factory (see route below).
 const metricsMiddleware = require('../../observability/metricsMiddleware');
 const getProducers = require('../../api/producers/index');
 
@@ -254,16 +253,16 @@ module.exports = (dependencies) => {
   router.use('/channels', channelsRouterInstance);
 
   // IVS GetStream + StopStream (Wave 7 / G10 consumer audit).
-  // Mounted AFTER channelsRouterInstance so the /channels sub-router's
-  // OWNED_PATTERNS middleware doesn't intercept these routes (stream-actions
-  // intentionally reads/writes local pod state without ownership redirect).
   //
   //   GET  /api/channels/:arn/stream       — GetStream equivalent
   //   POST /api/channels/:arn/stream/stop  — StopStream equivalent
   //
-  // The :arn parameter here is URL-decoded inside the handler; these paths
-  // are NOT in the OWNED_PATTERNS list in channels/index.js so they bypass
-  // the per-WHIP redirect middleware.
+  // Mounted after channelsRouterInstance, but every request still passes
+  // through its OWNED_PATTERNS middleware first, and both paths are in that
+  // list: on a non-owner pod they are redirected (307 → /api/proxy/<owner>)
+  // to the pod that holds the channel's producers and stream session. The
+  // handlers act on that pod's local state. The :arn parameter is
+  // URL-decoded inside the handler.
   // Any credential for the arn (getStream's own check accepted any bearer).
   router.get('/channels/:arn/stream',
     require('../../auth/channelAuth').channelAuth(dependencies.channelStore, { playback: true }),

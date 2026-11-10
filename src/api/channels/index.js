@@ -103,6 +103,8 @@ const {
 const { createWithRetry } = require('./createRetry');
 const { validateTags: validateChannelTags } = require('../../services/channelStore');
 const pagination = require('./pagination');
+const { streamSessionsFor } = require('../../services/streamSessionStore');
+const { listStreamSessions, getStreamSession } = require('./streamSessions');
 const pickoff = require('./pickoff');
 const interPodHop = require('../../cluster/interPodHop');
 const lifecycle = require('../../cluster/lifecycle');
@@ -142,6 +144,7 @@ async function abandonWhipTransport(deps, { tInfo, arn, participantId, joinedRoo
 // WHIP POST handler — inlined so admin-token bypass + producer auto-cleanup survive pod restarts
 // without needing a separate kubectl cp for whip.js.
 function makeWhipHandler(deps) {
+  const streamSessions = streamSessionsFor(deps);
   const streamKeyAuth = bearerAuthFactory(deps.channelStore)({ allowStreamKey: true, allowJwt: true, requireRole: 'publisher' });
   const whipAuth = async (req, res, next) => {
     // Admin-token bypass: only honored when ADMIN_TOKEN is configured. When
@@ -903,13 +906,23 @@ function makeWhipHandler(deps) {
         if (deps.hlsMuxer && plan.kind === 'video') {
           deps.hlsMuxer.requestChannel(arn);
         }
+        // Stream started / ended: one hook for the stream.started /
+        // stream.ended webhooks and the stream session record
+        // (src/services/streamSessionStore.js), which opens on the
+        // channel's first publisher track and closes on its last.
+        streamSessions.trackStarted({
+          arn, participantId, authMode: req.authMode, producer: live, producerId: p.id, kind: plan.kind,
+        });
         if (deps.webhookDispatcher) {
           deps.webhookDispatcher.emit(arn, 'stream.started', { participantId, kind: plan.kind, producerId: p.id }).catch(() => {});
-          if (live && live.observer) {
-            live.observer.once('close', () => {
+        }
+        if (live && live.observer) {
+          live.observer.once('close', () => {
+            if (deps.webhookDispatcher) {
               deps.webhookDispatcher.emit(arn, 'stream.ended', { participantId, kind: plan.kind, producerId: p.id }).catch(() => {});
-            });
-          }
+            }
+            streamSessions.trackEnded({ arn, producerId: p.id });
+          });
         }
       }
       // One member, one publisher: a republish by this participant retires
@@ -1317,6 +1330,10 @@ module.exports = (deps) => {
     // router in src/handlers/api/index.js but still passing through this
     // middleware): the producers and transports it closes live on the owner.
     /^\/[^\/]+\/stream\/stop$/,
+    // GetStream (GET /api/channels/:arn/stream, mounted the same way): the
+    // live session id and ingest health exist only on the owner, so a
+    // non-owner would report its own partial view.
+    /^\/[^\/]+\/stream$/,
   ];
   // Method-specific owner routes: the path alone also names a route that is
   // safe on any pod. DELETE /:arn tears down the channel's live state, which
@@ -2925,12 +2942,47 @@ module.exports = (deps) => {
     slowMode.clearSlowMode(deps));
   r.get('/:arn/chat/slow-mode', readAuth, slowMode.getSlowMode(deps));
 
+  // Chat moderation control plane (IVS Chat DeleteMessage / DisconnectUser /
+  // messageReviewHandler, plus the moderation log) and the pinned message.
+  // Auth lives in ./chatModeration.js: requireChannelOwner takes the admin
+  // token, service token or this channel's stream key; requireChatModerator
+  // also admits a moderator chat token. Writes share the chat.ban budget.
+  // These act through Redis and the chat bus, so any pod can serve them —
+  // they are deliberately NOT owner-routed.
+  const chatModeration = require('./chatModeration');
+  const chatPins = require('./chatPins');
+  r.delete('/:arn/chat/messages/:messageId', chatBanRateLimit, chatModeration.requireChannelOwner(deps),
+    express.json({ limit: '2kb' }), chatModeration.deleteMessage(deps));
+  r.post('/:arn/chat/users/:userId/disconnect', chatBanRateLimit, chatModeration.requireChannelOwner(deps),
+    express.json({ limit: '2kb' }), chatModeration.disconnectUser(deps));
+  r.put('/:arn/chat/message-review-handler', chatBanRateLimit, chatModeration.requireChannelOwner(deps),
+    express.json({ limit: '4kb' }), chatModeration.setReviewHandler(deps));
+  r.delete('/:arn/chat/message-review-handler', chatBanRateLimit, chatModeration.requireChannelOwner(deps),
+    chatModeration.clearReviewHandler(deps));
+  r.get('/:arn/chat/message-review-handler', chatModeration.requireChannelOwner(deps),
+    chatModeration.getReviewHandler(deps));
+  r.get('/:arn/chat/moderation-log', chatModeration.requireChannelOwner(deps),
+    chatModeration.getModerationLog(deps));
+  r.put('/:arn/chat/pin', chatBanRateLimit, chatModeration.requireChatModerator(deps),
+    express.json({ limit: '1kb' }), chatPins.pinMessage(deps));
+  r.delete('/:arn/chat/pin', chatBanRateLimit, chatModeration.requireChatModerator(deps),
+    chatPins.unpinMessage(deps));
+  r.get('/:arn/chat/pin', readAuth, chatPins.getPinnedMessage(deps));
+
   // IVS SendEvent parity (G6 — Wave 7 Stream 4.2).
   // Publishes a typed `chat:event` frame to all stage-WS subscribers for the
   // channel. Admin token or channel-scoped JWT required.
   // Unblocks 33 VNL callsites for moderation/lobby/promo events — see
   // .agent/WAVE-7-AUDIT-CONSUMER.md G6.
   r.post('/:arn/chat/events', chatEventRateLimit, express.json({ limit: '4kb' }), postChatEvent(deps));
+
+  // Stream session history (IVS ListStreamSessions / GetStreamSession):
+  // owner-level reads — the stream key or the admin token, not participant
+  // or playback tokens. History is read from Redis on any pod; a live
+  // session's read is relayed to the owner inside the handler
+  // (./streamSessions.js), so these are not in OWNED_PATTERNS.
+  r.get('/:arn/stream-sessions', publisherAuth, slowMode.channelOwnerOnly, listStreamSessions(deps));
+  r.get('/:arn/stream-sessions/:streamId', publisherAuth, slowMode.channelOwnerOnly, getStreamSession(deps));
 
   // Producers list API (hub#1063) — enumerate active producers for multi-stream WHEP
   const producersModule = require('./producers');

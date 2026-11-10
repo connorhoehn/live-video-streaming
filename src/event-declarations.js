@@ -83,7 +83,7 @@ const declarations = [
     name: 'sfu.stream.started',
     transport: 'durable',
     producer: SFU_PRODUCER,
-    description: 'A producer (audio or video track) was added on a channel — the first track of a live stream going online. Emitted from src/api/channels/transports.js and src/api/channels/index.js:641. `participantId` is present on both paths but is left OPTIONAL here: the WHIP path defaults it to `whip-<ts>` (index.js:348), and the transports produce path takes the request body value or falls back to the identity the transport was created with (transports.js:69). That fallback covers every transport made through POST /transports; a transport created some other way would still emit unattributed, which is why this is not `required`.',
+    description: 'A producer (audio or video track) was added on a channel — the first track of a live stream going online. Emitted from the WHIP path in src/api/channels/index.js. `participantId` is left OPTIONAL defensively: the WHIP path always sets it (defaulting to `whip-<ts>` when the request names none), so a normal emit carries it.',
     tags: ['sfu', 'webhook', 'stream', 'lifecycle'],
     queue: 'sfu-stream-events',
     retention: 30 * 86400,
@@ -97,9 +97,7 @@ const declarations = [
         producerId: { type: 'string' },
       },
       // participantId is optional defensively, not because a normal
-      // emit omits it: since 2026-09-07 the transports produce path
-      // falls back to the transport's own participantId instead of
-      // reading req.body and stopping there.
+      // emit omits it (see the description).
       required: ['channelArn', 'kind', 'producerId'],
       additionalProperties: false,
     },
@@ -109,7 +107,7 @@ const declarations = [
     name: 'sfu.stream.ended',
     transport: 'durable',
     producer: SFU_PRODUCER,
-    description: 'A producer track was removed (transport observer "close" fired on the live transport). Source: src/api/channels/transports.js and src/api/channels/index.js:644. Same `participantId` note as sfu.stream.started.',
+    description: 'A producer track was removed (transport observer "close" fired on the live transport). Source: the WHIP path in src/api/channels/index.js. Same `participantId` note as sfu.stream.started.',
     tags: ['sfu', 'webhook', 'stream', 'lifecycle'],
     queue: 'sfu-stream-events',
     retention: 30 * 86400,
@@ -401,7 +399,7 @@ const declarations = [
     name: 'sfu.producer.added',
     transport: 'signal',
     producer: SFU_PRODUCER,
-    description: 'A mediasoup Producer was created on the cluster. Emitted from the WHIP path (src/api/channels/index.js:617), which also stamps displayName / userId / initial producer state, and from the transports produce path (src/api/channels/transports.js:110), which stamps displayName only. Both set isPiped:false — cross-pod pipes are NOT published on this bus: MeshPipeManager emits `producerPiped` / `producerUnpiped` on its own in-process EventEmitter (src/mesh/MeshPipeManager.js:829, :846) with `sourceNodeId` + `originalProducerId`, and those never reach streamEventsHub.',
+    description: 'A mediasoup Producer was created on the cluster. Emitted from the WHIP path (src/api/channels/index.js), which also stamps displayName / userId / initial producer state, and sets isPiped:false — cross-pod pipes are NOT published on this bus: MeshPipeManager emits `producerPiped` / `producerUnpiped` on its own in-process EventEmitter (src/mesh/MeshPipeManager.js:829, :846) with `sourceNodeId` + `originalProducerId`, and those never reach streamEventsHub.',
     tags: ['sfu', 'control-plane', 'producer'],
     channel: 'stream-events',
     schema: {
@@ -410,17 +408,16 @@ const declarations = [
         channelArn: { type: 'string' },
         producerId: { type: 'string' },
         kind: { type: 'string', enum: ['audio', 'video'] },
-        // Optional defensively — see sfu.stream.started. Both emit sites
-        // resolve it (WHIP from the query/`whip-<ts>`, the transports
-        // path from the body or the transport it was created on).
+        // Optional defensively — see sfu.stream.started. The WHIP path
+        // resolves it (from the query, or `whip-<ts>`).
         participantId: { type: 'string' },
         // JWT `displayName` claim — undefined when the publisher token
-        // carries no name (both emit sites).
+        // carries no name.
         displayName: { type: 'string' },
         // JWT `sub` (app user id) — WHIP path only, and only when the
         // token carries it.
         userId: { type: 'string' },
-        // Always false today; both emit sites hardcode it.
+        // Always false today; the WHIP path hardcodes it.
         isPiped: { type: 'boolean' },
         // Producer-state envelope replayed alongside the add so
         // late-joiners see current mute without waiting for a PATCH.
@@ -441,7 +438,7 @@ const declarations = [
     name: 'sfu.producer.removed',
     transport: 'signal',
     producer: SFU_PRODUCER,
-    description: 'A mediasoup Producer was closed — the underlying producer observer fired "close". Emitted from src/api/channels/index.js:624 and src/api/channels/transports.js:115. Both carry exactly { producerId, kind, participantId }: no isPiped and no sourceNode. Cross-pod pipe teardown is the in-process `producerUnpiped` EventEmitter signal (MeshPipeManager.js:846), not this event.',
+    description: 'A mediasoup Producer was closed — the underlying producer observer fired "close". Emitted from the WHIP path in src/api/channels/index.js. Carries exactly { producerId, kind, participantId }: no isPiped and no sourceNode. Cross-pod pipe teardown is the in-process `producerUnpiped` EventEmitter signal (MeshPipeManager.js:846), not this event.',
     tags: ['sfu', 'control-plane', 'producer'],
     channel: 'stream-events',
     schema: {
@@ -450,7 +447,7 @@ const declarations = [
         channelArn: { type: 'string' },
         producerId: { type: 'string' },
         kind: { type: 'string', enum: ['audio', 'video'] },
-        // See sfu.producer.added — can be absent on the transports path.
+        // Optional defensively — see sfu.producer.added.
         participantId: { type: 'string' },
       },
       required: ['channelArn', 'producerId', 'kind'],
@@ -665,6 +662,29 @@ const declarations = [
       },
       // Reason is always present — coerced with `reason || ''`.
       required: ['Type', 'UserId', 'Reason', 'DisconnectTime'],
+      additionalProperties: true,
+    },
+  },
+  {
+    namespace: 'sfu',
+    name: 'sfu.chat.event',
+    transport: 'signal',
+    producer: SFU_PRODUCER,
+    description: 'IVS SendEvent-shaped frame on the chat bus; today chat:pinned / chat:unpinned from ChatHub.pinMessage/unpinMessage.',
+    tags: ['sfu', 'chat', 'ivs-parity'],
+    schema: {
+      type: 'object',
+      properties: {
+        Type: { type: 'string', enum: ['EVENT'] },
+        Id: { type: 'string' },
+        EventName: { type: 'string' },
+        // IVS event attributes are a string-to-string map; ChatHub sends
+        // nested values (the pinned message's attributes) as JSON strings.
+        Attributes: { type: 'object', additionalProperties: { type: 'string' } },
+        SendTime: { type: 'string', format: 'date-time' },
+        RequestId: { type: 'string' },
+      },
+      required: ['Type', 'Id', 'EventName', 'Attributes', 'SendTime'],
       additionalProperties: true,
     },
   },

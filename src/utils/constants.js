@@ -32,8 +32,8 @@ exports.CORS_EXPOSED_HEADERS = [
 // trace context. Lower-case, as Node presents inbound header names.
 // Hop-by-hop headers and inter-pod hop markers are never in this list: the
 // forwarding pod signs its own (src/cluster/interPodHop.js).
-// src/api/proxy.js still declares an identical FORWARDED_HEADERS; it should
-// import this list instead so the four forwarders cannot drift.
+// All four forwarders (src/api/proxy.js among them) import this list, so they
+// cannot drift.
 exports.FORWARDED_REQUEST_HEADERS = Object.freeze([
   'content-type',
   'authorization',

@@ -55,6 +55,11 @@ function fakeMesh() {
 
 const mesh = fakeMesh();
 const hub = new ChatHub({ redisMesh: mesh });
+// What the routes hand to the moderation log (this fake mesh has no list
+// commands, so the log's own store is not exercised here).
+const logged = [];
+const recordModerationAction = hub.recordModerationAction.bind(hub);
+hub.recordModerationAction = (arn, entry) => { logged.push({ arn, ...entry }); return recordModerationAction(arn, entry); };
 // Same hub class with a mesh that exists but is disconnected.
 const downHub = new ChatHub({ redisMesh: { connected: false, client: null } });
 
@@ -142,10 +147,18 @@ describe('set, read, clear', () => {
     assert.deepEqual(g.body, { arn: ARN, intervalSeconds: 30 });
   });
 
+  it('the change lands in the moderation log with the caller as actor', async () => {
+    const set = logged.find((e) => e.action === 'SET_SLOW_MODE');
+    assert.ok(set, 'SET_SLOW_MODE logged');
+    assert.deepEqual(set.actor, { userId: 'server', credential: 'streamKey' });
+    assert.deepEqual(set.details, { intervalSeconds: 30 });
+  });
+
   it('the admin token clears it', async () => {
     assert.equal((await call(base, 'DELETE', path(ARN), { token: ADMIN })).status, 204);
     assert.equal(mesh.kv.has(slowModeKey(ARN)), false);
     assert.equal((await call(base, 'GET', path(ARN), { token: ADMIN })).body.intervalSeconds, 0);
+    assert.deepEqual(logged.find((e) => e.action === 'CLEAR_SLOW_MODE').actor, { userId: 'server', credential: 'admin' });
   });
 
   it('PUT 0 turns it off', async () => {
