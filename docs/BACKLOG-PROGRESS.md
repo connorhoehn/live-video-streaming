@@ -2,6 +2,39 @@
 
 Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushed.
 
+## Summary (2026-11-10, loop ended)
+
+**Where it stands.** 71 local commits on top of `668d95d`, nothing pushed. Every P0 item is done except the two that need you (CI-1, REC-2). Every P1 item is done except the ones that need a cluster or a decision. From P3 and P4, the small and medium items are done; the large ones are listed below.
+
+**Tests.** The last full unit run was 340 files passed, 3 known-failing (stale tests listed in `test/run-unit-tests.js`), and 1 failure — an older bans test whose Redis mock lacked `MULTI`; fixed and re-run green on its own, so the suite should exit 0. `npm run lint` (now ESLint): 0 errors, about 277 warnings. Both Python suites pass (194 and 71). All three kustomize overlays render.
+
+**What was never run.**
+- Playwright (`npm run test:e2e`, `npm run smoke:browser`): they need a running SFU stack, and one spec targets pages that no longer exist. Not run at all tonight.
+- Anything in a real cluster, against real S3, the real message-queue service, a browser, OBS, or a built container image. Cross-pod behaviour is proven only with two in-process instances sharing a Redis.
+- GitHub Actions: the workflow has never executed.
+
+**Read first, in this order.**
+1. *Needs Connor* below — secrets to create before deploying, decisions, and things to verify with a real call.
+2. The four contract changes other repos will notice:
+   - live-captions sidecar requires `X-Live-Captions-Secret` (platform-api must send it);
+   - session token refresh returns 409 when the body's role differs from the joined role;
+   - StopStream needs the ops credential once `OPS_TOKEN` is set;
+   - the timed-metadata payload attribute in HLS playlists is percent-encoded.
+3. Do not rotate signing keys during the rolling deploy that introduces the shared keyring (OPS-10).
+
+**Not attempted (too large for an unattended night, or needs infrastructure).**
+- Scale: SCALE-1 to SCALE-10 — viewers on any pod, all cores, HLS behind an origin and CDN, egress worker fleet, real LL-HLS, RTMP ingest, relay tier and multi-region, Redis access patterns, tenant model, client QoE beacons. These are still what stands between this codebase and large audiences; see `docs/ARCHITECTURE.md` "Known limits".
+- Infrastructure: OPS-2 (Redis HA), OPS-6 (HPA and EIP count), OPS-7 (confirm media is not all TURN-relayed), OPS-9 (coturn replicas and TLS), MED-10 (SRTP and RTX on inter-pod pipes — both ends must change together), HYG-6 (Node 20 is past end of life; needs an image build).
+- Features: IVS-1 (stages and chat rooms as stored resources), IVS-5 (viewer sessions and revocation, geo/origin policies), IVS-8 (live server-side composition), IVS-9 (multi-rendition recording, HLS VOD, interval thumbnails), the rest of IVS-11 and IVS-12 (participant resource, data channels, SVC, WHIP PATCH), INT-1, INT-3, INT-5, INT-6, INT-7 (reactions, viewer-count push, PK battles, polls and gifts, raise hand — mostly in sibling repos), a chat client in the SDK (spec: `docs/chat-client-contract.md`).
+- UI: HYG-2 (move the admin UI onto the component library) and building the UI into an image.
+
+**Small follow-ups left in the tree.**
+- Stream quota: the enforcer can track streams as owner-checked expiring slots, but the WHIP handler still charges the plain counter. Passing `{ slot, owner }` at the two call sites in `src/api/channels/index.js` (near `incrementStreams` / `decrementStreams`) made one reconnect test fail, so I reverted it rather than guess; the middleware-side fix (a reconnect is not refused at the limit) is in and tested.
+- `StreamHealthMonitor`'s fps and keyframe checks can never fire (an SFU has no frame counters); health changes are not in the stream-session event list.
+- A kicked person's open stage socket is refused on reconnect but not closed.
+- Local recording files are still never released after upload (opt-in flags exist); on-demand compose, the compose reaper and DVR read only local disk.
+- About 277 lint warnings, mostly unused variables in tests.
+
 ## Done
 
 | ID | Commit | What changed |
@@ -101,11 +134,17 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | INT-2 | a249d71 | One pinned message per channel, announced with an `EVENT` frame (`chat:pinned`/`chat:unpinned`) and replayed to late joiners. Slow mode was done earlier. |
 | IVS-4 | fb7f79b | Stream sessions: one per channel from first publisher track to last (publishers are sub-records), stored in Redis, capped by `LVS_STREAM_SESSIONS_MAX` (100). `GET /:arn/stream-sessions` and `/:streamId` (stream key or admin). GetStream is owner-routed and adds `streamId` plus `ingestHealth` (bitrate, loss, jitter, score, NACK/PLI/FIR, RTT) for owner credentials. No resolution, fps or keyframe interval: an SFU that does not decode cannot know them — which also means `StreamHealthMonitor`'s fps and keyframe checks can never fire. Health-change events are not in the session event list. |
 | IVS-10 (mount) | fb7f79b | Chat moderation, review-handler, moderation-log and pin routes are mounted and rate-limited; bans, slow-mode changes and admin disconnects are logged with their actor. `docs/chat-client-contract.md` is the spec a chat SDK should be built against. |
+| MED-2 (follow-up) | a3fad3e | **Fixed a silent recording loss:** after an encoder reconnect on a broadcast channel, the single-file recording stopped and the rest of the stream was never recorded (the tick treated the lock conflict as final). The stale session is now finalized and a new recording starts at once; the two are linked by `broadcastId` / `previousRecordingId`. A reconnecting encoder is no longer refused at the stream-quota limit. |
+| OPS-12 (part) | 0522be0 | `JWT_KEYSET_MAC_SECRET` is read from the optional `sfu-secrets` key `keyset-mac-secret`. |
 
 ## Skipped
 
 | ID | Why |
 |---|---|
+| Playwright | Not run: needs a running SFU stack; `test/e2e/webrtc-flow.spec.js` targets `/admin/studio.html`, which was removed. |
+| HYG-2 | Size L. The admin UI still uses hand-rolled layout instead of `AppShell` and page templates. |
+| IVS-1, IVS-5, IVS-8, IVS-9 | Size L or XL, or need product decisions about resource models. |
+| SCALE-*, OPS-2, OPS-6, OPS-7, OPS-9, MED-10, HYG-6 | Need a cluster, AWS, or an image build to verify; see the summary. |
 
 ## Needs Connor
 
