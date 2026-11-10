@@ -16,7 +16,8 @@ const { post: chatTokensPost } = require('./chatTokens');
 const { postChatEvent } = require('./chat-events');
 const playbackAuthMiddleware = require('../../auth/playbackAuth');
 const { createClip, listClips, getClip, downloadClip, deleteClip } = require('./clips');
-const DvrPlaylist = require('../../dvr/DvrPlaylist');
+const { synthesizeDvr, sendDvrSegment } = require('./dvr');
+const { classifyComposeSources } = require('../../recording/composeSources');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const { supersedeStalePublishers } = require('./supersedePublisher');
 const bearerAuthFactory = require('../../auth/bearerAuth');
@@ -91,6 +92,7 @@ const metrics = require('../../observability/metrics');
 const clusterMetrics = require('../../observability/cluster-metrics');
 const { computeFanoutSnapshot, computePipeOrphanTargets } = require('../../observability/fanoutSnapshot');
 const { checkStreamQuota, checkViewerQuota } = require('../../middleware/quotaMiddleware');
+const { streamSlot } = require('../../services/quotaEnforcer');
 const { createRouteLimiter } = require('../../middleware/rateLimit');
 const {
   tryClaimIdempotency,
@@ -648,17 +650,27 @@ function makeWhipHandler(deps) {
       if (deps.webhookDispatcher) {
         deps.webhookDispatcher.emit(arn, 'session.created', { sessionId, participantId }).catch(() => {});
       }
-      // Stream-quota release: decrements the account this publish
-      // incremented, at most once, and only if the increment happened. Hung
-      // on the transport-map entry (the object WHIP DELETE reads — `tInfo`
-      // is a different object) and called by both DELETE and the close
-      // observer below, so whichever runs first releases and the other is a
-      // no-op.
-      const streamQuota = { incremented: false, released: false };
+      // Stream quota: the publish is charged as a publisher slot
+      // (src/services/quotaEnforcer.js) — one per (channel, publisher
+      // identity), owned by this session, expiring unless this pod keeps
+      // refreshing it. So a reconnect re-takes the slot its previous session
+      // holds instead of charging a second unit, the superseded session's
+      // later release leaves the slot to its successor, and a pod that dies
+      // frees its streams within the slot TTL.
+      //
+      // Release: the account and slot this publish charged, at most once,
+      // after the charge has landed. Hung on the transport-map entry (the
+      // object WHIP DELETE reads — `tInfo` is a different object) and called
+      // by both DELETE and the close observer below, so whichever runs first
+      // releases and the other is a no-op.
+      const quotaSlot = streamSlot(arn, participantId);
+      const streamQuota = { charge: null, released: false };
       const releaseStreamQuota = () => {
-        if (!streamQuota.incremented || streamQuota.released || !deps.quotaEnforcer) return null;
+        if (!streamQuota.charge || streamQuota.released || !deps.quotaEnforcer) return null;
         streamQuota.released = true;
-        return deps.quotaEnforcer.decrementStreams(quotaAccount);
+        return streamQuota.charge.then((charged) => (charged
+          ? deps.quotaEnforcer.decrementStreams(quotaAccount, { slot: quotaSlot, owner: sessionId })
+          : null));
       };
       whipTransport.releaseStreamQuota = releaseStreamQuota;
       {
@@ -666,6 +678,10 @@ function makeWhipHandler(deps) {
           ? deps.transportManager.transports.get(tInfo.id) : null;
         if (tEntry) {
           tEntry.releaseStreamQuota = releaseStreamQuota;
+          // Charged as a slot: the quota middleware leaves it to the
+          // enforcer's held-slot check instead of discounting it as a
+          // superseded session.
+          tEntry.streamQuotaSlot = quotaSlot;
           // Verified token identities, so a denylist entry for any of them
           // (see src/workers/denyListWatcher.js) closes this transport and
           // extends the kick to the others.
@@ -673,15 +689,18 @@ function makeWhipHandler(deps) {
         }
       }
 
-      // W6 — increment + observer.close listener must be ADJACENT with no
-      // awaits between them.
+      // The charge starts, then the close observer is wired, with no await
+      // between them: a transport that closes while the charge is in flight
+      // still releases (the release waits for the charge). A slot left
+      // charged for a closed transport would be refreshed for the life of
+      // this pod.
       if (deps.quotaEnforcer) {
-        try {
-          await deps.quotaEnforcer.incrementStreams(quotaAccount);
-          streamQuota.incremented = true;
-        } catch (err) {
-          req.log.warn({ err: err && err.message }, 'WHIP stream increment failed (continuing)');
-        }
+        streamQuota.charge = Promise.resolve()
+          .then(() => deps.quotaEnforcer.incrementStreams(quotaAccount, { slot: quotaSlot, owner: sessionId }))
+          .then(() => true, (err) => {
+            req.log.warn({ err: err && err.message }, 'WHIP stream increment failed (continuing)');
+            return false;
+          });
       }
       if (tInfo.transport && tInfo.transport.observer) {
         tInfo.transport.observer.once('close', () => {
@@ -711,6 +730,14 @@ function makeWhipHandler(deps) {
           // right primitive for releasing ownership of truly-empty
           // channels — without the race.
         });
+      }
+      if (streamQuota.charge) {
+        // Closed before the observer was wired: nothing else will release.
+        if (tInfo.transport && tInfo.transport.closed) {
+          const released = releaseStreamQuota();
+          if (released) released.catch(() => {});
+        }
+        await streamQuota.charge;
       }
       const producers = [];
       // hub#1236 — distinguish camera video from screen-share for the
@@ -1864,7 +1891,7 @@ module.exports = (deps) => {
       const toIso = req.query.to || now.toISOString();
       let result;
       try {
-        result = await DvrPlaylist.synthesize({
+        result = await synthesizeDvr({
           arn, fromIso, toIso, channelStore,
           recordingDir: recordingDir || (recordingManager && recordingManager.outputDir)
         });
@@ -1902,7 +1929,7 @@ module.exports = (deps) => {
       const toIso = req.query.to || now.toISOString();
       let result;
       try {
-        result = await DvrPlaylist.synthesize({
+        result = await synthesizeDvr({
           arn, fromIso, toIso, channelStore,
           recordingDir: recordingDir || (recordingManager && recordingManager.outputDir)
         });
@@ -1913,15 +1940,9 @@ module.exports = (deps) => {
       }
       const seg = result.segments[idx];
       if (!seg) return res.status(404).type('text/plain').send('segment index out of range');
-      // S3-backed segment — redirect the player to the public URL rather
-      // than range-streaming from a file this pod doesn't have. Set by
-      // DvrPlaylist when rec._storage.destination !== 'local'.
-      if (seg.url) {
-        return res.redirect(302, seg.url);
-      }
-      const ext = path.extname(seg.path).toLowerCase();
-      const ctype = ext === '.m4s' || ext === '.mp4' ? 'video/mp4' : 'application/octet-stream';
-      serveFileRange(req, res, seg.path, ctype);
+      // A stored segment is answered with a presigned redirect (503 while
+      // its upload is pending); a local one is range-streamed from disk.
+      return await sendDvrSegment(req, res, { arn, seg, recordingManager, serveFile: serveFileRange });
     } catch (e) {
       req.log.error({ err: e.message }, 'DVR segment failed');
       res.status(500).type('text/plain').send(e.message);
@@ -2363,18 +2384,16 @@ module.exports = (deps) => {
         if (candidates.length === 0) {
           return res.status(400).json({ error: 'no source legs resolvable for this recording' });
         }
-        // Compose reads the source legs from this pod's disk. A leg that is
-        // not here (pod restarted — the recording dir is an emptyDir — or
-        // local media released after upload) would be dropped by triage and
-        // the job would re-render, and upload over, composed.mp4 without that
-        // participant. Refuse instead; the legs are not downloaded from
-        // storage.
-        const missingLegs = candidates.filter((c) => !fs.existsSync(c.file));
-        if (missingLegs.length > 0) {
+        // A leg that is not on this pod's disk is fetched from storage by
+        // the compose job. A leg that is in neither place would be dropped
+        // by triage and the job would re-render, and upload over,
+        // composed.mp4 without that participant — refuse instead.
+        const sources = classifyComposeSources(rec, candidates);
+        if (sources.unavailable.length > 0) {
           return res.status(409).json({
-            error: 'recording source legs are not on this pod\'s disk; on-demand compose needs the local files',
+            error: 'recording source legs are neither on this pod nor in storage',
             code: 'SOURCE_LEGS_NOT_LOCAL',
-            missing: missingLegs.map((c) => path.basename(c.file)),
+            missing: sources.unavailable.map((c) => path.basename(c.file)),
           });
         }
 
@@ -2416,7 +2435,7 @@ module.exports = (deps) => {
             arn, recordingId, segDir, candidates,
             tracks: tracksForCompose,
             recordingDurationMs,
-            force, minLegDurationMs, backend,
+            force, minLegDurationMs, backend, record: rec,
           });
         } catch (err) {
           if (err.code === 'ComposeQueueFull') {

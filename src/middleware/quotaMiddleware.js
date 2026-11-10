@@ -77,6 +77,13 @@ function whipPublisherId(req, channel) {
  * will supersede (src/api/channels/supersedePublisher.js closes every
  * producer transport of that participant on the channel). Only transports a
  * WHIP POST created carry `releaseStreamQuota`, i.e. were charged.
+ *
+ * Sessions charged as a publisher slot (`streamQuotaSlot`, set by the WHIP
+ * handler) are not counted: the reconnect re-takes that slot, which the
+ * enforcer's held-slot check already admits. Discounting them as well would
+ * admit one stream too many whenever the slot itself is gone (expired, or
+ * Redis lost it) — the session is then not in the count to begin with.
+ * Only sessions charged on the plain counter remain to be counted here.
  */
 function sessionsSupersededBy(transportManager, arn, participantId) {
   if (!participantId || !transportManager || !transportManager.transports) return 0;
@@ -85,6 +92,7 @@ function sessionsSupersededBy(transportManager, arn, participantId) {
     if (!entry || entry.type !== 'producer') continue;
     if (entry.roomId !== arn || entry.participantId !== participantId) continue;
     if (typeof entry.releaseStreamQuota !== 'function') continue;
+    if (entry.streamQuotaSlot) continue;
     if (entry.transport && entry.transport.closed) continue;
     n += 1;
   }

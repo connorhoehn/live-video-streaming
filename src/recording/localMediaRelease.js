@@ -22,25 +22,33 @@
 //   'after-upload' — run by RecordingManager right after the last work that
 //     reads the local media for this recording (finalize when there is no
 //     compose, the compose job, a retried upload). Removes stored media only.
-//     A failed or degraded compose blocks it: a user may re-run compose,
-//     which reads the legs from local disk.
+//     A failed or degraded compose blocks it: a user is likely to re-run
+//     compose, and reading the legs from local disk saves fetching them.
 //   'janitor' — run by LocalRecordingJanitor on every pod after a grace
 //     period. A failed or degraded compose no longer blocks; it also removes
 //     ffmpeg scratch (SDP, stderr logs) and an uploaded thumbnail, and
 //     removes the directory with its record.json once nothing else is left.
 //
-// Why both modes are off by default (RECORDING_DELETE_LOCAL_AFTER_UPLOAD,
-// RECORDING_LOCAL_JANITOR_ENABLED): playback no longer needs the local copy —
-// the recording media routes in src/api/channels/index.js redirect to a
-// presigned storage URL when the file is not on disk
-// (src/api/recordings/storedPlayback.js) — but other consumers still read
-// only this directory and have no storage path:
-//   - on-demand compose (POST .../compose) reads the legs locally; with a leg
-//     missing it now refuses with 409 SOURCE_LEGS_NOT_LOCAL;
-//   - the compose reaper finds stranded composes by walking local record.json
-//     files and re-composes from the local legs;
-//   - DVR (src/dvr/DvrPlaylist.js) discovers recording files on local disk;
-//   - mux-repair re-muxes the local file (release already waits for it).
+// Who reads a finished recording's local media, and what each does once the
+// file is gone (so what releasing it costs):
+//   - recording media routes (segments, legs, composed, thumbnail,
+//     transcript) redirect to a presigned storage URL
+//     (src/api/recordings/storedPlayback.js);
+//   - compose — after finalize, on demand, and the compose reaper — fetches
+//     a missing leg the record places in storage into the scratch stage
+//     (src/recording/storedMediaStage.js, composeSources.js);
+//   - mux-repair re-muxes a copy fetched from storage when the entry carries
+//     the storage snapshot (src/recording/muxRepairWorker.js); release also
+//     waits for a queued repair;
+//   - clips fetch the source from storage the same way (src/clips);
+//   - DVR lists a stored recording by its storage segments and redirects to
+//     presigned URLs (src/api/channels/dvr.js, once the DVR routes call it).
+// A reader using local files right now pins the recording
+// (storedMediaStage.pinRecording) and release skips it.
+//
+// Both modes stay off by default (RECORDING_DELETE_LOCAL_AFTER_UPLOAD,
+// RECORDING_LOCAL_JANITOR_ENABLED); docs/CONFIGURATION.md says what is safe
+// to enable and what still needs the local files.
 
 'use strict';
 
@@ -69,9 +77,7 @@ function _envInt(name, dflt) {
   return Number.isFinite(n) && n >= 0 ? n : dflt;
 }
 
-// Off by default: the recording media routes still serve from this pod's
-// disk, so releasing local files makes an S3 recording unplayable through
-// them. Turn on once playback is served from storage.
+// Off by default; see the header and docs/CONFIGURATION.md.
 function deleteAfterUploadEnabled() {
   return _envBool('RECORDING_DELETE_LOCAL_AFTER_UPLOAD', false);
 }

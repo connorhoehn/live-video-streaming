@@ -7,22 +7,25 @@
  * lazy GC on read (which only fires for arns currently being looked up) by
  * also clearing ghosts for cold arns whose readers have moved on.
  *
- * Contract under test (from the agent A4 brief):
- *   - Method:  `_runClusterSweep()` (async, side-effect only)
- *   - Flag:    env `RM_DEAD_POD_SWEEP_ENABLED` (default off)
+ * Contract under test:
+ *   - Method:  `_runClusterSweep()` (async) returns the tick's
+ *              `{ scanned, evicted, errors, completed }`
  *   - Scan:    Redis SCAN over `lvs:room-viewers:*` with bounded COUNT=100
  *   - Action:  SREM dead pods (NOT in ALIVE) from each per-arn SET
- *   - Metric:  `sfu_room_membership_dead_pod_evicted_total{node_id}` counter
+ *   - Metric:  `sfu_room_membership_dead_pod_evicted_total{node_id}` in
+ *              src/observability/cluster-metrics.js, +1 per eviction,
+ *              labelled with this pod's id
  *   - Safety:  empty ALIVE membership ⇒ skip (don't evict everything on a
  *              gossip blip); throws caught + warn-logged.
  *
- * If A4's implementation lands under a different method name, tests will
- * fail fast with a clear "method missing" message and we'll re-thread.
+ * Whether the sweep runs at all is decided where it is wired: app.js
+ * registers it as the `room-membership-sweeper` singleton only when
+ * RM_DEAD_POD_SWEEP_ENABLED is on, so the method itself is not gated.
  */
 
 'use strict';
 
-const { describe, it, beforeEach, afterEach } = require('node:test');
+const { describe, it, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const RoomMembership = require('../../src/cluster/RoomMembership');
 
@@ -150,39 +153,13 @@ function makeLog() {
   return { log, calls };
 }
 
-// Capturing metrics shim. Counter `sfu_room_membership_dead_pod_evicted_total`
-// is expected to be labeled by `node_id`. We accept either prom-client-style
-// `metrics.counter(...).inc(n, { node_id })` OR a direct `metrics.inc(name, n,
-// labels)` surface; tests assert via the aggregate `totalEvicted` counter.
-function makeMetrics() {
-  let total = 0;
-  const labelsSeen = [];
-  const counter = {
-    inc(arg1, arg2) {
-      // Support both .inc(n) and .inc(n, labels) and .inc(labels, n).
-      let n = 1;
-      let labels = null;
-      if (typeof arg1 === 'number') { n = arg1; labels = arg2 || null; }
-      else if (arg1 && typeof arg1 === 'object') { labels = arg1; n = typeof arg2 === 'number' ? arg2 : 1; }
-      total += n;
-      if (labels) labelsSeen.push(labels);
-    },
-    labels() { return counter; }, // chainable prom-client-ish
-    get() { return total; },
-  };
-  return {
-    counter,
-    _labelsSeen: labelsSeen,
-    get totalEvicted() { return total; },
-    reset() { total = 0; labelsSeen.length = 0; },
-    // Generic name-keyed surface RoomMembership might use; we route everything
-    // for `sfu_room_membership_dead_pod_evicted_total` back into the counter.
-    inc(name, n, labels) {
-      if (name === 'sfu_room_membership_dead_pod_evicted_total') {
-        counter.inc(n || 1, labels);
-      }
-    },
-  };
+// The eviction counter for one pod, read from the registry the sweep writes
+// to. Tests compare before/after since the registry is process-wide.
+async function evictedCount(nodeId) {
+  const { roomMembershipDeadPodEvictedTotal } = require('../../src/observability/cluster-metrics');
+  const { values } = await roomMembershipDeadPodEvictedTotal.get();
+  const row = values.find((v) => v.labels.node_id === nodeId);
+  return row ? row.value : 0;
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -193,36 +170,9 @@ const ARN_C = 'arn:aws:ivs:us-west-2:111:channel/ccc';
 
 function setKey(arn) { return `${KEY_SET_PREFIX}${arn}`; }
 
-// Pick the sweep method name, tolerating slight naming drift from agent 4A.
-// Probe order matches the brief: `_runClusterSweep` first.
-function resolveSweepMethod(rm) {
-  const candidates = [
-    '_runClusterSweep',
-    'runClusterSweep',
-    '_clusterSweep',
-    'clusterSweep',
-    '_sweepDeadPods',
-    'sweepDeadPods',
-  ];
-  for (const name of candidates) {
-    if (typeof rm[name] === 'function') return { name, fn: rm[name].bind(rm) };
-  }
-  return null;
-}
-
-// Build a RoomMembership wired with the test doubles. We pass metrics and
-// coordination via constructor opts — A4's implementation may consume them
-// either via constructor or via setters; the test will route through the
-// `setX` setters if available.
-function makeRM({ redis, coordination, metrics, log, nodeId = 'sfu1' }) {
-  const opts = { redis, nodeId, ttlSec: 60, log };
-  if (coordination) opts.coordination = coordination;
-  if (metrics) opts.metrics = metrics;
-  const rm = new RoomMembership(opts);
-  // Late-binding setter aliases — non-throwing if absent.
-  if (coordination && typeof rm.setCoordination === 'function') rm.setCoordination(coordination);
-  if (metrics && typeof rm.setMetrics === 'function') rm.setMetrics(metrics);
-  return rm;
+// Build a RoomMembership wired with the test doubles.
+function makeRM({ redis, coordination, log, nodeId = 'sfu1' }) {
+  return new RoomMembership({ redis, nodeId, ttlSec: 60, log, coordination });
 }
 
 // Convenience: seed `lvs:room-viewers:<arn>` with a set of pod IDs.
@@ -230,106 +180,71 @@ async function seedViewerSet(redis, arn, pods) {
   await redis.client.sAdd(setKey(arn), pods);
 }
 
-// Skip-or-fail handler when 4A's method isn't present yet. We fail-clean
-// with a precise message so the orchestrator sees "blocked on A4" not a
-// confusing assertion mismatch.
-function requireSweep(rm) {
-  const resolved = resolveSweepMethod(rm);
-  if (!resolved) {
-    assert.fail(
-      'BLOCKED_ON_A4: RoomMembership has no cluster-sweep method ' +
-      '(probed _runClusterSweep / runClusterSweep / _clusterSweep / ' +
-      'clusterSweep / _sweepDeadPods / sweepDeadPods). Re-thread when ' +
-      'A4 lands the implementation.'
-    );
-  }
-  return resolved;
-}
-
 // ── Tests ──────────────────────────────────────────────────────────────────
 
 describe('RoomMembership cluster sweep', () => {
   let redis;
   let coordination;
-  let metrics;
   let log;
   let rm;
-  const origFlag = process.env.RM_DEAD_POD_SWEEP_ENABLED;
+  let evictedBefore;
+  const evictedNow = async () => (await evictedCount('sfu1')) - evictedBefore;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     redis = makeFakeRedis();
     coordination = makeFakeCoordination(['pod-A', 'pod-B']);
-    metrics = makeMetrics();
     log = makeLog();
-    delete process.env.RM_DEAD_POD_SWEEP_ENABLED;
-    rm = makeRM({ redis, coordination, metrics: metrics.counter, log: log.log });
-    // Also surface the metrics handle on a conventional name in case A4's
-    // impl reads it via a metrics namespace rather than a single counter.
-    if (typeof rm.setMetrics === 'function') rm.setMetrics(metrics);
+    rm = makeRM({ redis, coordination, log: log.log });
+    evictedBefore = await evictedCount('sfu1');
   });
 
-  afterEach(() => {
-    if (origFlag === undefined) delete process.env.RM_DEAD_POD_SWEEP_ENABLED;
-    else process.env.RM_DEAD_POD_SWEEP_ENABLED = origFlag;
+  it('without coordination wired: no-op', async () => {
+    await seedViewerSet(redis, ARN_A, ['pod-A', 'pod-DEAD-1']);
+    const bare = makeRM({ redis, coordination: null, log: log.log });
+    const delta = await bare._runClusterSweep();
+    assert.deepStrictEqual(delta, { scanned: 0, evicted: 0, errors: 0, completed: false });
+    assert.deepStrictEqual((await redis.client.sMembers(setKey(ARN_A))).sort(), ['pod-A', 'pod-DEAD-1']);
   });
 
-  it('flag OFF (default): sweep is a no-op even when dead pods exist', async () => {
-    // Flag explicitly absent (default off). Seed a SET with dead pods.
-    await seedViewerSet(redis, ARN_A, ['pod-A', 'pod-DEAD-1', 'pod-DEAD-2']);
-    coordination.setAlive(['pod-A', 'pod-B']);
-
-    const { fn } = requireSweep(rm);
-    await fn();
-
-    const after = await redis.client.sMembers(setKey(ARN_A));
-    assert.deepStrictEqual(after.sort(), ['pod-A', 'pod-DEAD-1', 'pod-DEAD-2'].sort(),
-      'flag-off sweep must leave the SET untouched');
-    assert.strictEqual(metrics.totalEvicted, 0, 'no evictions counted when flag is off');
-  });
-
-  it('flag ON + ALIVE={pod-A,pod-B} + SET={pod-A,pod-C,pod-D}: SREMs C and D, keeps A', async () => {
-    process.env.RM_DEAD_POD_SWEEP_ENABLED = 'true';
+  it('ALIVE={pod-A,pod-B} + SET={pod-A,pod-C,pod-D}: SREMs C and D, keeps A', async () => {
     coordination.setAlive(['pod-A', 'pod-B']);
     await seedViewerSet(redis, ARN_A, ['pod-A', 'pod-C', 'pod-D']);
 
-    const { fn } = requireSweep(rm);
-    await fn();
+    const delta = await rm._runClusterSweep();
 
     const after = await redis.client.sMembers(setKey(ARN_A));
     assert.deepStrictEqual(after, ['pod-A'], 'only ALIVE members survive');
-    assert.strictEqual(metrics.totalEvicted, 2, 'counter incremented by eviction count (2)');
+    assert.strictEqual(delta.evicted, 2);
+    assert.strictEqual(await evictedNow(), 2, 'counter incremented by eviction count (2)');
   });
 
-  it('flag ON + all SET members alive: no SREMs, counter unchanged', async () => {
-    process.env.RM_DEAD_POD_SWEEP_ENABLED = 'true';
+  it('all SET members alive: no SREMs, counter unchanged', async () => {
     coordination.setAlive(['pod-A', 'pod-B', 'pod-C']);
     await seedViewerSet(redis, ARN_A, ['pod-A', 'pod-B']);
     await seedViewerSet(redis, ARN_B, ['pod-C']);
 
-    const { fn } = requireSweep(rm);
-    await fn();
+    const delta = await rm._runClusterSweep();
 
     assert.deepStrictEqual((await redis.client.sMembers(setKey(ARN_A))).sort(), ['pod-A', 'pod-B']);
     assert.deepStrictEqual(await redis.client.sMembers(setKey(ARN_B)), ['pod-C']);
-    assert.strictEqual(metrics.totalEvicted, 0, 'no evictions when every member is alive');
+    assert.strictEqual(delta.evicted, 0);
+    assert.strictEqual(await evictedNow(), 0, 'no evictions when every member is alive');
   });
 
-  it('flag ON + empty ALIVE (gossip blip): defensive — does NOT evict everything', async () => {
-    process.env.RM_DEAD_POD_SWEEP_ENABLED = 'true';
+  it('empty ALIVE (gossip blip): defensive — does NOT evict everything', async () => {
     coordination.setAlive([]); // simulate a transient gossip blip
     await seedViewerSet(redis, ARN_A, ['pod-A', 'pod-B', 'pod-C']);
 
-    const { fn } = requireSweep(rm);
-    await fn();
+    const delta = await rm._runClusterSweep();
 
     const after = await redis.client.sMembers(setKey(ARN_A));
     assert.deepStrictEqual(after.sort(), ['pod-A', 'pod-B', 'pod-C'].sort(),
       'empty ALIVE must skip the sweep — never mass-evict on a membership blackout');
-    assert.strictEqual(metrics.totalEvicted, 0);
+    assert.strictEqual(delta.scanned, 0, 'nothing scanned');
+    assert.strictEqual(await evictedNow(), 0);
   });
 
   it('SCAN cursor pagination: processes both batches across cursors', async () => {
-    process.env.RM_DEAD_POD_SWEEP_ENABLED = 'true';
     coordination.setAlive(['pod-A']);
     // Seed three arns. We script SCAN to return them in two batches so the
     // sweep MUST loop on cursor != '0' to see ARN_C.
@@ -342,8 +257,7 @@ describe('RoomMembership cluster sweep', () => {
       { cursor: '0',  keys: [setKey(ARN_C)] },
     ]);
 
-    const { fn } = requireSweep(rm);
-    await fn();
+    const delta = await rm._runClusterSweep();
 
     // Sweep must have iterated cursor across both batches.
     assert.ok(redis.client._scanCalls.length >= 2,
@@ -356,18 +270,17 @@ describe('RoomMembership cluster sweep', () => {
     assert.deepStrictEqual(await redis.client.sMembers(setKey(ARN_A)), ['pod-A']);
     assert.deepStrictEqual(await redis.client.sMembers(setKey(ARN_B)), []);
     assert.deepStrictEqual(await redis.client.sMembers(setKey(ARN_C)), []);
-    assert.strictEqual(metrics.totalEvicted, 3, 'pod-X + pod-Y + pod-Z = 3 evictions across batches');
+    assert.strictEqual(delta.completed, true);
+    assert.strictEqual(await evictedNow(), 3, 'pod-X + pod-Y + pod-Z = 3 evictions across batches');
   });
 
   it('SCAN is bounded with COUNT=100 and MATCH=lvs:room-viewers:*', async () => {
-    process.env.RM_DEAD_POD_SWEEP_ENABLED = 'true';
     coordination.setAlive(['pod-A']);
     await seedViewerSet(redis, ARN_A, ['pod-A']);
 
     redis.client.setScanScript([{ cursor: '0', keys: [setKey(ARN_A)] }]);
 
-    const { fn } = requireSweep(rm);
-    await fn();
+    await rm._runClusterSweep();
 
     assert.ok(redis.client._scanCalls.length >= 1, 'scan should have been called');
     const opts = redis.client._scanCalls[0].opts || {};
@@ -379,59 +292,50 @@ describe('RoomMembership cluster sweep', () => {
   });
 
   it('coordination throws mid-sweep: caught, warn-logged, no crash', async () => {
-    process.env.RM_DEAD_POD_SWEEP_ENABLED = 'true';
     coordination.setThrow(new Error('cluster adapter not started'));
     await seedViewerSet(redis, ARN_A, ['pod-A', 'pod-X']);
 
-    const { fn } = requireSweep(rm);
     // Must NOT throw.
-    await fn();
+    const delta = await rm._runClusterSweep();
+    assert.strictEqual(delta.errors, 1);
 
     // SET untouched — sweep aborted before it could SREM.
     assert.deepStrictEqual((await redis.client.sMembers(setKey(ARN_A))).sort(),
       ['pod-A', 'pod-X'].sort());
     assert.ok(log.calls.warn.length >= 1, 'should have warn-logged the failure');
-    assert.strictEqual(metrics.totalEvicted, 0);
+    assert.strictEqual(await evictedNow(), 0);
   });
 
   it('Redis SCAN throws mid-sweep: caught, warn-logged, no crash', async () => {
-    process.env.RM_DEAD_POD_SWEEP_ENABLED = 'true';
     coordination.setAlive(['pod-A']);
     await seedViewerSet(redis, ARN_A, ['pod-A', 'pod-X']);
-    redis.client.setScanScript([new Error('redis EPIPE')]);
+    // Both SCAN call forms fail (the sweep retries the positional form).
+    redis.client.setScanScript([new Error('redis EPIPE'), new Error('redis EPIPE')]);
 
-    const { fn } = requireSweep(rm);
-    await fn();
+    const delta = await rm._runClusterSweep();
+    assert.strictEqual(delta.errors, 1);
 
     // SET untouched, no crash, warn fired.
     assert.deepStrictEqual((await redis.client.sMembers(setKey(ARN_A))).sort(),
       ['pod-A', 'pod-X'].sort());
     assert.ok(log.calls.warn.length >= 1, 'should have warn-logged the SCAN failure');
-    assert.strictEqual(metrics.totalEvicted, 0);
+    assert.strictEqual(await evictedNow(), 0);
   });
 
   it('counter sfu_room_membership_dead_pod_evicted_total increments by eviction count', async () => {
-    process.env.RM_DEAD_POD_SWEEP_ENABLED = 'true';
     coordination.setAlive(['pod-A']);
     // 4 dead pods across 2 arns.
     await seedViewerSet(redis, ARN_A, ['pod-A', 'pod-X', 'pod-Y']);  // 2 dead
     await seedViewerSet(redis, ARN_B, ['pod-A', 'pod-Z', 'pod-W']);  // 2 dead
 
-    const { fn } = requireSweep(rm);
-    await fn();
+    const delta = await rm._runClusterSweep();
 
-    assert.strictEqual(metrics.totalEvicted, 4,
+    assert.strictEqual(delta.evicted, 4);
+    assert.strictEqual(await evictedNow(), 4,
       'counter must reflect cumulative dead-pod evictions across all arns');
-    // Counter MUST be labeled by node_id when the impl uses prom-client labels.
-    // If A4's impl uses the labeled form, we'll see node_id='sfu1' in the seen
-    // labels; if it uses the unlabeled form, labelsSeen stays empty — both are
-    // contract-compliant as long as the total matches. We only assert that
-    // any labels we DO see carry the local node_id.
-    for (const labels of metrics._labelsSeen) {
-      if (labels.node_id !== undefined) {
-        assert.strictEqual(labels.node_id, 'sfu1',
-          'evicted-counter labels must carry the local node_id, not the dead pod');
-      }
+    // Labelled with the sweeping pod, never the dead pod.
+    for (const dead of ['pod-X', 'pod-Y', 'pod-Z', 'pod-W']) {
+      assert.strictEqual(await evictedCount(dead), 0);
     }
   });
 });

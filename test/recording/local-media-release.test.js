@@ -393,3 +393,21 @@ describe('per-pod local recording janitor', () => {
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 });
+
+describe('readers using local files block release', () => {
+  it('keeps a recording another reader has pinned, and releases it once unpinned', () => {
+    const { pinRecording } = require('../../src/recording/storedMediaStage');
+    const root = tmpRoot('pinned');
+    try {
+      const mgr = makeManager(root);
+      const { segDir, record } = perPeerRecording(root, 'arn:local:ivs:channel/pinned', 'rec-pinned');
+      const rec = { ...record, composeStatus: undefined }; // compose not used: nothing else holds the legs
+      const unpin = pinRecording('rec-pinned');
+      assert.strictEqual(mgr._releaseUploadedLocalMedia(rec, segDir), null);
+      assert.ok(fs.existsSync(path.join(segDir, 'peer_leg-001.mp4')), 'kept while pinned');
+      unpin();
+      const r = mgr._releaseUploadedLocalMedia(rec, segDir);
+      assert.deepStrictEqual(r.removed.sort(), ['peer_leg-001.mp4', 'peer_leg-002.mp4']);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+});

@@ -19,6 +19,22 @@ const path = require('path');
 const adminAuth = require('../../auth/adminAuth');
 const opsAuth = require('../../auth/opsAuth');
 
+// True when storage (not this pod's disk) holds media for the record: a
+// track, segment or composed output with a non-file URL. Such a record is
+// playable after its local files are gone (per-peer recordings never have a
+// `recording_N.mp4`; released recordings have no local files at all), so it
+// is not an orphan.
+function hasStoredMedia(rec) {
+  if (!rec || typeof rec !== 'object') return false;
+  const stored = (url) => typeof url === 'string' && url.length > 0 && !url.startsWith('file://');
+  if (stored(rec.composedUrl)) return true;
+  const entries = [
+    ...(Array.isArray(rec.tracks) ? rec.tracks : []),
+    ...(Array.isArray(rec.segments) ? rec.segments : []),
+  ];
+  return entries.some((e) => e && stored(e.url) && e.uploadStatus !== 'pending' && e.uploadStatus !== 'failed');
+}
+
 // dryRun: report what would be removed without deleting anything.
 async function pruneStaleNodes(deps, { staleAfterSec = 30, dryRun = false } = {}) {
   const { redisMesh } = deps;
@@ -100,7 +116,7 @@ async function pruneOrphanRecordings(deps, { arns } = {}) {
       const localPath = rec.path && typeof rec.path === 'string' ? rec.path : null;
       const exists = localPath && fs.existsSync(localPath) &&
         fs.readdirSync(localPath).some(f => /recording_\d+\.mp4$/.test(f));
-      if (exists) { kept.push(raw); continue; }
+      if (exists || hasStoredMedia(rec)) { kept.push(raw); continue; }
       removed.push({ arn, recordingId: rec.recordingId, path: localPath });
     }
     // Rewrite the list with only the survivors
@@ -137,7 +153,7 @@ module.exports = (deps) => {
             let rec; try { rec = JSON.parse(raw); } catch { continue; }
             const exists = rec.path && fs.existsSync(rec.path) &&
               fs.readdirSync(rec.path).some(f => /recording_\d+\.mp4$/.test(f));
-            if (!exists) orphanPreview.push({ arn, recordingId: rec.recordingId, nodeId: rec.nodeId });
+            if (!exists && !hasStoredMedia(rec)) orphanPreview.push({ arn, recordingId: rec.recordingId, nodeId: rec.nodeId });
           }
         }
       }
@@ -174,3 +190,4 @@ module.exports = (deps) => {
 
 module.exports.pruneStaleNodes = pruneStaleNodes;
 module.exports.pruneOrphanRecordings = pruneOrphanRecordings;
+module.exports.hasStoredMedia = hasStoredMedia;

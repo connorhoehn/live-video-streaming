@@ -663,6 +663,89 @@ async function testDenylistOtherChannelOrUserStillSubscribes() {
   assert.deepStrictEqual(res.outcome, { subscribed: true });
 }
 
+// A kick closes the kicked person's already-open stage sockets, on every
+// pod: the denylist add made on one pod reaches the others over pub/sub.
+// Real DenyList instances (one per pod) over a shared in-memory Redis and
+// bus; the socket lives on pod B, the kick is made on pod A.
+function sharedDenyListBackend() {
+  const store = new Map();
+  const client = {
+    async set(k, v, opts = {}) {
+      if (opts.NX && store.has(k)) return null;
+      store.set(k, String(v));
+      return 'OK';
+    },
+    async get(k) { return store.has(k) ? store.get(k) : null; },
+    async del(k) { return store.delete(k) ? 1 : 0; },
+  };
+  const handlers = new Map();
+  const pubsub = {
+    subscribe(topic, fn) { if (!handlers.has(topic)) handlers.set(topic, []); handlers.get(topic).push(fn); return `sub-${topic}`; },
+    async publish(topic, payload) { for (const fn of handlers.get(topic) || []) fn(topic, payload); },
+  };
+  const DenyList = require('../src/services/denyList');
+  const pod = (nodeId) => new DenyList({ redisMesh: { connected: true, client }, clusterAdapter: { pubsub }, nodeId });
+  return { pod, store };
+}
+
+async function testKickClosesOpenStageSocketsOnEveryPod() {
+  const arn = 'arn:test:stage-kick';
+  const backend = sharedDenyListBackend();
+  const podA = backend.pod('pod-a');
+  const podB = backend.pod('pod-b');
+  const { httpServer, stageWsServer } = setupServer({ arn, denyList: podB });
+  const pt = require('../src/auth/participantTokens');
+  const port = await listen(httpServer);
+
+  async function subscribe(token, participantId) {
+    const c = openWs(port, arn);
+    await waitFor(c.ws, 'open');
+    c.ws.send(JSON.stringify({ type: 'subscribe-channel', channelArn: arn, participantId, token }));
+    await waitForMessage(c.messages, (m) => m.type === 'subscribed');
+    return c;
+  }
+  const kicked = await subscribe(pt.sign({ arn, role: 'publisher', userId: 'user-k', participantId: 'user-k-call1' }), 'user-k-call1');
+  const kickedTab2 = await subscribe(pt.sign({ arn, role: 'subscriber', userId: 'user-k', participantId: 'user-k-call1' }), 'user-k-call1');
+  const bystander = await subscribe(pt.sign({ arn, role: 'publisher', userId: 'user-b', participantId: 'user-b-call1' }), 'user-b-call1');
+
+  const closes = [waitFor(kicked.ws, 'close', 2000), waitFor(kickedTab2.ws, 'close', 2000)];
+  // Kicked by per-call participant id, on the other pod.
+  assert.strictEqual(await podA.add(arn, 'user-k-call1', { reason: 'kick' }), true);
+  const [[code1], [code2]] = await Promise.all(closes);
+  assert.strictEqual(code1, stageWsServer.CLOSE_KICKED);
+  assert.strictEqual(code2, stageWsServer.CLOSE_KICKED);
+  assert.strictEqual(stageWsServer.CLOSE_KICKED, 4410);
+  const err = kicked.messages.find((m) => m.type === 'error');
+  assert.strictEqual(err && err.code, 403);
+
+  // Bystander untouched.
+  await new Promise((r) => setTimeout(r, 50));
+  assert.strictEqual(bystander.ws.readyState, WebSocket.OPEN);
+
+  // The kicked token's other identities are denied too, so a re-minted
+  // token (new per-call id, same user) is refused on subscribe.
+  const { deriveMemberId } = require('../src/auth/memberId');
+  assert.strictEqual(await podA.isDenied(arn, 'user-k'), true);
+  assert.strictEqual(await podA.isDenied(arn, deriveMemberId(arn, 'user-k')), true);
+  const again = openWs(port, arn);
+  await waitFor(again.ws, 'open');
+  again.ws.send(JSON.stringify({
+    type: 'subscribe-channel', channelArn: arn, participantId: 'user-k-call2',
+    token: pt.sign({ arn, role: 'publisher', userId: 'user-k', participantId: 'user-k-call2' }),
+  }));
+  const [code3] = await waitFor(again.ws, 'close', 2000);
+  assert.strictEqual(code3, 4403);
+
+  // A kick in another channel, or of a screen share, closes nothing here.
+  await podA.add('arn:test:other', 'user-b-call1');
+  await podA.add(arn, 'user-b-call1:screen');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.strictEqual(bystander.ws.readyState, WebSocket.OPEN);
+
+  bystander.ws.close();
+  await new Promise((r) => httpServer.close(r));
+}
+
 async function main() {
   console.log('\n=== stage WS discovery (hub#146 G1) ===');
   const results = [];
@@ -675,6 +758,7 @@ async function main() {
   results.push(await runTest('empty room => no replay, only subscribed ack', testNoReplayWhenRoomEmpty));
   results.push(await runTest('denylisted token identity is refused (4403)', testDenylistedTokenIdentityIsRejected));
   results.push(await runTest('denylist for another channel/user does not refuse', testDenylistOtherChannelOrUserStillSubscribes));
+  results.push(await runTest('a kick closes the kicked person\'s open stage sockets on every pod (4410)', testKickClosesOpenStageSocketsOnEveryPod));
 
   console.log('\n=== stage WS resilience (hub#1245) ===');
   results.push(await runTest('gap-replay sends missed frames on same-pod reconnect', testGapReplayWithMatchingNodeId));

@@ -1,33 +1,31 @@
 /**
- * Unit tests for src/services/redis-mesh-state.js — agent 5A's KEYS-scan
- * elimination via per-source/per-arn SET indexes.
+ * Unit tests for src/services/redis-mesh-state.js — the SET indexes that
+ * replace KEYS scans on the read paths.
  *
- * Contract under test (5A spec):
- *   - getActiveStreams(roomId) reads members of `streams-by-room:<roomId>`
- *     when env.RMS_USE_INDEXES === 'true'.
- *   - getActiveStreams() (no roomId) reads `streams-by-room` (or equivalent
- *     all-streams index) under the same flag, OR enumerates per-room sets
- *     via a roster index. Either way: NO `client.keys` call when flag on.
- *   - Write paths (registerStream / updateNodeStatus) populate BOTH the
- *     legacy hash key (`stream:<room>:<pid>` / `node:<id>`) AND the new
- *     SET indexes (`streams-by-room:<room>` / `active-nodes`). Dual-write
- *     keeps in-flight pods reading either shape during rollout.
- *   - getActiveNodes() reads `active-nodes` SET members + the underlying
- *     `node:*` hashes, no KEYS scan.
- *   - cleanupExpiredData iterates `active-nodes` set members; for each
- *     expired entry it calls `del(node:<id>)` AND `sRem('active-nodes', id)`.
+ * Contract under test:
+ *   - Write paths always populate the indexes next to the legacy keys:
+ *     registerStream adds `stream:<room>:<pid>` to `streams-by-room:<room>`
+ *     (and `streams-index`); updateNodeStatus adds `node:<id>` to
+ *     `active-nodes`. Index members are the full Redis keys.
+ *   - With RMS_USE_INDEXES=true, getActiveStreams / getActiveNodes /
+ *     cleanupExpiredData read the index instead of KEYS. An EMPTY index falls
+ *     back to one KEYS scan, so a key written by an older pod that does not
+ *     maintain the index is still seen during a rolling deploy.
+ *   - cleanupExpiredData DELs an expired `node:<id>` hash and SREMs it from
+ *     `active-nodes`.
+ *   - Flag off: the legacy KEYS scan.
  *
- * If 5A's implementation hasn't landed, the tests at the top of each suite
- * detect this and report `BLOCKED: 5A contract not present` rather than a
- * misleading assertion-mismatch error.
+ * test/services/redis-mesh-state.test.js covers the same module with a
+ * different fake; this file adds the full-shape hydration, the 30 s
+ * liveness filter and the zero-KEYS steady state.
  *
- * Mock pattern mirrors test/cluster/RoomMembership.test.js (B1): in-memory
+ * Mock pattern mirrors test/cluster/RoomMembership.test.js: in-memory
  * store keyed by string name, value type discriminates HASH vs SET vs STRING.
  */
 
 'use strict';
 
-const { describe, it, beforeEach, before } = require('node:test');
+const { describe, it, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 
 const RedisMeshState = require('../../src/services/redis-mesh-state');
@@ -106,34 +104,6 @@ function makeMesh() {
   return mesh;
 }
 
-// --- 5A feature detection ---------------------------------------------------
-//
-// We detect that 5A has landed by writing one stream with RMS_USE_INDEXES=true
-// and inspecting whether the new index keys appeared.
-
-async function detect5A() {
-  const previous = process.env.RMS_USE_INDEXES;
-  process.env.RMS_USE_INDEXES = 'true';
-  try {
-    const mesh = makeMesh();
-    await mesh.registerStream({
-      streamId: 's-probe',
-      participantId: 'p-probe',
-      roomId: 'r-probe',
-      sourceNode: 'sfu-test',
-      hasAudio: true,
-      hasVideo: true,
-    });
-    const indexed = mesh.client._store.get('streams-by-room:r-probe');
-    return indexed instanceof Set && indexed.size > 0;
-  } catch (_) {
-    return false;
-  } finally {
-    if (previous === undefined) delete process.env.RMS_USE_INDEXES;
-    else process.env.RMS_USE_INDEXES = previous;
-  }
-}
-
 // --- shared fixtures --------------------------------------------------------
 
 const ROOM_A = 'room-alpha';
@@ -147,8 +117,8 @@ function streamShape(overrides = {}) {
     sourceNode: overrides.sourceNode || 'sfu-test',
     hasAudio: overrides.hasAudio ?? true,
     hasVideo: overrides.hasVideo ?? true,
-    audioProducerId: overrides.audioProducerId || 'ap1',
-    videoProducerId: overrides.videoProducerId || 'vp1',
+    audioProducerId: overrides.audioProducerId ?? 'ap1',
+    videoProducerId: overrides.videoProducerId ?? 'vp1',
   };
 }
 
@@ -159,23 +129,7 @@ function setEnvFlag(value) {
 
 // ---------------------------------------------------------------------------
 
-describe('RedisMeshState — SET-index path (5A)', () => {
-  let landed = false;
-  let blockedMsg = '';
-
-  before(async () => {
-    landed = await detect5A();
-    if (!landed) {
-      blockedMsg =
-        'BLOCKED: agent 5A contract not detected in src/services/redis-mesh-state.js. ' +
-        'Expected `streams-by-room:<roomId>` SET to be populated by registerStream() ' +
-        'when RMS_USE_INDEXES=true. Re-run after 5A merges.';
-      // Emit once so test output surfaces the gate clearly.
-      // eslint-disable-next-line no-console
-      console.warn(`\n  ${blockedMsg}\n`);
-    }
-  });
-
+describe('RedisMeshState — SET-index path', () => {
   describe('getActiveStreams(roomId) — flag on', () => {
     let mesh;
     beforeEach(() => {
@@ -183,9 +137,7 @@ describe('RedisMeshState — SET-index path (5A)', () => {
       mesh = makeMesh();
     });
 
-    it('reads stream IDs via streams-by-room:<roomId> SET (no KEYS scan)', async (t) => {
-      if (!landed) return t.skip(blockedMsg);
-
+    it('reads stream IDs via streams-by-room:<roomId> SET (no KEYS scan)', async () => {
       await mesh.registerStream(streamShape({ streamId: 's1', participantId: 'p1', roomId: ROOM_A }));
       await mesh.registerStream(streamShape({ streamId: 's2', participantId: 'p2', roomId: ROOM_A }));
       await mesh.registerStream(streamShape({ streamId: 's3', participantId: 'p3', roomId: ROOM_B }));
@@ -200,18 +152,24 @@ describe('RedisMeshState — SET-index path (5A)', () => {
       assert.deepStrictEqual(ids, ['s1', 's2']);
     });
 
-    it('returns empty array for a room with no streams without a KEYS scan', async (t) => {
-      if (!landed) return t.skip(blockedMsg);
-
+    it('an empty room index falls back to one KEYS scan (keys from older pods) and returns []', async () => {
       const list = await mesh.getActiveStreams('room-empty');
       assert.deepStrictEqual(list, []);
-      assert.strictEqual(mesh.client._calls.keys, 0,
-        'empty-room read must short-circuit without scanning');
+      assert.strictEqual(mesh.client._calls.keys, 1,
+        'an empty index is not trusted: one KEYS scan covers pods that do not write it');
     });
 
-    it('hydrates full stream shape from the hash (preserves legacy contract)', async (t) => {
-      if (!landed) return t.skip(blockedMsg);
+    it('an empty room index still finds a stream key written without the index', async () => {
+      await mesh.client.hSet(`stream:${ROOM_B}:p-old`, {
+        streamId: 's-old', participantId: 'p-old', roomId: ROOM_B, sourceNode: 'sfu-old',
+        hasAudio: 'true', hasVideo: 'true', audioProducerId: '', videoProducerId: '',
+        createdAt: new Date().toISOString(),
+      });
+      const list = await mesh.getActiveStreams(ROOM_B);
+      assert.deepStrictEqual(list.map((x) => x.streamId), ['s-old']);
+    });
 
+    it('hydrates full stream shape from the hash (preserves legacy contract)', async () => {
       await mesh.registerStream(streamShape({
         streamId: 's1',
         participantId: 'p1',
@@ -240,9 +198,7 @@ describe('RedisMeshState — SET-index path (5A)', () => {
       mesh = makeMesh();
     });
 
-    it('falls back to KEYS scan when flag is off', async (t) => {
-      if (!landed) return t.skip(blockedMsg);
-
+    it('falls back to KEYS scan when flag is off', async () => {
       await mesh.registerStream(streamShape({ streamId: 's1', participantId: 'p1', roomId: ROOM_A }));
       await mesh.registerStream(streamShape({ streamId: 's2', participantId: 'p2', roomId: ROOM_A }));
 
@@ -261,9 +217,7 @@ describe('RedisMeshState — SET-index path (5A)', () => {
       mesh = makeMesh();
     });
 
-    it('registerStream writes BOTH the legacy hash AND the per-room SET', async (t) => {
-      if (!landed) return t.skip(blockedMsg);
-
+    it('registerStream writes BOTH the legacy hash AND the per-room SET', async () => {
       await mesh.registerStream(streamShape({ streamId: 's1', participantId: 'p1', roomId: ROOM_A }));
 
       // Legacy hash still there for rolling rollout.
@@ -277,9 +231,7 @@ describe('RedisMeshState — SET-index path (5A)', () => {
       assert.ok(idx.size >= 1, 'SET must contain the new participant/stream');
     });
 
-    it('updateNodeStatus writes BOTH the node hash AND the active-nodes SET', async (t) => {
-      if (!landed) return t.skip(blockedMsg);
-
+    it('updateNodeStatus writes BOTH the node hash AND the active-nodes SET', async () => {
       await mesh.updateNodeStatus({
         id: 'sfu-test',
         host: '10.0.0.1',
@@ -293,7 +245,7 @@ describe('RedisMeshState — SET-index path (5A)', () => {
 
       const active = mesh.client._store.get('active-nodes');
       assert.ok(active instanceof Set, 'active-nodes SET must be written');
-      assert.ok(active.has('sfu-test'));
+      assert.deepStrictEqual([...active], ['node:sfu-test'], 'members are the node hash keys');
     });
   });
 
@@ -304,9 +256,7 @@ describe('RedisMeshState — SET-index path (5A)', () => {
       mesh = makeMesh();
     });
 
-    it('reads node IDs via the active-nodes SET (no KEYS scan)', async (t) => {
-      if (!landed) return t.skip(blockedMsg);
-
+    it('reads node IDs via the active-nodes SET (no KEYS scan)', async () => {
       // Seed two pods via updateNodeStatus on separate mesh instances so
       // each can write its own node:<id> with a distinct id field.
       const meshB = makeMesh();
@@ -325,9 +275,7 @@ describe('RedisMeshState — SET-index path (5A)', () => {
       assert.deepStrictEqual(ids, ['sfu-b', 'sfu-test']);
     });
 
-    it('omits nodes whose lastSeen is older than 30s', async (t) => {
-      if (!landed) return t.skip(blockedMsg);
-
+    it('omits nodes whose lastSeen is older than 30s', async () => {
       await mesh.updateNodeStatus({ id: 'sfu-test', host: 'h1', port: 1, rooms: 0, participants: 0 });
       // Backdate the node so the live filter drops it.
       const h = mesh.client._store.get('node:sfu-test');
@@ -346,9 +294,7 @@ describe('RedisMeshState — SET-index path (5A)', () => {
       mesh = makeMesh();
     });
 
-    it('iterates active-nodes SET (no KEYS scan) and SREMs expired members', async (t) => {
-      if (!landed) return t.skip(blockedMsg);
-
+    it('iterates active-nodes SET (no KEYS scan) and SREMs expired members', async () => {
       await mesh.updateNodeStatus({ id: 'sfu-test', host: 'h', port: 1, rooms: 0, participants: 0 });
       // Mint a second pod's record by writing directly through the shared client.
       await mesh.client.hSet('node:sfu-old', {
@@ -360,7 +306,7 @@ describe('RedisMeshState — SET-index path (5A)', () => {
         rooms: '0',
         participants: '0',
       });
-      await mesh.client.sAdd('active-nodes', 'sfu-old');
+      await mesh.client.sAdd('active-nodes', 'node:sfu-old');
 
       const keysBefore = mesh.client._calls.keys;
       await mesh.cleanupExpiredData();
@@ -372,15 +318,13 @@ describe('RedisMeshState — SET-index path (5A)', () => {
         'expired node hash must be DEL-ed');
       const idx = mesh.client._store.get('active-nodes');
       assert.ok(idx instanceof Set);
-      assert.ok(!idx.has('sfu-old'), 'expired node must be SREM-ed from active-nodes');
-      assert.ok(idx.has('sfu-test'), 'live node must remain in the index');
+      assert.ok(!idx.has('node:sfu-old'), 'expired node must be SREM-ed from active-nodes');
+      assert.ok(idx.has('node:sfu-test'), 'live node must remain in the index');
     });
   });
 
   describe('no KEYS calls anywhere when flag on', () => {
-    it('full happy-path write + read + cleanup loop touches zero KEYS calls', async (t) => {
-      if (!landed) return t.skip(blockedMsg);
-
+    it('full happy-path write + read + cleanup loop touches zero KEYS calls', async () => {
       setEnvFlag('true');
       const mesh = makeMesh();
 

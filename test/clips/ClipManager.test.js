@@ -307,6 +307,25 @@ describe('ClipManager failure paths', () => {
     assert.deepStrictEqual(fs.readdirSync(path.join(tmp, 'work')), []);
   });
 
+  it('pins the recording while it reads the local file, so local-media release skips it', async () => {
+    const { isRecordingPinned } = require('../../src/recording/storedMediaStage');
+    const pinnedDuringRead = [];
+    const m = fakeManager({
+      tempDir: tmp,
+      spawnImpl: () => {
+        pinnedDuringRead.push(isRecordingPinned(REC_ID));
+        const c = fakeChild();
+        setImmediate(() => c.emit('close', 1, null));
+        return c;
+      },
+    });
+    await assert.rejects(m.createClip(ARN, { recordingId: REC_ID, startSeconds: 0, endSeconds: 1 }),
+      (err) => err.code === 'FFMPEG_FAILED');
+    assert.deepStrictEqual(pinnedDuringRead, [true]);
+    assert.strictEqual(isRecordingPinned(REC_ID), false, 'unpinned when the cut ends, even on failure');
+    assert.deepStrictEqual(fs.readdirSync(path.join(tmp, 'work')), []);
+  });
+
   it('refuses to work without the clip store', async () => {
     const m = fakeManager({ tempDir: tmp, spawnImpl: () => assert.fail('no spawn') });
     m.redis.connected = false;

@@ -33,6 +33,16 @@
 // Token's `arn` claim must match the channel arn in the URL path. Role is
 // not gated here — both publishers and subscribers need discovery push.
 //
+// Close codes (also listed in docs/adopting-lvs.md, "Stage socket close
+// codes"):
+//   1001  the pod is draining (after a `server.going-away` frame)
+//   4401  missing or invalid token on subscribe
+//   4403  token for another channel, or a denylisted (kicked) participant
+//         on subscribe
+//   4410  the subscribed participant was kicked (denylisted) while
+//         connected; sent on every pod holding one of their sockets. Do not
+//         reconnect: the subscribe would be refused with 4403.
+//
 // Internally this attaches itself as a "socket"-shaped subscriber on
 // StreamEventsHub. The hub calls subscriber.emit('stream-event', msg);
 // the adapter flattens msg.data into the top-level frame so the shim's
@@ -45,6 +55,9 @@ const log = require('../log').child({ subsystem: 'stage-ws' });
 const { traceContextFromHeader } = require('../middleware/traceContext');
 
 const PATH_RE = /^\/api\/channels\/([^/]+)\/ws\/?$/;
+
+// Close code for a subscribed socket whose participant was kicked.
+const CLOSE_KICKED = 4410;
 
 // Every WebSocketServer attach() has built in this process, so the pod
 // drain can reach all stage sockets without threading the wss through
@@ -341,6 +354,48 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
   // doesn't leak the timer reference.
   wss.on('close', () => clearInterval(heartbeatTimer));
 
+  // A kick (denylist add for arn + id) closes that person's open stage
+  // sockets for the channel. The denylist fans each add out to every pod
+  // (src/services/denyList.js), so every pod closes its own sockets — the
+  // same path DenyListWatcher takes for media transports.
+  if (denyList && typeof denyList.subscribe === 'function') {
+    const unsubscribeDenyList = denyList.subscribe((event) => {
+      if (!event || event.action !== 'add' || !event.arn || !event.participantId) return;
+      closeKickedSockets(event).catch((err) => {
+        log.warn({ err: err && err.message, arn: event.arn }, 'closing kicked stage sockets failed');
+      });
+    });
+    wss.on('close', () => unsubscribeDenyList());
+  }
+
+  async function closeKickedSockets({ arn, participantId, reason }) {
+    const verified = new Set();
+    let closed = 0;
+    for (const ws of wss.clients) {
+      if (ws._stageArn !== arn || !Array.isArray(ws._stageIdentities)) continue;
+      if (!ws._stageIdentities.includes(participantId)) continue;
+      for (const id of ws._stageTokenIdentities || []) verified.add(id);
+      try { ws.send(JSON.stringify({ type: 'error', code: 403, message: 'participant denylisted' })); } catch (_) { /* */ }
+      try { ws.close(CLOSE_KICKED, 'kicked'); closed += 1; } catch (_) { /* already closing */ }
+    }
+    if (closed === 0) return;
+    log.info({ arn, participantId, sockets: closed, reason }, 'closed stage sockets of a kicked participant');
+    // As DenyListWatcher does for transports: deny the other identities the
+    // kicked token carries, so a re-minted token under a new per-call
+    // participantId is still refused. Only verified token claims, never the
+    // id a subscribe frame chose. A `:screen` kick names a screen share, not
+    // a person, and is not extended.
+    if (participantId.endsWith(':screen') || typeof denyList.add !== 'function') return;
+    verified.delete(participantId);
+    for (const id of verified) {
+      try {
+        await denyList.add(arn, id, { reason: reason || 'denylist' });
+      } catch (err) {
+        log.warn({ err: err && err.message, arn, id }, 'denylist identity extension failed');
+      }
+    }
+  }
+
   wss.on('connection', (ws, req, ctx) => {
     const { arn } = ctx;
     let connLog = ctx.connLog || log.child({ arn });
@@ -396,15 +451,24 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
         return closeWith(4403, 'forbidden');
       }
 
+      // Identities this socket answers to for kicks: every identity the token
+      // carries (mid, participantId, sub — a re-minted token keeps mid/sub)
+      // and the id the frame claims. Recorded before the denylist check so a
+      // kick that lands while the check is in flight still closes it.
+      const tokenIds = [];
+      for (const id of [payload.mid, payload.participantId, payload.sub]) {
+        if (typeof id === 'string' && id.trim() && !tokenIds.includes(id)) tokenIds.push(id);
+      }
+      const ids = [...tokenIds];
+      if (typeof msg.participantId === 'string' && msg.participantId.trim() && !ids.includes(msg.participantId)) {
+        ids.push(msg.participantId);
+      }
+      ws._stageIdentities = ids;
+      ws._stageTokenIdentities = tokenIds;
+
       // Kicked participants (src/services/denyList.js, keyed by arn + id)
-      // may not resubscribe: check every identity the token carries (mid,
-      // participantId, sub — a re-minted token keeps mid/sub) and the id the
-      // frame claims. Fail-open on a store error, as WHIP/WHEP do.
+      // may not resubscribe. Fail-open on a store error, as WHIP/WHEP do.
       if (denyList && denyList.connected && typeof denyList.isDenied === 'function') {
-        const ids = [];
-        for (const id of [payload.mid, payload.participantId, payload.sub, msg.participantId]) {
-          if (typeof id === 'string' && id.trim() && !ids.includes(id)) ids.push(id);
-        }
         let denied = false;
         try {
           for (const id of ids) {
@@ -419,6 +483,8 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
           return closeWith(4403, 'denylisted');
         }
       }
+      // Kicked (and closed) while the check above was in flight.
+      if (ws.readyState !== ws.OPEN) return;
 
       const selfId = (msg.participantId && typeof msg.participantId === 'string')
         ? msg.participantId
@@ -714,6 +780,7 @@ module.exports = {
   notifyGoingAway,
   closeAllForDrain,
   GOING_AWAY_FRAME_TYPE,
+  CLOSE_KICKED,
   parseUrl,
   // Exposed for tests; internal otherwise.
   _parseEventId,

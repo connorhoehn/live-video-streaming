@@ -26,6 +26,12 @@
  * The per-channel history is capped (LVS_STREAM_SESSIONS_MAX, default 100,
  * 1..1000); the oldest sessions are deleted when a new one opens. Events are
  * capped at MAX_EVENTS per session (newest kept, `eventsTruncated` says so).
+ * Stream health transitions (`stream.health.degraded` / `.recovered`, from
+ * StreamHealthMonitor) are events too, at most MAX_HEALTH_EVENTS per session
+ * so a flapping stream cannot push the track and recording events out; a
+ * degraded entry is only written with room left for its recovery, and a
+ * recovery only after a recorded degradation. Past the cap the session says
+ * `healthEventsTruncated: true`.
  * Channel deletion purges everything (purgeStreamSessions, called from
  * ChannelStore.delete).
  *
@@ -58,6 +64,7 @@ const DEFAULT_MAX_SESSIONS = 100;
 const MAX_MAX_SESSIONS = 1000;
 const MAX_EVENTS = 200;
 const MAX_PUBLISHERS = 100;
+const MAX_HEALTH_EVENTS = 40;
 const SAMPLE_INTERVAL_MS = 30_000;
 const HEALTH_CACHE_MS = 2_000;
 const RECENT_SESSION_MS = 120_000;
@@ -310,6 +317,14 @@ class StreamSessionStore {
     return true;
   }
 
+  /** Note that health transitions were left out of the session's events. */
+  async markHealthEventsTruncated(arn, streamId) {
+    const c = this.client();
+    if (!c || !(await this._exists(c, arn, streamId))) return false;
+    await c.hSet(sessionKey(arn, streamId), { healthEventsTruncated: '1' });
+    return true;
+  }
+
   async appendEvent(arn, streamId, event) {
     const c = this.client();
     if (!c || !(await this._exists(c, arn, streamId))) return false;
@@ -414,6 +429,7 @@ function sessionView(rec) {
     eventsTruncated: eventCount > (rec.events || []).length,
   };
   if (rec.publishersTruncated === '1') view.publishersTruncated = true;
+  if (rec.healthEventsTruncated === '1') view.healthEventsTruncated = true;
   return view;
 }
 
@@ -463,10 +479,15 @@ class StreamSessionTracker {
    *   read from it at call time, since some are wired after construction)
    * @param {number} [opts.sampleIntervalMs]
    * @param {number} [opts.healthCacheMs]
+   * @param {number} [opts.maxHealthEvents] health transitions kept per session
    * @param {() => number} [opts.now]
    */
-  constructor({ store, deps = {}, sampleIntervalMs = SAMPLE_INTERVAL_MS, healthCacheMs = HEALTH_CACHE_MS, now = Date.now } = {}) {
+  constructor({
+    store, deps = {}, sampleIntervalMs = SAMPLE_INTERVAL_MS, healthCacheMs = HEALTH_CACHE_MS,
+    maxHealthEvents = MAX_HEALTH_EVENTS, now = Date.now,
+  } = {}) {
     this.store = store;
+    this.maxHealthEvents = maxHealthEvents;
     this.deps = deps;
     this.sampleIntervalMs = sampleIntervalMs;
     this.healthCacheMs = healthCacheMs;
@@ -571,6 +592,9 @@ class StreamSessionTracker {
         closing: false,
         forgotten: false,
         firstPublisher: participantId,
+        // Health transitions written to this session: how many, and the
+        // last one ('degraded' | 'recovered' | null).
+        health: { count: 0, last: null, truncated: false },
       };
       this.entries.set(arn, entry);
       this._recent.delete(arn);
@@ -692,6 +716,37 @@ class StreamSessionTracker {
         }
       });
     }
+  }
+
+  /**
+   * A stream health transition (StreamHealthMonitor) on the channel's open
+   * session on this pod: appended as a `stream.health.degraded` /
+   * `stream.health.recovered` event, within the per-session cap (see the
+   * file header). No open session here: nothing to record.
+   * @param {string} arn
+   * @param {{ state: 'degraded'|'recovered', reasons?: string[], bitrateBps?: number, packetLossPct?: number|null }} change
+   */
+  recordHealthChange(arn, { state, reasons, bitrateBps, packetLossPct } = {}) {
+    const entry = this.entries.get(arn);
+    if (!entry || entry.closing || !entry.owner || entry.forgotten) return;
+    if (state !== 'degraded' && state !== 'recovered') return;
+    const h = entry.health;
+    if (state === 'recovered') {
+      if (h.last !== 'degraded') return; // its degradation was not recorded
+    } else if (h.count + 2 > this.maxHealthEvents) {
+      if (!h.truncated) {
+        h.truncated = true;
+        this._queue(entry, 'health truncation', () => this.store.markHealthEventsTruncated(arn, entry.streamId));
+      }
+      return;
+    }
+    h.count += 1;
+    h.last = state;
+    const event = { name: `stream.health.${state}`, eventTime: new Date(this._now()).toISOString() };
+    if (state === 'degraded' && Array.isArray(reasons)) event.reasons = reasons.slice(0, 8);
+    if (Number.isFinite(bitrateBps)) event.bitrateBps = Math.round(bitrateBps);
+    if (Number.isFinite(packetLossPct)) event.packetLossPct = round(packetLossPct, 2);
+    this.recordEvent(arn, event);
   }
 
   /** The reason the channel's current session will end with (StopStream → 'stopped'). */
@@ -923,6 +978,7 @@ module.exports = {
   keys: { indexKey, currentKey, sessionKey, eventsKey, pubsKey },
   DEFAULT_MAX_SESSIONS,
   MAX_EVENTS,
+  MAX_HEALTH_EVENTS,
   SAMPLE_INTERVAL_MS,
   HEALTH_CACHE_MS,
 };

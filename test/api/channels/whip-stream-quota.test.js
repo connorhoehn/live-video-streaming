@@ -33,10 +33,16 @@ const STREAM_KEY = 'sk_whip_quota_owner';
 const enc = encodeURIComponent;
 
 let calls = [];
+// Each publish is charged and released as its publisher's slot, owned by
+// its session (the transport id).
+const assertSlot = (opts) => {
+  assert.equal(opts && opts.slot, `${ARN}|host`);
+  assert.match(String(opts && opts.owner), /^transport-\d+$/);
+};
 const quotaEnforcer = {
   async checkConcurrentStreams() { return { allowed: true }; },
-  async incrementStreams(account) { calls.push(['inc', account]); },
-  async decrementStreams(account) { calls.push(['dec', account]); },
+  async incrementStreams(account, opts) { calls.push(['inc', account]); assertSlot(opts); },
+  async decrementStreams(account, opts) { calls.push(['dec', account]); assertSlot(opts); },
 };
 
 const rig = makeWhipRig(ARN);
@@ -90,6 +96,7 @@ describe('WHIP stream quota accounting', () => {
   it('a transport that closes on its own decrements once, and a later DELETE is a no-op', async () => {
     const id = await publish();
     rig.transportManager.transports.get(id).transport.close();
+    await new Promise((r) => setImmediate(r)); // the release waits for the charge to settle
     assert.deepEqual(calls, [['inc', 'tenant-a'], ['dec', 'tenant-a']]);
     assert.equal(await del(id), 204);
     assert.deepEqual(calls, [['inc', 'tenant-a'], ['dec', 'tenant-a']]);

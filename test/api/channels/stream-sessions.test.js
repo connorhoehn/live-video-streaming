@@ -11,7 +11,9 @@
  *   - the session carries publisher, negotiated ingest (codec / clock rate /
  *     channels / layers — no resolution or frame rate), events (stream
  *     started/ended per track, recording started/ended from the
- *     stream-events bus) and a bitrate / loss summary from the sampler
+ *     stream-events bus, stream health transitions from the health
+ *     monitor, capped per session) and a bitrate / loss summary from the
+ *     sampler
  *   - GetStream reports streamId and ingestHealth (bitrate, loss fraction,
  *     jitter in ms, score, NACK/PLI/FIR) for owner credentials only, cached
  *     so polling does not reach the worker each time; it is owner-routed
@@ -273,6 +275,59 @@ describe('stream sessions', { skip: !haveRedis && 'redis-server not on PATH' }, 
     const full = (await call(A(), 'GET', sessionsPath(ch, `/${s.streamId}`))).body;
     const rec = full.events.filter((e) => e.name.startsWith('recording.'));
     assert.deepEqual(rec.map((e) => [e.name, e.recordingId]), [['recording.started', 'rec-1'], ['recording.ended', 'rec-1']]);
+  });
+
+  it('stream health transitions from the health monitor are appended, bounded per session', async () => {
+    const StreamHealthMonitor = require('../../../src/services/streamHealthMonitor');
+    const ch = await newChannel();
+    const t = await publish(A(), ch);
+    await A().sessions.flush(ch.arn);
+
+    // The monitor over a QoE feed whose bitrate dips and recovers.
+    const producer = { id: 'p1', role: 'producer', roomId: ch.arn, kind: 'video', bitrate: 2_000_000, packetCount: 0, packetsLost: 0 };
+    const monitor = new StreamHealthMonitor({
+      webhookDispatcher: null,
+      qoeCollector: { getStreamStats: () => [producer] },
+      streamSessions: A().sessions,
+    });
+    monitor._check();
+    producer.bitrate = 500_000;
+    monitor._check();
+    producer.bitrate = 2_000_000;
+    monitor._check();
+    await A().sessions.flush(ch.arn);
+
+    let [s] = await only(A(), ch);
+    let full = (await call(A(), 'GET', sessionsPath(ch, `/${s.streamId}`))).body;
+    const health = () => full.events.filter((e) => e.name.startsWith('stream.health.'));
+    assert.deepEqual(health().map((e) => e.name), ['stream.health.degraded', 'stream.health.recovered']);
+    assert.deepEqual(health()[0].reasons, ['bitrate_drop_75pct']);
+    assert.equal(health()[0].bitrateBps, 500_000);
+    assert.ok(health()[0].eventTime);
+    assert.equal(full.healthEventsTruncated, undefined);
+
+    // A flapping stream: transitions stop at the cap, in whole
+    // degraded/recovered pairs, and the session says so.
+    const cap = A().sessions.maxHealthEvents;
+    for (let i = 0; i < cap; i += 1) {
+      A().sessions.recordHealthChange(ch.arn, { state: 'degraded', reasons: ['packet_loss_9pct'], bitrateBps: 1, packetLossPct: 9.123 });
+      A().sessions.recordHealthChange(ch.arn, { state: 'recovered', bitrateBps: 2 });
+    }
+    await A().sessions.flush(ch.arn);
+    [s] = await only(A(), ch);
+    full = (await call(A(), 'GET', sessionsPath(ch, `/${s.streamId}`))).body;
+    assert.equal(health().length, cap);
+    assert.equal(health().at(-1).name, 'stream.health.recovered');
+    assert.equal(health().at(-2).packetLossPct, 9.12);
+    assert.equal(full.healthEventsTruncated, true);
+    assert.ok(full.events.some((e) => e.name === 'stream.started'), 'track events are kept');
+
+    // A recovery whose degradation was not recorded is not written either.
+    A().sessions.recordHealthChange(ch.arn, { state: 'recovered', bitrateBps: 3 });
+    await A().sessions.flush(ch.arn);
+    full = (await call(A(), 'GET', sessionsPath(ch, `/${s.streamId}`))).body;
+    assert.equal(health().length, cap);
+    await unpublish(A(), ch, t);
   });
 
   it('GetStream: streamId and ingest health for owner credentials, cached; nothing for viewers', async () => {

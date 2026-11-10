@@ -76,6 +76,13 @@ describe('sessionsSupersededBy', () => {
     assert.equal(sessionsSupersededBy(tm, ARN, 'nobody'), 0);
     assert.equal(sessionsSupersededBy(tm, ARN, null), 0);
   });
+
+  it('leaves out sessions charged as a publisher slot (the held-slot check admits those)', () => {
+    const tm = transports([
+      { participantId: 'whip-publisher', streamQuotaSlot: `${ARN}|whip-publisher` },
+    ]);
+    assert.equal(sessionsSupersededBy(tm, ARN, 'whip-publisher'), 0);
+  });
 });
 
 describe('checkStreamQuota passes the reconnect context to the enforcer', () => {

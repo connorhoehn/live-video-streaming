@@ -23,13 +23,19 @@
 // Entries still on the old global key are moved to their node's queue.
 //
 // A local file that is missing on the owning pod (emptyDir wiped by a
-// restart, already cleaned up) is NOT a failed repair: the entry is dropped,
+// restart, already cleaned up) is NOT a failed repair. When the entry
+// carries the recording's S3 storage snapshot (`storage`) and the stored
+// key, the repair function re-muxes a copy fetched from storage instead
+// (src/recording/muxRepairWorker.js). Otherwise the entry is dropped,
 // counted as `local_missing`, and the recording's integrity is left as is.
+//
+// Entries are per file: the first segment of a single-file recording, or
+// one per-peer leg (`legId` set).
 //
 // Wire:
 //   const repair = new RecordingRepair({ redisMesh, nodeId });
 //   repair.start(async (entry) => doRepair(entry));   // see src/app.js
-//   await repair.enqueue({ arn, recordingId, localPath, destination, s3Key });
+//   await repair.enqueue({ arn, recordingId, localPath, destination, s3Key, legId?, storage? });
 //   ...
 //   repair.stop();
 
@@ -58,7 +64,7 @@ class RecordingRepair {
     this._exists = existsFn;
     this.intervalMs = intervalMs;
     this.maxAttempts = maxAttempts;
-    // onTerminal: (arn, recordingId, integrity) => Promise. Invoked when a
+    // onTerminal: (arn, recordingId, integrity, entry) => Promise. Invoked when a
     // queue entry reaches a terminal state — either the repair worker
     // gave up (`truncated`) or the maxAttempts ceiling was hit
     // (`truncated`). Callers wire this to RecordingManager.markRecordingIntegrity
@@ -81,10 +87,14 @@ class RecordingRepair {
    * persistRecord when the integrity probe returns `degraded`.
    *
    * Shape:
-   *   { arn, recordingId, localPath, destination, s3Key, integrity,
-   *     probedDurationMs, attempts, nextAttemptAt, nodeId, enqueuedAt }
+   *   { arn, recordingId, legId?, localPath, destination, s3Key, storage?,
+   *     integrity, probedDurationMs, attempts, nextAttemptAt, nodeId,
+   *     enqueuedAt }
+   * `storage` is the recording's credential-free storage snapshot
+   * (record._storage); with it the file can be repaired from storage when
+   * the local copy is gone.
    */
-  async enqueue({ arn, recordingId, localPath, destination, s3Key, integrity = 'degraded', probedDurationMs }) {
+  async enqueue({ arn, recordingId, legId, localPath, destination, s3Key, storage, integrity = 'degraded', probedDurationMs }) {
     const client = this._client();
     if (!client) {
       log.warn({ arn, recordingId }, 'enqueue skipped — redis unavailable');
@@ -92,6 +102,8 @@ class RecordingRepair {
     }
     const entry = {
       arn, recordingId, localPath, destination, s3Key, integrity, probedDurationMs,
+      ...(legId ? { legId } : {}),
+      ...(storage && storage.destination ? { storage } : {}),
       attempts: 0,
       nextAttemptAt: Date.now() + BACKOFF_MS[0],
       nodeId: this.nodeId,
@@ -138,7 +150,7 @@ class RecordingRepair {
   async _notifyTerminal(entry, integrity) {
     if (!this._onTerminal) return;
     try {
-      await this._onTerminal(entry.arn, entry.recordingId, integrity);
+      await this._onTerminal(entry.arn, entry.recordingId, integrity, entry);
     } catch (err) {
       log.warn({
         arn: entry.arn, recordingId: entry.recordingId, integrity, err: err.message,
@@ -146,8 +158,14 @@ class RecordingRepair {
     }
   }
 
+  // True when the entry's file can be read from object storage instead.
+  _storedFallback(entry) {
+    return !!(entry && entry.s3Key && entry.storage && entry.storage.destination === 's3');
+  }
+
+  // The local file is gone and storage cannot stand in for it.
   _localMissing(entry) {
-    if (!entry || !entry.localPath) return false;
+    if (!entry || !entry.localPath || this._storedFallback(entry)) return false;
     try { return !this._exists(entry.localPath); } catch (_) { return false; }
   }
 

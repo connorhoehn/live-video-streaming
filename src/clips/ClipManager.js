@@ -1,11 +1,9 @@
 const log = require('../log').child({ subsystem: 'clips' });
 const path = require('path');
-const fs = require('fs');
 const fsp = require('fs').promises;
-const os = require('os');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const { pipeline } = require('stream/promises');
+const { StoredMediaStage, getStage, pinRecording } = require('../recording/storedMediaStage');
 
 /**
  * ClipManager: cut a VOD clip out of a finished recording.
@@ -15,9 +13,12 @@ const { pipeline } = require('stream/promises');
  *        playable file: the composed grid (`composedSegment`) when there is
  *        one, else the single-file recording (`segments[0]`). A per-peer
  *        recording without a composed output is refused;
- *     2. reads that file from the recording directory on this pod's disk,
- *        or downloads it from the recording's storage backend when it is
- *        not here;
+ *     2. reads that file from the recording directory on this pod's disk
+ *        (pinned for the duration, so local-media release does not delete
+ *        it mid-cut), or fetches it from the recording's storage backend
+ *        into the scratch stage when it is not here (src/recording/
+ *        storedMediaStage.js: one copy per object shared by concurrent
+ *        readers, bounded by RECORDING_STAGE_MAX_BYTES);
  *     3. ffmpeg cuts [startSeconds, endSeconds): stream copy by default
  *        (fast; the cut starts at the keyframe at or before startSeconds),
  *        or a frame-accurate H.264/AAC re-encode with `accurate: true`;
@@ -28,8 +29,9 @@ const { pipeline } = require('stream/promises');
  *        the `clips:<arn>` sorted set by creation time).
  *   listClips / getClip / openClipStream / deleteClip.
  *
- * Work happens in a fresh directory under the OS temp dir, removed in every
- * outcome. ffmpeg and ffprobe run with a timeout and their spawn errors are
+ * Work happens in a fresh directory under the stage's per-process scratch
+ * directory, removed in every outcome and, after a crash, when the next
+ * process starts. ffmpeg and ffprobe run with a timeout and their spawn errors are
  * handled. At most one clip per channel is cut at a time (cluster-wide
  * through `coordination.lock` when one exists; a lock backend that is down
  * means the clip is refused, never cut unlocked) and at most
@@ -125,7 +127,8 @@ class ClipManager {
    * @param {object|function} [config.coordination] - coordination façade, or
    *        a function returning it (it is built after the clip manager)
    * @param {string} [config.nodeId]
-   * @param {string} [config.tempDir=os.tmpdir()]
+   * @param {string} [config.tempDir]  - scratch root (default: the shared stage, RECORDING_STAGE_DIR)
+   * @param {object} [config.stage]    - StoredMediaStage (tests)
    * @param {number} [config.maxDurationSeconds]  - CLIP_MAX_DURATION_SECONDS, default 60
    * @param {number} [config.maxConcurrency]      - CLIP_MAX_CONCURRENCY per pod, default 2
    * @param {number} [config.timeoutMs]           - CLIP_FFMPEG_TIMEOUT_MS per step, default 120000
@@ -137,7 +140,8 @@ class ClipManager {
     this.redis = config.redis;
     this._coordination = config.coordination || null;
     this.nodeId = config.nodeId || process.env.NODE_ID || null;
-    this.tempDir = config.tempDir || os.tmpdir();
+    this.tempDir = config.tempDir || null;
+    this._stage = config.stage || (config.tempDir ? new StoredMediaStage({ root: config.tempDir }) : null);
     this.maxDurationSeconds = config.maxDurationSeconds || envInt('CLIP_MAX_DURATION_SECONDS', 60);
     this.maxConcurrency = config.maxConcurrency || envInt('CLIP_MAX_CONCURRENCY', 2);
     this.timeoutMs = config.timeoutMs || envInt('CLIP_FFMPEG_TIMEOUT_MS', 120000);
@@ -193,7 +197,7 @@ class ClipManager {
     const localDir = recDir && (!root || recDir.startsWith(root + path.sep)) ? recDir : null;
     const composed = rec.composedSegment;
     if (composed && typeof composed.key === 'string' && composed.key) {
-      return { kind: 'composed', key: composed.key, localPath: localDir && path.join(localDir, 'composed.mp4') };
+      return { kind: 'composed', key: composed.key, size: composed.size, localPath: localDir && path.join(localDir, 'composed.mp4') };
     }
     if (Array.isArray(rec.tracks) && rec.tracks.length > 0) {
       throw clipError(
@@ -202,7 +206,7 @@ class ClipManager {
     }
     const segs = Array.isArray(rec.segments) ? rec.segments.filter((s) => s && typeof s.key === 'string' && s.key) : [];
     if (segs.length === 1) {
-      return { kind: 'recording', key: segs[0].key, localPath: localDir && path.join(localDir, path.basename(segs[0].key)) };
+      return { kind: 'recording', key: segs[0].key, size: segs[0].size, localPath: localDir && path.join(localDir, path.basename(segs[0].key)) };
     }
     if (segs.length === 0) throw clipError('recording has no stored media', 'NOT_CLIPPABLE', 409);
     throw clipError('recording is split into several files; clips need a single-file recording', 'NOT_CLIPPABLE', 409);
@@ -270,28 +274,39 @@ class ClipManager {
     return d;
   }
 
-  async _fetchSource(arn, rec, source, workDir) {
+  get stage() {
+    return this._stage || getStage();
+  }
+
+  /**
+   * A readable local path for the clip source: { path, release }. The local
+   * recording file when it is here (the recording is pinned until release),
+   * else a staged copy of the stored object.
+   */
+  async _openSource(arn, rec, source) {
     if (source.localPath) {
+      const unpin = pinRecording(rec.recordingId);
       try {
         const st = await fsp.stat(source.localPath);
-        if (st.isFile() && st.size > 0) return source.localPath;
+        if (st.isFile() && st.size > 0) return { path: source.localPath, release: unpin };
       } catch (_) { /* not on this pod: fetch from storage */ }
+      unpin();
     }
     const backend = await this._backend(arn, rec);
     if (!backend || typeof backend.getReadStream !== 'function') {
       throw clipError('recording media is not on this node and its storage cannot be read', 'SOURCE_UNAVAILABLE', 409);
     }
-    const dst = path.join(workDir, `source${path.extname(source.key) || '.mp4'}`);
     try {
-      const rs = await backend.getReadStream(source.key);
-      await pipeline(rs, fs.createWriteStream(dst), { signal: AbortSignal.timeout(this.timeoutMs) });
+      return await this.stage.acquire({ backend, key: source.key, size: source.size });
     } catch (err) {
+      if (err.code === 'STAGE_FULL') {
+        throw clipError(`recording media cannot be fetched right now: ${err.message}`, 'BUSY', 429);
+      }
       const where = rec.nodeId && rec.nodeId !== this.nodeId ? ` (recorded on node ${rec.nodeId})` : '';
       const e = clipError(`recording media could not be read from storage${where}: ${err.message}`, 'SOURCE_UNAVAILABLE', 409);
       if (rec.nodeId) e.nodeId = rec.nodeId;
       throw e;
     }
-    return dst;
   }
 
   _trimArgs(src, out, { startSeconds, endSeconds, accurate }) {
@@ -329,10 +344,13 @@ class ClipManager {
     }
 
     const release = await this._acquire(arn);
-    let workDir = null;
+    let work = null;
+    let opened = null;
     try {
-      workDir = await fsp.mkdtemp(path.join(this.tempDir, 'lvs-clip-'));
-      const src = await this._fetchSource(arn, rec, source, workDir);
+      work = await this.stage.workDir('clip');
+      const workDir = work.path;
+      opened = await this._openSource(arn, rec, source);
+      const src = opened.path;
       const sourceSeconds = await this._probeDurationSeconds(src);
       if (req.endSeconds > sourceSeconds + DURATION_TOLERANCE_SECONDS) {
         throw clipError(`endSeconds is past the end of the recording (${sourceSeconds.toFixed(3)} s)`, 'OUT_OF_RANGE', 400);
@@ -379,7 +397,8 @@ class ClipManager {
       log.info({ arn, clipId, recordingId: rec.recordingId, mode: clip.mode, durationSeconds: clip.durationSeconds }, 'clip created');
       return clip;
     } finally {
-      if (workDir) await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+      if (opened) opened.release();
+      if (work) await work.release();
       await release();
     }
   }

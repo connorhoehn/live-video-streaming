@@ -215,6 +215,27 @@ async function main() {
       assert.strictEqual(res.status, 401);
     });
 
+    await t('POST /:accountId/reset drains the stream counter and the stream slots', async () => {
+      const QuotaEnforcer = require('../../../src/services/quotaEnforcer');
+      const { fakeQuotaRedis } = require('../../helpers/fake-quota-redis');
+      const redisMesh = fakeQuotaRedis();
+      redisMesh.client.scanIterator = async function* scan({ MATCH }) {
+        for (const k of await redisMesh.client.keys(MATCH)) yield k;
+      };
+      const enforcer = new QuotaEnforcer({ redisMesh });
+      try {
+        await enforcer.incrementStreams('alpha');
+        await enforcer.incrementStreams('alpha', { slot: 'arn:x|host', owner: 'transport-1' });
+        assert.strictEqual((await enforcer.getUsage('alpha')).streams.current, 2);
+        const res = await req(makeApp({ redisMesh }),
+          { method: 'POST', path: '/api/admin/quotas/alpha/reset', token: ADMIN_TOKEN });
+        assert.strictEqual(res.status, 200);
+        assert.strictEqual((await enforcer.getUsage('alpha')).streams.current, 0);
+      } finally {
+        enforcer.stop();
+      }
+    });
+
     await t('DELETE /:accountId requires admin token', async () => {
       const res = await req(makeApp({ accountLimits: makeAccountLimits() }),
         { method: 'DELETE', path: '/api/admin/quotas/alpha' });

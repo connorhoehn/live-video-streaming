@@ -41,6 +41,8 @@ const {
   deleteAfterUploadEnabled,
   LocalRecordingJanitor,
 } = require('./localMediaRelease');
+const { getStage, isRecordingPinned } = require('./storedMediaStage');
+const { classifyComposeSources, storedSourceFor } = require('./composeSources');
 // Wave 8 Stream 8.7 — crash recovery registry. Optional: when present, every
 // recording start registers a lease with a 30s TTL; every clean finalize
 // releases it. Orphaned leases (pod died mid-recording) are adopted by the
@@ -2172,15 +2174,34 @@ class RecordingManager {
     for (const f of entries) integrityTargets.push(path.join(s.segDir, f));
 
     let probeResult = { grade: 'unknown', results: [], probedDurationMs: undefined };
-    try { probeResult = await probeAll(integrityTargets); }
+    try { probeResult = await this._probeIntegrity(integrityTargets); }
     catch (probeErr) { log.warn({ arn, err: probeErr.message }, 'integrity probe threw'); }
+
+    // Per-peer legs are probed too, separately: their durations overlap, so
+    // they must not be summed into probedDurationMs. Each track gets its own
+    // `integrity`; a leg that ffprobe rejects, or that was SIGKILLed when
+    // finalize hit its hard ceiling (leg.repair 'pending'), is 'degraded'
+    // and grades the recording 'degraded'.
+    const legTracks = (Array.isArray(record.tracks) ? record.tracks : [])
+      .filter((t) => t && t.file && fs.existsSync(t.file));
+    let legProbe = { grade: 'unknown', results: [] };
+    if (legTracks.length > 0) {
+      try { legProbe = await this._probeIntegrity(legTracks.map((t) => t.file)); }
+      catch (probeErr) { log.warn({ arn, err: probeErr.message }, 'leg integrity probe threw'); }
+    }
+    for (const t of legTracks) {
+      const r = (legProbe.results || []).find((x) => x && x.filePath === t.file);
+      if (r && r.probe && !r.probe.spawnError) t.integrity = r.probe.ok ? 'ok' : 'degraded';
+      if (s._finalizeHardCeilingHit && t.repair === 'pending') t.integrity = 'degraded';
+    }
+    const legsDegraded = legTracks.some((t) => t.integrity === 'degraded');
 
     let integrity;
     if (s._finalizeHardCeilingHit) {
       // Hard-kill implies the trailing fragment is truncated regardless of
       // what ffprobe says about earlier fragments.
       integrity = 'degraded';
-    } else if (probeResult.grade === 'degraded') {
+    } else if (probeResult.grade === 'degraded' || legsDegraded) {
       integrity = 'degraded';
     } else if (probeResult.grade === 'ok') {
       integrity = 'ok';
@@ -2286,16 +2307,29 @@ class RecordingManager {
 
     // hub#1275 — a degraded recording's first uploaded segment is handed to
     // the mux-repair queue below (after persist). Say so on the record:
-    // the repair re-muxes the LOCAL file, so localMediaRelease must keep it
-    // until the repair flips `integrity` to ok/truncated. 'none' = nothing
-    // will repair it (per-peer, nothing uploaded, or no queue wired).
+    // the repair re-muxes the local file (or a copy fetched from storage),
+    // so localMediaRelease keeps it until the repair flips `integrity` to
+    // ok/truncated. 'none' = nothing will repair it (nothing uploaded, or no
+    // queue wired).
     // composed.mp4 isn't a repair target — it's regenerated from per-leg
     // sources by the compose job, so a broken composed is fixed by
     // recomposing, not by re-muxing the broken artifact.
     const repairTarget = (integrity === 'degraded' && this.recordingRepair && entries[0] && s.segments[0])
       ? { localPath: path.join(s.segDir, entries[0]), s3Key: s.segments[0].key }
       : null;
-    if (integrity === 'degraded') record.muxRepair = repairTarget ? 'queued' : 'none';
+    // A degraded per-peer leg is repaired the same way, one queue entry per
+    // leg, once its upload is in storage (the repair re-uploads to its key).
+    // tracks[].repair says 'queued'; the repair worker flips it and the
+    // leg's integrity, and the recording's integrity follows once no leg is
+    // still queued (markRecordingIntegrity).
+    const legRepairTargets = (integrity === 'degraded' && this.recordingRepair)
+      ? legTracks.filter((t) => t.integrity === 'degraded' && t.key && _legStored(t)
+          && typeof t.url === 'string' && t.url && !t.url.startsWith('file://'))
+      : [];
+    for (const t of legRepairTargets) t.repair = 'queued';
+    if (integrity === 'degraded') {
+      record.muxRepair = (repairTarget || legRepairTargets.length > 0) ? 'queued' : 'none';
+    }
 
     await this._persistRecord(arn, record);
 
@@ -2339,6 +2373,7 @@ class RecordingManager {
           force: false,
           minLegDurationMs: 500,
           backend: composeBackend,
+          record,
         }).then(
           (kicked) => log.info({ arn, recordingId: record.recordingId, jobId: kicked.composeJobId,
                                   status: kicked.status, dedup: kicked.dedup },
@@ -2369,11 +2404,31 @@ class RecordingManager {
             s3Key: repairTarget.s3Key,
             integrity,
             probedDurationMs: record.probedDurationMs,
+            storage: record._storage,
           })) !== false;
         } catch (enqErr) {
           log.warn({ arn, err: enqErr.message }, 'repair enqueue failed');
         }
-      } else {
+      }
+      for (const t of legRepairTargets) {
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          const ok = (await this.recordingRepair.enqueue({
+            arn,
+            recordingId: record.recordingId,
+            legId: t.legId,
+            localPath: t.file,
+            destination: record.destination,
+            s3Key: t.key,
+            integrity: 'degraded',
+            storage: record._storage,
+          })) !== false;
+          repairQueued = repairQueued || ok;
+        } catch (enqErr) {
+          log.warn({ arn, legId: t.legId, err: enqErr.message }, 'leg repair enqueue failed');
+        }
+      }
+      if (!repairTarget && legRepairTargets.length === 0) {
         log.warn({ arn, recordingId: record.recordingId }, 'no repairable target — skipping mux-repair enqueue');
       }
     }
@@ -4306,6 +4361,12 @@ class RecordingManager {
     return path.join(this.outputDir, arnSafe(arn), recordingId);
   }
 
+  // ffprobe integrity grade of finalized files (integrityProbe.probeAll).
+  // A method so tests can stand in for ffprobe.
+  _probeIntegrity(files) {
+    return probeAll(files);
+  }
+
   // Probe the freshly-built composed.mp4 for its real duration. Used to
   // detect degraded outputs (where ffmpeg "succeeded" but the trailing
   // moof is truncated and the played-back file is half the expected len).
@@ -4643,8 +4704,11 @@ class RecordingManager {
     const id = opts.recordingId;
     if (!this._composeInProgress) this._composeInProgress = new Map();
     this._composeInProgress.set(id, (this._composeInProgress.get(id) || 0) + 1);
+    let sources = null;
+    let result = null;
     try {
-      const result = await this._runComposeJob(opts);
+      sources = await this._stageComposeSources(opts);
+      result = await this._runComposeJob({ ...opts, candidates: sources.candidates });
       if (result && result.ok && result.composeStatus === 'ok' && opts.segDir
           && this._composeInProgress.get(id) === 1) {
         let record = null;
@@ -4654,10 +4718,111 @@ class RecordingManager {
       }
       return result;
     } finally {
+      if (sources) {
+        sources.release();
+        if (sources.createdSegDir) this._dropUnrecordedComposeDir(opts.segDir, result);
+      }
       const n = (this._composeInProgress.get(id) || 1) - 1;
       if (n > 0) this._composeInProgress.set(id, n);
       else this._composeInProgress.delete(id);
     }
+  }
+
+  /**
+   * Make every compose source readable as a local file. A candidate whose
+   * file is not on this pod's disk but which the record places in storage
+   * (composeSources.storedSourceFor) is fetched into the scratch stage
+   * (storedMediaStage) and the candidate's `file` points at that copy; the
+   * copy is released by the caller when the job ends, however it ends.
+   * Candidates neither here nor stored are passed through unchanged and
+   * triage drops them as missing.
+   *
+   * The record is `opts.record`, else the record.json in segDir, else just
+   * `opts.tracks`. Storage is read through `opts.sourceBackend`, else the
+   * backend rebuilt from the record's storage snapshot, else `opts.backend`.
+   * A stored source that cannot be fetched fails the job (retryable) rather
+   * than composing without that participant.
+   *
+   * When segDir does not exist (the pod lost it, or never recorded this
+   * recording) it is created for the job's outputs; with `opts.record` the
+   * record is written beside them as record.json, so the janitor and the
+   * compose reaper manage the directory like any other.
+   *
+   * Returns { candidates, release, createdSegDir }.
+   */
+  async _stageComposeSources({ arn, recordingId, segDir, candidates, tracks, record, backend, sourceBackend, stage }) {
+    const noop = { candidates, release: () => {}, createdSegDir: false };
+    let rec = record && record.recordingId === recordingId ? record : null;
+    if (!rec && segDir) {
+      try { rec = JSON.parse(fs.readFileSync(path.join(segDir, 'record.json'), 'utf8')); }
+      catch (_) { rec = null; }
+    }
+    if (!rec) rec = { recordingId, tracks: Array.isArray(tracks) ? tracks : [] };
+    const { stored } = classifyComposeSources(rec, candidates);
+    if (stored.length === 0) return noop;
+
+    let readBackend = sourceBackend && typeof sourceBackend.getReadStream === 'function' ? sourceBackend : null;
+    if (!readBackend && rec._storage && rec._storage.destination === 's3') {
+      try { readBackend = await this._backendForRecord(arn, rec, segDir); }
+      catch (err) { log.warn({ arn, recordingId, err: err.message }, 'compose: storage backend for the recording could not be built'); }
+    }
+    if (!readBackend && backend && typeof backend.getReadStream === 'function') readBackend = backend;
+    if (!readBackend || typeof readBackend.getReadStream !== 'function') {
+      const err = new Error('compose sources are not on this pod and their storage cannot be read');
+      err.code = 'ComposeSourceUnavailable';
+      err.retryable = true;
+      throw err;
+    }
+
+    const st = stage || getStage();
+    const held = [];
+    const releaseAll = () => { for (const h of held.splice(0)) { try { h.release(); } catch (_) {} } };
+    const byFile = new Map();
+    try {
+      for (const c of stored) {
+        // eslint-disable-next-line no-await-in-loop
+        const h = await st.acquire({ backend: readBackend, key: c.stored.key, size: c.stored.size });
+        held.push(h);
+        byFile.set(c.file, h.path);
+      }
+    } catch (err) {
+      releaseAll();
+      const e = new Error(`compose source could not be fetched from storage: ${err.message}`);
+      e.code = 'ComposeSourceUnavailable';
+      e.retryable = true;
+      throw e;
+    }
+    log.info({ arn, recordingId, staged: stored.map((c) => path.basename(c.file)) },
+      'compose sources fetched from storage');
+
+    let createdSegDir = false;
+    if (segDir && !fs.existsSync(segDir)) {
+      fs.mkdirSync(segDir, { recursive: true });
+      createdSegDir = true;
+      if (record && record.recordingId === recordingId) {
+        try { fs.writeFileSync(path.join(segDir, 'record.json'), JSON.stringify({ ...record, path: segDir })); }
+        catch (_) { /* the job still runs; _dropUnrecordedComposeDir tidies up */ }
+      }
+    }
+    return {
+      candidates: candidates.map((c) => (c && byFile.has(c.file) ? { ...c, file: byFile.get(c.file) } : c)),
+      release: releaseAll,
+      createdSegDir,
+    };
+  }
+
+  // A recording directory this pod created only to run a compose from
+  // storage, and that has no record.json (nothing would ever release it):
+  // drop the composed output once storage holds it, and the directory with
+  // it when nothing else is left.
+  _dropUnrecordedComposeDir(segDir, result) {
+    if (!segDir || fs.existsSync(path.join(segDir, 'record.json'))) return;
+    const cs = result && result.composedSegment;
+    if (cs && typeof cs.url === 'string' && cs.url && !cs.url.startsWith('file://')) {
+      try { fs.unlinkSync(path.join(segDir, 'composed.mp4')); } catch (_) {}
+    }
+    try { fs.rmdirSync(segDir); } catch (_) { return; }
+    try { fs.rmdirSync(path.dirname(segDir)); } catch (_) {}
   }
 
   async _runComposeJob({
@@ -5083,7 +5248,7 @@ class RecordingManager {
    * compose runs in this same process (single-pod) under the
    * (arn, recordingId) lock.
    */
-  async enqueueComposeJob({ arn, recordingId, segDir, candidates, tracks = null, recordingDurationMs = null, force, minLegDurationMs, backend }) {
+  async enqueueComposeJob({ arn, recordingId, segDir, candidates, tracks = null, recordingDurationMs = null, force, minLegDurationMs, backend, record = null }) {
     // Dedupe in-flight: caller may want to surface the running jobId
     // instead of starting a new one.
     const existing = await this.getInflightComposeJobId(arn, recordingId);
@@ -5144,7 +5309,7 @@ class RecordingManager {
         await this._composeJobWrite(jobId, { status: 'running', progressPct: 0 });
         const result = await this.runComposeJob({
           arn, recordingId, segDir, candidates, tracks, recordingDurationMs,
-          force, minLegDurationMs, jobId, backend,
+          force, minLegDurationMs, jobId, backend, record,
         });
         await this._composeJobWrite(jobId, {
           status: result.composeStatus === 'degraded' ? 'ok' : 'ok', // both terminal-ok
@@ -5257,13 +5422,18 @@ class RecordingManager {
         // Prefer tracks[] (multi-leg mode), fall back to whatever leg
         // mp4s are actually on disk — a record written before the leg
         // upload finished can have an empty tracks[] with real media.
+        // A leg that is no longer on disk still counts when the record
+        // places it in storage: runComposeJob fetches it from there.
         let candidates = (Array.isArray(record.tracks) ? record.tracks : [])
-          .filter((t) => t && t.file)
-          .map((t) => ({ legId: t.legId || null, file: t.file, participantId: t.participantId || null, integrity: t.integrity || null }))
+          .filter((t) => t && (t.file || t.key))
+          .map((t) => ({ legId: t.legId || null, file: t.file || t.key, participantId: t.participantId || null, integrity: t.integrity || null }))
           // record.file paths embed the ORIGINAL outputDir, which moves
           // when the repo/mount is renamed. Re-anchor onto segDir.
           .map((c) => ({ ...c, file: path.join(segDir, path.basename(c.file)) }))
-          .filter((c) => { try { return fs.statSync(c.file).size > 0; } catch (_) { return false; } });
+          .filter((c) => {
+            try { if (fs.statSync(c.file).size > 0) return true; } catch (_) { /* not on disk */ }
+            return !!storedSourceFor(record, path.basename(c.file));
+          });
         if (candidates.length === 0) {
           candidates = entries
             .filter((f) => /^peer_leg-\d{3}\.mp4$/.test(f))
@@ -5382,6 +5552,7 @@ class RecordingManager {
             minLegDurationMs: 500,
             jobId: `resume-${crypto.randomBytes(4).toString('hex')}`,
             backend,
+            record: job.record,
           });
           outcome = r.composeStatus;
           if (r.composeStatus === 'degraded') summary.degraded += 1;
@@ -5457,8 +5628,11 @@ class RecordingManager {
    * Startup sweep: remove `composed.mp4.tmp-*` files left behind by a
    * pod crash mid-compose. Walks the recordings outputDir. Best-effort —
    * a missing dir or unreadable subdir is logged once and skipped.
+   * Also creates the stored-media scratch stage, which removes scratch
+   * copies left by a process that is no longer running.
    */
   sweepOrphanComposeTmp(rootDir) {
+    try { getStage(); } catch (err) { log.warn({ err: err.message }, 'stored-media stage sweep failed'); }
     const root = rootDir || this.outputDir;
     if (!root) return { swept: 0 };
     let swept = 0;
@@ -5837,46 +6011,67 @@ class RecordingManager {
   }
 
   /**
-   * hub#1275 — flip a persisted recording's `integrity` field. Used by the
-   * mux-repair worker after a successful re-mux (`ok`) or after the queue
-   * gives up (`truncated`). Updates both the Redis list entry and the
-   * on-disk record.json fallback so listRecordings stays consistent.
-   * Returns true on success, false if the record wasn't found.
+   * hub#1275 — record the outcome of a mux-repair on the persisted record
+   * (the Redis list entry and the record.json beside the media, through
+   * _patchPersistedRecord). Called by the repair worker after a successful
+   * re-mux (`ok`) and by the queue when it gives up (`truncated`).
+   *
+   *   legId  — the repair was of one per-peer leg: that track's integrity
+   *            and `repair` ('repaired' | 'failed') are set, and the
+   *            recording's integrity is recomputed only once no leg is still
+   *            queued for repair: 'truncated' if any leg is, 'degraded' (with
+   *            muxRepair 'none') if a leg nobody could repair still is,
+   *            else 'ok'. Without legId the recording's integrity is set.
+   *   s3Key, size — the repaired file was re-uploaded to s3Key and is now
+   *            `size` bytes: the segment / track entry for that key gets the
+   *            new size, so local-media release (which deletes only a file
+   *            whose size matches what storage holds) can release it.
+   *
+   * Once the recording is no longer 'degraded' its local media is released
+   * when RECORDING_DELETE_LOCAL_AFTER_UPLOAD allows. Returns true when the
+   * record was updated.
    */
-  async markRecordingIntegrity(arn, recordingId, integrity) {
+  async markRecordingIntegrity(arn, recordingId, integrity, { legId = null, s3Key = null, size = null } = {}) {
     if (!recordingId || !integrity) return false;
     const valid = integrity === 'ok' || integrity === 'degraded' || integrity === 'truncated';
     if (!valid) return false;
-    let updated = false;
-    const redis = this.channelStore && this.channelStore.redis;
-    if (redis && redis.connected) {
-      try {
-        const items = await redis.client.lRange(`recordings:${arn}`, 0, -1);
-        for (let i = 0; i < items.length; i++) {
-          let rec;
-          try { rec = JSON.parse(items[i]); }
-          catch { continue; }
-          if (rec && rec.recordingId === recordingId) {
-            rec.integrity = integrity;
-            rec.integrityUpdatedAt = new Date().toISOString();
-            try {
-              await redis.client.lSet(`recordings:${arn}`, i, JSON.stringify(rec));
-              updated = true;
-            } catch (err) {
-              log.warn({ arn, recordingId, err: err.message }, 'integrity LSET failed');
-            }
-            // Rewrite the on-disk fallback too so fs-list stays consistent.
-            if (rec.path) {
-              try { fs.writeFileSync(path.join(rec.path, 'record.json'), JSON.stringify(rec)); } catch (_) {}
-            }
-            break;
+    let rec;
+    try {
+      rec = await this._patchPersistedRecord(arn, recordingId, (r) => {
+        const now = new Date().toISOString();
+        const tracks = Array.isArray(r.tracks) ? r.tracks : [];
+        if (s3Key && Number.isFinite(size) && size > 0) {
+          for (const e of [...tracks, ...(Array.isArray(r.segments) ? r.segments : [])]) {
+            if (e && e.key === s3Key) e.size = size;
           }
         }
-      } catch (err) {
-        log.error({ arn, recordingId, err: err.message }, 'markIntegrity read failed');
-      }
+        if (legId) {
+          const t = tracks.find((x) => x && x.legId === legId);
+          if (t) {
+            t.integrity = integrity;
+            if (t.repair === 'queued' || t.repair === 'pending') {
+              t.repair = integrity === 'ok' ? 'repaired' : 'failed';
+            }
+          }
+          if (!tracks.some((x) => x && x.repair === 'queued')) {
+            if (tracks.some((x) => x && x.integrity === 'truncated')) r.integrity = 'truncated';
+            else if (tracks.some((x) => x && x.integrity === 'degraded')) {
+              r.integrity = 'degraded';
+              r.muxRepair = 'none';
+            } else r.integrity = 'ok';
+          }
+        } else {
+          r.integrity = integrity;
+        }
+        r.integrityUpdatedAt = now;
+      });
+    } catch (err) {
+      log.warn({ arn, recordingId, legId, err: err.message }, 'integrity update failed');
+      return false;
     }
-    return updated;
+    if (!rec) return false;
+    if (rec.integrity !== 'degraded' && rec.path) this._releaseUploadedLocalMedia(rec, rec.path);
+    return true;
   }
 
   async listRecordings(arn) {
@@ -6016,12 +6211,15 @@ class RecordingManager {
   /**
    * Delete this recording's local files that storage verifiably holds
    * (localMediaRelease 'after-upload' mode). Never throws; a no-op for a
-   * local destination, with RECORDING_DELETE_LOCAL_AFTER_UPLOAD=false, or
-   * while a compose for the recording is running on this pod.
+   * local destination, with RECORDING_DELETE_LOCAL_AFTER_UPLOAD=false,
+   * while a compose for the recording is running on this pod, or while
+   * another reader has the recording pinned (storedMediaStage.pinRecording).
    */
   _releaseUploadedLocalMedia(record, segDir, { repairQueued } = {}) {
     if (!record || !segDir || !deleteAfterUploadEnabled()) return null;
     if (this._composeInProgress && (this._composeInProgress.get(record.recordingId) || 0) > 1) return null;
+    // Another reader (a clip cut, a mux-repair) is using the local files.
+    if (isRecordingPinned(record.recordingId)) return null;
     try {
       const r = releaseLocalMedia(record, segDir, { mode: 'after-upload', repairQueued, root: this.outputDir });
       if (r.removed.length > 0 || r.kept.length > 0) {
@@ -6037,9 +6235,9 @@ class RecordingManager {
 
   /**
    * Start the per-pod LocalRecordingJanitor (every pod, not leader-elected).
-   * Off unless RECORDING_LOCAL_JANITOR_ENABLED=true: playback falls back to
-   * storage, but on-demand compose, the compose reaper and DVR still read
-   * only local files (see the header of localMediaRelease.js).
+   * Off unless RECORDING_LOCAL_JANITOR_ENABLED=true (see the header of
+   * localMediaRelease.js for what reads local files and how each falls back
+   * to storage).
    */
   startLocalJanitor() {
     if (this._localJanitor) return this._localJanitor;
@@ -6048,6 +6246,7 @@ class RecordingManager {
     this._localJanitor = new LocalRecordingJanitor({
       outputDir: this.outputDir,
       isBusy: (recordingId) => (this._composeInProgress && this._composeInProgress.has(recordingId))
+        || isRecordingPinned(recordingId)
         || [...this.activeRecordings.values()].some((s) => s && s.recordingId === recordingId),
     });
     this._localJanitor.start();

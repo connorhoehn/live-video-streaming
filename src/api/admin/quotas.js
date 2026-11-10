@@ -95,10 +95,10 @@ module.exports = (deps) => {
 
   // POST /api/admin/quotas/:accountId/reset
   //
-  // W5 — emergency drain for leaked counters. Wipes `quota:streams:<account>`
-  // and ALL `quota:viewers:*` keys via SCAN + DEL. Operators reach for this
-  // when the auto-decrement (observer.close) or TTL backstop have both
-  // failed and the account is stuck at MAX_CONCURRENT_STREAMS / 429s. SCAN
+  // W5 — emergency drain for leaked counters. Wipes `quota:streams:<account>`,
+  // the account's stream slots, and ALL `quota:viewers:*` keys via SCAN +
+  // DEL. Operators reach for this when the auto-decrement (observer.close)
+  // or TTL backstop have both failed and the account is stuck at MAX_CONCURRENT_STREAMS / 429s. SCAN
   // is non-blocking — DEL is per-batch so a large key set doesn't stall
   // Redis. Returns { resetCount } for visibility.
   // POST /api/admin/quotas/:accountId/reset (write: flush counters → OPS_TOKEN)
@@ -111,12 +111,17 @@ module.exports = (deps) => {
     const client = redisMesh.client;
     let resetCount = 0;
     try {
-      // Stream key (exactly one per account).
-      try {
-        const removed = await client.del(`quota:streams:${accountId}`);
-        if (removed) resetCount += removed;
-      } catch (err) {
-        log.warn({ err: err.message, accountId }, 'reset: del stream key failed');
+      // Stream keys: the plain counter and the publisher-slot set with its
+      // owner hash (src/services/quotaEnforcer.js). Slots still held by a
+      // live session are dropped too; the holding pod stops refreshing them
+      // once it sees they are gone.
+      for (const key of [`quota:streams:${accountId}`, `quota:stream-slots:${accountId}`, `quota:stream-slot-owners:${accountId}`]) {
+        try {
+          const removed = await client.del(key);
+          if (removed) resetCount += removed;
+        } catch (err) {
+          log.warn({ err: err.message, accountId, key }, 'reset: del stream key failed');
+        }
       }
 
       // Viewer keys: SCAN cursor-loop, DEL each batch. The node-redis v4 API

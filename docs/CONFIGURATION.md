@@ -176,10 +176,13 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `RECORDING_GC_TICK_MS` | `21600000` (6 h) | GC interval. | SFU | |
 | `RECORDING_CRASH_RECOVERY_ENABLED` | `false` | Recording session leases and the sweeper that marks orphaned recordings failed. | SFU | |
 | `RECORDING_SWEEPER_TICK_MS` | `30000` | Sweeper interval. | SFU | |
-| `RECORDING_DELETE_LOCAL_AFTER_UPLOAD` | `false` | Delete local files once storage verifiably holds them. Media routes still serve from local disk. | SFU | |
-| `RECORDING_LOCAL_JANITOR_ENABLED` | `false` | Per-pod janitor for uploaded local files. | SFU | |
+| `RECORDING_DELETE_LOCAL_AFTER_UPLOAD` | `false` | Delete an S3 recording's local files once storage verifiably holds them (size matches, no upload, compose or mux-repair outstanding). See "Releasing local recording files" below before turning it on. | SFU | |
+| `RECORDING_LOCAL_JANITOR_ENABLED` | `false` | Per-pod janitor that does the same for older recordings, plus ffmpeg scratch, after a grace period. Same caveats. | SFU | |
 | `RECORDING_LOCAL_JANITOR_GRACE_MS` | `3600000` | Minimum age before the janitor deletes. | SFU | |
 | `RECORDING_LOCAL_JANITOR_INTERVAL_MS` | `600000` | Janitor interval. | SFU | |
+| `RECORDING_STAGE_DIR` | OS temp dir (`/tmp`) | Where compose, mux-repair and clips put copies of stored recording media they fetch because the local file is gone. Each process uses its own `lvs-stage-<pid>-…` subdirectory; directories of processes that are no longer running are removed at startup. Keep it outside `RECORDING_DIR`. In k8s base `/tmp` is the container's writable layer, not the recordings emptyDir: size ephemeral storage for it or point this at a volume. | SFU | |
+| `RECORDING_STAGE_MAX_BYTES` | `8589934592` (8 GiB) | Most bytes those copies may hold at once, per process. A fetch that would exceed it fails (compose: retryable; clips: 429). | SFU | |
+| `RECORDING_STAGE_TIMEOUT_MS` | `600000` | Time limit for fetching one object into the stage. | SFU | |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | none | S3 credentials for channels without their own. | SFU | |
 | `AWS_REGION` | `us-east-1` | S3 region fallback. | SFU | |
 | `S3_ENDPOINT` | none | S3 endpoint override (MinIO etc.). | SFU, transcription-worker | |
@@ -191,6 +194,25 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `CLIP_MAX_DURATION_SECONDS` | `60` | Longest clip `POST /:arn/clips` accepts. | SFU | |
 | `CLIP_MAX_CONCURRENCY` | `2` | Clip ffmpeg jobs at once per pod (and one per channel). | SFU | |
 | `CLIP_FFMPEG_TIMEOUT_MS` | `120000` | Timeout of each clip ffmpeg step. | SFU | |
+
+### Releasing local recording files
+
+Both release switches above are off by default and stay off until you turn them on. For an S3 destination the files under `RECORDING_DIR` are a staging copy; this is what reads them after the recording has finished, and what happens when they are gone:
+
+| Reader | Without the local file |
+|---|---|
+| Recording media routes (`/recordings/:id/segments/:file`, `thumbnail.jpg`, transcript) | 302 to a presigned S3 URL; 503 while the upload is pending. |
+| Compose after finalize, and the compose reaper | Fetches the missing legs from S3 into `RECORDING_STAGE_DIR`. Release also waits for a queued or running compose. |
+| On-demand compose (`POST /recordings/:id/compose`) | The job can fetch the legs, but the route still refuses with 409 `SOURCE_LEGS_NOT_LOCAL` until its check is switched to `classifyComposeSources` (src/recording/composeSources.js). It also only runs on the pod that recorded the recording. |
+| Mux-repair | Repairs a copy fetched from S3 for entries queued with the storage snapshot (everything queued from this version on). Release waits for a queued repair anyway. |
+| Clips | Fetch the source from S3. |
+| DVR (`/dvr/playlist.m3u8`, `/dvr/segments/:idx`) | Not safe yet. The routes still call `DvrPlaylist.synthesize` directly: a stored recording whose files are still on the pod is listed twice, so releasing them moves the segment indexes between playlist and segment fetch, and stored segments redirect to the record's `s3://` URL, which players cannot fetch. `src/api/channels/dvr.js` fixes both once the routes call it. |
+| Admin orphan cleanup (`/api/admin/cleanup/recordings`, `/all`, `dry-run`) | Not safe. It treats a record of this pod whose local `recording_*.mp4` is gone as an orphan and deletes it from the recordings index. With release on, do not run it until it checks storage. |
+| Upload retry | Needs the local file; release waits until no upload is outstanding. |
+
+A `local` destination is never released: the file is the recording.
+
+So with the current routes, turning on `RECORDING_DELETE_LOCAL_AFTER_UPLOAD` or `RECORDING_LOCAL_JANITOR_ENABLED` is safe for playback through the recording media routes, compose after finalize, the compose reaper, mux-repair and clips. It is not safe if anyone uses DVR, on-demand re-compose of a released recording, or the admin orphan cleanup. The janitor and release also skip any recording another reader is using at that moment (clips and mux-repair pin it).
 
 ## HLS
 

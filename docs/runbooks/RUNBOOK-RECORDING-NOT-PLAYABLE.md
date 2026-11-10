@@ -76,6 +76,31 @@ In `sfu_recording_finalize_seconds{outcome="fail"}` or `recording.finalize.stage
 - For the histogram: `stopRecording()` threw mid-finalize. The record may or may not exist in the channel store; check `_persistRecord` logs for the same recording ID.
 - For the per-stage line: that specific stage hit a known failure mode. The recording may still finalize through fallback paths — check the next stage's log line before paging.
 
+## Recording disk full, and releasing uploaded files
+
+An S3 recording's files stay under `RECORDING_DIR` (an emptyDir) after upload unless one of two switches is on: `RECORDING_DELETE_LOCAL_AFTER_UPLOAD=true` (release right after the last local work) or `RECORDING_LOCAL_JANITOR_ENABLED=true` (per-pod sweep after `RECORDING_LOCAL_JANITOR_GRACE_MS`). Both are off by default. A file is only deleted when the record says storage holds it at the same size and nothing is outstanding (upload, compose, mux-repair); a `local` destination is never touched. `docs/CONFIGURATION.md` ("Releasing local recording files") lists every reader.
+
+**Safe to turn on** when the deployment does not use DVR, on-demand re-compose of old recordings, or the admin orphan cleanup:
+- playback through `/recordings/:id/segments/:file` and `thumbnail.jpg` redirects to presigned S3 URLs;
+- compose after finalize and the compose reaper fetch missing legs from S3 into `RECORDING_STAGE_DIR` (bounded by `RECORDING_STAGE_MAX_BYTES`; scratch of a dead process is removed at the next start);
+- mux-repair repairs a copy fetched from S3, and records the repaired size so the file can be released afterwards;
+- clips fetch their source from S3.
+
+**Still needs the local files** (do not turn the switches on if these are used):
+- DVR playlist and segments — until the routes call `src/api/channels/dvr.js`;
+- `POST /recordings/:id/compose` for a released recording — refused with 409 `SOURCE_LEGS_NOT_LOCAL` until the route uses `classifyComposeSources`;
+- `/api/admin/cleanup/recordings` and `/api/admin/cleanup/all` — they delete index entries whose local `recording_*.mp4` is missing, which after release is every released recording of that pod.
+
+**Checks after enabling**
+```bash
+# What release kept, and why (size mismatch, not in storage, ...)
+kubectl logs -n live-streaming -l app=sfu --tail=20000 \
+  | jq 'select(.msg=="local recording media released after upload" or .msg=="local recording files kept — not verifiably in storage") | {recordingId, removed, kept, blocker}'
+# Fetches from storage (compose, mux-repair, clips)
+kubectl logs -n live-streaming -l app=sfu --tail=20000 | jq 'select(.subsystem=="recording-stage")'
+```
+A compose that fails with `ComposeSourceUnavailable` could not read a leg from S3 (credentials, a missing object, or the stage budget); the compose reaper retries it up to `LVS_COMPOSE_MAX_RETRYABLE_FAILURES`. To roll back, unset both switches; nothing already deleted comes back, but every route above keeps working from S3.
+
 ## Related metrics
 - `sfu_recording_finalize_seconds` (this alert)
 - `sfu_recording_completed_total{outcome="ok|fail"}` — outcome counter, no latency

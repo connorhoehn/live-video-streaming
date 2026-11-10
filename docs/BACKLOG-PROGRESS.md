@@ -28,11 +28,13 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 - Features: IVS-1 (stages and chat rooms as stored resources), IVS-5 (viewer sessions and revocation, geo/origin policies), IVS-8 (live server-side composition), IVS-9 (multi-rendition recording, HLS VOD, interval thumbnails), the rest of IVS-11 and IVS-12 (participant resource, data channels, SVC, WHIP PATCH), INT-1, INT-3, INT-5, INT-6, INT-7 (reactions, viewer-count push, PK battles, polls and gifts, raise hand — mostly in sibling repos), a chat client in the SDK (spec: `docs/chat-client-contract.md`).
 - UI: HYG-2 (move the admin UI onto the component library) and building the UI into an image.
 
+**Second round (2026-11-10, after the loop).** The stream-quota slots, kicked-socket close, stream-health and stale-test follow-ups are done, recording readers fall back to storage, and the SDK has a chat client; see the last rows of *Done*. `KNOWN_FAILING` is now empty.
+
 **Small follow-ups left in the tree.**
-- Stream quota: the enforcer can track streams as owner-checked expiring slots, but the WHIP handler still charges the plain counter. Passing `{ slot, owner }` at the two call sites in `src/api/channels/index.js` (near `incrementStreams` / `decrementStreams`) made one reconnect test fail, so I reverted it rather than guess; the middleware-side fix (a reconnect is not refused at the limit) is in and tested.
-- `StreamHealthMonitor`'s fps and keyframe checks can never fire (an SFU has no frame counters); health changes are not in the stream-session event list.
-- A kicked person's open stage socket is refused on reconnect but not closed.
-- Local recording files are still never released after upload (opt-in flags exist); on-demand compose, the compose reaper and DVR read only local disk.
+- Local recording files are still not released by default. Every reader now falls back to storage; what remains before flipping the flags is scratch-space sizing in the manifests and a run against real S3.
+- Compose's in-job `peer_leg-NNN.repaired.mp4` files stay in the recording directory and stop the janitor removing it.
+- The QoE collector still computes fps and keyframe-interval gauges that are never real.
+- Four chat server bugs found by the SDK work (long disconnect reason, frames and closes during history replay, unbounded `userId` at mint) — in progress.
 - About 277 lint warnings, mostly unused variables in tests.
 
 ## Done
@@ -136,6 +138,12 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | IVS-10 (mount) | fb7f79b | Chat moderation, review-handler, moderation-log and pin routes are mounted and rate-limited; bans, slow-mode changes and admin disconnects are logged with their actor. `docs/chat-client-contract.md` is the spec a chat SDK should be built against. |
 | MED-2 (follow-up) | a3fad3e | **Fixed a silent recording loss:** after an encoder reconnect on a broadcast channel, the single-file recording stopped and the rest of the stream was never recorded (the tick treated the lock conflict as final). The stale session is now finalized and a new recording starts at once; the two are linked by `broadcastId` / `previousRecordingId`. A reconnecting encoder is no longer refused at the stream-quota limit. |
 | OPS-12 (part) | 0522be0 | `JWT_KEYSET_MAC_SECRET` is read from the optional `sfu-secrets` key `keyset-mac-secret`. |
+| (follow-up) stream quota slots | this commit | WHIP charges an owner-checked, expiring publisher slot instead of the plain counter: a dead pod's streams free themselves within the slot TTL, a reconnect re-takes its own slot, and release waits for the charge so a transport that closes mid-charge is not leaked. Admin quota reset clears the slot keys. |
+| (follow-up) kick closes stage socket | this commit | A kick closes that person's open stage sockets on every pod with close code 4410 (documented in `docs/adopting-lvs.md`). |
+| (follow-up) stream health | this commit | Removed the fps and keyframe checks (they read fields nothing produces); added a packet-loss check (5% over a check with at least 50 packets); health transitions are recorded on the stream session (40 per session, `healthEventsTruncated` beyond that). Webhook fields `fps` and `keyframeGapSec` stay, always null, because the event-catalog schema requires them. |
+| (follow-up) stale tests | this commit | `api-cluster-singletons`, `cluster/RoomMembership-sweep` and `services/redis-mesh-state-indexes` rewritten against current behaviour; `KNOWN_FAILING` is empty. The dead-pod sweep's flag gate in `app.js` is still untested. |
+| REC-7 / REC-10 (follow-up) storage-backed readers | this commit | Compose jobs, the compose reaper, on-demand compose, mux-repair and clips fetch sources from storage when the local file is gone, through a bounded shared scratch area (`RECORDING_STAGE_DIR`, `RECORDING_STAGE_MAX_BYTES`, default 8 GiB). Per-peer legs are probed and repaired individually. DVR no longer lists stored recordings twice and redirects stored segments to presigned URLs instead of raw `s3://`. Admin orphan cleanup keeps records whose media is in storage (it used to prune every per-peer recording). The release flags stay off by default; `docs/CONFIGURATION.md` "Releasing local recording files" says what is safe. |
+| SDK chat client | previous commit | `LvsChatClient` (lvs-client) and `useLVSChat` (lvs-react), tested against the real chat server code in process. The hook body has no saved render test (no React renderer in that package); its store and reducer do. |
 
 ## Skipped
 
@@ -166,3 +174,8 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | SEC-10 | **Pod AWS credentials on owner-chosen buckets.** `S3Backend` falls back to the pod's `AWS_*` credentials when a channel has no keys of its own, so a channel owner can aim the pod's credentials at any bucket name. Needs a bucket allowlist or per-tenant credentials — a product decision. |
 | SEC-9 | Check platform-api `videoSessions.ts:1020,1055`: it forwards the browser's `role` on refresh. That is now refused with 409 when it differs from the joined role. If viewer-to-publisher promotion should exist, it needs an explicit promote endpoint (IVS-11 / INT-4). |
 | SEC-12 | **Action in platform-api (sibling repo, not edited):** `src/routes/voiceCapture.ts:139-150` and its `/dictate/*` calls must send `X-Live-Captions-Secret`. Until then run the live-captions sidecar with `INSECURE_DEV_MODE=true` or dictation gets 401. The LVS tap sender (`src/taps/TapManager.js:504,664`) is being updated in this repo as a follow-up. |
+| Quota slots | realtime-examples' `redisVerifier.ts` reads `quota:streams:<account>` directly; live streams are now counted under `quota:stream-slots:<account>`, so it reads 0. Use the quota usage API or the new key. |
+| Stream health | event-catalog still describes fps and keyframe checks and requires `fps`/`keyframeGapSec`; health reasons can now include `packet_loss_Npct`. Update the catalog entry. |
+| Chat in browsers | A browser cannot set an Authorization header on a WebSocket, so `LvsChatClient` sends the token as `?token=`, which the server only accepts with `LVS_LEGACY_QUERY_TOKEN_ENABLED=true`. Being fixed server-side (subprotocol token); until then set the flag for browser chat. |
+| Recording scratch space | Storage-backed compose and repair stage files under `/tmp` by default, which in the k8s base is the container's writable layer. Point `RECORDING_STAGE_DIR` at a volume or size ephemeral storage before enabling local file release. |
+| lvs-react compat test | `packages/lvs-react/test/compat.test.js` fails: it compares exports with the sibling realtime-modules checkout, which has about 90 exports this package lacks. Decide whether lvs-react should still track that surface. |

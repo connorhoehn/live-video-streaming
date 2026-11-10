@@ -275,9 +275,18 @@ negotiated parameters do not carry them. `ingestSummary` comes from sampling
 the producers every 30 seconds (per-kind bitrate across all publishers, and
 packet totals as of the last sample); it is null until the first sample.
 `events` keeps the newest 200: `stream.started` / `stream.ended` per track,
-and `recording.started` / `recording.ended` (with `recordingId`) from the
-owner pod's recorder. Stream health changes (`stream.health.*` webhooks) are
-not in the list yet. `endReason` is `publisher_left`, `stopped` (StopStream)
+`recording.started` / `recording.ended` (with `recordingId`) from the owner
+pod's recorder, and stream health transitions: `stream.health.degraded`
+(`reasons`, `bitrateBps`, `packetLossPct` when measured) and
+`stream.health.recovered` (`bitrateBps`, `packetLossPct`). Health events
+are capped at 40 per session, in degraded/recovered pairs;
+`healthEventsTruncated: true` says more were left out. Health is degraded
+when the channel's ingest bitrate is 30% or more below its peak since it
+started publishing, or when packet loss over one 5-second check reaches 5%
+(with at least 50 packets expected). Nothing frame-based is checked: the
+`stream.health.degraded` webhook still carries `fps` and `keyframeGapSec`,
+and `stream.health.recovered` carries `fps`, always null. `endReason` is
+`publisher_left`, `stopped` (StopStream)
 or `owner_lost` (below). `ingestHealth` is present only while the session
 is live; the read is relayed to the owner pod, which samples it on demand.
 
@@ -394,13 +403,22 @@ listed:
 |---|---|---|
 | `subscribed` | `channelArn`, `producers` snapshot, `isOwner`, `memberId?`, `userId?` | Ack of `subscribe-channel` |
 | `producer.added` / `producer.removed` | `producerId`, `participantId`, `kind`, … | Includes your own producers |
-| `participant.left` / `participant.disconnected` | `participantId`, `reason?`, `source?` | Another participant left or was kicked. Frames about your own participant id are not sent to you; a kicked client sees its transports close and its reconnects refused |
+| `participant.left` / `participant.disconnected` | `participantId`, `reason?`, `source?` | Another participant left or was kicked. Frames about your own participant id are not sent to you; a kicked client sees its transports and stage sockets close (4410) and its reconnects refused |
 | `producer.state-changed` | `producerId`, `participantId`, `state` | e.g. `{ muted }` |
 | `recording.state.changed` | `isRecording`, `recordingId`, `startedAt` | |
 | `active-speaker.changed` | `participantId` (null = nobody), `producerId`, `userId?` | Live only, never replayed |
 | `audio.level` | `levels: [{ participantId, producerId, volume, level }]` | Batched, about 2 per second per room; an empty list means nobody is speaking. Live only |
 | `timed.metadata` | `id`, `payload` (raw string), `startDate` | Timed metadata (above) |
 | `server.going-away` | `reason`, `reconnect`, `retryAfterMs`, `occurredAt` | The pod is draining: re-open the socket after `retryAfterMs` (it lands on another pod) and re-publish / re-subscribe |
+
+### Stage socket close codes
+
+| Code | When | Reconnect? |
+|---|---|---|
+| 1001 | The pod is draining (after `server.going-away`) | Yes, after `retryAfterMs` |
+| 4401 | `subscribe-channel` without a token, or with an invalid one | Not with the same token |
+| 4403 | The token is for another channel, or the participant is on the channel's deny list (kicked) when it subscribes. An `error` frame with `code: 403` comes first | No |
+| 4410 | The subscribed participant was kicked while connected. Sent on every pod that holds one of their sockets, after an `error` frame with `code: 403`; the token's other identities are denied too, so a re-minted token is also refused | No: the subscribe would be refused with 4403 |
 
 ### Chat
 

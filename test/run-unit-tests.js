@@ -55,20 +55,7 @@ const EXCLUDE = {
 // Files that fail for reasons that predate their registration here. They run
 // and are reported, but do not fail the run. Remove an entry as soon as the
 // file passes (the summary flags it).
-const KNOWN_FAILING = {
-  'test/api-cluster-singletons.test.js':
-    'Fixtures poke SingletonManager private state from the LeasedKVLock era; since 1c98ca6 '
-    + '(FencedLeaseStore) leadership is entry.lease.isLive() and Redis holds a plain owner string + PTTL, '
-    + 'so the four snapshot() tests read false/null. Handler tests pass. Needs a fixture rewrite.',
-  'test/cluster/RoomMembership-sweep.test.js':
-    'Written against a pre-implementation spec: expects _runClusterSweep to check '
-    + 'RM_DEAD_POD_SWEEP_ENABLED itself and to count evictions on an injected metrics object; the shipped '
-    + 'sweep is gated in app.js and increments cluster-metrics directly. 5 of its tests fail.',
-  'test/services/redis-mesh-state-indexes.test.js':
-    'Written against a pre-implementation spec that disagrees with shipped choices: active-nodes holds '
-    + '"node:<id>" keys not bare ids, an empty room index deliberately falls back to KEYS for mixed-version '
-    + 'fleets. 4 tests fail; test/services/redis-mesh-state.test.js covers the shipped contract.',
-};
+const KNOWN_FAILING = {};
 
 // Timing-sensitive files that get exactly one retry.
 const FLAKY = {

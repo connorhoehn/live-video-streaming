@@ -31,6 +31,7 @@ const buildCoordination = require('./cluster/coordination');
 const QoeCollector = require('./services/qoeCollector');
 const WebhookDispatcher = require('./services/webhookDispatcher');
 const StreamHealthMonitor = require('./services/streamHealthMonitor');
+const { streamSessionsFor } = require('./services/streamSessionStore');
 const AccountLimitsService = require('./services/accountLimits');
 const QuotaEnforcer = require('./services/quotaEnforcer');
 const ClusterEventStream = require('./services/clusterEventStream');
@@ -748,10 +749,17 @@ class Application {
       redisMesh: this.dependencies.channelRedis,
     });
 
+    // Stream sessions (IVS ListStreamSessions) — one tracker per process,
+    // read by the channel routes through deps.streamSessions. It reads the
+    // rest of its dependencies from this bag at call time.
+    this.dependencies.streamSessions = streamSessionsFor(this.dependencies);
+
     // Stream health monitor — emits health events based on QoE thresholds
+    // and records each transition on the channel's stream session.
     this.dependencies.streamHealthMonitor = new StreamHealthMonitor({
       webhookDispatcher: this.dependencies.webhookDispatcher,
       qoeCollector: this.dependencies.qoeCollector,
+      streamSessions: this.dependencies.streamSessions,
     });
 
     // Call manager — voice call lifecycle (ring, accept, hangup)
@@ -853,12 +861,14 @@ class Application {
       const recordingRepair = new RecordingRepair({
         redisMesh: retryRedis,
         nodeId: this.config.nodeId,
-        onTerminal: async (arn, recordingId, integrity) => {
+        onTerminal: async (arn, recordingId, integrity, entry) => {
           // Best-effort — persisted record flips to `truncated` so the
-          // FE warning badge is permanent. recordingManager wired below.
+          // FE warning badge is permanent (for a per-peer leg: that leg,
+          // and the recording once no leg is still queued). recordingManager
+          // wired below.
           const mgr = this.dependencies.recordingManager;
           if (mgr && typeof mgr.markRecordingIntegrity === 'function') {
-            try { await mgr.markRecordingIntegrity(arn, recordingId, integrity); }
+            try { await mgr.markRecordingIntegrity(arn, recordingId, integrity, { legId: (entry && entry.legId) || null }); }
             catch (_) {}
           }
         },
@@ -966,95 +976,31 @@ class Application {
         await backend.putFile(entry.s3Key, entry.localPath, 'video/mp4');
       });
 
-      // hub#1275 — mux-repair drain function. For each degraded entry:
-      //   1. Re-mux locally: `ffmpeg -i bad.mp4 -c copy -movflags +faststart fixed.mp4`
-      //      — no re-encode, just rebuilds the trailing moof + adds an
-      //      mfra so seek-by-time works.
-      //   2. Re-upload the repaired file to the same s3Key (idempotent
-      //      overwrite — storage backends key on path, not version).
-      //   3. Flip the persisted record's integrity to `ok` via the
-      //      manager helper. listRecordings + on-disk fallback both
-      //      pick up the change.
-      // Resolving with {repaired:false, message} commits the recording to
-      // `truncated` (queue gives up). Throwing triggers backoff retry.
-      const { spawn } = require('child_process');
-      const path = require('path');
-      const probeAfterRepair = require('./recording/integrityProbe').probeRecordingIntegrity;
-      recordingRepair.start(async (entry) => {
-        if (!entry || !entry.localPath || !entry.s3Key) {
-          return { repaired: false, message: 'malformed entry' };
-        }
-        if (!fs.existsSync(entry.localPath)) {
-          // Local file got GC'd — nothing to repair. Commit to truncated.
-          return { repaired: false, message: 'local file missing' };
-        }
-        const repairedPath = path.join(
-          path.dirname(entry.localPath),
-          `${path.basename(entry.localPath, '.mp4')}.repaired.mp4`,
-        );
-        // Step 1: ffmpeg re-mux. -err_detect ignore_err lets us still
-        // copy partially-corrupt streams; without it ffmpeg bails on the
-        // truncated trailing fragment we're trying to fix.
-        await new Promise((resolve, reject) => {
-          const proc = spawn('ffmpeg', [
-            '-y',
-            '-err_detect', 'ignore_err',
-            '-i', entry.localPath,
-            '-c', 'copy',
-            '-movflags', '+faststart',
-            repairedPath,
-          ], { stdio: ['ignore', 'ignore', 'pipe'] });
-          let stderr = '';
-          proc.stderr.on('data', (d) => { stderr += d.toString(); });
-          proc.on('error', (err) => reject(err));
-          proc.on('exit', (code) => {
-            if (code === 0) resolve();
-            else reject(new Error(`ffmpeg re-mux exit=${code}: ${stderr.slice(-300)}`));
-          });
-        });
-        // Step 2: verify the re-muxed file is now parseable. If ffprobe
-        // STILL complains, the source is unrepairable — give up.
-        const verify = await probeAfterRepair(repairedPath);
-        if (!verify.ok) {
-          try { fs.unlinkSync(repairedPath); } catch (_) {}
-          return { repaired: false, message: `verify failed: ${verify.stderr || verify.spawnError || 'unknown'}` };
-        }
-        // Step 3: re-upload. Same backend reconstruction logic as the
-        // upload-retry path above — recording config may have mutated.
-        let backend;
-        try {
+      // hub#1275 — mux-repair drain function (src/recording/muxRepairWorker.js).
+      // Re-muxes the degraded segment or per-peer leg (`ffmpeg -c copy
+      // -movflags +faststart`), verifies it, re-uploads it to the same key
+      // and records the result on the record. A source no longer on this
+      // pod is repaired from a copy fetched from storage when the entry
+      // carries the recording's storage snapshot. Resolving
+      // {repaired:false} commits the file to `truncated` (queue gives up);
+      // throwing triggers backoff retry.
+      const { createMuxRepairFn } = require('./recording/muxRepairWorker');
+      recordingRepair.start(createMuxRepairFn({
+        recordingManager: this.dependencies.recordingManager,
+        // Entries enqueued before they carried a storage snapshot: rebuild
+        // the backend from the channel's current recording config.
+        legacyBackend: async (entry) => {
           const ch = await this.dependencies.channelStore.get(entry.arn);
           const cfg = (ch && ch.recordingConfiguration) || {};
-          backend = createBackend({
+          return createBackend({
             destination: cfg.destination || entry.destination || 's3',
             outputDir: process.env.RECORDING_DIR || '/tmp/recordings',
             s3: cfg.s3 || {},
             gcs: cfg.gcs,
             azure: cfg.azure,
           });
-        } catch (err) {
-          try { fs.unlinkSync(repairedPath); } catch (_) {}
-          throw new Error(`backend init failed: ${err.message}`);
-        }
-        try {
-          await backend.putFile(entry.s3Key, repairedPath, 'video/mp4');
-        } finally {
-          // Atomic-ish swap: the repaired file is now the canonical local
-          // copy. Move it over the original so RecordingGc still finds
-          // one file under the expected name.
-          try { fs.renameSync(repairedPath, entry.localPath); } catch (_) {}
-        }
-        // Step 4: flip integrity. Best-effort — even if Redis is down,
-        // the upload above already succeeded so the recording is
-        // playable. Operators see the integrity flip on the next
-        // listRecordings call once Redis is back.
-        try {
-          await this.dependencies.recordingManager.markRecordingIntegrity(
-            entry.arn, entry.recordingId, 'ok',
-          );
-        } catch (_) {}
-        return { repaired: true, finalIntegrity: 'ok' };
-      });
+        },
+      }));
     }
 
     // ThumbnailManager — periodic JPEG snapshots per channel for dashboard previews
@@ -1574,7 +1520,8 @@ class Application {
     // upgrade listener fires first; non-matching paths fall through.
     stageWsServer.attach(this.servers.sfuServer, {
       streamEventsHub: this.dependencies.streamEventsHub,
-      // Kicked participants are refused on subscribe (close code 4403).
+      // Kicked participants are refused on subscribe (close code 4403), and
+      // their open sockets are closed when the kick lands (4410).
       denyList: this.dependencies.denyList,
       // roomManager enables producer replay to late joiners (see stageWsServer).
       roomManager: this.dependencies.roomManager,
