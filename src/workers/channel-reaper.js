@@ -1,9 +1,19 @@
 // Channel-reaper singleton worker.
 //
-// Periodically prunes channels that no live pod has claimed ownership of
-// for longer than `olderThanMs`. Same heuristic as the admin endpoint at
-// src/api/admin/channels.js (which stays mounted for ad-hoc operator
-// invocation) — this is just the scheduled version.
+// Periodically prunes ephemeral channels that no live pod has claimed
+// ownership of for longer than `olderThanMs`.
+//
+// Only channels created through the sessions API (POST /api/sessions —
+// hangouts and DMs) are ever deleted. They are identified positively by
+// their SessionStore record (`session:<arn>`), which that route writes next
+// to the channel and which is only deleted together with the channel
+// (session hard-end, or this reaper). A channel without a session record —
+// anything created by POST /api/channels, e.g. a broadcast channel whose ARN
+// and stream key were handed to an encoder days before its first publish —
+// is never deleted here, however old and idle it is. So are channels whose
+// provenance cannot be read (SessionStore not wired or disconnected, read
+// error). The admin endpoint at src/api/admin/channels.js stays available
+// for deliberate operator pruning.
 //
 // Ownership signal: ChannelRouter.readLeaseOwner(arn), which reads the
 // fenced channel-owner lease (FencedLeaseStore). No lease ⇒ no pod owns
@@ -19,10 +29,13 @@
 // this sweep, the lease heartbeats indefinitely and placement continues
 // to 307 new WHIPs to the owning pod, which replies NO_PRODUCERS.
 //
-// Run model: registered with SingletonManager alongside RecordingGc.
-// Only the elected leader runs the tick loop; on leader change the
-// worker stops on the old leader and starts on the new one. Replaces
-// the curlimages/curl CronJob at k8s/cron-channel-reaper.yaml.
+// Run model: the ghost-channel tick is registered with SingletonManager
+// alongside RecordingGc — only the elected leader runs it; on leader change
+// the worker stops on the old leader and starts on the new one. The
+// zombie-sweep is different: it walks THIS pod's in-memory claims, so it
+// must run on every pod. It is armed at construction (whenever a
+// channelRouter is wired) on its own timer, independent of start()/stop(),
+// and cleared only by shutdown().
 
 'use strict';
 
@@ -44,8 +57,9 @@ class ChannelReaper {
   /**
    * @param {object} opts
    * @param {object} opts.channelStore      - must expose .list(), .delete(arn), .redis.client
-   * @param {object} [opts.sessionStore]    - optional; when present, channel deletion is gated on
-   *                                          sessionStore.isReapable(sid) — sessions with live
+   * @param {object} [opts.sessionStore]    - SessionStore. Required for any deletion: only channels
+   *                                          with a session record are candidates, and then only
+   *                                          when sessionStore.isReapable(sid) — sessions with live
    *                                          participants OR recent activity are preserved.
    * @param {object} [opts.channelRouter]   - optional; ChannelRouter instance. When present, the
    *                                          zombie-sweep walks channelRouter._claims and calls
@@ -59,6 +73,8 @@ class ChannelReaper {
    * @param {number} [opts.zombieSweepIntervalMs] - how often to run the zombie-sweep; default 30s
    * @param {number} [opts.zombieTimeoutMs] - how long a claim must be held without a producer
    *                                          before it is considered a zombie; default 60s
+   * @param {boolean} [opts.localZombieSweep=true] - arm the per-pod zombie-sweep timer at
+   *                                          construction when a channelRouter is wired
    * @param {function} [opts.now]           - test seam; defaults to Date.now
    */
   constructor({
@@ -71,6 +87,7 @@ class ChannelReaper {
     limit,
     zombieSweepIntervalMs,
     zombieTimeoutMs,
+    localZombieSweep = true,
     now = () => Date.now(),
   } = {}) {
     this.channelStore = channelStore || null;
@@ -87,7 +104,10 @@ class ChannelReaper {
     this.now = now;
     this.timer = null;
     this._zombieTimer = null;
-    this.stats = { runs: 0, deleted: 0, kept: 0, errors: 0, sessionKept: 0, zombiesReleased: 0 };
+    this.stats = {
+      runs: 0, deleted: 0, kept: 0, errors: 0, sessionKept: 0, provenanceKept: 0, zombiesReleased: 0,
+    };
+    if (localZombieSweep) this.startZombieSweep();
   }
 
   _isReady() {
@@ -138,20 +158,34 @@ class ChannelReaper {
       catch (_) { delta.kept += 1; continue; } // fail-safe: keep when ownership is unknowable
       if (owner) { delta.kept += 1; continue; }
 
-      // SessionStore gate (Wave 4): channels with a live session (any
-      // participantCount > 0 OR lastActiveAt within idleTtl) are NOT
-      // candidates — even if the publisher's owner-key TTL expired.
-      // Without this, a brief WHIP-stall after a publisher rejoin could
-      // race the reaper and delete a still-live call.
-      if (this.sessionStore && this.sessionStore.connected) {
-        let reapable;
-        try { reapable = await this.sessionStore.isReapable(arn, { now: this.now() }); }
-        catch (_) { reapable = true; } // fail-safe: don't block reaper on store error
-        if (!reapable) {
-          delta.kept += 1;
-          this.stats.sessionKept += 1;
-          continue;
-        }
+      // Provenance gate: only a channel with a session record is known to
+      // be ephemeral. No record, no SessionStore, or an unreadable record
+      // means the channel may be pre-provisioned — keep it.
+      const ss = this.sessionStore;
+      if (!ss || !ss.connected || typeof ss.read !== 'function') {
+        delta.kept += 1;
+        this.stats.provenanceKept += 1;
+        continue;
+      }
+      let session = null;
+      try { session = await ss.read(arn); }
+      catch (_) { delta.kept += 1; this.stats.provenanceKept += 1; continue; }
+      if (!session) {
+        delta.kept += 1;
+        this.stats.provenanceKept += 1;
+        continue;
+      }
+
+      // Liveness gate: a session with participants OR lastActiveAt within
+      // idleTtl is kept even if the publisher's owner lease expired — a
+      // brief WHIP stall after a publisher rejoin must not race the reaper.
+      let reapable;
+      try { reapable = await ss.isReapable(arn, { now: this.now() }); }
+      catch (_) { reapable = false; } // fail-safe: keep when liveness is unknowable
+      if (!reapable) {
+        delta.kept += 1;
+        this.stats.sessionKept += 1;
+        continue;
       }
 
       candidates.push({ arn, createdAt: ch.createdAt });
@@ -160,9 +194,7 @@ class ChannelReaper {
 
     for (const c of candidates) {
       try {
-        if (this.sessionStore && this.sessionStore.connected) {
-          await this.sessionStore.end(c.arn).catch(() => undefined);
-        }
+        await this.sessionStore.end(c.arn).catch(() => undefined);
         await this.channelStore.delete(c.arn);
         delta.deleted += 1;
       } catch (e) {
@@ -278,6 +310,28 @@ class ChannelReaper {
     return false;
   }
 
+  /**
+   * Arm the per-pod zombie-sweep timer. Runs on every pod regardless of
+   * singleton leadership, because each pod can only see its own claims.
+   * Idempotent; a no-op without a channelRouter.
+   */
+  startZombieSweep() {
+    if (this._zombieTimer || !this.channelRouter) return;
+    this._zombieTimer = setInterval(
+      () => this.runZombieSweep().catch(() => {}),
+      this.zombieSweepIntervalMs
+    );
+    if (typeof this._zombieTimer.unref === 'function') this._zombieTimer.unref();
+  }
+
+  stopZombieSweep() {
+    if (this._zombieTimer) {
+      clearInterval(this._zombieTimer);
+      this._zombieTimer = null;
+    }
+  }
+
+  // Leader-only ghost-channel tick (SingletonManager calls start/stop).
   start() {
     if (this.timer) return;
     if (!this._isReady()) {
@@ -287,8 +341,6 @@ class ChannelReaper {
     log.info({
       tickMs: this.tickMs,
       olderThanMs: this.olderThanMs,
-      zombieSweepIntervalMs: this.zombieSweepIntervalMs,
-      zombieTimeoutMs: this.zombieTimeoutMs,
     }, 'reaper start');
     // Don't fire immediately — pods need to settle. First tick fires after tickMs.
     this.timer = setInterval(
@@ -296,28 +348,22 @@ class ChannelReaper {
       this.tickMs
     );
     if (typeof this.timer.unref === 'function') this.timer.unref();
-
-    // Zombie-sweep timer — independent cadence (30s vs 5m for ghost reaper).
-    // Only armed when channelRouter is wired; no-op otherwise.
-    if (this.channelRouter) {
-      this._zombieTimer = setInterval(
-        () => this.runZombieSweep().catch(() => {}),
-        this.zombieSweepIntervalMs
-      );
-      if (typeof this._zombieTimer.unref === 'function') this._zombieTimer.unref();
-    }
   }
 
+  // Leadership lost: stop the ghost tick only. The per-pod zombie-sweep
+  // keeps running — this pod still owns its claims.
   async stop() {
-    if (this._zombieTimer) {
-      clearInterval(this._zombieTimer);
-      this._zombieTimer = null;
-    }
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
       log.info('reaper stop');
     }
+  }
+
+  /** Process shutdown: stop both timers. */
+  async shutdown() {
+    this.stopZombieSweep();
+    await this.stop();
   }
 }
 

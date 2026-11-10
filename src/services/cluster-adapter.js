@@ -105,15 +105,16 @@ class ClusterAdapter {
       process.env.HOST ||
       undefined; // let dcore default to listenAddress when nothing routable available
 
-    // Lock backend for singleton election + scoped locks. CRDT registry
-    // mode resolves lock conflicts via LWW, which means N pods can all
-    // "win" the same election simultaneously (split-brain — see
-    // `.agent/SINGLETON-SPLIT-BRAIN-2026-05-13.md`). distributed-core
-    // v0.19.0 ships a Redis-backed LockProvider that uses SETNX/EX for
-    // cluster-wide exactly-one semantics; switch to it whenever Redis is
-    // the pubsub fabric (the de-facto signal for "multi-pod deployment").
-    // For single-pod / memory-pubsub setups we leave dcore on its default
-    // `distributed` backend — no Redis dependency, no split-brain risk.
+    // dcore lock backend (`cluster.lock`). With the CRDT registry the default
+    // `distributed` backend gives no cross-node exclusion: concurrent
+    // acquires LWW-merge and every pod "wins" (split-brain — see
+    // `.agent/SINGLETON-SPLIT-BRAIN-2026-05-13.md` and dcore's
+    // ClusterLocksConfig docs). No manifest sets CLUSTER_PUBSUB=redis, so in
+    // production this is that backend. Nothing that needs mutual exclusion
+    // may rely on it when Redis exists: singletons and channel ownership use
+    // FencedLeaseStore, and `coordination.lock` (src/cluster/coordination.js)
+    // uses a FencedLease over the process's Redis client whenever there is
+    // one, falling back to this lock only in Redis-less single-node setups.
     const locksConfig = pubsubType === 'redis'
       ? { backend: 'redis', redis: { url: redisUrl } }
       : undefined;

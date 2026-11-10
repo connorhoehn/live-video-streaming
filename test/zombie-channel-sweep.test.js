@@ -319,11 +319,11 @@ async function testMixedClaimsOnlyZombieReleased() {
 }
 
 /**
- * T10: Zombie timer is armed when channelRouter is wired; no zombie timer
- * when channelRouter is absent.
+ * T10: The zombie timer runs on every pod: armed at construction when a
+ * channelRouter is wired, independent of singleton leadership (start/stop),
+ * and cleared only by shutdown(). Never armed without a channelRouter.
  */
 async function testZombieTimerArmedOnlyWithRouter() {
-  // With channelRouter: both timers should be armed.
   const claims = new Map();
   const channelRouter = makeChannelRouter(claims);
   const reaper1 = new ChannelReaper({
@@ -333,11 +333,14 @@ async function testZombieTimerArmedOnlyWithRouter() {
     zombieSweepIntervalMs: 60000,
     zombieTimeoutMs: 60000,
   });
+  assert.ok(reaper1._zombieTimer, 'zombie timer armed without leadership');
+  assert.strictEqual(reaper1.timer, null, 'ghost tick waits for leadership');
   reaper1.start();
   assert.ok(reaper1.timer, 'main timer should be armed');
-  assert.ok(reaper1._zombieTimer, 'zombie timer should be armed when channelRouter is wired');
   await reaper1.stop();
   assert.strictEqual(reaper1.timer, null);
+  assert.ok(reaper1._zombieTimer, 'losing leadership must not stop this pod sweeping its own claims');
+  await reaper1.shutdown();
   assert.strictEqual(reaper1._zombieTimer, null);
 
   // Without channelRouter: only the main timer.
@@ -348,7 +351,33 @@ async function testZombieTimerArmedOnlyWithRouter() {
   reaper2.start();
   assert.ok(reaper2.timer, 'main timer should be armed');
   assert.strictEqual(reaper2._zombieTimer, null, 'zombie timer must NOT be armed without channelRouter');
-  await reaper2.stop();
+  await reaper2.shutdown();
+}
+
+/**
+ * T11: A pod that never wins the reaper election still releases its own
+ * zombie claims.
+ */
+async function testNonLeaderPodSweepsItsOwnClaims() {
+  const claims = new Map([['arn:zombie-on-follower', { claimedAt: Date.now() - 120000 }]]);
+  const released = [];
+  const reaper = new ChannelReaper({
+    channelStore: STUB_STORE,
+    channelRouter: makeChannelRouter(claims, released),
+    roomManager: makeRoomManager({}),
+    zombieSweepIntervalMs: 10,
+    zombieTimeoutMs: 60000,
+  });
+  // start() is never called: this pod is not the singleton leader.
+  try {
+    const deadline = Date.now() + 1000;
+    while (released.length === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.deepStrictEqual(released, ['arn:zombie-on-follower']);
+  } finally {
+    await reaper.shutdown();
+  }
 }
 
 // ── Runner ────────────────────────────────────────────────────────────────────
@@ -365,7 +394,8 @@ async function main() {
     runTest('releases zombie when room absent (no room = no producers)', testReleasesZombieWhenRoomAbsent),
     runTest('fails safe without roomManager (no false-positive reaps)', testFailsSafeWithoutRoomManager),
     runTest('mixed claims: only zombie released', testMixedClaimsOnlyZombieReleased),
-    runTest('zombie timer armed only when channelRouter is wired', testZombieTimerArmedOnlyWithRouter),
+    runTest('zombie timer runs on every pod, only when channelRouter is wired', testZombieTimerArmedOnlyWithRouter),
+    runTest('a non-leader pod sweeps its own zombie claims', testNonLeaderPodSweepsItsOwnClaims),
   ]);
   const passed = results.filter(Boolean).length;
   console.log(`\n${passed}/${results.length} passed`);

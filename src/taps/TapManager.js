@@ -16,6 +16,35 @@ const log = require('../log').child({ subsystem: 'tap-manager' });
 // Persists to Redis (`tap:<tapId>`) so a pod restart can re-establish taps for
 // channels that have producers (others stay in Redis until producer reappears).
 //
+// Producer churn. Every leg (consumer) watches its producer: on
+// `producerclose` / `transportclose` (or the room's producerRemoved /
+// producerUnpiped, or an unexpected ffmpeg exit) the tap's media is torn
+// down — ffmpeg stopped, consumers and transports closed, a WHIP resource
+// DELETEd — and the tap stays listed with `state: 'waiting'`. It re-attaches
+// when a producer of a requested kind appears again: RoomManager
+// `producerAdded` / MeshPipeManager `producerPiped` schedule a reconcile of
+// that channel after TAP_REATTACH_SETTLE_MS (so audio and video of a
+// reconnecting publisher land together) for taps already on this pod, and
+// the restore poller (TAP_RESTORE_INTERVAL_MS) retries anything missed and
+// adopts persisted taps. Per-participant taps do the same per child. Failed
+// re-attaches (and ffmpeg crash loops) back off exponentially and stop after
+// TAP_REATTACH_MAX_FAILURES consecutive failures (`state: 'failed'`; DELETE
+// still works). States: 'active' | 'waiting' | 'failed'.
+//
+// Ownership. A tap runs on exactly one pod. The persisted record carries
+// `owner` (node id) and `ownerSeenAt` (refreshed by the owner on every
+// restore tick). A pod adopts a record it is not running only when it owns
+// the record's channel (ChannelRouter fenced lease) AND the record has no
+// owner, names this pod (its previous incarnation), or its owner stopped
+// refreshing for TAP_OWNER_STALE_MS. A pod whose record was adopted by
+// another pod stops its copy at its next tick; a pod holding a non-active tap
+// for a channel another pod now owns hands it off (clears `owner`). Drain
+// (stopAll) keeps records and clears `owner` so the next owner adopts at once.
+// Ownership is read from an injected `ownership` ({ nodeId, isLocalOwner(arn),
+// ownerNodeIdOf?(arn) }) or derived from the MeshPipeManager's node id and its
+// ownership fence (the ChannelRouter). Without either (single-node dev) the
+// legacy rule applies: restore wherever a producer is present.
+//
 // Bucket index (Wave 8 Stream 8.2 — T2-2 fix):
 //
 //   Legacy listAllFromRedis() / restoreFromRedis() issued `KEYS tap:*` + N×HGETALL
@@ -48,6 +77,60 @@ const { TAP_MANAGER_USE_BUCKET } = require('../config/flags');
 // re-armed on boot (found 2026-08-25 during the live-captions wave).
 const FFMPEG = process.env.FFMPEG_BIN || 'ffmpeg';
 const ANNOUNCED_IP = process.env.MESH_ANNOUNCED_IP || '127.0.0.1';
+
+function envInt(name, fallback) {
+  const n = parseInt(process.env[name], 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+const TAP_RESTORE_INTERVAL_MS = envInt('TAP_RESTORE_INTERVAL_MS', 30000);
+const DEFAULT_REATTACH_MAX_FAILURES = envInt('TAP_REATTACH_MAX_FAILURES', 5);
+const DEFAULT_REATTACH_SETTLE_MS = envInt('TAP_REATTACH_SETTLE_MS', 1000);
+const DEFAULT_OWNER_STALE_MS = envInt('TAP_OWNER_STALE_MS', 3 * TAP_RESTORE_INTERVAL_MS);
+const REATTACH_BACKOFF_MAX_MS = 60000;
+// A leg that ran this long before ffmpeg died was healthy; its failure
+// count starts over instead of accumulating.
+const HEALTHY_RUN_MS = 60000;
+const FFMPEG_KILL_GRACE_MS = 5000;
+
+function reattachBackoffMs(failures) {
+  return Math.min(REATTACH_BACKOFF_MAX_MS, 1000 * 2 ** Math.max(0, failures - 1));
+}
+
+/**
+ * Stop a tap's ffmpeg so it never outlives its leg: SIGTERM, then SIGKILL if
+ * it has not exited after FFMPEG_KILL_GRACE_MS. Marks the process as stopped
+ * by us so its exit is not reported as a crash. Idempotent.
+ */
+function stopFfmpeg(proc) {
+  if (!proc || proc._tapStopping) return;
+  proc._tapStopping = true;
+  const exited = () => proc.exitCode != null || proc.signalCode != null;
+  if (exited()) return;
+  const timer = setTimeout(() => {
+    if (!exited()) { try { proc.kill('SIGKILL'); } catch (_) { /* gone */ } }
+  }, FFMPEG_KILL_GRACE_MS);
+  if (typeof timer.unref === 'function') timer.unref();
+  if (typeof proc.once === 'function') proc.once('exit', () => clearTimeout(timer));
+  try { proc.kill('SIGTERM'); } catch (_) { /* gone */ }
+}
+
+/**
+ * Wire an ffmpeg child's 'error' (spawn failure, e.g. missing binary — must
+ * never become an unhandled 'error' that crashes the SFU) and 'exit' to one
+ * report: `onExit` runs once, only when the process ended without
+ * stopFfmpeg() having been called on it.
+ */
+function watchFfmpeg(proc, onExit) {
+  let reported = false;
+  const report = (info) => {
+    if (reported) return;
+    reported = true;
+    if (proc._tapStopping || typeof onExit !== 'function') return;
+    try { onExit(info); } catch (_) { /* reporter must not throw into the emitter */ }
+  };
+  proc.on('error', (error) => report({ error }));
+  proc.on('exit', (code, signal) => report({ code, signal }));
+}
 
 // ── Bucket index constants ────────────────────────────────────────────────────
 const TAP_BUCKET_COUNT = 64;
@@ -341,6 +424,14 @@ class TapManager {
     // `{ answerSdp, locationUrl }`; `whipDelete(url, bearer)` returns boolean.
     whipPost = defaultWhipPost,
     whipDelete = defaultWhipDelete,
+    // { nodeId, isLocalOwner(arn) -> boolean, ownerNodeIdOf?(arn) -> Promise<nodeId|null> }.
+    // Optional: derived from meshPipeManager.nodeId + meshPipeManager.ownershipFence
+    // (the ChannelRouter) when absent. See setOwnership().
+    ownership = null,
+    maxReattachFailures = DEFAULT_REATTACH_MAX_FAILURES,
+    reattachSettleMs = DEFAULT_REATTACH_SETTLE_MS,
+    ownerStaleMs = DEFAULT_OWNER_STALE_MS,
+    now = () => Date.now(),
   }) {
     this.router = router;
     // Optional per-channel router resolver (app.js: transportManager.routerForRoom).
@@ -354,8 +445,432 @@ class TapManager {
     this._whipPost = whipPost;
     this._whipDelete = whipDelete;
     // tapId -> { tapId, arn, kinds, destination, transcode, createdAt,
-    //            transports, consumers, ffmpegProc?, sdpPath?, whipLocation? }
+    //            state, transports, consumers, ffmpegProc?, sdpPath?,
+    //            whipLocation?, children? }
     this.taps = new Map();
+    this._ownershipOpt = ownership;
+    this._derivedOwnership = null;
+    this.maxReattachFailures = maxReattachFailures;
+    this.reattachSettleMs = reattachSettleMs;
+    this.ownerStaleMs = ownerStaleMs;
+    this._now = now;
+    this._chain = Promise.resolve();
+    this._pendingReconcile = new Map(); // arn -> timer
+    this._stopped = false;
+    this._unsubscribers = [];
+    this._wireProducerEvents();
+  }
+
+  /**
+   * Explicit ownership wiring: `{ nodeId, isLocalOwner(arn), ownerNodeIdOf?(arn) }`.
+   * Takes precedence over the MeshPipeManager-derived default.
+   */
+  setOwnership(ownership) {
+    this._ownershipOpt = ownership || null;
+  }
+
+  /** The ownership view, or null when unknown (single-node / not wired). */
+  _ownership() {
+    const o = this._ownershipOpt;
+    if (o && o.nodeId && typeof o.isLocalOwner === 'function') return o;
+    const mpm = this.meshPipeManager;
+    const fence = mpm && mpm.ownershipFence;
+    const nodeId = mpm && mpm.nodeId;
+    if (!nodeId || !fence || typeof fence.fencingToken !== 'function') return null;
+    const cached = this._derivedOwnership;
+    if (cached && cached.fence === fence && cached.nodeId === nodeId) return cached;
+    this._derivedOwnership = {
+      fence,
+      nodeId,
+      // A live fenced channel lease held by this pod.
+      isLocalOwner: (arn) => fence.fencingToken(arn) != null,
+      ownerNodeIdOf: typeof fence.readLeaseOwner === 'function'
+        ? async (arn) => { const row = await fence.readLeaseOwner(arn); return row ? row.nodeId : null; }
+        : null,
+    };
+    return this._derivedOwnership;
+  }
+
+  _wireProducerEvents() {
+    const sub = (emitter, event, fn) => {
+      if (!emitter || typeof emitter.on !== 'function') return;
+      emitter.on(event, fn);
+      this._unsubscribers.push(() => {
+        try {
+          if (typeof emitter.off === 'function') emitter.off(event, fn);
+          else if (typeof emitter.removeListener === 'function') emitter.removeListener(event, fn);
+        } catch (_) { /* best-effort */ }
+      });
+    };
+    const added = (ev) => { if (ev && ev.roomId) this._scheduleReconcile(ev.roomId); };
+    const gone = (ev) => { if (ev && ev.producerId) this._onProducerGone(ev.producerId); };
+    sub(this.roomManager, 'producerAdded', added);
+    sub(this.roomManager, 'producerRemoved', gone);
+    sub(this.meshPipeManager, 'producerPiped', added);
+    sub(this.meshPipeManager, 'producerUnpiped', gone);
+  }
+
+  /** Run `fn` after every earlier reconcile/restore pass has settled. */
+  _serialize(fn) {
+    const run = this._chain.then(fn, fn);
+    this._chain = run.catch(() => undefined);
+    return run;
+  }
+
+  _scheduleReconcile(arn) {
+    if (this._stopped || !arn || this._pendingReconcile.has(arn)) return;
+    // Only channels with a tap on this pod; adopting persisted taps is the
+    // poller's job (a Redis scan per producer event would be too costly).
+    let any = false;
+    for (const s of this.taps.values()) { if (s.arn === arn) { any = true; break; } }
+    if (!any) return;
+    const timer = setTimeout(() => {
+      this._pendingReconcile.delete(arn);
+      this._serialize(() => this._reconcileChannel(arn)).catch((err) => {
+        log.warn({ arn, err: err.message }, 'tap reconcile failed');
+      });
+    }, this.reattachSettleMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    this._pendingReconcile.set(arn, timer);
+  }
+
+  /** Converge and re-attach this pod's taps on one channel (event-driven). */
+  async _reconcileChannel(arn) {
+    if (this._stopped) return;
+    await this._convergePerParticipantTaps(arn);
+    await this._reattachWaitingTaps(arn);
+  }
+
+  _isPerParticipant(s) {
+    return Boolean(s.destination && s.destination.type === 'webhook-pcm' && s.destination.perParticipant);
+  }
+
+  /** The kinds a tap's media can carry (webhook-pcm is audio-only). */
+  _mediaKinds(s) {
+    return s.destination && s.destination.type === 'webhook-pcm' ? ['audio'] : s.kinds;
+  }
+
+  _recordOf(s) {
+    return {
+      tapId: s.tapId, arn: s.arn, kinds: s.kinds, destination: s.destination,
+      transcode: s.transcode || null, createdAt: s.createdAt,
+    };
+  }
+
+  _newSession(record) {
+    return {
+      ...record,
+      state: 'waiting',
+      gen: 0,
+      failures: 0,
+      nextAttemptAt: 0,
+      attachedAt: 0,
+      transports: [],
+      consumers: [],
+      ...(this._isPerParticipant(record) ? { children: new Map(), childFailures: new Map() } : {}),
+    };
+  }
+
+  _ffmpegExitHook(s) {
+    return ({ producerId, proc, code, signal, error }) => {
+      const info = { code, signal, err: error && error.message };
+      if (producerId == null) {
+        if (s.ffmpegProc === proc) this._legLost(s, s.gen, 'ffmpeg-exit', info);
+        return;
+      }
+      const child = s.children && s.children.get(producerId);
+      if (child && child.ffmpegProc === proc) this._childLost(s, child, 'ffmpeg-exit', info);
+    };
+  }
+
+  /**
+   * Build the tap's media (transports, consumers, ffmpeg / WHIP session) from
+   * the channel's current producers and watch every leg. Throws NO_PRODUCERS
+   * when nothing to consume exists.
+   */
+  async _attachMedia(s) {
+    const gen = ++s.gen;
+    const { tapId, arn, kinds, destination } = s;
+    const onFfmpegExit = this._ffmpegExitHook(s);
+    s.attaching = true;
+    let media;
+    try {
+      if (destination.type === 'rtp') {
+        media = await this._createRtpTap({ tapId, arn, kinds, destination });
+      } else if (destination.type === 'webhook-pcm') {
+        media = await this._createWebhookPcmTap({ tapId, arn, kinds, destination, onFfmpegExit });
+      } else if (destination.type === 'whip') {
+        media = await this._createWhipTap({ tapId, arn, kinds, destination });
+      } else {
+        throw new Error(`unsupported destination.type: ${destination.type}`);
+      }
+    } finally {
+      s.attaching = false;
+    }
+    if (s.deleted || s.gen !== gen) {
+      // Deleted (or drained) while negotiating: the media is nobody's.
+      await this._detachMedia({ tapId, destination, ...media, deleted: true });
+      const e = new Error('tap removed while attaching');
+      e.code = 'TAP_REMOVED';
+      throw e;
+    }
+    Object.assign(s, media);
+    s.state = 'active';
+    s.attachedAt = this._now();
+    if (s.children) {
+      if (!s.childFailures) s.childFailures = new Map();
+      for (const child of s.children.values()) this._watchChild(s, child);
+    } else {
+      for (const c of s.consumers || []) {
+        const lost = (reason) => () => this._legLost(s, gen, reason);
+        if (typeof c.on === 'function') {
+          c.on('producerclose', lost('producerclose'));
+          c.on('transportclose', lost('transportclose'));
+        }
+      }
+    }
+  }
+
+  _watchChild(s, child) {
+    for (const c of child.consumers || []) {
+      if (typeof c.on !== 'function') continue;
+      c.on('producerclose', () => this._childLost(s, child, 'producerclose'));
+      c.on('transportclose', () => this._childLost(s, child, 'transportclose'));
+    }
+  }
+
+  /**
+   * Tear down a tap's media: ffmpeg stopped (no orphan), consumers and
+   * transports closed, SDP removed, WHIP resource DELETEd. A live session's
+   * fields are reset for the next attach; a deleted one keeps them.
+   */
+  async _detachMedia(s) {
+    if (!s.deleted) s.gen = (s.gen || 0) + 1; // invalidate the old legs' watchers
+    stopFfmpeg(s.ffmpegProc);
+    if (s.children) {
+      for (const child of s.children.values()) {
+        try { this._stopPcmChild(s.tapId, child); } catch (_) {}
+      }
+      s.children.clear();
+    }
+    for (const c of (s.consumers || [])) { try { c.close(); } catch (_) {} }
+    for (const t of (s.transports || [])) {
+      try { this.transportManager.transports.delete(t.id); } catch (_) {}
+      try { t.close(); } catch (_) {}
+    }
+    if (s.sdpPath) { try { fs.unlinkSync(s.sdpPath); } catch (_) {} }
+    const whipLocation = s.whipLocation;
+    if (!s.deleted) {
+      s.ffmpegProc = null;
+      s.consumers = [];
+      s.transports = [];
+      s.sdpPath = null;
+      s.whipLocation = null;
+    }
+    // RFC 9725: notify the WHIP endpoint of teardown via DELETE on the
+    // resource Location. Best-effort — failures don't block local cleanup.
+    if (whipLocation && this._whipDelete) {
+      try {
+        const ok = await this._whipDelete(whipLocation, s.destination && s.destination.bearer);
+        log.info({ tapId: s.tapId, location: whipLocation, ok }, 'WHIP resource DELETE');
+      } catch (err) {
+        log.warn({ tapId: s.tapId, err: err.message }, 'WHIP resource DELETE failed');
+      }
+    }
+  }
+
+  _noteFailure(s) {
+    s.failures += 1;
+    s.nextAttemptAt = this._now() + reattachBackoffMs(s.failures);
+    if (s.failures >= this.maxReattachFailures) s.state = 'failed';
+  }
+
+  /** A leg of a single-pipeline tap lost its producer, transport or ffmpeg. */
+  _legLost(s, gen, reason, info = {}) {
+    if (s.deleted || s.gen !== gen || s.state !== 'active') return;
+    s.state = 'waiting';
+    if (reason === 'ffmpeg-exit') {
+      if (this._now() - (s.attachedAt || 0) >= HEALTHY_RUN_MS) s.failures = 0;
+      this._noteFailure(s);
+    } else {
+      s.failures = 0;
+      s.nextAttemptAt = 0;
+    }
+    log.warn({ tapId: s.tapId, arn: s.arn, reason, ...info, state: s.state, failures: s.failures },
+      'tap leg lost; media torn down');
+    this._detachMedia(s).catch(() => undefined);
+    if (s.state === 'waiting') this._scheduleReconcile(s.arn);
+  }
+
+  /** One per-participant child lost its producer, transport or ffmpeg. */
+  _childLost(s, child, reason, info = {}) {
+    if (s.deleted || !s.children || s.children.get(child.producerId) !== child) return;
+    s.children.delete(child.producerId);
+    try { this._stopPcmChild(s.tapId, child); } catch (_) {}
+    if (!s.childFailures) s.childFailures = new Map();
+    if (reason === 'ffmpeg-exit') {
+      const healthy = Date.now() - (child.startedAt || 0) >= HEALTHY_RUN_MS;
+      const n = healthy ? 0 : (s.childFailures.get(child.producerId) || 0);
+      s.childFailures.set(child.producerId, n + 1);
+    } else {
+      s.childFailures.delete(child.producerId);
+    }
+    s.state = s.children.size > 0 ? 'active' : 'waiting';
+    log.warn({ tapId: s.tapId, producerId: child.producerId, reason, ...info }, 'per-participant tap child lost');
+    this._scheduleReconcile(s.arn);
+  }
+
+  /** Room/mesh said a producer is gone — covers legs whose consumer events did not fire. */
+  _onProducerGone(producerId) {
+    for (const s of [...this.taps.values()]) {
+      if (s.children) {
+        const child = s.children.get(producerId);
+        if (child) this._childLost(s, child, 'producerclose');
+      } else if (s.state === 'active' && (s.consumers || []).some((c) => c && c.producerId === producerId)) {
+        this._legLost(s, s.gen, 'producerclose');
+      }
+    }
+  }
+
+  /**
+   * Re-attach waiting single-pipeline taps whose channel has a producer of a
+   * requested kind again, and rebuild active ones that are missing a kind
+   * whose producer has since appeared. Bounded by failure backoff.
+   */
+  async _reattachWaitingTaps(arnFilter) {
+    for (const s of [...this.taps.values()]) {
+      if (s.children || s.deleted || s.attaching) continue;
+      if (arnFilter && s.arn !== arnFilter) continue;
+      if (this.taps.get(s.tapId) !== s) continue;
+      // An ffmpeg that died without its exit being seen (e.g. a spawn
+      // failure reported before the leg was recorded) counts as a crash.
+      const proc = s.ffmpegProc;
+      if (s.state === 'active' && proc && !proc._tapStopping
+          && (proc.pid === undefined || proc.exitCode != null || proc.signalCode != null)) {
+        this._legLost(s, s.gen, 'ffmpeg-exit');
+      }
+      const kinds = this._mediaKinds(s);
+      const producers = findProducersForChannel(this, s.arn, kinds);
+      if (s.state === 'active') {
+        const attached = new Set((s.consumers || []).map((c) => c && c.kind));
+        const missing = kinds.filter((k) => !attached.has(k) && producers[k]);
+        if (missing.length === 0) continue;
+        log.info({ tapId: s.tapId, arn: s.arn, missing }, 'tap missing a kind that is now published; re-attaching');
+        await this._detachMedia(s);
+        s.state = 'waiting';
+        s.nextAttemptAt = 0;
+      }
+      if (s.state !== 'waiting') continue;
+      if (this._now() < s.nextAttemptAt) continue;
+      if (!kinds.some((k) => producers[k])) continue;
+      try {
+        await this._attachMedia(s);
+        log.info({ tapId: s.tapId, arn: s.arn }, 'tap re-attached to replacement producer');
+      } catch (err) {
+        if (err.code === 'NO_PRODUCERS' || err.code === 'TAP_REMOVED') continue;
+        this._noteFailure(s);
+        log.warn({ tapId: s.tapId, arn: s.arn, err: err.message, failures: s.failures, state: s.state },
+          'tap re-attach failed');
+      }
+    }
+  }
+
+  /** May this pod (which owns the channel) take over `rec`? */
+  _canAdopt(rec, own) {
+    if (!rec.owner || rec.owner === own.nodeId) return true;
+    return this._now() - (rec.ownerSeenAt || 0) > this.ownerStaleMs;
+  }
+
+  /** Start the persisted taps this pod should run and is not running. */
+  async _adoptRecords(recs, own) {
+    let restored = 0;
+    for (const rec of recs) {
+      if (this._stopped) break;
+      if (this.taps.has(rec.tapId)) continue;
+      if (own) {
+        if (!own.isLocalOwner(rec.arn)) continue;
+        if (!this._canAdopt(rec, own)) continue;
+      } else {
+        // No ownership view (single node): only where a producer is present.
+        const producers = findProducersForChannel(this, rec.arn, rec.kinds);
+        if (!rec.kinds.some((k) => producers[k])) continue;
+      }
+      try {
+        // Same tapId (and createdAt) as the persisted record: createTap
+        // re-persists over the same key, and the id the client holds from
+        // POST /taps still works for DELETE.
+        await this.createTap({
+          arn: rec.arn, kinds: rec.kinds,
+          destination: rec.destination, transcode: rec.transcode,
+        }, { tapId: rec.tapId, createdAt: rec.createdAt, allowWaiting: Boolean(own) });
+        restored += 1;
+        if (own && rec.owner && rec.owner !== own.nodeId) {
+          log.info({ tapId: rec.tapId, arn: rec.arn, previousOwner: rec.owner }, 'adopted tap from a departed owner');
+        }
+      } catch (err) {
+        log.warn({ tapId: rec.tapId, err: err.message }, 'restore failed');
+      }
+    }
+    return restored;
+  }
+
+  /**
+   * Refresh `ownerSeenAt` on every tap this pod runs; stop the local copy of
+   * any tap whose record another pod has since adopted.
+   */
+  async _heartbeat(own) {
+    for (const s of [...this.taps.values()]) {
+      if (s.deleted || this.taps.get(s.tapId) !== s) continue;
+      let cur = null;
+      try {
+        const data = await this.redisMesh.client.hGetAll(`tap:${s.tapId}`);
+        cur = data && data.tapId ? this._decodeRedis(data) : null;
+      } catch (_) { continue; }
+      if (cur && cur.owner && cur.owner !== own.nodeId) {
+        if (this.taps.get(s.tapId) !== s) continue;
+        this.taps.delete(s.tapId);
+        s.deleted = true;
+        await this._detachMedia(s);
+        log.warn({ tapId: s.tapId, arn: s.arn, owner: cur.owner }, 'tap adopted by another pod; stopped local copy');
+        continue;
+      }
+      await this._persist(this._recordOf(s));
+    }
+  }
+
+  /**
+   * A tap that is not delivering, for a channel another pod now owns, moves
+   * there: stop it here and clear `owner` so the channel owner adopts it.
+   */
+  async _handOffForeignTaps(own) {
+    if (typeof own.ownerNodeIdOf !== 'function') return;
+    for (const s of [...this.taps.values()]) {
+      if (s.deleted || s.attaching || s.state === 'active') continue;
+      if (own.isLocalOwner(s.arn)) continue;
+      let other;
+      try { other = await own.ownerNodeIdOf(s.arn); } catch (_) { continue; }
+      if (!other || other === own.nodeId) continue;
+      if (this.taps.get(s.tapId) !== s || s.state === 'active' || s.attaching) continue;
+      this.taps.delete(s.tapId);
+      s.deleted = true;
+      await this._detachMedia(s);
+      await this._releaseRecord(s.tapId, own.nodeId);
+      log.info({ tapId: s.tapId, arn: s.arn, channelOwner: other }, 'tap handed off to the channel owner');
+    }
+  }
+
+  /** Clear `owner` on a persisted record this node owns (compare, then write). */
+  async _releaseRecord(tapId, nodeId) {
+    if (!this.redisMesh || !this.redisMesh.connected) return;
+    try {
+      const data = await this.redisMesh.client.hGetAll(`tap:${tapId}`);
+      if (!data || !data.tapId) return;
+      const cur = this._decodeRedis(data);
+      if (cur.owner !== nodeId) return;
+      await this.redisMesh.client.hSet(`tap:${tapId}`, this._encodeRedis(cur, { owner: '', ownerSeenAt: 0 }));
+    } catch (err) {
+      log.warn({ tapId, err: err.message }, 'tap ownership release failed');
+    }
   }
 
   /**
@@ -395,23 +910,24 @@ class TapManager {
 
     const tapId = (restore && restore.tapId) || this._newTapId();
     const createdAt = (restore && restore.createdAt) || new Date().toISOString();
-
-    let session;
-    if (destination.type === 'rtp') {
-      session = await this._createRtpTap({ tapId, arn, kinds, destination });
-    } else if (destination.type === 'webhook-pcm') {
-      session = await this._createWebhookPcmTap({ tapId, arn, kinds, destination });
-    } else if (destination.type === 'whip') {
-      session = await this._createWhipTap({ tapId, arn, kinds, destination });
-    } else {
+    if (!['rtp', 'webhook-pcm', 'whip'].includes(destination.type)) {
       throw new Error(`unsupported destination.type: ${destination.type}`);
     }
 
     const record = { tapId, arn, kinds, destination, transcode: transcode || null, createdAt };
-    Object.assign(session, record);
-    this.taps.set(tapId, session);
+    const s = this._newSession(record);
+    try {
+      await this._attachMedia(s);
+    } catch (err) {
+      // An API create fails as before (NO_PRODUCERS -> 409). A restore that
+      // adopts the tap keeps it, waiting for a producer (or backing off).
+      if (!(restore && restore.allowWaiting) || err.code === 'TAP_REMOVED') throw err;
+      if (err.code !== 'NO_PRODUCERS') this._noteFailure(s);
+      log.info({ tapId, arn, err: err.message, state: s.state }, 'tap restored without media; waiting');
+    }
+    this.taps.set(tapId, s);
     await this._persist(record);
-    log.info({ tapId, arn, kinds, destType: destination.type }, 'tap created');
+    log.info({ tapId, arn, kinds, destType: destination.type, state: s.state }, 'tap created');
     return record;
   }
 
@@ -460,12 +976,12 @@ class TapManager {
     }
   }
 
-  async _createWebhookPcmTap({ tapId, arn, kinds, destination }) {
+  async _createWebhookPcmTap({ tapId, arn, kinds, destination, onFfmpegExit }) {
     if (!destination.url) throw new Error('destination.url required');
     // Per-participant mode: one PlainTransport+ffmpeg pipeline per non-screen
     // audio producer in the channel, all under this single tap record.
     if (destination.perParticipant) {
-      return this._createPerParticipantPcmTap({ tapId, arn, destination });
+      return this._createPerParticipantPcmTap({ tapId, arn, destination, onFfmpegExit });
     }
     // Force audio-only for PCM webhook (video is meaningless for whisper-style consumers).
     const audioOnly = ['audio'];
@@ -532,6 +1048,10 @@ class TapManager {
       ffmpegProc.on('exit', (code, sig) => {
         log.info({ tapId, code, signal: sig }, 'ffmpeg exited');
       });
+      {
+        const proc = ffmpegProc;
+        watchFfmpeg(proc, (info) => onFfmpegExit && onFfmpegExit({ producerId: null, proc, ...info }));
+      }
 
       // Reassemble stdout into fixed-size chunks then POST each.
       let buf = Buffer.alloc(0);
@@ -556,7 +1076,7 @@ class TapManager {
 
       return { transports, consumers, ffmpegProc, sdpPath };
     } catch (err) {
-      if (ffmpegProc && !ffmpegProc.killed) { try { ffmpegProc.kill('SIGTERM'); } catch (_) {} }
+      stopFfmpeg(ffmpegProc);
       if (sdpPath) { try { fs.unlinkSync(sdpPath); } catch (_) {} }
       for (const c of consumers) { try { c.close(); } catch (_) {} }
       for (const t of transports) {
@@ -599,7 +1119,7 @@ class TapManager {
    * record. Children re-derive from live producers on restore/churn — only
    * the tap record (arn + destination incl. perParticipant) is persisted.
    */
-  async _createPerParticipantPcmTap({ tapId, arn, destination }) {
+  async _createPerParticipantPcmTap({ tapId, arn, destination, onFfmpegExit }) {
     const sampleRate = this.defaultPcmSampleRate;
     const chunkMs = Math.max(20, Number(destination.chunkMs) || 200);
 
@@ -616,7 +1136,7 @@ class TapManager {
       try {
         const child = await this._startPcmChild({
           tapId, arn, destination, sampleRate, chunkMs,
-          producerId: d.producerId, participantId: d.participantId,
+          producerId: d.producerId, participantId: d.participantId, onFfmpegExit,
         });
         children.set(d.producerId, child);
       } catch (err) {
@@ -643,7 +1163,7 @@ class TapManager {
    *
    * @returns {Promise<{producerId, participantId, transports, consumers, ffmpegProc, sdpPath}>}
    */
-  async _startPcmChild({ tapId, arn, destination, sampleRate, chunkMs, producerId, participantId }) {
+  async _startPcmChild({ tapId, arn, destination, sampleRate, chunkMs, producerId, participantId, onFfmpegExit }) {
     const bytesPerChunk = Math.round(sampleRate * (chunkMs / 1000)) * 2; // mono s16le
     const transports = [];
     const consumers = [];
@@ -695,6 +1215,10 @@ class TapManager {
       ffmpegProc.on('exit', (code, sig) => {
         log.info({ tapId, producerId, participantId, code, signal: sig }, 'per-participant ffmpeg exited');
       });
+      {
+        const proc = ffmpegProc;
+        watchFfmpeg(proc, (info) => onFfmpegExit && onFfmpegExit({ producerId, proc, ...info }));
+      }
 
       const headers = {
         'X-Tap-Id': tapId,
@@ -719,9 +1243,9 @@ class TapManager {
       });
 
       log.info({ tapId, arn, producerId, participantId }, 'per-participant PCM child started');
-      return { producerId, participantId, transports, consumers, ffmpegProc, sdpPath };
+      return { producerId, participantId, transports, consumers, ffmpegProc, sdpPath, startedAt: Date.now() };
     } catch (err) {
-      if (ffmpegProc && !ffmpegProc.killed) { try { ffmpegProc.kill('SIGTERM'); } catch (_) {} }
+      stopFfmpeg(ffmpegProc);
       if (sdpPath) { try { fs.unlinkSync(sdpPath); } catch (_) {} }
       for (const c of consumers) { try { c.close(); } catch (_) {} }
       for (const t of transports) {
@@ -734,10 +1258,9 @@ class TapManager {
 
   /** Tear down one per-participant child pipeline (idempotent, best-effort). */
   _stopPcmChild(tapId, child) {
-    if (!child) return;
-    if (child.ffmpegProc && !child.ffmpegProc.killed) {
-      try { child.ffmpegProc.kill('SIGTERM'); } catch (_) {}
-    }
+    if (!child || child.stopped) return;
+    child.stopped = true;
+    stopFfmpeg(child.ffmpegProc);
     for (const c of (child.consumers || [])) { try { c.close(); } catch (_) {} }
     for (const t of (child.transports || [])) {
       try { this.transportManager.transports.delete(t.id); } catch (_) {}
@@ -755,10 +1278,12 @@ class TapManager {
    * (restoreFromRedis every TAP_RESTORE_INTERVAL_MS). Idempotent — a child
    * whose producer is still live is left untouched.
    */
-  async _convergePerParticipantTaps() {
-    for (const s of this.taps.values()) {
-      if (!s.children || !s.destination || s.destination.type !== 'webhook-pcm'
-          || !s.destination.perParticipant) continue;
+  async _convergePerParticipantTaps(arnFilter = null) {
+    for (const s of [...this.taps.values()]) {
+      if (!this._isPerParticipant(s) || s.deleted) continue;
+      if (arnFilter && s.arn !== arnFilter) continue;
+      if (!s.children) s.children = new Map();
+      if (!s.childFailures) s.childFailures = new Map();
 
       // A child whose ffmpeg already exited is dead weight — remove it first
       // so the diff below restarts the pipeline while the producer is live.
@@ -773,6 +1298,10 @@ class TapManager {
 
       const desired = this._collectDesiredAudioProducers(s.arn);
       const { toStart, toStop } = _diffChildren(s.children.keys(), desired);
+      const desiredIds = new Set(desired.map((d) => d.producerId));
+      for (const id of [...s.childFailures.keys()]) {
+        if (!desiredIds.has(id)) s.childFailures.delete(id);
+      }
 
       for (const producerId of toStop) {
         const child = s.children.get(producerId);
@@ -782,19 +1311,26 @@ class TapManager {
         }
       }
       for (const d of toStart) {
+        // Bounded: a producer whose pipeline keeps failing is left alone.
+        if ((s.childFailures.get(d.producerId) || 0) >= this.maxReattachFailures) continue;
         try {
           const chunkMs = Math.max(20, Number(s.destination.chunkMs) || 200);
           const child = await this._startPcmChild({
             tapId: s.tapId, arn: s.arn, destination: s.destination,
             sampleRate: this.defaultPcmSampleRate, chunkMs,
             producerId: d.producerId, participantId: d.participantId,
+            onFfmpegExit: this._ffmpegExitHook(s),
           });
+          if (s.deleted) { this._stopPcmChild(s.tapId, child); break; }
           s.children.set(d.producerId, child);
+          this._watchChild(s, child);
         } catch (err) {
+          s.childFailures.set(d.producerId, (s.childFailures.get(d.producerId) || 0) + 1);
           log.warn({ tapId: s.tapId, producerId: d.producerId, err: err.message },
             'child pipeline start failed (will retry next converge tick)');
         }
       }
+      s.state = s.children.size > 0 ? 'active' : 'waiting';
     }
   }
 
@@ -899,37 +1435,19 @@ class TapManager {
     const s = this.taps.get(tapId);
     if (!s) return false;
     this.taps.delete(tapId);
-    if (s.ffmpegProc && !s.ffmpegProc.killed) {
-      try { s.ffmpegProc.kill('SIGTERM'); } catch (_) {}
-    }
-    // Per-participant taps: tear down every child pipeline.
-    if (s.children) {
-      for (const child of s.children.values()) {
-        try { this._stopPcmChild(tapId, child); } catch (_) {}
-      }
-      s.children.clear();
-    }
-    for (const c of (s.consumers || [])) { try { c.close(); } catch (_) {} }
-    for (const t of (s.transports || [])) {
-      try { this.transportManager.transports.delete(t.id); } catch (_) {}
-      try { t.close(); } catch (_) {}
-    }
-    if (s.sdpPath) { try { fs.unlinkSync(s.sdpPath); } catch (_) {} }
-    // RFC 9725: notify the WHIP endpoint of teardown via DELETE on the
-    // resource Location. Best-effort — failures don't block local cleanup.
-    if (s.whipLocation && this._whipDelete) {
-      try {
-        const ok = await this._whipDelete(s.whipLocation, s.destination && s.destination.bearer);
-        log.info({ tapId, location: s.whipLocation, ok }, 'WHIP resource DELETE');
-      } catch (err) {
-        log.warn({ tapId, err: err.message }, 'WHIP resource DELETE failed');
-      }
-    }
+    s.deleted = true;
+    await this._detachMedia(s);
     await this._unpersist(tapId);
     log.info({ tapId }, 'tap deleted');
     return true;
   }
 
+  /**
+   * Taps running on this pod. `state`: 'active' (media attached and
+   * delivering), 'waiting' (its producer went away; re-attaches when a
+   * replacement appears), 'failed' (re-attach kept failing; DELETE and
+   * recreate).
+   */
   listTaps(arn) {
     const out = [];
     for (const s of this.taps.values()) {
@@ -937,7 +1455,8 @@ class TapManager {
       out.push({
         tapId: s.tapId, arn: s.arn, kinds: s.kinds,
         destination: s.destination, transcode: s.transcode || null,
-        createdAt: s.createdAt
+        createdAt: s.createdAt,
+        state: s.state || 'active',
       });
     }
     return out;
@@ -1039,14 +1558,17 @@ class TapManager {
     return out;
   }
 
-  _encodeRedis(rec) {
+  _encodeRedis(rec, { owner = '', ownerSeenAt = 0 } = {}) {
     return {
       tapId: rec.tapId,
       arn: rec.arn,
       kinds: JSON.stringify(rec.kinds),
       destination: JSON.stringify(rec.destination),
       transcode: JSON.stringify(rec.transcode || null),
-      createdAt: rec.createdAt
+      createdAt: rec.createdAt,
+      // The pod running this tap, and when it last said so (ms epoch).
+      owner: owner || '',
+      ownerSeenAt: String(ownerSeenAt || 0),
     };
   }
 
@@ -1058,14 +1580,19 @@ class TapManager {
     return {
       tapId: data.tapId, arn: data.arn,
       kinds, destination, transcode,
-      createdAt: data.createdAt
+      createdAt: data.createdAt,
+      owner: data.owner || '',
+      ownerSeenAt: Number(data.ownerSeenAt) || 0,
     };
   }
 
   async _persist(rec) {
     if (!this.redisMesh || !this.redisMesh.connected) return;
     try {
-      await this.redisMesh.client.hSet(`tap:${rec.tapId}`, this._encodeRedis(rec));
+      const own = this._ownership();
+      await this.redisMesh.client.hSet(`tap:${rec.tapId}`, this._encodeRedis(rec, own
+        ? { owner: own.nodeId, ownerSeenAt: this._now() }
+        : {}));
     } catch (err) {
       log.warn({ tapId: rec.tapId, err: err.message }, 'persist failed');
     }
@@ -1082,47 +1609,57 @@ class TapManager {
     try { await this.redisMesh.client.sRem(tapBucketKey(tapId), tapId); } catch (_) { /* best-effort */ }
   }
 
+  /**
+   * The restore / churn poller (app.js, every TAP_RESTORE_INTERVAL_MS):
+   * converge per-participant taps, re-attach waiting taps, then — with an
+   * ownership view — hand off taps for channels another pod owns, refresh
+   * this pod's ownership of the taps it runs, and adopt persisted taps for
+   * channels this pod owns. Returns how many taps were started from Redis.
+   */
   async restoreFromRedis() {
-    // Converge live per-participant taps onto the current producer set first —
-    // this is how the churn poller (app.js TAP_RESTORE_INTERVAL_MS) picks up
-    // new speakers and reaps departed ones. No-op when no per-participant taps
-    // exist, and independent of Redis availability.
-    try { await this._convergePerParticipantTaps(); } catch (err) {
-      log.warn({ err: err.message }, 'per-participant converge failed');
-    }
-    if (!this.redisMesh || !this.redisMesh.connected) return 0;
-    // Use the flag-gated listAllFromRedis() so restoreFromRedis() also benefits
-    // from the bucket read path (Wave 8 Stream 8.2 — eliminates KEYS scan here).
-    const recs = await this.listAllFromRedis();
-    let restored = 0;
-    for (const rec of recs) {
-      if (this.taps.has(rec.tapId)) continue;
-      // Only re-establish if the channel has at least one producer of any
-      // requested kind locally (or piped). Otherwise leave the record in Redis
-      // for another pod or a future producer to pick up via polling.
-      const producers = findProducersForChannel(this, rec.arn, rec.kinds);
-      const hasAny = rec.kinds.some(k => producers[k]);
-      if (!hasAny) continue;
-      try {
-        // Same tapId (and createdAt) as the persisted record: createTap
-        // re-persists over the same key, and the id the client holds from
-        // POST /taps still works for DELETE.
-        await this.createTap({
-          arn: rec.arn, kinds: rec.kinds,
-          destination: rec.destination, transcode: rec.transcode
-        }, { tapId: rec.tapId, createdAt: rec.createdAt });
-        restored += 1;
-      } catch (err) {
-        log.warn({ tapId: rec.tapId, err: err.message }, 'restore failed');
+    return this._serialize(async () => {
+      if (this._stopped) return 0;
+      try { await this._convergePerParticipantTaps(); } catch (err) {
+        log.warn({ err: err.message }, 'per-participant converge failed');
       }
-    }
-    if (restored > 0) log.info({ count: restored }, 'restored taps from Redis');
-    return restored;
+      const own = this._ownership();
+      try { await this._reattachWaitingTaps(null); } catch (err) {
+        log.warn({ err: err.message }, 'tap re-attach pass failed');
+      }
+      if (!this.redisMesh || !this.redisMesh.connected) return 0;
+      if (own) {
+        try { await this._handOffForeignTaps(own); } catch (err) {
+          log.warn({ err: err.message }, 'tap hand-off pass failed');
+        }
+        try { await this._heartbeat(own); } catch (err) {
+          log.warn({ err: err.message }, 'tap ownership refresh failed');
+        }
+      }
+      // Use the flag-gated listAllFromRedis() so restoreFromRedis() also benefits
+      // from the bucket read path (Wave 8 Stream 8.2 — eliminates KEYS scan here).
+      const recs = await this.listAllFromRedis();
+      const restored = await this._adoptRecords(recs, own);
+      if (restored > 0) log.info({ count: restored }, 'restored taps from Redis');
+      return restored;
+    });
   }
 
+  /**
+   * Drain: tear down every tap's media (ffmpeg, transports, WHIP resource)
+   * but keep the Redis records, releasing this pod's ownership so the pod
+   * that next owns each channel adopts the tap immediately.
+   */
   async stopAll() {
-    for (const tapId of [...this.taps.keys()]) {
-      try { await this.deleteTap(tapId); } catch (_) {}
+    this._stopped = true;
+    for (const timer of this._pendingReconcile.values()) clearTimeout(timer);
+    this._pendingReconcile.clear();
+    for (const unsub of this._unsubscribers.splice(0)) unsub();
+    const own = this._ownership();
+    for (const s of [...this.taps.values()]) {
+      this.taps.delete(s.tapId);
+      s.deleted = true;
+      try { await this._detachMedia(s); } catch (_) {}
+      if (own) await this._releaseRecord(s.tapId, own.nodeId);
     }
   }
 }
