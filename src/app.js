@@ -513,9 +513,15 @@ class Application {
       nodeId: this.config.nodeId,
       redisUrl: this.config.redisUrl,
     });
+    // connect() waits a bounded time for the first `ready` and never
+    // rejects; when Redis is down the same client object keeps reconnecting
+    // in the background (every consumer below, ChannelRouter's lease stores
+    // included, holds that one reference) and readiness stays failed until
+    // it is up. See src/services/redis-mesh-state.js.
     try {
       await this.dependencies.channelRedis.connect();
-      log.info('channel metadata Redis connected');
+      if (this.dependencies.channelRedis.connected) log.info('channel metadata Redis connected');
+      else log.warn('channel metadata Redis not reachable yet — reconnecting in the background, pod not ready');
     } catch (error) {
       log.warn({ err: error.message }, 'channel metadata Redis connection failed');
     }
@@ -1330,7 +1336,7 @@ class Application {
     // RECORDING_GC_ENABLED defaults true; set to false to disable GC (emergency kill-switch).
     const recordingGc = flags.RECORDING_GC_ENABLED ? new RecordingGc({
       redisMesh: this.dependencies.channelRedis,
-      outputDir: '/tmp/recordings',
+      outputDir: process.env.RECORDING_DIR || '/tmp/recordings',
       nodeId: this.config.nodeId,
     }) : null;
     const channelReaper = new ChannelReaper({
@@ -1494,6 +1500,8 @@ class Application {
     // upgrade listener fires first; non-matching paths fall through.
     stageWsServer.attach(this.servers.sfuServer, {
       streamEventsHub: this.dependencies.streamEventsHub,
+      // Kicked participants are refused on subscribe (close code 4403).
+      denyList: this.dependencies.denyList,
       // roomManager enables producer replay to late joiners (see stageWsServer).
       roomManager: this.dependencies.roomManager,
       // transportManager lets the late-joiner replay include the current
@@ -1769,6 +1777,17 @@ class Application {
     }
     if (this.dependencies.recordingManager) await this.dependencies.recordingManager.stopAll();
 
+    // Stop HLS muxers: SIGTERM each ffmpeg and release its consumers and
+    // plain transports while the routers are still open.
+    if (this.dependencies.hlsMuxer) {
+      try {
+        this.dependencies.hlsMuxer.stopTickLoop();
+        await this.dependencies.hlsMuxer.stopAll();
+      } catch (err) {
+        log.warn({ err: err.message }, 'hlsMuxer.stopAll failed');
+      }
+    }
+
     // Stop the rebalancer + peer-load gossip BEFORE the cluster shuts down,
     // so we don't issue transfers against a dying router or write a final
     // load sample that lingers in Redis after we're gone.
@@ -1814,8 +1833,14 @@ class Application {
       await this.dependencies.channelRedis.disconnect();
     }
 
-    // Close MediaSoup worker
-    if (this.dependencies.worker) {
+    // Close every mediasoup worker. The pool also stops any respawn loop
+    // so a retry cannot spawn a worker mid-teardown. `worker` is only the
+    // primary-worker alias; closing it alone left the others running.
+    if (this.dependencies.workerPool) {
+      try { await this.dependencies.workerPool.close(); } catch (err) {
+        log.warn({ err: err.message }, 'workerPool.close failed');
+      }
+    } else if (this.dependencies.worker) {
       this.dependencies.worker.close();
     }
 

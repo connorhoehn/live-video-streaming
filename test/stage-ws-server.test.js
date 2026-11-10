@@ -34,7 +34,7 @@ function freshRequire(p) {
   return require(p);
 }
 
-function setupServer({ arn, roomManager, nodeId, env } = {}) {
+function setupServer({ arn, roomManager, nodeId, env, denyList } = {}) {
   // Apply env overrides (heartbeat interval, replay buffer size/TTL) BEFORE
   // freshRequire of stageWsServer — the module reads them at load time so
   // tests can shrink the heartbeat interval down to <100ms.
@@ -73,7 +73,7 @@ function setupServer({ arn, roomManager, nodeId, env } = {}) {
   }
 
   const httpServer = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
-  stageWsServer.attach(httpServer, { streamEventsHub, roomManager, nodeId });
+  stageWsServer.attach(httpServer, { streamEventsHub, roomManager, nodeId, denyList });
 
   return { httpServer, streamEventsHub, stageWsServer };
 }
@@ -618,6 +618,51 @@ async function testHeartbeatTerminatesStaleClient() {
   await new Promise((r) => httpServer.close(r));
 }
 
+// Kicked participants cannot resubscribe: the denylist (arn + id) is
+// checked against every identity the token carries, so a re-minted token
+// with a new per-call participantId is still refused.
+function fakeDenyList(entries) {
+  return { connected: true, isDenied: async (arn, id) => entries.includes(`${arn}|${id}`) };
+}
+
+// makeToken runs after setupServer: it re-requires the signing keys.
+async function subscribeOutcome(arn, denyList, makeToken, participantId) {
+  const { httpServer } = setupServer({ arn, denyList });
+  const token = makeToken(require('../src/auth/participantTokens'));
+  const port = await listen(httpServer);
+  const { ws, messages } = openWs(port, arn);
+  await waitFor(ws, 'open');
+  ws.send(JSON.stringify({ type: 'subscribe-channel', channelArn: arn, participantId, token }));
+  const outcome = await Promise.race([
+    waitFor(ws, 'close', 2000).then(([code]) => ({ closed: code })),
+    waitForMessage(messages, (m) => m.type === 'subscribed', 2000).then(() => ({ subscribed: true })),
+  ]);
+  try { ws.close(); } catch (_) { /* */ }
+  await new Promise((r) => httpServer.close(r));
+  return { outcome, messages };
+}
+
+async function testDenylistedTokenIdentityIsRejected() {
+  const arn = 'arn:test:stage-deny';
+  // Kicked under per-call id user-1-k1; the fresh token keeps sub user-1.
+  const fresh = (pt) => pt.sign({ arn, role: 'publisher', userId: 'user-1', participantId: 'user-1-k2' });
+  const bySub = await subscribeOutcome(arn, fakeDenyList([`${arn}|user-1`]), fresh, 'user-1-k2');
+  assert.strictEqual(bySub.outcome.closed, 4403, JSON.stringify(bySub));
+  const err = bySub.messages.find((m) => m.type === 'error');
+  assert.strictEqual(err && err.code, 403);
+
+  const { deriveMemberId } = require('../src/auth/memberId');
+  const byMid = await subscribeOutcome(arn, fakeDenyList([`${arn}|${deriveMemberId(arn, 'user-1')}`]), fresh, 'user-1-k2');
+  assert.strictEqual(byMid.outcome.closed, 4403, JSON.stringify(byMid));
+}
+
+async function testDenylistOtherChannelOrUserStillSubscribes() {
+  const arn = 'arn:test:stage-deny-2';
+  const token = (pt) => pt.sign({ arn, role: 'subscriber', userId: 'user-2', participantId: 'user-2-k1' });
+  const res = await subscribeOutcome(arn, fakeDenyList(['arn:other|user-2', `${arn}|user-1`]), token, 'user-2-k1');
+  assert.deepStrictEqual(res.outcome, { subscribed: true });
+}
+
 async function main() {
   console.log('\n=== stage WS discovery (hub#146 G1) ===');
   const results = [];
@@ -628,6 +673,8 @@ async function main() {
   results.push(await runTest('parseUrl claims only /api/channels/:arn/ws', testParseUrlExtraction));
   results.push(await runTest('late joiner receives replayed producer.added frames', testLateJoinerReceivesReplayedProducers));
   results.push(await runTest('empty room => no replay, only subscribed ack', testNoReplayWhenRoomEmpty));
+  results.push(await runTest('denylisted token identity is refused (4403)', testDenylistedTokenIdentityIsRejected));
+  results.push(await runTest('denylist for another channel/user does not refuse', testDenylistOtherChannelOrUserStillSubscribes));
 
   console.log('\n=== stage WS resilience (hub#1245) ===');
   results.push(await runTest('gap-replay sends missed frames on same-pod reconnect', testGapReplayWithMatchingNodeId));

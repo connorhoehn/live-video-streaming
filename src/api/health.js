@@ -336,8 +336,159 @@ function createHealthHandler(dependencies) {
   };
 }
 
+// ── Liveness / readiness ────────────────────────────────────────────────
+//
+// Kubernetes probes, unauthenticated. Bodies carry only a status and a
+// coarse reason code — no pids, counts, hostnames or error messages.
+//
+//   liveness  (GET /api/health/live, and GET /api/health):
+//     the process answers and its mediasoup workers are alive. A worker
+//     slot that died and is still inside its respawn window does not fail
+//     liveness; one whose respawn retries are exhausted (or that has been
+//     down past WORKER_RESPAWN_DEADLINE_MS) does, as does a worker that
+//     does not answer within PROBE_TIMEOUT_MS. Redis is deliberately NOT
+//     part of liveness: a Redis outage must not restart the whole fleet.
+//
+//   readiness (GET /api/health/ready):
+//     liveness holds AND every worker slot is live AND the app finished
+//     booting AND the cluster adapter has joined AND the pod is not
+//     draining AND the channel Redis client is connected and answers PING.
+//
+// Reason codes: no_workers, worker_failed, worker_unresponsive,
+// worker_respawning, starting, draining, cluster_not_joined,
+// redis_unavailable, probe_error.
+
+/** Round-trip one worker (getResourceUsage, then getDump). Resolves true/false. */
+async function workerAnswers(w) {
+  if (!w || w.closed) return false;
+  try {
+    if (typeof w.getResourceUsage === 'function') {
+      const r = await withTimeout(w.getResourceUsage(), PROBE_TIMEOUT_MS, 'getResourceUsage');
+      if (!r.ok) return false;
+    }
+    if (typeof w.getDump === 'function') {
+      const r = await withTimeout(w.getDump(), PROBE_TIMEOUT_MS, 'getDump');
+      if (!r.ok) return false;
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Worker verdict for both probes.
+ * @returns {Promise<{ alive: boolean, allLive: boolean, reason?: string }>}
+ */
+async function evaluateWorkers(deps) {
+  const pool = deps && deps.workerPool;
+  if (pool && typeof pool.getHealth === 'function') {
+    const h = pool.getHealth();
+    if (h.total === 0) return { alive: false, allLive: false, reason: 'no_workers' };
+    if (!h.alive) return { alive: false, allLive: false, reason: 'worker_failed' };
+    const live = (pool.workers || []).filter((w) => w && !w.closed);
+    const answers = await Promise.all(live.map(workerAnswers));
+    if (answers.some((ok) => !ok)) return { alive: false, allLive: false, reason: 'worker_unresponsive' };
+    return h.allLive ? { alive: true, allLive: true } : { alive: true, allLive: false, reason: 'worker_respawning' };
+  }
+  const workers = collectWorkers(deps);
+  if (workers.length === 0) return { alive: false, allLive: false, reason: 'no_workers' };
+  if (workers.some((w) => w.closed)) return { alive: false, allLive: false, reason: 'worker_failed' };
+  const answers = await Promise.all(workers.map(workerAnswers));
+  if (answers.some((ok) => !ok)) return { alive: false, allLive: false, reason: 'worker_unresponsive' };
+  return { alive: true, allLive: true };
+}
+
+/** Channel Redis verdict: connected flag, then PING within PROBE_TIMEOUT_MS. */
+async function redisReady(deps) {
+  const rms = deps && deps.channelRedis;
+  if (!rms || !rms.client || rms.connected !== true) return false;
+  try {
+    const r = await withTimeout(rms.client.ping(), PROBE_TIMEOUT_MS, 'redis.ping');
+    return r.ok;
+  } catch (_) {
+    return false;
+  }
+}
+
+/** True once the dcore cluster adapter has started (joined gossip). */
+function clusterJoined(deps) {
+  const adapter = deps && (deps.clusterAdapter || deps._clusterAdapter);
+  if (!adapter) return false;
+  if (typeof adapter.isStarted === 'function') return Boolean(adapter.isStarted());
+  return adapter._started === true;
+}
+
+/**
+ * Build the liveness/readiness evaluators. Worker and Redis round-trips
+ * are cached per CACHE_BUCKET_MS bucket so kubelet bursts don't hammer
+ * them; the draining / booting / cluster flags are read on every call so
+ * a drain takes the pod out of rotation on the next probe.
+ *
+ * @param {object} deps - Application dependencies (workerPool, channelRedis,
+ *                        clusterAdapter, app).
+ * @param {object} [opts]
+ * @param {{ isDraining: Function }} [opts.lifecycle]
+ * @param {Function} [opts.now]
+ */
+function createProbes(deps = {}, opts = {}) {
+  const lifecycle = opts.lifecycle || require('../cluster/lifecycle');
+  const now = opts.now || Date.now;
+  const cache = new Map(); // key -> { bucket, promise }
+
+  function cached(key, fn) {
+    const bucket = (now() / CACHE_BUCKET_MS) | 0;
+    const hit = cache.get(key);
+    if (hit && hit.bucket === bucket) return hit.promise;
+    const promise = Promise.resolve().then(fn);
+    cache.set(key, { bucket, promise });
+    return promise;
+  }
+
+  async function liveness() {
+    try {
+      const w = await cached('workers', () => evaluateWorkers(deps));
+      return w.alive ? { ok: true } : { ok: false, reason: w.reason };
+    } catch (_) {
+      return { ok: false, reason: 'probe_error' };
+    }
+  }
+
+  async function readiness() {
+    try {
+      if (lifecycle.isDraining()) return { ok: false, reason: 'draining' };
+      const app = deps.app;
+      if (app && app.isInitialized === false) return { ok: false, reason: 'starting' };
+      const w = await cached('workers', () => evaluateWorkers(deps));
+      if (!w.alive || !w.allLive) return { ok: false, reason: w.reason || 'worker_failed' };
+      if (!clusterJoined(deps)) return { ok: false, reason: 'cluster_not_joined' };
+      const redisOk = await cached('redis', () => redisReady(deps));
+      if (!redisOk) return { ok: false, reason: 'redis_unavailable' };
+      // Re-check: a drain may have started while the probes were in flight.
+      if (lifecycle.isDraining()) return { ok: false, reason: 'draining' };
+      return { ok: true };
+    } catch (_) {
+      return { ok: false, reason: 'probe_error' };
+    }
+  }
+
+  return { liveness, readiness };
+}
+
+function probeHandler(probe) {
+  return async function (req, res) {
+    const verdict = await probe();
+    res.set('Cache-Control', 'no-store');
+    if (verdict.ok) return res.json({ status: 'ok' });
+    return res.status(503).json({ status: 'unavailable', reason: verdict.reason });
+  };
+}
+
 module.exports = {
   createHealthHandler,
+  createProbes,
+  probeHandler,
+  evaluateWorkers,
   probeWorkers,
   probeRedis,
   collectWorkers,

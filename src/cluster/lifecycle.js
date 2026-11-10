@@ -1,15 +1,12 @@
 /**
  * Pod lifecycle / graceful shutdown.
  *
- * On SIGTERM today, the Node process simply exits. Peers only discover the
- * pod is gone when its 30s ownership/registry TTLs expire — every rolling
- * restart looks like a mass failure to whatever failure detector observes
- * the cluster.
- *
  * This module centralises the drain step: flip a `draining` flag (so HTTP
- * handlers can 503 new WHIP/WHEP traffic), explicitly release every
- * fenced channel-owner lease this pod holds, and wait briefly for active
- * recordings to finish flushing before the process exits.
+ * handlers can 503 new WHIP/WHEP traffic and readiness fails), explicitly
+ * release every channel-owner lease this pod holds, wait for client
+ * sessions to leave and active recordings to finish flushing, then tell
+ * the cluster we're leaving. createShutdownController() sequences that
+ * with Application.shutdown() for src/server.js's signal handlers.
  *
  * See: docs/proposals/distributed-core-integration/MIGRATION-READINESS.md §3
  */
@@ -44,39 +41,36 @@ function _resetForTests() {
 }
 
 
+// Transport types that belong to a connected client (WHIP publisher or
+// WHEP viewer). Recording, HLS and tap legs register plain transports in
+// the same map; they end with the session, not with a client.
+const CLIENT_TRANSPORT_TYPES = new Set(['producer', 'consumer']);
+
 /**
- * Drain this pod ahead of process exit.
- *
- * Steps:
- *   1. Mark the pod as draining so WHIP/WHEP POST handlers reject new traffic.
- *   2. Release every channel ownership claim held by this pod (so peers
- *      stop redirecting ARN-scoped reqs at us before our TTL expires).
- *   3. Poll RecordingManager.activeCount() until 0 or `drainTimeoutMs` ms
- *      elapse — gives ffmpeg a chance to flush its trailing fragment.
- *
- * Resilient: any single step's failure logs and proceeds; we never block
- * shutdown indefinitely because a dependency throws.
- *
- * @param {object} deps - Application.dependencies (channelOwnership, recordingManager).
- * @param {object} [opts]
- * @param {number} [opts.drainTimeoutMs] - Max ms to wait for recordings to drain.
- *                                          Default: env DRAIN_TIMEOUT_MS or 20000.
- * @param {number} [opts.pollIntervalMs] - Ms between activeCount() polls. Default 500.
- * @returns {Promise<{ released: number, recordingsRemaining: number, timedOut: boolean }>}
+ * Count transports held by connected clients. Reads
+ * TransportManager.transports (Map<id, { type, ... }>).
  */
-async function gracefulShutdown(deps = {}, opts = {}) {
-  const drainTimeoutMs =
-    opts.drainTimeoutMs != null
-      ? opts.drainTimeoutMs
-      : parseInt(process.env.DRAIN_TIMEOUT_MS, 10) || 20000;
-  const pollIntervalMs = opts.pollIntervalMs != null ? opts.pollIntervalMs : 500;
+function countClientTransports(transportManager) {
+  const map = transportManager && transportManager.transports;
+  if (!map || typeof map.values !== 'function') return 0;
+  let n = 0;
+  for (const info of map.values()) {
+    if (info && CLIENT_TRANSPORT_TYPES.has(info.type)) n += 1;
+  }
+  return n;
+}
 
-  state.draining = true;
-
-  const startedAt = Date.now();
-  log.info({ drainTimeoutMs }, 'drain started');
-
-  // Step 1: release ownership claims.
+/**
+ * Release every channel-ownership claim this pod holds, so a client that
+ * reconnects lands on a pod that can claim the channel instead of being
+ * proxied back here (and refused, since we're draining).
+ *   - deps.channelOwnership: ChannelOwnershipRouter (list()/release(arn))
+ *   - deps.channelRouter:    ChannelRouter, which holds the WHIP leases
+ *                            (releaseAll()). After release its fence answers
+ *                            'not-owner' and mesh fan-out of publishers still
+ *                            on this pod continues.
+ */
+async function releaseOwnership(deps) {
   let released = 0;
   let releaseFailures = 0;
   const ownership = deps.channelOwnership;
@@ -97,74 +91,134 @@ async function gracefulShutdown(deps = {}, opts = {}) {
       else releaseFailures += 1;
     }
   }
+  const router = deps.channelRouter;
+  if (router && router !== ownership && typeof router.releaseAll === 'function') {
+    try {
+      await router.releaseAll();
+    } catch (err) {
+      log.warn({ err: err.message }, 'drain: channelRouter.releaseAll failed');
+    }
+  }
+  return { released, releaseFailures };
+}
 
-  // Step 1b (TD-16): release every kernel-managed resource so peers learn
-  // we're leaving without waiting for FailureDetector's deadTimeout (~6s).
-  // ClusterAdapter exposes the dcore handles via public getters.
-  //
-  // Each release is best-effort and tolerates missing methods on the
-  // dcore Cluster facade (signature drift between v0.x bumps). The release
-  // calls fire in parallel — none depend on the others — and any error
-  // is logged but not thrown, since this is a shutdown path.
-  let kernelReleased = false;
+/**
+ * TD-16: release every kernel-managed resource so peers learn we're
+ * leaving without waiting for FailureDetector's deadTimeout (~6s).
+ * ClusterAdapter exposes the dcore handles via public getters.
+ *
+ * Runs AFTER the session wait: signalLeaving makes peers drop this pod
+ * from membership and tear down their mesh pipes to it, which would cut
+ * off cross-pod viewers of publishers that have not moved yet.
+ *
+ * Each release is best-effort and tolerates missing methods on the
+ * dcore Cluster facade (signature drift between v0.x bumps).
+ */
+async function releaseKernel(deps) {
   const adapter = deps.clusterAdapter || deps._clusterAdapter;
-  if (adapter && adapter.cluster) {
-    const cluster = adapter.cluster;
-    const ops = [];
-    if (adapter.router && typeof adapter.router.releaseAll === 'function') {
-      ops.push(['router.releaseAll', adapter.router.releaseAll()]);
-    }
-    // ClusterLeaderElection.deposeAll — depose all elections held by
-    // SingletonManager so peers can immediately pick up the work.
-    // SingletonManager.stop() in app.js shutdown handles this via per-group
-    // election.stop(); kernel-side deposeAll() is the symmetric equivalent
-    // when SingletonManager isn't running (legacy mode).
-    if (cluster.election && typeof cluster.election.deposeAll === 'function') {
-      ops.push(['election.deposeAll', cluster.election.deposeAll()]);
-    }
-    if (adapter.lock && typeof adapter.lock.releaseAll === 'function') {
-      ops.push(['lock.releaseAll', adapter.lock.releaseAll()]);
-    }
-    // signalLeaving: explicit "I'm gone" gossip event so peers update
-    // their membership instantly instead of waiting for deadTimeout.
-    if (cluster.clusterManager && typeof cluster.clusterManager.signalLeaving === 'function') {
-      ops.push(['signalLeaving', cluster.clusterManager.signalLeaving()]);
-    } else if (typeof cluster.signalLeaving === 'function') {
-      ops.push(['signalLeaving', cluster.signalLeaving()]);
-    }
-    if (ops.length) {
-      const results = await Promise.allSettled(ops.map(([, p]) => Promise.resolve(p)));
-      for (let i = 0; i < results.length; i++) {
-        const r = results[i];
-        const name = ops[i][0];
-        if (r.status === 'rejected') {
-          log.warn({ op: name, err: r.reason && r.reason.message }, 'kernel drain step failed');
-        }
-      }
-      kernelReleased = true;
+  if (!adapter || !adapter.cluster) return false;
+  const cluster = adapter.cluster;
+  const ops = [];
+  if (adapter.router && typeof adapter.router.releaseAll === 'function') {
+    ops.push(['router.releaseAll', () => adapter.router.releaseAll()]);
+  }
+  // ClusterLeaderElection.deposeAll — depose all elections held by
+  // SingletonManager so peers can immediately pick up the work.
+  if (cluster.election && typeof cluster.election.deposeAll === 'function') {
+    ops.push(['election.deposeAll', () => cluster.election.deposeAll()]);
+  }
+  if (adapter.lock && typeof adapter.lock.releaseAll === 'function') {
+    ops.push(['lock.releaseAll', () => adapter.lock.releaseAll()]);
+  }
+  // signalLeaving: explicit "I'm gone" gossip event so peers update
+  // their membership instantly instead of waiting for deadTimeout.
+  if (cluster.clusterManager && typeof cluster.clusterManager.signalLeaving === 'function') {
+    ops.push(['signalLeaving', () => cluster.clusterManager.signalLeaving()]);
+  } else if (typeof cluster.signalLeaving === 'function') {
+    ops.push(['signalLeaving', () => cluster.signalLeaving()]);
+  }
+  if (!ops.length) return false;
+  const results = await Promise.allSettled(ops.map(([, fn]) => Promise.resolve().then(fn)));
+  for (let i = 0; i < results.length; i++) {
+    const r = results[i];
+    if (r.status === 'rejected') {
+      log.warn({ op: ops[i][0], err: r.reason && r.reason.message }, 'kernel drain step failed');
     }
   }
+  return true;
+}
 
-  // Step 2: wait for recordings to finish.
-  let recordingsRemaining = 0;
-  let timedOut = false;
+/**
+ * Poll until no client transports remain and no recording is active, or
+ * `drainTimeoutMs` elapses. A recording whose publisher left finalizes on
+ * its own (ffmpeg flush); the wait covers that.
+ */
+async function waitForSessions(deps, { drainTimeoutMs, pollIntervalMs }) {
   const rec = deps.recordingManager;
-  if (rec && typeof rec.activeCount === 'function') {
-    const deadline = Date.now() + drainTimeoutMs;
-    while (true) {
-      try {
-        recordingsRemaining = rec.activeCount();
-      } catch (_) {
-        recordingsRemaining = 0;
-      }
-      if (recordingsRemaining <= 0) break;
-      if (Date.now() >= deadline) {
-        timedOut = true;
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+  const tm = deps.transportManager;
+  const readRecordings = () => {
+    if (!rec || typeof rec.activeCount !== 'function') return 0;
+    try { return rec.activeCount() || 0; } catch (_) { return 0; }
+  };
+  const readSessions = () => {
+    try { return countClientTransports(tm); } catch (_) { return 0; }
+  };
+  const deadline = Date.now() + drainTimeoutMs;
+  let recordingsRemaining = readRecordings();
+  let sessionsRemaining = readSessions();
+  let timedOut = false;
+  while (recordingsRemaining > 0 || sessionsRemaining > 0) {
+    if (Date.now() >= deadline) {
+      timedOut = true;
+      break;
     }
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    recordingsRemaining = readRecordings();
+    sessionsRemaining = readSessions();
   }
+  return { recordingsRemaining, sessionsRemaining, timedOut };
+}
+
+/**
+ * Drain this pod ahead of process exit.
+ *
+ * Steps:
+ *   1. Mark the pod as draining: WHIP/WHEP POST handlers refuse new
+ *      traffic and the readiness probe fails.
+ *   2. Release every channel ownership claim (ChannelOwnershipRouter and
+ *      ChannelRouter's WHIP leases) so reconnecting clients land elsewhere.
+ *   3. Wait until client transports reach zero and active recordings have
+ *      finalized, or `drainTimeoutMs` elapses.
+ *   4. Release kernel resources and signal leaving to the cluster.
+ *
+ * Resilient: any single step's failure logs and proceeds; we never block
+ * shutdown indefinitely because a dependency throws. Recordings still
+ * active on timeout are finalized by Application.shutdown()
+ * (RecordingManager.stopAll()).
+ *
+ * @param {object} deps - Application.dependencies (channelOwnership, channelRouter,
+ *                        transportManager, recordingManager, clusterAdapter).
+ * @param {object} [opts]
+ * @param {number} [opts.drainTimeoutMs] - Max ms to wait for sessions to drain.
+ *                                          Default: env DRAIN_TIMEOUT_MS or 20000.
+ * @param {number} [opts.pollIntervalMs] - Ms between polls. Default 500.
+ * @returns {Promise<{ released: number, recordingsRemaining: number,
+ *   sessionsRemaining: number, timedOut: boolean, kernelReleased: boolean }>}
+ */
+async function gracefulShutdown(deps = {}, opts = {}) {
+  const drainTimeoutMs =
+    opts.drainTimeoutMs != null ? opts.drainTimeoutMs : drainTimeoutFromEnv();
+  const pollIntervalMs = opts.pollIntervalMs != null ? opts.pollIntervalMs : 500;
+
+  state.draining = true;
+
+  const startedAt = Date.now();
+  log.info({ drainTimeoutMs }, 'drain started');
+
+  const { released, releaseFailures } = await releaseOwnership(deps);
+  const { recordingsRemaining, sessionsRemaining, timedOut } =
+    await waitForSessions(deps, { drainTimeoutMs, pollIntervalMs });
+  const kernelReleased = await releaseKernel(deps);
 
   log.info({
     durationMs: Date.now() - startedAt,
@@ -172,14 +226,132 @@ async function gracefulShutdown(deps = {}, opts = {}) {
     releaseFailures,
     kernelReleased,
     recordingsRemaining,
+    sessionsRemaining,
     timedOut,
   }, 'drain complete');
 
-  return { released, recordingsRemaining, timedOut, kernelReleased };
+  return { released, recordingsRemaining, sessionsRemaining, timedOut, kernelReleased };
+}
+
+function drainTimeoutFromEnv() {
+  return parseInt(process.env.DRAIN_TIMEOUT_MS, 10) || 20000;
+}
+
+function teardownBudgetFromEnv() {
+  return parseInt(process.env.SHUTDOWN_TEARDOWN_MS, 10) || 25000;
+}
+
+/**
+ * Process-level shutdown sequencing for src/server.js.
+ *
+ * On the first SIGTERM/SIGINT (`onSignal`):
+ *   1. arm a force-exit timer at drainTimeoutMs + teardownBudgetMs (exit 1)
+ *   2. mark draining (WHIP/WHEP refuse new sessions, readiness fails)
+ *   3. notifyClients() — stage-WS `server.going-away` frame
+ *   4. gracefulShutdown(): release ownership, wait for sessions and
+ *      recordings (bounded by drainTimeoutMs), release kernel resources
+ *   5. closeClientSockets() — close the stage sockets (1001)
+ *   6. app.shutdown() — finalize remaining recordings, stop HLS muxers,
+ *      close workers, servers, Redis
+ *   7. exit(0)
+ * A second signal while that runs exits immediately with code 1.
+ *
+ * On a fatal error (`onFatal`, uncaughtException): arm a force-exit timer
+ * at teardownBudgetMs, mark draining, run app.shutdown(), exit(1). If a
+ * drain is already running its timer still bounds the process.
+ *
+ * @param {object} opts
+ * @param {{ shutdown: Function, getDependencies?: Function }} opts.app
+ * @param {Function} [opts.notifyClients]      - () => void, best-effort
+ * @param {Function} [opts.closeClientSockets] - () => void, best-effort
+ * @param {Function} [opts.exit=process.exit]
+ * @param {number}   [opts.drainTimeoutMs]     - default env DRAIN_TIMEOUT_MS or 20000
+ * @param {number}   [opts.teardownBudgetMs]   - default env SHUTDOWN_TEARDOWN_MS or 25000
+ * @param {number}   [opts.pollIntervalMs=500]
+ * @param {object}   [opts.logger]
+ */
+function createShutdownController(opts = {}) {
+  const app = opts.app;
+  const exit = opts.exit || ((code) => process.exit(code));
+  const drainTimeoutMs = opts.drainTimeoutMs != null ? opts.drainTimeoutMs : drainTimeoutFromEnv();
+  const teardownBudgetMs = opts.teardownBudgetMs != null ? opts.teardownBudgetMs : teardownBudgetFromEnv();
+  const pollIntervalMs = opts.pollIntervalMs != null ? opts.pollIntervalMs : 500;
+  const logger = opts.logger || log;
+
+  let running = false;
+  let exited = false;
+  let forceTimer = null;
+
+  function finish(code) {
+    if (exited) return;
+    exited = true;
+    if (forceTimer) clearTimeout(forceTimer);
+    exit(code);
+  }
+
+  function armForceExit(ms) {
+    if (forceTimer) return;
+    forceTimer = setTimeout(() => {
+      logger.error({ forceExitMs: ms }, 'Shutdown exceeded budget, forcing exit');
+      finish(1);
+    }, ms);
+    if (forceTimer.unref) forceTimer.unref();
+  }
+
+  function bestEffort(name, fn) {
+    if (typeof fn !== 'function') return;
+    try { fn(); } catch (err) { logger.warn({ step: name, err: err && err.message }, 'shutdown step failed'); }
+  }
+
+  async function onSignal(signal) {
+    if (running) {
+      logger.warn({ signal }, 'Second shutdown signal, exiting immediately');
+      finish(1);
+      return;
+    }
+    running = true;
+    const forceExitMs = drainTimeoutMs + teardownBudgetMs;
+    armForceExit(forceExitMs);
+    markDraining();
+    logger.info({ signal, drainTimeoutMs, forceExitMs }, 'Received shutdown signal, draining');
+
+    bestEffort('notifyClients', opts.notifyClients);
+    try {
+      const deps = typeof app.getDependencies === 'function' ? (app.getDependencies() || {}) : {};
+      await gracefulShutdown(deps, { drainTimeoutMs, pollIntervalMs });
+    } catch (err) {
+      logger.error({ err: err && err.message }, 'Drain failed, continuing teardown');
+    }
+    bestEffort('closeClientSockets', opts.closeClientSockets);
+    try {
+      await app.shutdown();
+    } catch (err) {
+      logger.error({ err: err && err.message }, 'Error during shutdown');
+    }
+    finish(0);
+  }
+
+  async function onFatal(error) {
+    logger.error({ err: error && error.message, stack: error && error.stack }, 'Uncaught exception');
+    armForceExit(teardownBudgetMs);
+    if (running) return; // a drain is already tearing down; its timer bounds it
+    running = true;
+    markDraining();
+    try {
+      await app.shutdown();
+    } catch (err) {
+      logger.error({ err: err && err.message }, 'Error during shutdown');
+    }
+    finish(1);
+  }
+
+  return { onSignal, onFatal, drainTimeoutMs, teardownBudgetMs };
 }
 
 module.exports = {
   gracefulShutdown,
+  createShutdownController,
+  countClientTransports,
   isDraining,
   markDraining,
   _resetForTests,

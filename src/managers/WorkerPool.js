@@ -14,6 +14,11 @@ const EventEmitter = require('events');
 const log = require('../log').child({ subsystem: 'worker-pool' });
 const { parseCapEnv } = require('../config/caps');
 
+function _intEnv(name, fallback, min) {
+  const n = parseInt(process.env[name], 10);
+  return Number.isFinite(n) && n >= min ? n : fallback;
+}
+
 class WorkerPool extends EventEmitter {
   constructor() {
     super();
@@ -51,6 +56,19 @@ class WorkerPool extends EventEmitter {
     // and app.js for how the policy is chosen.
     this._placementPolicy = 'primary';
     this._roomPlacements = new Map();
+
+    // Respawn bookkeeping for workers that died. index -> { since,
+    // attempts, exhausted, timer, wake }. A slot is present only while its
+    // replacement has not come up; getHealth() reads it so the liveness
+    // probe fails once retries are exhausted or the slot has been down
+    // past the deadline (the kubelet then restarts the pod instead of it
+    // serving 500s on every publish).
+    this._respawn = new Map();
+    this._closing = false;
+    this._respawnMaxAttempts = _intEnv('WORKER_RESPAWN_MAX_ATTEMPTS', 6, 1);
+    this._respawnBackoffMs = _intEnv('WORKER_RESPAWN_BACKOFF_MS', 1000, 1);
+    this._respawnBackoffMaxMs = _intEnv('WORKER_RESPAWN_BACKOFF_MAX_MS', 15000, 1);
+    this._respawnDeadlineMs = _intEnv('WORKER_RESPAWN_DEADLINE_MS', 60000, 1);
   }
 
   setDependencies({ clusterEventStream, io, roomManager }) {
@@ -193,10 +211,14 @@ class WorkerPool extends EventEmitter {
       externalAnnouncedIp, externalUdpBasePort, externalTcpBasePort,
     } = this._config;
 
+    let worker = null;
     try {
       // Create worker
-      const worker = await mediasoup.createWorker(workerConfig);
+      worker = await mediasoup.createWorker(workerConfig);
       worker.on('died', async () => {
+        // A worker that never made it into the slot (its router or
+        // WebRtcServer failed) or was already replaced is not ours to heal.
+        if (this.workers[index] !== worker || this._closing) return;
         log.error({ workerIndex: index, pid: worker.pid }, 'mediasoup worker died, restarting');
 
         // Notify dashboard via ClusterEventStream
@@ -221,16 +243,11 @@ class WorkerPool extends EventEmitter {
           }
         }
 
-        try {
-          await this._restartWorker(index, { reason: 'died' });
-          log.info({ workerIndex: index }, 'worker restarted successfully');
-          if (this._clusterEventStream) {
-            this._clusterEventStream._push(
-              this._clusterEventStream._makeEvent('router.recovered', { workerIndex: index })
-            );
-          }
-        } catch (err) {
-          log.error({ workerIndex: index, err: err.message }, 'failed to restart worker');
+        const recovered = await this._respawnWithRetry(index, 'died');
+        if (recovered && this._clusterEventStream) {
+          this._clusterEventStream._push(
+            this._clusterEventStream._makeEvent('router.recovered', { workerIndex: index })
+          );
         }
       });
 
@@ -325,8 +342,100 @@ class WorkerPool extends EventEmitter {
       }, 'worker initialized');
     } catch (err) {
       log.error({ workerIndex: index, err: err.message }, 'failed to create worker');
+      // A worker whose router or WebRtcServer failed was never put in the
+      // slot; close it so the subprocess does not leak across retries.
+      if (worker && this.workers[index] !== worker && !worker.closed) {
+        try { worker.close(); } catch (_) { /* already gone */ }
+      }
       throw err;
     }
+  }
+
+  /**
+   * Replace the worker in `index`, retrying with capped exponential
+   * backoff (WORKER_RESPAWN_BACKOFF_MS doubling up to
+   * WORKER_RESPAWN_BACKOFF_MAX_MS, at most WORKER_RESPAWN_MAX_ATTEMPTS
+   * tries). Concurrent calls for the same slot share one loop. Resolves
+   * true once the slot is live again, false when retries are exhausted or
+   * the pool is closing. Never rejects.
+   */
+  _respawnWithRetry(index, reason = 'died') {
+    const existing = this._respawn.get(index);
+    if (existing && existing.promise && !existing.exhausted) return existing.promise;
+
+    const state = { since: Date.now(), attempts: 0, exhausted: false, timer: null, wake: null, promise: null };
+    this._respawn.set(index, state);
+
+    state.promise = (async () => {
+      let delay = this._respawnBackoffMs;
+      while (!this._closing) {
+        state.attempts += 1;
+        try {
+          await this._restartWorker(index, { reason });
+          if (this._closing) {
+            // The pool closed while this replacement was spawning.
+            const w = this.workers[index];
+            if (w && !w.closed) { try { w.close(); } catch (_) { /* gone */ } }
+            return false;
+          }
+          this._respawn.delete(index);
+          log.info({ workerIndex: index, attempts: state.attempts }, 'worker restarted successfully');
+          return true;
+        } catch (err) {
+          if (state.attempts >= this._respawnMaxAttempts) {
+            state.exhausted = true;
+            log.fatal({ workerIndex: index, attempts: state.attempts, err: err.message },
+              'worker respawn retries exhausted — liveness will fail');
+            this.emit('workerRespawnFailed', { index, attempts: state.attempts, error: err.message });
+            return false;
+          }
+          log.error({ workerIndex: index, attempt: state.attempts, retryInMs: delay, err: err.message },
+            'failed to restart worker — retrying');
+        }
+        await new Promise((resolve) => {
+          state.wake = resolve;
+          state.timer = setTimeout(resolve, delay);
+          if (state.timer.unref) state.timer.unref();
+        });
+        state.timer = null;
+        state.wake = null;
+        delay = Math.min(delay * 2, this._respawnBackoffMaxMs);
+      }
+      return false;
+    })();
+    return state.promise;
+  }
+
+  /**
+   * Worker liveness for the health probes. A slot counts as failed when
+   * its worker is down and either the respawn retries are exhausted, the
+   * slot has been down longer than WORKER_RESPAWN_DEADLINE_MS, or nothing
+   * is respawning it. A slot inside its retry window is `respawning`:
+   * not serving (readiness fails) but not yet a reason to restart the
+   * process (liveness holds).
+   *
+   * @returns {{ total: number, live: number, respawning: number[],
+   *             failed: number[], alive: boolean, allLive: boolean }}
+   */
+  getHealth(now = Date.now()) {
+    const respawning = [];
+    const failed = [];
+    let live = 0;
+    for (let i = 0; i < this.workers.length; i++) {
+      if (this._isLive(i)) { live += 1; continue; }
+      const st = this._respawn.get(i);
+      if (st && !st.exhausted && (now - st.since) < this._respawnDeadlineMs) respawning.push(i);
+      else failed.push(i);
+    }
+    const total = this.workers.length;
+    return {
+      total,
+      live,
+      respawning,
+      failed,
+      alive: total > 0 && failed.length === 0,
+      allLive: total > 0 && live === total,
+    };
   }
 
   async _restartWorker(index, { reason = 'explicit' } = {}) {
@@ -667,6 +776,14 @@ class WorkerPool extends EventEmitter {
    */
   async close() {
     log.info('closing worker pool');
+    // Stop any respawn loop first so a retry cannot spawn a worker after
+    // the pool is torn down.
+    this._closing = true;
+    for (const st of this._respawn.values()) {
+      if (st.timer) clearTimeout(st.timer);
+      if (st.wake) st.wake();
+    }
+    this._respawn.clear();
     for (const worker of this.workers) {
       try {
         worker.close();

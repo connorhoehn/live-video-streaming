@@ -5,48 +5,36 @@
 require('./observability/tracing').startTracing();
 
 const Application = require('./app');
+const lifecycle = require('./cluster/lifecycle');
+const stageWsServer = require('./ws/stageWsServer');
 const log = require('./log').child({ subsystem: 'server' });
 
 // Create and start the application
 const app = new Application();
 
-// Handle graceful shutdown
-let shuttingDown = false;
-async function gracefulShutdown(signal) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  log.info({ signal }, 'Received shutdown signal, shutting down gracefully');
+// Shutdown sequencing lives in src/cluster/lifecycle.js
+// (createShutdownController). On SIGTERM/SIGINT: mark draining (WHIP/WHEP
+// refuse new sessions, readiness fails), push `server.going-away` on every
+// stage socket, wait up to DRAIN_TIMEOUT_MS (default 20s) for client
+// transports to reach zero and recordings to finalize, close the stage
+// sockets, then app.shutdown(). A hard force-exit fires at DRAIN_TIMEOUT_MS
+// + SHUTDOWN_TEARDOWN_MS (default 20s + 25s); a second signal exits at once.
+// The pod's terminationGracePeriodSeconds must exceed preStop + that sum.
+const shutdown = lifecycle.createShutdownController({
+  app,
+  notifyClients: () => stageWsServer.notifyGoingAway({ retryAfterMs: 1000 }),
+  closeClientSockets: () => stageWsServer.closeAllForDrain(),
+  logger: log,
+});
 
-  // Force-exit safety net: if shutdown hangs (e.g. stuck HTTP keep-alive,
-  // hung Redis call), kill the process before k8s sends SIGKILL. The cap
-  // must accommodate the graceful-drain step (DRAIN_TIMEOUT_MS, default 20s)
-  // plus a margin for the rest of teardown — but stay strictly below the
-  // pod's terminationGracePeriodSeconds (k8s/sfu.yaml).
-  const drainBudget = parseInt(process.env.DRAIN_TIMEOUT_MS, 10) || 20000;
-  const forceExitMs = drainBudget + 8000;
-  const forceExit = setTimeout(() => {
-    log.error({ forceExitMs }, 'Shutdown exceeded budget, forcing exit');
-    process.exit(1);
-  }, forceExitMs);
-  forceExit.unref();
+process.on('SIGINT', () => shutdown.onSignal('SIGINT'));
+process.on('SIGTERM', () => shutdown.onSignal('SIGTERM'));
 
-  try {
-    await app.shutdown();
-  } catch (err) {
-    log.error({ err }, 'Error during shutdown');
-  }
-  clearTimeout(forceExit);
-  process.exit(0);
-}
-
-process.on('SIGINT', () => gracefulShutdown('SIGINT'));
-process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-
-// Handle uncaught exceptions
-process.on('uncaughtException', async (error) => {
-  log.error({ error }, 'Uncaught exception');
-  await app.shutdown();
-  process.exit(1);
+// Uncaught exception: tear down under the same force-exit timer
+// (SHUTDOWN_TEARDOWN_MS), so a wedged app.shutdown() cannot hang the
+// process forever.
+process.on('uncaughtException', (error) => {
+  shutdown.onFatal(error);
 });
 
 // Pattern: distributed-core's TCP transport reconnect loop, after a peer

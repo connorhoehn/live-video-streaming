@@ -43,6 +43,19 @@ const { traceContextFromHeader } = require('../middleware/traceContext');
 
 const PATH_RE = /^\/api\/channels\/([^/]+)\/ws\/?$/;
 
+// Every WebSocketServer attach() has built in this process, so the pod
+// drain can reach all stage sockets without threading the wss through
+// app.js. Entries leave the set when their wss closes.
+const attachedServers = new Set();
+
+// Frame sent to every subscribed socket when the pod starts draining:
+//   { type: 'server.going-away', reason: 'draining', reconnect: true,
+//     retryAfterMs, occurredAt }
+// Clients should re-open the stage socket and re-issue WHIP/WHEP; the
+// load balancer has already taken this pod out of rotation, so the new
+// connection lands on another pod.
+const GOING_AWAY_FRAME_TYPE = 'server.going-away';
+
 // Defaults — overridable via env. Math.max(1, ...) guards against 0/negative
 // values without imposing a production-shaped floor; operators picking
 // extreme values is their problem (and tests need small numbers).
@@ -227,7 +240,7 @@ function _makeBufferSubscriber(arn, bufferRegistry) {
   };
 }
 
-function attach(httpServer, { streamEventsHub, roomManager, transportManager, sessionStore, nodeId }) {
+function attach(httpServer, { streamEventsHub, roomManager, transportManager, sessionStore, nodeId, denyList }) {
   if (!streamEventsHub) {
     throw new Error('stageWsServer.attach: streamEventsHub is required');
   }
@@ -246,6 +259,8 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
   const localNodeId = nodeId || streamEventsHub._nodeId || null;
 
   const wss = new WebSocketServer({ noServer: true });
+  attachedServers.add(wss);
+  wss.on('close', () => attachedServers.delete(wss));
   const bufferRegistry = _createBufferRegistry();
   // arn -> internal buffer subscriber. Registered on first WS subscribe to
   // that arn; never released — so a reconnect that arrives during a quiet
@@ -356,6 +371,30 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
         return closeWith(4403, 'forbidden');
       }
 
+      // Kicked participants (src/services/denyList.js, keyed by arn + id)
+      // may not resubscribe: check every identity the token carries (mid,
+      // participantId, sub — a re-minted token keeps mid/sub) and the id the
+      // frame claims. Fail-open on a store error, as WHIP/WHEP do.
+      if (denyList && denyList.connected && typeof denyList.isDenied === 'function') {
+        const ids = [];
+        for (const id of [payload.mid, payload.participantId, payload.sub, msg.participantId]) {
+          if (typeof id === 'string' && id.trim() && !ids.includes(id)) ids.push(id);
+        }
+        let denied = false;
+        try {
+          for (const id of ids) {
+            if (await denyList.isDenied(arn, id)) { denied = true; break; }
+          }
+        } catch (e) {
+          connLog.warn({ err: e && e.message }, 'denylist check failed (fail-open)');
+        }
+        if (denied) {
+          connLog.warn('stage ws subscribe rejected — participant denylisted');
+          try { ws.send(JSON.stringify({ type: 'error', code: 403, message: 'participant denylisted' })); } catch (_) {}
+          return closeWith(4403, 'denylisted');
+        }
+      }
+
       const selfId = (msg.participantId && typeof msg.participantId === 'string')
         ? msg.participantId
         : null;
@@ -365,6 +404,7 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
       const memberId = payload.mid || selfId;
       const userId = payload.sub || null;
       authed = true;
+      ws._stageSubscribed = true;
       subscribedArn = arn;
       subscriber = makeHubSubscriber(ws, arn, selfId);
       // Ensure the per-arn buffer subscriber exists BEFORE we subscribe the
@@ -582,8 +622,56 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
   return wss;
 }
 
+/**
+ * Tell every subscribed stage socket on this pod to reconnect elsewhere.
+ * Sockets stay open — they keep receiving producer.removed /
+ * participant.left while peers leave — until closeAllForDrain().
+ *
+ * @param {object} [opts]
+ * @param {number} [opts.retryAfterMs=1000] - Hint for the client's reconnect delay.
+ * @returns {number} sockets notified
+ */
+function notifyGoingAway({ retryAfterMs = 1000 } = {}) {
+  const frame = JSON.stringify({
+    type: GOING_AWAY_FRAME_TYPE,
+    reason: 'draining',
+    reconnect: true,
+    retryAfterMs,
+    occurredAt: new Date().toISOString(),
+  });
+  let sent = 0;
+  for (const wss of attachedServers) {
+    for (const ws of wss.clients) {
+      if (!ws._stageSubscribed || ws.readyState !== ws.OPEN) continue;
+      try { ws.send(frame); sent += 1; } catch (_) { /* socket going away anyway */ }
+    }
+  }
+  if (sent > 0) log.info({ sockets: sent }, 'drain: sent server.going-away to stage sockets');
+  return sent;
+}
+
+/**
+ * Close every stage socket with 1001 (Going Away). Called at the end of
+ * the drain wait, before the HTTP server closes — server.close() does
+ * not end upgraded sockets.
+ *
+ * @returns {number} sockets closed
+ */
+function closeAllForDrain() {
+  let closed = 0;
+  for (const wss of attachedServers) {
+    for (const ws of wss.clients) {
+      try { ws.close(1001, 'server going away'); closed += 1; } catch (_) { /* already closing */ }
+    }
+  }
+  return closed;
+}
+
 module.exports = {
   attach,
+  notifyGoingAway,
+  closeAllForDrain,
+  GOING_AWAY_FRAME_TYPE,
   parseUrl,
   // Exposed for tests; internal otherwise.
   _parseEventId,

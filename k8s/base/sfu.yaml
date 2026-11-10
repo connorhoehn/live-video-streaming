@@ -36,23 +36,19 @@ spec:
       labels:
         app: sfu
     spec:
-      # Graceful drain budget:
-      #   1. k8s sends `preStop` → pod hits /api/admin/lifecycle/drain which
-      #      flips the draining flag. WHIP/WHEP handlers start 503'ing new
-      #      traffic immediately; LB rotates the pod out within ~5s. The
-      #      preStop SLEEP gives the LB time before SIGTERM arrives.
-      #   2. SIGTERM fires → server.js gracefulShutdown() runs the real
-      #      drain: RecordingManager.activeCount() poll for up to
-      #      DRAIN_TIMEOUT_MS (default 20s), ownership.release(arn) for
-      #      every claimed channel, cluster.signalLeaving() so peers learn
-      #      we're gone in <1s instead of waiting 6s for FailureDetector.
-      #   3. Force-exit safety net at server.js:21-25 caps total shutdown
-      #      at drainBudget + 8s.
+      # Graceful drain budget (src/cluster/lifecycle.js createShutdownController):
+      #   1. preStop hits /api/admin/lifecycle/drain, which sets the draining
+      #      flag: WHIP/WHEP answer 503, readiness fails, and the 5s sleep
+      #      gives the load balancer time to rotate the pod out.
+      #   2. SIGTERM: stage sockets get `server.going-away`, channel ownership
+      #      is released, then the pod waits up to DRAIN_TIMEOUT_MS (20s) for
+      #      client transports and active recordings to reach zero.
+      #   3. Teardown (recordings finalized, HLS muxers and workers closed)
+      #      under SHUTDOWN_TEARDOWN_MS (25s); a force-exit fires at 45s.
       #
-      # Total budget: 5s preStop + 20s drain + 8s teardown + 7s margin = 40s.
-      # terminationGracePeriodSeconds MUST exceed all of this or k8s sends
-      # SIGKILL mid-shutdown and recordings get truncated.
-      terminationGracePeriodSeconds: 45
+      # Total: 5s preStop + 45s + margin. terminationGracePeriodSeconds must
+      # exceed that or k8s sends SIGKILL mid-shutdown and recordings truncate.
+      terminationGracePeriodSeconds: 60
       # Spread SFU pods across zones, then hosts, so one zone or node loss
       # takes out at most one share of the sessions. Both are soft
       # (ScheduleAnyway): a single-AZ node group or the single-node local
@@ -93,7 +89,7 @@ spec:
                   - -c
                   - >-
                     curl -sfX POST
-                    -H "Authorization: Bearer ${ADMIN_TOKEN}"
+                    -H "Authorization: Bearer ${OPS_TOKEN:-$ADMIN_TOKEN}"
                     http://localhost:3001/api/admin/lifecycle/drain > /dev/null || true;
                     sleep 5
           env:
@@ -224,20 +220,22 @@ spec:
             limits:
               memory: 1536Mi
               ephemeral-storage: 4Gi
+          # Readiness: workers alive, cluster joined, not draining, Redis
+          # reachable. A pod failing this is taken out of rotation, not restarted.
           readinessProbe:
             httpGet:
-              path: /api/health
+              path: /api/health/ready
               port: 3001
             initialDelaySeconds: 3
             periodSeconds: 2
-          # /api/health probes every mediasoup worker (1s per-worker timeout,
-          # 2s cache); a hung worker or wedged event loop trips the kubelet
-          # liveness probe and the pod restarts instead of silently serving
-          # a stale endpoint.
+          # Liveness: every mediasoup worker answers within 1s and no worker
+          # slot has exhausted its respawn retries. Redis is deliberately not
+          # part of liveness, so a Redis outage cannot restart the fleet.
           livenessProbe:
             httpGet:
-              path: /api/health
+              path: /api/health/live
               port: 3001
+            timeoutSeconds: 3
             initialDelaySeconds: 30
             periodSeconds: 10
             failureThreshold: 3

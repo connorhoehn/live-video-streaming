@@ -42,6 +42,9 @@ async function testPubSubRoundTrip() {
 
   if (!mesh.connected) {
     console.log(`  [SKIP] Redis at ${REDIS_URL} unreachable – skipping live pub/sub round-trip`);
+    // The client keeps reconnecting in the background; stop it so the
+    // process can exit.
+    await mesh.disconnect();
     return;
   }
 

@@ -38,89 +38,114 @@ function indexReadsEnabled() {
   return typeof v === 'string' && /^(1|true|yes|on)$/i.test(v);
 }
 
+// Reconnect backoff: 250ms doubling to a 5s cap, unbounded retries.
+function reconnectDelayMs(retries) {
+  return Math.min(250 * 2 ** Math.min(retries, 5), 5000);
+}
+
 class RedisMeshState {
   constructor(options = {}) {
     this.nodeId = options.nodeId;
     this.redisUrl = options.redisUrl || 'redis://localhost:6377';
     this.client = null;
     this.connected = false;
+    this.initialConnectWaitMs = options.initialConnectWaitMs != null
+      ? options.initialConnectWaitMs
+      : (parseInt(process.env.REDIS_INITIAL_CONNECT_WAIT_MS, 10) || 5000);
+    this._connecting = null;
+    this._everReady = false;
+    this._closed = false;
   }
 
+  /**
+   * Connect, keeping ONE client object for the life of the process.
+   *
+   * The client is created once and handed out by reference — ChannelRouter
+   * builds its lease stores from it at boot, and other consumers read
+   * `this.client` on every call. node-redis reconnects that same object
+   * forever (capped backoff, see _createClient), so every holder of the
+   * reference recovers when Redis comes back, whether Redis was down at
+   * boot or dropped mid-life.
+   *
+   * node-redis's connect() keeps retrying under that strategy and does not
+   * settle until Redis answers, so this waits at most
+   * `initialConnectWaitMs` (REDIS_INITIAL_CONNECT_WAIT_MS, default 5000)
+   * for the first `ready` and then returns with `connected === false`; the
+   * client keeps reconnecting in the background and flips `connected` on
+   * `ready`. It never rejects. The readiness probe reads `connected`, so a
+   * pod without Redis is out of rotation instead of serving 503s.
+   */
   async connect() {
-    try {
-      this.client = this._createClient();
-      await this.client.connect();
-      this.connected = true;
+    if (this._closed) throw new Error('redis-mesh-state: connect() after disconnect()');
+    if (!this.client) this.client = this._createClient();
+    if (this.connected) return;
+    if (!this._connecting) {
+      this._connecting = this.client.connect().then(
+        () => true,
+        (err) => {
+          // Only reachable when the client is closed while connecting
+          // (disconnect() during boot); the strategy itself never gives up.
+          log.warn({ err: err?.message || String(err) }, 'redis connect aborted');
+          return false;
+        }
+      );
+    }
+    const waitMs = this.initialConnectWaitMs;
+    let timer = null;
+    const timedOut = new Promise((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), waitMs);
+      if (timer.unref) timer.unref();
+    });
+    const outcome = await Promise.race([this._connecting, timedOut]);
+    clearTimeout(timer);
+    if (outcome === 'timeout') {
+      log.warn({ nodeId: this.nodeId, waitedMs: waitMs },
+        'Redis not reachable yet — continuing boot; the client keeps reconnecting in the background');
+    } else if (this.connected) {
       log.info({ nodeId: this.nodeId }, 'mesh state manager connected');
-    } catch (error) {
-      log.warn({ err: error?.message || String(error) }, 'initial connect failed, will retry');
-      this.connected = false;
-      this._retryConnect();
     }
   }
 
   /**
-   * One client shape for the initial connect and the retry loop.
+   * The one client. Reconnects with capped exponential backoff and never
+   * gives up — it used to be `reconnectStrategy: false` (one socket error
+   * closed it for good) and later a strategy that gave up until the first
+   * `ready`, with a retry loop that swapped in a NEW client object and
+   * stopped after 30 tries. Both left holders of the original reference
+   * (ChannelRouter's lease stores) on a dead client for the life of the
+   * process.
    *
-   * The socket reconnects on its own after a mid-life drop (a Redis restart,
-   * a dev port-forward that came back) with a capped backoff. It used to be
-   * `reconnectStrategy: false`, which closes the client for good on the first
-   * socket error: every later call then failed with "The client is closed"
-   * until the whole SFU process was restarted, and `_retryConnect` never ran
-   * because it only covers a failed INITIAL connect.
-   *
-   * node-redis also applies the strategy to the first connect, so a backoff
-   * there made `connect()` retry forever and never reject when Redis was down:
-   * `_retryConnect` never ran and startup (and the pub/sub test) hung. Until
-   * the client has been ready once, the strategy gives up, `connect()`
-   * rejects, and `_retryConnect` owns the initial retries.
+   * Commands issued while disconnected wait in node-redis's offline queue
+   * (the default, unchanged) and run once the socket is back.
    */
   _createClient() {
-    let everReady = false;
     const c = createClient({
       url: this.redisUrl,
       socket: {
         connectTimeout: 3000,
-        reconnectStrategy: (retries, cause) => everReady
-          ? Math.min(250 * 2 ** Math.min(retries, 5), 5000)
-          : (cause instanceof Error ? cause : new Error('Redis initial connect failed'))
-      }
+        reconnectStrategy: (retries) => reconnectDelayMs(retries),
+      },
     });
-    c.on('ready', () => { everReady = true; });
     c.on('error', (err) => {
       if (this.connected) log.warn({ err: err?.message || String(err) }, 'redis socket error — reconnecting');
       this.connected = false;
     });
     c.on('ready', () => {
-      if (!this.connected && this.client === c) log.info({ nodeId: this.nodeId }, 'mesh state manager reconnected');
+      if (this._everReady && !this.connected) log.info({ nodeId: this.nodeId }, 'mesh state manager reconnected');
+      this._everReady = true;
       this.connected = true;
     });
+    c.on('end', () => { this.connected = false; });
     return c;
   }
 
-  _retryConnect() {
-    let attempts = 0;
-    const timer = setInterval(async () => {
-      attempts++;
-      if (attempts > 30) { clearInterval(timer); log.error('gave up reconnecting to Redis'); return; }
-      try {
-        const c = this._createClient();
-        await c.connect();
-        this.client = c;
-        this.connected = true;
-        log.info({ nodeId: this.nodeId, attempts }, 'mesh state manager connected (retry)');
-        clearInterval(timer);
-      } catch (e) {
-        const msg = e?.message || (e?.errors ? e.errors.map(x => x.message).join('; ') : String(e));
-        log.warn({ attempt: attempts, err: msg, code: e?.code }, 'Redis retry failed');
-      }
-    }, 2000);
-  }
-
   async disconnect() {
-    if (this.client) {
-      await this.client.disconnect();
-      this.connected = false;
+    this._closed = true;
+    const c = this.client;
+    this.connected = false;
+    if (c && c.isOpen) {
+      // destroy() also stops a reconnect loop that is between attempts.
+      await c.disconnect();
       log.info('disconnected from Redis');
     }
   }
@@ -431,5 +456,6 @@ class RedisMeshState {
 RedisMeshState.STREAMS_BY_ROOM_PREFIX = STREAMS_BY_ROOM_PREFIX;
 RedisMeshState.STREAMS_INDEX_KEY = STREAMS_INDEX_KEY;
 RedisMeshState.ACTIVE_NODES_KEY = ACTIVE_NODES_KEY;
+RedisMeshState.reconnectDelayMs = reconnectDelayMs;
 
 module.exports = RedisMeshState;

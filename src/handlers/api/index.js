@@ -21,6 +21,7 @@ const opsAuth = require('../../auth/opsAuth');
 const bearerAuthFactory = require('../../auth/bearerAuth');
 const { LVS_OWNER_NODE_HEADER, LVS_LEASE_EXPIRES_HEADER } = require('../../utils/constants');
 const { sampleProcessCpu: sampleCpuRate } = require('../../utils/cpuRate');
+const { createProbes, probeHandler } = require('../../api/health');
 
 // The pre-WHIP HTTP signalling surface is gone: /api/pipe-transports/* and
 // /api/transports/produce (hub#1007), then /api/transports/producer|consumer|
@@ -32,6 +33,7 @@ const { sampleProcessCpu: sampleCpuRate } = require('../../utils/cpuRate');
 
 const cleanupAdmin = require('../../api/admin/cleanup');
 const quotasAdmin = require('../../api/admin/quotas');
+const webhooksAdmin = require('../../api/admin/webhooks');
 const keysAdmin = require('../../api/admin/keys');
 
 
@@ -296,6 +298,8 @@ module.exports = (dependencies) => {
   // letting operators give one customer a 100-stream allowance while another
   // gets 10 without restarting pods.
   router.use('/admin/quotas', jsonBodySmall, quotasAdmin(dependencies));
+  // Webhook dead letters: list (admin) and replay (ops) — /api/admin/webhooks/*.
+  router.use('/admin/webhooks', webhooksAdmin(dependencies));
 
   // Admin JWT signing key rotation (ROADMAP F7 close-out) — POST /api/admin/
   // keys/rotate generates a new RS256 keypair, promotes it to active, and
@@ -394,13 +398,34 @@ module.exports = (dependencies) => {
     res.json(dependencies.router.rtpCapabilities);
   });
 
-  // Health check endpoint — minimal public probe used by k8s readiness/liveness.
-  // Returns only nodeId + status so unauthenticated kubelet probes cannot read
-  // transport counts, CPU%, memory%, PID, or connection info (audit finding #5).
+  // Kubernetes probes — unauthenticated, bodies carry only a status and a
+  // coarse reason code (src/api/health.js documents both and the codes):
+  //   GET /api/health/live  — liveness: process + mediasoup workers alive.
+  //                           Redis is NOT included (an outage must not
+  //                           restart the fleet).
+  //   GET /api/health/ready — readiness: workers all live, app booted,
+  //                           cluster joined, not draining, Redis connected.
+  //   GET /api/health       — legacy path, liveness semantics: 200 while the
+  //                           workers are alive, 503 when they are not. Keeps
+  //                           its { nodeId, status, insecureDevMode,
+  //                           timestamp } shape for existing callers; never
+  //                           reflects Redis or draining.
   // Full system metrics are at GET /api/health/detailed (adminAuth required).
-  router.get('/health', (req, res) => {
+  const probes = createProbes(dependencies);
+  router.get('/health/live', probeHandler(probes.liveness));
+  router.get('/health/ready', probeHandler(probes.readiness));
+  router.get('/health', async (req, res) => {
     const nodeId = req.nodeId || process.env.NODE_ID || 'unknown';
-    res.json({ nodeId, status: 'ok', insecureDevMode: insecureDevMode(), timestamp: new Date().toISOString() });
+    const verdict = await probes.liveness();
+    const body = {
+      nodeId,
+      status: verdict.ok ? 'ok' : 'unhealthy',
+      ...(verdict.ok ? {} : { reason: verdict.reason }),
+      insecureDevMode: insecureDevMode(),
+      timestamp: new Date().toISOString(),
+    };
+    res.set('Cache-Control', 'no-store');
+    res.status(verdict.ok ? 200 : 503).json(body);
   });
 
   // Detailed health — full system metrics behind adminAuth.
