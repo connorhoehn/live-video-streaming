@@ -5,7 +5,7 @@
  *   - POST /api/channels/:arn/chat-tokens: mints JWT with capabilities
  *   - Auth: rejects unauthorized requests (401)
  *   - Validation: missing userId (400), invalid capabilities (400), missing channel (404)
- *   - TTL clamping: sessionDurationInMinutes (1-180 min), default 60
+ *   - TTL bounds: sessionDurationInMinutes clamped to 180 min, 0 → 400, default 60
  *   - Error handling: signChat() failures (400), general errors (500)
  */
 
@@ -285,7 +285,7 @@ async function testPostDefaultsTo60MinutesTTL() {
   assert.strictEqual(signChatCalls[0].ttlSeconds, 60 * 60); // 60 minutes default
 }
 
-async function testPostClampsTTLToMin1Minute() {
+async function testPostRejectsZeroTTL() {
   process.env.ADMIN_TOKEN = ADMIN_TOKEN;
 
   let signChatCalls = [];
@@ -307,8 +307,8 @@ async function testPostClampsTTLToMin1Minute() {
 
   await post({ channelStore })(req, res);
 
-  assert.strictEqual(res.statusCode, 200);
-  assert.strictEqual(signChatCalls[0].ttlSeconds, 60); // clamped to 1 minute
+  assert.strictEqual(res.statusCode, 400);
+  assert.strictEqual(signChatCalls.length, 0); // no token minted
 }
 
 async function testPostClampsTTLToMax180Minutes() {
@@ -512,7 +512,7 @@ async function testPostHandlesNonArrayCapabilities() {
     ['POST returns 400 for invalid capability', testPostReturns400ForInvalidCapability],
     ['POST returns 404 when channel not found', testPostReturns404WhenChannelNotFound],
     ['POST defaults to 60 minutes TTL', testPostDefaultsTo60MinutesTTL],
-    ['POST clamps TTL to min 1 minute', testPostClampsTTLToMin1Minute],
+    ['POST rejects sessionDurationInMinutes=0 with 400', testPostRejectsZeroTTL],
     ['POST clamps TTL to max 180 minutes', testPostClampsTTLToMax180Minutes],
     ['POST passes attributes to signChat', testPostPassesAttributesToSignChat],
     ['POST omits attributes when not provided', testPostOmitsAttributesWhenNotProvided],

@@ -10,6 +10,9 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 //   { userId: str, capabilities?: ["SEND_MESSAGE","DELETE_MESSAGE",
 //                                  "DISCONNECT_USER"],
 //     attributes?: object, sessionDurationInMinutes?: int (default 60) }
+//   sessionDurationInMinutes: positive integer, clamped to
+//   LVS_CHAT_TOKEN_MAX_SESSION_MINUTES (default 180, the IVS limit);
+//   a non-integer or non-positive value is a 400.
 //
 // Response shape (matches the IVS Chat shape closely enough that
 // @amazon-ivs/chat-messaging's TokenProvider works without modification):
@@ -23,6 +26,29 @@ const log = require('../../log').child({ subsystem: 'api-channels' });
 
 const { signChat, CHAT_CAPABILITIES } = require('../../auth/participantTokens');
 const { isAuthorized } = require('../../auth/adminAuth');
+const { parseCapEnv } = require('../../config/caps');
+
+const DEFAULT_SESSION_MINUTES = 60;
+// AWS IVS Chat caps sessionDurationInMinutes at 180.
+const DEFAULT_MAX_SESSION_MINUTES = 180;
+
+// Upper bound on sessionDurationInMinutes, LVS_CHAT_TOKEN_MAX_SESSION_MINUTES
+// (default 180). "No cap" spellings (0, unlimited) are not honoured.
+function maxSessionMinutes() {
+  const v = parseCapEnv('LVS_CHAT_TOKEN_MAX_SESSION_MINUTES', DEFAULT_MAX_SESSION_MINUTES);
+  return Number.isFinite(v) ? v : DEFAULT_MAX_SESSION_MINUTES;
+}
+
+// Absent (undefined/null) → default; otherwise a positive integer JSON
+// number, clamped to the maximum; anything else is a 400 (IVS answers a
+// ValidationException for the same inputs).
+function resolveSessionMinutes(raw) {
+  if (raw === undefined || raw === null) return { ok: true, minutes: DEFAULT_SESSION_MINUTES };
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw <= 0) {
+    return { ok: false, error: 'sessionDurationInMinutes must be a positive integer' };
+  }
+  return { ok: true, minutes: Math.min(raw, maxSessionMinutes()) };
+}
 
 const post = (deps) => async (req, res) => {
   // hub#1233 — module-log fallback for tests that bypass app middleware.
@@ -52,10 +78,9 @@ const post = (deps) => async (req, res) => {
       }
     }
 
-    const minutes = Number.isFinite(body.sessionDurationInMinutes)
-      ? Math.max(1, Math.min(180, body.sessionDurationInMinutes))
-      : 60;
-    const ttlSeconds = minutes * 60;
+    const duration = resolveSessionMinutes(body.sessionDurationInMinutes);
+    if (!duration.ok) return res.status(400).json({ error: duration.error });
+    const ttlSeconds = duration.minutes * 60;
 
     const attributes = (body.attributes && typeof body.attributes === 'object')
       ? body.attributes

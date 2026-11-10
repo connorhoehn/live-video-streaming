@@ -148,6 +148,37 @@ async function main() {
     );
   });
 
+  // ── ttlSeconds validation ──────────────────────────────────────────────────
+
+  for (const bad of ['3600', 'abc', -60, 0, 1.5, true, {}]) {
+    await test(`400 on ttlSeconds=${JSON.stringify(bad)}`, async () => {
+      const handler = makeHandler({ [ARN]: CHANNEL });
+      const req = makeReq({ body: { ttlSeconds: bad }, params: { arn: encodeURIComponent(ARN) } });
+      const res = makeRes();
+      await handler(req, res);
+      assert.strictEqual(res.statusCode, 400, `got ${res.statusCode}`);
+      assert.match(res.body.error, /ttlSeconds/);
+    });
+  }
+
+  await test('LVS_PLAYBACK_TOKEN_MAX_TTL_SECONDS lowers the cap', async () => {
+    const prev = process.env.LVS_PLAYBACK_TOKEN_MAX_TTL_SECONDS;
+    process.env.LVS_PLAYBACK_TOKEN_MAX_TTL_SECONDS = '600';
+    try {
+      const before = Math.floor(Date.now() / 1000);
+      const handler = makeHandler({ [ARN]: CHANNEL });
+      const req = makeReq({ body: { ttlSeconds: 3600 }, params: { arn: encodeURIComponent(ARN) } });
+      const res = makeRes();
+      await handler(req, res);
+      assert.strictEqual(res.statusCode, 200);
+      const diff = jwt.decode(res.body.token).exp - before;
+      assert.ok(diff >= 599 && diff <= 601, `expected TTL ~600, got ${diff}`);
+    } finally {
+      if (prev === undefined) delete process.env.LVS_PLAYBACK_TOKEN_MAX_TTL_SECONDS;
+      else process.env.LVS_PLAYBACK_TOKEN_MAX_TTL_SECONDS = prev;
+    }
+  });
+
   await test('200 when viewerSession is not provided (auto-generates one)', async () => {
     const handler = makeHandler({ [ARN]: CHANNEL });
     const req = makeReq({ body: {}, params: { arn: encodeURIComponent(ARN) } });

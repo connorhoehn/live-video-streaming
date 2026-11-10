@@ -155,14 +155,41 @@ async function main() {
     assert.ok(deltaSec <= 180 * 60 + 5, `expected ≤ 10805s, got ${deltaSec}`);
   });
 
-  await test('200 sessionDurationInMinutes minimum is 1 min', async () => {
+  for (const bad of [0, -5, 1.5, '60', 'forever', true, {}]) {
+    await test(`400 on sessionDurationInMinutes=${JSON.stringify(bad)}`, async () => {
+      const h = post({ channelStore: makeChannelStore() });
+      const res = makeRes();
+      await h(makeReq({ body: { userId: 'u1', sessionDurationInMinutes: bad } }), res);
+      assert.strictEqual(res.statusCode, 400, `got ${res.statusCode}`);
+      assert.match(res.body.error, /sessionDurationInMinutes/);
+    });
+  }
+
+  await test('200 sessionDurationInMinutes=1 gives a one-minute token', async () => {
     const before = Date.now();
     const h = post({ channelStore: makeChannelStore() });
     const res = makeRes();
-    await h(makeReq({ body: { userId: 'u1', sessionDurationInMinutes: 0 } }), res);
-    const exp = new Date(res.body.sessionExpirationTime).getTime();
-    const deltaSec = (exp - before) / 1000;
-    assert.ok(deltaSec >= 55 && deltaSec <= 70, `expected ~60s, got ${deltaSec}`);
+    await h(makeReq({ body: { userId: 'u1', sessionDurationInMinutes: 1 } }), res);
+    assert.strictEqual(res.statusCode, 200);
+    const deltaSec = (new Date(res.body.sessionExpirationTime).getTime() - before) / 1000;
+    assert.ok(deltaSec >= 55 && deltaSec <= 65, `expected ~60s, got ${deltaSec}`);
+  });
+
+  await test('LVS_CHAT_TOKEN_MAX_SESSION_MINUTES lowers the cap', async () => {
+    const prev = process.env.LVS_CHAT_TOKEN_MAX_SESSION_MINUTES;
+    process.env.LVS_CHAT_TOKEN_MAX_SESSION_MINUTES = '30';
+    try {
+      const before = Date.now();
+      const h = post({ channelStore: makeChannelStore() });
+      const res = makeRes();
+      await h(makeReq({ body: { userId: 'u1', sessionDurationInMinutes: 120 } }), res);
+      assert.strictEqual(res.statusCode, 200);
+      const deltaSec = (new Date(res.body.sessionExpirationTime).getTime() - before) / 1000;
+      assert.ok(deltaSec <= 30 * 60 + 5 && deltaSec > 30 * 60 - 5, `expected ~1800s, got ${deltaSec}`);
+    } finally {
+      if (prev === undefined) delete process.env.LVS_CHAT_TOKEN_MAX_SESSION_MINUTES;
+      else process.env.LVS_CHAT_TOKEN_MAX_SESSION_MINUTES = prev;
+    }
   });
 
   await test('400 when signChat throws', async () => {

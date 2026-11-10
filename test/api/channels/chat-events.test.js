@@ -6,7 +6,10 @@
  *   1. Success: 200 + event reaches a mock streamEventsHub subscriber
  *   2. Auth: 401 without any token
  *   3. Auth: 401 with wrong/invalid admin token
- *   4. Auth: 200 with valid channel-scoped JWT (ADMIN_TOKEN bypass path)
+ *   4. Auth: 200 with the admin token
+ *   4b-4h. Auth: SendEvent is server-side only — service token and the
+ *      channel's stream key pass; participant tokens (either role), chat
+ *      tokens and HS256 tokens get 403, another channel's key gets 403
  *   5. Not-found: 404 when channel doesn't exist
  *   6. Validation: 400 on empty eventName
  *   7. Validation: 400 on eventName exceeding 64 chars
@@ -26,9 +29,14 @@ const assert = require('assert');
 // time (adminAuth.js reads it per-call so this is fine either way, but being
 // explicit prevents surprises).
 process.env.ADMIN_TOKEN = 'test-admin-secret';
+process.env.LVS_SERVICE_TOKEN = 'test-service-secret';
+// No PEMs mounted → participantTokens signs with an ephemeral keypair, so
+// the tests below can mint real participant and chat tokens.
+process.env.JWT_KEY_DIR = require('path').join(__dirname, '__no_such_key_dir__');
 
 const { postChatEvent, _internals } = require('../../../src/api/channels/chat-events');
 const { validateBody } = _internals;
+const { sign, signChat } = require('../../../src/auth/participantTokens');
 
 // ── Test doubles ──────────────────────────────────────────────────────────────
 
@@ -60,6 +68,9 @@ function mockChannelStore({ channels = {} } = {}) {
   return {
     async get(arn) {
       return channels[arn] || null;
+    },
+    async resolveByKey(key) {
+      return Object.values(channels).find((c) => c.streamKey && c.streamKey === key) || null;
     },
   };
 }
@@ -149,11 +160,7 @@ async function testAuth401WrongToken() {
 }
 
 async function testAuth200AdminToken() {
-  console.log('  4. Auth: 200 with valid admin token (wildcard JWT path)');
-
-  // The admin token in bearerAuth.js returns { arn: '*', role: 'admin' } which
-  // the isRequestAuthorized helper accepts via isAuthorized() (the isAuthorized
-  // fast-path fires before JWT verify).
+  console.log('  4. Auth: 200 with valid admin token');
   const hub = mockStreamEventsHub();
   const deps = {
     channelStore: mockChannelStore({ channels: { [TEST_ARN]: { arn: TEST_ARN } } }),
@@ -404,32 +411,75 @@ function testValidateBodyUnit() {
 }
 
 // ── Runner ───────────────────────────────────────────────────────────────────
-async function testHs256TokenNeedsFlag() {
-  console.log('  3b. Auth: HS256 token refused unless LVS_JWT_HS256_ALLOWED=true');
+async function testHs256TokenRefused() {
+  console.log('  3b. Auth: HS256 channel token refused, with or without LVS_JWT_HS256_ALLOWED');
   const jwt = require('jsonwebtoken');
   const saved = { s: process.env.JWT_SECRET, f: process.env.LVS_JWT_HS256_ALLOWED };
   process.env.JWT_SECRET = 'hs256-test-secret';
   const token = jwt.sign({ arn: TEST_ARN }, 'hs256-test-secret', { algorithm: 'HS256' });
-  const status = async () => {
-    delete require.cache[require.resolve('../../../src/config/flags')];
-    const hub = mockStreamEventsHub();
-    const handler = postChatEvent({
-      channelStore: mockChannelStore({ channels: { [TEST_ARN]: { arn: TEST_ARN } } }),
-      streamEventsHub: hub,
-    });
-    const res = makeRes();
-    await handler(makeReq({ arn: TEST_ARN, headers: { authorization: `Bearer ${token}` }, body: { eventName: 'x' } }), res);
-    return res.statusCode;
-  };
   try {
     delete process.env.LVS_JWT_HS256_ALLOWED;
-    assert.strictEqual(await status(), 401);
+    let r = await callWith(`Bearer ${token}`);
+    assert.strictEqual(r.res.statusCode, 401);
+    assert.strictEqual(r.hub._emitted.length, 0);
     process.env.LVS_JWT_HS256_ALLOWED = 'true';
-    assert.strictEqual(await status(), 200);
+    r = await callWith(`Bearer ${token}`);
+    assert.strictEqual(r.res.statusCode, 401);
+    assert.strictEqual(r.hub._emitted.length, 0);
   } finally {
     if (saved.s === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = saved.s;
     if (saved.f === undefined) delete process.env.LVS_JWT_HS256_ALLOWED; else process.env.LVS_JWT_HS256_ALLOWED = saved.f;
-    delete require.cache[require.resolve('../../../src/config/flags')];
+  }
+}
+
+const STREAM_KEY = 'sk_test_channel_abc';
+const OTHER_ARN = 'arn:test:channel/other';
+const OTHER_STREAM_KEY = 'sk_test_channel_other';
+
+async function callWith(authorization) {
+  const hub = mockStreamEventsHub();
+  const handler = postChatEvent({
+    channelStore: mockChannelStore({
+      channels: {
+        [TEST_ARN]: { arn: TEST_ARN, streamKey: STREAM_KEY },
+        [OTHER_ARN]: { arn: OTHER_ARN, streamKey: OTHER_STREAM_KEY },
+      },
+    }),
+    streamEventsHub: hub,
+  });
+  const res = makeRes();
+  const headers = authorization ? { authorization } : {};
+  await handler(makeReq({ arn: TEST_ARN, headers, body: { eventName: 'moderation:kick' } }), res);
+  return { res, hub };
+}
+
+async function testServerCredentialsAccepted() {
+  console.log('  4b. Auth: 200 with the service token');
+  let r = await callWith('Bearer test-service-secret');
+  assert.strictEqual(r.res.statusCode, 200, JSON.stringify(r.res.body));
+  assert.strictEqual(r.hub._emitted.length, 1);
+
+  console.log('  4c. Auth: 200 with the channel stream key');
+  r = await callWith(`Bearer ${STREAM_KEY}`);
+  assert.strictEqual(r.res.statusCode, 200, JSON.stringify(r.res.body));
+  assert.strictEqual(r.hub._emitted.length, 1);
+}
+
+async function testClientTokensForbidden() {
+  const cases = [
+    ['4d. subscriber participant token', sign({ arn: TEST_ARN, role: 'subscriber', participantId: 'viewer-1' })],
+    ['4e. publisher participant token', sign({ arn: TEST_ARN, role: 'publisher', participantId: 'host-1' })],
+    ['4f. view-only chat token', signChat({ arn: TEST_ARN, userId: 'viewer-1' })],
+    ['4g. chat token with every chat capability', signChat({
+      arn: TEST_ARN, userId: 'mod-1', capabilities: ['SEND_MESSAGE', 'DELETE_MESSAGE', 'DISCONNECT_USER'],
+    })],
+    ['4h. another channel\'s stream key', OTHER_STREAM_KEY],
+  ];
+  for (const [label, tok] of cases) {
+    console.log(`  ${label}: 403, nothing emitted`);
+    const r = await callWith(`Bearer ${tok}`);
+    assert.strictEqual(r.res.statusCode, 403, `${label}: expected 403, got ${r.res.statusCode}`);
+    assert.strictEqual(r.hub._emitted.length, 0, `${label}: hub must not emit`);
   }
 }
 
@@ -440,8 +490,10 @@ async function run() {
   await testSuccessBasic();
   await testAuth401NoToken();
   await testAuth401WrongToken();
-  await testHs256TokenNeedsFlag();
+  await testHs256TokenRefused();
   await testAuth200AdminToken();
+  await testServerCredentialsAccepted();
+  await testClientTokensForbidden();
   await testChannelNotFound();
   await testValidation400EmptyEventName();
   await testValidation400EventNameTooLong();
@@ -453,7 +505,7 @@ async function run() {
   await testResponseShape();
   testValidateBodyUnit(); // sync
 
-  console.log('✅ All chat-events tests passed (18 assertions)\n');
+  console.log('✅ All chat-events tests passed\n');
 }
 
 if (require.main === module) {

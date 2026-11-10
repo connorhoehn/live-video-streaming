@@ -373,6 +373,13 @@ module.exports = (deps) => {
   // issuing the new token. Same TTL as initial join (1 hour). The caller
   // (lvs-react via getAuthToken hook) re-issues this just before the old
   // token's exp.
+  //
+  // The role is the one recorded at /join, never the body's: platform-api
+  // forwards its browser caller's `role` verbatim, so trusting it let a
+  // subscriber refresh into a publisher token. Refresh is not a promotion
+  // path. `role` is still accepted for compatibility — omitted or equal to
+  // the stored role is fine; a different role is a 409, and anything other
+  // than 'publisher'/'subscriber' is a 400.
   router.post('/:id/refresh-token', serviceAuth, jsonBody, async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.id);
@@ -381,6 +388,10 @@ module.exports = (deps) => {
       if (!participantId) {
         obsRefresh('error');
         return res.status(400).json({ error: 'participantId is required' });
+      }
+      if (role !== undefined && role !== null && role !== 'publisher' && role !== 'subscriber') {
+        obsRefresh('error');
+        return res.status(400).json({ error: "role must be 'publisher' or 'subscriber'" });
       }
 
       const channel = await channelStore.get(arn);
@@ -403,22 +414,27 @@ module.exports = (deps) => {
         return res.status(404).json({ error: 'participant not registered in session' });
       }
 
-      const participantRole = role === 'publisher' ? 'publisher' : 'subscriber';
-      const ttlSeconds = 3600;
       // F4: rebuild identity claims from the participant record —
       // refresh-minted tokens are what WhipPublisher actually sends
       // (getAuthToken supersedes the join token), so dropping
       // displayName/userId here silently stripped names from every
-      // producer.added.
-      let storedIdentity;
-      let storedDisplayName;
-      if (typeof sessionStore.getParticipant === 'function') {
-        const rec = await sessionStore.getParticipant(arn, participantId).catch(() => null);
-        if (rec) {
-          storedIdentity = rec.identity || undefined;
-          storedDisplayName = rec.displayName || undefined;
-        }
+      // producer.added. The role comes from the same record (see above).
+      // A store read failure propagates to the 500 below rather than
+      // minting with a guessed role.
+      const rec = await sessionStore.getParticipant(arn, participantId);
+      // Records written by /join always carry a role; a record without one
+      // (or none at all, racing a leave) gets the least privilege.
+      const participantRole = rec && rec.role === 'publisher' ? 'publisher' : 'subscriber';
+      if (role !== undefined && role !== null && role !== participantRole) {
+        obsRefresh('error');
+        return res.status(409).json({
+          error: `participant joined as ${participantRole}; refresh cannot change the role`,
+          role: participantRole,
+        });
       }
+      const storedIdentity = (rec && rec.identity) || undefined;
+      const storedDisplayName = (rec && rec.displayName) || undefined;
+      const ttlSeconds = 3600;
       const token = signParticipantToken({
         arn,
         role: participantRole,

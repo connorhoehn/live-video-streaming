@@ -147,6 +147,71 @@ async function main() {
     assert.ok(deltaSec > 7190 && deltaSec <= 7210, `expected ~7200s, got ${deltaSec}`);
   });
 
+  // ── ttlSeconds bounds ───────────────────────────────────────────────────────
+
+  const FOURTEEN_DAYS = 14 * 24 * 60 * 60;
+  // The stubbed sign() embeds the ttl it was given: fake.jwt.<role>@<arn>:<ttl>
+  const signedTtl = (res) => Number(res.body.token.split(':').pop());
+
+  await test('ttlSeconds above 14 days is clamped to 14 days (token and expiresAt)', async () => {
+    const before = Date.now();
+    const h = makeHandler();
+    const res = makeRes();
+    await h(makeReq({ role: 'publisher', ttlSeconds: 5 * 365 * 24 * 60 * 60 }), res);
+    assert.strictEqual(res.statusCode, 200);
+    assert.strictEqual(signedTtl(res), FOURTEEN_DAYS);
+    const deltaSec = (new Date(res.body.expiresAt).getTime() - before) / 1000;
+    assert.ok(deltaSec <= FOURTEEN_DAYS + 5, `expiresAt not clamped: ${deltaSec}s`);
+    assert.strictEqual(res.body.participantToken.duration, FOURTEEN_DAYS / 60);
+  });
+
+  await test('LVS_PARTICIPANT_TOKEN_MAX_TTL_SECONDS lowers the clamp', async () => {
+    const prev = process.env.LVS_PARTICIPANT_TOKEN_MAX_TTL_SECONDS;
+    process.env.LVS_PARTICIPANT_TOKEN_MAX_TTL_SECONDS = '7200';
+    try {
+      const h = makeHandler();
+      const res = makeRes();
+      await h(makeReq({ role: 'publisher', ttlSeconds: 86400 }), res);
+      assert.strictEqual(res.statusCode, 200);
+      assert.strictEqual(signedTtl(res), 7200);
+    } finally {
+      if (prev === undefined) delete process.env.LVS_PARTICIPANT_TOKEN_MAX_TTL_SECONDS;
+      else process.env.LVS_PARTICIPANT_TOKEN_MAX_TTL_SECONDS = prev;
+    }
+  });
+
+  await test('LVS_PARTICIPANT_TOKEN_MAX_TTL_SECONDS=unlimited does not lift the cap', async () => {
+    const prev = process.env.LVS_PARTICIPANT_TOKEN_MAX_TTL_SECONDS;
+    process.env.LVS_PARTICIPANT_TOKEN_MAX_TTL_SECONDS = 'unlimited';
+    try {
+      const h = makeHandler();
+      const res = makeRes();
+      await h(makeReq({ role: 'publisher', ttlSeconds: FOURTEEN_DAYS * 10 }), res);
+      assert.strictEqual(signedTtl(res), FOURTEEN_DAYS);
+    } finally {
+      if (prev === undefined) delete process.env.LVS_PARTICIPANT_TOKEN_MAX_TTL_SECONDS;
+      else process.env.LVS_PARTICIPANT_TOKEN_MAX_TTL_SECONDS = prev;
+    }
+  });
+
+  for (const bad of ['3600', '10y', -60, 0, 1.5, true, {}, [3600]]) {
+    await test(`400 on ttlSeconds=${JSON.stringify(bad)}`, async () => {
+      const h = makeHandler();
+      const res = makeRes();
+      await h(makeReq({ role: 'publisher', ttlSeconds: bad }), res);
+      assert.strictEqual(res.statusCode, 400, `got ${res.statusCode}`);
+      assert.match(res.body.error, /ttlSeconds/);
+    });
+  }
+
+  await test('ttlSeconds=null falls back to the 3600s default', async () => {
+    const h = makeHandler();
+    const res = makeRes();
+    await h(makeReq({ role: 'subscriber', ttlSeconds: null }), res);
+    assert.strictEqual(res.statusCode, 200);
+    assert.strictEqual(signedTtl(res), 3600);
+  });
+
   await test('500 when sign throws', async () => {
     signShouldThrow = true;
     const h = makeHandler();

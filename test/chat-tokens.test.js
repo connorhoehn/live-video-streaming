@@ -7,7 +7,7 @@
  *   3. 404 not found when channel ARN doesn't exist
  *   4. 400 bad request when userId missing
  *   5. 400 bad request when capabilities includes unknown capability
- *   6. sessionDurationInMinutes clamped to [1, 180]
+ *   6. sessionDurationInMinutes clamped to 180; 0 is rejected (400)
  *   7. Default sessionDurationInMinutes=60 when omitted
  *   8. Response shape matches IVS Chat CreateChatTokenCommand
  */
@@ -196,7 +196,7 @@ async function testInvalidCapability() {
   assert.ok(res.body.error.includes('unknown capability'), 'error should mention unknown capability');
 }
 
-async function testSessionDurationClampingMin() {
+async function testSessionDurationZeroRejected() {
   const arn = 'arn:local:channel:test/my-channel';
   const channelStore = mockChannelStore({
     channels: { [arn]: { arn, name: 'test-channel' } },
@@ -214,12 +214,8 @@ async function testSessionDurationClampingMin() {
 
   await handler(req, res);
 
-  assert.strictEqual(res.statusCode, 200, `expected 200; got ${res.statusCode}`);
-  const claims = verify(res.body.token);
-  // Token TTL should be clamped to 1 minute = 60 seconds
-  const now = Math.floor(Date.now() / 1000);
-  const expDiff = claims.exp - now;
-  assert.ok(expDiff >= 55 && expDiff <= 65, `expected exp ~60s from now; got ${expDiff}s`);
+  assert.strictEqual(res.statusCode, 400, `expected 400; got ${res.statusCode}`);
+  assert.ok(/sessionDurationInMinutes/.test(res.body.error), 'error should name the field');
 }
 
 async function testSessionDurationClampingMax() {
@@ -307,7 +303,7 @@ async function main() {
   results.push(await runTest('404 not found when channel ARN does not exist', testChannelNotFound));
   results.push(await runTest('400 bad request when userId missing', testMissingUserId));
   results.push(await runTest('400 bad request when capabilities includes unknown capability', testInvalidCapability));
-  results.push(await runTest('sessionDurationInMinutes clamped to min=1', testSessionDurationClampingMin));
+  results.push(await runTest('sessionDurationInMinutes=0 rejected with 400', testSessionDurationZeroRejected));
   results.push(await runTest('sessionDurationInMinutes clamped to max=180', testSessionDurationClampingMax));
   results.push(await runTest('default sessionDurationInMinutes=60 when omitted', testDefaultSessionDuration));
   results.push(await runTest('response shape matches IVS Chat CreateChatTokenCommand', testResponseShapeMatchesIVS));

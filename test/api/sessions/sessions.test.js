@@ -683,6 +683,63 @@ async function main() {
     assert.strictEqual(refreshed.body.participantId, pid);
   });
 
+  // Refresh mints the role recorded at /join. The stubbed sign() returns
+  // tok.<role>.<arn>.<participantId>.<ttl>, so the token's role is its 2nd field.
+  async function joinedAs(role) {
+    const channelStore = makeChannelStore();
+    const sessionStore = new SessionStore({ redisMesh: makeFakeRedisMesh() });
+    const app = buildDispatcher({ channelStore, sessionStore });
+    const created = await request(app, 'POST', '/sessions', { creatorId: 'a' });
+    const sid = encodeURIComponent(created.body.sessionId);
+    const joined = await request(app, 'POST', `/sessions/${sid}/join`, role ? { userId: 'alice', role } : { userId: 'alice' });
+    assert.strictEqual(joined.status, 200, JSON.stringify(joined.body));
+    return { app, sid, pid: joined.body.participantId };
+  }
+  const tokenRole = (tok) => tok.split('.')[1];
+
+  await test('refresh-token refuses to promote a subscriber who asks for publisher (409, no token)', async () => {
+    const { app, sid, pid } = await joinedAs('subscriber');
+    const out = await request(app, 'POST', `/sessions/${sid}/refresh-token`, { participantId: pid, role: 'publisher' });
+    assert.strictEqual(out.status, 409, JSON.stringify(out.body));
+    assert.strictEqual(out.body.token, undefined);
+    assert.strictEqual(out.body.role, 'subscriber');
+  });
+
+  await test('refresh-token refuses to demote a publisher via the body role (409)', async () => {
+    const { app, sid, pid } = await joinedAs('publisher');
+    const out = await request(app, 'POST', `/sessions/${sid}/refresh-token`, { participantId: pid, role: 'subscriber' });
+    assert.strictEqual(out.status, 409, JSON.stringify(out.body));
+  });
+
+  await test('refresh-token without a role keeps the stored publisher role', async () => {
+    const { app, sid, pid } = await joinedAs('publisher');
+    const out = await request(app, 'POST', `/sessions/${sid}/refresh-token`, { participantId: pid });
+    assert.strictEqual(out.status, 200, JSON.stringify(out.body));
+    assert.strictEqual(out.body.role, 'publisher');
+    assert.strictEqual(tokenRole(out.body.token), 'publisher');
+  });
+
+  await test('refresh-token with the matching role mints that role', async () => {
+    const { app, sid, pid } = await joinedAs('publisher');
+    const out = await request(app, 'POST', `/sessions/${sid}/refresh-token`, { participantId: pid, role: 'publisher' });
+    assert.strictEqual(out.status, 200, JSON.stringify(out.body));
+    assert.strictEqual(tokenRole(out.body.token), 'publisher');
+  });
+
+  await test('refresh-token without a role keeps a default-joined participant a subscriber', async () => {
+    const { app, sid, pid } = await joinedAs(undefined);
+    const out = await request(app, 'POST', `/sessions/${sid}/refresh-token`, { participantId: pid });
+    assert.strictEqual(out.status, 200, JSON.stringify(out.body));
+    assert.strictEqual(out.body.role, 'subscriber');
+    assert.strictEqual(tokenRole(out.body.token), 'subscriber');
+  });
+
+  await test('refresh-token rejects an unknown role value (400)', async () => {
+    const { app, sid, pid } = await joinedAs('publisher');
+    const out = await request(app, 'POST', `/sessions/${sid}/refresh-token`, { participantId: pid, role: 'admin' });
+    assert.strictEqual(out.status, 400, JSON.stringify(out.body));
+  });
+
   await test('POST /sessions/:id/refresh-token rejects unknown participants', async () => {
     const channelStore = makeChannelStore();
     const sessionStore = new SessionStore({ redisMesh: makeFakeRedisMesh() });

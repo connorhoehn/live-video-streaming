@@ -2,7 +2,8 @@
 //
 // IVS SendEvent parity (G6 — Wave 7 Stream 4.2).
 // Publishes a typed `chat:event` frame to all stage-WS subscribers for the
-// given ARN via streamEventsHub. Admin token or channel-scoped JWT accepted.
+// given ARN via streamEventsHub. Server-side credentials only (see
+// authorizeSendEvent below).
 //
 // Body:    { eventName: string, attributes?: Record<string, string> }
 // Returns: { eventId: string, publishedAt: ISO8601 }
@@ -11,9 +12,12 @@
 //   eventName  — non-empty string, ≤ 64 chars
 //   attributes — object, ≤ 10 keys, key and value each ≤ 256 chars
 //
-// Auth precedence: admin token (ADMIN_TOKEN env var) → channel-scoped JWT.
-// The endpoint is intentionally not accessible without any credential;
-// unauthenticated callers receive 401.
+// Request body size is bounded where the route is mounted
+// (express.json({ limit: '4kb' }) in ./index.js).
+//
+// Auth: admin token, service token, or the channel's stream key. No
+// credential → 401; a participant/chat token or another channel's stream
+// key → 403.
 //
 // This is a thin HTTP→pub/sub bridge. The same streamEventsHub already
 // delivers recording.state.changed and audio.level frames to subscribers —
@@ -23,6 +27,7 @@
 
 const { isAuthorized } = require('../../auth/adminAuth');
 const { verify } = require('../../auth/participantTokens');
+const { isServiceToken } = require('../../middleware/cognito-auth');
 const log = require('../../log').child({ subsystem: 'api-chat-events' });
 
 // ── Validation constants ──────────────────────────────────────────────────────
@@ -34,44 +39,41 @@ const MAX_ATTR_VALUE_LEN = 256;
 
 // ── Auth helper ───────────────────────────────────────────────────────────────
 
-// Returns true if the request carries a valid admin token OR a channel-scoped
-// JWT that is valid for `arn` (or the wildcard ARN '*').
-function isRequestAuthorized(req, arn) {
-  // Admin token check (fast path).
-  if (isAuthorized(req)) return true;
-
-  // Channel-scoped JWT check.
+// SendEvent is a control-plane call in AWS IVS Chat (it needs AWS
+// credentials, never a chat token), and every stage subscriber renders what
+// it delivers as a server event. So only server-side credentials may call it:
+//   - ADMIN_TOKEN               operators and platform-api's admin path
+//   - LVS_SERVICE_TOKEN         platform-api's service credential
+//   - the channel's stream key  the channel owner
+// Participant tokens (publisher or subscriber) and chat tokens are refused
+// with 403 whatever role or capability they carry: they are handed to
+// browsers, and no token capability means "may send server events".
+//
+// Resolves to:
+//   { ok: true, mode: 'admin'|'service'|'streamKey' }
+//   { ok: false, status: 401 }  no credential, or one LVS does not recognise
+//   { ok: false, status: 403 }  a recognised credential that may not send events
+async function authorizeSendEvent(req, arn, channelStore) {
   const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
-  if (!m) return false;
+  if (!m) return { ok: false, status: 401 };
   const tok = m[1].trim();
 
-  // Local-dev escape-hatch: ADMIN_TOKEN passed as bearer was already handled
-  // above via isAuthorized; if it failed there the token is wrong.
-  try {
-    const claims = verify(tok);
-    // Wildcard ('*') means the admin-dev escape hatch in bearerAuth matched.
-    if (!claims || !claims.arn) return false;
-    if (claims.arn !== '*' && claims.arn !== arn) return false;
-    return true;
-  } catch (_) {
-    // HS256 fallback (same pattern as bearerAuth.js:34).
-    const secret = process.env.JWT_SECRET;
-    if (!secret) return false;
-    // Same gate as bearerAuth: HS256 only when LVS_JWT_HS256_ALLOWED=true.
-    let hs256Allowed = false;
-    try { hs256Allowed = require('../../config/flags').LVS_JWT_HS256_ALLOWED; } catch (_f) { /* stay closed */ }
-    if (!hs256Allowed) return false;
-    try {
-      const jwt = require('jsonwebtoken');
-      const decoded = jwt.verify(tok, secret, { algorithms: ['HS256'] });
-      const claimedArn = decoded.arn;
-      if (!claimedArn) return false;
-      if (claimedArn !== '*' && claimedArn !== arn) return false;
-      return true;
-    } catch (_2) {
-      return false;
-    }
+  if (isAuthorized(req)) return { ok: true, mode: 'admin' };
+  if (isServiceToken(tok)) return { ok: true, mode: 'service' };
+
+  if (channelStore && typeof channelStore.resolveByKey === 'function') {
+    const ch = await channelStore.resolveByKey(tok);
+    if (ch && ch.arn === arn) return { ok: true, mode: 'streamKey' };
+    // Another channel's stream key: a real credential, wrong channel.
+    if (ch) return { ok: false, status: 403 };
   }
+
+  // A valid participant or chat token is a known credential without the
+  // right to send events → 403. Anything unverifiable → 401.
+  try {
+    if (verify(tok)) return { ok: false, status: 403 };
+  } catch (_) { /* not an RS256 token LVS minted */ }
+  return { ok: false, status: 401 };
 }
 
 // ── Validation ────────────────────────────────────────────────────────────────
@@ -150,13 +152,24 @@ function postChatEvent(deps) {
     const arn = decodeURIComponent(req.params.arn);
     req.log = req.log.child({ arn, endpoint: 'chat-events' });
 
-    // Auth: admin token OR channel-scoped JWT required.
-    if (!isRequestAuthorized(req, arn)) {
-      return res.status(401).json({ error: 'admin token or channel-scoped JWT required' });
+    // Auth: admin token, service token, or this channel's stream key.
+    let auth;
+    try {
+      auth = await authorizeSendEvent(req, arn, deps.channelStore);
+    } catch (err) {
+      req.log.error({ err: err.message }, 'chat-events auth check failed');
+      return res.status(500).json({ error: 'auth check failed' });
+    }
+    if (!auth.ok) {
+      return res.status(auth.status).json({
+        error: auth.status === 403
+          ? 'sending events requires the admin token, the service token, or the channel stream key'
+          : 'admin token, service token, or channel stream key required',
+      });
     }
 
-    // Channel existence check — distinguish "never existed" (404) from
-    // auth failure (401) before any payload processing.
+    // Channel existence check (404) before any payload processing. A
+    // stream-key caller only gets here when the channel resolved.
     let channel;
     try {
       channel = await deps.channelStore.get(arn);
@@ -205,4 +218,4 @@ function postChatEvent(deps) {
   };
 }
 
-module.exports = { postChatEvent, _internals: { validateBody, isRequestAuthorized } };
+module.exports = { postChatEvent, _internals: { validateBody, authorizeSendEvent } };
