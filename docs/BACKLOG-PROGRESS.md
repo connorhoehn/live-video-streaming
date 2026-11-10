@@ -15,6 +15,10 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | BUG-4 | 2f03880 | Cross-pod dedup keys on a per-publish nonce, and delete removes the message from Redis history. During a rolling deploy old pods still drop cross-pod deletes. |
 | BUG-5 | 2f03880 | Permanent bans persist (no null hash field); banned users are closed with 4003 on every pod; the ban frame is no longer forwarded to clients. The chatBans test was already green, so it was not the cause of that known-red entry. |
 | BUG-2 | ff6ad5d | Tap DELETE matches on `tapId`; restored taps keep their original id. |
+| SEC-5 | 925a9c3 | New stage and chat tokens carry `aud` (`stage`/`chat`) and `iss`; older tokens are classified by their existing claims. Media and recording checks accept stage tokens only; the chat socket accepts chat tokens only. |
+| SEC-4 | 0e500f5 | SendEvent accepts only the admin token, service token or the channel's stream key; participant and chat tokens get 403. No known caller found in this or the sibling repos. No rate limit added yet (API-1). |
+| SEC-14 | 0e500f5 | Token TTLs must be positive integers and are clamped: participant 14 days, playback 1 day, chat 180 minutes (`LVS_PARTICIPANT_TOKEN_MAX_TTL_SECONDS`, `LVS_PLAYBACK_TOKEN_MAX_TTL_SECONDS`, `LVS_CHAT_TOKEN_MAX_SESSION_MINUTES`). Bad values now return 400. |
+| SEC-9 | 0e500f5 | Session token refresh mints with the role recorded at join. A different `role` in the body returns 409. Side effect: a publisher refreshing without `role` now keeps publisher (it used to be downgraded to subscriber). |
 
 ## Skipped
 
@@ -25,4 +29,6 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 
 | ID | Decision required |
 |---|---|
+| CI-1 | GitHub Actions is disabled in the repo settings. Not changed overnight because it is an account-level setting; enable it under Settings → Actions once the runner changes (CI-2, CI-3) are in. |
+| SEC-9 | Check platform-api `videoSessions.ts:1020,1055`: it forwards the browser's `role` on refresh. That is now refused with 409 when it differs from the joined role. If viewer-to-publisher promotion should exist, it needs an explicit promote endpoint (IVS-11 / INT-4). |
 | SEC-12 | **Action in platform-api (sibling repo, not edited):** `src/routes/voiceCapture.ts:139-150` and its `/dictate/*` calls must send `X-Live-Captions-Secret`. Until then run the live-captions sidecar with `INSECURE_DEV_MODE=true` or dictation gets 401. The LVS tap sender (`src/taps/TapManager.js:504,664`) is being updated in this repo as a follow-up. |
