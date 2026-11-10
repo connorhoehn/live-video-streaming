@@ -68,6 +68,10 @@ class ChatLimitError extends Error {
 const VIOLATIONS = Object.freeze([
   'content_length', 'attributes', 'reason_length', 'invalid_field',
   'rate', 'slow_mode', 'connections',
+  // Not a limit as such: a message the channel's review handler (or its
+  // fallback result) refused. Counted with the limits so one metric shows
+  // every message a sender was told was not delivered.
+  'review_denied',
 ]);
 
 /**

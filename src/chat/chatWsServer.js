@@ -185,6 +185,18 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50, limits }) {
     } catch (e) {
       connLog.warn({ err: e.message }, 'history send failed');
     }
+    // Then the current pin, if any, as the same EVENT frame connected
+    // clients got when it was pinned.
+    try {
+      const pinFrame = typeof chatHub.getPinnedEventFrame === 'function'
+        ? await chatHub.getPinnedEventFrame(arn) : null;
+      if (pinFrame && ws.readyState === 1) ws.send(JSON.stringify(pinFrame));
+    } catch (e) {
+      connLog.warn({ err: e && e.message }, 'pin send failed');
+    }
+    // Who the moderation log records for this socket's DELETE_MESSAGE /
+    // DISCONNECT_USER.
+    const moderatorActor = { userId: userInfo.userId, credential: 'chatToken' };
 
     ws.on('message', async (raw) => {
       let msg;
@@ -210,13 +222,13 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50, limits }) {
             return ws.send(JSON.stringify({ Type: 'ERROR', RequestId: requestId, ErrorCode: 403, ErrorMessage: 'capability denied' }));
           }
           validateDeleteInput({ messageId: msg.Id, reason: msg.Reason, requestId: msg.RequestId }, chatLimits);
-          await chatHub.deleteMessage({ arn, messageId: msg.Id, reason: msg.Reason });
+          await chatHub.deleteMessage({ arn, messageId: msg.Id, reason: msg.Reason, actor: moderatorActor });
         } else if (action === 'DISCONNECT_USER') {
           if (!hasCapability(payload, 'DISCONNECT_USER')) {
             return ws.send(JSON.stringify({ Type: 'ERROR', RequestId: requestId, ErrorCode: 403, ErrorMessage: 'capability denied' }));
           }
           validateDisconnectInput({ userId: msg.UserId, reason: msg.Reason, requestId: msg.RequestId }, chatLimits);
-          await chatHub.disconnectUser({ arn, userId: msg.UserId, reason: msg.Reason });
+          await chatHub.disconnectUser({ arn, userId: msg.UserId, reason: msg.Reason, actor: moderatorActor });
         } else {
           ws.send(JSON.stringify({ Type: 'ERROR', RequestId: requestId, ErrorCode: 400, ErrorMessage: `unknown action ${action}` }));
         }
