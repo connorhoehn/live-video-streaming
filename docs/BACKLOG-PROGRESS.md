@@ -55,6 +55,7 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | INT-8 | 8307bb7 | lvs-client: publishes under the token's identity (the server now requires it), handles `server.going-away` by re-subscribing the stage socket, typings match runtime exports (enforced by a test), `VERSION` 0.5.1. lvs-react: `useLVSRecordings` and `useLVSHlsPlayer` implemented, `useLiveCaptions` removed, token refresh no longer retries in a loop. Versions not bumped: lvs-client should go to 0.6.0, lvs-react to 0.8.0 (breaking). No chat client yet. |
 | HYG-1 (part) | 8307bb7 | `ui/` type-checks again (`KPIGrid columns={3}`). The UI is still not built into any image. |
 | HYG-11 (part) | 8307bb7 | `docs/adopting-lvs.md` route table corrected against the server; Grafana pointer fixed. |
+| HYG-3 | 4e54d57 | CI jobs added: manifest render, pytest for both Python services, both SDK suites; each command was run locally and exits 0 (on Node 25 — CI's Node 20 was not available locally). Token handling scoped to the `npm ci` step. Dead integration job and `test/cluster-test.js` removed. `.github/dependabot.yml` added. Not added because they would be red on day one: `go build` (no `wcli/go.sum`) and `ui` typecheck (`file:` links to sibling checkouts). The workflow has never run on GitHub. |
 
 ## Skipped
 
@@ -65,7 +66,7 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 
 | ID | Decision required |
 |---|---|
-| CI-1 | GitHub Actions is disabled in the repo settings. Not changed overnight because it is an account-level setting; enable it under Settings → Actions once the runner changes (CI-2, CI-3) are in. |
+| CI-1 | GitHub Actions is disabled in the repo settings; I did not change it. To turn CI on: enable Actions, confirm the `GH_PACKAGES_TOKEN` secret can read the four private repos (distributed-core, event-catalog, message-queue, service-runtime), and add a Dependabot secret of the same name. Expect to fix something on the first run — the workflow has only been exercised command-by-command locally. To add the two missing jobs: commit `wcli/go.sum` (run `go mod tidy`), and pin `ui/`'s two `file:` dependencies to GitHub SHAs. |
 | OPS-5 | **Before applying the EC2 overlay:** SFU nodes must now be at least 4 vCPU / 8 GiB (c5.xlarge class) or pods stay Pending. The HPA can reach 8 replicas but the EIP ConfigMap example has 3 entries and the default EIP quota is 5 (OPS-6). |
 | API-4 | Receivers (gateway, platform-api) should move to verifying `X-LVS-Signature-V2`; the old body-only `X-LVS-Signature` can be removed once they have. In production, webhooks now stop entirely if `LVS_WEBHOOK_SECRET` is unset — confirm it is set in the EC2 Secret. |
 | HYG-8 | Stale but still wired: Tiltfile buttons at `Tiltfile:217-232` call four validators for a deleted flag and an overlay (`k8s/overlays/dcore/`) that no longer exists. `validate-tap.sh`, `validate-eventbridge.sh` and `load-test.sh` POST to `/api/test/ingest`, which was removed. Delete or rewrite — your call. |
