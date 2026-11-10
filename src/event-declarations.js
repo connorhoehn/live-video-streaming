@@ -484,6 +484,26 @@ const declarations = [
   },
   {
     namespace: 'sfu',
+    name: 'sfu.timed.metadata',
+    transport: 'signal',
+    producer: SFU_PRODUCER,
+    description: 'Timed metadata for WebRTC viewers (AWS IVS PutMetadata): one frame per accepted POST /api/channels/:arn/timed-metadata, emitted by src/api/channels/timedMetadata.js on the stream-events bus, so stage-WS subscribers on every pod receive it whether or not the channel has HLS output. `payload` is the raw string (HLS viewers get the same entry as a percent-encoded EXT-X-DATERANGE); `startDate` is the moment it applies to (the call time, or the request\'s `when`), which can be up to the retention window ahead of now. `id` matches the DATERANGE ID.',
+    tags: ['sfu', 'control-plane', 'timed-metadata'],
+    channel: 'stream-events',
+    schema: {
+      type: 'object',
+      properties: {
+        channelArn: { type: 'string' },
+        id: { type: 'string' },
+        payload: { type: 'string' },
+        startDate: { type: 'string', format: 'date-time' },
+      },
+      required: ['channelArn', 'id', 'payload', 'startDate'],
+      additionalProperties: false,
+    },
+  },
+  {
+    namespace: 'sfu',
     name: 'sfu.active-speaker.changed',
     transport: 'signal',
     producer: SFU_PRODUCER,

@@ -40,8 +40,14 @@ function loadLadder() {
 }
 
 // Build per-rendition output args appended after the shared `-i sdp` input.
-function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio }) {
+// `programDateTime` (a timed-metadata queue is wired) adds program_date_time
+// to every rendition, as the single-rendition path does: the DATERANGE
+// tags served on rendition playlists need #EXT-X-PROGRAM-DATE-TIME.
+function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio, programDateTime = false }) {
   const args = [];
+  const hlsFlags = programDateTime
+    ? 'delete_segments+independent_segments+program_date_time'
+    : 'delete_segments+independent_segments';
   for (const r of ladder) {
     if (r.audioOnly) {
       if (!hasAudio) continue;
@@ -51,7 +57,7 @@ function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio }) {
         '-b:a', `${Math.round((r.bitrate || 96000) / 1000)}k`,
         '-hls_time', '2',
         '-hls_list_size', '6',
-        '-hls_flags', 'delete_segments+independent_segments',
+        '-hls_flags', hlsFlags,
         '-hls_segment_filename', path.join(dir, `${r.name}_%05d.ts`),
         '-f', 'hls',
         path.join(dir, `${r.name}.m3u8`)
@@ -108,7 +114,7 @@ function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio }) {
       args.push(
         '-hls_time', '2',
         '-hls_list_size', '6',
-        '-hls_flags', 'delete_segments+independent_segments',
+        '-hls_flags', hlsFlags,
         '-f', 'hls',
         path.join(dir, `${r.name}.m3u8`)
       );
@@ -469,7 +475,8 @@ class HlsMuxer {
             ladder: this.ladder,
             dir,
             hasVideo: !!videoConsumer,
-            hasAudio: !!audioConsumer
+            hasAudio: !!audioConsumer,
+            programDateTime: !!this.timedMetadataQueue
           }));
           writeMasterPlaylist({
             ladder: this.ladder,
@@ -843,3 +850,4 @@ class HlsMuxer {
 }
 
 module.exports = HlsMuxer;
+module.exports._internal = { buildAbrOutputs };

@@ -11,7 +11,12 @@
  *   - the 1 KB payload limit (413) and 5 requests/s per channel (429);
  *   - a pod without the channel's HLS output answers 421 (owner elsewhere,
  *     owner in X-SFU-Owner-Node) or 409 (not broadcasting) and queues
- *     nothing.
+ *     nothing;
+ *   - every accepted call is also a `timed.metadata` stage frame (WebRTC
+ *     viewers) with the raw payload, and a WebRTC-only stage (producers
+ *     here, no HLS output) gets the frame and a 202 with `hls: false`;
+ *   - ABR rendition playlists (served by the segment route) carry the same
+ *     DATERANGE tags; the master playlist does not.
  *
  * Run: node --test test/api/channels/timed-metadata-route.test.js
  */
@@ -32,13 +37,16 @@ const path = require('path');
 const express = require('express');
 
 const { post } = require('../../../src/api/channels/timedMetadata');
-const { playlist } = require('../../../src/api/channels/hls');
+const { playlist, segment } = require('../../../src/api/channels/hls');
+const StreamEventsHub = require('../../../src/ws/streamEvents');
 const { TimedMetadataQueue } = require('../../../src/hls/TimedMetadata');
 const { sign } = require('../../../src/auth/participantTokens');
 
 const ARN = 'arn:aws:ivs:us-east-1:000000000000:channel/tm-live';
 const OTHER_ARN = 'arn:aws:ivs:us-east-1:000000000000:channel/tm-other';
 const OFF_ARN = 'arn:aws:ivs:us-east-1:000000000000:channel/tm-offline';
+// A stage published over WebRTC with no HLS output.
+const RTC_ARN = 'arn:aws:ivs:us-east-1:000000000000:channel/tm-webrtc';
 const STREAM_KEY = 'sk_us-east-1_tmlive';
 const OTHER_KEY = 'sk_us-east-1_tmother';
 
@@ -64,6 +72,15 @@ describe('timed metadata over HTTP', () => {
       [ARN]: { arn: ARN, type: 'BASIC', streamKey: STREAM_KEY },
       [OTHER_ARN]: { arn: OTHER_ARN, type: 'BASIC', streamKey: OTHER_KEY },
       [OFF_ARN]: { arn: OFF_ARN, type: 'BASIC' },
+      [RTC_ARN]: { arn: RTC_ARN, type: 'BASIC' },
+    };
+    const hub = new StreamEventsHub();
+    const frames = [];
+    for (const arn of [ARN, RTC_ARN, OFF_ARN]) {
+      hub.subscribe(arn, { emit: (_ev, msg) => frames.push(msg) });
+    }
+    const rtcRoom = {
+      participants: new Map([['host-1', { producers: new Map([['p-rtc-audio', {}]]) }]]),
     };
     deps = {
       nodeId: 'sfu-0',
@@ -80,10 +97,15 @@ describe('timed metadata over HTTP', () => {
       },
       owners: {},
       coordination: { async routeChannel(arn) { return deps.owners[arn] || null; } },
+      streamEventsHub: hub,
+      frames,
+      roomManager: { getRoom: (arn) => (arn === RTC_ARN ? rtcRoom : null) },
+      transportManager: { getProducer: (id) => (id === 'p-rtc-audio' ? { id, closed: false } : null) },
     };
     const app = express();
     app.post('/api/channels/:arn/timed-metadata', express.json({ limit: '4kb' }), post(deps));
     app.get('/api/channels/:arn/hls/playlist.m3u8', playlist(deps));
+    app.get('/api/channels/:arn/hls/:segment', segment(deps));
     await new Promise((resolve) => { server = app.listen(0, '127.0.0.1', resolve); });
     base = `http://127.0.0.1:${server.address().port}/api/channels`;
   });
@@ -96,6 +118,7 @@ describe('timed metadata over HTTP', () => {
   beforeEach(() => {
     deps.timedMetadataQueue.clear();
     deps.owners = {};
+    deps.frames.length = 0;
     // The live window started 10 s ago and runs to 2 s from now.
     writePlaylist(tmp, Date.now() - 10_000);
   });
@@ -200,5 +223,72 @@ describe('timed metadata over HTTP', () => {
 
   it('404 for an unknown channel', async () => {
     assert.strictEqual((await putMetadata('arn:aws:ivs:us-east-1:000000000000:channel/nope', { payload: 'x' })).status, 404);
+  });
+
+  it('every accepted call is a timed.metadata stage frame with the raw payload', async () => {
+    const r = await putMetadata(ARN, { payload: '{"q":"Who wins?"}', id: 'poll-1' });
+    assert.strictEqual(r.status, 202);
+    const body = await r.json();
+    assert.strictEqual(body.hls, true);
+    assert.strictEqual(body.webrtc, true);
+    assert.strictEqual(deps.frames.length, 1);
+    const f = deps.frames[0];
+    assert.strictEqual(f.type, 'timed.metadata');
+    assert.strictEqual(f.channelArn, ARN);
+    assert.deepStrictEqual(f.data, {
+      id: 'poll-1', payload: '{"q":"Who wins?"}', startDate: new Date(body.startMs).toISOString(),
+    });
+  });
+
+  it('a WebRTC-only stage gets the frame and 202 with hls: false; nothing is queued for HLS', async () => {
+    deps.owners[RTC_ARN] = { nodeId: 'sfu-0' };
+    const r = await putMetadata(RTC_ARN, { payload: 'cue-1', id: 'cue-1' });
+    assert.strictEqual(r.status, 202);
+    const body = await r.json();
+    assert.strictEqual(body.hls, false);
+    assert.strictEqual(body.webrtc, true);
+    assert.strictEqual(body.id, 'cue-1');
+    assert.deepStrictEqual(deps.frames.map((f) => [f.type, f.channelArn, f.data.payload]),
+      [['timed.metadata', RTC_ARN, 'cue-1']]);
+    assert.strictEqual(deps.timedMetadataQueue.active(RTC_ARN).length, 0);
+  });
+
+  it('a WebRTC-only stage keeps the IVS limits: duplicate id 409, 413, 5 per second', async () => {
+    assert.strictEqual((await putMetadata(RTC_ARN, { payload: 'x', id: 'dup-rtc' })).status, 202);
+    assert.strictEqual((await putMetadata(RTC_ARN, { payload: 'x', id: 'dup-rtc' })).status, 409);
+    assert.strictEqual((await putMetadata(RTC_ARN, { payload: 'x'.repeat(1025) })).status, 413);
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    const statuses = [];
+    for (let i = 0; i < 6; i++) statuses.push((await putMetadata(RTC_ARN, { payload: `n${i}` })).status);
+    assert.deepStrictEqual(statuses, [202, 202, 202, 202, 202, 429]);
+  });
+
+  it('no frame when the channel is not live here', async () => {
+    assert.strictEqual((await putMetadata(OFF_ARN, { payload: 'x' })).status, 409);
+    assert.strictEqual(deps.frames.length, 0);
+  });
+
+  it('ABR rendition playlists carry the DATERANGE; the master playlist does not', async () => {
+    const start = Date.now() - 10_000;
+    writePlaylist(tmp, start);
+    fs.copyFileSync(path.join(tmp, 'playlist.m3u8'), path.join(tmp, '720p.m3u8'));
+    fs.writeFileSync(path.join(tmp, 'master.m3u8'),
+      '#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720\n720p.m3u8\n');
+    const r = await putMetadata(ARN, { payload: 'abr cue', id: 'abr-1' });
+    assert.strictEqual(r.status, 202);
+    for (let i = 0; i < 2; i++) {
+      const rendition = await fetch(`${base}/${encodeURIComponent(ARN)}/hls/720p.m3u8`);
+      assert.strictEqual(rendition.status, 200);
+      assert.strictEqual(rendition.headers.get('content-type').split(';')[0], 'application/vnd.apple.mpegurl');
+      const t = tags(await rendition.text());
+      assert.strictEqual(t.length, 1);
+      assert.ok(t[0].includes('ID="abr-1"'));
+      assert.strictEqual(decodeURIComponent(t[0].match(/X-COM-LIVE-VIDEO-PAYLOAD="([^"]*)"/)[1]), 'abr cue');
+    }
+    const master = await (await fetch(`${base}/${encodeURIComponent(ARN)}/hls/master.m3u8`)).text();
+    assert.strictEqual(tags(master).length, 0);
+    // Another channel's rendition is untouched.
+    const other = await (await fetch(`${base}/${encodeURIComponent(OTHER_ARN)}/hls/720p.m3u8`)).text();
+    assert.strictEqual(tags(other).length, 0);
   });
 });

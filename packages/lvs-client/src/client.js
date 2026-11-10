@@ -660,6 +660,7 @@ export class LvsClient extends TypedEmitter {
     d.on('recording.state.changed', (msg) => this.emit('recordingStateChanged', msg));
     d.on('audio.level', (msg) => this._handleAudioLevel(msg));
     d.on('active-speaker.changed', (msg) => this._handleActiveSpeaker(msg));
+    d.on('timed.metadata', (msg) => this._handleTimedMetadata(msg));
     // Forward generic `message` events for any frame type the discovery
     // WS didn't promote to a named verb. Wave 6 of the lvs-react
     // migration relies on this for `member.owner.changed` propagation
@@ -1378,6 +1379,22 @@ export class LvsClient extends TypedEmitter {
     this.emit('activeSpeakerChanged', {
       participant: rawId ? this._resolveParticipant(rawId) : null,
       participantId: selfNext,
+    });
+  }
+
+  /**
+   * LVS timed metadata (IVS PutMetadata) for WebRTC viewers: `payload` is
+   * the raw string the broadcaster sent (HLS viewers get it percent-encoded
+   * in an EXT-X-DATERANGE); `startDate` is when it applies, possibly a little
+   * ahead of now.
+   */
+  _handleTimedMetadata(msg) {
+    if (!msg || typeof msg.id !== 'string' || typeof msg.payload !== 'string') return;
+    this.emit('timedMetadata', {
+      id: msg.id,
+      payload: msg.payload,
+      startDate: typeof msg.startDate === 'string' ? msg.startDate : null,
+      channelArn: typeof msg.channelArn === 'string' ? msg.channelArn : null,
     });
   }
 

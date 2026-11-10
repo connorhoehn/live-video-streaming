@@ -214,7 +214,7 @@ async function testInvalidPayload() {
 }
 
 async function testResponseShape() {
-  console.log('  Response shape includes ok, id, startMs, channelArn');
+  console.log('  Response shape includes ok, id, startMs, channelArn, hls, webrtc');
 
   const deps = {
     channelStore: mockChannelStore({
@@ -236,7 +236,8 @@ async function testResponseShape() {
   await handler(req, res);
 
   const keys = Object.keys(res.body).sort();
-  assert.deepStrictEqual(keys, ['channelArn', 'id', 'ok', 'startMs']);
+  // `hls` and `webrtc` say which audiences the metadata reached.
+  assert.deepStrictEqual(keys, ['channelArn', 'hls', 'id', 'ok', 'startMs', 'webrtc']);
   assert.strictEqual(typeof res.body.ok, 'boolean');
   assert.strictEqual(typeof res.body.id, 'string');
   assert.strictEqual(typeof res.body.startMs, 'number');

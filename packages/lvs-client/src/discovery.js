@@ -11,6 +11,7 @@ import { TypedEmitter } from './emitter.js';
  *   recording.state.changed
  *   audio.level
  *   active-speaker.changed
+ *   timed.metadata
  *   error
  *
  * Reconnects automatically on transport close until `stop()` is called.
@@ -360,6 +361,9 @@ export class StageDiscovery extends TypedEmitter {
         break;
       case 'active-speaker.changed':
         this.emit('active-speaker.changed', msg);
+        break;
+      case 'timed.metadata':
+        this.emit('timed.metadata', msg);
         break;
       default:
         this.emit('message', msg);

@@ -1,8 +1,20 @@
 // Admin moderation: kick a participant or a chat user.
 //
 // DELETE /api/admin/channels/:arn/participants/:participantId
-//   - Closes any WHIP/WHEP transports owned by participantId on this pod.
+//   - Closes the participant's WHIP/WHEP transports in :arn on this pod,
+//     then takes the same cluster-wide path as the per-session disconnect
+//     (./disconnect-session.js revokeParticipant): a denylist entry, so
+//     every pod's DenyListWatcher closes its own copies and WHIP, WHEP and
+//     the stage socket refuse the participant while it lives (the kick
+//     sticks instead of the client simply reconnecting), and a
+//     `participant.disconnected` stage event on every pod.
+//   - Without the denylist (no Redis) the request is relayed to the
+//     channel's owner pod (../channels/ownerRouting.js), which holds the
+//     publisher's transports; the kick then does not stick.
 //   - Mirrors AWS IVS Stages `DisconnectParticipantCommand`.
+//   - Response: { ok, arn, participantId, transportsClosed,
+//     transportsAttempted, reason, denylisted } — the counts are this
+//     pod's; other pods close theirs asynchronously.
 //
 // DELETE /api/admin/channels/:arn/chat-users/:userId
 //   - Emits IVS-Chat USER_DISCONNECTED event into the chat WS room and
@@ -17,6 +29,8 @@
 
 const log = require('../../log').child({ subsystem: 'api-admin' });
 const { isOpsAuthorized } = require('../../auth/opsAuth');
+const { revokeParticipant } = require('./disconnect-session');
+const { relayToOwner } = require('../channels/ownerRouting');
 
 function opsAuthOrReject(req, res) {
   // Mirror the shared middleware's split between "misconfigured" (500) and
@@ -48,6 +62,10 @@ const disconnectParticipant = (deps) => async (req, res) => {
       return res.status(503).json({ error: 'transportManager not wired' });
     }
 
+    // No denylist to carry the kick to other pods: act on the owner pod.
+    if (!(deps.denyList && deps.denyList.connected)
+        && await relayToOwner(deps, arn, req, res, log)) return;
+
     const byParticipant = tm.getTransportsByParticipant();
     // Participant ids are only unique within a channel (two channels can each
     // have a `host`), so only close this participant's transports in :arn.
@@ -63,6 +81,8 @@ const disconnectParticipant = (deps) => async (req, res) => {
       }
     }
 
+    const { denylisted } = await revokeParticipant(deps, { arn, participantId, reason });
+
     res.status(200).json({
       ok: true,
       arn,
@@ -70,6 +90,7 @@ const disconnectParticipant = (deps) => async (req, res) => {
       transportsClosed: closed,
       transportsAttempted: targets.length,
       reason,
+      denylisted,
     });
   } catch (err) {
     log.error({ err: err.message }, 'disconnect participant failed');

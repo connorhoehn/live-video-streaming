@@ -28,6 +28,8 @@ const { sign: signParticipantToken } = require('../../auth/participantTokens');
 const { isServiceToken } = require('../../middleware/cognito-auth');
 const { validateWebhookTarget } = require('../../utils/webhookTarget');
 const { createRouteLimiter } = require('../../middleware/rateLimit');
+const { teardownChannel } = require('../channels/teardown');
+const { relayToOwner } = require('../channels/ownerRouting');
 const log = require('../../log').child({ subsystem: 'api-sessions' });
 
 const crypto = require('crypto');
@@ -471,6 +473,14 @@ module.exports = (deps) => {
   //   - hard=true OR no participantId → hard-end immediately; needs the
   //     service token even when the dev bypass is on (403 otherwise)
   // Returns: { sessionId, endedAt, durationMs, participantsRemaining? }
+  //
+  // Hard-end tears the channel down like DELETE /api/channels/:arn (stop and
+  // finalize the recording, taps, transports, room, ownership lease, chat
+  // state, then the row; src/api/channels/teardown.js) but KEEPS the
+  // recordings: the call's recording outlives the call, and platform-api
+  // reads it afterwards. The request is relayed to the channel's owner pod
+  // (src/api/channels/ownerRouting.js), which holds the recording and the
+  // transports; a channel nobody owns is ended here.
   router.post('/:id/end', serviceAuth, jsonBody, async (req, res) => {
     // (No reflective CORS any more: a browser sendBeacon cannot carry the
     // service token, so browser-direct calls are not a supported caller.)
@@ -491,6 +501,9 @@ module.exports = (deps) => {
         return res.json({ sessionId: arn, endedAt, durationMs: 0 });
       }
 
+      // On the owner pod, so the decrement below happens exactly once.
+      if (await relayToOwner(deps, arn, req, res, log)) return undefined;
+
       const createdAt = channel.createdAt ? new Date(channel.createdAt).getTime() : Date.now();
 
       // Soft-end path: participant departing, not last → just decrement.
@@ -508,11 +521,11 @@ module.exports = (deps) => {
         // Fall through to hard-end below.
       }
 
-      // Hard-end: delete channel + session record.
+      // Hard-end: session record, then the channel's teardown and its row.
       if (sessionStore && sessionStore.connected) {
         await sessionStore.end(arn).catch(() => undefined);
       }
-      await channelStore.delete(arn);
+      await teardownChannel(deps, arn, { removeRecordings: false, log });
 
       const endedAt = new Date().toISOString();
       const durationMs = Date.now() - createdAt;

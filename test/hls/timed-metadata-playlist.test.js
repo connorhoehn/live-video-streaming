@@ -182,57 +182,96 @@ describe('PutMetadata limits on the queue', () => {
   });
 });
 
+// Start a channel on a real HlsMuxer whose ffmpeg is a stand-in that records
+// its argv; returns that argv. `abr` turns on HLS_ABR_ENABLED (default
+// ladder, which has an audio-only rendition) before the muxer is built.
+async function ffmpegArgsFor({ abr = false, timedMetadataQueue = new TimedMetadataQueue() } = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hls-pdt-'));
+  const bin = path.join(tmp, 'bin');
+  fs.mkdirSync(bin);
+  const argsFile = path.join(tmp, 'ffmpeg-args.txt');
+  // A stand-in ffmpeg that records its argv and stays up like the real one.
+  fs.writeFileSync(path.join(bin, 'ffmpeg'), `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\nexec sleep 30\n`, { mode: 0o755 });
+
+  const router = {
+    id: 'r', rtpCapabilities: { codecs: [] },
+    async createPlainTransport() {
+      return {
+        id: 't1', closed: false, async connect() {},
+        async consume({ producerId }) {
+          return {
+            id: `c-${producerId}`, kind: 'audio', closed: false, producerPaused: false,
+            rtpParameters: { codecs: [{ mimeType: 'audio/opus', clockRate: 48000, channels: 2, payloadType: 100 }] },
+            async resume() {}, requestKeyFrame() {}, close() { this.closed = true; },
+          };
+        },
+        close() { this.closed = true; },
+      };
+    },
+  };
+  const savedAbr = process.env.HLS_ABR_ENABLED;
+  const savedLadder = process.env.HLS_LADDER;
+  if (abr) process.env.HLS_ABR_ENABLED = 'true'; else delete process.env.HLS_ABR_ENABLED;
+  delete process.env.HLS_LADDER;
+  const muxer = new HlsMuxer({
+    router,
+    transportManager: { transports: new Map() },
+    channelStore: { async get() { return null; } },
+    roomManager: { getRoom() { return null; } },
+    meshPipeManager: { pipedProducers: new Map([['p-audio', { roomId: ARN, kind: 'audio' }]]) },
+    timedMetadataQueue,
+    outputDir: path.join(tmp, 'hls'),
+  });
+  if (savedAbr === undefined) delete process.env.HLS_ABR_ENABLED; else process.env.HLS_ABR_ENABLED = savedAbr;
+  if (savedLadder !== undefined) process.env.HLS_LADDER = savedLadder;
+  const savedPath = process.env.PATH;
+  const savedLl = process.env.HLS_LOW_LATENCY;
+  process.env.PATH = `${bin}:${savedPath}`;
+  delete process.env.HLS_LOW_LATENCY;
+  try {
+    await muxer.ensureChannel(ARN);
+    const deadline = Date.now() + 3000;
+    while (!fs.existsSync(argsFile) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    return fs.readFileSync(argsFile, 'utf8').split('\n');
+  } finally {
+    process.env.PATH = savedPath;
+    if (savedLl !== undefined) process.env.HLS_LOW_LATENCY = savedLl;
+    await muxer.stopAll();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+// Every `-hls_flags` value in an ffmpeg argv.
+function hlsFlagValues(args) {
+  return args.flatMap((a, i) => (a === '-hls_flags' ? [args[i + 1]] : []));
+}
+
 describe('HlsMuxer with a timed-metadata queue', () => {
   it('asks ffmpeg for PROGRAM-DATE-TIME on the single-rendition playlist', async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hls-pdt-'));
-    const bin = path.join(tmp, 'bin');
-    fs.mkdirSync(bin);
-    const argsFile = path.join(tmp, 'ffmpeg-args.txt');
-    // A stand-in ffmpeg that records its argv and stays up like the real one.
-    fs.writeFileSync(path.join(bin, 'ffmpeg'), `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\nexec sleep 30\n`, { mode: 0o755 });
+    const flags = hlsFlagValues(await ffmpegArgsFor());
+    assert.strictEqual(flags.length, 1);
+    assert.ok(flags[0].split('+').includes('program_date_time'), `hls_flags was ${flags[0]}`);
+  });
 
-    const router = {
-      id: 'r', rtpCapabilities: { codecs: [] },
-      async createPlainTransport() {
-        return {
-          id: 't1', closed: false, async connect() {},
-          async consume({ producerId }) {
-            return {
-              id: `c-${producerId}`, kind: 'audio', closed: false, producerPaused: false,
-              rtpParameters: { codecs: [{ mimeType: 'audio/opus', clockRate: 48000, channels: 2, payloadType: 100 }] },
-              async resume() {}, requestKeyFrame() {}, close() { this.closed = true; },
-            };
-          },
-          close() { this.closed = true; },
-        };
-      },
-    };
-    const muxer = new HlsMuxer({
-      router,
-      transportManager: { transports: new Map() },
-      channelStore: { async get() { return null; } },
-      roomManager: { getRoom() { return null; } },
-      meshPipeManager: { pipedProducers: new Map([['p-audio', { roomId: ARN, kind: 'audio' }]]) },
-      timedMetadataQueue: new TimedMetadataQueue(),
-      outputDir: path.join(tmp, 'hls'),
-    });
-    const savedPath = process.env.PATH;
-    const savedLl = process.env.HLS_LOW_LATENCY;
-    process.env.PATH = `${bin}:${savedPath}`;
-    delete process.env.HLS_LOW_LATENCY;
-    try {
-      await muxer.ensureChannel(ARN);
-      const deadline = Date.now() + 3000;
-      while (!fs.existsSync(argsFile) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
-      const args = fs.readFileSync(argsFile, 'utf8').split('\n');
-      const flags = args[args.indexOf('-hls_flags') + 1];
-      assert.ok(flags.split('+').includes('program_date_time'), `hls_flags was ${flags}`);
-    } finally {
-      process.env.PATH = savedPath;
-      if (savedLl !== undefined) process.env.HLS_LOW_LATENCY = savedLl;
-      await muxer.stopAll();
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
+  it('asks ffmpeg for PROGRAM-DATE-TIME on every ABR rendition', async () => {
+    const flags = hlsFlagValues(await ffmpegArgsFor({ abr: true }));
+    assert.ok(flags.length >= 1, 'ABR outputs written');
+    for (const f of flags) assert.ok(f.split('+').includes('program_date_time'), `hls_flags was ${f}`);
+  });
+
+  it('buildAbrOutputs adds program_date_time to video and audio renditions only when asked', () => {
+    const { buildAbrOutputs } = HlsMuxer._internal;
+    const ladder = [
+      { name: '720p', height: 720, width: 1280, bitrate: 2500000 },
+      { name: 'audio', audioOnly: true, bitrate: 96000 },
+    ];
+    const withPdt = hlsFlagValues(buildAbrOutputs({ ladder, dir: '/tmp/x', hasVideo: true, hasAudio: true, programDateTime: true }));
+    assert.deepStrictEqual(withPdt, [
+      'delete_segments+independent_segments+program_date_time',
+      'delete_segments+independent_segments+program_date_time',
+    ]);
+    const without = hlsFlagValues(buildAbrOutputs({ ladder, dir: '/tmp/x', hasVideo: true, hasAudio: true }));
+    assert.deepStrictEqual(without, ['delete_segments+independent_segments', 'delete_segments+independent_segments']);
   });
 });
 

@@ -196,6 +196,20 @@ export interface LvsAudioLevelsEvent {
   }>;
 }
 
+/**
+ * Timed metadata from the broadcaster (LVS `timed.metadata`, AWS IVS
+ * PutMetadata). `payload` is the raw string, not percent-encoded (HLS
+ * viewers receive the same entry percent-encoded in an EXT-X-DATERANGE with
+ * the same `id`). `startDate` is the ISO-8601 time it applies to; it can be
+ * a little ahead of now.
+ */
+export interface LvsTimedMetadataEvent {
+  id: string;
+  payload: string;
+  startDate: string | null;
+  channelArn: string | null;
+}
+
 export interface LvsConnectionQualityStats {
   /** Fraction of packets lost (0–1). */
   packetLossRate: number;
@@ -291,6 +305,8 @@ export interface LvsClientEvents {
   audioLevels: (e: LvsAudioLevelsEvent) => void;
   /** The server's dominant speaker changed (the local participant included). */
   activeSpeakerChanged: (e: LvsActiveSpeakerEvent) => void;
+  /** Timed metadata the broadcaster sent (LVS `timed.metadata`). */
+  timedMetadata: (e: LvsTimedMetadataEvent) => void;
   connectionQualityChanged: (e: LvsConnectionQualityEvent) => void;
   connectionStateChanged: (state: LvsConnectionState) => void;
   recordingStateChanged: (e: LvsRecordingStateEvent) => void;

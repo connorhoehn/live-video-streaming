@@ -914,7 +914,10 @@ function makeWhipHandler(deps) {
             // Expected, self-resolving: DTLS still handshaking, or a
             // conversation channel waiting for its second participant. The
             // K14 tick re-drives both.
-            const expected = err && (err.code === 'NO_PRODUCERS' || err.code === 'AWAITING_PARTICIPANTS');
+            // LOCK_UNAVAILABLE: the coordination lock's Redis is down;
+            // RecordingManager already logged it and the tick retries.
+            const expected = err && (err.code === 'NO_PRODUCERS' || err.code === 'AWAITING_PARTICIPANTS'
+              || err.code === 'LOCK_UNAVAILABLE');
             if (!expected) req.log.error({ err: err.message }, 'WHIP recording start failed');
           });
       }
@@ -1040,19 +1043,13 @@ function isRecordingId(id) {
   return typeof id === 'string' && RECORDING_ID_RE.test(id);
 }
 
-// Resolve `<root>/<arn's directory>/...segments` (same arn → directory
-// mapping as RecordingManager), or null when the result would leave the
-// channel's directory, or the channel directory would be the root or outside
-// it (an arn of '.' or '..' survives the character filter). Route params are
-// already percent-decoded, so `..%2F` arrives here as `../`.
-function channelRecordingPath(root, arn, ...segments) {
-  const base = path.resolve(root);
-  const channelDir = path.resolve(base, String(arn).replace(/[^a-zA-Z0-9._-]/g, '_'));
-  if (path.dirname(channelDir) !== base || channelDir === base) return null;
-  const p = path.resolve(channelDir, ...segments);
-  if (p !== channelDir && !p.startsWith(channelDir + path.sep)) return null;
-  return p;
-}
+// channelRecordingPath(root, arn, ...segments): `<root>/<arn's directory>/...`
+// or null when it would leave the channel's directory (./teardown.js).
+const { channelRecordingPath, teardownChannel } = require('./teardown');
+
+// PUT /:arn/recording-config waits this long for the recording start it
+// triggers, so a start the coordination lock refused can be reported.
+const RECORDING_CONFIG_START_WAIT_MS = 3000;
 
 function dvrCors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -1223,12 +1220,23 @@ module.exports = (deps) => {
   const tapCreateRateLimit = createRouteLimiter(deps, 'tap.create');
   const chatBanRateLimit = createRouteLimiter(deps, 'chat.ban');
   const chatEventRateLimit = createRouteLimiter(deps, 'chat.event');
+  const timedMetadataRateLimit = createRouteLimiter(deps, 'timed.metadata');
+  const clipCreateRateLimit = createRouteLimiter(deps, 'clip.create');
 
   // Phase 3: redirect ARN-scoped requests to the owning pod if different.
-  // Applies ONLY to routes that reach live producer/recording/thumbnail state;
-  // channel CRUD (create/list/get/delete) is safe on any pod since it only
-  // hits Redis. Skip when the request is already a proxy (X-Sfu-Proxied: 1)
-  // to prevent redirect loops between pods.
+  // Applies ONLY to routes that reach live producer/recording/thumbnail
+  // state; channel create/list/get are safe on any pod since they only hit
+  // Redis, while channel DELETE tears down the owner's live state and is
+  // routed (OWNED_METHOD_PATTERNS). Skip when the request is already a
+  // signed proxy hop to prevent redirect loops between pods.
+  //
+  // A routed request gets 307 to /api/proxy/<owner>/<original path>; the
+  // client re-sends method and body there (307 preserves both) and that
+  // pod relays it to the owner with the raw body (express.raw on the proxy
+  // route, src/handlers/api/index.js), so JSON bodies survive the hop. The
+  // relaying pod signs the hop only when its own view agrees the target
+  // owns the channel; an unsigned hop arriving at the owner is routed
+  // again, resolves to the owner itself, and is served there.
   //
   // WHIP POST redirects only when an existing owner already holds the channel.
   // If the ownership key is absent (resolve → null), the POST falls through
@@ -1261,7 +1269,22 @@ module.exports = (deps) => {
     // job's local FS reads succeed.
     /^\/[^\/]+\/recordings\/[^\/]+\/compose$/,
     /^\/[^\/]+\/recordings\/[^\/]+\/compose\/[^\/]+$/,
+    // Timed metadata is queued in the memory of the pod that runs the
+    // channel's HLS muxer, i.e. the owner.
+    /^\/[^\/]+\/timed-metadata$/,
+    // StopStream (POST /api/channels/:arn/stream/stop, mounted after this
+    // router in src/handlers/api/index.js but still passing through this
+    // middleware): the producers and transports it closes live on the owner.
+    /^\/[^\/]+\/stream\/stop$/,
   ];
+  // Method-specific owner routes: the path alone also names a route that is
+  // safe on any pod. DELETE /:arn tears down the channel's live state, which
+  // only the owner holds (GET /:arn reads Redis and stays local).
+  const OWNED_METHOD_PATTERNS = [
+    { method: 'DELETE', re: /^\/[^\/]+\/?$/ },
+  ];
+  const isOwnedRoute = (req) => OWNED_PATTERNS.some((re) => re.test(req.path))
+    || OWNED_METHOD_PATTERNS.some((p) => p.method === req.method && p.re.test(req.path));
   r.use(async (req, res, next) => {
     try {
       if (!channelOwnership || !deps.redisMesh || !deps.redisMesh.connected) return next();
@@ -1276,7 +1299,7 @@ module.exports = (deps) => {
       // — not 307 them to the channel owner. This is how the per-pod
       // port-forwards expose real cross-pod consumer placement in the UI.
       if (req.headers['x-sfu-direct'] === '1' || (req.query && req.query.direct === '1')) return next();
-      if (!OWNED_PATTERNS.some((re) => re.test(req.path))) return next();
+      if (!isOwnedRoute(req)) return next();
       // First segment of the path is the ARN (URL-encoded).
       const firstSeg = req.path.split('/').filter(Boolean)[0];
       if (!firstSeg) return next();
@@ -1723,7 +1746,7 @@ module.exports = (deps) => {
 
   // Timed-metadata injection (hub#141): payload appears as #EXT-X-DATERANGE on
   // the next playlist serve. Admin-token gated.
-  r.post('/:arn/timed-metadata', express.json({ limit: '4kb' }), timedMetadataPost(deps));
+  r.post('/:arn/timed-metadata', timedMetadataRateLimit, express.json({ limit: '4kb' }), timedMetadataPost(deps));
 
   // Chat tokens (hub#140): mints short-lived RS256 JWTs with chat capabilities
   // (SEND_MESSAGE/DELETE_MESSAGE/DISCONNECT_USER). Admin-token gated.
@@ -2402,12 +2425,40 @@ module.exports = (deps) => {
       // If enabling while a stream is active on this pod, kick off recording now
       // instead of waiting for the next WHIP publish. Silent on NO_PRODUCERS (the
       // stream may be live on a different pod, which will pick up the config via Redis).
+      //
+      // A start refused because the coordination lock's Redis is down
+      // (LOCK_UNAVAILABLE) is reported to the caller: 503 + Retry-After, the
+      // config itself is saved. The start's outcome is awaited for at most
+      // RECORDING_CONFIG_START_WAIT_MS; a start still running after that
+      // (ffmpeg spawning) is left to finish and the update answers 200.
       if (enabled && recordingManager) {
-        recordingManager.startRecording(arn)
-          .catch(err => {
-            const expected = err && (err.code === 'NO_PRODUCERS' || err.code === 'AWAITING_PARTICIPANTS');
-            if (!expected) log.error({ err: err.message }, 'recording config-triggered start failed');
-          });
+        const start = recordingManager.startRecording(arn).then(() => null, (err) => err);
+        const startErr = await Promise.race([
+          start,
+          new Promise((resolve) => {
+            const t = setTimeout(() => resolve(null), RECORDING_CONFIG_START_WAIT_MS);
+            if (typeof t.unref === 'function') t.unref();
+          }),
+        ]);
+        // A start that fails after the wait is still logged.
+        start.then((err) => {
+          if (!err || err === startErr) return;
+          const expected = err.code === 'NO_PRODUCERS' || err.code === 'AWAITING_PARTICIPANTS'
+            || err.code === 'LOCK_UNAVAILABLE';
+          if (!expected) log.error({ err: err.message }, 'recording config-triggered start failed');
+        });
+        if (startErr) {
+          if (startErr.code === 'LOCK_UNAVAILABLE') {
+            res.setHeader('Retry-After', '5');
+            return res.status(503).json({
+              error: 'recording not started: the coordination lock is unavailable; retry',
+              code: 'LOCK_UNAVAILABLE',
+              configSaved: true,
+            });
+          }
+          const expected = startErr.code === 'NO_PRODUCERS' || startErr.code === 'AWAITING_PARTICIPANTS';
+          if (!expected) log.error({ err: startErr.message }, 'recording config-triggered start failed');
+        }
       } else if (!enabled && recordingManager) {
         recordingManager.stopRecording(arn).catch(() => {});
       }
@@ -2513,8 +2564,9 @@ module.exports = (deps) => {
   // DELETE /:arn — cascade-delete a channel. Stops any in-flight recording,
   // closes producers/consumers/transports, releases the ChannelRouter lease,
   // purges recording metadata + on-disk recording files for this channel,
-  // and finally removes the channelStore entry. Webhooks fire after each
-  // sub-teardown so observers can react.
+  // and finally removes the channelStore entry; `channel.deleted` fires
+  // once the row is gone. On a multi-pod cluster the request is answered by
+  // the channel's owner pod (OWNED_METHOD_PATTERNS above).
   //
   // Designed so the operator never has to chase down stranded Redis keys or
   // pod-local files when nuking a room — the demo's "delete this room and
@@ -2527,76 +2579,13 @@ module.exports = (deps) => {
       // 0. Nothing is torn down or removed for a channel that does not exist.
       if (!(await channelStore.get(arn))) return res.status(404).json({ error: 'not found' });
 
-      // 1. Stop any active recording first so ffmpeg finalizes before its
-      //    output files are deleted (avoids a half-written mp4 lingering).
-      if (deps.recordingManager) {
-        try { await deps.recordingManager.stopRecording(arn); } catch (_) {}
-      }
-
-      // 1b. Delete this channel's taps on this pod: deleteTap() kills the
-      //     tap's ffmpeg, closes its plain transports (which are not in the
-      //     arn transport index closeRoomTransports() walks) and removes
-      //     the persisted tap record.
-      if (tapManager && typeof tapManager.listTaps === 'function') {
-        for (const tap of tapManager.listTaps(arn) || []) {
-          try { await tapManager.deleteTap(tap.tapId); } catch (e) {
-            req.log.warn({ arn, tapId: tap.tapId, err: e.message }, 'channel delete: deleting tap failed');
-          }
-        }
-      }
-
-      // 2. Close this channel's publisher and viewer transports; closing a
-      //    transport closes its producers and consumers.
-      const tm = deps.transportManager;
-      if (tm && typeof tm.closeRoomTransports === 'function') {
-        try { await tm.closeRoomTransports(arn); } catch (e) {
-          req.log.warn({ arn, err: e.message }, 'channel delete: closing transports failed');
-        }
-      }
-
-      // 3. Tear down the room (participants + producer map) in roomManager.
-      if (deps.roomManager) {
-        try {
-          const room = deps.roomManager.getRoom(arn);
-          if (room) {
-            for (const pid of room.participants.keys()) {
-              try { await deps.roomManager.leaveRoom(pid, arn); } catch (_) {}
-            }
-            try { await deps.roomManager.deleteRoom(arn); } catch (_) {}
-          }
-        } catch (_) {}
-      }
-
-      // 4. Release the ChannelRouter ownership lease so the next claim
-      //    doesn't see a phantom owner.
-      if (deps.channelRouter) {
-        try { await deps.channelRouter.release(arn); } catch (_) {}
-      }
-
-      // 5. Purge recording metadata in Redis + on-disk recording dir.
-      const redisClient = channelStore && channelStore.redis && channelStore.redis.client;
-      if (redisClient && redisClient.connected !== false) {
-        try { await redisClient.del(`recordings:${arn}`); } catch (_) {}
-      }
-      const recordingDir = deps.recordingDir
-        || (deps.recordingManager && deps.recordingManager.outputDir);
-      // channelRecordingPath() is null when the arn maps to the root or
-      // outside it (e.g. '..'), so this never removes more than one channel.
-      const channelDir = recordingDir && channelRecordingPath(recordingDir, arn);
-      if (channelDir) {
-        try { fs.rmSync(channelDir, { recursive: true, force: true }); } catch (_) {}
-      }
-
-      // 5b. Chat state stored for the channel (history, slow mode, bans).
-      if (deps.chatHub && typeof deps.chatHub.purgeChannel === 'function') {
-        try { await deps.chatHub.purgeChannel(arn); } catch (e) {
-          req.log.warn({ arn, err: e.message }, 'channel delete: purging chat state failed');
-        }
-      }
-
-      // 6. Finally remove the channel itself.
-      const ok = await channelStore.delete(arn);
-      if (!ok) return res.status(404).json({ error: 'not found' });
+      // Stop the recording, delete taps, close transports, tear down the
+      // room, release ownership, remove the channel's recordings and chat
+      // state, then the row (./teardown.js; shared with session end, which
+      // keeps recordings). Runs on the owner pod: OWNED_METHOD_PATTERNS
+      // routes a DELETE to it; a channel nobody owns is torn down here.
+      const { deleted } = await teardownChannel(deps, arn, { removeRecordings: true, log: req.log });
+      if (!deleted) return res.status(404).json({ error: 'not found' });
       if (deps.webhookDispatcher) {
         deps.webhookDispatcher.emit(arn, 'channel.deleted', {}).catch(() => {});
       }
@@ -2720,7 +2709,7 @@ module.exports = (deps) => {
   });
 
   // Clips API (hub#791) — trim segments from live or recorded streams
-  r.post('/:arn/clips', publisherAuth, express.json({ limit: '4kb' }), createClip(deps));
+  r.post('/:arn/clips', clipCreateRateLimit, publisherAuth, express.json({ limit: '4kb' }), createClip(deps));
   r.get('/:arn/clips', readAuth, listClips(deps));
   r.get('/:arn/clips/:clipId', readAuth, getClip(deps));
   r.get('/:arn/clips/:clipId/download', mediaReadAuth, downloadClip(deps));

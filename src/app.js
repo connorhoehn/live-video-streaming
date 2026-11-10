@@ -505,6 +505,9 @@ class Application {
         closedTransports
       }, 'primary worker restart complete');
     } catch (error) {
+      // The pool refuses to create workers once shutdown has begun; retrying
+      // would only log an error every 5s until the process exits.
+      if (error && error.code === 'POOL_CLOSING') return;
       log.error({ err: error.message, stack: error.stack }, 'failed to restart MediaSoup worker');
       setTimeout(() => this.restartWorker(), 5000);
     }

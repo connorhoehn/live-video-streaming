@@ -39,6 +39,54 @@ function opsAuthOrReject(req, res) {
   return true;
 }
 
+/**
+ * The cluster-wide half of a kick, shared with DisconnectParticipant
+ * (./disconnect.js): run after the caller closed what it holds locally.
+ *
+ *   - Denylist (hub#1249): every pod's DenyListWatcher closes its OWN
+ *     matching transports in the channel (publisher, viewer, screen share,
+ *     and the token's other identities), and WHIP, WHEP and the stage
+ *     socket refuse the participant while the entry lives (24h default).
+ *     A participant may have N transports across N pods after a multi-WHIP
+ *     fan-out; one call reaches all of them. broadcast:true makes the
+ *     entry visible to peer pods via the deny-list pub/sub topic.
+ *   - `participant.disconnected` on the stage-WS bus (all pods), so other
+ *     subscribers see the kick. The kicked participant's own stage socket
+ *     does not receive it (stageWsServer drops participant.* frames about
+ *     the subscriber itself); it sees its transports close instead, and
+ *     the denylist refuses its reconnects.
+ *
+ * @returns {Promise<{ denylisted: boolean }>}  false when the denylist is
+ *   unavailable (no Redis), or the entry already existed.
+ */
+async function revokeParticipant(deps, { arn, participantId, transportId, reason }) {
+  let denylisted = false;
+  if (deps.denyList && deps.denyList.connected && participantId) {
+    try {
+      denylisted = await deps.denyList.add(arn, participantId, {
+        reason: reason || 'admin disconnect',
+      });
+    } catch (err) {
+      log.warn({ err: err.message, arn, participantId }, 'denyList.add failed (non-fatal)');
+    }
+  }
+
+  const hub = deps.streamEventsHub;
+  if (hub && typeof hub.emit === 'function' && participantId) {
+    try {
+      hub.emit(arn, 'participant.disconnected', {
+        participantId,
+        ...(transportId ? { transportId } : {}),
+        reason,
+        source: 'admin-disconnect',
+      });
+    } catch (err) {
+      log.warn({ err: err.message, arn, transportId }, 'streamEventsHub.emit failed (non-fatal)');
+    }
+  }
+  return { denylisted };
+}
+
 const disconnectSession = (deps) => async (req, res) => {
   try {
     if (!opsAuthOrReject(req, res)) return;
@@ -76,40 +124,9 @@ const disconnectSession = (deps) => async (req, res) => {
       }
     }
 
-    // hub#1249 third quarter: write the participant to the denylist so
-    // every pod's DenyListWatcher closes its OWN matching transports.
-    // This is the cluster-wide propagation path — a participant may have
-    // N transports across N pods after a multi-WHIP fan-out, and the
-    // admin only needs to hit one endpoint. broadcast:true makes the
-    // entry visible to peer pods via the deny-list pub/sub topic.
-    let denylisted = false;
-    if (deps.denyList && deps.denyList.connected && participantId) {
-      try {
-        denylisted = await deps.denyList.add(arn, participantId, {
-          reason: reason || 'admin disconnect',
-        });
-      } catch (err) {
-        log.warn({ err: err.message, arn, participantId }, 'denyList.add failed (non-fatal)');
-      }
-    }
-
-    // Fan a participant.disconnected event so other channel subscribers
-    // see the kick. The affected participant's own stage-WS subscriber
-    // sees it too — clients should treat receipt of this event with
-    // their own participantId as terminal (close the LvsClient).
-    const hub = deps.streamEventsHub;
-    if (hub && typeof hub.emit === 'function' && participantId) {
-      try {
-        hub.emit(arn, 'participant.disconnected', {
-          participantId,
-          transportId,
-          reason,
-          source: 'admin-disconnect',
-        });
-      } catch (err) {
-        log.warn({ err: err.message, arn, transportId }, 'streamEventsHub.emit failed (non-fatal)');
-      }
-    }
+    const { denylisted } = participantId
+      ? await revokeParticipant(deps, { arn, participantId, transportId, reason })
+      : { denylisted: false };
 
     log.info({
       arn, transportId, participantId, reason,
@@ -130,4 +147,4 @@ const disconnectSession = (deps) => async (req, res) => {
   }
 };
 
-module.exports = { disconnectSession };
+module.exports = { disconnectSession, revokeParticipant };

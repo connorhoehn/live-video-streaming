@@ -24,20 +24,22 @@
 //   Returns { arn, stoppedAt } on success.
 //   404 if no owner is known, 409 if the channel is already OFFLINE.
 //
-//   Auth: admin token only.
+//   Auth: the ops credential (OPS_TOKEN; ADMIN_TOKEN only while OPS_TOKEN is
+//   unset — src/auth/opsAuth.js), like every other destructive operator
+//   action. The read-tier admin token is refused once OPS_TOKEN is set.
 //
-// NOTE: these routes are NOT in the OWNED_PATTERNS middleware list — GetStream
-// is safe on any pod (reads channelStore + local roomManager state), and
-// StopStream intentionally acts on the local pod's state without redirecting.
-// If the channel is owned by a different pod the caller should direct the
-// request there via the proxy layer; for now the handler returns 409/404 with
-// an informative error rather than silently succeeding on a pod with no room.
+// Routing: StopStream is in the OWNED_PATTERNS list in ./index.js, so on a
+// multi-pod cluster a request that lands on a non-owner pod is redirected
+// (307 → /api/proxy/<owner>/...) to the pod that holds the producers. The
+// 409 "no active stream on this pod" below remains for the cases where the
+// redirect cannot run (Redis down, an owner that is not alive). GetStream is
+// not routed: it reads channelStore plus local room and piped-producer state.
 
 'use strict';
 
 const { safeEqual } = require('../../auth/safeEqual');
 const log = require('../../log').child({ subsystem: 'api-stream-actions' });
-const { isAuthorized } = require('../../auth/adminAuth');
+const { isOpsAuthorized } = require('../../auth/opsAuth');
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -222,9 +224,12 @@ function stopStream(deps) {
     const arn = decodeURIComponent(req.params.arn);
     req.log = req.log.child({ arn, endpoint: 'stop-stream' });
 
-    // Auth: admin token only — StopStream is a destructive moderation action.
-    if (!isAuthorized(req)) {
-      return res.status(401).json({ error: 'admin token required' });
+    // Auth: ops credential — StopStream is a destructive moderation action.
+    if (!process.env.OPS_TOKEN && !process.env.ADMIN_TOKEN) {
+      return res.status(500).json({ error: 'server misconfigured: OPS_TOKEN (or ADMIN_TOKEN fallback) unset' });
+    }
+    if (!isOpsAuthorized(req)) {
+      return res.status(401).json({ error: 'ops token required' });
     }
 
     // Channel existence check.
@@ -263,9 +268,10 @@ function stopStream(deps) {
     // Liveness check on this pod's local room state.
     const { live } = inspectLiveness(deps, arn);
     if (!live) {
-      // Owner exists in the registry but no active producers on this pod.
-      // Could mean the request landed on a non-owner pod. Return 409 rather
-      // than silently succeeding so the caller can proxy to the owner.
+      // Owner exists in the registry but no active producers on this pod:
+      // either the stream already ended, or the request reached a non-owner
+      // pod without being routed (see Routing above). 409 rather than a
+      // silent success; ownerNodeId says where the stream lives.
       return res.status(409).json({
         error: 'channel has no active stream on this pod',
         ownerNodeId,

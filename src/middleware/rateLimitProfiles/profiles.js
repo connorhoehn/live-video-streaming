@@ -45,6 +45,8 @@ const MESSAGES = Object.freeze({
   'channel.create': 'Too many channel create requests.',
   'channel.delete': 'Too many channel delete requests.',
   'session.lifecycle': 'Too many session requests.',
+  'timed.metadata': 'Too many timed-metadata requests.',
+  'clip.create': 'Too many clip requests.',
 });
 
 // Failed or missing credentials on a credentialed route: 30 a minute per
@@ -85,6 +87,11 @@ const ANON = 30;
  * channel.create / channel.delete / session.lifecycle: ops or service
  *                credentials only (exempt), so in practice these gate failed
  *                attempts per address; 60/min for any other verified caller.
+ * timed.metadata 300/min per identity: the stream-key holder's whole budget
+ *                for the channel is 5/s (the AWS IVS PutMetadata quota, also
+ *                enforced per channel by the queue), i.e. 300 a minute.
+ * clip.create    10/min per identity: each clip runs an ffmpeg trim of a
+ *                recording; real use is a handful per stream.
  */
 const production = {
   name: 'production',
@@ -107,6 +114,8 @@ const production = {
     'channel.create':    { windowMs: MINUTE, max: 60,  addressMax: ANON, key: 'identity' },
     'channel.delete':    { windowMs: MINUTE, max: 60,  addressMax: ANON, key: 'identity' },
     'session.lifecycle': { windowMs: MINUTE, max: 60,  addressMax: ANON, key: 'identity' },
+    'timed.metadata':    { windowMs: MINUTE, max: 300, addressMax: ANON, key: 'identity' },
+    'clip.create':       { windowMs: MINUTE, max: 10,  addressMax: 10,   key: 'identity' },
   },
   exempt: { serverCredentials: true },
 };

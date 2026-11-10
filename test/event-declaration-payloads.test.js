@@ -341,6 +341,16 @@ const FIXTURES = [
     },
   },
   {
+    event: 'sfu.timed.metadata',
+    site: 'api/channels/timedMetadata.js post — hub.emit after the entry is accepted (JSON payload, stored as its string)',
+    payload: {
+      channelArn: ARN,
+      id: '9f2c4e1a7b3d5f60',
+      payload: '{"question":"Who wins?","options":["A","B"]}',
+      startDate: '2026-11-09T12:00:00.000Z',
+    },
+  },
+  {
     event: 'sfu.active-speaker.changed',
     site: 'managers/ActiveSpeakerManager.js _recomputeDominant — new dominant speaker, token carried a user id',
     payload: { channelArn: ARN, participantId: 'member-1', producerId: 'p-a1', userId: 'user-1' },

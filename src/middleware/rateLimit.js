@@ -202,9 +202,10 @@ class RateLimitStore {
   }
 }
 
-// Optional metric hook: src/observability/metrics.js does not declare an
-// HTTP rate-limit counter yet. When it exports incHttpRateLimited this
-// starts reporting without a change here.
+// Metric hook: src/observability/metrics.js exports incHttpRateLimited
+// (counter lvs_http_rate_limited_total, route label = the profile route
+// name). Looked up lazily and optional, so a rig without prom-client still
+// limits; a metrics failure never affects the request.
 let _metrics;
 function metrics() {
   if (_metrics !== undefined) return _metrics;

@@ -7,7 +7,7 @@
 // swapped (see src/cluster/coordination.js).
 //
 // Forwards all methods + bodies and the end-to-end request headers the
-// destination's handlers read (FORWARDED_HEADERS). Hop-by-hop headers and
+// destination's handlers read (FORWARDED_REQUEST_HEADERS). Hop-by-hop headers and
 // any inter-pod hop marker the CLIENT sent are never forwarded.
 //
 // The target node is chosen by the caller, so this pod vouches for the hop
@@ -19,39 +19,12 @@
 const http = require('http');
 const interPodHop = require('../cluster/interPodHop');
 
-// End-to-end request headers forwarded to the target pod: everything the
-// channel/recording handlers read (grep `req.headers[` under src/api and
-// src/auth), conditional-request and idempotency headers (WHEP ICE restart
-// keys on If-Match), and trace context.
-const FORWARDED_HEADERS = [
-  'content-type',
-  'authorization',
-  'range',
-  'if-match',
-  'if-none-match',
-  'idempotency-key',
-  'traceparent',
-  'tracestate',
-  'prefer-layer',
-  'x-sfu-direct',
-  'accept',
-  'user-agent',
-  (process.env.OTLP_HEAD_SAMPLE_HEADER || 'x-trace-sample').toLowerCase(),
-];
-
-function _forwardedHeaders(req) {
-  const out = {};
-  const inbound = req.headers || {};
-  for (const name of FORWARDED_HEADERS) {
-    const v = inbound[name];
-    if (v !== undefined && v !== null && v !== '') out[name] = v;
-  }
-  // Keep the client address visible to the target (rate limits, logs).
-  const peer = req.socket && req.socket.remoteAddress;
-  const xff = inbound['x-forwarded-for'];
-  if (xff || peer) out['x-forwarded-for'] = [xff, peer].filter(Boolean).join(', ');
-  return out;
-}
+// End-to-end request headers forwarded to the target pod: the one list every
+// forwarder uses (src/utils/constants.js FORWARDED_REQUEST_HEADERS —
+// everything the channel/recording handlers read, conditional-request and
+// idempotency headers, trace context), plus `x-forwarded-for` extended with
+// this hop's peer address.
+const { forwardedRequestHeaders } = require('../utils/constants');
 
 const CHANNEL_PATH_RE = /^\/api\/channels\/([^/?#]+)(?:[/?#]|$)/;
 
@@ -116,7 +89,7 @@ module.exports = ({ coordination }) => async (req, res) => {
     const subPath = tail.startsWith('/') ? tail.slice(1) : tail;
 
     const upstreamPath = '/' + subPath + qs;
-    const headers = _forwardedHeaders(req);
+    const headers = forwardedRequestHeaders(req);
     if (await _targetOwnsChannel(coordination, nodeId, upstreamPath)) {
       Object.assign(headers, interPodHop.signHeaders({
         method: req.method,

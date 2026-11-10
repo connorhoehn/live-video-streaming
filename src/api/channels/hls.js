@@ -91,6 +91,14 @@ async function blockUntilReady(playlistPath, wantMsn, wantPart, maxWaitMs = 5000
   try { return await fsp.readFile(playlistPath, 'utf8'); } catch (_) { return null; }
 }
 
+// Timed metadata reaches HLS playlists as DATERANGE unless the in-band ID3
+// injector (HLS_INBAND_METADATA_ENABLED, hub#148) consumes the queue at
+// segment-write time instead — injecting both would double-serve.
+function dateRangeInjectionOn(deps) {
+  return Boolean(deps.timedMetadataQueue)
+    && !require('../../config/flags').HLS_INBAND_METADATA_ENABLED;
+}
+
 const playlist = (deps) => async (req, res) => {
   try {
     const arn = decodeURIComponent(req.params.arn);
@@ -165,8 +173,7 @@ const playlist = (deps) => async (req, res) => {
     // not on the master — skip injection there. When HLS_INBAND_METADATA_ENABLED
     // is on (hub#148), the segment-injector consumes the queue at segment-write
     // time, so DATERANGE injection here would double-serve. Skip in that mode.
-    const inbandOn = require('../../config/flags').HLS_INBAND_METADATA_ENABLED;
-    const injectAllowed = playlistName === 'playlist.m3u8' && deps.timedMetadataQueue && !inbandOn;
+    const injectAllowed = playlistName === 'playlist.m3u8' && dateRangeInjectionOn(deps);
     let outBody = body;
     if (outBody == null) {
       try { outBody = await fsp.readFile(playlistPath, 'utf8'); } catch (_) { outBody = null; }
@@ -233,6 +240,15 @@ const segment = (deps) => async (req, res) => {
     res.setHeader('Content-Type', ctype);
     // Playlists are short-lived; segments are immutable.
     res.setHeader('Cache-Control', seg.endsWith('.m3u8') ? 'public, max-age=1' : 'public, max-age=600');
+    // ABR rendition playlists (1080p.m3u8, …) are media playlists served
+    // through this catch-all: they get the same timed-metadata DATERANGE
+    // tags as the single-rendition playlist route. The master playlist has
+    // no segments, so injectDateranges() leaves it unchanged.
+    if (seg.endsWith('.m3u8') && seg !== 'master.m3u8' && dateRangeInjectionOn(deps)) {
+      const text = await fsp.readFile(segPath, 'utf8');
+      const entries = deps.timedMetadataQueue.active(arn);
+      return res.send(entries.length > 0 ? injectDateranges(text, entries) : text);
+    }
     fs.createReadStream(segPath).pipe(res);
   } catch (err) {
     log.error({ err: err.message }, 'HLS segment failed');

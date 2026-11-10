@@ -142,8 +142,8 @@ const IDENTITY_ROUTES = ROUTES.filter((r) => production.routes[r].key === 'ident
 describe('identity-keyed route limits', () => {
   it('covers the control-plane routes', () => {
     assert.deepStrictEqual(IDENTITY_ROUTES.sort(), [
-      'channel.create', 'channel.delete', 'chat.ban', 'chat.event', 'key.rotate',
-      'recording.compose', 'session.lifecycle', 'tap.create',
+      'channel.create', 'channel.delete', 'chat.ban', 'chat.event', 'clip.create', 'key.rotate',
+      'recording.compose', 'session.lifecycle', 'tap.create', 'timed.metadata',
       'token.chat', 'token.participant', 'token.playback',
     ]);
   });

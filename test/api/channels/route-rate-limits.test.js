@@ -13,6 +13,7 @@
  *   - WHEP trickle and layer requests have their own per-transport budget,
  *     separate from WHEP subscribe
  *   - the session lifecycle routes share one budget; end is not limited
+ *   - timed metadata and clip creation are limited ahead of auth
  *
  * Every request in this file comes from 127.0.0.1, so each test uses a
  * route family no other test touches.
@@ -153,6 +154,22 @@ describe('channel create and delete (channel.create, channel.delete)', () => {
     assert.ok(statuses.every((s) => s === 403), `refused by auth: ${statuses}`);
     assertLimited(await call('DELETE', A, { token: 'nope' }), 'delete');
     assert.notEqual((await call('DELETE', `/api/channels/${enc('arn:unknown')}`, { token: ADMIN })).status, 429);
+  });
+});
+
+describe('timed metadata and clips (timed.metadata, clip.create)', () => {
+  it('POST /:arn/timed-metadata with failing credentials stops at addressMax', async () => {
+    const { addressMax } = production.routes['timed.metadata'];
+    const statuses = await spend(addressMax, () => call('POST', `${A}/timed-metadata`, { token: 'forged', body: { payload: 'x' } }));
+    assert.ok(statuses.every((s) => s === 401 || s === 403), `refused by auth: ${statuses}`);
+    assertLimited(await call('POST', `${A}/timed-metadata`, { token: 'forged', body: { payload: 'x' } }), 'timed metadata');
+  });
+
+  it('POST /:arn/clips with failing credentials stops at addressMax', async () => {
+    const { addressMax } = production.routes['clip.create'];
+    const statuses = await spend(addressMax, () => call('POST', `${A}/clips`, { token: 'forged', body: {} }));
+    assert.ok(statuses.every((s) => s === 401 || s === 403), `refused by auth: ${statuses}`);
+    assertLimited(await call('POST', `${A}/clips`, { token: 'forged', body: {} }), 'clip');
   });
 });
 

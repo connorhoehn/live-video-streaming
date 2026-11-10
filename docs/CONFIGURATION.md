@@ -2,7 +2,7 @@
 
 Every environment variable the code reads, with its default, what it does, and where it is set.
 
-**How this list was produced.** A throwaway script grepped `src/`, `services/*/src`, `services/transcription-worker/scripts` and `packages/*/src` (tests excluded) for `process.env.X`, `process.env['X']`, `const { X } = process.env`, `env.X`, the helper calls that take a variable name (`flag`, `strFlag`, `parseCapEnv`, `_envBool`, `_envInt`, `_intEnv`, `_boolEnv`, `_quotaEnv`, `num`, `assertDevShortcutAllowed`, and the Python `_env`, `_env_int`, `_env_float`, `_env_list`, `boolean_env`, `os.environ`, `os.getenv`), and separately listed every variable set in `k8s/`, `.env.example`, the Dockerfiles and the Tiltfile. Defaults and descriptions were then read from the code around each match. It reflects commit `6004a20` plus the uncommitted changes in the working tree at the time; other people's in-flight work may add a few variables. Count: **239 variables read in code** (195 by the SFU in `src/`, the rest by the two Python services; a few are read by both). Before this document, 21 of them appeared in `.env.example` and 68 in either `.env.example` or `docs/adopting-lvs.md`; **171 were documented nowhere**.
+**How this list was produced.** A throwaway script grepped `src/`, `services/*/src`, `services/transcription-worker/scripts` and `packages/*/src` (tests excluded) for `process.env.X`, `process.env['X']`, `const { X } = process.env`, `env.X`, the helper calls that take a variable name (`flag`, `strFlag`, `parseCapEnv`, `_envBool`, `_envInt`, `_intEnv`, `_boolEnv`, `_quotaEnv`, `num`, `assertDevShortcutAllowed`, and the Python `_env`, `_env_int`, `_env_float`, `_env_list`, `boolean_env`, `os.environ`, `os.getenv`), and separately listed every variable set in `k8s/`, `.env.example`, the Dockerfiles and the Tiltfile. Defaults and descriptions were then read from the code around each match. It was generated at commit `6004a20` and updated by hand to commit `1d8a69b` (the variables introduced since were found with `git diff 6004a20 1d8a69b -- src services` plus a grep of `src/` for every name read through `process.env` or an env helper, and each row checked against the reading code); other people's in-flight work may add a few variables. Count at generation: **239 variables read in code** (195 by the SFU in `src/`, the rest by the two Python services; a few are read by both). Before this document, 21 of them appeared in `.env.example` and 68 in either `.env.example` or `docs/adopting-lvs.md`; **171 were documented nowhere**.
 
 **Reading the tables.** "Set in" names where a value is supplied: `base` = `k8s/base/sfu.yaml`, `ec2` = `k8s/overlays/ec2/*`, `local` = `k8s/overlays/local/*`, `env.example` = `.env.example`, `Dockerfile` = the SFU image. A blank means the code default applies everywhere in this repo. Booleans parsed by `flag()` accept `true`, `1`, `on`, `yes`; most others accept only `true`. Cap variables parsed by `parseCapEnv` treat `0`, `unlimited`, `none`, `off` as "no cap".
 
@@ -18,7 +18,8 @@ Every environment variable the code reads, with its default, what it does, and w
 | `LVS_WEBHOOK_SECRET` | Webhook signing. With `NODE_ENV=production` (the image default) and no secret, webhooks are not sent at all. Not set by any manifest. |
 | `LVS_PICKOFF_SECRET` | Signs inter-pod hops. Unset: hop markers are never trusted and load-aware placement redirects are skipped (each pod claims locally). Required if `LVS_ADMISSION_PICKOFF_307=true` (boot fails otherwise). Not set by any manifest. |
 | `LVS_TURN_STATIC_SECRET` | Shared with coturn; TURN credentials are minted from it. |
-| `jwt-keys` Secret (via `JWT_KEY_DIR`) | Without mounted keys each pod signs with its own ephemeral key and tokens fail on other pods. |
+| `jwt-keys` Secret (via `JWT_KEY_DIR`) | Without mounted keys each pod signs with an ephemeral key generated at boot. Pods publish their public keys to Redis (`lvs:jwks:*`), so tokens still verify on every pod, but readiness waits about 6 s longer and, without Redis as well, a pod's tokens fail everywhere else. |
+| `JWT_KEYSET_MAC_SECRET` | Authenticates the shared public-key set in Redis. Unset: anyone who can write to Redis can add a verification key (and so mint accepted tokens); production logs a warning. Same random value on every pod. Not set by any manifest. |
 | `INSECURE_DEV_MODE` | `true` (and `NODE_ENV` not `production`) opens: `LVS_AUTH_BYPASS`, the admin token as a stage token, CORS wildcard, unauthenticated `/api/metrics`, unsigned webhooks, live-captions without a secret. Never set in a deployed environment. |
 | `LVS_AUTH_BYPASS` | Opens `/api/sessions` without the service token. Refuses to start unless `INSECURE_DEV_MODE=true` and not production. |
 | `LVS_CORS_ORIGINS` | Browser origin allowlist. Unset or `*` means same-origin only, unless `INSECURE_DEV_MODE` is on, which makes both mean "any origin". |
@@ -32,7 +33,7 @@ Every environment variable the code reads, with its default, what it does, and w
 
 ## Variables that are read but do nothing
 
-These are read somewhere in `src/`, but the reading module is never loaded, or the value is never used: `COORDINATION_PLACEMENT`, `COORDINATION_WAL`, `COORDINATION_RECORDINGS_S3` (flags no code consults), `COORDINATOR_URL`, `SIGNALING_SERVER` (`ConfigManager` is never required; the `constants.js` exports are unused), `CLIP_BUFFER_MINUTES` (`ClipManager` is never constructed), `CLOUDWATCH_NAMESPACE`, `CLOUDWATCH_REGION` (`CloudWatchExporter` is never constructed), `COGNITO_REGION`, `COGNITO_USER_POOL_ID`, `COGNITO_CLIENT_ID` (the Cognito middleware is never mounted), `RTMPS_ENABLED`, `RTMPS_PORT`, `RTMPS_CERT`, `RTMPS_KEY` (RTMP ingest is not wired), `MAX_INGEST_BITRATE` (parsed, never enforced), `HLS_INBAND_METADATA_ENABLED` (needs a timed-metadata queue that is never constructed), `RECORDING_SEGMENT_SECONDS` (parsed, never used since recordings became one fragmented MP4), and `INGEST_ENDPOINT`, `PLAYBACK_BASE` (`src/app.js` always passes explicit `http://localhost:<PORT>` values, so the environment is ignored). That is 21 variables.
+These are read somewhere in `src/`, but the reading module is never loaded, or the value is never used: `COORDINATION_PLACEMENT`, `COORDINATION_WAL`, `COORDINATION_RECORDINGS_S3` (flags no code consults), `COORDINATOR_URL`, `SIGNALING_SERVER` (`ConfigManager` is never required; the `constants.js` exports are unused), `CLOUDWATCH_NAMESPACE`, `CLOUDWATCH_REGION` (`CloudWatchExporter` is never constructed), `COGNITO_REGION`, `COGNITO_USER_POOL_ID`, `COGNITO_CLIENT_ID` (the Cognito middleware is never mounted), `RTMPS_ENABLED`, `RTMPS_PORT`, `RTMPS_CERT`, `RTMPS_KEY` (RTMP ingest is not wired), `MAX_INGEST_BITRATE` (parsed, never enforced), `RECORDING_SEGMENT_SECONDS` (parsed, never used since recordings became one fragmented MP4), and `INGEST_ENDPOINT`, `PLAYBACK_BASE` (`src/app.js` always passes explicit `http://localhost:<PORT>` values, so the environment is ignored). That is 19 variables. (`CLIP_BUFFER_MINUTES` is no longer read at all — clips are wired and use the `CLIP_*` variables below — and `HLS_INBAND_METADATA_ENABLED` now has an effect.)
 
 **Set but read nowhere.** No variable set for the SFU container in `k8s/` is unread. The other names that appear in `k8s/` (`GF_*`, `EXTERNAL_IP`, `LVS_TURN_REALM`, `LVS_TURN_ALLOWED_PEER_IPS`, `ALLOC_ID`, `INSTANCE_ID`, `LB_HOST`, `POD_NAME`, `TOKEN`, …) are read by Grafana, coturn or the manifests' own shell entrypoints, not by this code. `NODE_OPTIONS` and `PYTHONUNBUFFERED` are read by the runtimes. The previous `.env.example` set `INGEST_ENDPOINT` and `PLAYBACK_BASE` (no effect) and `WEB_PORT` (only used with `IS_DASHBOARD=true`); they were dropped from it along with this document.
 
@@ -47,7 +48,7 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `SEED_NODES` | `config.json` list (`localhost:4110-4112`) | Comma-separated gossip seeds. Empty string = single node. Unset falls back to `config.json`, which counts as clustered. | SFU | ec2, env.example |
 | `CLUSTER_LISTEN_ADDRESS` | `0.0.0.0` | Gossip listen address. | SFU | |
 | `CLUSTER_ANNOUNCE_ADDRESS` | `POD_IP`, then `HOST` | Gossip address announced to peers. | SFU | |
-| `CLUSTER_PUBSUB` | `memory` | dcore pub/sub and lock backend: `memory` (gossip) or `redis`. | SFU | |
+| `CLUSTER_PUBSUB` | `memory` | distributed-core pub/sub backend: `memory` (gossip) or `redis`. It no longer selects the coordination lock (recording start/stop, clips): that is a fenced Redis lease whenever the process has Redis, whatever this says (`src/cluster/coordination.js`). | SFU | |
 | `REDIS_URL` | `redis://localhost:6377` | The shared Redis. | SFU | base, env.example |
 | `REDIS_INITIAL_CONNECT_WAIT_MS` | `5000` | How long boot waits for the first Redis connection before continuing and reconnecting in the background. | SFU | |
 | `RMS_USE_INDEXES` | `false` | Read node/channel indexes instead of `KEYS` scans in the legacy mesh-state reader. | SFU | |
@@ -133,7 +134,10 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `NODE_ENV` | `production` in the image | `production` disables every insecure-dev shortcut and requires signed webhooks; `development` makes transports TCP-only. | SFU, live-captions | Dockerfile |
 | `LVS_AUTH_BYPASS` | `false` | Opens `/api/sessions` (dev only, see top). | SFU | env.example |
 | `JWT_KEY_DIR` | `/etc/jwt-keys` | Directory of RS256 PEM keys; ephemeral keys if empty. | SFU | base mounts the `jwt-keys` Secret there |
-| `KEY_GRACE_PERIOD` | `3600` | Seconds a rotated-out key stays in JWKS. | SFU | |
+| `KEY_GRACE_PERIOD` | longest token lifetime (14 d + 5 min skew with the default caps) | Seconds a rotated-out key stays verifiable and in JWKS after `POST /api/admin/keys/rotate`. The default follows the token TTL caps below, so every token issued before a rotation keeps verifying until it expires. | SFU | |
+| `JWT_KEYSET_MAC_SECRET` | none | MAC over the shared public-key set in Redis (see top). | SFU | |
+| `JWT_KEYSET_REFRESH_MS` | `5000` | How often each pod reloads the shared key set when its version moves. | SFU | |
+| `JWT_KEYSET_PROPAGATION_MS` | refresh + 1000 | How long a pod waits after publishing a newly generated key before signing with it, so peers know it first. | SFU | |
 | `JWT_SECRET` | none | HS256 secret, used only with `LVS_JWT_HS256_ALLOWED=true`. | SFU | |
 | `LVS_JWT_HS256_ALLOWED` | `false` | Accept HS256 tokens. Unsafe. | SFU | |
 | `LVS_LEGACY_QUERY_TOKEN_ENABLED` | `false` | Accept `?token=` on the chat socket and private playback. | SFU | |
@@ -165,6 +169,8 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `LVS_COMPOSE_REAPER_INTERVAL_MS` | `300000` | Compose reaper interval. | SFU | |
 | `LVS_COMPOSE_REAPER_BATCH` | `5` | Jobs re-driven per reaper pass. | SFU | |
 | `LVS_RECORDING_LIST_MAX_ENTRIES` | `500` | Cap on `recordings:<arn>` list length. | SFU | |
+| `RECORDING_RECONNECT_WINDOW_SECONDS` | `0` (off) | Keep a per-peer recording open this long after its last publisher leaves, so a participant who republishes stays in the same recording. 30 is a reasonable value. | SFU | |
+| `RECORDING_PRESIGN_EXPIRES_SECONDS` | `300` (max 604800) | Lifetime of the presigned S3 URL the recording media routes redirect to when the file is in storage and not on the pod. | SFU | |
 | `RECORDING_GC_ENABLED` | `true` | Run the recording GC singleton. | SFU | |
 | `RECORDING_TTL_DAYS` | `30` | GC deletes recordings that ended longer ago than this. | SFU | |
 | `RECORDING_GC_TICK_MS` | `21600000` (6 h) | GC interval. | SFU | |
@@ -182,7 +188,9 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `LVS_TRANSCRIPTION_MQ_URL` | none | Publish transcription jobs to the message-queue service. Unset: they go to a Redis list nothing reads. Do not set where platform-api also publishes (double transcription). | SFU | |
 | `THUMBNAIL_DIR` | `/tmp/thumbnails` | Channel thumbnail directory. | SFU | |
 | `FFMPEG_BIN` | `ffmpeg` | ffmpeg binary for thumbnails and taps. | SFU | |
-| `CLIP_BUFFER_MINUTES` | `5` | No effect (clips not wired). | SFU | |
+| `CLIP_MAX_DURATION_SECONDS` | `60` | Longest clip `POST /:arn/clips` accepts. | SFU | |
+| `CLIP_MAX_CONCURRENCY` | `2` | Clip ffmpeg jobs at once per pod (and one per channel). | SFU | |
+| `CLIP_FFMPEG_TIMEOUT_MS` | `120000` | Timeout of each clip ffmpeg step. | SFU | |
 
 ## HLS
 
@@ -195,8 +203,8 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `HLS_TIME_SEC` | `2` | Segment duration. | SFU | |
 | `HLS_LOW_LATENCY` | `false` | Advertise LL-HLS; no partial segments are actually produced. | SFU | |
 | `HLS_PLI_INTERVAL_MS` | `2000` | Keyframe requests to the publisher while HLS runs. | SFU | |
-| `HLS_SPAWN_FAILURE_MAX_COOLDOWN_MS` | `300000` | Maximum back-off after ffmpeg fails to start. | SFU | |
-| `HLS_INBAND_METADATA_ENABLED` | `false` | No effect (timed-metadata queue never constructed). | SFU | |
+| `HLS_SPAWN_FAILURE_MAX_COOLDOWN_MS` | `300000` | Maximum back-off after ffmpeg fails to start (missing binary, spawn error); the cooldown is 3 s doubled per consecutive failure, up to this. | SFU | |
+| `HLS_INBAND_METADATA_ENABLED` | `false` | Deliver timed metadata as in-band ID3 in the segments instead of `EXT-X-DATERANGE` in the playlists (single and ABR renditions). WebRTC viewers get the `timed.metadata` stage frame either way. | SFU | |
 
 ## Chat
 
@@ -220,13 +228,21 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `WEBHOOK_FORMAT` | `native` | `eventbridge` sends EventBridge-shaped bodies. | SFU | |
 | `LVS_WEBHOOK_ALLOWED_HOSTS` | none | Hostnames exempt from the private-address check (webhooks, S3 endpoints). | SFU | env.example |
 | `EVENT_CATALOG_URL` | none | event-catalog to register emitted event types with at boot. | SFU | |
-| `TAP_RESTORE_INTERVAL_MS` | `30000` | Re-arm persisted taps this often. | SFU | |
+| `TAP_RESTORE_INTERVAL_MS` | `30000` | Re-arm and adopt persisted taps this often; the tap owner refreshes its claim on the same tick. | SFU | |
+| `TAP_REATTACH_SETTLE_MS` | `1000` | After a publisher's producer reappears, wait this long before re-attaching its taps, so audio and video land together. | SFU | |
+| `TAP_REATTACH_MAX_FAILURES` | `5` | Consecutive failed re-attaches (or ffmpeg crash loops) before a tap is marked `failed`. Back-off doubles from 1 s up to 60 s. | SFU | |
+| `TAP_OWNER_STALE_MS` | 3 × `TAP_RESTORE_INTERVAL_MS` (90 s) | A tap whose owner pod has not refreshed it for this long is adopted by the channel's owner pod. | SFU | |
 | `TAP_TMP_DIR` | `/tmp/taps` | Scratch directory for tap SDP files. | SFU | |
 | `LIVE_CAPTIONS_SHARED_SECRET` | none | Sent as `X-Live-Captions-Secret` on PCM taps whose origin matches `LIVE_CAPTIONS_ORIGIN`; required by live-captions. | SFU, live-captions | |
 | `LIVE_CAPTIONS_ORIGIN` | none | Origin of the live-captions service, for the header above. | SFU | |
 | `STAGE_WS_PING_INTERVAL_MS` | `25000` | Stage socket ping interval. | SFU | |
 | `STAGE_WS_REPLAY_BUFFER_SIZE` | `200` | Frames kept per channel for `lastEventId` replay. | SFU | |
 | `STAGE_WS_REPLAY_BUFFER_TTL_MS` | `300000` | How long replay frames are kept. | SFU | |
+| `LVS_ACTIVE_SPEAKER_ENABLED` | on | `false`/`0`/`off`/`no` switches off the stage `active-speaker.changed` and `audio.level` frames (no mediasoup observers are created). | SFU | |
+| `LVS_ACTIVE_SPEAKER_INTERVAL_MS` | `300` (100–10000) | ActiveSpeakerObserver interval. | SFU | |
+| `LVS_AUDIO_LEVEL_INTERVAL_MS` | `500` (350–10000) | AudioLevelObserver interval: at most one `audio.level` frame per room per interval. | SFU | |
+| `LVS_AUDIO_LEVEL_THRESHOLD_DBOV` | `-60` (-127–0) | Producers quieter than this are left out of `audio.level`. | SFU | |
+| `LVS_AUDIO_LEVEL_MAX_ENTRIES` | `10` (1–50) | Most participants listed in one `audio.level` frame. | SFU | |
 
 ## Rate limiting and quotas
 
@@ -261,6 +277,7 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 |---|---|---|---|---|
 | `DRAIN_TIMEOUT_MS` | `20000` | On SIGTERM, wait this long for client transports and recordings to reach zero. | SFU | |
 | `SHUTDOWN_TEARDOWN_MS` | `25000` | Added to `DRAIN_TIMEOUT_MS` for the force-exit timer; alone, the force-exit after an uncaught exception. | SFU | |
+| `WORKER_SIGNAL_EXIT_GRACE_MS` | `1000` | A mediasoup worker that exits on a signal sent to it waits this long before being respawned, so the process's own handler for the same signal can begin shutdown first. | SFU | |
 | `IS_DASHBOARD` | `false` | `true` starts the legacy dashboard web server. | SFU | |
 | `WEB_PORT` | `2020` | Port of that dashboard. | SFU | |
 | `LVS_RTMP_HOST`, `LVS_RTMP_PORT` | none, `1935` | `POST /api/stages` advertises an RTMP URL; nothing listens on it. | SFU | |

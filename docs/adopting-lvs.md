@@ -156,9 +156,76 @@ DELETE /api/channels/:arn/whep/:transportId         # tear down WHEP session (§
 GET  /api/channels/:arn/hls/playlist.m3u8           # HLS pull
 GET  /api/channels/:arn/recordings                  # list recordings
 POST /api/channels/:arn/timed-metadata              # inject metadata
+POST /api/channels/:arn/clips                       # cut a clip from a recording
+POST /api/channels/:arn/stream/stop                 # StopStream (ops token)
 WS   /api/channels/:arn/chat/socket                 # IVS Chat wire-protocol
 WS   /api/channels/:arn/ws                          # Stage SDK discovery
 ```
+
+On a multi-pod cluster, calls that act on a channel's live state — WHIP,
+WHEP, recordings, taps, timed metadata, StopStream and `DELETE
+/api/channels/:arn` — are answered by the pod that owns the channel. A pod
+that does not own it replies `307` with `Location:
+/api/proxy/<owner>/<same path>`; re-send the same method and body there
+(`fetch` and most HTTP clients do this by themselves for a 307; `curl`
+needs `-L`). `POST /api/sessions/:id/end` and `DELETE
+/api/admin/channels/:arn/participants/:participantId` are relayed to the
+owner server-side, so the caller sees one response.
+
+### Timed metadata
+
+`POST /api/channels/:arn/timed-metadata` (AWS IVS PutMetadata) with
+`{ payload, id?, when? }` — `payload` at most 1 KB, at most 5 calls per
+second per channel; admin token, service token or the channel's stream key.
+Answers `202 { ok, id, startMs, channelArn, hls, webrtc }`.
+
+- **HLS viewers** get it as an `#EXT-X-DATERANGE` tag in the live playlist
+  (and in every ABR rendition playlist), `ID` = the entry id, `START-DATE`
+  = the call time (or `when`). The payload is in
+  `X-COM-LIVE-VIDEO-PAYLOAD` and is **percent-encoded** (an HLS quoted
+  string cannot carry quotes or newlines): call `decodeURIComponent()` on
+  it. In-band ID3 instead of DATERANGE is opt-in
+  (`HLS_INBAND_METADATA_ENABLED=true`).
+- **WebRTC viewers** get a `timed.metadata` frame on the stage socket
+  (below) with the raw, unencoded payload; lvs-client surfaces it as the
+  `timedMetadata` event. A stage with no HLS output still gets the frame;
+  the response then says `hls: false`.
+
+### Clips
+
+`POST /api/channels/:arn/clips` cuts a clip from a finished recording:
+
+```json
+{ "recordingId": "<recording id>", "startSeconds": 12.5, "endSeconds": 40, "accurate": false, "name": "goal" }
+```
+
+`startSeconds`/`endSeconds` are offsets into the recording (at most 60 s
+apart, `CLIP_MAX_DURATION_SECONDS`); `accurate: true` re-encodes for
+frame-accurate cut points instead of cutting on keyframes; `name` is
+optional. Stream key, publisher JWT or admin token. Clips are listed at
+`GET /:arn/clips`, fetched at `GET /:arn/clips/:clipId` and
+`GET /:arn/clips/:clipId/download`, and removed with `DELETE`. Per-peer
+recordings without a composed output, and live (DVR) clipping, are not
+supported.
+
+### Stage socket frames
+
+`WS /api/channels/:arn/ws` sends JSON frames. Event frames carry `type`,
+`channelArn`, `occurredAt` and `eventId`, with the event's fields at the top
+level; the `subscribed` ack and `server.going-away` carry only the fields
+listed:
+
+| `type` | Fields | Notes |
+|---|---|---|
+| `subscribed` | `channelArn`, `producers` snapshot, `isOwner`, `memberId?`, `userId?` | Ack of `subscribe-channel` |
+| `producer.added` / `producer.removed` | `producerId`, `participantId`, `kind`, … | Includes your own producers |
+| `participant.left` / `participant.disconnected` | `participantId`, `reason?`, `source?` | Another participant left or was kicked. Frames about your own participant id are not sent to you; a kicked client sees its transports close and its reconnects refused |
+| `producer.state-changed` | `producerId`, `participantId`, `state` | e.g. `{ muted }` |
+| `recording.state.changed` | `isRecording`, `recordingId`, `startedAt` | |
+| `active-speaker.changed` | `participantId` (null = nobody), `producerId`, `userId?` | Live only, never replayed |
+| `audio.level` | `levels: [{ participantId, producerId, volume, level }]` | Batched, about 2 per second per room; an empty list means nobody is speaking. Live only |
+| `timed.metadata` | `id`, `payload` (raw string), `startDate` | Timed metadata (above) |
+| `server.going-away` | `reason`, `reconnect`, `retryAfterMs`, `occurredAt` | The pod is draining: re-open the socket after `retryAfterMs` (it lands on another pod) and re-publish / re-subscribe |
 
 The full API surface is exercised by `scripts/validate-full-lifecycle.sh`
 (end-to-end WHIP → mesh → recording → WHEP loop) and the shapes are
@@ -189,7 +256,9 @@ LVS supports three credential types:
 
 Every `/api/channels/:arn/*` route needs one of these for that arn: reads
 take any of them, writes need the stream key, a publisher JWT or the admin
-token, and `DELETE /api/channels/:arn` needs the ops or admin token.
+token, `DELETE /api/channels/:arn` needs the ops or admin token, and
+StopStream (`POST /api/channels/:arn/stream/stop`) needs `OPS_TOKEN` (the
+admin token only while `OPS_TOKEN` is unset).
 Session (call) channels are created `PRIVATE`.
 
 ### Playback credentials
@@ -306,7 +375,12 @@ Metrics for each:
 - `POST /api/admin/cleanup/all` — prune stale cluster nodes + orphan
   recordings; needs `OPS_TOKEN` (or `ADMIN_TOKEN` while `OPS_TOKEN` is unset)
 - `DELETE /api/admin/channels/:arn/participants/:participantId` — admin
-  disconnect; needs `OPS_TOKEN` (or `ADMIN_TOKEN` while `OPS_TOKEN` is unset)
+  disconnect; needs `OPS_TOKEN` (or `ADMIN_TOKEN` while `OPS_TOKEN` is unset).
+  Cluster-wide and sticky: the participant is denylisted for 24 h (every
+  pod closes its transports; WHIP, WHEP and the stage socket refuse it) and
+  stage sockets get `participant.disconnected`. Response `{ ok, arn,
+  participantId, transportsClosed, transportsAttempted, reason, denylisted }`
+  (counts are the answering pod's).
 - `DELETE /api/admin/channels/:arn/chat-users/:userId` — disconnect a user
   from chat; needs `OPS_TOKEN` (or `ADMIN_TOKEN` while `OPS_TOKEN` is unset)
 - `GET /api/admin/diagnose/:arn` — one channel's state across all pods
@@ -397,7 +471,8 @@ The Grafana dashboard lives at `k8s/base/grafana.yaml`.
 | Stream key | Stream key | Returned by `POST /api/channels`; same Bearer-token shape |
 | Ingest endpoint | `POST /api/channels/:arn/whip` | RFC 9725 WHIP body (SDP) |
 | Playback URL | `GET /api/channels/:arn/hls/playlist.m3u8` | Standard HLS pull |
-| `PutMetadata` | `POST /api/channels/:arn/timed-metadata` | DATERANGE + in-band ID3 |
+| `PutMetadata` | `POST /api/channels/:arn/timed-metadata` | HLS: DATERANGE with a percent-encoded payload (in-band ID3 opt-in); WebRTC: `timed.metadata` stage frame |
+| `StopStream` | `POST /api/channels/:arn/stream/stop` | Ops token |
 | `CreateRecordingConfiguration` | `recordingConfiguration` on `POST /api/channels` | Local + S3 destinations |
 | `DisconnectParticipant` | `DELETE /api/admin/channels/:arn/participants/:participantId` | Participant id in the path; optional `reason` in the body |
 | IVS Chat | `WS /api/channels/:arn/chat/socket` | IVS Chat wire-protocol; auth via chat-token endpoint |

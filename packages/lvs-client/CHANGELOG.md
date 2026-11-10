@@ -5,6 +5,10 @@
 Not yet versioned; additive except where noted. A minor bump (0.6.0) fits
 the publish-identity change.
 
+- Timed metadata for WebRTC viewers (LVS `timed.metadata` stage frame, the
+  IVS PutMetadata equivalent). New client event `timedMetadata`
+  `{ id, payload, startDate, channelArn }`; `payload` is the raw string (HLS
+  viewers get it percent-encoded in an EXT-X-DATERANGE with the same `id`).
 - Server-side active speaker (LVS `active-speaker.changed` and batched
   `audio.level` stage frames). New client events `activeSpeakerChanged`
   `{ participant, participantId }` and `audioLevels` `{ levels }`, and
