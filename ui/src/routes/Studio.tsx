@@ -12,7 +12,7 @@ import {
   Switch,
   Text,
 } from '@connorhoehn/ui-components/shared';
-import { HangoutLayout, StreamVideo, type HangoutLayoutParticipant } from '@connorhoehn/ui-components/video';
+import { HangoutLayout, StreamVideo, VideoSurface, type HangoutLayoutParticipant } from '@connorhoehn/ui-components/video';
 import { api } from '../lib/api';
 import { clearToken } from '../lib/storage';
 import { useUI } from '../components/UIProvider';
@@ -21,7 +21,7 @@ import { useChannelParticipants } from '../hooks/useChannelParticipants';
 import { useRouteBreadcrumbs } from '../hooks/useRouteBreadcrumbs';
 import { ChannelCombobox, type ChannelOption } from './studio/ChannelCombobox';
 import { StatusStrip, DetailsPanel } from './studio/StatusStrip';
-import { PreviewOverlays } from './studio/PreviewOverlays';
+import { PreviewNetworkBadge, PreviewStats } from './studio/PreviewOverlays';
 
 export function Studio({ defaultArn }: { defaultArn?: string } = {}) {
   const { notify } = useUI();
@@ -169,10 +169,16 @@ export function Studio({ defaultArn }: { defaultArn?: string } = {}) {
           </Inline>
         </Inline>
 
-        <div className="relative w-full">
-          <video ref={videoRef} className="w-full aspect-video bg-black border border-[var(--border)] rounded-lg block max-h-[70vh] max-md:max-h-[50vh] object-contain" autoPlay muted playsInline />
-          <PreviewOverlays stats={state.stats} paused={state.paused} />
-        </div>
+        <VideoSurface
+          videoRef={videoRef}
+          muted
+          label="Studio preview"
+          state={state.publishing ? 'ready' : 'empty'}
+          placeholder="The preview appears here when you go live"
+          className="max-h-[70vh] max-md:max-h-[50vh]"
+          bottomLeft={state.stats && <PreviewStats stats={state.stats} paused={state.paused} />}
+          topRight={state.stats?.netq && <PreviewNetworkBadge netq={state.stats.netq} />}
+        />
 
         <Inline gap="sm" align="center">
           <StatusStrip state={state} recEnabled={recEnabled} />

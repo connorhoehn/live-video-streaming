@@ -244,8 +244,11 @@ export class StageDiscovery extends TypedEmitter {
       };
 
       ws.onerror = (err) => {
-        if (!this._subscribedOnce) this.emit('error', err && err.error ? err.error : err);
-        if (!settled) { settled = true; reject(err); }
+        // Browsers hand onerror a bare Event; callers get an Error either way.
+        const cause = err && err.error ? err.error : err;
+        const error = cause instanceof Error ? cause : new Error('stage socket error');
+        if (!this._subscribedOnce) this.emit('error', error);
+        if (!settled) { settled = true; reject(error); }
       };
 
       ws.onclose = (ev) => {

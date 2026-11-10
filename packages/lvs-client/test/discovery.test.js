@@ -164,3 +164,27 @@ test('StageDiscovery tracks lastEventId from replayed frames so a second reconne
   d.stop();
 });
 
+
+test('StageDiscovery start() rejects with an Error when the socket errors before subscribing', async () => {
+  class FailingWebSocket {
+    constructor() {
+      this.readyState = 0;
+      // A browser reports a failed connect as a bare event, not an Error.
+      queueMicrotask(() => { if (this.onerror) this.onerror({ type: 'error' }); });
+    }
+    send() {}
+    close() { this.readyState = 3; }
+  }
+  const d = new StageDiscovery({
+    httpOrigin: 'https://lvs.example',
+    channelArn: 'arn:c1',
+    token: 'tok',
+    participantId: 'alice',
+    WebSocketImpl: FailingWebSocket,
+  });
+  const emitted = [];
+  d.on('error', (e) => emitted.push(e));
+  await assert.rejects(d.start(), (err) => err instanceof Error && /stage socket error/.test(err.message));
+  assert.ok(emitted[0] instanceof Error);
+  d.stop();
+});

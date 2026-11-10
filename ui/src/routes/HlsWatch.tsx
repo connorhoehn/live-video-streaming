@@ -12,10 +12,17 @@ import {
   Stack,
   TitledFrame,
 } from '@connorhoehn/ui-components/shared';
-import { cn } from '../lib/cn';
+import { VideoOverlayChip, VideoSurface, type VideoSurfaceState } from '@connorhoehn/ui-components/video';
 import { api, type Channel } from '../lib/api';
-import { useHls } from '../hooks/useHls';
+import { useHls, type HlsPhase } from '../hooks/useHls';
 import { useRouteBreadcrumbs } from '../hooks/useRouteBreadcrumbs';
+
+const HLS_SURFACE_STATE: Record<HlsPhase, VideoSurfaceState> = {
+  idle: 'empty',
+  loading: 'loading',
+  live: 'ready',
+  failed: 'error',
+};
 
 export function HlsWatch({ defaultArn }: { defaultArn?: string } = {}) {
   const [channels, setChannels] = useState<Channel[]>([]);
@@ -83,19 +90,17 @@ export function HlsWatch({ defaultArn }: { defaultArn?: string } = {}) {
 
         {loadErr && <InlineAlert tone="error">failed to load channels: {loadErr}</InlineAlert>}
 
-        <div className="relative bg-black border border-[var(--border)] rounded-md overflow-hidden flex items-center justify-center aspect-video max-h-[75vh]">
-          <video ref={hls.videoRef} autoPlay playsInline controls className="w-full h-full" />
-          <div className={cn(
-            'absolute top-3 left-3 bg-black/70 px-2.5 py-1.5 rounded font-mono text-xs leading-tight text-white',
-            hls.phase === 'live' && 'bg-[rgba(0,80,0,0.7)] text-[#b9f5c2]',
-            hls.phase === 'failed' && 'bg-[rgba(115,0,0,0.85)] text-[#ffb4b4]',
-          )}>
-            {hls.phase === 'live' ? '● live (HLS)' :
-             hls.phase === 'loading' ? 'buffering...' :
-             hls.phase === 'failed' ? (hls.error?.slice(0, 80) || 'failed') :
-             'idle'}
-          </div>
-        </div>
+        <VideoSurface
+          videoRef={hls.videoRef}
+          controls
+          label="HLS playback"
+          state={HLS_SURFACE_STATE[hls.phase]}
+          loadingLabel="Buffering…"
+          placeholder="Select a channel and press Watch (HLS)"
+          error={hls.error?.slice(0, 80) || 'Playback failed'}
+          className="max-h-[75vh]"
+          topLeft={hls.phase === 'live' && <VideoOverlayChip tone="success" live>● live (HLS)</VideoOverlayChip>}
+        />
 
         {hls.error && <InlineAlert tone="error">{hls.error}</InlineAlert>}
 

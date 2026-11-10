@@ -5,14 +5,10 @@
   --bg: #0e1116;
   --panel: #161b22;
   --panel2: #1c222b;
-  --border: #2a313c;
   --text: #d0d7de;
   --muted: #7d8590;
   --accent: #58a6ff;
   --accent2: #1f6feb;
-  --green: #3fb950;
-  --red: #f85149;
-  --yellow: #d29922;
   --row-hover: #20262f;
   --kbd-bg: #1c222b;
 }
@@ -20,14 +16,10 @@ html[data-theme="light"] {
   --bg: #f6f8fa;
   --panel: #ffffff;
   --panel2: #f0f3f6;
-  --border: #d0d7de;
   --text: #1f2328;
   --muted: #59636e;
   --accent: #0969da;
   --accent2: #0969da;
-  --green: #1a7f37;
-  --red: #cf222e;
-  --yellow: #9a6700;
   --row-hover: #eaeef2;
   --kbd-bg: #f0f3f6;
 }

@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@connorhoehn/realtime-modules": "file:vendor/connorhoehn-realtime-modules-0.147.1.tgz",
-    "@connorhoehn/ui-components": "file:vendor/connorhoehn-ui-components-2.519.0.tgz",
+    "@connorhoehn/ui-components": "file:vendor/connorhoehn-ui-components-2.520.0.tgz",
     "@dnd-kit/core": "^6.3.1",
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
