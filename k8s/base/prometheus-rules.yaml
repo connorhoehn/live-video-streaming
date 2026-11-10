@@ -2,7 +2,8 @@
 # Prometheus alert rules for live-video-streaming (hub#1353).
 #
 # Mounted at /etc/prometheus/rules in the prometheus deployment via the
-# `rule_files:` directive in `k8s/prometheus.yaml`. Each alert annotates its
+# `rule_files:` directive in `k8s/base/prometheus.yaml`; firing alerts are
+# routed by Alertmanager (`k8s/base/alertmanager.yaml`). Each alert annotates its
 # runbook URL (relative repo path — the on-call dashboard renders these as
 # links).
 #
@@ -38,12 +39,27 @@ data:
       - name: sfu-integration-health
         interval: 30s
         rules:
+          # Success rate = success / (success + fail). Routing outcomes
+          # (proxied to the owner, 307-redirected, admission-rejected,
+          # idempotent pending/conflict) are NOT failures and must stay out
+          # of both terms, so the denominator names `fail` explicitly
+          # instead of summing every outcome.
+          # CAVEAT: today observeWhip() (src/observability/metrics.js
+          # observeWhip) maps every outcome other than "success" to
+          # "fail", so routing outcomes still land in `fail` and this
+          # alert still over-reports failures under heavy proxying. The
+          # rule becomes exact, with no change here, once the metric keeps
+          # those outcomes as their own label values.
           - alert: SfuWhipSuccessRateLow
             expr: |
               (
                 sum(rate(sfu_whip_duration_seconds_count{outcome="success"}[5m]))
                 /
-                sum(rate(sfu_whip_duration_seconds_count[5m]))
+                (
+                  sum(rate(sfu_whip_duration_seconds_count{outcome="success"}[5m]))
+                  +
+                  sum(rate(sfu_whip_duration_seconds_count{outcome="fail"}[5m]))
+                )
               ) < 0.95
             for: 5m
             labels:
@@ -305,9 +321,24 @@ data:
                 Current restart rate: {{ $value | printf "%.4f" }}/s.
               runbook_url: "https://github.com/connorhoehn/live-video-streaming/blob/main/docs/runbooks/RUNBOOK-POD-DRAIN.md"
 
+          # dcore_election_leader{group} is a per-pod gauge set to 1 on lease
+          # acquire and 0 on depose/stop (src/cluster/singletons.js
+          # _updateGauge). One pod at 0 is normal (every follower that once
+          # led reports 0), so test the cluster-wide sum instead: fire when
+          # no scraped pod reports 1 for the group. absent() covers the
+          # case where no pod has ever led (the series was never created)
+          # or no SFU pod is being scraped at all. Equality matchers in
+          # absent() so the alert carries the `group` label.
+          # recording-gc is skipped by SingletonManager when
+          # RECORDING_GC_ENABLED=false; drop it from this rule if you run
+          # with that kill-switch.
           - alert: SingletonLeaderMissing
             expr: |
-              dcore_election_leader{group=~"recording-gc|channel-reaper"} == 0
+              (sum by (group) (dcore_election_leader{group=~"recording-gc|channel-reaper"}) < 1)
+              or
+              absent(dcore_election_leader{group="recording-gc"})
+              or
+              absent(dcore_election_leader{group="channel-reaper"})
             for: 5m
             labels:
               severity: critical

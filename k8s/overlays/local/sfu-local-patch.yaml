@@ -62,10 +62,13 @@
 
 # ── Promote /tmp/recordings from emptyDir → PVC so captures survive pod ──
 # rolls (Tilt restart_helper / kubectl apply -k / image rebuilds). Base
-# manifest declares `recordings` as volumes[2]; we replace the body
-# in place. PVC `sfu-recordings` is defined in recordings-pvc.yaml.
+# manifest declares `recordings` as volumes[1] (after jwt-keys); we replace
+# the body in place. PVC `sfu-recordings` is defined in recordings-pvc.yaml.
+- op: test
+  path: /spec/template/spec/volumes/1/name
+  value: recordings
 - op: replace
-  path: /spec/template/spec/volumes/2
+  path: /spec/template/spec/volumes/1
   value:
     name: recordings
     persistentVolumeClaim:

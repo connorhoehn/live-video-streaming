@@ -10,9 +10,36 @@ k8s/
     ec2/                 # EKS on AWS
 ```
 
-The pre-kustomize flat manifests in `k8s/*.yaml` are still present and
-unchanged — `Tiltfile` still references them for now. The base/overlays are
-additive until the Tiltfile is migrated.
+`Tiltfile` deploys `overlays/local`; nothing applies the old flat copies of
+the base manifests any more (they were deleted). The loose files left at the
+top level are applied by hand, not by any kustomization:
+
+| File | Used by |
+|---|---|
+| `cert-manager.yaml` | one-time `cert-manager` namespace before installing cert-manager |
+| `partition-test.yaml` | `scripts/validate-partition.sh` (own `partition-test` namespace) |
+| `wcli-driver.yaml` | in-cluster wcli driver for fanout-bench / validate-* harnesses |
+| `sfu-rtmp.yaml` | nothing — NodePort for RTMP ingest, kept until the RTMP decision is made |
+
+### What base deploys
+
+SFU StatefulSet + HPA + PodDisruptionBudget (`sfu-pdb.yaml`, at most one SFU
+pod evicted at a time), Redis, coturn, Prometheus (scrapes `app=sfu` pods,
+loads `prometheus-rules.yaml`), Alertmanager (`alertmanager.yaml`), Grafana
+with the SFU Overview, Per-ARN QoE and SFU Routing Health dashboards
+(`grafana.yaml`), and the cert-manager issuers.
+
+Alertmanager ships with one receiver, `default`, that sends nothing: alerts
+are visible at `kubectl -n live-streaming port-forward svc/alertmanager 9093`
+but nobody is paged. Configure the integration at the marked spot in
+`base/alertmanager.yaml` (credentials from a mounted Secret via the `*_file`
+fields).
+
+Only the SFU has a PDB. Redis, coturn, Prometheus, Grafana and Alertmanager
+are single replicas, where a PDB either protects nothing or blocks every node
+drain. A PDB does not make SFU removal graceful: until session hand-off on
+drain lands in `src/`, any SFU pod eviction or HPA scale-down cuts that
+pod's live sessions.
 
 ## Environment matrix
 
@@ -81,19 +108,11 @@ overlay.
 | `turn-shared-secret` (key `secret`) | coturn (required — it refuses to start without it) + SFU | `hack/genturnsecret.sh` |
 | `admin-token` (key `token`) | SFU `ADMIN_TOKEN` | `hack/genadmin.sh` |
 | `jwt-keys` | SFU RS256 signing keys (optional; per-pod ephemeral keys otherwise) | `hack/genkeys.sh` |
-| `dtls-cert` (keys `cert.pem`, `key.pem`) | SFU (optional, mounted at `/app/dtls`; mediasoup generates its own cert when absent) | see below |
 
-DTLS certificate (small ECDSA P-256 cert keeps the ServerHello under the path
-MTU when relaying over TURN-TCP, mediasoup #1100). Generate it per
-environment, never commit `key.pem`:
-
-```
-openssl ecparam -name prime256v1 -genkey -noout -out key.pem
-openssl req -x509 -key key.pem -subj "/CN=mediasoup-dtls" -days 365 -out cert.pem
-kubectl create secret generic dtls-cert -n live-streaming \
-  --from-file=cert.pem --from-file=key.pem
-rm key.pem
-```
+No DTLS certificate is mounted: nothing in `src/` reads one, and mediasoup
+generates its own per worker. The old `dtls-cert` Secret mount and
+`MEDIASOUP_DTLS_*` env vars were removed; an existing `dtls-cert` Secret is
+now unused and can be deleted.
 
 ## Local (Colima / Tilt)
 
@@ -139,12 +158,22 @@ kubectl apply -k k8s/overlays/ec2
 
 Prerequisites (NOT installed by this overlay):
 
+0. **Node size: at least 4 vCPU / 8 GiB per SFU node** (c5.xlarge class).
+   `overlays/ec2/sfu-resources-patch.yaml` requests 2 CPU + 3Gi per SFU pod
+   (one core per mediasoup worker; 3Gi = 768Mi V8 heap + Node off-heap +
+   two workers + ffmpeg) and the per-pod-EIP anti-affinity puts one SFU pod
+   on each node. Smaller nodes leave SFU pods Pending. The HPA can scale to
+   `maxReplicas` (8), so the node group must be able to reach that many
+   nodes for the scale-out to actually happen.
 1. An EKS cluster (or any AWS-VPC k8s) with the AWS CLI context selected.
 2. `ingress-nginx` controller installed.
 3. `cert-manager` installed (the `letsencrypt-prod` ClusterIssuer is created
    by `overlays/ec2/ingress.yaml` — edit the email first).
-4. **Three pre-allocated Elastic IPs** (one per StatefulSet ordinal). Create
-   two ConfigMaps mapping pod name -> allocation ID and pod name -> public IPv4:
+4. **One pre-allocated Elastic IP per StatefulSet ordinal the HPA can
+   reach** — `maxReplicas` in `base/sfu-hpa.yaml` (8), not just the 3 initial
+   replicas. A pod whose ordinal has no entry (e.g. `sfu-3` with only three
+   EIPs) fails in its `bind-eip` init container. Create two ConfigMaps mapping
+   pod name -> allocation ID and pod name -> public IPv4 (example shows 3):
 
    ```
    kubectl -n live-streaming create configmap sfu-eips \
@@ -172,8 +201,7 @@ Prerequisites (NOT installed by this overlay):
 ### What is exposed publicly
 
 - `https://streaming.example.com/` — Admin UI + all `/api/*` routes
-  (channels, transports, WHIP, WHEP, HLS, health, metrics). The coordinator
-  API stays cluster-internal.
+  (channels, transports, WHIP, WHEP, HLS, health, metrics).
 - `turn:<coturn-nlb>:3478` — coturn (UDP + TCP).
 - `<per-pod-EIP>:40000/udp` and `:40001/tcp` — mediasoup WebRtcServer. The
   SFU announces these directly so browsers bypass TURN where possible.
@@ -193,8 +221,10 @@ no ingress is created. This is mainly useful for CI and smoke testing.
 - There is no static TURN user any more; the old fixed credential was
   removed and should be treated as burned wherever it was deployed.
 - The DTLS key that used to sit in `base/dtls-cert.yaml` was committed and
-  must be treated as compromised; regenerate per environment (above).
+  must be treated as compromised. Nothing mounts a DTLS cert today; if one
+  is wired into `src/` later, generate it per environment and never commit it.
 - The EC2 per-pod EIP binding assumes one SFU pod per EC2 node (enforced by
-  pod anti-affinity). The node group must have at least `replicas` nodes.
+  pod anti-affinity). The node group must have at least as many nodes as
+  the HPA's `maxReplicas` for a full scale-out.
 - Terraform / EKS bootstrap is intentionally not included — see the
   prerequisites list above.

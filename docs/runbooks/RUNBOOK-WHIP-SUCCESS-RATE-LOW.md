@@ -1,6 +1,6 @@
 # RUNBOOK — WHIP success rate low
 
-**Page**: `SfuWhipSuccessRateLow` — `rate(sfu_whip_duration_seconds_count{outcome="success"}[5m]) / rate(sfu_whip_duration_seconds_count[5m]) < 0.95` for 5m.
+**Page**: `SfuWhipSuccessRateLow` — `success / (success + fail)` over `sfu_whip_duration_seconds_count` (5m rates) `< 0.95` for 5m. Routing outcomes (proxied, 307-redirected, admission-rejected) are meant to be excluded; until the metric keeps them as their own `outcome` values they are recorded as `fail`, so check `channel_forward_proxied_total{kind="whip"}` and `sfu_admission_gate_307_total{scope="whip"}` before treating a dip as real publish failures.
 
 **What it means**: Less than 95% of WHIP publish attempts have succeeded over the last 5 minutes. In user terms: "publishers aren't joining" or "the studio shows ICE failed / 5xx on Start Camera." The histogram covers the full WHIP request path — admission gate, SDP parse, transport create, mediasoup `produce()`, fan-out kickoff. Any of those throwing or returning non-2xx counts as a failed outcome.
 
@@ -71,7 +71,7 @@ Each row carries `traceparent` (W3C, hub#1233). Cross-correlate with the gateway
 
 - If `outcome="produce_failed"` is the dominant cause AND `sfu_recording_finalize_hard_ceiling_total` is also incrementing, the mediasoup worker is wedged. **Restart the pod.** Likely a memory leak — file a hub task with the pod's `kubectl describe` + a 30-minute `prom` snapshot.
 - If the alert clears within 5 minutes of a recent deploy or env-var change, suspect the change. Roll back as the first move; investigate from the rollback baseline.
-- If the success rate drops below 0.5 across all pods simultaneously, the cluster is in a degraded mode. Check Redis health (`kubectl exec -it sfu-0 -- redis-cli -h redis ping`), the coordinator pod, and the distributed-core cluster gossip (`scripts/validate-dcore-gossip.sh`).
+- If the success rate drops below 0.5 across all pods simultaneously, the cluster is in a degraded mode. Check Redis health (`kubectl exec -it sfu-0 -- redis-cli -h redis ping`) and the distributed-core cluster gossip (`scripts/validate-dcore-gossip.sh`).
 
 ## Related runbooks
 

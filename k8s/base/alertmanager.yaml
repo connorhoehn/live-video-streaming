@@ -1,0 +1,116 @@
+# Alertmanager — receives firing alerts from Prometheus (prometheus.yaml
+# `alerting:` block) and routes them.
+#
+# Ships with a single receiver, `default`, that has no integrations: alerts
+# are grouped, deduplicated and visible in the Alertmanager UI / API
+# (`kubectl -n live-streaming port-forward svc/alertmanager 9093`), but
+# nothing is sent anywhere. To page someone, add the integration to the
+# `default` receiver below (or add a receiver plus a route) in an overlay or
+# directly here — see "CONFIGURE A REAL RECEIVER HERE".
+#
+# Single replica with emptyDir storage: silences and notification state are
+# lost on restart. Fine until a real receiver is configured; run 2+ replicas
+# with --cluster.peer when paging depends on it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alertmanager-config
+  namespace: live-streaming
+  labels:
+    app: alertmanager
+data:
+  alertmanager.yml: |
+    route:
+      receiver: default
+      group_by: ['alertname', 'service']
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+      # Critical alerts (MeshFilterFallbackAll, MediasoupWorkerRestarting,
+      # SingletonLeaderMissing) repeat faster once a receiver exists.
+      routes:
+        - matchers:
+            - severity="critical"
+          receiver: default
+          repeat_interval: 1h
+
+    receivers:
+      # ---- CONFIGURE A REAL RECEIVER HERE --------------------------------
+      # `default` has no *_configs, so it is a null receiver. Add e.g.
+      # slack_configs / pagerduty_configs / webhook_configs /
+      # email_configs to it. Keep credentials out of this ConfigMap: mount
+      # a Secret and use the *_file fields (api_url_file, routing_key_file,
+      # ...).
+      - name: default
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alertmanager
+  namespace: live-streaming
+  labels:
+    app: alertmanager
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: alertmanager
+  template:
+    metadata:
+      labels:
+        app: alertmanager
+    spec:
+      containers:
+        - name: alertmanager
+          image: prom/alertmanager:v0.27.0
+          args:
+            - --config.file=/etc/alertmanager/alertmanager.yml
+            - --storage.path=/alertmanager
+          ports:
+            - name: http
+              containerPort: 9093
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alertmanager
+            - name: storage
+              mountPath: /alertmanager
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: 9093
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: 9093
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+      volumes:
+        - name: config
+          configMap:
+            name: alertmanager-config
+        - name: storage
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager
+  namespace: live-streaming
+  labels:
+    app: alertmanager
+spec:
+  type: ClusterIP
+  selector:
+    app: alertmanager
+  ports:
+    - name: http
+      port: 9093
+      targetPort: 9093

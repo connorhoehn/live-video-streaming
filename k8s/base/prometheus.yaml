@@ -49,11 +49,16 @@ data:
       # Mounted from the prometheus-rules ConfigMap (k8s/base/prometheus-rules.yaml).
       - /etc/prometheus/rules/*.yaml
 
+    # Firing alerts go to Alertmanager (k8s/base/alertmanager.yaml), which
+    # holds the routing and receivers.
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets: ['alertmanager.live-streaming.svc.cluster.local:9093']
+
     scrape_configs:
-      # Kubernetes pod service discovery — only pods in the live-streaming namespace
-      # with label app in (sfu, coordinator). For SFU pods we target port 3001;
-      # for coordinator we target the sfuApp port 4001 where /api/metrics is mounted
-      # (the cluster-coordinator API on :4000 does not expose /metrics).
+      # Kubernetes pod service discovery — SFU pods (label app=sfu) in the
+      # live-streaming namespace, scraped on :3001.
       - job_name: 'live-streaming-pods'
         kubernetes_sd_configs:
           - role: pod
@@ -62,20 +67,15 @@ data:
                 - live-streaming
         relabel_configs:
           - source_labels: [__meta_kubernetes_pod_label_app]
-            regex: (sfu|coordinator)
+            regex: sfu
             action: keep
           - source_labels: [__meta_kubernetes_pod_phase]
             regex: Running
             action: keep
-          # Pick the metrics port per app label.
-          - source_labels: [__meta_kubernetes_pod_label_app, __meta_kubernetes_pod_ip]
-            regex: 'sfu;(.+)'
+          - source_labels: [__meta_kubernetes_pod_ip]
+            regex: '(.+)'
             target_label: __address__
             replacement: '${1}:3001'
-          - source_labels: [__meta_kubernetes_pod_label_app, __meta_kubernetes_pod_ip]
-            regex: 'coordinator;(.+)'
-            target_label: __address__
-            replacement: '${1}:4001'
           - source_labels: [__meta_kubernetes_pod_label_app]
             target_label: app
           - source_labels: [__meta_kubernetes_pod_name]
@@ -90,14 +90,6 @@ data:
         authorization:
           type: Bearer
           credentials_file: /etc/prometheus/secrets/admin-token/token
-
-      # Static fallback for coordinator cluster API (no /api/metrics today, but
-      # listed so adding one later is one-line). Commented out to avoid scrape
-      # errors in the default deployment.
-      # - job_name: 'coordinator-cluster-api'
-      #   static_configs:
-      #     - targets: ['coordinator.live-streaming.svc.cluster.local:4000']
-      #   metrics_path: /api/metrics
 ---
 apiVersion: apps/v1
 kind: Deployment

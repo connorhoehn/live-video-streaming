@@ -1,0 +1,59 @@
+# EC2 SFU sizing: CPU/memory, V8 heap cap and mediasoup worker count.
+# These four numbers depend on each other; change them together.
+#
+# Workload per pod: Node (signaling, gossip, recording orchestration),
+# MEDIASOUP_WORKERS single-threaded C++ media workers, and ffmpeg child
+# processes for recording / HLS. All of it is in this container's cgroup.
+#
+# CPU — request 2000m, NO limit.
+#   One core per mediasoup worker (2). Node's event loop and ffmpeg burst
+#   into the node's unrequested CPU. No limit because a CFS quota throttles
+#   the media workers in 100ms slices regardless of spare node CPU, which
+#   shows up as jitter, freezes and RTCP timeouts. The HPA's 70% CPU target
+#   (base sfu-hpa.yaml) is relative to this request: scale out at 1.4 cores.
+#
+# Memory — request = limit = 3Gi.
+#   768Mi  V8 old-space cap (NODE_OPTIONS below)
+#  ~250Mi  Node off-heap: new-space, code, Buffers, libuv, native modules
+#  ~500Mi  2 mediasoup workers (RTP buffers, per-transport state) under load
+#  ~1Gi    ffmpeg: several concurrent recording / HLS processes
+#  ≈ 2.5Gi, plus ~0.5Gi margin. request == limit so the scheduler reserves
+#  what the pod can actually use and the kubelet never evicts it for
+#  memory pressure it was entitled to.
+#   The heap cap stays at 25% of the limit: V8 collects long before the
+#   cgroup OOM-killer would fire (the original bug: 768Mi heap inside a
+#   512Mi limit, so the pod was killed before GC ever felt pressure).
+#
+# Node sizing: one SFU pod per node (required anti-affinity in
+# sfu-per-pod-eip.yaml), so each node needs ≥ 2 allocatable vCPU + 3Gi free
+# after daemonsets and anything else scheduled there. Minimum: a 4 vCPU /
+# 8 GiB instance (c5.xlarge class). 2-vCPU nodes (t3.large, c5.large) leave
+# SFU pods Pending.
+#
+# ephemeral-storage requests/limits are inherited from base sfu.yaml.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sfu
+  namespace: live-streaming
+spec:
+  template:
+    spec:
+      containers:
+        - name: sfu
+          env:
+            - name: NODE_OPTIONS
+              value: "--max-old-space-size=768"
+            # Without this mediasoup starts os.cpus().length workers — on a
+            # large host that is 16+ workers per pod, exhausting fds and the
+            # RTC port windows (MEDIASOUP_RTC_PORT / MEDIASOUP_EXTERNAL_*
+            # bases offset by worker index). The CPU request above is one
+            # core per worker.
+            - name: MEDIASOUP_WORKERS
+              value: "2"
+          resources:
+            requests:
+              cpu: 2000m
+              memory: 3Gi
+            limits:
+              memory: 3Gi

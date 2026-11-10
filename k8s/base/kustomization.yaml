@@ -18,7 +18,9 @@ resources:
   - coturn.yaml
   - sfu.yaml
   - sfu-hpa.yaml
+  - sfu-pdb.yaml
   - prometheus.yaml
   - prometheus-rules.yaml
+  - alertmanager.yaml
   - grafana.yaml
   - cert-issuer.yaml

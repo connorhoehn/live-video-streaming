@@ -164,7 +164,7 @@ kubectl logs -n live-video-streaming -l app=lvs --tail=2000 \
 |---|---|
 | Single worker restart, then stable | No action — workers auto-restart. Monitor for 5m. |
 | Continuous restart loop (rate > 0 for >5m) | Cordon + drain. Scale out. |
-| `OOMKilled: true` in `kubectl describe pod` | Raise memory limit in `k8s/overlays/ec2/sfu-env-patch.yaml` (target 1 GiB). Set `NODE_OPTIONS=--max-old-space-size=768`. |
+| `OOMKilled: true` in `kubectl describe pod` | Sizing lives in `k8s/overlays/ec2/sfu-resources-patch.yaml` (3Gi limit, `--max-old-space-size=768`, 2 workers). Raise the memory limit there; keep the heap cap well under it. |
 | All pods restarting | Check for regression in last deploy. Rollback: `kubectl rollout undo statefulset/sfu -n live-video-streaming`. |
 
 ---
@@ -342,7 +342,7 @@ redis-cli ZRANGE "lvs:peer-load" 0 -1 WITHSCORES | grep "<pod-name>"
 |---|---|---|
 | `DRAIN_TIMEOUT_MS` | `20000` | Max ms to wait for `RecordingManager.activeCount() == 0` during SIGTERM |
 | `MEDIASOUP_WORKERS` | `os.cpus().length` | Pin to `2` on shared-CPU EC2 nodes to avoid worker proliferation |
-| `NODE_OPTIONS` | _(none)_ | Set `--max-old-space-size=768` for a 1 GiB container memory limit |
+| `NODE_OPTIONS` | base: `--max-old-space-size=512` | ec2 sets `--max-old-space-size=768` against a 3Gi container memory limit (`sfu-resources-patch.yaml`) |
 
 ---
 

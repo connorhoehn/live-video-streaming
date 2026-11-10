@@ -3,7 +3,7 @@
 **Pages that land here:**
 - `RecordingFinalizeSlow` — `histogram_quantile(0.95, rate(sfu_recording_finalize_seconds_bucket[5m])) > 120` for 5m
 - `RecordingUploadFailureRate` — upload fail ratio > 10% for 5m
-- `SingletonLeaderMissing` — `dcore_election_leader{group=~"recording-gc|channel-reaper"} == 0` for 5m
+- `SingletonLeaderMissing` — `sum by (group) (dcore_election_leader{group=~"recording-gc|channel-reaper"}) < 1` (or the gauge is absent for a group) for 5m
 
 **What it means:** One or more recordings is either: (a) taking >2 minutes from
 `stopRecording` invocation to the per-record manifest being persisted, or
@@ -190,10 +190,14 @@ already be in place. If the rule is missing, add it to prevent storage bloat:
 ### 1. Confirm which group lost its leader
 
 ```promql
-dcore_election_leader{group=~"recording-gc|channel-reaper"}
+sum by (group) (dcore_election_leader{group=~"recording-gc|channel-reaper"})
 ```
 
-A value of `0` means no pod currently holds the `LeasedKVLock` for that group.
+The gauge is per pod: 1 on the pod holding the `LeasedKVLock`, 0 on pods that
+held it before and lost it. A per-group sum of `0` means no pod currently
+leads; a group with no series at all means no pod has ever led it since the
+scrape started (or no SFU pod is being scraped — check `up{app="sfu"}`).
+`dcore_election_leader{group="..."}` without the sum shows which pod led last.
 
 ### 2. Check Redis connectivity
 

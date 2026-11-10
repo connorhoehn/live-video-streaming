@@ -53,3 +53,10 @@ patches:
       version: v1
       kind: StatefulSet
       name: sfu
+  # CPU/memory, heap cap and worker count (needs 4 vCPU / 8 GiB nodes).
+  - path: sfu-resources-patch.yaml
+    target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: sfu

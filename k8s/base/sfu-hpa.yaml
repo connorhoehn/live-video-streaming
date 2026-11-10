@@ -93,6 +93,13 @@ spec:
     # CPU is the fallback. Threshold lifted from 60% → 70% because the
     # custom metrics now carry the primary autoscale signal; CPU only
     # needs to catch transcode-heavy outliers the custom metrics miss.
+    # Utilization is measured against the container CPU REQUEST, which is
+    # sized to the real workload so the percentage means something:
+    #   ec2:  2000m request (one core per MEDIASOUP_WORKERS=2) → scale at
+    #         1.4 cores, before both worker cores saturate.
+    #   base: 250m request → 175m; only relevant for a base-standalone
+    #         apply (the local overlay pins this HPA to one replica).
+    # The SFU has no CPU limit, so usage can exceed 100% of the request.
     - type: Resource
       resource:
         name: cpu

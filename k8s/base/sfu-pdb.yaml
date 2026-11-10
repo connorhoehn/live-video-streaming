@@ -1,0 +1,28 @@
+# PodDisruptionBudget for the SFU StatefulSet.
+#
+# Voluntary disruptions (node drains, cluster-autoscaler consolidation, node
+# group upgrades) may evict at most one SFU pod at a time; the next eviction
+# waits until the replacement is Ready. With the local overlay's single
+# replica this still permits the eviction, so it never blocks a drain.
+#
+# What this does NOT do: make an eviction or an HPA scale-down graceful for
+# the sessions on the pod. Scale-down removes the highest ordinal and its
+# live WHIP/WHEP sessions are cut; the preStop drain in sfu.yaml only stops
+# NEW traffic. Session hand-off before termination is pending in src/ — until
+# it lands, every SFU pod removal hard-cuts that pod's sessions.
+#
+# Why only the SFU has a PDB: redis, coturn, prometheus, grafana and
+# alertmanager are single-replica Deployments. `maxUnavailable: 1` on one
+# replica allows everything (no protection), and `maxUnavailable: 0` /
+# `minAvailable: 1` makes every node drain hang until someone deletes the
+# PDB. Neither is worth shipping; give them a PDB when they get replicas.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: sfu
+  namespace: live-streaming
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: sfu
