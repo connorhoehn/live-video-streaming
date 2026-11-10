@@ -175,6 +175,43 @@ function projectLegs(tracks, durationMs) {
   }));
 }
 
+/**
+ * One tile per participant at any instant. A participant who reconnects
+ * (republishes under the same participantId) gets a new leg in the same
+ * recording; the new leg can start before the old one's end was stamped (the
+ * new producer is registered before the old publisher is retired). Where two
+ * legs of the same participant overlap, the earlier leg is cut at the later
+ * one's start, so computePresenceWindows never shows that participant twice.
+ * A gap between legs (publisher away) stays a gap.
+ *
+ * Legs without a participantId are left alone (nothing says they are the
+ * same person). Returns new objects; a clipped leg carries
+ * `clippedFromMs` (its original end). Order is preserved.
+ */
+function separateParticipantLegs(legs) {
+  if (!Array.isArray(legs)) return [];
+  const out = legs.map((l) => ({ ...l }));
+  const byParticipant = new Map();
+  for (const l of out) {
+    if (!l.participantId) continue;
+    if (!byParticipant.has(l.participantId)) byParticipant.set(l.participantId, []);
+    byParticipant.get(l.participantId).push(l);
+  }
+  for (const group of byParticipant.values()) {
+    if (group.length < 2) continue;
+    group.sort((a, b) => (a.startedAtMs - b.startedAtMs) || String(a.legId).localeCompare(String(b.legId)));
+    for (let i = 0; i < group.length - 1; i++) {
+      const cur = group[i];
+      const next = group[i + 1];
+      if (cur.endedAtMs > next.startedAtMs) {
+        cur.clippedFromMs = cur.endedAtMs;
+        cur.endedAtMs = Math.max(cur.startedAtMs, next.startedAtMs);
+      }
+    }
+  }
+  return out;
+}
+
 module.exports = {
   WINDOW_MIN_MS,
   layoutFor,
@@ -182,4 +219,5 @@ module.exports = {
   computePresenceWindows,
   deriveTimeline,
   projectLegs,
+  separateParticipantLegs,
 };

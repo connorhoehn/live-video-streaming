@@ -864,7 +864,17 @@ function makeWhipHandler(deps) {
         }
         if (deps.thumbnailManager && plan.kind === 'video') {
           deps.thumbnailManager.ensureChannel(arn)
-            .catch(err => { if (err && err.code !== 'NO_PRODUCERS') req.log.error({ err: err.message }, 'WHIP thumbnail start failed'); });
+            .catch(err => {
+              if (err && err.code === 'NO_PRODUCERS') return;
+              // The publisher left (DELETE right after POST, ICE timeout) or
+              // its worker closed while the thumbnail consumer was being set
+              // up: an expected race, not an error.
+              if (live && live.closed) {
+                req.log.info({ err: err && err.message }, 'WHIP thumbnail start abandoned — producer closed');
+                return;
+              }
+              req.log.error({ err: err && err.message }, 'WHIP thumbnail start failed');
+            });
         }
         // K11: register intent with hlsMuxer so the tick loop starts the
         // session as soon as DTLS connects. Calling ensureChannel() inline
@@ -1909,8 +1919,9 @@ module.exports = (deps) => {
 
   // GET /:arn/recordings/:recordingId/thumbnail.jpg — recording-specific
   // thumbnail (the first-frame poster generated post-recording). Different
-  // from the live thumbnail above. Served from disk for LocalBackend; for
-  // S3/etc the recording row's thumbnailUrl points directly at the backend.
+  // from the live thumbnail above. Served from this pod's disk when the file
+  // is here; otherwise, for a recording stored in S3, a 302 to a presigned
+  // URL for the record's thumbnailKey (src/api/recordings/storedPlayback.js).
   r.get('/:arn/recordings/:recordingId/thumbnail.jpg', recordingMediaAuth, async (req, res) => {
     if (!req.log) req.log = log;
     try {
@@ -1922,7 +1933,10 @@ module.exports = (deps) => {
       if (!dir) return res.status(503).type('text/plain').send('recording-dir not configured');
       const p = channelRecordingPath(dir, arn, recordingId, 'thumbnail.jpg');
       if (!p) return res.status(400).type('text/plain').send('invalid recording path');
-      if (!fs.existsSync(p)) return res.status(404).type('text/plain').send('thumbnail not found');
+      if (!fs.existsSync(p)) {
+        const { sendStoredPlayback } = require('../recordings/storedPlayback');
+        return await sendStoredPlayback(res, { recordingManager, arn, recordingId, filename: 'thumbnail.jpg' }, 'thumbnail not found');
+      }
       res.setHeader('Content-Type', 'image/jpeg');
       res.setHeader('Cache-Control', 'private, no-store');
       fs.createReadStream(p).pipe(res);
@@ -1933,7 +1947,8 @@ module.exports = (deps) => {
   });
 
   // GET /:arn/recordings/:recordingId/segments/:filename — stream a recorded
-  // MP4 segment or the transcript. Range-aware so the browser can seek.
+  // MP4 segment or the transcript from this pod's disk, or redirect to its
+  // presigned S3 URL when it is not here. Range-aware so the browser can seek.
   // Auth: recordingAuth scoped to :arn (admin / stream key / participant JWT
   // as Bearer, or a playback token in ?token= for <video src>). Responses are
   // private and carry no wildcard CORS.
@@ -1960,7 +1975,14 @@ module.exports = (deps) => {
       if (!dir) return res.status(503).type('text/plain').send('recording-dir not configured');
       const p = channelRecordingPath(dir, arn, recordingId, filename);
       if (!p) return res.status(400).type('text/plain').send('invalid recording path');
-      if (!fs.existsSync(p)) return res.status(404).type('text/plain').send('segment not found');
+      // Not on this pod's disk (recorded elsewhere, released after upload,
+      // or the pod restarted): a recording in S3 is redirected to a
+      // presigned URL for the record's key — the client range-requests
+      // storage directly.
+      if (!fs.existsSync(p)) {
+        const { sendStoredPlayback } = require('../recordings/storedPlayback');
+        return await sendStoredPlayback(res, { recordingManager, arn, recordingId, filename }, 'segment not found');
+      }
 
       const stat = fs.statSync(p);
       const total = stat.size;
@@ -2193,6 +2215,20 @@ module.exports = (deps) => {
         if (candidates.length === 0) {
           return res.status(400).json({ error: 'no source legs resolvable for this recording' });
         }
+        // Compose reads the source legs from this pod's disk. A leg that is
+        // not here (pod restarted — the recording dir is an emptyDir — or
+        // local media released after upload) would be dropped by triage and
+        // the job would re-render, and upload over, composed.mp4 without that
+        // participant. Refuse instead; the legs are not downloaded from
+        // storage.
+        const missingLegs = candidates.filter((c) => !fs.existsSync(c.file));
+        if (missingLegs.length > 0) {
+          return res.status(409).json({
+            error: 'recording source legs are not on this pod\'s disk; on-demand compose needs the local files',
+            code: 'SOURCE_LEGS_NOT_LOCAL',
+            missing: missingLegs.map((c) => path.basename(c.file)),
+          });
+        }
 
         // Build the per-recording backend from the recording's destination /
         // _storage snapshot so the composed upload lands in the same bucket.
@@ -2312,10 +2348,13 @@ module.exports = (deps) => {
         return res.status(200).json({ isRecording: false });
       }
       const running = recordingManager.isRunning(arn);
-      if (!running) {
+      const session = recordingManager.activeRecordings && recordingManager.activeRecordings.get(arn);
+      // Held open for the reconnect window (no publisher right now): still
+      // the same recording, so report it, flagged.
+      const held = !running && session && !session._stopping && session._reconnectHoldSince != null;
+      if (!running && !held) {
         return res.status(200).json({ isRecording: false });
       }
-      const session = recordingManager.activeRecordings.get(arn);
       const startedAt = session?.startedAt instanceof Date
         ? session.startedAt.toISOString()
         : (session?.startedAt ?? null);
@@ -2323,6 +2362,7 @@ module.exports = (deps) => {
         isRecording: true,
         recordingId: session?.recordingId ?? null,
         startedAt,
+        ...(held ? { awaitingReconnect: true } : {}),
       });
     } catch (e) {
       req.log.error({ err: e.message }, 'GET /:arn/recording failed');

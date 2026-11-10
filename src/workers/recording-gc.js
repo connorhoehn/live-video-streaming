@@ -10,7 +10,8 @@
 // What it does:
 //   1. SCAN every `recordings:*` Redis key (cursor-based, COUNT=100 hint —
 //      no blocking O(all-keys) KEYS).
-//   2. For each entry: if `now - endedAt > ttlMs`, delete the underlying
+//   2. For each entry: if `now - endedAt` exceeds its retention (the
+//      record's own `retentionDays` when positive, else ttlMs), delete the underlying
 //      objects (the recording's whole key directory in storage, plus every
 //      key the record references) and its local directory, then LREM that
 //      exact entry from the list. Entries are removed one by one so a record
@@ -70,6 +71,23 @@ function referencedKeys(record) {
   if (record.composedSegment) add(record.composedSegment.key);
   add(record.thumbnailKey);
   return [...keys];
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// The cutoff for one record. RecordingManager stamps `retentionDays` from the
+// recording's resolved profile at finalize (so a later profile change does
+// not move old recordings). A positive value sets this record's own TTL,
+// anchored to the same sweep instant as the global cutoff (cutoff + ttlMs).
+// No value, 0 or anything else keeps the global TTL: the profile registry
+// does not define 0 (only the `none` profile carries it), and a channel with
+// profile `none` — the stored default for channels without a profile —
+// still records today, so neither "delete at once" nor "keep forever" is a
+// safe reading.
+function recordCutoff(record, cutoff, ttlMs) {
+  const days = record && record.retentionDays;
+  if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0) return cutoff;
+  return cutoff + ttlMs - days * DAY_MS;
 }
 
 const DEFAULT_TTL_DAYS = parseInt(process.env.RECORDING_TTL_DAYS || '30', 10);
@@ -341,7 +359,7 @@ class RecordingGc {
         delta.skipped += 1;
         continue;
       }
-      if (endedAtMs > cutoff) continue;
+      if (endedAtMs > recordCutoff(record, cutoff, this.ttlMs)) continue;
 
       // Eligible for deletion.
       try {

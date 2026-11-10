@@ -6,6 +6,9 @@
 //   delete(key)                            -> Promise<void>
 //   list(prefix)                           -> AsyncIterable<{ key, size, mtime }>
 //   deletePrefix(prefix, { recordingId })  -> { deleted }   (one recording's objects)
+// S3Backend also has
+//   presignGet(key, { expiresSeconds, responseContentType }) -> https URL
+// (LocalBackend has no URL a browser could fetch, so it has no presignGet.)
 //
 // Backend selection comes from `config.destination`:
 //   'local' | 's3'
@@ -43,6 +46,25 @@ try { _metrics = require('../observability/metrics'); } catch (_) {}
 
 function stripSlashes(s) {
   return String(s || '').replace(/^\/+|\/+$/g, '');
+}
+
+// Serialise a signed request (protocol, hostname, port, path, query) into a
+// URL. The path is already percent-encoded by the S3 serializer; query
+// values are encoded here, in the order the signer produced them.
+// RFC 3986 encoding, as SigV4 canonicalises it (encodeURIComponent leaves
+// !'()* alone).
+function escapeUri(s) {
+  return encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function formatPresignedUrl(req) {
+  const protocol = String(req.protocol || 'https:').replace(/:?$/, ':');
+  const port = req.port != null ? `:${req.port}` : '';
+  const query = Object.entries(req.query || {})
+    .flatMap(([k, v]) => (Array.isArray(v) ? v : [v]).map((x) => (
+      x == null ? escapeUri(k) : `${escapeUri(k)}=${escapeUri(x)}`)))
+    .join('&');
+  return `${protocol}//${req.hostname}${port}${req.path || '/'}${query ? `?${query}` : ''}`;
 }
 
 // deletePrefix() removes everything under ONE recording's key directory. The
@@ -262,6 +284,67 @@ class S3Backend {
     const Key = this._key(key);
     return this.client.send(new this._cmds.GetObjectCommand({ Bucket: this.bucket, Key }))
       .then(r => r.Body);
+  }
+
+  /**
+   * A presigned GET URL (SigV4 query authentication) for `key`, valid for
+   * `expiresSeconds` (1 s .. 7 days). `responseContentType` makes storage
+   * answer with that Content-Type whatever the object was stored with. A
+   * presigned URL is signed for GET only: a HEAD against it fails. Range
+   * requests work (the Range header is not part of the signature).
+   *
+   * @aws-sdk/s3-request-presigner is not a dependency, so this does what it
+   * does with what @aws-sdk/client-s3 already has: run a GetObjectCommand
+   * through a clone of the client's middleware stack (so endpoint, bucket
+   * addressing style and region resolve exactly as for a real request), and
+   * just before the signing step hand the built request to the client's own
+   * SigV4 signer's presign() instead of sending it. Nothing goes over the
+   * network.
+   */
+  async presignGet(key, { expiresSeconds = 300, responseContentType } = {}) {
+    const expiresIn = Math.floor(Number(expiresSeconds));
+    if (!Number.isFinite(expiresIn) || expiresIn < 1 || expiresIn > 604800) {
+      throw new Error(`presignGet: expiresSeconds must be 1..604800, got ${expiresSeconds}`);
+    }
+    const command = new this._cmds.GetObjectCommand({
+      Bucket: this.bucket,
+      Key: this._key(key),
+      ...(responseContentType ? { ResponseContentType: responseContentType } : {}),
+    });
+    const config = this.client.config;
+    const presignBeforeSigning = (next, context) => async (args) => {
+      const request = args.request;
+      // Per-attempt SDK bookkeeping and the checksum-mode opt-in are not
+      // part of a URL a browser fetches.
+      for (const h of ['amz-sdk-invocation-id', 'amz-sdk-request', 'x-amz-user-agent', 'x-amz-checksum-mode']) {
+        delete request.headers[h];
+      }
+      // Query-authenticated S3 requests sign the literal UNSIGNED-PAYLOAD.
+      request.headers['x-amz-content-sha256'] = 'UNSIGNED-PAYLOAD';
+      const host = `${request.hostname}${request.port != null ? `:${request.port}` : ''}`;
+      if (!request.headers.host || (request.headers.host === request.hostname && request.port != null)) {
+        request.headers.host = host;
+      }
+      const scheme = (context.authSchemes && context.authSchemes[0]) || {};
+      const signer = await config.signer(scheme);
+      const presigned = await signer.presign(request, {
+        expiresIn,
+        signingRegion: scheme.signingRegion || context.signing_region || await config.region(),
+        signingService: scheme.signingName || context.signing_service || 's3',
+        unsignableHeaders: new Set(['content-type']),
+      });
+      return { response: {}, output: { $metadata: { httpStatusCode: 200 }, presigned } };
+    };
+    const stack = this.client.middlewareStack.clone();
+    stack.addRelativeTo(presignBeforeSigning, {
+      name: 'lvsPresignGetMiddleware',
+      relation: 'before',
+      toMiddleware: 'awsAuthMiddleware',
+      override: true,
+    });
+    const handler = command.resolveMiddleware(stack, config, {});
+    const { output } = await handler({ input: command.input });
+    return formatPresignedUrl(output.presigned);
   }
 
   async delete(key) {

@@ -29,11 +29,18 @@
 //     ffmpeg scratch (SDP, stderr logs) and an uploaded thumbnail, and
 //     removes the directory with its record.json once nothing else is left.
 //
-// Consequence to know about: the recording media routes in
-// src/api/channels/index.js serve segments and thumbnails from this local
-// directory, and on-demand compose (POST .../compose) reads legs from it.
-// Once released, those return 404 / "no source legs" for S3 recordings and
-// playback must come from storage (backlog REC-8).
+// Why both modes are off by default (RECORDING_DELETE_LOCAL_AFTER_UPLOAD,
+// RECORDING_LOCAL_JANITOR_ENABLED): playback no longer needs the local copy —
+// the recording media routes in src/api/channels/index.js redirect to a
+// presigned storage URL when the file is not on disk
+// (src/api/recordings/storedPlayback.js) — but other consumers still read
+// only this directory and have no storage path:
+//   - on-demand compose (POST .../compose) reads the legs locally; with a leg
+//     missing it now refuses with 409 SOURCE_LEGS_NOT_LOCAL;
+//   - the compose reaper finds stranded composes by walking local record.json
+//     files and re-composes from the local legs;
+//   - DVR (src/dvr/DvrPlaylist.js) discovers recording files on local disk;
+//   - mux-repair re-muxes the local file (release already waits for it).
 
 'use strict';
 

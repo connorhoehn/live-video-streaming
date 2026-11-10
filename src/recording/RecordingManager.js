@@ -74,6 +74,19 @@ function buildStorageSnapshot(destination, cfg, localOutputDir) {
 
 const SEGMENT_TIME_SEC = parseInt(process.env.RECORDING_SEGMENT_SECONDS, 10) || 30;
 
+// Reconnect window (like IVS's recording-reconnect window): when the last
+// producer of a per-peer recording goes away, keep the recording open this
+// long and continue it if a publisher returns, instead of finalizing on the
+// next tick and starting a new recording. RECORDING_RECONNECT_WINDOW_SECONDS,
+// default 0 = finalize at once (the previous behaviour). Channel recording
+// config has no field for it (channelStore drops unknown keys). Single-file
+// recordings are not held: their ffmpeg reads one producer's RTP and exits on
+// its own a few seconds after that producer closes.
+function recordingReconnectWindowMs() {
+  const n = Number(process.env.RECORDING_RECONNECT_WINDOW_SECONDS);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 1000) : 0;
+}
+
 // Owner tag on upload-retry entries enqueued by this manager; routes them
 // back to it (RecordingUploadRetry.registerOwner). Every upload a recording
 // makes — segments, per-peer legs, the composed output and the thumbnail —
@@ -206,6 +219,41 @@ function _legRtpPushed(legOrAdmission) {
     try { n += (b.stats().pushed || 0); } catch (_) { /* bridge torn down */ }
   }
   return n;
+}
+
+// Recording profile `maxLegs` caps how many PARTICIPANTS a per-peer recording
+// records — the registry sets dm 2, broadcast 1, hangout 12. It counts seats,
+// not leg files: a participant's reconnect legs and their `:screen` share
+// ride on their own seat, so a reconnect never pushes someone out of a 1:1
+// call and a screen share in a DM is still recorded. Legs with no
+// participantId are one seat each. A non-positive cap (profile `none`
+// carries 0, and `none` channels still record — REC-2 is undecided) or a
+// missing one means no cap.
+function _recordingSeatCap(profile) {
+  const n = profile && profile.maxLegs;
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function _recordingSeat(leg) {
+  const pid = leg && leg.participantId;
+  if (typeof pid !== 'string' || pid === '') {
+    return `producer:${leg && (leg.videoProducerId || leg.audioProducerId || leg.legId)}`;
+  }
+  return pid.endsWith(':screen') ? pid.slice(0, -':screen'.length) : pid;
+}
+
+// Persisted as record.participantsNotRecorded: one entry per participant the
+// cap kept out, at the first time they were refused (ms from start).
+function _noteNotRecorded(list, leg, atMs, maxLegs) {
+  const participantId = (leg && leg.participantId) || null;
+  if (participantId && list.some((e) => e.participantId === participantId)) return;
+  list.push({
+    participantId,
+    userId: (leg && leg.userId) || null,
+    atMs: Math.max(0, Math.round(atMs)),
+    reason: 'max-legs',
+    maxLegs,
+  });
 }
 
 // Disk-space pre-check before starting a recording. ffmpeg will crash hours
@@ -670,7 +718,13 @@ class RecordingManager {
    * so ffmpeg has a chance to flush the trailing MP4 fragment.
    */
   activeCount() {
-    return this.activeRecordings.size;
+    // A recording held open for the reconnect window has no media in flight;
+    // drain must not wait the window out. stopAll (shutdown) finalizes it.
+    let n = 0;
+    for (const s of this.activeRecordings.values()) {
+      if (!(s && s._reconnectHoldSince != null)) n += 1;
+    }
+    return n;
   }
 
   /**
@@ -779,7 +833,16 @@ class RecordingManager {
         }
       } catch (err) {
         if (err.code === 'CONFLICT') throw err;
-        // Lock unavailable (coordination not wired, cluster down) — log and proceed without lock
+        // The lock backend is configured but unreachable (Redis down):
+        // starting without the fence could let two pods record the same
+        // channel. Refuse; the tick keeps the channel wanted and retries.
+        // (stopRecording, by contrast, proceeds — drain must stop
+        // recordings while Redis is down.)
+        if (err.code === 'LOCK_UNAVAILABLE') {
+          log.warn({ arn, err: err.message }, 'recording start deferred — coordination lock unavailable');
+          throw err;
+        }
+        // Any other lock error (no lock backend wired) — proceed without lock
         log.warn({ arn, err: err.message }, 'lock unavailable, proceeding without fence');
       }
     }
@@ -787,6 +850,15 @@ class RecordingManager {
     try {
       if (this.isRunning(arn)) return this.activeRecordings.get(arn);
       if (this.pending.has(arn)) return this.pending.get(arn);
+
+      // A recording held open for the reconnect window: a publisher is back,
+      // and the session's producer lifecycle gives them new legs in this
+      // same recording. Not a dead session — do not finalize it.
+      const held = this.activeRecordings.get(arn);
+      if (held && !held._stopping && held._reconnectHoldSince != null) {
+        log.info({ arn, recordingId: held.recordingId }, 'recording start during the reconnect window — resuming the held recording');
+        return held;
+      }
 
       // A session whose every leg ffmpeg has exited is no longer "running"
       // but is still in activeRecordings until something stops it (the tick
@@ -1399,7 +1471,11 @@ class RecordingManager {
       // Stop the media clock before waiting for demuxers, uploads, or thumbnails.
       // A blocked ffmpeg read can take ten seconds to exit after SIGINT; counting
       // that drain as content falsely marks a healthy composition as truncated.
-      const captureStoppedAtMs = Math.max(s.startedAt.getTime(), Date.now());
+      // A recording held open for the reconnect window captured nothing after
+      // its last producer left: it ends there, not when the window lapsed
+      // (or drain stopped it).
+      const captureStoppedAtMs = Math.max(s.startedAt.getTime(),
+        s._reconnectHoldSince != null ? s._reconnectHoldSince : Date.now());
       s._stopping = true;
       this.activeRecordings.delete(arn);
       // Wave 8 Stream 8.7 — crash recovery: unregister the lease on clean
@@ -1636,6 +1712,14 @@ class RecordingManager {
       // — backends read them from AWS_*/GCS_*/AZURE_* env at construction time.
       _storage: buildStorageSnapshot(destination, s.config, this.outputDir)
     };
+    // Retention from the profile the recording ran under (s.config is the
+    // channel config at start), frozen on the record so a later profile
+    // change does not move old recordings. RecordingGc applies a positive
+    // value as this record's TTL; 0 (profile `none`) keeps the global TTL.
+    const retentionDays = resolveRecordingProfile(s.config).retentionDays;
+    if (typeof retentionDays === 'number' && Number.isFinite(retentionDays) && retentionDays >= 0) {
+      record.retentionDays = retentionDays;
+    }
     // Leg and thumbnail uploads that failed at finalize: storage keys queued
     // for retry (pending) or not (failed). Segment uploads are added below.
     const outstandingUploads = { pending: [], failed: [] };
@@ -1684,13 +1768,13 @@ class RecordingManager {
             try {
               const upRes = await backend.putFile(key, thumbPath, 'image/jpeg');
               record.thumbnailKey = key;
-              // S3-style backends return a fetchable HTTP URL — use it as-is.
-              // LocalBackend returns file:// which the browser can't fetch;
-              // substitute the HTTP route we expose at
-              // /api/channels/:arn/recordings/:id/thumbnail.jpg (served by
-              // src/api/channels/index.js).
-              const isLocalFileUrl = upRes && upRes.url && upRes.url.startsWith('file://');
-              record.thumbnailUrl = (upRes && upRes.url && !isLocalFileUrl)
+              // Only an http(s) URL is used as-is (an S3 backend with a
+              // custom endpoint). LocalBackend returns file:// and S3 on AWS
+              // returns s3://, neither of which a browser can fetch; they get
+              // the HTTP route /api/channels/:arn/recordings/:id/thumbnail.jpg
+              // (src/api/channels/index.js), which serves the local file or
+              // redirects to a presigned URL for thumbnailKey.
+              record.thumbnailUrl = (upRes && /^https?:\/\//.test(String(upRes.url || '')))
                 ? upRes.url
                 : httpThumbPath;
             } catch (thumbErr) {
@@ -1889,6 +1973,12 @@ class RecordingManager {
         });
       }
       record.tracks = trackEntries;
+      // Profile maxLegs in force, and who it kept out of the recording
+      // ([{ participantId, userId, atMs, reason: 'max-legs', maxLegs }]).
+      if (Number.isInteger(s.maxLegs) && s.maxLegs > 0) record.maxLegs = s.maxLegs;
+      if (Array.isArray(s.participantsNotRecorded) && s.participantsNotRecorded.length > 0) {
+        record.participantsNotRecorded = s.participantsNotRecorded.map((e) => ({ ...e }));
+      }
 
       // NOTE on segments[] — deliberately left EMPTY in multi-leg mode.
       //
@@ -2783,11 +2873,27 @@ class RecordingManager {
       throw err;
     }
 
-    const legs = this._pairProducersIntoLegs(videos, audios);
-    if (legs.length === 0) {
+    const pairedLegs = this._pairProducersIntoLegs(videos, audios);
+    if (pairedLegs.length === 0) {
       const err = new Error('no producers in channel');
       err.code = 'NO_PRODUCERS';
       throw err;
+    }
+    // Profile maxLegs: how many participants this recording records.
+    const maxLegs = _recordingSeatCap(resolveRecordingProfile(cfg));
+    const seats = new Set();
+    const participantsNotRecorded = [];
+    const legs = [];
+    for (const leg of pairedLegs) {
+      const seat = _recordingSeat(leg);
+      if (maxLegs != null && !seats.has(seat) && seats.size >= maxLegs) {
+        _noteNotRecorded(participantsNotRecorded, leg, 0, maxLegs);
+        log.warn({ arn, participantId: leg.participantId, maxLegs },
+          'participant not recorded — recording profile maxLegs reached');
+        continue;
+      }
+      seats.add(seat);
+      legs.push(leg);
     }
 
     const dir = this.channelDir(arn);
@@ -2836,6 +2942,13 @@ class RecordingManager {
       config: cfg,
       backend,
       legSessions,
+      // Leg ids are never reused within a recording: the file is named
+      // after the id, and legs are removed from legSessions (first-RTP reap)
+      // while others are added (joins, reconnects).
+      _legSeq: pairedLegs.length,
+      // Profile maxLegs (null = no cap) and the participants it kept out.
+      maxLegs,
+      participantsNotRecorded,
       perPeerOutputs: legSessions.map((ls) => ls.outFile),
       // v3 timeline — populated during recording, drives dynamic-grid compose.
       // participantEvents carries `joined`/`left` events with tsMs offsets
@@ -3173,9 +3286,44 @@ class RecordingManager {
       admittedByLegId.set(legId, { admission, leg, timer, watchKind });
     };
 
+    // Leg ids come from a per-recording sequence (never reused: the file
+    // is named after the id). Sessions built without one start after the
+    // highest id already present.
+    if (!Number.isInteger(session._legSeq)) {
+      session._legSeq = Math.max(0, ...session.legSessions.map((ls) => {
+        const m = /^leg-(\d+)$/.exec((ls && ls.leg && ls.leg.legId) || '');
+        return m ? parseInt(m[1], 10) : 0;
+      }));
+    }
+    if (!Array.isArray(session.participantsNotRecorded)) session.participantsNotRecorded = [];
+
+    // Profile maxLegs: a participant who does not already hold a seat in
+    // this recording is not recorded once the seats are taken. Seats held by
+    // promoted legs (live or finished — someone who left and comes back
+    // keeps theirs) and by admissions waiting on first RTP.
+    const seatAvailable = (leg) => {
+      const cap = session.maxLegs;
+      if (!Number.isInteger(cap) || cap <= 0) return true;
+      const seat = _recordingSeat(leg);
+      const seats = new Set(session.legSessions.map((ls) => _recordingSeat(ls.leg)));
+      for (const [, entry] of admittedByLegId) seats.add(_recordingSeat(entry.leg));
+      return seats.has(seat) || seats.size < cap;
+    };
+
     const spawnAvLeg = async ({ participantId, userId, tokenIdentity, videoProducerId, audioProducerId }) => {
+      if (session._stopping) return;
+      const candidate = { participantId: participantId || null, userId, videoProducerId, audioProducerId };
+      if (!seatAvailable(candidate)) {
+        _noteNotRecorded(session.participantsNotRecorded, candidate,
+          Date.now() - session.startedAt.getTime(), session.maxLegs);
+        log.warn({ arn: session.arn, recordingId: session.recordingId, participantId,
+                   videoProducerId, audioProducerId, maxLegs: session.maxLegs },
+                 'participant not recorded — recording profile maxLegs reached');
+        return;
+      }
+      session._legSeq += 1;
       const leg = {
-        legId: `leg-${String(session.legSessions.length + 1 + admittedByLegId.size).padStart(3, '0')}`,
+        legId: `leg-${String(session._legSeq).padStart(3, '0')}`,
         participantId: participantId || null,
         userId,
         ...tokenIdentity,
@@ -3211,41 +3359,35 @@ class RecordingManager {
              || ls.leg.audioProducerId === evt.producerId,
       );
       if (sameProducer) return;
-      // Dedup by participantId+kind too: when a tab reconnects (page
-      // reload + fresh participantId from useStudioPublisher), the SFU
-      // creates a new producer ID with same kind. Without this gate the
-      // recording grows a new leg per reconnect — 3 tabs reloading once
-      // each yields 6 legs ("5 speakers" in the gallery). Same kind for
-      // same participantId is a noop here; the original leg's ffmpeg is
-      // still consuming from the prior producer (mediasoup will close
-      // its consumer when the prior producer dies, the new producer's
-      // RTP is dropped — acceptable for v1). For v2 we'd transparently
-      // replace the leg's input.
+      // A NEW producer for a participant+kind that already has a leg is a
+      // reconnect: the publisher came back (encoder restart, network blip,
+      // page reload) and WHIP keys it under the same participantId — the
+      // token's memberId. WHIP registers the new producer first and then
+      // retires the old publisher (supersedeStalePublishers), so the old
+      // leg is usually still live here; its producerRemoved finalizes it a
+      // moment later. The participant gets a new leg in this same recording
+      // (compose cuts any overlap so they stay one tile). These used to be
+      // skipped as duplicates, so after a reconnect the participant vanished
+      // from the rest of the recording.
       if (evt.participantId) {
-        const sameSeatInPromoted = session.legSessions.some(
-          (ls) =>
-            ls.leg.participantId === evt.participantId
-            && (
-              (evt.kind === 'video' && ls.leg.videoProducerId)
-              || (evt.kind === 'audio' && ls.leg.audioProducerId)
-            ),
+        const priorLeg = session.legSessions.some(
+          (ls) => ls.leg.participantId === evt.participantId
+            && ((evt.kind === 'video' && ls.leg.videoProducerId) || (evt.kind === 'audio' && ls.leg.audioProducerId)),
         );
-        // Also dedup against in-flight admissions waiting on first-RTP
-        // — without this, a reconnect during the first-RTP window
-        // would create a duplicate admission that races the timeout.
-        let sameSeatInAdmitted = false;
+        let priorAdmission = false;
         for (const [, entry] of admittedByLegId) {
           if (entry.leg.participantId !== evt.participantId) continue;
-          if (evt.kind === 'video' && entry.leg.videoProducerId) { sameSeatInAdmitted = true; break; }
-          if (evt.kind === 'audio' && entry.leg.audioProducerId) { sameSeatInAdmitted = true; break; }
+          if ((evt.kind === 'video' && entry.leg.videoProducerId) || (evt.kind === 'audio' && entry.leg.audioProducerId)) {
+            priorAdmission = true;
+            break;
+          }
         }
-        if (sameSeatInPromoted || sameSeatInAdmitted) {
-          log.warn({ arn: session.arn, recordingId: session.recordingId,
+        if (priorLeg || priorAdmission) {
+          log.info({ arn: session.arn, recordingId: session.recordingId,
                      participantId: evt.participantId, kind: evt.kind,
                      producerId: evt.producerId,
-                     where: sameSeatInPromoted ? 'promoted' : 'admitted' },
-                   'duplicate participantId+kind — skipping new leg (reconnect)');
-          return;
+                     prior: priorLeg ? 'leg' : 'admission' },
+                   'participant republished — new leg in the same recording');
         }
       }
       const kind = evt.kind;
@@ -3315,10 +3457,16 @@ class RecordingManager {
 
       // Second-kind arrived in time — clear timer and spawn one AV leg.
       if (pending.firstKind === kind) {
-        // Same kind twice within the window — duplicate; ignore. (Should be
-        // rare; sameProducer + sameSeat guards above usually catch it.)
-        log.warn({ arn: session.arn, participantId: pid, kind },
-                 'second producerAdded same kind within pair window — ignoring');
+        // Same kind again within the window, a different producer (the
+        // sameProducer guard above caught a repeat of the same one): the
+        // participant republished before its first producer was paired.
+        // The newer producer is the live one; hold it instead. The older
+        // one's producerRemoved then matches nothing pending.
+        log.info({ arn: session.arn, participantId: pid, kind,
+                   replaced: pending.firstProducerId, producerId: evt.producerId },
+                 'participant republished within the pair window — holding the newer producer');
+        pending.firstProducerId = evt.producerId;
+        if (evt.userId) pending.userId = evt.userId;
         return;
       }
       clearTimeout(pending.timer);
@@ -3616,8 +3764,12 @@ class RecordingManager {
         inputArgs.push('-i', leg.file);
       }
       const delayMs = Math.max(0, leg.startedAtMs | 0);
+      // audioDurationMs: the leg's audio is cut there (a reconnected
+      // participant's earlier leg, overlapped by their next one).
+      const trim = Number.isFinite(leg.audioDurationMs)
+        ? `atrim=end=${(Math.max(0, leg.audioDurationMs) / 1000).toFixed(3)},` : '';
       filterParts.push(
-        `[${i}:a]asetpts=PTS-STARTPTS,adelay=${delayMs}|${delayMs}[a${i}]`,
+        `[${i}:a]asetpts=PTS-STARTPTS,${trim}adelay=${delayMs}|${delayMs}[a${i}]`,
       );
       audioLabels.push(`[a${i}]`);
     });
@@ -4134,16 +4286,18 @@ class RecordingManager {
    *   composedTmp — where the final concat-mux should write
    */
   _buildWindowedComposePlan({ kept, tracks, recordingDurationMs, segDir, composedTmp, jobId }) {
-    const { computePresenceWindows, layoutFor, projectLegs } = require('./composeLayout');
+    const { computePresenceWindows, layoutFor, projectLegs, separateParticipantLegs } = require('./composeLayout');
 
     // Index kept-legs by legId for fast lookup.
     const keptById = new Map();
     for (const k of kept) keptById.set(k.legId, k);
 
     // Project tracks → leg specs the presence-window walker needs.
-    // Skip tracks whose leg wasn't kept by triage.
-    const legSpecs = projectLegs(tracks, recordingDurationMs)
-      .filter((spec) => keptById.has(spec.legId));
+    // Skip tracks whose leg wasn't kept by triage. A participant who
+    // reconnected has several legs; where they overlap the earlier one is
+    // cut so the participant is one tile at a time (and one voice).
+    const legSpecs = separateParticipantLegs(projectLegs(tracks, recordingDurationMs)
+      .filter((spec) => keptById.has(spec.legId)));
 
     // Anchor: every leg's startedAtMs must be the offset into THIS
     // recording. We compute presence windows, then for each window each
@@ -4208,6 +4362,10 @@ class RecordingManager {
         synthetic: k.synthetic === 'audio' ? 'audio' : null,
         startedAtMs: spec ? spec.startedAtMs : 0,
         endedAtMs: spec ? spec.endedAtMs : recordingDurationMs,
+        // Only a leg cut by separateParticipantLegs is trimmed; every other
+        // leg's audio plays to the end of its file, as before.
+        ...(spec && spec.clippedFromMs != null
+          ? { audioDurationMs: Math.max(0, spec.endedAtMs - spec.startedAtMs) } : {}),
       };
     });
     const audioArgv = this._composeAudioMixArgv({
@@ -4255,6 +4413,8 @@ class RecordingManager {
       prepass,
       cleanup,
       finalArgv,
+      audioArgv,
+      windows,
       windowCount: windows.length,
       maxCols: maxLayout.cols,
       maxRows: maxLayout.rows,
@@ -5342,7 +5502,9 @@ class RecordingManager {
         }
       } else if (kind === 'thumbnail') {
         r.thumbnailKey = key;
-        if (!String(result.url).startsWith('file://')) r.thumbnailUrl = result.url;
+        // Same rule as finalize: keep the HTTP route unless storage gave a
+        // browser-fetchable http(s) URL.
+        if (/^https?:\/\//.test(String(result.url))) r.thumbnailUrl = result.url;
       }
       if (Array.isArray(r.pendingUploads)) r.pendingUploads = r.pendingUploads.filter((k) => k !== key);
       if (Array.isArray(r.failedUploads)) r.failedUploads = r.failedUploads.filter((k) => k !== key);
@@ -5630,12 +5792,32 @@ class RecordingManager {
   //   3. If a wanted channel was successfully started OR the channel was
   //      deleted, clear the wanted bit.
   async tick() {
-    // Pass 1: stop dead.
+    // Pass 1: stop dead. A per-peer recording whose last producer went away
+    // is held open for the reconnect window first (recordingReconnectWindowMs)
+    // and resumes if a publisher returns; finalized when the window lapses.
     for (const arn of [...this.activeRecordings.keys()]) {
+      const s = this.activeRecordings.get(arn);
       const n = countProducersForChannel(this, arn);
-      if (n === 0) {
-        await this.stopRecording(arn).catch(e => log.error({ arn, err: e.message }, 'tick stop failed'));
+      if (n > 0) {
+        if (s && s._reconnectHoldSince != null) {
+          log.info({ arn, recordingId: s.recordingId, awayMs: Date.now() - s._reconnectHoldSince },
+            'publisher returned within the reconnect window — recording continues');
+          s._reconnectHoldSince = null;
+        }
+        continue;
       }
+      const windowMs = s && !s._stopping && Array.isArray(s.legSessions) ? recordingReconnectWindowMs() : 0;
+      if (windowMs > 0) {
+        if (s._reconnectHoldSince == null) {
+          s._reconnectHoldSince = Date.now();
+          log.info({ arn, recordingId: s.recordingId, windowMs },
+            'no producers — holding the recording open for the reconnect window');
+          continue;
+        }
+        if (Date.now() - s._reconnectHoldSince < windowMs) continue;
+        log.info({ arn, recordingId: s.recordingId, windowMs }, 'reconnect window lapsed — finalizing');
+      }
+      await this.stopRecording(arn).catch(e => log.error({ arn, err: e.message }, 'tick stop failed'));
     }
 
     // Pass 2: start wanted (K14).
@@ -5663,7 +5845,10 @@ class RecordingManager {
         // AWAITING_PARTICIPANTS is retryable for the same reason NO_PRODUCERS
         // is: the condition is expected to change on its own, when the other
         // person joins.
-        const retryable = err && (err.code === 'NO_PRODUCERS' || err.code === 'AWAITING_PARTICIPANTS');
+        // LOCK_UNAVAILABLE (Redis down) is retryable too: the start is
+        // refused rather than run unfenced, and retried once the lock is back.
+        const retryable = err && (err.code === 'NO_PRODUCERS' || err.code === 'AWAITING_PARTICIPANTS'
+          || err.code === 'LOCK_UNAVAILABLE');
         if (!retryable) {
           log.warn({ arn, err: err && err.message }, 'recording tick — clearing wanted (non-retryable)');
           this._wantedChannels.delete(arn);
@@ -5719,10 +5904,9 @@ class RecordingManager {
 
   /**
    * Start the per-pod LocalRecordingJanitor (every pod, not leader-elected).
-   * Off unless RECORDING_LOCAL_JANITOR_ENABLED=true: the recording media
-   * routes still serve from this pod's disk, so removing uploaded files makes
-   * an S3 recording unplayable through them. Turn on once playback is served
-   * from storage.
+   * Off unless RECORDING_LOCAL_JANITOR_ENABLED=true: playback falls back to
+   * storage, but on-demand compose, the compose reaper and DVR still read
+   * only local files (see the header of localMediaRelease.js).
    */
   startLocalJanitor() {
     if (this._localJanitor) return this._localJanitor;
