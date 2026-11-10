@@ -57,7 +57,7 @@ function resetMocks() {
 }
 
 const mockMediasoup = {
-  createWorker: async (config) => {
+  createWorker: async () => {
     createWorkerCallCount++;
     if (shouldFailWorkerCreation) {
       throw new Error('mediasoup worker creation failed');
@@ -218,7 +218,6 @@ async function testWorkerDeathTriggersRestart() {
     announcedIp: '10.0.0.1',
   });
 
-  const workers = pool.getStats().workers;
   const workerInstance = pool.getWorker(0).worker;
 
   let deathEventFired = false;

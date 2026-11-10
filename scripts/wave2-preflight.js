@@ -326,7 +326,7 @@ async function main() {
     });
 
     let probeData;
-    try { probeData = JSON.parse(probe); } catch (e) {
+    try { probeData = JSON.parse(probe); } catch {
       fail('mp4-probe', `ffprobe output not JSON: ${probe.slice(0, 200)}`);
     }
 

@@ -150,7 +150,7 @@ async function main() {
       const out = execSync(`kubectl ${CTX_FLAG} -n ${NS} exec ${entry} -- wget -qO- --header="Authorization: Bearer ${ADMIN_TOKEN}" "http://localhost:3001/api/route/${encodeURIComponent(arn)}"`, { encoding: 'utf8' });
       const j = JSON.parse(out);
       owners[arn] = j.ownerNodeId || j.owner || 'unknown';
-    } catch (err) {
+    } catch {
       owners[arn] = 'error';
     }
   }

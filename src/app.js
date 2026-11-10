@@ -1,7 +1,6 @@
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
-const mediasoup = require('mediasoup');
 const log = require('./log').child({ subsystem: 'app' });
 
 // Core components
@@ -61,7 +60,6 @@ const { startTransportHealthLog, stopTransportHealthLog } = require('./diagnosti
 const { startTransportReaper, stopTransportReaper } = require('./diagnostics/transportReaper');
 
 // Utils and handlers
-const { makeHttpRequest } = require('./utils/http');
 const WebSocketHandler = require('./websocket/index');
 const StreamEventsHub = require('./ws/streamEvents');
 const stageWsServer = require('./ws/stageWsServer');

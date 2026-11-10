@@ -49,7 +49,6 @@ const ADMIN_TOKEN   = process.env.LVS_ADMIN_TOKEN || 'admin';
 
 const HEALTH_TIMEOUT_MS = 5_000;
 const ICE_TIMEOUT_MS    = 15_000;   // max ms to wait for ICE 'connected'
-const BYTES_POLL_MS     = 500;      // how often the in-page stats loop runs
 const BYTES_WAIT_MS     = 3_000;    // how long to wait after ICE for RTP bytes
 const FIXTURE_PAGE      = 'file://' + path.resolve(__dirname, 'fixtures/whip-page.html');
 

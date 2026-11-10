@@ -92,7 +92,7 @@ function makeRes() {
     _body: null,
     setHeader(k, v) { this._headers[k] = v; },
     status(c) { this.statusCode = c; return this; },
-    type(t) { return this; },
+    type() { return this; },
     send(b) { this._body = b; return this; },
   };
   return res;
@@ -174,12 +174,8 @@ async function driveRedirectMiddleware(deps, req, res) {
   // next() or returns after writing the 307 — both paths are awaited.
   for (const layer of useLayers) {
     if (res.statusCode === 307) break;
-    try {
-      const ret = layer.handle(req, res, next);
-      if (ret && typeof ret.then === 'function') await ret;
-    } catch (e) {
-      throw e;
-    }
+    const ret = layer.handle(req, res, next);
+    if (ret && typeof ret.then === 'function') await ret;
     // If next() was called synchronously inside the layer, it continues.
     // If the layer sent a 307, the for-loop check above will catch it next iteration.
   }

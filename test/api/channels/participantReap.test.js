@@ -23,7 +23,6 @@
 
 const assert = require('assert');
 const path = require('path');
-const Module = require('module');
 
 // ── Test helpers ─────────────────────────────────────────────────────────────
 

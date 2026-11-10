@@ -12,7 +12,6 @@
 'use strict';
 
 const assert = require('assert');
-const path = require('path');
 
 const RecordingUploadRetry = require('../src/recording/recording-upload-retry');
 const clusterMetrics = require('../src/observability/cluster-metrics');
@@ -250,8 +249,11 @@ async function testCrossPodQueueIsolation() {
   assert.strictEqual((redisMesh._lists[keyA] || []).length, 1, 'pod-a queue has 1 entry');
   assert.strictEqual((redisMesh._lists[keyB] || []).length, 1, 'pod-b queue has 1 entry');
 
-  // Verify the keys are distinct — no shared global key.
+  // Verify the keys are distinct — no shared global key — and that each
+  // is the module's base key qualified by the pod's nodeId.
   assert.notStrictEqual(keyA, keyB, 'queue keys differ between pods');
+  assert.strictEqual(keyA, `${QUEUE_KEY_BASE}:pod-a`);
+  assert.strictEqual(keyB, `${QUEUE_KEY_BASE}:pod-b`);
 
   // Drain pod-a; collect which entries its uploadFn received.
   const drainedByA = [];

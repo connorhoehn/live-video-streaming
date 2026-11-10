@@ -217,11 +217,13 @@ describe('rateLimitMiddleware', () => {
     assert.ok(parseInt(res.headers['X-RateLimit-Remaining']) >= 0);
   });
 
-  it('blocks requests over limit with 429 response', () => {
+  it('blocks requests over limit with 429 response', async () => {
+    const testLimiter = new _RateLimiter();
     const middleware = rateLimitMiddleware({
       windowMs: 60000,
       maxRequests: 2,
-      message: 'Test rate limit'
+      message: 'Test rate limit',
+      limiter: testLimiter,
     });
 
     const req = { ip: '192.168.1.21' };
@@ -242,27 +244,20 @@ describe('rateLimitMiddleware', () => {
         return this;
       }
     };
-    const next = () => {};
+    let nextCount = 0;
+    const next = () => { nextCount++; };
 
-    // Use actual RateLimiter to accumulate requests
-    const testLimiter = new _RateLimiter();
-    testLimiter.check(req.ip, 60000, 2);
-    testLimiter.check(req.ip, 60000, 2);
+    await middleware(req, res, next);
+    await middleware(req, res, next);
+    assert.strictEqual(nextCount, 2, 'first two requests are admitted');
+    assert.strictEqual(responseStatus, null);
 
-    // 3rd request should be blocked
-    const blockedResult = testLimiter.check(req.ip, 60000, 2);
-    assert.strictEqual(blockedResult.allowed, false);
-
-    // Simulate middleware behavior on blocked request
-    const retryAfter = Math.ceil(blockedResult.resetMs / 1000);
-    res.status(429);
-    res.set('Retry-After', String(retryAfter));
-    res.set('X-RateLimit-Limit', '2');
-    res.set('X-RateLimit-Remaining', '0');
-    res.json({ error: 'Test rate limit', retryAfter });
-
+    // 3rd request is over the limit
+    await middleware(req, res, next);
+    assert.strictEqual(nextCount, 2, 'next() must not be called for the blocked request');
     assert.strictEqual(responseStatus, 429);
-    assert.strictEqual(res.headers['Retry-After'], String(retryAfter));
+    const retryAfter = Number(res.headers['Retry-After']);
+    assert.ok(retryAfter >= 1, 'Retry-After must be a positive number of seconds');
     assert.strictEqual(res.headers['X-RateLimit-Limit'], '2');
     assert.strictEqual(res.headers['X-RateLimit-Remaining'], '0');
     assert.strictEqual(responseBody.error, 'Test rate limit');

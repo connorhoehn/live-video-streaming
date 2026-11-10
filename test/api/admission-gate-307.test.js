@@ -26,7 +26,6 @@
 
 const { describe, it, before, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
-const path = require('node:path');
 
 // ── Probes for 7A's surface ──────────────────────────────────────────────────
 //
@@ -168,15 +167,6 @@ function makeSaturatedGate() {
     acquire() { return false; },
     release() {},
     _saturated: true,
-  };
-}
-
-// AdmissionGate fixture: always headroom (acquire → true).
-function makeOpenGate() {
-  return {
-    acquire() { return true; },
-    release() {},
-    _saturated: false,
   };
 }
 

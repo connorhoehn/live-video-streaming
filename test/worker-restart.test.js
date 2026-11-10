@@ -16,8 +16,6 @@
  */
 
 const assert = require('assert');
-const Module = require('module');
-const path = require('path');
 
 // ── Mock mediasoup so require('mediasoup') returns our stub ─────────────────
 // This must run BEFORE src/app.js is loaded.
@@ -67,7 +65,7 @@ function installMediasoupMock() {
   return mediasoupStub;
 }
 
-const mediasoupStub = installMediasoupMock();
+installMediasoupMock();
 const Application = require('../src/app');
 const clusterMetrics = require('../src/observability/cluster-metrics');
 

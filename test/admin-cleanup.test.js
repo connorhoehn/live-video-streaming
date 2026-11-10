@@ -40,7 +40,7 @@ function makeRes() {
   return res;
 }
 
-function mockRedisMesh({ nodes = [], throwOnGet = false, deleteKeys = [] } = {}) {
+function mockRedisMesh({ nodes = [], throwOnGet = false } = {}) {
   const deletedKeys = [];
   return {
     async getActiveNodes() {
@@ -61,11 +61,11 @@ function mockRedisClient({ keys = [], ranges = {}, throwOnKeys = false } = {}) {
   const pushedData = {};
   return {
     connected: true,
-    async keys(pattern) {
+    async keys() {
       if (throwOnKeys) throw new Error('redis keys unavailable');
       return keys;
     },
-    async lRange(key, start, end) {
+    async lRange(key) {
       return ranges[key] || [];
     },
     async del(key) {

@@ -47,7 +47,7 @@ describe('DvrPlaylist', () => {
       return {
         connected: true,
         client: {
-          async lRange(key, start, end) {
+          async lRange() {
             return recordings.map(r => JSON.stringify(r));
           }
         }

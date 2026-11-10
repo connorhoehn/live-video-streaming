@@ -49,7 +49,7 @@ async function runTest(name, fn) {
 
 async function testCheckStreamQuotaAllowed() {
   const enforcer = {
-    checkConcurrentStreams: async (account) => ({
+    checkConcurrentStreams: async () => ({
       allowed: true,
       current: 5,
       limit: 10
@@ -69,7 +69,7 @@ async function testCheckStreamQuotaAllowed() {
 
 async function testCheckStreamQuotaExceeded() {
   const enforcer = {
-    checkConcurrentStreams: async (account) => ({
+    checkConcurrentStreams: async () => ({
       allowed: false,
       current: 10,
       limit: 10
@@ -120,7 +120,7 @@ async function testCheckStreamQuotaFailOpen() {
 
 async function testCheckStreamQuotaDecodesArn() {
   const enforcer = {
-    checkConcurrentStreams: async (account) => ({
+    checkConcurrentStreams: async () => ({
       allowed: true,
       current: 0,
       limit: 5

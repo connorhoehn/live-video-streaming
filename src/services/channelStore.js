@@ -25,7 +25,6 @@ const crypto = require('crypto');
 const {
   isRecordingProfile,
   resolveRecordingProfile,
-  RECORDING_PROFILE_REGISTRY_VERSION,
 } = require('@connorhoehn/event-catalog');
 const { CHANNEL_STORE_USE_BUCKET } = require('../config/flags');
 const { purgeStreamSessions } = require('./streamSessionStore');

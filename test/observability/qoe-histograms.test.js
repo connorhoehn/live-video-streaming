@@ -27,22 +27,6 @@ async function readSeries(metricName) {
   return all.find(m => m.name === metricName);
 }
 
-function getCountEntry(series, labelsMatch) {
-  if (!series) return null;
-  return series.values.find(v =>
-    v.metricName === `${series.name}_count` &&
-    Object.entries(labelsMatch).every(([k, val]) => v.labels[k] === val)
-  );
-}
-
-function getSumEntry(series, labelsMatch) {
-  if (!series) return null;
-  return series.values.find(v =>
-    v.metricName === `${series.name}_sum` &&
-    Object.entries(labelsMatch).every(([k, val]) => v.labels[k] === val)
-  );
-}
-
 function getBucketEntry(series, labelsMatch, le) {
   if (!series) return null;
   // prom-client exposes le as a number in getMetricsAsJSON(), not a string.

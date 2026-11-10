@@ -67,7 +67,7 @@ function makeHlsMuxer({ outputDir } = {}) {
     transports: new Map(),
   };
 
-  const channelStore = { async get(arn) { return null; } };
+  const channelStore = { async get() { return null; } };
 
   const roomManager = {
     getRoom() { return null; },
@@ -113,7 +113,7 @@ function injectSession(muxer, arn, {
   const ffmpegProc = {
     pid: 99999,
     killed: ffmpegKilled,
-    kill(sig) { this.killed = true; },
+    kill() { this.killed = true; },
     stderr: { on() {} },
     on() {},
   };
@@ -475,13 +475,6 @@ describe('HlsMuxer.ensureChannel — cooldown and deduplication', () => {
     // ensureChannel stores the in-flight promise in this.pending. A second
     // concurrent call must return the SAME promise, not start a second attempt.
     const arn = 'arn:dedup:1';
-    // We need ensureChannel to be slow enough that both callers can see `pending`.
-    // Patch findProducersForChannel indirectly via roomManager to stall briefly.
-    let resolveStall;
-    const stall = new Promise(r => { resolveStall = r; });
-
-    // Capture the pending promise to compare identity.
-    let pendingPromise = null;
     const originalEnsure = muxer.ensureChannel.bind(muxer);
     // Monkey-patch to intercept the pending map after first call registers.
     let callCount = 0;
@@ -491,7 +484,6 @@ describe('HlsMuxer.ensureChannel — cooldown and deduplication', () => {
         // Inject a fake pending entry so the second call sees it.
         const p = Promise.resolve('/fake/dir');
         this.pending.set(a, p);
-        pendingPromise = p;
         return p;
       }
       // Second concurrent call should have returned pendingPromise already.
@@ -508,8 +500,7 @@ describe('HlsMuxer.ensureChannel — cooldown and deduplication', () => {
     // state management separately.
     const [r1, r2] = await Promise.all([p1, p2]);
     assert.ok(r1, 'first call resolves');
-    // We have injected a pending entry; the test validates the bookkeeping contract.
-    assert.ok(true, 'concurrent ensureChannel calls must not throw');
+    assert.strictEqual(r2, r1, 'second call resolves through the pending entry');
   });
 
   it('real deduplication path: pending.has check resolves to same value as in-flight', async () => {
@@ -528,14 +519,11 @@ describe('HlsMuxer.ensureChannel — cooldown and deduplication', () => {
     const r1 = await muxer.ensureChannel(arn);
     const r2 = await muxer.ensureChannel(arn);
 
-    // After the first await the pending entry is deleted by .finally(). The
-    // second call may no longer find the pending entry — but both must NOT
-    // have gone through the full body (which would throw NO_PRODUCERS from
-    // the stub roomManager). That's verified by the fact that both resolve
-    // to resolvedValue OR throw NO_PRODUCERS (not a crash). This documents
-    // the dedup scope: it only protects concurrent callers within the same
-    // event-loop tick, not across awaits.
-    assert.ok(r1 === resolvedValue || r1 !== null, 'first call resolves from injected pending');
+    // Neither call may go through the full body (which would throw
+    // NO_PRODUCERS from the stub roomManager); both resolve to the value of
+    // the injected pending entry.
+    assert.strictEqual(r1, resolvedValue, 'first call resolves from injected pending');
+    assert.strictEqual(r2, resolvedValue, 'second call resolves from injected pending');
   });
 });
 

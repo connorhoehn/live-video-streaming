@@ -376,7 +376,7 @@ async function scenarioBootOrderRace(pods) {
   };
 }
 
-async function scenarioRollingRestart(pods) {
+async function scenarioRollingRestart() {
   console.log('\n=== Scenario 3: rolling restart ===');
   console.log(`[rolling] issuing kubectl rollout restart statefulset/${STS}...`);
   if (!DRY_RUN) {
@@ -500,7 +500,7 @@ async function main() {
 
   if (want('steady')) results.push(await scenarioSteadyState(pods));
   if (want('boot'))   results.push(await scenarioBootOrderRace(pods));
-  if (want('rolling')) results.push(await scenarioRollingRestart(pods));
+  if (want('rolling')) results.push(await scenarioRollingRestart());
 
   console.log('\n=== SUMMARY ===');
   for (const s of results) summarizeScenario(s);

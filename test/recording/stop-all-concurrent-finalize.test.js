@@ -54,7 +54,7 @@ describe('RecordingManager.stopAll', () => {
       });
       // Finalize waits for each ffmpeg, uploads, then persists — persisting
       // is where the failing one blows up.
-      mgr._persistRecord = async (arn, record) => {
+      mgr._persistRecord = async (arn) => {
         if (arn.endsWith('/bad')) throw new Error('persist exploded');
         persisted.push(arn);
       };

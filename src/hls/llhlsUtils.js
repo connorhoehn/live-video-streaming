@@ -5,7 +5,6 @@
 // is served (see hls.js playlist route).
 
 const fs = require('fs');
-const path = require('path');
 
 /**
  * Inject #EXT-X-SERVER-CONTROL into an HLS playlist if not already present.

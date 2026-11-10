@@ -174,7 +174,7 @@ async function testExhaustiveCombinationMatrix() {
     assert.notStrictEqual(
       dtlsParameters.role,
       WRONG_ROLE[expectedRole],
-      `setup:${setup} → role must NOT be '${WRONG_ROLE[expectedRole]}' (that is mediasoup\'s role, not the remote\'s). ` +
+      `setup:${setup} → role must NOT be '${WRONG_ROLE[expectedRole]}' (that is mediasoup's role, not the remote's). ` +
       'This is exactly the f161753 inversion bug.'
     );
   }

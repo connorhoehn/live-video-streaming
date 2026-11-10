@@ -166,7 +166,7 @@ class ActiveSpeakerManager extends EventEmitter {
 
     try {
       await room.ready;
-    } catch (err) {
+    } catch {
       return false;
     }
     if (this._rooms.get(roomId) !== room || producer.closed) {

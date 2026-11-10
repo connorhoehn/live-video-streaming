@@ -60,7 +60,7 @@ async function fetchPodProducers(host, port, arnEnc, timeoutMs = 4000) {
       { method: 'GET', timeout: timeoutMs, headers: adminHeaders() }
     );
     return JSON.parse(raw);
-  } catch (e) {
+  } catch {
     return [];
   }
 }

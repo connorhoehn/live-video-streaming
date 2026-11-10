@@ -12,13 +12,8 @@ async function runSmokeTests() {
     const {
       Cluster,
       MetricsRegistry,
-      ResourceRouter,
-      ClusterScope,
       HashPlacement,
       LeastLoadedPlacement,
-      AutoReclaimPolicy,
-      FailureDetectorBridge,
-      RebalanceManager,
     } = require('distributed-core');
 
     console.log('[PASS] CJS require("distributed-core") resolves');
@@ -47,7 +42,7 @@ async function runSmokeTests() {
     console.log('[PASS] Cluster.createSingleNode boots and exposes primitives');
 
     // 4. ResourceRouter claim/isLocal/release
-    const handle = await cluster.router.claim('room:test-1');
+    await cluster.router.claim('room:test-1');
     assert.strictEqual(cluster.router.isLocal('room:test-1'), true);
     console.log('[PASS] ResourceRouter.claim + isLocal work');
 

@@ -163,7 +163,7 @@ class S3Backend {
     try {
       ({ S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand, ListObjectsV2Command } =
         require('@aws-sdk/client-s3'));
-    } catch (err) {
+    } catch {
       throw new Error('@aws-sdk/client-s3 not installed');
     }
     this._cmds = { PutObjectCommand, GetObjectCommand, DeleteObjectCommand, ListObjectsV2Command };

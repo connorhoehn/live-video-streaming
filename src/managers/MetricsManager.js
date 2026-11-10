@@ -343,7 +343,7 @@ class MetricsManager {
   }
 
   // Enhanced router and worker tracking
-  addRouter(routerId, routerInfo) {
+  addRouter(routerId) {
     this.metrics.routerStats.routers++;
     console.log(`🔄 [METRICS] Router added: ${routerId}`);
   }

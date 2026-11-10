@@ -186,10 +186,10 @@ module.exports = (deps) => async (req, res) => {
     let consumersClosed = 0;
 
     if (transportManager) {
-      for (const [transportId, info] of transportManager.transports) {
+      for (const [, info] of transportManager.transports) {
         const t = info.transport;
         if (t.appData && t.appData.consumers) {
-          for (const [consumerId, consumer] of t.appData.consumers) {
+          for (const [, consumer] of t.appData.consumers) {
             consumersTotal++;
             if (consumer.closed) consumersClosed++;
             else if (consumer.paused || consumer.producerPaused) consumersPaused++;

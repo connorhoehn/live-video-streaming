@@ -17,7 +17,6 @@ const Module = require('module');
 // Silence pino log output during tests by intercepting the log require.
 const originalResolve = Module._resolveFilename;
 const originalLoad = Module._load;
-const LOG_PATH = require.resolve('../src/log');
 Module._load = function (request, parent, ...rest) {
   if (parent && parent.filename && parent.filename.endsWith('src/diagnostics/transportReaper.js') && request === '../log') {
     return { child: () => ({ info() {}, warn() {}, error() {} }) };
@@ -103,7 +102,7 @@ runTest('startTransportReaper arms a 30s unref-ed interval timer', () => {
 runTest('startTransportReaper is idempotent — second call does not arm a second timer', () => {
   let setCount = 0;
   const origSet = global.setInterval;
-  global.setInterval = (fn, ms) => {
+  global.setInterval = () => {
     setCount++;
     return { unref: () => {} };
   };

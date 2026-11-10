@@ -20,15 +20,6 @@ process.env.NODE_ID = 'sfu-test-1356';
 
 const metrics = require('../../src/observability/metrics');
 
-function getMetricRows(metricName) {
-  const all = metrics.register.getMetricsAsJSON
-    ? null
-    : null;
-  // prom-client returns metrics as Promise<JSON-shaped> in modern versions,
-  // sync in older. Use a one-shot scrape against the registry's text format.
-  return null;
-}
-
 async function readGauge(name) {
   const json = await metrics.register.getMetricsAsJSON();
   return json.find((m) => m.name === name);

@@ -439,7 +439,7 @@ function attach(httpServer, { streamEventsHub, roomManager, transportManager, se
       let payload;
       try {
         payload = await verifyAny(token);
-      } catch (e) {
+      } catch {
         try { ws.send(JSON.stringify({ type: 'error', code: 401, message: 'invalid token' })); } catch (_) {}
         return closeWith(4401, 'unauthorized');
       }

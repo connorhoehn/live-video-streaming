@@ -6,7 +6,7 @@ const assert = require('assert');
 
 async function runTests() {
   // Use in-memory transport/pubsub for testing (no Redis required)
-  const { Cluster, MetricsRegistry, FailureDetectorBridge } = require('distributed-core');
+  const { Cluster, MetricsRegistry } = require('distributed-core');
   const MediaSoupLoadPlacement = require('../src/placement/MediaSoupLoadPlacement');
   const MetricsManager = require('../src/managers/MetricsManager');
 

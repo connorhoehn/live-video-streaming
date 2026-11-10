@@ -7,6 +7,10 @@
 // mediasoup getStats() returns an array of stat entries (one per layer/ssrc
 // for video). We pick the most recent entry (max timestamp) as the canonical
 // per-stream sample, and sum packets/bytes across entries where it makes sense.
+//
+// There is no frame rate or keyframe interval here: the SFU forwards RTP
+// without decoding it, and mediasoup's RTP stream stats carry no frame
+// counters (see mediasoup's RtpStreamRecvStats / RtpStreamSendStats).
 
 const metrics = require('../observability/metrics');
 const log = require('../log').child({ subsystem: 'qoe-collector' });
@@ -43,8 +47,6 @@ class QoeCollector {
     // consumer.getStats().byteCount per consumer so the monotonic egress
     // counter only ever observes positive deltas (no reset on session churn).
     this._consumerBytesSeen = new Map(); // consumerId -> bytes
-    // Track framesEncoded/keyFramesEncoded to compute FPS and keyframe interval (hub#801)
-    this._previousFrames = new Map(); // streamId -> { framesEncoded, keyFramesEncoded, timestamp }
   }
 
   start({ transportManager, meshPipeManager, intervalMs = 5000 }) {
@@ -283,37 +285,12 @@ class QoeCollector {
         if ((s.timestamp || 0) > (latest.timestamp || 0)) latest = s;
       }
       // Aggregate counters across entries (multi-layer video).
-      let packetCount = 0, byteCount = 0, packetsLost = 0, framesEncoded = 0, keyFramesEncoded = 0;
+      let packetCount = 0, byteCount = 0, packetsLost = 0;
       for (const s of arr) {
         packetCount += s.packetCount || 0;
         byteCount += s.byteCount || 0;
         packetsLost += s.packetsLost || 0;
-        framesEncoded += s.framesEncoded || 0;
-        keyFramesEncoded += s.keyFramesEncoded || 0;
       }
-
-      // Compute FPS and keyframe interval (hub#801)
-      let framesPerSecond = null;
-      let keyframeIntervalSeconds = null;
-      const now = latest.timestamp || Date.now();
-      const prev = this._previousFrames.get(handle.id);
-
-      if (prev && framesEncoded > prev.framesEncoded) {
-        const deltaMs = now - prev.timestamp;
-        if (deltaMs > 0) {
-          const deltaFrames = framesEncoded - prev.framesEncoded;
-          const deltaKeyframes = keyFramesEncoded - prev.keyFramesEncoded;
-          framesPerSecond = (deltaFrames / deltaMs) * 1000;
-
-          if (deltaKeyframes > 0) {
-            // Keyframe interval = seconds per keyframe
-            keyframeIntervalSeconds = (deltaMs / 1000) / deltaKeyframes;
-          }
-        }
-      }
-
-      // Store for next poll
-      this._previousFrames.set(handle.id, { framesEncoded, keyFramesEncoded, timestamp: now });
 
       return {
         bitrate: latest.bitrate || 0,
@@ -322,11 +299,7 @@ class QoeCollector {
         packetsLost,
         jitter: latest.jitter || 0,
         roundTripTime: latest.roundTripTime || 0,
-        timestamp: latest.timestamp || 0,
-        framesPerSecond,
-        keyframeIntervalSeconds,
-        framesEncoded,
-        keyFramesEncoded
+        timestamp: latest.timestamp || 0
       };
     } catch (_) {
       return null;
@@ -386,13 +359,6 @@ class QoeCollector {
       if ((s.roundTripTime || 0) > 0 && metrics.observeQoeRtt) {
         metrics.observeQoeRtt({ producerId: id, kind: s.kind || 'unknown', role: s.role || 'unknown', arn: s.roomId || '', rttSec: s.roundTripTime });
       }
-      // hub#801: FPS and keyframe interval
-      if (s.framesPerSecond != null && s.framesPerSecond > 0) {
-        g.streamFps.set(lbls, s.framesPerSecond);
-      }
-      if (s.keyframeIntervalSeconds != null && s.keyframeIntervalSeconds > 0) {
-        g.streamKeyframeInterval.set(lbls, s.keyframeIntervalSeconds);
-      }
     }
 
     for (const [id, s] of this.pipeStats.entries()) {
@@ -425,14 +391,10 @@ class QoeCollector {
     try { g.streamPacketsLost.remove({ producer_id: id }); } catch (_) {}
     try { g.streamPackets.remove({ producer_id: id }); } catch (_) {}
     try { g.streamBytes.remove({ producer_id: id }); } catch (_) {}
-    try { g.streamFps.remove({ producer_id: id }); } catch (_) {}
-    try { g.streamKeyframeInterval.remove({ producer_id: id }); } catch (_) {}
     // Wave 8.5 — jitter + rtt are now Histograms; remove by producer_id.
     // Defensive: metrics mock in tests may not expose qoeHistograms.
     try { if (metrics.qoeHistograms) { metrics.qoeHistograms.streamJitter.remove({ producer_id: id }); } } catch (_) {}
     try { if (metrics.qoeHistograms) { metrics.qoeHistograms.streamRtt.remove({ producer_id: id }); } } catch (_) {}
-    // Clean up frame tracking
-    this._previousFrames.delete(id);
   }
 
   _removePipeLabels(id) {

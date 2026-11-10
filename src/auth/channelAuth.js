@@ -79,7 +79,7 @@ function channelAuth(channelStore, opts = {}) {
       if (!mode) return res.status(403).json({ error: 'invalid credentials' });
       req.authMode = mode;
       return next();
-    } catch (e) {
+    } catch {
       return res.status(500).json({ error: 'auth check failed' });
     }
   };

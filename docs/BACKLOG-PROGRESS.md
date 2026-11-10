@@ -32,10 +32,10 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 
 **Small follow-ups left in the tree.**
 - Local recording files are still not released by default. Every reader now falls back to storage; what remains before flipping the flags is scratch-space sizing in the manifests and a run against real S3.
-- Compose's in-job `peer_leg-NNN.repaired.mp4` files stay in the recording directory and stop the janitor removing it.
-- The QoE collector still computes fps and keyframe-interval gauges that are never real.
-- Four chat server bugs found by the SDK work (long disconnect reason, frames and closes during history replay, unbounded `userId` at mint) — in progress.
-- About 277 lint warnings, mostly unused variables in tests.
+- `signChat` itself does not enforce the 128-character `userId` limit; only the mint route does.
+- The dead-pod sweep's flag gate in `src/app.js` has no test.
+
+**Tests after the second round.** Full unit run exits 0: 352 files passed, none known-failing. `npm run lint`: 0 errors, 0 warnings. Still never run: Playwright, a cluster, real S3, a browser.
 
 ## Done
 
@@ -144,13 +144,21 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | (follow-up) stale tests | this commit | `api-cluster-singletons`, `cluster/RoomMembership-sweep` and `services/redis-mesh-state-indexes` rewritten against current behaviour; `KNOWN_FAILING` is empty. The dead-pod sweep's flag gate in `app.js` is still untested. |
 | REC-7 / REC-10 (follow-up) storage-backed readers | this commit | Compose jobs, the compose reaper, on-demand compose, mux-repair and clips fetch sources from storage when the local file is gone, through a bounded shared scratch area (`RECORDING_STAGE_DIR`, `RECORDING_STAGE_MAX_BYTES`, default 8 GiB). Per-peer legs are probed and repaired individually. DVR no longer lists stored recordings twice and redirects stored segments to presigned URLs instead of raw `s3://`. Admin orphan cleanup keeps records whose media is in storage (it used to prune every per-peer recording). The release flags stay off by default; `docs/CONFIGURATION.md` "Releasing local recording files" says what is safe. |
 | SDK chat client | previous commit | `LvsChatClient` (lvs-client) and `useLVSChat` (lvs-react), tested against the real chat server code in process. The hook body has no saved render test (no React renderer in that package); its store and reducer do. |
+| Chat server fixes | this round | A long disconnect reason no longer leaves the socket half-open (reasons are cut to 123 bytes; a throwing close terminates). Frames sent during history replay are held (up to 32) and handled in order; a close during replay no longer leaks the subscription. `userId` over 128 characters is refused at mint. The unreachable 403 capability check is gone (the server answers 401). |
+| Chat token by subprotocol | this round | The chat socket accepts the token as a WebSocket subprotocol (`lvs.chat.v1` + `lvs.bearer.<token>`; only `lvs.chat.v1` is echoed), so browsers no longer need `LVS_LEGACY_QUERY_TOKEN_ENABLED`. `LvsChatClient` uses it by default; `tokenTransport: 'header'` or `'query'` are explicit options. |
+| Chat drain | this round | Chat sockets get a `server:going-away` event and a 1001 close during pod drain; the client reconnects after the advertised delay plus jitter. |
+| Stage socket final closes (SDK) | this round | `lvs-client` no longer reconnects after 4403 or 4410 (`LVS_STAGE_FORBIDDEN`, `LVS_KICKED`); 4401 is retried once with a fresh token when a token provider exists. |
+| Lint | this round | 277 warnings to 0, with no disables or config changes. Along the way: a rate-limit test that never called the middleware, four cluster-snapshot tests that were never run, and two HLS dedup tests that asserted nothing now test the real thing. |
+| QoE frame metrics | this round | Removed `sfu_stream_fps` and `sfu_stream_keyframe_interval_seconds` and the matching fields in `/api/qoe/streams`; they could never be real. |
+| Compose repair intermediates | this round | In-job repaired legs are named per job and deleted when the job ends; the janitor treats leftovers as scratch. |
+| UI vitest | this round | React is deduped in `ui/vitest.config.ts`; failures are back to the 34 known ones (from 44). |
 
 ## Skipped
 
 | ID | Why |
 |---|---|
 | Playwright | Not run: needs a running SFU stack; `test/e2e/webrtc-flow.spec.js` targets `/admin/studio.html`, which was removed. |
-| HYG-2 | Size L. The admin UI still uses hand-rolled layout instead of `AppShell` and page templates. |
+| HYG-2 | Attempted and blocked; see Needs Connor. The admin UI still uses hand-rolled layout. |
 | IVS-1, IVS-5, IVS-8, IVS-9 | Size L or XL, or need product decisions about resource models. |
 | SCALE-*, OPS-2, OPS-6, OPS-7, OPS-9, MED-10, HYG-6 | Need a cluster, AWS, or an image build to verify; see the summary. |
 
@@ -176,6 +184,7 @@ Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushe
 | SEC-12 | **Action in platform-api (sibling repo, not edited):** `src/routes/voiceCapture.ts:139-150` and its `/dictate/*` calls must send `X-Live-Captions-Secret`. Until then run the live-captions sidecar with `INSECURE_DEV_MODE=true` or dictation gets 401. The LVS tap sender (`src/taps/TapManager.js:504,664`) is being updated in this repo as a follow-up. |
 | Quota slots | realtime-examples' `redisVerifier.ts` reads `quota:streams:<account>` directly; live streams are now counted under `quota:stream-slots:<account>`, so it reads 0. Use the quota usage API or the new key. |
 | Stream health | event-catalog still describes fps and keyframe checks and requires `fps`/`keyframeGapSec`; health reasons can now include `packet_loss_Npct`. Update the catalog entry. |
-| Chat in browsers | A browser cannot set an Authorization header on a WebSocket, so `LvsChatClient` sends the token as `?token=`, which the server only accepts with `LVS_LEGACY_QUERY_TOKEN_ENABLED=true`. Being fixed server-side (subprotocol token); until then set the flag for browser chat. |
+| Chat subprotocol rollout | A new `lvs-client` talking to an LVS without subprotocol support gets 401; pass `tokenTransport: 'header'` there. The ingress must pass `Sec-WebSocket-Protocol` through. platform-api or the gateway must not mint chat `userId`s over 128 characters. |
 | Recording scratch space | Storage-backed compose and repair stage files under `/tmp` by default, which in the k8s base is the container's writable layer. Point `RECORDING_STAGE_DIR` at a volume or size ephemeral storage before enabling local file release. |
 | lvs-react compat test | `packages/lvs-react/test/compat.test.js` fails: it compares exports with the sibling realtime-modules checkout, which has about 90 exports this package lacks. Decide whether lvs-react should still track that surface. |
+| HYG-2 | **Blocked on the sibling checkouts.** `ui/` links `../../ui-components`, which is at 2.500.3 (origin/main is 2.517.0), has no `COMPONENT_INDEX.md` and only `CollectionPage` of the six templates, and has 139 uncommitted `dist/` changes. Update and rebuild it, and rebuild realtime-modules (`ui/src/hangout/HangoutRoom.tsx:39` imports `useLVSHangout`, which the linked build no longer exports, so `ui` does not build). Then the migration can run: the shell (`layouts/DashboardLayout.tsx`) and about 20 pages, 243 bare divs, 10 inline styles. |

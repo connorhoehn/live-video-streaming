@@ -598,7 +598,7 @@ class TapManager {
       if (destination.type === 'rtp') {
         media = await this._createRtpTap({ tapId, arn, kinds, destination });
       } else if (destination.type === 'webhook-pcm') {
-        media = await this._createWebhookPcmTap({ tapId, arn, kinds, destination, onFfmpegExit });
+        media = await this._createWebhookPcmTap({ tapId, arn, destination, onFfmpegExit });
       } else if (destination.type === 'whip') {
         media = await this._createWhipTap({ tapId, arn, kinds, destination });
       } else {
@@ -976,7 +976,7 @@ class TapManager {
     }
   }
 
-  async _createWebhookPcmTap({ tapId, arn, kinds, destination, onFfmpegExit }) {
+  async _createWebhookPcmTap({ tapId, arn, destination, onFfmpegExit }) {
     if (!destination.url) throw new Error('destination.url required');
     // Per-participant mode: one PlainTransport+ffmpeg pipeline per non-screen
     // audio producer in the channel, all under this single tap record.

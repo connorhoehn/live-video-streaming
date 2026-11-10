@@ -11,7 +11,7 @@
 'use strict';
 
 const assert = require('assert');
-const { Id3SegmentInjector, buildId3v2, DEBOUNCE_MS } = require('../src/hls/Id3SegmentInjector');
+const { Id3SegmentInjector, buildId3v2 } = require('../src/hls/Id3SegmentInjector');
 const EventEmitter = require('events');
 
 async function runTest(name, fn) {
@@ -438,7 +438,7 @@ async function testAtomicRenameCleanup() {
   const fsStub = {
     existsSync: () => true,
     watch: () => ({ close: () => {} }),
-    writeFileSync: (path, data) => {
+    writeFileSync: (path) => {
       writtenFiles.push(path);
     },
     renameSync: (oldPath, newPath) => {
@@ -482,12 +482,8 @@ async function testAtomicRenameCleanup() {
 }
 
 async function testProcessedSetPreventsReprocessing() {
-  let drainCalls = 0;
   const queue = {
-    drainForSegment: () => {
-      drainCalls++;
-      return [{ payload: 'test' }];
-    }
+    drainForSegment: () => [{ payload: 'test' }]
   };
 
   const fsStub = {

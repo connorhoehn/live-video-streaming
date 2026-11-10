@@ -92,7 +92,7 @@ function verifyPlaybackToken(token) {
           issuer: 'live-video-streaming', // Validate issuer (hub#1031)
         });
         return decoded;
-      } catch (err) {
+      } catch {
         // Try next key
         continue;
       }

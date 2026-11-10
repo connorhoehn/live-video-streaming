@@ -135,7 +135,7 @@ function makeFakeClient() {
       }
       return n;
     },
-    async expire(key, seconds) {
+    async expire(key) {
       calls.expire++;
       return store.has(key) ? 1 : 0;
     },

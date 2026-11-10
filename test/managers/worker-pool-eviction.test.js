@@ -24,7 +24,7 @@
 'use strict';
 
 const assert = require('assert');
-const { describe, it, beforeEach } = require('node:test');
+const { describe, it } = require('node:test');
 const EventEmitter = require('events');
 
 // ── WorkerPool mock setup ────────────────────────────────────────────────────
@@ -294,8 +294,8 @@ describe('TransportManager (H18) — closeTransportsForWorker', () => {
   it('closes + removes all transports belonging to the dead router', async () => {
     const { mgr, router } = makeManager('router-dead');
 
-    const r1 = await mgr.createProducerTransport({ roomId: 'arn1' });
-    const r2 = await mgr.createConsumerTransport({ roomId: 'arn2' });
+    await mgr.createProducerTransport({ roomId: 'arn1' });
+    await mgr.createConsumerTransport({ roomId: 'arn2' });
 
     assert.strictEqual(mgr.transports.size, 2);
 
@@ -316,7 +316,6 @@ describe('TransportManager (H18) — closeTransportsForWorker', () => {
     const rGood = await mgr.createProducerTransport({ roomId: 'arn-good' });
 
     // Inject a second transport as if it were on 'router-dead' (simulate orphan)
-    const deadRouter = makeFakeRouter('router-dead');
     const fakeTransport = makeFakeTransport();
     // Wire observer so the Map entry is removed on close (mimics createProducerTransport)
     fakeTransport.observer.once('close', () => {

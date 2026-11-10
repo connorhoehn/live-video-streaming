@@ -31,7 +31,7 @@
 'use strict';
 
 const assert = require('assert');
-const { describe, it, beforeEach, afterEach } = require('node:test');
+const { describe, it } = require('node:test');
 
 // ── Env knobs must be set BEFORE the module is required so the constants
 // captured at load time are deterministic.
@@ -712,29 +712,7 @@ describe('TransportManager', () => {
   //      (via _consumerIndex) returns undefined within the same tick.
 
   describe('H17: producerclose closes the consumer and cleans up state', () => {
-    // Helper: create a consumer transport + consumer with a controllable fake consumer
-    async function makeConsumerSetup(mgr) {
-      let capturedConsumer;
-      const fakeTransport = makeFakeTransport({
-        async consume(_opts) {
-          capturedConsumer = makeFakeConsumer();
-          return capturedConsumer;
-        },
-      });
-      const router = {
-        id: `router-${_nextId++}`,
-        canConsume: () => true,
-        createWebRtcTransport: async () => fakeTransport,
-        createPipeTransport: async () => makeFakeTransport(),
-      };
-      const localMgr = makeManager(router);
-      const ct = await localMgr.createConsumerTransport({ roomId: 'arn-h17', participantId: 'viewer-h17' });
-      await localMgr.createConsumer(ct.id, { producerId: 'p-gone', rtpCapabilities: {} });
-      return { mgr: localMgr, consumer: capturedConsumer, transportId: ct.id };
-    }
-
     it('consumer.close() is called when producerclose fires', async () => {
-      const mgr = makeManager();
       let capturedConsumer;
       const fakeTransport = makeFakeTransport({
         async consume(_opts) {
@@ -758,7 +736,6 @@ describe('TransportManager', () => {
     });
 
     it('_consumerIndex no longer contains the consumer after producerclose', async () => {
-      const mgr = makeManager();
       let capturedConsumer;
       const fakeTransport = makeFakeTransport({
         async consume(_opts) {
@@ -784,7 +761,6 @@ describe('TransportManager', () => {
     });
 
     it('TransportManager emits consumerClosed with reason=producer-closed', async () => {
-      const mgr = makeManager();
       let capturedConsumer;
       const fakeTransport = makeFakeTransport({
         async consume(_opts) {
@@ -815,7 +791,6 @@ describe('TransportManager', () => {
     });
 
     it('producerclose is idempotent — firing twice does not throw or double-emit', async () => {
-      const mgr = makeManager();
       let capturedConsumer;
       const fakeTransport = makeFakeTransport({
         async consume(_opts) {

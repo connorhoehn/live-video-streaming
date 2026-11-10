@@ -373,7 +373,7 @@ describe('per-pod local recording janitor', () => {
       const local = stored(root, 'arn:local:ivs:channel/j', 'rec-local', { destination: 'local', _storage: { destination: 'local' } });
       const pending = stored(root, 'arn:local:ivs:channel/j', 'rec-pending', { uploadStatus: 'pending', pendingUploads: ['k'] });
       const partial = stored(root, 'arn:local:ivs:channel/j', 'rec-partial');
-      fs.writeFileSync(path.join(partial.segDir, 'peer_leg-001.repaired.mp4'), Buffer.alloc(10));
+      fs.writeFileSync(path.join(partial.segDir, 'peer_leg-009.mp4'), Buffer.alloc(10));
       const inProgress = path.join(root, 'arn_local_ivs_channel_j', 'rec-live');
       fs.mkdirSync(inProgress, { recursive: true });
       fs.writeFileSync(path.join(inProgress, 'recording_00000.mp4'), Buffer.alloc(10));
@@ -389,7 +389,7 @@ describe('per-pod local recording janitor', () => {
       }
       assert.ok(fs.existsSync(path.join(inProgress, 'recording_00000.mp4')), 'no record.json: untouched');
       // Partly unstored: the stored files go, the unknown file and record.json stay.
-      assert.deepStrictEqual(fs.readdirSync(partial.segDir).sort(), ['peer_leg-001.repaired.mp4', 'record.json']);
+      assert.deepStrictEqual(fs.readdirSync(partial.segDir).sort(), ['peer_leg-009.mp4', 'record.json']);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 });

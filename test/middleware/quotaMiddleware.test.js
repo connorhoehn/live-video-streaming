@@ -286,7 +286,7 @@ async function testViewerQuotaUrlDecoding() {
 
   const deps = {
     quotaEnforcer: {
-      resolveQuota: async (account, quotaName) => {
+      resolveQuota: async () => {
         // The arn is passed to resolveQuotaAccount for tenant lookup; the
         // decoded form should reach any channelStore.get call. No channelStore
         // here so this just exercises the decode path indirectly.

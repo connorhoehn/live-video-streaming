@@ -92,10 +92,6 @@ a=ssrc:44444 cname:h264-cname
 a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
 `;
 
-function makeReq({ params = {}, headers = {}, body = {} } = {}) {
-  return { params, headers, body };
-}
-
 async function runTest(name, fn) {
   try {
     await fn();
@@ -319,7 +315,7 @@ async function testParseOfferRtcpFeedback() {
 // ──────────────────────────────────────────────────────────────────────
 
 async function testBuildAnswerPayloadTypeAlignment() {
-  const { parsed, mediaPlans } = parseOffer(MINIMAL_VP8_OFFER);
+  const { parsed } = parseOffer(MINIMAL_VP8_OFFER);
 
   // Mock transport
   const transport = {
@@ -816,11 +812,8 @@ a=ssrc:20000 cname:multi
 // ──────────────────────────────────────────────────────────────────────
 
 async function testFmtpRoundTrip() {
-  const { parseFmtp, fmtpString } = require('../src/whip/sdpUtils');
-
-  // parseFmtp is not exported, so we test via parseOffer indirectly.
-  // But we can test fmtpString if we patch exports temporarily.
-  // For now, test via integration: parse then build should preserve params.
+  // fmtp parsing is internal to sdpUtils, so exercise it through parseOffer:
+  // the parsed codec parameters must round-trip the offer's fmtp line.
   const result = parseOffer(H264_OFFER);
   const params = result.mediaPlans[0].rtpParameters.codecs[0].parameters;
   assert.deepStrictEqual(params, {

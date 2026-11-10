@@ -51,7 +51,6 @@ const http = require('http');
 const { EventEmitter } = require('events');
 const { RedisRateLimitStore } = require('distributed-core');
 const FencedLeaseStore = require('./FencedLeaseStore');
-const { composeLoadScore, pickLeastLoadedPeer } = require('./placement');
 const buildPlacementRegistry = require('./strategies/registry');
 const { ownerString: roomOwnerString } = require('./strategies/room-affine');
 const {
@@ -348,7 +347,7 @@ class ChannelRouter extends EventEmitter {
       redirectMargin: REDIRECT_MARGIN,
       logger: this.logger,
       metricsHooks: deps.placementMetricsHooks || {
-        onDecision: ({ outcome, durationMs, arn }) => {
+        onDecision: ({ outcome, durationMs }) => {
           try {
             const cm = require('../observability/cluster-metrics');
             if (typeof cm.observePlacementDecision === 'function') {

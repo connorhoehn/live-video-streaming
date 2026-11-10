@@ -219,7 +219,7 @@ async function run() {
     };
     try {
       await retryOperation(op); // No maxRetries param → default 3
-    } catch (err) {
+    } catch {
       // Expected
     }
     assert.strictEqual(callCount, 3);

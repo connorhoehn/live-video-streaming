@@ -28,7 +28,7 @@
 
 'use strict';
 
-const { describe, it, beforeEach, afterEach } = require('node:test');
+const { describe, it, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('events');
 const path = require('node:path');

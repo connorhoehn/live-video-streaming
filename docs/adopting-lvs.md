@@ -95,7 +95,7 @@ override.
 | `RECORDING_DIR` | `./recordings` | — | Local filesystem destination when `destination: 'local'` |
 | `RECORDING_TTL_DAYS` | `7` | — | Sweep cutoff for the `recording-gc` worker |
 | `RECORDING_GC_TICK_MS` | `300000` | — | GC sweep interval (5 min) |
-| `RECORDING_SEGMENT_SECONDS` | `30` | — | No effect: parsed but unused. Single-file recordings are one fragmented MP4, not segments. (HLS segment length is not set by this variable either.) |
+| `RECORDING_SEGMENT_SECONDS` | `30` | — | No effect: not read. Single-file recordings are one fragmented MP4, not segments. (HLS segment length is not set by this variable either.) |
 | `RECORDING_MIN_FREE_GB` | `5` | — | Reject new recordings when disk below this threshold |
 | `RECORDING_GC_ENABLED` | `true` | — | Kill-switch for the leader-elected GC worker; set to `false` to disable |
 | `S3_ENDPOINT` | — | required for S3 destination | S3-compatible endpoint URL |

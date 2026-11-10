@@ -12,7 +12,6 @@ const { Cluster } = require('distributed-core');
 
 // We import ClusterAdapter to get the real scopes wired up, but use an
 // in-memory single-node cluster (no Redis required).
-const ClusterAdapter = require('../src/services/cluster-adapter');
 const EntityRegistryMeshAdapter = require('../src/services/entity-registry-mesh-adapter');
 
 async function runTests() {

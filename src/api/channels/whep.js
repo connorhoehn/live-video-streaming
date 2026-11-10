@@ -7,7 +7,6 @@ const tracing = require('../../observability/tracing');
 // Multi-stream consumption = open multiple WHEP sessions (one per producer).
 
 const crypto = require('crypto');
-const sdpTransform = require('sdp-transform');
 const { parseOffer, buildAnswer } = require('../../whip/sdpUtils');
 const lifecycle = require('../../cluster/lifecycle');
 const { proxySignalingRequest } = require('../../services/signaling-proxy');

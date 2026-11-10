@@ -16,7 +16,6 @@
 
 const assert = require('assert');
 const fs = require('fs');
-const path = require('path');
 const { EventEmitter } = require('events');
 
 // Stub ThumbnailManager's spawn import before requiring the module.
@@ -44,7 +43,7 @@ const mockSpawn = (() => {
 // Monkey-patch require('child_process').spawn
 const Module = require('module');
 const origLoad = Module._load;
-Module._load = function(request, parent) {
+Module._load = function(request) {
   if (request === 'child_process') {
     const cp = origLoad.apply(this, arguments);
     return { ...cp, spawn: mockSpawn.impl };
@@ -61,12 +60,12 @@ function mockRouter() {
   return {
     id: 'router-1',
     rtpCapabilities: { codecs: [{ kind: 'video', mimeType: 'video/VP8', clockRate: 90000, payloadType: 96 }] },
-    async createPlainTransport(opts) {
+    async createPlainTransport() {
       const consumers = [];
       const t = {
         id: `transport-${Date.now()}-${Math.random()}`,
-        async connect(params) {},
-        async consume({ producerId, rtpCapabilities, paused }) {
+        async connect() {},
+        async consume({ producerId }) {
           const c = {
             id: `consumer-${Date.now()}-${Math.random()}`,
             kind: 'video',
@@ -122,7 +121,7 @@ function mockWebhookDispatcher() {
 function mockFs() {
   const files = new Map();
   return {
-    mkdirSync(p, opts) {},
+    mkdirSync() {},
     writeFileSync(p, data) { files.set(p, { data, mtimeMs: Date.now() }); },
     unlinkSync(p) { files.delete(p); },
     statSync(p) {

@@ -30,7 +30,6 @@
 
 const { describe, it, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
-const http = require('node:http');
 const { EventEmitter } = require('node:events');
 const express = require('express');
 

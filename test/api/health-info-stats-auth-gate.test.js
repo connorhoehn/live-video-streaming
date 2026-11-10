@@ -82,8 +82,6 @@ function get(port, path, headers = {}) {
 // Routes that must be public (no auth gate)
 // ---------------------------------------------------------------------------
 
-const PUBLIC_ROUTES = ['/api/health'];
-
 // Routes that must be behind adminAuth
 const GATED_ROUTES = [
   '/api/health/detailed',
@@ -124,7 +122,7 @@ describe('health/info/stats/producers auth gate (Wave 9 Layer 1, audit finding #
   // ── Public route: /api/health must return 200 without auth ─────────────────
 
   it('GET /api/health — no auth → 200 (k8s probe must not require auth)', async () => {
-    const { status, body } = await get(port, '/api/health');
+    const { status } = await get(port, '/api/health');
     assert.equal(status, 200, 'GET /api/health must return 200 without auth');
   });
 

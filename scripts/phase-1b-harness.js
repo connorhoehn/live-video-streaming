@@ -110,11 +110,6 @@ if (!CTX) {
 
 // -------- kubectl helpers ----------------------------------------------------
 
-function kubectl(args, opts = {}) {
-  if (DRY_RUN) return '';
-  return execSync(`kubectl ${CTX_FLAG} ${args}`, { encoding: 'utf8', ...opts });
-}
-
 function discoverPods() {
   if (DRY_RUN) {
     return Array.from({ length: EXPECTED_PODS }, (_, i) => `${STS}-${i}`);
@@ -388,7 +383,7 @@ async function scenarioHappyPath(pods) {
   const locationOwner = (() => {
     const loc = whepResult.location || '';
     // /api/proxy/<nodeId>/api/channels/...
-    const m = loc.match(/\/api\/proxy\/([^\/]+)\//);
+    const m = loc.match(/\/api\/proxy\/([^/]+)\//);
     if (!m) return null;
     try { return decodeURIComponent(m[1]); } catch (_) { return m[1]; }
   })();

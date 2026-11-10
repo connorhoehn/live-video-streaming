@@ -38,7 +38,7 @@ function makeMockPipeTransport() {
   const produced = new Set();
   const producers = new Map();
   return {
-    produce: async ({ id, kind, rtpParameters, appData }) => {
+    produce: async ({ id, kind }) => {
       if (produced.has(id)) {
         // mirror mediasoup's actual error
         const err = new Error(`Channel request handler with ID ${id} already exists [method:transport.produce]`);

@@ -38,7 +38,7 @@ function makeMockTransportManager() {
   const pipeTransports = new Map();
   const closedTransports = new Set();
   return {
-    async createPipeTransport({ sourceNode, destinationNode } = {}) {
+    async createPipeTransport() {
       id += 1;
       const tid = `t-${id}`;
       const closeHandlers = [];

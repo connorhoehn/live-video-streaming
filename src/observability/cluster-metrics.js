@@ -1,4 +1,3 @@
-const log = require('../log').child({ subsystem: 'cluster-metrics' });
 // Cluster-state metrics for the upcoming distributed-core integration.
 //
 // These metrics are defined now so Phase 1 of the migration has a baseline

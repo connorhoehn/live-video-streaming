@@ -13,8 +13,6 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
-const fs = require('fs');
-const path = require('path');
 
 async function runTest(name, fn) {
   try {
@@ -84,20 +82,9 @@ async function testInvalidKidRejected() {
     keyid: fakeKid, // wrong kid
   });
 
-  // Verify against the real public key — should fail because kid mismatch
-  // triggers a fallback verification path. The implementation tries all keys,
-  // but if we only provide one key and the kid doesn't match, it should still
-  // fail signature check.
-  let threw = false;
-  try {
-    jwt.verify(token, key.publicKey, { algorithms: ['RS256'] });
-  } catch (e) {
-    threw = true;
-  }
-  // Actually, jwt.verify doesn't enforce kid matching by itself — the kid is
-  // just a hint. The signature will still verify if the key is correct.
-  // Our implementation's verify() does the kid-based ordering. Let's verify
-  // the behavior of our implementation instead.
+  // jwt.verify doesn't enforce kid matching by itself — the kid is just a
+  // hint, and the signature still verifies if the key is correct. Our
+  // implementation's verify() does the kid-based key selection, so test that.
 
   // Re-test with our actual verify() by mocking keys module.
   delete require.cache[require.resolve('../src/auth/keys')];
@@ -122,7 +109,7 @@ async function testInvalidKidRejected() {
   let threw2 = false;
   try {
     verify(token); // token signed with `key`, but only `keyReallyWrong` available
-  } catch (e) {
+  } catch {
     threw2 = true;
   }
   assert.ok(threw2, 'verify should throw when token kid is not in allPublicKeys');

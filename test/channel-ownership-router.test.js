@@ -80,16 +80,8 @@ async function run() {
   assert.strictEqual(typeof result2.epoch, 'number');
 
   console.log('  claim() returns { ok: false } on conflict');
-  // Simulate remote ownership by pre-claiming in the mock
-  const router2 = mockRouter([{
-    resourceId: 'channels:arn:test:remote',
-    ownerNodeId: 'other-node',
-    metadata: {},
-    claimedAt: Date.now(),
-    version: 5,
-  }]);
-  const cor2 = new ChannelOwnershipRouter({ router: router2, nodeId: 'node-1' });
-  // isLocal returns true for the mock (it's in the map), so let's test a fresh claim conflict
+  // The mock's isLocal returns true for anything in its map, so simulate the
+  // conflict by making the router's claim throw for a fresh channel.
   const router3 = mockRouter();
   const cor3 = new ChannelOwnershipRouter({ router: router3, nodeId: 'node-1' });
   await cor3.claim('arn:conflict');

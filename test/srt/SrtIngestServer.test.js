@@ -20,7 +20,7 @@ const SrtIngestServer = require('../../src/srt/SrtIngestServer');
 
 function mockRouter() {
   return {
-    createPlainTransport: async (opts) => {
+    createPlainTransport: async () => {
       const transport = {
         id: `transport_${Math.random()}`,
         tuple: { localPort: Math.floor(40000 + Math.random() * 1000) },

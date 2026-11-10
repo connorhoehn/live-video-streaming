@@ -235,7 +235,7 @@ function mockTransportManager() {
     getProducer(id) {
       return producers.get(id) || { id, kind: 'video', closed: false, rtpParameters: { codecs: [], encodings: [], headerExtensions: [], rtcp: {} } };
     },
-    getTransportForProducer(producerId) {
+    getTransportForProducer() {
       return { transport: { dtlsState: 'connected' } };
     },
     canConsume() { return true; },

@@ -410,8 +410,6 @@ async function scenarioLateJoin(pods, arns, claimer) {
     `(${membership.nodeCount} peers) — probing routes...`
   );
 
-  // T0 for the convergence assertion window starts from Ready+converged moment.
-  const convergedAt = Date.now();
   const perArnResults = {};
   for (const arn of arns) {
     const result = await awaitRoutingConvergence([arn], claimer, victim, LATEJOIN_WINDOW_SEC);

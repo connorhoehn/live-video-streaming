@@ -494,7 +494,6 @@ async function main() {
     //   - the request path matches /api/channels/:arn/whep
     //   - the resolved owner != this pod
     // It responds with 307 + Location: /api/proxy/pod-A/api/channels/:arn/whep
-    let whepLocationFromPodB;
     await test('Pod-B WHEP: 307 redirect with Location header pointing at pod-A', async () => {
       const res = await httpRequest({
         port: podB.port,
@@ -517,8 +516,6 @@ async function main() {
         location.includes('whep'),
         `Location should include whep path, got: ${location}`,
       );
-      whepLocationFromPodB = location;
-
       // X-Sfu-Owner should also be present (informational, not load-bearing)
       assert.strictEqual(res.headers['x-sfu-owner'], 'pod-A', 'X-Sfu-Owner should identify pod-A');
     });
@@ -614,7 +611,7 @@ async function main() {
       // Seed pod-A's room manager with a publisher so WHEP finds producers.
       // (In the real flow the WHIP handler registers them; here we seed directly
       //  so the test doesn't depend on a working mock mediasoup producer path.)
-      const room = await podA.deps.roomManager.createRoom({ roomId: ARN });
+      await podA.deps.roomManager.createRoom({ roomId: ARN });
       await podA.deps.roomManager.joinRoom(ARN, 'pub-participant', { metadata: { role: 'publisher' } });
       await podA.deps.roomManager.addProducerToParticipant(ARN, 'pub-participant', 'prod-audio', { kind: 'audio' });
       await podA.deps.roomManager.addProducerToParticipant(ARN, 'pub-participant', 'prod-video', { kind: 'video' });

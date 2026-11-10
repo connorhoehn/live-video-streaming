@@ -34,7 +34,7 @@ function freshRequire(p) {
   return require(p);
 }
 
-function setupServer({ arn, roomManager, nodeId, env, denyList } = {}) {
+function setupServer({ roomManager, nodeId, env, denyList } = {}) {
   // Apply env overrides (heartbeat interval, replay buffer size/TTL) BEFORE
   // freshRequire of stageWsServer — the module reads them at load time so
   // tests can shrink the heartbeat interval down to <100ms.

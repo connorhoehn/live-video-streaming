@@ -8,7 +8,7 @@
 'use strict';
 
 const assert = require('assert');
-const { describe, it, beforeEach, afterEach } = require('node:test');
+const { describe, it, beforeEach } = require('node:test');
 const PeerManager = require('../../src/managers/PeerManager');
 
 describe('PeerManager', () => {

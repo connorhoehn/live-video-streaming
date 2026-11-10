@@ -48,7 +48,7 @@ if (!ARN) {
 let chromium;
 try {
   ({ chromium } = await import('playwright'));
-} catch (err) {
+} catch {
   console.error('Playwright not installed.\n  npm install -g playwright && playwright install chromium');
   process.exit(2);
 }

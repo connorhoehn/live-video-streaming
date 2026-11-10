@@ -660,7 +660,9 @@ describe('CallManager — lookups', () => {
     const aliceCalls = mgr.getCallsForParticipant('alice');
     assert.strictEqual(aliceCalls.length, 2);
     assert.deepStrictEqual(aliceCalls.map(x => x.id).sort(), [a.id, b.id].sort());
-    assert.strictEqual(mgr.getCallsForParticipant('dave').length, 1);
+    const daveCalls = mgr.getCallsForParticipant('dave');
+    assert.strictEqual(daveCalls.length, 1);
+    assert.strictEqual(daveCalls[0].id, c.id);
     assert.strictEqual(mgr.getCallsForParticipant('nobody').length, 0);
   });
 });

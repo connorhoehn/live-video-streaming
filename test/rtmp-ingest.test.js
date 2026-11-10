@@ -12,7 +12,6 @@
 'use strict';
 
 const assert = require('assert');
-const RtmpIngestServer = require('../src/rtmp/RtmpIngestServer');
 
 // ── Mock dependencies ───────────────────────────────────────────────────
 
@@ -45,7 +44,7 @@ function makeMockRoomManager() {
 
 function makeMockRouter() {
   return {
-    async createPlainTransport(options) {
+    async createPlainTransport() {
       const transport = {
         id: `transport-${Math.random().toString(36).slice(2, 9)}`,
         tuple: { localPort: Math.floor(10000 + Math.random() * 50000) },
@@ -80,7 +79,7 @@ function makeMockNodeMediaServer() {
     },
     run() {},
     stop() {},
-    getSession(id) {
+    getSession() {
       return {
         reject() {}
       };
@@ -90,7 +89,7 @@ function makeMockNodeMediaServer() {
       for (const h of handlers) {
         try {
           h(...args);
-        } catch (e) {
+        } catch {
           // swallow
         }
       }
@@ -104,7 +103,7 @@ function makeMockFfmpeg() {
     killed: false,
     stderr: { on() {} },
     on() {},
-    kill(sig) {
+    kill() {
       ff.killed = true;
     }
   };
@@ -256,7 +255,7 @@ async function testPrePublishUnknownStreamKey() {
 async function testPostPublishCreatesRoomAndProducers() {
   const mockNms = makeMockNodeMediaServer();
   const spawnedFfmpegs = [];
-  const mockSpawn = (cmd, args, opts) => {
+  const mockSpawn = (cmd, args) => {
     const ff = makeMockFfmpeg();
     spawnedFfmpegs.push({ cmd, args, ff });
     return ff;
@@ -314,7 +313,7 @@ async function testPostPublishCreatesRoomAndProducers() {
 async function testDonePublishTearsDown() {
   const mockNms = makeMockNodeMediaServer();
   const spawnedFfmpegs = [];
-  const mockSpawn = (cmd, args, opts) => {
+  const mockSpawn = (cmd, args) => {
     const ff = makeMockFfmpeg();
     spawnedFfmpegs.push({ cmd, args, ff });
     return ff;
@@ -366,7 +365,7 @@ async function testDonePublishTearsDown() {
 async function testStopCleansUpAllSessions() {
   const mockNms = makeMockNodeMediaServer();
   const spawnedFfmpegs = [];
-  const mockSpawn = (cmd, args, opts) => {
+  const mockSpawn = (cmd, args) => {
     const ff = makeMockFfmpeg();
     spawnedFfmpegs.push({ cmd, args, ff });
     return ff;

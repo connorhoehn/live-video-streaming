@@ -105,7 +105,7 @@ ok('createGuardedHistogram with fake histogram + siblings returns observe/guard'
         observe: (v) => observed.push({ labels: args, v }),
         remove: () => {},
       }),
-      remove: (...args) => {},
+      remove: () => {},
       _observed: observed,
     };
   }

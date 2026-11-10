@@ -564,8 +564,12 @@ async function run() {
   await testMetricsUnavailableGracefulDefault();
   await testCorsHeaders();
   await testStableJsonShape();
+  await testIntegrationHealthEmpty();
   await testWhipSuccessRateCalculation();
   await testWhipSuccessRateIgnoresRoutingAndClientOutcomes();
+  await testFanoutSkewMaxReportsWorstChannel();
+  await testRecordingFinalizeP95Interpolation();
+  await testAdmissionGateUtilizationRatio();
   await testComposeQueueDepthGauge();
   await testComposeQueueDepthMissingGaugeIsZero();
   await testComposeQueueDepthNegativeIsClamped();

@@ -47,7 +47,7 @@ function makeFsMock() {
       files.delete(oldPath);
     },
     unlinkSync(p) { files.delete(p); },
-    watch(dir, cb) {
+    watch() {
       // Default implementation that can be overridden
       const watcher = new EventEmitter();
       return watcher;
@@ -74,7 +74,7 @@ function makeSpawnMock() {
 function makeQueue() {
   let entries = [];
   return {
-    drainForSegment: (arn, now) => {
+    drainForSegment: () => {
       const drained = [...entries];
       entries = [];
       return drained;
@@ -708,7 +708,6 @@ async function testCleansUpAfterRenameFailure() {
   const queue = { drainForSegment: () => [{ payload: 'test' }] };
   const spawn = makeSpawnMock();
 
-  const originalRename = fs.renameSync;
   fs.renameSync = () => { throw new Error('rename failed'); };
 
   let errorCaught = null;
@@ -732,8 +731,9 @@ async function testCleansUpAfterRenameFailure() {
 
   await sleep(50);
 
-  // Output file should be cleaned up
+  // Output file should be cleaned up and the rename failure reported
   assert.strictEqual(fs.files.has('/segments/seg_00003.ts.id3-out'), false, 'output should be cleaned up');
+  assert.ok(errorCaught && errorCaught.message === 'rename failed', 'rename failure should be passed to onError');
 
   injector.stop();
 }

@@ -31,7 +31,7 @@ function makeRes() {
     getHeader(k) { return headers[k]; },
     status(code) { this.statusCode = code; return this; },
     json(obj) { this.body = obj; this.headersSent = true; return this; },
-    write(chunk) { /* pipe support */ },
+    write() { /* pipe support */ },
     end() { this.headersSent = true; },
   };
   return res;
@@ -44,7 +44,7 @@ function makeReq({ method = 'GET', params = {}, originalUrl = '', headers = {}, 
 function mockCoordination({ connected = true, member = null } = {}) {
   return {
     isConnected() { return connected; },
-    async getMember(nodeId) { return member; },
+    async getMember() { return member; },
   };
 }
 

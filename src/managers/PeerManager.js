@@ -158,7 +158,7 @@ class PeerManager {
   }
 
   // Enhanced peer management with room support
-  addPeerToRoom(socketId, roomId, peerInfo) {
+  addPeerToRoom(socketId, roomId) {
     const peer = this.getPeer(socketId);
     if (peer) {
       peer.rooms.add(roomId);

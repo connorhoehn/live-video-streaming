@@ -14,7 +14,6 @@
 
 const assert = require('assert');
 const fs = require('fs');
-const path = require('path');
 const { EventEmitter } = require('events');
 
 async function runTest(name, fn) {
@@ -46,7 +45,7 @@ class MockTransport extends EventEmitter {
     this._connectedIp = ip;
     this._connectedPort = port;
   }
-  async consume({ producerId, rtpCapabilities, paused }) {
+  async consume({ producerId, paused }) {
     const kind = producerId.includes('video') ? 'video' : 'audio';
     return new MockConsumer(`consumer_${producerId}`, kind, producerId, !!paused);
   }
@@ -81,7 +80,7 @@ class MockRouter {
     this._portSeq = 40000;
     this.rtpCapabilities = { codecs: [], headerExtensions: [] };
   }
-  async createPlainTransport({ listenInfo, rtcpMux, comedia }) {
+  async createPlainTransport({ listenInfo }) {
     this._transportIdSeq += 1;
     const id = `plain_${this._transportIdSeq}`;
     this._portSeq += 1;
@@ -157,7 +156,7 @@ function mockRedisMesh(connected = true) {
 }
 
 // Mock child_process spawn for ffmpeg
-function mockSpawn(command, args, opts) {
+function mockSpawn() {
   const proc = new EventEmitter();
   proc.pid = Math.floor(Math.random() * 10000);
   proc.killed = false;
@@ -172,7 +171,6 @@ function mockSpawn(command, args, opts) {
   return proc;
 }
 
-const origSpawn = require('child_process').spawn;
 const Module = require('module');
 const origRequire = Module.prototype.require;
 
@@ -586,10 +584,12 @@ async function testListTaps() {
   const tapsForA = mgr.listTaps('arn:a');
   assert.strictEqual(tapsForA.length, 1, 'should list only taps for arn:a');
   assert.strictEqual(tapsForA[0].arn, 'arn:a');
+  assert.strictEqual(tapsForA[0].tapId, tap1.tapId);
 
   const tapsForB = mgr.listTaps('arn:b');
   assert.strictEqual(tapsForB.length, 1, 'should list only taps for arn:b');
   assert.strictEqual(tapsForB[0].arn, 'arn:b');
+  assert.strictEqual(tapsForB[0].tapId, tap2.tapId);
 }
 
 async function testNoProducersError() {

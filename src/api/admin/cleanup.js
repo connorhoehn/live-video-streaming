@@ -15,7 +15,6 @@
 // See src/auth/opsAuth.js for the two-tier token scheme.
 
 const fs = require('fs');
-const path = require('path');
 const adminAuth = require('../../auth/adminAuth');
 const opsAuth = require('../../auth/opsAuth');
 
@@ -96,7 +95,6 @@ async function pruneOrphanRecordings(deps, { arns } = {}) {
   }
 
   const nodeId = process.env.NODE_ID;
-  const recordingDir = recordingManager.outputDir || '/tmp/recordings';
   const scanned = [];
   const removed = [];
 

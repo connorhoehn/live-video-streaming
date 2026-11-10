@@ -37,7 +37,7 @@ class CloudWatchExporter {
     let CloudWatchClient, PutMetricDataCommand;
     try {
       ({ CloudWatchClient, PutMetricDataCommand } = require('@aws-sdk/client-cloudwatch'));
-    } catch (err) {
+    } catch {
       log.warn('-sdk/client-cloudwatch not installed, exporter disabled');
       return;
     }

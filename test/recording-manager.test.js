@@ -42,7 +42,7 @@ function mockRouter() {
         { mimeType: 'audio/opus', clockRate: 48000, channels: 2, payloadType: 111 }
       ]
     },
-    async createPlainTransport(opts) {
+    async createPlainTransport() {
       const transport = {
         id: `transport-${Math.random().toString(36).substr(2, 9)}`,
         async connect() {},
@@ -82,8 +82,8 @@ function mockChannelStore() {
     redis: {
       connected: true,
       client: {
-        async rPush(key, value) {},
-        async lRange(key, start, end) {
+        async rPush() {},
+        async lRange() {
           return [];
         }
       }
@@ -123,7 +123,7 @@ function mockMeshPipeManager() {
 
 function mockWebhookDispatcher() {
   return {
-    async emit(arn, event, payload) {}
+    async emit() {}
   };
 }
 
@@ -152,7 +152,7 @@ function mockCoordination() {
         locks.delete(handle.lockId);
       }
     },
-    async currentEpoch(arn) {
+    async currentEpoch() {
       return 123;
     }
   };
@@ -161,7 +161,7 @@ function mockCoordination() {
 function mockStorageBackend() {
   const uploads = new Map();
   return {
-    async putFile(key, localPath, contentType) {
+    async putFile(key, localPath) {
       const size = fs.existsSync(localPath) ? fs.statSync(localPath).size : 1024;
       const url = `https://storage.example.com/${key}`;
       uploads.set(key, { url, size });
@@ -974,7 +974,6 @@ async function testTranscriptionEnqueueFiresWhenTranscribeTrue() {
   const outputDir = path.join(__dirname, '../.tmp/test-recordings-tx-true');
   const txEnqueuer = mockTranscriptionEnqueuer();
 
-  const channelStore = mockChannelStore();
   const arn = 'arn:test:channel:tx-true';
   const recordingId = 'test-rec-tx-true';
 
@@ -1214,7 +1213,7 @@ async function testTranscriptionEnqueueNoopWhenEnqueuerAbsent() {
   let threw = false;
   try {
     await mgr.stopRecording(arn);
-  } catch (err) {
+  } catch {
     threw = true;
   }
   assert.strictEqual(threw, false, 'stopRecording must not throw when enqueuer is absent');

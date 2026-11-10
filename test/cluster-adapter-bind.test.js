@@ -53,7 +53,6 @@ const dcoreStub = {
 
 // Stub the distributed-core require — must happen BEFORE we require the adapter.
 const Module = require('module');
-const origResolve = Module._resolve_filename || Module._resolveFilename;
 const origLoad = Module._load;
 Module._load = function patched(request, parent, ...rest) {
   if (request === 'distributed-core') return dcoreStub;

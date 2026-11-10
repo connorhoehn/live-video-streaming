@@ -42,13 +42,11 @@ class FakePeerMessageDispatcher {
 }
 
 const fakeClusterPeer = { _id: 'fake-cluster-peer' };
-let clusterStarted = false;
-let clusterStopped = false;
 
 function makeFakeCluster() {
   return {
-    start: async () => { clusterStarted = true; },
-    stop: async () => { clusterStopped = true; },
+    start: async () => {},
+    stop: async () => {},
     router: { on: () => {} },
     pubsub: { subscribe: () => {}, publish: () => Promise.resolve() },
     registry: {},
@@ -111,8 +109,6 @@ const ClusterAdapter = require(adapterPath);
 function reset() {
   peerDispatcherCtorCalls.length = 0;
   peerDispatcherStoppedCount.length = 0;
-  clusterStarted = false;
-  clusterStopped = false;
 }
 
 async function runTest(name, fn) {

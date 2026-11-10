@@ -9,7 +9,6 @@ const router = express.Router();
 // Oversize → 413, malformed → 400, both classified + counted by the
 // bodyErrorHandler mounted last in src/app.js.
 const jsonBodySmall = express.json({ limit: '4kb' });
-const path = require('path');
 const log = require('../../log').child({ subsystem: 'api' });
 const { insecureDevMode, assertDevShortcutAllowed, announceInsecureDevMode } = require('../../config/insecureDev');
 const { isAuthorized: isAdminAuthorized } = require('../../auth/adminAuth');
@@ -168,7 +167,7 @@ function mountRoutingHandlers(parentRouter, deps) {
       try {
         const ch = await channelStore.get(arn);
         if (!ch) return res.status(404).json({ error: 'channel not found' });
-      } catch (err) {
+      } catch {
         // ChannelStore not connected — fall through to the owner-lookup
         // path; resolveRoute will 503 if no owner is available.
       }

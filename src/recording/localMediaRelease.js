@@ -26,8 +26,9 @@
 //     compose, and reading the legs from local disk saves fetching them.
 //   'janitor' — run by LocalRecordingJanitor on every pod after a grace
 //     period. A failed or degraded compose no longer blocks; it also removes
-//     ffmpeg scratch (SDP, stderr logs) and an uploaded thumbnail, and
-//     removes the directory with its record.json once nothing else is left.
+//     ffmpeg scratch (SDP, stderr logs, leftover repaired legs) and an
+//     uploaded thumbnail, and removes the directory with its record.json
+//     once nothing else is left.
 //
 // Who reads a finished recording's local media, and what each does once the
 // file is gone (so what releasing it costs):
@@ -58,12 +59,18 @@ const log = require('../log').child({ subsystem: 'recording-local-release' });
 
 const RECORD_FILE = 'record.json';
 
-// ffmpeg side files: the SDP fed to ffmpeg and its stderr capture.
+// ffmpeg side files: the SDP fed to ffmpeg and its stderr capture, and a
+// re-muxed leg the repair pass of a compose job (`<leg>.repaired-<job>.mp4`)
+// or a mux-repair (`<leg>.repaired.mp4`) left behind. Those jobs remove
+// their own on the way out; one still here when the janitor runs belongs to
+// a job that died, since a running compose or a queued repair blocks the
+// janitor (isBusy, releaseBlocker).
 const SCRATCH_FILES = [
   /^input\.sdp$/,
   /^ffmpeg\.stderr\.log$/,
   /^peer_[A-Za-z0-9._-]+\.sdp$/,
   /^peer_[A-Za-z0-9._-]+\.stderr\.log$/,
+  /^peer_[A-Za-z0-9._-]+\.repaired(-[A-Za-z0-9-]+)?\.mp4$/,
 ];
 
 function _envBool(name, dflt) {

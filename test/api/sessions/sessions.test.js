@@ -55,16 +55,6 @@ const sessionsFactory = require('../../../src/api/sessions/index');
 
 const BASE_ARN = 'arn:local:ivs:channel/test-channel-1';
 
-function makeRes() {
-  const res = {
-    statusCode: 200,
-    body: null,
-    status(code) { this.statusCode = code; return this; },
-    json(obj) { this.body = obj; return this; },
-  };
-  return res;
-}
-
 // Build a minimal Express-shaped router-under-test helper that dispatches
 // routes without spinning up an actual HTTP server.
 function buildDispatcher(deps) {

@@ -11,11 +11,9 @@ let _interval = null;
  *
  * @param {object} opts
  * @param {object} opts.transportManager - TransportManager instance
- * @param {object} opts.roomManager      - RoomManager instance
- * @param {object} [opts.meshPipeManager] - MeshPipeManager instance (optional)
  * @param {number} [opts.interval=30000]  - Tick interval in ms
  */
-function startTransportHealthLog({ transportManager, roomManager, meshPipeManager, interval = 30000 }) {
+function startTransportHealthLog({ transportManager, interval = 30000 }) {
   if (_interval) {
     // Already running — clear previous to avoid duplicates
     clearInterval(_interval);
@@ -23,7 +21,7 @@ function startTransportHealthLog({ transportManager, roomManager, meshPipeManage
 
   _interval = setInterval(() => {
     try {
-      const summary = collectSummary(transportManager, roomManager, meshPipeManager);
+      const summary = collectSummary(transportManager);
       log.info('transport health snapshot', summary);
     } catch (err) {
       log.warn('transport health snapshot failed', { error: err.message });
@@ -47,7 +45,7 @@ function stopTransportHealthLog() {
 /**
  * Collect transport health summary from manager state.
  */
-function collectSummary(transportManager, roomManager, meshPipeManager) {
+function collectSummary(transportManager) {
   // --- WebRTC transports by DTLS state ---
   const dtlsStates = { new: 0, connecting: 0, connected: 0, closed: 0, failed: 0 };
   const totalWebRtc = transportManager.transports.size;

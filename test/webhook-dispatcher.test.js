@@ -372,7 +372,7 @@ async function testDrainBatchCap() {
   let inflight = 0;
   let peak = 0;
   let calls = 0;
-  const httpPost = async (opts, body) => {
+  const httpPost = async () => {
     calls++;
     inflight++;
     if (inflight > peak) peak = inflight;

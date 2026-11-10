@@ -154,6 +154,9 @@ async function testListChannels() {
 
   const names = list.map(c => c.name).sort();
   assert.deepStrictEqual(names, ['channel-1', 'channel-2']);
+
+  const arns = list.map(c => c.arn).sort();
+  assert.deepStrictEqual(arns, [ch1.arn, ch2.arn].sort(), 'list() should return the created channels');
 }
 
 async function testDeleteChannel() {

@@ -123,10 +123,10 @@ function mockTransportManager({ canConsumeResult = true, withObserver = false } 
       t.connected = true;
       t.dtlsParameters = dtlsParameters;
     },
-    canConsume(transportId, { producerId, rtpCapabilities }) {
+    canConsume() {
       return canConsumeResult;
     },
-    async createConsumer(transportId, { producerId, rtpCapabilities, paused }) {
+    async createConsumer(transportId, { producerId, paused }) {
       const id = `consumer-${consumerIdCounter++}`;
       const consumer = {
         id,

@@ -74,8 +74,6 @@ function buildStorageSnapshot(destination, cfg, localOutputDir) {
   return { destination: 'local', outputDir: localOutputDir };
 }
 
-const SEGMENT_TIME_SEC = parseInt(process.env.RECORDING_SEGMENT_SECONDS, 10) || 30;
-
 // Reconnect window (like IVS's recording-reconnect window): when the last
 // producer of a per-peer recording goes away, keep the recording open this
 // long and continue it if a publisher returns, instead of finalizing on the
@@ -1534,7 +1532,6 @@ class RecordingManager {
     let stageUploadMs = 0;
     let stageManifestMs = 0;
     let finalizeDestination = 'local';
-    let finalizeOutcome = 'fail';
     const _emitStage = (stage, durationMs, outcome) => {
       try {
         log.info({
@@ -2486,7 +2483,6 @@ class RecordingManager {
       // in the outer catch (below) and this line doesn't run.
       stageManifestMs = Date.now() - stageManifestStart;
       _emitStage('manifest', stageManifestMs, 'ok');
-      finalizeOutcome = 'ok';
 
       const totalMs = Date.now() - finalizeStartedAt;
       log.info({
@@ -4049,7 +4045,7 @@ class RecordingManager {
     const inputArgs = [];
     const videoLabels = [];
     const audioLabels = [];
-    keptInputs.forEach((leg, idx) => {
+    keptInputs.forEach((leg) => {
       if (leg.synthetic === 'video') {
         // video-missing leg: synthesize a black tile with the leg's audio.
         inputArgs.push('-f', 'lavfi', '-i', `color=c=black:s=${tileW}x${tileH}:r=${fps}`);
@@ -4825,24 +4821,39 @@ class RecordingManager {
     try { fs.rmdirSync(path.dirname(segDir)); } catch (_) {}
   }
 
-  async _runComposeJob({
+  // One compose job. The repair pass writes each repaired leg to a file
+  // named for this job (see _composeJobSteps); they are removed here when
+  // the job ends, however it ends. A concurrent job on the same recording
+  // has its own names, so this never deletes an input it is still reading.
+  async _runComposeJob(opts) {
+    const jobTag = opts.jobId || crypto.randomBytes(4).toString('hex');
+    const repairOutputs = [];
+    try {
+      return await this._composeJobSteps(opts, jobTag, repairOutputs);
+    } finally {
+      for (const file of repairOutputs) {
+        try { fs.unlinkSync(file); } catch (_) {}
+      }
+    }
+  }
+
+  async _composeJobSteps({
     arn,
     recordingId,
     segDir,
     candidates,
     tracks = null,
     recordingDurationMs = null,
-    force = false,
     minLegDurationMs = 500,
     jobId,
     backend = null,
     probeFn,
     spawnFn,
-  }) {
+  }, jobTag, repairOutputs) {
     const startedAt = Date.now();
     const metricsMod = (() => { try { return require('../observability/metrics'); } catch (_) { return null; } })();
     const composedFinal = path.join(segDir, 'composed.mp4');
-    const composedTmp = path.join(segDir, `composed.mp4.tmp-${jobId || crypto.randomBytes(4).toString('hex')}`);
+    const composedTmp = path.join(segDir, `composed.mp4.tmp-${jobTag}`);
     const composedPrev = path.join(segDir, 'composed.prev.mp4');
     this._emitRecordingEvent(arn, 'compose.started', { recordingId, jobId });
 
@@ -4862,8 +4873,9 @@ class RecordingManager {
         if (Date.now() - repairStart > REPAIR_BUDGET_MS) break;
         const repairedPath = path.join(
           path.dirname(r.file),
-          `${path.basename(r.file, '.mp4')}.repaired.mp4`
+          `${path.basename(r.file, '.mp4')}.repaired-${jobTag}.mp4`
         );
+        repairOutputs.push(repairedPath);
         try {
           // eslint-disable-next-line no-await-in-loop
           await this._spawnFfmpegStep({
@@ -4894,7 +4906,6 @@ class RecordingManager {
           }
         } catch (err) {
           skipped.push({ legId: r.legId, reason: `repair failed: ${err.message}` });
-          try { fs.unlinkSync(repairedPath); } catch (_) {}
         }
       }
     }

@@ -153,11 +153,9 @@ function streamSlotKeys(account) {
   return [`quota:stream-slots:${account}`, `quota:stream-slot-owners:${account}`];
 }
 
-// SHA1 hashes of the Lua scripts, precomputed at module load. Used by
-// EVALSHA to avoid sending the script body on every call. The script body
-// is unchanged across the process lifetime so the hashes are constants.
-const INCR_WITH_TTL_LUA_SHA = crypto.createHash('sha1').update(INCR_WITH_TTL_LUA).digest('hex');
-const DECR_WITH_FLOOR_LUA_SHA = crypto.createHash('sha1').update(DECR_WITH_FLOOR_LUA).digest('hex');
+// SHA1 of the check-and-increment script (the per-admission hot path),
+// precomputed at module load. Used by EVALSHA to avoid sending the script
+// body on every call; the body is constant, so the hash is too.
 const CHECK_INCR_WITH_TTL_LUA_SHA = crypto.createHash('sha1').update(CHECK_INCR_WITH_TTL_LUA).digest('hex');
 
 class QuotaEnforcer {
@@ -302,7 +300,7 @@ class QuotaEnforcer {
     let reply;
     try {
       reply = await client.eval(script, { keys, arguments: args });
-    } catch (e) {
+    } catch {
       // ioredis: client.eval(script, numkeys, key1, ..., arg1, ...)
       reply = await client.eval(script, keys.length, ...keys, ...args);
     }

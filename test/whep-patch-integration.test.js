@@ -230,11 +230,11 @@ function mockTransportManagerForIntegration() {
       entry.connected = true;
     },
 
-    canConsume(transportId, { producerId, rtpCapabilities }) {
+    canConsume() {
       return true;
     },
 
-    async createConsumer(transportId, { producerId, rtpCapabilities, paused }) {
+    async createConsumer(transportId, { producerId, paused }) {
       const id = `consumer-${consumerIdCounter++}`;
       const consumer = {
         id,

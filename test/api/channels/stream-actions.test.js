@@ -25,8 +25,7 @@ const assert = require('assert');
 
 process.env.ADMIN_TOKEN = 'test-admin-secret';
 
-const { getStream, stopStream, _internals } = require('../../../src/api/channels/stream-actions');
-const { inspectLiveness } = _internals;
+const { getStream, stopStream } = require('../../../src/api/channels/stream-actions');
 
 // ── Test doubles ──────────────────────────────────────────────────────────────
 

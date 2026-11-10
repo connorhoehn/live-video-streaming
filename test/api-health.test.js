@@ -90,8 +90,6 @@ function makeRedis({ connected = true, pingResolves = true, pingDelay = 0 } = {}
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
-const waitForAsync = () => new Promise(resolve => setImmediate(resolve));
-
 async function run() {
   console.log('  ✓ collectWorkers returns empty array when deps is null');
   {

@@ -133,7 +133,7 @@ Cluster-wide singletons run on exactly one pod each. `SingletonManager` (`src/cl
 
 There are two modes:
 
-- **Single file.** One ffmpeg per channel. RTP reaches it from a mediasoup consumer through `DirectConsumerToUdp` and local UDP, and it transcodes to H.264/AAC into one fragmented MP4 (`recording_00000.mp4`), so a file cut short by a crash is still playable. The file is uploaded when the recording stops. (`RECORDING_SEGMENT_SECONDS` is still parsed but no longer used.)
+- **Single file.** One ffmpeg per channel. RTP reaches it from a mediasoup consumer through `DirectConsumerToUdp` and local UDP, and it transcodes to H.264/AAC into one fragmented MP4 (`recording_00000.mp4`), so a file cut short by a crash is still playable. The file is uploaded when the recording stops. (`RECORDING_SEGMENT_SECONDS` is no longer read.)
 - **Per peer** (`composePerPeer`, e.g. the `hangout` profile). One ffmpeg leg per participant, each encoding its own file. After the recording stops, a compose job lays the legs out in a grid with ffmpeg `xstack` into `composed.mp4`. At most `LVS_COMPOSE_MAX_CONCURRENCY` (2) compose jobs run per pod; a compose reaper re-drives jobs left `queued` or `running` by a restart.
 
 ```

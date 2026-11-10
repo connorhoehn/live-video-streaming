@@ -10,7 +10,7 @@
  *   6. Error handling: Redis errors → 500 + error JSON
  */
 
-const { describe, it, mock } = require('node:test');
+const { describe, it } = require('node:test');
 const assert = require('assert');
 const chatBans = require('../../../src/api/channels/chatBans');
 

@@ -24,7 +24,6 @@
 'use strict';
 
 const fs = require('fs');
-const path = require('path');
 const { execFileSync, spawn } = require('child_process');
 const crypto = require('crypto');
 

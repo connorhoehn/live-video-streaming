@@ -57,21 +57,16 @@ function _buildSampler(spec) {
   });
 }
 
-// ---- Head-sample propagation context propagator ----
+// ---- Propagator ----
 //
-// When a request carries `<OTLP_HEAD_SAMPLE_HEADER>: 1`, we want to force
-// the trace to be sampled regardless of the base ratio. We implement this as
-// a custom TextMapPropagator that wraps the standard W3C TraceContext
-// propagator and upgrades the sampling decision for requests carrying the
-// force-sample header.
-//
-// This is a best-effort mechanism: the OTel JS SDK resolves sampling at span
-// start (not at propagation time), so the upgraded context must be injected
-// before the first span is created for a given request.  The WHIP/WHEP
-// manual instrumentation below calls `forceRecordContext()` at handler entry
-// to handle this.
+// Standard W3C TraceContext + Baggage. When a request carries
+// `<OTLP_HEAD_SAMPLE_HEADER>: 1` the trace is force-sampled regardless of
+// the base ratio, but not here: the OTel JS SDK resolves sampling at span
+// start (not at propagation time), so the WHIP/WHEP manual instrumentation
+// calls applyHeadSampleOverride() (below) at handler entry, before the first
+// span of the request is created.
 
-function _buildPropagator(headSampleHeader) {
+function _buildPropagator() {
   const { core } = require('@opentelemetry/sdk-node');
   // The SDK ships CompositePropagator + W3C propagators in core.
   const { W3CTraceContextPropagator, W3CBaggagePropagator, CompositePropagator } = core;
@@ -108,7 +103,7 @@ function startTracing() {
 
     const exporter = new OTLPTraceExporter({ url: endpoint });
     const sampler = _buildSampler(samplerSpec);
-    const propagator = _buildPropagator(headSampleHeader);
+    const propagator = _buildPropagator();
 
     sdk = new NodeSDK({
       serviceName,

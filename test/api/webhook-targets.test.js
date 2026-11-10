@@ -123,7 +123,7 @@ describe('WebhookDispatcher re-checks at delivery time', () => {
       channelStore: store,
       redisMesh: null,
       targetLookup: lookup,
-      httpPost: async (opts, body) => { posts.push(opts); return { status: 200, body: '' }; },
+      httpPost: async (opts) => { posts.push(opts); return { status: 200, body: '' }; },
     });
     return { d, posts };
   }

@@ -301,7 +301,6 @@ test.describe.serial('Pipeline Audit', () => {
         // Option A: phase moves to "live"
         hlsPage.waitForFunction(
           () => {
-            const el = document.querySelector('div');
             const all = document.querySelectorAll('div');
             for (const d of all) {
               if (d.textContent && d.textContent.includes('live (HLS)')) return true;

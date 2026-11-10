@@ -212,7 +212,7 @@ async function testTtlExpiryAllowsReclaim() {
 
 async function testCompleteResetsTtl() {
   console.log('  completeIdempotency resets the TTL window');
-  const { client, advance, store } = mockRedis();
+  const { client, advance } = mockRedis();
   await tryClaimIdempotency({
     redis: client, scope: 'whep', arn: 'arn:test', key: 'k', bodyHash: 'h1',
     ttlMs: 1000,

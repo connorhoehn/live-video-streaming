@@ -259,7 +259,7 @@ async function testUploadFailureRecordsFailOutcome() {
     let threw = false;
     try {
       await backend.putFile('arn/rec/fail.mp4', file, 'video/mp4');
-    } catch (err) {
+    } catch {
       threw = true;
     }
     assert.ok(threw, 'putFile should propagate underlying error');

@@ -17,7 +17,6 @@
 
 const { describe, it, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
-const path = require('node:path');
 
 // ── cluster-metrics stub: intercept `require('../observability/cluster-metrics')`
 // BEFORE loading SingletonManager so its inline `require()` inside _updateGauge

@@ -1,4 +1,3 @@
-const log = require('../log').child({ subsystem: 'metrics' });
 // Central Prometheus metrics registry for the SFU. Uses the official
 // prom-client library — replaces hand-written text formatting.
 //
@@ -196,21 +195,6 @@ function observeQoeRtt({ producerId, kind, role, arn, rttSec }) {
     }, rttSec);
   } catch (_) {}
 }
-
-// hub#801: Framerate and keyframe interval monitoring
-const streamFps = new promClient.Gauge({
-  name: 'sfu_stream_fps',
-  help: 'Per-stream frames per second',
-  labelNames: ['producer_id', 'kind', 'role', 'node_id'],
-  registers: [register]
-});
-
-const streamKeyframeInterval = new promClient.Gauge({
-  name: 'sfu_stream_keyframe_interval_seconds',
-  help: 'Per-stream keyframe interval in seconds',
-  labelNames: ['producer_id', 'kind', 'role', 'node_id'],
-  registers: [register]
-});
 
 const pipeStreamBitrate = new promClient.Gauge({
   name: 'sfu_pipe_stream_bitrate_bps',
@@ -1572,7 +1556,7 @@ module.exports = {
   gauges: {
     localProducers, localConsumers, pipeCount, pipedProducers,
     nodeTotalBitrate, streamBitrate, streamPacketsLost, streamPackets,
-    streamBytes, streamFps, streamKeyframeInterval,
+    streamBytes,
     pipeStreamBitrate, pipeStreamPacketsLost, activeTransports, podTransportCount,
     // hub#1236
     fanoutExpected, fanoutActual, consumerWiringSkew,

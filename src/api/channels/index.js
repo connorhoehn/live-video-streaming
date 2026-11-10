@@ -1327,48 +1327,48 @@ module.exports = (deps) => {
   //
   // Non-matching paths fall through untouched.
   const OWNED_PATTERNS = [
-    /^\/[^\/]+\/whip$/,                  // WHIP POST
-    /^\/[^\/]+\/whip\/[^\/]+$/,          // WHIP DELETE (resource URL)
-    /^\/[^\/]+\/participants\/[^\/]+$/,  // explicit participant reap (DELETE)
-    /^\/[^\/]+\/whep$/,                  // WHEP POST
-    /^\/[^\/]+\/whep\/[^\/]+$/,          // WHEP resource URL (PATCH/DELETE for trickle ICE + teardown)
-    /^\/[^\/]+\/recordings$/,            // GET recordings list
-    /^\/[^\/]+\/recording$/,             // GET live recording state
-    /^\/[^\/]+\/recording-config$/,      // PUT recording config
-    /^\/[^\/]+\/thumbnail\.jpg$/,        // GET thumbnail
-    /^\/[^\/]+\/thumbnail-config$/,      // PUT thumbnail config
-    /^\/[^\/]+\/taps$/,                  // POST/GET taps
-    /^\/[^\/]+\/taps\/[^\/]+$/,          // DELETE tap
+    /^\/[^/]+\/whip$/,                  // WHIP POST
+    /^\/[^/]+\/whip\/[^/]+$/,          // WHIP DELETE (resource URL)
+    /^\/[^/]+\/participants\/[^/]+$/,  // explicit participant reap (DELETE)
+    /^\/[^/]+\/whep$/,                  // WHEP POST
+    /^\/[^/]+\/whep\/[^/]+$/,          // WHEP resource URL (PATCH/DELETE for trickle ICE + teardown)
+    /^\/[^/]+\/recordings$/,            // GET recordings list
+    /^\/[^/]+\/recording$/,             // GET live recording state
+    /^\/[^/]+\/recording-config$/,      // PUT recording config
+    /^\/[^/]+\/thumbnail\.jpg$/,        // GET thumbnail
+    /^\/[^/]+\/thumbnail-config$/,      // PUT thumbnail config
+    /^\/[^/]+\/taps$/,                  // POST/GET taps
+    /^\/[^/]+\/taps\/[^/]+$/,          // DELETE tap
     // DVR playback: the synthesized playlist + segments must be served
     // by the pod that actually wrote the local recording files. Without
     // these patterns, a multi-replica deployment serves 404s from the
     // wrong pod (segments live on the recording pod's local FS / PVC).
-    /^\/[^\/]+\/dvr\/playlist\.m3u8$/,   // GET DVR HLS playlist
-    /^\/[^\/]+\/dvr\/segments\/[^\/]+$/, // GET DVR segment by index
+    /^\/[^/]+\/dvr\/playlist\.m3u8$/,   // GET DVR HLS playlist
+    /^\/[^/]+\/dvr\/segments\/[^/]+$/, // GET DVR segment by index
     // compose-grid (on-demand): the leg files live on the pod that
     // wrote the recording; route both POST and GET to that pod so the
     // job's local FS reads succeed.
-    /^\/[^\/]+\/recordings\/[^\/]+\/compose$/,
-    /^\/[^\/]+\/recordings\/[^\/]+\/compose\/[^\/]+$/,
+    /^\/[^/]+\/recordings\/[^/]+\/compose$/,
+    /^\/[^/]+\/recordings\/[^/]+\/compose\/[^/]+$/,
     // Timed metadata is queued in the memory of the pod that runs the
     // channel's HLS muxer, i.e. the owner.
-    /^\/[^\/]+\/timed-metadata$/,
+    /^\/[^/]+\/timed-metadata$/,
     // StopStream (POST /api/channels/:arn/stream/stop, mounted after this
     // router in src/handlers/api/index.js but still passing through this
     // middleware): the producers and transports it closes live on the owner.
-    /^\/[^\/]+\/stream\/stop$/,
+    /^\/[^/]+\/stream\/stop$/,
     // GetStream (GET /api/channels/:arn/stream, mounted the same way): the
     // live session id and ingest health exist only on the owner, so a
     // non-owner would report its own partial view.
-    /^\/[^\/]+\/stream$/,
+    /^\/[^/]+\/stream$/,
   ];
   // Method-specific owner routes: the path alone also names a route that is
   // safe on any pod. DELETE /:arn tears down the channel's live state, which
   // only the owner holds (GET /:arn reads Redis and stays local).
   const OWNED_METHOD_PATTERNS = [
-    { method: 'DELETE', re: /^\/[^\/]+\/?$/ },
+    { method: 'DELETE', re: /^\/[^/]+\/?$/ },
     // PATCH /:arn may disable thumbnails, whose pipeline runs on the owner.
-    { method: 'PATCH', re: /^\/[^\/]+\/?$/ },
+    { method: 'PATCH', re: /^\/[^/]+\/?$/ },
   ];
   const isOwnedRoute = (req) => OWNED_PATTERNS.some((re) => re.test(req.path))
     || OWNED_METHOD_PATTERNS.some((p) => p.method === req.method && p.re.test(req.path));

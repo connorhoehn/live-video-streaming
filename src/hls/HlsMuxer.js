@@ -12,11 +12,8 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
-const net = require('net');
 const log = require('../log').child({ subsystem: 'hls' });
 const metrics = require('../observability/metrics');
-
-const ANNOUNCED_IP = process.env.MESH_ANNOUNCED_IP || '127.0.0.1';
 
 // Default ABR ladder. Heights/bitrates loosely match IVS basic-channel renditions.
 const DEFAULT_LADDER = [

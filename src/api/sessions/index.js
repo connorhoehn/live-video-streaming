@@ -32,7 +32,6 @@ const { teardownChannel } = require('../channels/teardown');
 const { relayToOwner } = require('../channels/ownerRouting');
 const log = require('../../log').child({ subsystem: 'api-sessions' });
 
-const crypto = require('crypto');
 
 // Defensive metrics require — boot-order safe.
 let _metrics;
@@ -47,11 +46,6 @@ function obsRefresh(result) {
   if (m && typeof m.observeSessionRefresh === 'function') {
     try { m.observeSessionRefresh(result); } catch (_) { /* */ }
   }
-}
-
-function mintParticipantId() {
-  return (crypto.randomUUID && crypto.randomUUID()) ||
-    `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 // Dev escape hatch: LVS_AUTH_BYPASS=true together with INSECURE_DEV_MODE=true.

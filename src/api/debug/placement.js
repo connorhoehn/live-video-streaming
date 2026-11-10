@@ -38,30 +38,6 @@ const log = require('../../log').child({ subsystem: 'api-debug-placement' });
 // Outcome labels pre-seeded by cluster-metrics.js at startup.
 const OUTCOME_LABELS = ['room_affine', 'load_only', 'overflow_buddy', 'default', 'strategy_error'];
 
-/**
- * Read labelled counter values from the prom-client registry.
- *
- * @param {string} metricName  - exact metric name as registered
- * @returns {Promise<Record<string, Record<string, number>>>}
- *   Outer key: metric name; inner key: label combo string → value.
- *   Returns {} on any error (metric missing, prom-client unavailable).
- */
-async function readCounterValues(register, metricName) {
-  if (!register || typeof register.getMetricsAsJSON !== 'function') return {};
-  try {
-    const all = await register.getMetricsAsJSON();
-    const entry = all.find((m) => m.name === metricName);
-    if (!entry) return {};
-    const result = {};
-    for (const { labels, value } of (entry.values || [])) {
-      result[labels] = value;
-    }
-    return result;
-  } catch (_) {
-    return {};
-  }
-}
-
 const handler = (deps) => async (req, res) => {
   try {
     // ── placement decision counters ───────────────────────────────────────
@@ -71,13 +47,8 @@ const handler = (deps) => async (req, res) => {
 
     const register = clusterMetrics && clusterMetrics.register;
 
-    // sfu_placement_decision_total{outcome=...}
-    const decisionRaw = await readCounterValues(register, 'sfu_placement_decision_total');
-
-    // Normalise: the raw keys are prom-client label objects serialised as
-    // "{outcome=\"room_affine\"}" strings when getMetricsAsJSON is called;
-    // the actual values array already has { labels: { outcome: 'room_affine' }, value: N }.
-    // We indexed by the labels object above — rebuild correctly.
+    // sfu_placement_decision_total{outcome=...}: getMetricsAsJSON gives
+    // values as { labels: { outcome: 'room_affine' }, value: N }.
     let decisionJson = {};
     if (register && typeof register.getMetricsAsJSON === 'function') {
       try {

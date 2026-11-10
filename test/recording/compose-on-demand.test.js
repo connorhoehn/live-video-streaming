@@ -100,7 +100,7 @@ function makeManager({ tmpDir, redis }) {
 // If `writeFile` is provided, the side-effect creates that path so the
 // runComposeJob atomic rename + stat check succeed.
 function makeMockSpawn({ code = 0, writeFile = null, stderr = 'time=00:00:01.00 frame=30\n' } = {}) {
-  return function (cmd, _args, _opts) {
+  return function () {
     const proc = new EventEmitter();
     proc.stderr = new EventEmitter();
     proc.kill = function () { proc.killed = true; };
@@ -286,7 +286,7 @@ describe('runComposeJob — happy path + degraded + failed', () => {
         recordingId, arn, endedAt: '2026-06-01T00:00:00.000Z', nodeId: null, path: segPath,
       }));
       // Probe says both files are 5s av; output (composed.mp4) will also probe to 5s.
-      const probeFn = async (file) => ({
+      const probeFn = async () => ({
         ok: true, durationMs: 5000, hasVideo: true, hasAudio: true,
         codecVideo: 'h264', codecAudio: 'aac', error: null,
       });

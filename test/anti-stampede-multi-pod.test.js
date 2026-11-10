@@ -486,7 +486,6 @@ async function main() {
 
   const passed = results.filter(Boolean).length;
   const total = results.length;
-  const migratedFails = total - passed;
 
   console.log(`\n${passed}/${total} passed`);
 

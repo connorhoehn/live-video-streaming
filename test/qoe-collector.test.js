@@ -93,8 +93,6 @@ function mockMetrics() {
       streamPacketsLost: mockGauge('streamPacketsLost'),
       streamPackets: mockGauge('streamPackets'),
       streamBytes: mockGauge('streamBytes'),
-      streamFps: mockGauge('streamFps'),
-      streamKeyframeInterval: mockGauge('streamKeyframeInterval'),
       pipeStreamBitrate: mockGauge('pipeStreamBitrate'),
       pipeStreamPacketsLost: mockGauge('pipeStreamPacketsLost')
     },
@@ -388,255 +386,40 @@ async function testFormatPrometheus() {
   assert.strictEqual(output, 'mock prometheus output', 'should return metrics registry output');
 }
 
-async function testFpsCalculationAcrossTicks() {
+// mediasoup RTP stream stats carry no frame counters, so the collector
+// reports neither a frame rate nor a keyframe interval: a sample holds only
+// what mediasoup measures, and no per-stream gauge beyond those is written.
+async function testNoFrameRateOrKeyframeInterval() {
   const metricsImpl = mockMetrics();
   delete require.cache[require.resolve('../src/services/qoeCollector')];
   const QoeCollector = withMockedMetrics(metricsImpl, () => require('../src/services/qoeCollector'));
 
-  // Mock producer that returns different frame counts on successive calls
-  let callCount = 0;
-  const producer = new MockProducer('prod_fps', 'video', []);
-  const originalGetStats = producer.getStats.bind(producer);
-  producer.getStats = async function() {
-    callCount++;
-    if (callCount === 1) {
-      // First tick: 100 frames encoded at timestamp 1000
-      return [{ timestamp: 1000, bitrate: 500000, packetCount: 100, byteCount: 50000, framesEncoded: 100, keyFramesEncoded: 2 }];
-    } else if (callCount === 2) {
-      // Second tick: 400 frames encoded at timestamp 2000 (1 second later)
-      // Delta: 300 frames in 1000ms = 300 FPS
-      return [{ timestamp: 2000, bitrate: 500000, packetCount: 200, byteCount: 100000, framesEncoded: 400, keyFramesEncoded: 4 }];
-    }
-    return originalGetStats();
-  };
-
-  const transport = {
-    closed: false,
-    appData: {
-      producers: new Map([['prod_fps', producer]])
-    }
-  };
-
-  const tm = mockTransportManager([
-    ['trans', { transport, type: 'producer', roomId: 'room' }]
-  ]);
-  const mpm = mockMeshPipeManager([]);
-
+  let tick = 0;
+  const producer = new MockProducer('prod_v', 'video', []);
+  // The shape of mediasoup's RtpStreamRecvStats for a video producer.
+  producer.getStats = async () => [{
+    type: 'inbound-rtp', timestamp: 1000 + tick * 1000, ssrc: 1111, kind: 'video', mimeType: 'video/VP8',
+    packetCount: 100 * (tick + 1), byteCount: 50000 * (tick + 1), bitrate: 400000,
+    packetsLost: 0, fractionLost: 0, jitter: 0, score: 10, bitrateByLayer: {},
+  }];
+  const transport = { closed: false, appData: { producers: new Map([['prod_v', producer]]) } };
   const collector = new QoeCollector({ nodeId: 'node1' });
-  collector.transportManager = tm;
-  collector.meshPipeManager = mpm;
+  collector.transportManager = mockTransportManager([['trans', { transport, type: 'producer', roomId: 'room' }]]);
+  collector.meshPipeManager = mockMeshPipeManager([]);
 
-  // First tick: no FPS yet (no previous baseline)
   await collector._tick();
-  let streamStats = collector.getStreamStats();
-  assert.strictEqual(streamStats[0].framesPerSecond, null, 'FPS should be null on first tick');
-
-  // Second tick: should calculate FPS
+  tick = 1;
   await collector._tick();
-  streamStats = collector.getStreamStats();
-  const fps = streamStats[0].framesPerSecond;
-  assert.ok(fps !== null, 'FPS should be calculated on second tick');
-  assert.ok(Math.abs(fps - 300) < 1, `Expected ~300 FPS, got ${fps}`);
-}
 
-async function testKeyframeIntervalCalculation() {
-  const metricsImpl = mockMetrics();
-  delete require.cache[require.resolve('../src/services/qoeCollector')];
-  const QoeCollector = withMockedMetrics(metricsImpl, () => require('../src/services/qoeCollector'));
-
-  let callCount = 0;
-  const producer = new MockProducer('prod_kf', 'video', []);
-  producer.getStats = async function() {
-    callCount++;
-    if (callCount === 1) {
-      // First tick: 30 frames, 1 keyframe at timestamp 1000
-      return [{ timestamp: 1000, bitrate: 500000, packetCount: 100, byteCount: 50000, framesEncoded: 30, keyFramesEncoded: 1 }];
-    } else if (callCount === 2) {
-      // Second tick: 90 frames, 3 keyframes at timestamp 3000 (2 seconds later)
-      // Delta: 60 frames, 2 new keyframes in 2000ms = 1 keyframe per second
-      return [{ timestamp: 3000, bitrate: 500000, packetCount: 200, byteCount: 100000, framesEncoded: 90, keyFramesEncoded: 3 }];
-    }
-    return [];
-  };
-
-  const transport = {
-    closed: false,
-    appData: {
-      producers: new Map([['prod_kf', producer]])
-    }
-  };
-
-  const tm = mockTransportManager([
-    ['trans', { transport, type: 'producer', roomId: 'room' }]
+  const [sample] = collector.getStreamStats();
+  assert.deepStrictEqual(Object.keys(sample).sort(), [
+    'bitrate', 'byteCount', 'id', 'jitter', 'kind', 'packetCount', 'packetsLost',
+    'participantId', 'role', 'roomId', 'roundTripTime', 'timestamp',
   ]);
-  const mpm = mockMeshPipeManager([]);
-
-  const collector = new QoeCollector({ nodeId: 'node1' });
-  collector.transportManager = tm;
-  collector.meshPipeManager = mpm;
-
-  // First tick: no keyframe interval yet
-  await collector._tick();
-  let streamStats = collector.getStreamStats();
-  assert.strictEqual(streamStats[0].keyframeIntervalSeconds, null, 'Keyframe interval should be null on first tick');
-
-  // Second tick: should calculate keyframe interval
-  await collector._tick();
-  streamStats = collector.getStreamStats();
-  const kfInterval = streamStats[0].keyframeIntervalSeconds;
-  assert.ok(kfInterval !== null, 'Keyframe interval should be calculated on second tick');
-  // 2000ms / 2 keyframes = 1000ms per keyframe = 1.0 seconds
-  assert.ok(Math.abs(kfInterval - 1.0) < 0.01, `Expected ~1.0s keyframe interval, got ${kfInterval}`);
-}
-
-async function testFpsEdgeCaseZeroFrameDelta() {
-  const metricsImpl = mockMetrics();
-  delete require.cache[require.resolve('../src/services/qoeCollector')];
-  const QoeCollector = withMockedMetrics(metricsImpl, () => require('../src/services/qoeCollector'));
-
-  // Producer that reports same frame count on consecutive ticks (stalled encoding)
-  let callCount = 0;
-  const producer = new MockProducer('prod_stalled', 'video', []);
-  producer.getStats = async function() {
-    callCount++;
-    // Always return 100 frames encoded
-    return [{ timestamp: 1000 + (callCount * 1000), bitrate: 500000, packetCount: 100, byteCount: 50000, framesEncoded: 100, keyFramesEncoded: 2 }];
-  };
-
-  const transport = {
-    closed: false,
-    appData: {
-      producers: new Map([['prod_stalled', producer]])
-    }
-  };
-
-  const tm = mockTransportManager([
-    ['trans', { transport, type: 'producer', roomId: 'room' }]
-  ]);
-  const mpm = mockMeshPipeManager([]);
-
-  const collector = new QoeCollector({ nodeId: 'node1' });
-  collector.transportManager = tm;
-  collector.meshPipeManager = mpm;
-
-  await collector._tick();
-  await collector._tick();
-
-  const streamStats = collector.getStreamStats();
-  // When frame delta is zero, the condition (framesEncoded > prev.framesEncoded) is false,
-  // so FPS should remain null
-  assert.strictEqual(streamStats[0].framesPerSecond, null, 'FPS should be null when frame count does not increase');
-}
-
-async function testKeyframeIntervalEdgeCaseNoNewKeyframes() {
-  const metricsImpl = mockMetrics();
-  delete require.cache[require.resolve('../src/services/qoeCollector')];
-  const QoeCollector = withMockedMetrics(metricsImpl, () => require('../src/services/qoeCollector'));
-
-  // Producer that encodes frames but no new keyframes between ticks
-  let callCount = 0;
-  const producer = new MockProducer('prod_no_kf', 'video', []);
-  producer.getStats = async function() {
-    callCount++;
-    if (callCount === 1) {
-      return [{ timestamp: 1000, bitrate: 500000, packetCount: 100, byteCount: 50000, framesEncoded: 30, keyFramesEncoded: 1 }];
-    } else if (callCount === 2) {
-      // 60 more frames but no new keyframes
-      return [{ timestamp: 2000, bitrate: 500000, packetCount: 200, byteCount: 100000, framesEncoded: 90, keyFramesEncoded: 1 }];
-    }
-    return [];
-  };
-
-  const transport = {
-    closed: false,
-    appData: {
-      producers: new Map([['prod_no_kf', producer]])
-    }
-  };
-
-  const tm = mockTransportManager([
-    ['trans', { transport, type: 'producer', roomId: 'room' }]
-  ]);
-  const mpm = mockMeshPipeManager([]);
-
-  const collector = new QoeCollector({ nodeId: 'node1' });
-  collector.transportManager = tm;
-  collector.meshPipeManager = mpm;
-
-  await collector._tick();
-  await collector._tick();
-
-  const streamStats = collector.getStreamStats();
-  // FPS should be calculated (60 frames / 1s = 60 FPS)
-  assert.ok(streamStats[0].framesPerSecond !== null && streamStats[0].framesPerSecond > 0, 'FPS should be calculated');
-  // But keyframe interval should remain null (deltaKeyframes === 0)
-  assert.strictEqual(streamStats[0].keyframeIntervalSeconds, null, 'Keyframe interval should be null when no new keyframes');
-}
-
-async function testFpsMetricsPublishedToPrometheus() {
-  const metricsImpl = mockMetrics();
-  // Add streamFps and streamKeyframeInterval gauges to mock
-  metricsImpl.gauges.streamFps = {
-    set: (labels, val) => {
-      const key = `streamFps:${JSON.stringify(labels)}`;
-      metricsImpl._store.set(key, val);
-    },
-    remove: () => {}
-  };
-  metricsImpl.gauges.streamKeyframeInterval = {
-    set: (labels, val) => {
-      const key = `streamKeyframeInterval:${JSON.stringify(labels)}`;
-      metricsImpl._store.set(key, val);
-    },
-    remove: () => {}
-  };
-
-  delete require.cache[require.resolve('../src/services/qoeCollector')];
-  const QoeCollector = withMockedMetrics(metricsImpl, () => require('../src/services/qoeCollector'));
-
-  let callCount = 0;
-  const producer = new MockProducer('prod_metrics', 'video', []);
-  producer.getStats = async function() {
-    callCount++;
-    if (callCount === 1) {
-      return [{ timestamp: 1000, bitrate: 500000, packetCount: 100, byteCount: 50000, framesEncoded: 30, keyFramesEncoded: 1 }];
-    } else if (callCount === 2) {
-      return [{ timestamp: 2000, bitrate: 500000, packetCount: 200, byteCount: 100000, framesEncoded: 90, keyFramesEncoded: 3 }];
-    }
-    return [];
-  };
-
-  const transport = {
-    closed: false,
-    appData: {
-      producers: new Map([['prod_metrics', producer]])
-    }
-  };
-
-  const tm = mockTransportManager([
-    ['trans', { transport, type: 'producer', roomId: 'room' }]
-  ]);
-  const mpm = mockMeshPipeManager([]);
-
-  const collector = new QoeCollector({ nodeId: 'node1' });
-  collector.transportManager = tm;
-  collector.meshPipeManager = mpm;
-
-  await collector._tick();
-  await collector._tick();
-
-  // Check that FPS and keyframe interval were published to metrics
-  const fpsKey = Array.from(metricsImpl._store.keys()).find(k => k.includes('streamFps'));
-  const kfKey = Array.from(metricsImpl._store.keys()).find(k => k.includes('streamKeyframeInterval'));
-
-  assert.ok(fpsKey, 'FPS metric should be published to Prometheus');
-  assert.ok(kfKey, 'Keyframe interval metric should be published to Prometheus');
-
-  const fpsValue = metricsImpl._store.get(fpsKey);
-  const kfValue = metricsImpl._store.get(kfKey);
-
-  assert.ok(fpsValue > 0, `FPS metric value should be positive, got ${fpsValue}`);
-  assert.ok(kfValue > 0, `Keyframe interval metric value should be positive, got ${kfValue}`);
+  const gaugesWritten = new Set([...metricsImpl._store.keys()].map((k) => k.split(':')[0]));
+  for (const name of gaugesWritten) {
+    assert.ok(!/fps|keyframe/i.test(name), `no frame-rate or keyframe gauge is written (saw ${name})`);
+  }
 }
 
 // Wave-5 Stream C: egress-bytes delta-accumulation. The consumer loop
@@ -728,11 +511,7 @@ async function main() {
   results.push(await runTest('stream eviction when producer removed', testStreamEviction));
   results.push(await runTest('pipe stats collection from meshPipeManager', testPipeStatsCollection));
   results.push(await runTest('formatPrometheus() returns metrics output', testFormatPrometheus));
-  results.push(await runTest('FPS calculation across ticks (hub#801)', testFpsCalculationAcrossTicks));
-  results.push(await runTest('Keyframe interval calculation (hub#801)', testKeyframeIntervalCalculation));
-  results.push(await runTest('FPS edge case: zero frame delta', testFpsEdgeCaseZeroFrameDelta));
-  results.push(await runTest('Keyframe interval edge case: no new keyframes', testKeyframeIntervalEdgeCaseNoNewKeyframes));
-  results.push(await runTest('FPS metrics published to Prometheus (hub#801)', testFpsMetricsPublishedToPrometheus));
+  results.push(await runTest('no frame rate or keyframe interval is reported', testNoFrameRateOrKeyframeInterval));
   results.push(await runTest('egress bytes delta + kind labelling (Wave-5)', testEgressBytesDeltaAndKind));
 
   const passed = results.filter(Boolean).length;

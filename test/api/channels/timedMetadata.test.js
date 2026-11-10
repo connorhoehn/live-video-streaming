@@ -49,7 +49,7 @@ function makeChannelStore(channel = { arn: ARN }) {
 
 function makeQueue(entry = { id: 'meta-1', startMs: 1000 }, { throws = false } = {}) {
   return {
-    enqueue: (arn, body) => {
+    enqueue: () => {
       if (throws) throw new Error('invalid payload');
       return entry;
     },

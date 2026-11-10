@@ -67,7 +67,7 @@ function mockRedisClient() {
       if (!timedBans[key]) return null;
       return timedBans[key].has(userId) ? timedBans[key].get(userId) : null;
     },
-    zRemRangeByScore: async (key, min, max) => {
+    zRemRangeByScore: async (key) => {
       if (!timedBans[key]) return 0;
       let removed = 0;
       for (const [userId, score] of timedBans[key].entries()) {

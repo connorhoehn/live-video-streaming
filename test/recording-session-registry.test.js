@@ -56,7 +56,7 @@ class FakeRedis {
         entry.expiresAt = Date.now() + ms;
         return 1;
       },
-      scan: async (cursor, { MATCH, COUNT } = {}) => {
+      scan: async (cursor, { MATCH } = {}) => {
         const pattern = MATCH ? MATCH.replace(/\*/g, '.*') : '.*';
         const re = new RegExp('^' + pattern + '$');
         const keys = [...store.keys()].filter((k) => re.test(k));

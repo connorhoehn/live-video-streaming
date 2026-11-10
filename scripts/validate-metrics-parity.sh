@@ -79,9 +79,7 @@ CORE_LEGACY=(
   sfu_recording_duration_seconds
   sfu_stream_bitrate_bps
   sfu_stream_bytes_total
-  sfu_stream_fps
   sfu_stream_jitter_seconds
-  sfu_stream_keyframe_interval_seconds
   sfu_stream_packets_lost_total
   sfu_stream_packets_total
   sfu_stream_rtt_seconds

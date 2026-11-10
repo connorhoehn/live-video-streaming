@@ -15,7 +15,6 @@
 'use strict';
 
 const assert = require('assert');
-const path = require('path');
 
 const TranscriptionJobEnqueuer = require('../src/recording/TranscriptionJobEnqueuer');
 const metrics = require('../src/observability/metrics');
@@ -52,9 +51,8 @@ function mockRedis({ failingRPush = false } = {}) {
 
 // Snapshot the labeled counter value off the registry.
 function readDlqCounter(reason) {
-  // prom-client Counter stores label-bucketed values in .hashMap
-  const m = metrics; // helper functions, not direct metric — read via register
-  // Use the registry directly for a clean read.
+  // prom-client Counter stores label-bucketed values in .hashMap; read it
+  // through the registry for a clean read.
   const promReg = metrics.register;
   const metric = promReg.getSingleMetric('sfu_transcription_dlq_total');
   if (!metric) return 0;

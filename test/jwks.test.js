@@ -13,9 +13,6 @@
 const assert = require('assert');
 const crypto = require('crypto');
 
-// Import handler factory directly to inject mock dependencies
-const createJwksHandler = require('../src/api/jwks');
-
 // ── Test doubles ─────────────────────────────────────────────────────────────
 
 function makeRes() {
