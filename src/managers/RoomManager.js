@@ -10,7 +10,12 @@ class RoomManager extends EventEmitter {
   constructor() {
     super();
     this.rooms = new Map();
-    this.participantToRoom = new Map();
+    // participantId -> Set<roomId>. A participant id is only unique within a
+    // room (two channels can each have a `host`), so membership is keyed by
+    // room AND participant: each room's own `participants` map is the roster,
+    // and this index only answers "which rooms is this id in" for callers
+    // that do not name the room.
+    this.participantRooms = new Map();
     this.roomRouters = new Map(); // roomId -> routerId mapping
   }
 
@@ -94,7 +99,7 @@ class RoomManager extends EventEmitter {
     // close sequence (participants emptied + _closing flag set + about to
     // run closeRoom + rooms.delete), a concurrent joinRoom previously could
     // land a participant in the dying room, leaving an orphan
-    // participantToRoom entry that pointed at a roomId rooms.get(roomId)
+    // participantRooms entry that pointed at a roomId rooms.get(roomId)
     // no longer returned. Subsequent leaveRoom for that participant would
     // silently return null and skip all producer/consumer cleanup.
     if (room._closing) {
@@ -121,7 +126,7 @@ class RoomManager extends EventEmitter {
     };
 
     room.participants.set(participantId, participant);
-    this.participantToRoom.set(participantId, roomId);
+    this._indexAdd(participantId, roomId);
     room.producers.set(participantId, new Map()); // Changed from Set to Map
     room.consumers.set(participantId, new Map()); // Changed from Set to Map
 
@@ -131,11 +136,49 @@ class RoomManager extends EventEmitter {
     return participant;
   }
 
+  _indexAdd(participantId, roomId) {
+    let set = this.participantRooms.get(participantId);
+    if (!set) {
+      set = new Set();
+      this.participantRooms.set(participantId, set);
+    }
+    set.add(roomId);
+  }
+
+  _indexRemove(participantId, roomId) {
+    const set = this.participantRooms.get(participantId);
+    if (!set) return;
+    set.delete(roomId);
+    if (set.size === 0) this.participantRooms.delete(participantId);
+  }
+
   /**
-   * Leave a participant from a room
+   * Resolve which room a participant call refers to. With `roomId` the
+   * answer is that room (if the participant is in it). Without it, the
+   * answer is the participant's only room; when the same id is live in
+   * several rooms there is no safe guess, so this returns null rather than
+   * acting on another channel's participant.
    */
-  async leaveRoom(participantId) {
-    const roomId = this.participantToRoom.get(participantId);
+  _resolveRoomId(participantId, roomId) {
+    const set = this.participantRooms.get(participantId);
+    if (roomId !== undefined && roomId !== null) {
+      return set && set.has(roomId) ? roomId : null;
+    }
+    if (!set || set.size === 0) return null;
+    if (set.size > 1) {
+      log.warn({ participantId, rooms: [...set] }, 'participant id is in several rooms and no room was named; ignoring');
+      return null;
+    }
+    return set.values().next().value;
+  }
+
+  /**
+   * Leave a participant from a room. Pass `roomId`: participant ids are only
+   * unique within a room. Omitting it is accepted for older callers and
+   * resolves only when the id is in exactly one room.
+   */
+  async leaveRoom(participantId, roomId) {
+    roomId = this._resolveRoomId(participantId, roomId);
     if (!roomId) {
       return null;
     }
@@ -154,7 +197,7 @@ class RoomManager extends EventEmitter {
     room.participants.delete(participantId);
     room.producers.delete(participantId);
     room.consumers.delete(participantId);
-    this.participantToRoom.delete(participantId);
+    this._indexRemove(participantId, roomId);
 
     log.info({ roomId, participantId, remainingCount: room.participants.size }, 'participant left');
     this.emit('participantLeft', { roomId, participantId, participant });
@@ -184,7 +227,7 @@ class RoomManager extends EventEmitter {
 
     // Remove all participants
     for (const participantId of room.participants.keys()) {
-      this.participantToRoom.delete(participantId);
+      this._indexRemove(participantId, roomId);
     }
 
     this.rooms.delete(roomId);
@@ -354,11 +397,13 @@ class RoomManager extends EventEmitter {
   }
 
   /**
-   * Get room for participant
+   * Get room for participant. Same resolution as leaveRoom: pass `roomId`
+   * to check membership of a specific room; without it, null when the id is
+   * in more than one room.
    */
-  getRoomForParticipant(participantId) {
-    const roomId = this.participantToRoom.get(participantId);
-    return roomId ? this.getRoom(roomId) : null;
+  getRoomForParticipant(participantId, roomId) {
+    const resolved = this._resolveRoomId(participantId, roomId);
+    return resolved ? (this.getRoom(resolved) || null) : null;
   }
 
   /**

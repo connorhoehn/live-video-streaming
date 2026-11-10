@@ -233,9 +233,9 @@ async function testCloseRoomWithParticipants() {
   const room = mgr.getRoom('room14');
   assert.strictEqual(room, undefined, 'room should be deleted');
 
-  // participantToRoom mappings should be cleaned up
-  assert.strictEqual(mgr.participantToRoom.has('user1'), false);
-  assert.strictEqual(mgr.participantToRoom.has('user2'), false);
+  // participantRooms index entries should be cleaned up
+  assert.strictEqual(mgr.participantRooms.has('user1'), false);
+  assert.strictEqual(mgr.participantRooms.has('user2'), false);
 }
 
 async function testCloseRoomEmitsEvent() {
@@ -267,7 +267,7 @@ async function testJoinRejectedWhenRoomClosing() {
 
   assert.ok(threw, 'joinRoom should throw when room is _closing');
   assert.match(threw.message, /closing/i, 'error message mentions closing');
-  assert.strictEqual(mgr.participantToRoom.has('u-late'), false, 'no orphan participantToRoom entry');
+  assert.strictEqual(mgr.participantRooms.has('u-late'), false, 'no orphan participantRooms entry');
 }
 
 async function testLeaveRoomSetsClosingFlagBeforeClose() {

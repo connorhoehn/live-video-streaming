@@ -57,7 +57,9 @@ const { ownerString: roomOwnerString } = require('./strategies/room-affine');
 const {
   MAX_PLACEMENT_HOPS,
   REDIRECT_MARGIN,
+  PLACEMENT_HOP_HEADER,
 } = require('../utils/constants');
+const interPodHop = require('./interPodHop');
 
 // Anti-stampede claim-window: cap concurrent placement redirects to a
 // single target per 10s window. Above this, the local pod claims (which
@@ -1127,8 +1129,13 @@ class ChannelRouter extends EventEmitter {
       // request and is preferable to failing the publish/subscribe.
       if (info.status !== 'ALIVE' && info.status !== 'SUSPECT') return null;
       const md = info.metadata || {};
+      // Only this pod may fall back to its own address. A peer whose
+      // metadata has no address yet is unreachable — falling back to the
+      // local IP would make the proxy target this pod itself. Callers answer
+      // 503 + Retry-After on null.
+      const isLocal = ownerNodeId === this.nodeId;
       const host = md.address
-        || (process.env.POD_IP || process.env.HOST || 'localhost');
+        || (isLocal ? (process.env.POD_IP || process.env.HOST || 'localhost') : null);
       // metadata.port is the gossip TCP port — NOT addressable over HTTP.
       // Use the local pod's HTTP API port (every pod uses the same value
       // in our deployment topology). Documented in cluster-adapter.js:275.
@@ -1146,8 +1153,9 @@ class ChannelRouter extends EventEmitter {
    *
    * Wire format: a plain HTTP request to `http://{ownerHost}:{ownerPort}{path}`
    * carrying the SAME method, body, content-type, authorization and query
-   * string as the inbound request, plus `X-Sfu-Proxied: 1` so the receiving
-   * pod's ownership middleware doesn't bounce the hop back. The upstream
+   * string as the inbound request, plus `X-Sfu-Proxied: 1` (signed with
+   * `X-Sfu-Hop-Signature`, see interPodHop.js) so the receiving pod's
+   * ownership middleware doesn't bounce the hop back. The upstream
    * response (status + headers + body) is streamed back to the original
    * client unchanged — the browser sees ONE successful response and never
    * learns the cluster routed the request internally.
@@ -1234,9 +1242,6 @@ class ChannelRouter extends EventEmitter {
     // to the lease race). Regular owner-proxy hops keep stamping the
     // header — the receiver already owns the channel and handles locally.
     const headers = {};
-    if (!overrideTarget) {
-      headers['X-Sfu-Proxied'] = '1';
-    }
     if (req.headers['content-type']) headers['Content-Type'] = req.headers['content-type'];
     if (req.headers['authorization']) headers['Authorization'] = req.headers['authorization'];
     if (req.headers['idempotency-key']) headers['Idempotency-Key'] = req.headers['idempotency-key'];
@@ -1245,12 +1250,27 @@ class ChannelRouter extends EventEmitter {
     // caller can intentionally override a forwarded request header — e.g.
     // bump X-Sfu-Placement-Hop without the caller re-forwarding it from
     // req.headers.
+    let placementHop = 0;
     if (extraHeaders && typeof extraHeaders === 'object') {
       for (const [k, v] of Object.entries(extraHeaders)) {
         if (v == null) continue;
+        // The placement hop is stamped (and signed) below.
+        if (k.toLowerCase() === PLACEMENT_HOP_HEADER.toLowerCase()) {
+          placementHop = parseInt(v, 10) || 0;
+          continue;
+        }
         headers[k] = String(v);
       }
     }
+    // SEC-7: the receiver honours X-Sfu-Proxied / X-Sfu-Placement-Hop only
+    // when they carry a valid signature from a peer (src/cluster/interPodHop.js).
+    Object.assign(headers, interPodHop.signHeaders({
+      method: req.method,
+      path,
+      proxied: !overrideTarget,
+      placementHop,
+      senderNodeId: this.nodeId,
+    }));
 
     const log = this.logger;
     log.info({ arn, ownerNodeId, host: addr.host, port: addr.port, path, method: req.method },

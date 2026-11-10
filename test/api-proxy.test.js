@@ -8,7 +8,7 @@
  *   4. 504 on upstream timeout
  *   5. 502 on upstream connection error
  *   6. Body forwarding for POST/PUT/PATCH (JSON, raw, Buffer)
- *   7. Header forwarding (Content-Type, Authorization, Range) + X-Sfu-Proxied
+ *   7. Header forwarding (Content-Type, Authorization, Range); no unvouched X-Sfu-Proxied
  *   8. Query string preservation
  *   9. Hop-by-hop header filtering (connection, transfer-encoding)
  *
@@ -158,7 +158,7 @@ async function run() {
     http.request = originalHttpRequest;
   }
 
-  console.log('  ✓ forwards Content-Type, Authorization, Range headers + adds X-Sfu-Proxied');
+  console.log('  ✓ forwards Content-Type, Authorization, Range headers; no unvouched X-Sfu-Proxied');
   {
     delete require.cache[require.resolve('../src/api/proxy.js')];
     const coordination = mockCoordination({
@@ -184,10 +184,13 @@ async function run() {
     const res = makeRes();
     await proxyHandler(req, res);
     await waitForAsync();
-    assert.strictEqual(capturedOpts.headers['X-Sfu-Proxied'], '1');
-    assert.strictEqual(capturedOpts.headers['Content-Type'], 'application/octet-stream');
-    assert.strictEqual(capturedOpts.headers['Authorization'], 'Bearer token123');
-    assert.strictEqual(capturedOpts.headers['Range'], 'bytes=0-1023');
+    // A client-chosen target is not vouched for: no proxied marker unless
+    // this pod's own view says the target owns the channel the path names
+    // (covered in test/inter-pod-hop-trust.test.js).
+    assert.strictEqual(capturedOpts.headers['x-sfu-proxied'], undefined);
+    assert.strictEqual(capturedOpts.headers['content-type'], 'application/octet-stream');
+    assert.strictEqual(capturedOpts.headers['authorization'], 'Bearer token123');
+    assert.strictEqual(capturedOpts.headers['range'], 'bytes=0-1023');
     http.request = originalHttpRequest;
   }
 

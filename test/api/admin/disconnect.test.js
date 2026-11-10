@@ -151,9 +151,9 @@ describe('src/api/admin/disconnect.js', () => {
     it('closes all transports for participant and returns counts', async () => {
       const transports = {
         'p123': [
-          { id: 't1', participantId: 'p123' },
-          { id: 't2', participantId: 'p123' },
-          { id: 't3', participantId: 'p123' }
+          { id: 't1', participantId: 'p123', roomId: 'arn:channel:test' },
+          { id: 't2', participantId: 'p123', roomId: 'arn:channel:test' },
+          { id: 't3', participantId: 'p123', roomId: 'arn:channel:test' }
         ]
       };
       const tm = makeMockTransportManager(transports);
@@ -199,7 +199,7 @@ describe('src/api/admin/disconnect.js', () => {
     });
 
     it('uses default reason when not provided', async () => {
-      const transports = { 'p456': [{ id: 't1' }] };
+      const transports = { 'p456': [{ id: 't1', roomId: 'arn:channel:test' }] };
       const tm = makeMockTransportManager(transports);
       const deps = { transportManager: tm };
       const handler = disconnect.disconnectParticipant(deps);
@@ -219,9 +219,9 @@ describe('src/api/admin/disconnect.js', () => {
     it('continues closing transports even when some fail (best-effort)', async () => {
       const transports = {
         'p789': [
-          { id: 't1' },
-          { id: 't2', shouldFail: true },
-          { id: 't3' }
+          { id: 't1', roomId: 'arn:channel:test' },
+          { id: 't2', shouldFail: true, roomId: 'arn:channel:test' },
+          { id: 't3', roomId: 'arn:channel:test' }
         ]
       };
       const tm = makeMockTransportManager(transports);
@@ -265,8 +265,32 @@ describe('src/api/admin/disconnect.js', () => {
       assert.strictEqual(res.getBody().error, 'Redis connection lost');
     });
 
+    it('closes only the transports in the requested channel when the id is reused elsewhere', async () => {
+      const transports = {
+        host: [
+          { id: 'tA', roomId: 'arn:channel:a' },
+          { id: 'tB', roomId: 'arn:channel:b' },
+        ]
+      };
+      const tm = makeMockTransportManager(transports);
+      const handler = disconnect.disconnectParticipant({ transportManager: tm });
+      const req = makeMockRequest(
+        { arn: 'arn:channel:b', participantId: 'host' },
+        {},
+        { authorization: 'Bearer test-secret-token' }
+      );
+      const res = makeMockResponse();
+
+      await handler(req, res);
+
+      assert.strictEqual(res.getStatus(), 200);
+      assert.deepStrictEqual(tm.closed, ['tB']);
+      assert.strictEqual(res.getBody().transportsAttempted, 1);
+      assert.strictEqual(res.getBody().transportsClosed, 1);
+    });
+
     it('decodes URL-encoded arn and participantId', async () => {
-      const transports = { 'user@example.com': [{ id: 't1' }] };
+      const transports = { 'user@example.com': [{ id: 't1', roomId: 'arn:channel:test' }] };
       const tm = makeMockTransportManager(transports);
       const deps = { transportManager: tm };
       const handler = disconnect.disconnectParticipant(deps);

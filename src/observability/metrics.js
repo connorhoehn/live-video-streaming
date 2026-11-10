@@ -246,7 +246,7 @@ const icePairSelected = new promClient.Counter({
 const whipDuration = new promClient.Histogram({
   name: 'sfu_whip_duration_seconds',
   help: 'WHIP POST end-to-end duration (parse offer → 201 response)',
-  labelNames: ['node_id', 'outcome'], // outcome: success|fail
+  labelNames: ['node_id', 'outcome'], // outcome: see EXCHANGE_OUTCOMES
   buckets: [0.05, 0.1, 0.25, 0.5, 1, 2, 5],
   registers: [register]
 });
@@ -254,7 +254,7 @@ const whipDuration = new promClient.Histogram({
 const whepDuration = new promClient.Histogram({
   name: 'sfu_whep_duration_seconds',
   help: 'WHEP POST end-to-end duration (parse offer → 201 response)',
-  labelNames: ['node_id', 'outcome'], // outcome: success|fail
+  labelNames: ['node_id', 'outcome'], // outcome: see EXCHANGE_OUTCOMES
   buckets: [0.05, 0.1, 0.25, 0.5, 1, 2, 5],
   registers: [register]
 });
@@ -777,14 +777,46 @@ function incIcePairSelected({ local_type, remote_type, protocol }) {
   ).inc();
 }
 
+// Outcome label values for sfu_whip_duration_seconds and
+// sfu_whep_duration_seconds. Each request records exactly one.
+//   success           201 (or an idempotent replay of one)
+//   client_error      the request was refused for the client's reasons:
+//                     bad body/SDP, unsupported offer, identity/denylist,
+//                     no producer yet (425/409), viewer limit, idempotency
+//                     conflict or still pending
+//   rejected_capacity admission gate saturated or pod at its transport cap
+//   unavailable       transient routing/lifecycle refusal: pod draining,
+//                     channel lease fenced, ownership elsewhere and this
+//                     pod may not forward
+//   redirected        307 admission-gate pickoff
+//   proxied           forwarded to another pod; that pod records its own
+//   server_error      anything else (5xx)
+// Success rate (prometheus-rules.yaml) = success / (success + server_error
+// + rejected_capacity).
+const EXCHANGE_OUTCOMES = Object.freeze([
+  'success', 'client_error', 'rejected_capacity', 'unavailable', 'redirected', 'proxied', 'server_error',
+]);
+const _EXCHANGE_OUTCOME_SET = new Set(EXCHANGE_OUTCOMES);
+
+function _exchangeOutcome(outcome) {
+  return _EXCHANGE_OUTCOME_SET.has(outcome) ? outcome : 'server_error';
+}
+
+/** Outcome label for a response status when no explicit outcome was set. */
+function outcomeForStatus(status) {
+  const code = Number(status) || 0;
+  if (code >= 200 && code < 300) return 'success';
+  if (code >= 300 && code < 400) return 'redirected';
+  if (code >= 400 && code < 500) return 'client_error';
+  return 'server_error';
+}
+
 function observeWhip(outcome, durationSec) {
-  const valid = outcome === 'success' ? 'success' : 'fail';
-  whipDuration.labels(nodeLabel(), valid).observe(Math.max(0, durationSec));
+  whipDuration.labels(nodeLabel(), _exchangeOutcome(outcome)).observe(Math.max(0, durationSec));
 }
 
 function observeWhep(outcome, durationSec) {
-  const valid = outcome === 'success' ? 'success' : 'fail';
-  whepDuration.labels(nodeLabel(), valid).observe(Math.max(0, durationSec));
+  whepDuration.labels(nodeLabel(), _exchangeOutcome(outcome)).observe(Math.max(0, durationSec));
 }
 
 function incMeshBytes({ direction, remote_node, bytes }) {
@@ -1574,6 +1606,8 @@ module.exports = {
   incIcePairSelected,
   observeWhip,
   observeWhep,
+  outcomeForStatus,
+  EXCHANGE_OUTCOMES,
   incMeshBytes,
   incEgressBytes,
   incMeshPipeOpen,

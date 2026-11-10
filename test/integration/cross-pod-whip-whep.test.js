@@ -550,31 +550,45 @@ async function main() {
       }
     });
 
-    // ── Test 5: Loop-protection — X-Sfu-Proxied: 1 bypasses the 307 ─────────
+    // ── Test 5: Loop-protection — a peer-signed X-Sfu-Proxied bypasses the 307
     //
-    // When the inbound request already carries X-Sfu-Proxied: 1, the middleware
-    // skips the redirect to avoid ping-pong. Pod-B should attempt local WHEP
-    // handling (which → 409 since pod-B has no producers) rather than 307.
-    await test('Pod-B WHEP with X-Sfu-Proxied: 1 bypasses 307 middleware (serves locally, 409)', async () => {
-      const res = await httpRequest({
-        port: podB.port,
-        method: 'POST',
-        path: `/api/channels/${ENCODED_ARN}/whep`,
-        headers: {
-          'content-type': 'application/sdp',
-          'x-sfu-proxied': '1',
-        },
-        body: VALID_WHEP_OFFER,
-      });
-      // Pod-B has no producers registered locally, so it returns 409 (no producers).
-      // The key assertion: it did NOT return 307 (loop guard worked).
-      assert.notStrictEqual(res.status, 307, 'X-Sfu-Proxied: 1 should prevent the 307 redirect loop');
-      // 409 = no producers on pod-B; 415 = malformed SDP path not taken (SDP is valid).
-      // Either 409 or 503 (drain) or even 200 are acceptable — what matters is NOT 307.
-      assert.ok(
-        [409, 404, 503, 201].includes(res.status),
-        `expected a non-307 local response, got ${res.status}: ${res.body.slice(0, 200)}`,
-      );
+    // When the inbound request carries a peer-signed X-Sfu-Proxied: 1, the
+    // middleware skips the redirect to avoid ping-pong. Pod-B should attempt
+    // local WHEP handling (which → 409 since pod-B has no producers) rather
+    // than 307. An unsigned marker (what any client can send) is ignored.
+    await test('Pod-B WHEP with a signed X-Sfu-Proxied: 1 bypasses 307 middleware (serves locally, 409)', async () => {
+      const interPodHop = require('../../src/cluster/interPodHop');
+      const prevSecret = process.env.LVS_PICKOFF_SECRET;
+      process.env.LVS_PICKOFF_SECRET = 'cross-pod-test-secret';
+      try {
+        const path = `/api/channels/${ENCODED_ARN}/whep`;
+        const signed = interPodHop.signHeaders({ method: 'POST', path, proxied: true, senderNodeId: 'pod-a' });
+        const res = await httpRequest({
+          port: podB.port,
+          method: 'POST',
+          path,
+          headers: { 'content-type': 'application/sdp', ...signed },
+          body: VALID_WHEP_OFFER,
+        });
+        // The key assertion: it did NOT return 307 (loop guard worked).
+        assert.notStrictEqual(res.status, 307, 'a signed X-Sfu-Proxied: 1 should prevent the 307 redirect loop');
+        assert.ok(
+          [409, 404, 503, 201].includes(res.status),
+          `expected a non-307 local response, got ${res.status}: ${res.body.slice(0, 200)}`,
+        );
+
+        const unsigned = await httpRequest({
+          port: podB.port,
+          method: 'POST',
+          path,
+          headers: { 'content-type': 'application/sdp', 'x-sfu-proxied': '1' },
+          body: VALID_WHEP_OFFER,
+        });
+        assert.strictEqual(unsigned.status, 307, 'an unsigned X-Sfu-Proxied is routed like any request');
+      } finally {
+        if (prevSecret === undefined) delete process.env.LVS_PICKOFF_SECRET;
+        else process.env.LVS_PICKOFF_SECRET = prevSecret;
+      }
     });
 
     // ── Test 6: X-SFU-Direct: 1 also bypasses the 307 ──────────────────────

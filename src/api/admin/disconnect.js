@@ -49,7 +49,9 @@ const disconnectParticipant = (deps) => async (req, res) => {
     }
 
     const byParticipant = tm.getTransportsByParticipant();
-    const targets = byParticipant[participantId] || [];
+    // Participant ids are only unique within a channel (two channels can each
+    // have a `host`), so only close this participant's transports in :arn.
+    const targets = (byParticipant[participantId] || []).filter((t) => t && t.roomId === arn);
     let closed = 0;
     for (const t of targets) {
       try {

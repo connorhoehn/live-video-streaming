@@ -6,10 +6,69 @@
 // Goes through the coordination façade so the membership backend can be
 // swapped (see src/cluster/coordination.js).
 //
-// Forwards all methods + bodies + content-type and authorization headers.
-// Adds X-Sfu-Proxied: 1 so the destination pod's owner-redirect middleware
-// knows not to loop.
+// Forwards all methods + bodies and the end-to-end request headers the
+// destination's handlers read (FORWARDED_HEADERS). Hop-by-hop headers and
+// any inter-pod hop marker the CLIENT sent are never forwarded.
+//
+// The target node is chosen by the caller, so this pod vouches for the hop
+// (signed `X-Sfu-Proxied: 1`, see src/cluster/interPodHop.js) only when its
+// own ownership view agrees the target owns the channel the path names —
+// otherwise any client could aim a publish at a non-owner pod and have it
+// skip the ownership claim. Unvouched requests are routed by the target
+// like any fresh request.
 const http = require('http');
+const interPodHop = require('../cluster/interPodHop');
+
+// End-to-end request headers forwarded to the target pod: everything the
+// channel/recording handlers read (grep `req.headers[` under src/api and
+// src/auth), conditional-request and idempotency headers (WHEP ICE restart
+// keys on If-Match), and trace context.
+const FORWARDED_HEADERS = [
+  'content-type',
+  'authorization',
+  'range',
+  'if-match',
+  'if-none-match',
+  'idempotency-key',
+  'traceparent',
+  'tracestate',
+  'prefer-layer',
+  'x-sfu-direct',
+  'accept',
+  'user-agent',
+  (process.env.OTLP_HEAD_SAMPLE_HEADER || 'x-trace-sample').toLowerCase(),
+];
+
+function _forwardedHeaders(req) {
+  const out = {};
+  const inbound = req.headers || {};
+  for (const name of FORWARDED_HEADERS) {
+    const v = inbound[name];
+    if (v !== undefined && v !== null && v !== '') out[name] = v;
+  }
+  // Keep the client address visible to the target (rate limits, logs).
+  const peer = req.socket && req.socket.remoteAddress;
+  const xff = inbound['x-forwarded-for'];
+  if (xff || peer) out['x-forwarded-for'] = [xff, peer].filter(Boolean).join(', ');
+  return out;
+}
+
+const CHANNEL_PATH_RE = /^\/api\/channels\/([^/?#]+)(?:[/?#]|$)/;
+
+// True when this pod's ownership view says `nodeId` owns the channel the
+// upstream path names. Any lookup failure is "no".
+async function _targetOwnsChannel(coordination, nodeId, upstreamPath) {
+  const m = CHANNEL_PATH_RE.exec(upstreamPath);
+  if (!m || typeof coordination.routeChannel !== 'function') return false;
+  let arn;
+  try { arn = decodeURIComponent(m[1]); } catch (_) { return false; }
+  try {
+    const owner = await coordination.routeChannel(arn);
+    return Boolean(owner && owner.nodeId === nodeId);
+  } catch (_) {
+    return false;
+  }
+}
 
 // Bump the proxy-hop counter. Lazy-required so test rigs without prom-client
 // don't crash this handler. kind is derived from the path tail: WHIP/WHEP
@@ -56,18 +115,22 @@ module.exports = ({ coordination }) => async (req, res) => {
     const qs = '';
     const subPath = tail.startsWith('/') ? tail.slice(1) : tail;
 
-    const headers = {
-      'X-Sfu-Proxied': '1',
-    };
-    if (req.headers['content-type']) headers['Content-Type'] = req.headers['content-type'];
-    if (req.headers['authorization']) headers['Authorization'] = req.headers['authorization'];
-    if (req.headers['range']) headers['Range'] = req.headers['range'];
+    const upstreamPath = '/' + subPath + qs;
+    const headers = _forwardedHeaders(req);
+    if (await _targetOwnsChannel(coordination, nodeId, upstreamPath)) {
+      Object.assign(headers, interPodHop.signHeaders({
+        method: req.method,
+        path: upstreamPath,
+        proxied: true,
+        senderNodeId: process.env.NODE_ID || '',
+      }));
+    }
 
     const upstream = http.request(
       {
         host: node.host,
         port: node.port,
-        path: '/' + subPath + qs,
+        path: upstreamPath,
         method: req.method,
         headers,
         timeout: 5000,

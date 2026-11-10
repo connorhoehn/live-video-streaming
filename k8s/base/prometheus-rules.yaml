@@ -39,17 +39,16 @@ data:
       - name: sfu-integration-health
         interval: 30s
         rules:
-          # Success rate = success / (success + fail). Routing outcomes
-          # (proxied to the owner, 307-redirected, admission-rejected,
-          # idempotent pending/conflict) are NOT failures and must stay out
-          # of both terms, so the denominator names `fail` explicitly
-          # instead of summing every outcome.
-          # CAVEAT: today observeWhip() (src/observability/metrics.js
-          # observeWhip) maps every outcome other than "success" to
-          # "fail", so routing outcomes still land in `fail` and this
-          # alert still over-reports failures under heavy proxying. The
-          # rule becomes exact, with no change here, once the metric keeps
-          # those outcomes as their own label values.
+          # Success rate = success / (success + server_error +
+          # rejected_capacity). observeWhip() (src/observability/metrics.js)
+          # records exactly one outcome per request: success, client_error,
+          # rejected_capacity, unavailable, redirected, proxied,
+          # server_error. Routing outcomes (proxied — the owner pod records
+          # the real result — and 307 redirected), client errors (bad SDP,
+          # identity/denylist, idempotency conflict) and transient
+          # unavailable (draining, fenced lease) stay out of both terms.
+          # rejected_capacity (admission gate full, pod at its transport
+          # cap) counts as a failure: the publisher did not get in.
           - alert: SfuWhipSuccessRateLow
             expr: |
               (
@@ -58,7 +57,7 @@ data:
                 (
                   sum(rate(sfu_whip_duration_seconds_count{outcome="success"}[5m]))
                   +
-                  sum(rate(sfu_whip_duration_seconds_count{outcome="fail"}[5m]))
+                  sum(rate(sfu_whip_duration_seconds_count{outcome=~"server_error|rejected_capacity"}[5m]))
                 )
               ) < 0.95
             for: 5m
@@ -379,12 +378,19 @@ data:
                 {{ $value | printf "%.3f" }}.
               runbook_url: "https://github.com/connorhoehn/live-video-streaming/blob/main/docs/runbooks/RUNBOOK-RECORDING-FINALIZE.md"
 
+          # Same outcome set and ratio as SfuWhipSuccessRateLow: viewers
+          # polling a channel that is not live yet (425/409) are
+          # client_error and stay out of the ratio.
           - alert: SfuWhepSuccessRateLow
             expr: |
               (
                 sum(rate(sfu_whep_duration_seconds_count{outcome="success"}[5m]))
                 /
-                sum(rate(sfu_whep_duration_seconds_count[5m]))
+                (
+                  sum(rate(sfu_whep_duration_seconds_count{outcome="success"}[5m]))
+                  +
+                  sum(rate(sfu_whep_duration_seconds_count{outcome=~"server_error|rejected_capacity"}[5m]))
+                )
               ) < 0.95
             for: 5m
             labels:
@@ -396,8 +402,8 @@ data:
                 Less than 95% of WHEP subscribe attempts have succeeded
                 over the last 5 minutes. Surface for "viewers see a
                 black tile / never connect" user reports. The histogram
-                covers the full WHEP request path — auth, transport
-                create, consumer wiring, ICE negotiation. Any of those
-                throwing or returning non-2xx counts as a failed outcome.
+                covers the WHEP request path — transport create and
+                consumer wiring. Server errors and capacity rejections
+                count as failures; client errors and routing do not.
                 Current value: {{ $value | printf "%.3f" }}.
               runbook_url: "docs/runbooks/RUNBOOK-WHIP-SUCCESS-RATE-LOW.md"

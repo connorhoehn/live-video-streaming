@@ -17,8 +17,8 @@
  *      and the browser sees the owner's 201.
  *   4. WHEP non-owner WITH a local mesh-piped producer for the ARN serves
  *      locally (no proxy hop).
- *   5. Loop protection: X-Sfu-Proxied: 1 header on the inbound request
- *      bypasses the ownership gate (avoids ping-pong between pods).
+ *   5. Loop protection: an inbound hop marker this pod cannot verify is
+ *      not proxied again (avoids ping-pong between pods).
  *   6. Upstream failures (502/504) propagate to the original client without
  *      transforming the surface (no 421, no redirect, just the error code).
  *   7. No-owner case → 503 with Retry-After (NOT 421).
@@ -598,7 +598,10 @@ async function testWhepServesLocallyWithPipedProducer() {
   await upstream.close();
 }
 
-// 6. Loop protection: X-Sfu-Proxied: 1 bypasses the ownership gate.
+// 6. Loop protection: an inbound hop marker this pod cannot verify (no
+//    LVS_PICKOFF_SECRET here) is never forwarded again — the request is
+//    answered locally (503 on a non-owner) instead of bouncing between pods.
+//    Signed hops are covered in test/inter-pod-hop-trust.test.js.
 async function testProxyLoopProtection() {
   const arn = 'arn:test:loop-guard';
   const resourceId = `channels:${arn}`;
@@ -640,7 +643,7 @@ async function testProxyLoopProtection() {
     await whipPost(req, res);
     // Whatever the local handler returns is fine; the assertion is that we
     // did NOT hit the upstream (no recursive proxy hop).
-    assert.strictEqual(upstream.requests.length, 0, 'X-Sfu-Proxied should bypass the proxy gate');
+    assert.strictEqual(upstream.requests.length, 0, 'an unverified hop must not be proxied again');
     // And we did NOT return a 421 (we never do — the proxy is invisible
     // OR the local handler runs).
     assert.notStrictEqual(res.statusCode, 421, 'never 421 — proxy hop bypassed via loop guard');
@@ -721,7 +724,7 @@ async function main() {
     ['WHIP non-owner: browser sees owner 201, never 421', testWhipHandlerProxiesNonOwner],
     ['WHEP non-owner without piped producer: proxies to owner', testWhepHandlerProxiesNonOwner],
     ['WHEP non-owner WITH piped producer: served locally, no proxy', testWhepServesLocallyWithPipedProducer],
-    ['X-Sfu-Proxied: 1 loop guard bypasses ownership gate', testProxyLoopProtection],
+    ['unverified X-Sfu-Proxied hop is not proxied again', testProxyLoopProtection],
     ['channel_forward_proxied_total metric ticks on success + error', testMetricIncrements],
   ];
   let passed = 0;

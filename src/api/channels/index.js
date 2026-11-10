@@ -103,7 +103,40 @@ const {
 } = require('../../middleware/idempotency');
 const { createWithRetry } = require('./createRetry');
 const pickoff = require('./pickoff');
+const interPodHop = require('../../cluster/interPodHop');
 const lifecycle = require('../../cluster/lifecycle');
+
+// Tear down the producer transport of a WHIP that did not answer 201:
+// closing it closes its producers (whose observers remove them from the
+// room), the transport's close observer releases the stream quota, and the
+// explicit release below covers a close observer that fires late — the
+// release is idempotent, so the quota is returned exactly once. A
+// participant this request added to the room, and that holds no producer,
+// leaves again.
+async function abandonWhipTransport(deps, { tInfo, arn, participantId, joinedRoom, releaseStreamQuota }, reqLog) {
+  try {
+    const tm = deps.transportManager;
+    if (tm && typeof tm.closeTransport === 'function' && tm.transports && tm.transports.has && tm.transports.has(tInfo.id)) {
+      await tm.closeTransport(tInfo.id);
+    } else if (tInfo.transport && typeof tInfo.transport.close === 'function') {
+      tInfo.transport.close();
+    }
+  } catch (err) {
+    (reqLog || log).warn({ err: err && err.message, transportId: tInfo.id }, 'WHIP: closing abandoned transport failed');
+  }
+  if (typeof releaseStreamQuota === 'function') {
+    try {
+      const released = releaseStreamQuota();
+      if (released && typeof released.catch === 'function') released.catch(() => {});
+    } catch (_) { /* best-effort */ }
+  }
+  if (joinedRoom && deps.roomManager) {
+    const part = deps.roomManager.getParticipant && deps.roomManager.getParticipant(arn, participantId);
+    if (part && (!part.producers || part.producers.size === 0)) {
+      await deps.roomManager.leaveRoom(participantId, arn).catch(() => {});
+    }
+  }
+}
 
 // WHIP POST handler — inlined so admin-token bypass + producer auto-cleanup survive pod restarts
 // without needing a separate kubectl cp for whip.js.
@@ -127,7 +160,22 @@ function makeWhipHandler(deps) {
   };
   const whipPost = async (req, res) => {
     const whipStart = Date.now();
-    let whipOutcome = 'fail';
+    // Exactly one sfu_whip_duration_seconds observation per request. An
+    // explicit outcome wins; otherwise it is derived from the response
+    // status when the request finishes (see metrics.outcomeForStatus).
+    let whipOutcome = null;
+    let whipRecorded = false;
+    const recordWhip = (outcome) => {
+      if (whipRecorded) return;
+      whipRecorded = true;
+      whipOutcome = outcome || whipOutcome || metrics.outcomeForStatus(res.statusCode);
+      metrics.observeWhip(whipOutcome, (Date.now() - whipStart) / 1000);
+    };
+    // A producer transport created by this request is closed on every exit
+    // that does not answer 201 (see the finally block), so a failed publish
+    // never holds a transport slot until the reaper finds it.
+    let whipTransport = null;
+    let whipTransportCommitted = false;
     let gateAcquired = false;
     let idempotency = null;
     // Fencing token from channelRouter.claim() (lane V1); null when this
@@ -152,6 +200,7 @@ function makeWhipHandler(deps) {
     // (or the upstream 307 pickoff path) retry against the replacement pod.
     if (lifecycle.isDraining()) {
       req.log.warn('WHIP request rejected — pod draining');
+      recordWhip('unavailable');
       return res.status(503)
         .set('Retry-After', '15')
         .type('application/json')
@@ -188,6 +237,8 @@ function makeWhipHandler(deps) {
     // secret) — better than 500-ing.
     {
       const arn = decodeURIComponent(req.params.arn);
+      // The raw marker is enough here: it only DISABLES the relay hop (an
+      // inbound proxy hop must never be relayed again), it grants nothing.
       const alreadyProxied = req.headers['x-sfu-proxied'] === '1';
       const { hops } = pickoff.parsePickoffHeaders(req);
       if (!alreadyProxied && hops > 0) {
@@ -196,7 +247,7 @@ function makeWhipHandler(deps) {
             scope: 'whip', arn, req, res, deps,
           });
           if (ok) {
-            whipOutcome = 'proxied';
+            recordWhip('proxied');
             return;
           }
           req.log.warn({ arn, hops }, 'WHIP pickoff proxy failed — falling through to local');
@@ -210,34 +261,56 @@ function makeWhipHandler(deps) {
       const channelRouter = deps.channelRouter
         || (deps.app && typeof deps.app.getChannelRouter === 'function'
               ? deps.app.getChannelRouter() : null);
-      const alreadyProxied = req.headers['x-sfu-proxied'] === '1';
-      // hub#1365 — placement-aware claim. Read the running hop count off
-      // the X-Sfu-Placement-Hop request header so a peer that already
-      // bounced us forces a local claim (no second redirect). claim()
-      // applies the hop-cap internally; we surface the header value here
-      // and stamp the incremented value on any outgoing proxy hop we
-      // ourselves originate.
-      const { PLACEMENT_HOP_HEADER } = require('../../utils/constants');
-      const inboundHopRaw = req.headers[PLACEMENT_HOP_HEADER.toLowerCase()];
-      const hopCount = (() => {
-        const n = parseInt(inboundHopRaw, 10);
-        return Number.isFinite(n) && n > 0 ? n : 0;
-      })();
+      const arnForClaim = decodeURIComponent(req.params.arn);
+      // Inter-pod hop markers (X-Sfu-Proxied, X-Sfu-Placement-Hop) skip the
+      // ownership claim, so they are honoured only when a peer signed them
+      // (src/cluster/interPodHop.js) or carry a valid pickoff token. A
+      // client-set or unsigned marker is ignored: the request claims like
+      // any fresh publish and gets a fencing token, or is routed to the
+      // owner. See interPodHop for the mixed-version behaviour.
+      const hopTrust = interPodHop.verify(req);
+      const alreadyProxied = hopTrust.proxied
+        || (req.headers['x-sfu-proxied'] === '1' && pickoff.hasValidPickoffBypass(req, arnForClaim));
+      // hub#1365 — placement-aware claim. A verified placement hop count
+      // forces a local claim (no second redirect); claim() applies the
+      // hop-cap internally and any proxy hop we originate stamps hop + 1.
+      const { PLACEMENT_HOP_HEADER, MAX_PLACEMENT_HOPS } = require('../../utils/constants');
+      const hopCount = hopTrust.placementHop;
+      // Loop guard for unverified markers: a request that arrived marked as
+      // a hop we could not verify may be forwarded again only if we can
+      // sign that next hop (the signed hop is terminal on the receiver).
+      // Without a secret, an unsigned hop is answered here: claimed locally
+      // or refused with 503, never bounced back into the cluster.
+      const mayForward = !hopTrust.marked || hopTrust.verified || interPodHop.canSign();
       if (channelRouter && typeof channelRouter.claim === 'function' && !alreadyProxied) {
-        const arnForClaim = decodeURIComponent(req.params.arn);
         // claim() internally handles both the "real peer owns it" path
         // (returns ownerNodeId so we proxy) AND the "our own previous
         // incarnation's zombie lease" path (releaseIfOwner + retry).
         // Single-call contract — no caller-side retry needed.
         //
-        // When LVS_PLACEMENT_AWARE_CLAIM is on and hopCount === 0,
-        // claim() may ALSO short-circuit with `redirect:<peerNodeId>` —
-        // we forward to that peer (NOT the entity-registry owner) and
-        // stamp the incremented hop header so the peer's own claim()
-        // skips the placement step and goes straight to local claim.
-        const claimResult = await channelRouter.claim(arnForClaim, { hopCount, req });
+        // When hopCount === 0, claim() may ALSO short-circuit with
+        // `redirect:<peerNodeId>` — we forward to that peer (NOT the
+        // entity-registry owner) and stamp the incremented hop header so
+        // the peer's own claim() skips the placement step and goes
+        // straight to local claim.
+        let claimResult = await channelRouter.claim(arnForClaim, { hopCount, req });
+        if (claimResult && claimResult.owned === false && claimResult.redirect && !mayForward) {
+          // Cannot sign the placement hop: claim here instead.
+          claimResult = await channelRouter.claim(arnForClaim, { hopCount: MAX_PLACEMENT_HOPS, req });
+        }
         if (claimResult && claimResult.owned === true && claimResult.fencingToken != null) {
           whipFenceToken = claimResult.fencingToken;
+        }
+        if (claimResult && claimResult.owned === false && !mayForward) {
+          req.log.warn({ arn: arnForClaim, ownerNodeId: claimResult.ownerNodeId || null, hopReason: hopTrust.reason },
+            'WHIP unverified proxy hop on a non-owner — refusing to forward again (503)');
+          recordWhip('unavailable');
+          if (!res.headersSent) {
+            res.status(503).set('Retry-After', '1')
+              .type('application/json')
+              .send(JSON.stringify({ error: 'channel owned by another node — retry', retryAfter: 1 }));
+          }
+          return;
         }
         if (claimResult && claimResult.owned === false) {
           const redirectTarget = claimResult.redirect || null;
@@ -248,7 +321,7 @@ function makeWhipHandler(deps) {
               ? 'WHIP placement redirect — proxying to less-loaded peer'
               : 'WHIP non-owner — proxying transparently to owner'
           );
-          metrics.observeWhip('proxied', (Date.now() - whipStart) / 1000);
+          recordWhip('proxied');
           if (typeof channelRouter.proxyRequestToOwner === 'function') {
             const proxyOpts = {};
             if (redirectTarget) {
@@ -271,7 +344,6 @@ function makeWhipHandler(deps) {
                 .send(JSON.stringify({ error: 'transient routing — retry', retryAfter: 1 }));
             }
           }
-          whipOutcome = 'proxied';
           return;
         }
       }
@@ -306,18 +378,18 @@ function makeWhipHandler(deps) {
           switch (claim.state) {
             case 'replay':
               req.log.info({ idemKey, arn }, 'WHIP idempotent replay — returning cached 201');
-              metrics.observeWhip('success', (Date.now() - whipStart) / 1000);
+              recordWhip('success');
               return writeReplay(res, claim.record);
             case 'pending':
               req.log.info({ idemKey, arn }, 'WHIP idempotent retry — first attempt in flight');
-              metrics.observeWhip('pending', (Date.now() - whipStart) / 1000);
+              recordWhip('client_error');
               return res.status(425)
                 .set('Retry-After', '1')
                 .type('text/plain')
                 .send('request still in flight; retry shortly');
             case 'conflict':
               req.log.warn({ idemKey, arn }, 'WHIP idempotency-key conflict — body hash differs');
-              metrics.observeWhip('conflict', (Date.now() - whipStart) / 1000);
+              recordWhip('client_error');
               return res.status(409).type('text/plain').send('idempotency-key conflicts with prior request');
             case 'claimed':
               idempotency = { key: idemKey, scope: 'whip', arn, bodyHash };
@@ -353,13 +425,13 @@ function makeWhipHandler(deps) {
           req.log.warn({ err: err && err.message }, 'WHIP 307 pickoff threw');
         }
         if (emitted307) {
-          metrics.observeWhip('redirected', 0);
+          recordWhip('redirected');
           if (idempotency) {
             releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
           }
           return;
         }
-        metrics.observeWhip('rejected', 0);
+        recordWhip('rejected_capacity');
         if (idempotency) {
           releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
         }
@@ -382,7 +454,7 @@ function makeWhipHandler(deps) {
       try { _whipSpan.setAttribute('sfu.arn', arn); } catch (_) {}
       const sdp = req.body;
       if (typeof sdp !== 'string' || !sdp.includes('v=0')) {
-        metrics.observeWhip('fail', (Date.now() - whipStart) / 1000);
+        recordWhip('client_error');
         return res.status(415).type('text/plain').send('expected application/sdp body');
       }
 
@@ -411,7 +483,7 @@ function makeWhipHandler(deps) {
         ({ parsed, dtlsParameters, mediaPlans } = parseOffer(sdp));
       } catch (err) {
         req.log.warn({ err: err && err.message }, 'WHIP parseOffer rejected — 400');
-        metrics.observeWhip('fail', (Date.now() - whipStart) / 1000);
+        recordWhip('client_error');
         return res.status(400).type('text/plain').send('malformed SDP offer');
       }
       // Wave 5: accept `?memberId=` as an alias for `?participantId=`.
@@ -429,7 +501,7 @@ function makeWhipHandler(deps) {
         const resolved = whipParticipantFromToken(req.token, req.query);
         if (!resolved.ok) {
           req.log.warn({ arn, error: resolved.error }, 'WHIP rejected — participant identity');
-          whipOutcome = 'rejected';
+          recordWhip('client_error');
           if (idempotency) {
             releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
           }
@@ -485,7 +557,7 @@ function makeWhipHandler(deps) {
           }
           if (denied) {
             req.log.warn({ arn, participantId }, 'WHIP rejected — participant denylisted');
-            whipOutcome = 'rejected';
+            recordWhip('client_error');
             if (idempotency) {
               releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
             }
@@ -512,7 +584,7 @@ function makeWhipHandler(deps) {
           : { ok: true };
         if (!fence.ok) {
           req.log.warn({ arn, reason: fence.reason, whipFenceToken }, 'WHIP refused: channel lease fenced on this pod');
-          metrics.observeWhip('rejected', (Date.now() - whipStart) / 1000);
+          recordWhip('unavailable');
           if (idempotency) {
             releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
           }
@@ -524,7 +596,7 @@ function makeWhipHandler(deps) {
       const room = deps.roomManager.getRoom(arn) || await deps.roomManager.createRoom({ roomId: arn });
       // W7 — register the WHIP publisher through roomManager.joinRoom() rather
       // than poking room.participants directly. The bare Map.set bypassed
-      // participantToRoom, so RoomManager.leaveRoom() (called from both the
+      // participantRooms index, so RoomManager.leaveRoom() (called from both the
       // per-producer auto-cleanup and the WHIP DELETE handler) silently
       // bailed at the participantToRoom.get(participantId) lookup and the
       // participant entry was NEVER removed from room.participants. Each
@@ -534,12 +606,15 @@ function makeWhipHandler(deps) {
       // after the first zombie if none of them carry one. Result:
       // RecordingManager logged NO_PRODUCERS even though the most recent
       // publish created one.
+      let joinedRoom = false;
       if (!room.participants.has(participantId)) {
         await deps.roomManager.joinRoom(arn, participantId, {
           metadata: { isPiped: false }
         });
+        joinedRoom = true;
       }
       const tInfo = await deps.transportManager.createProducerTransport({ roomId: arn, participantId });
+      whipTransport = { tInfo, arn, participantId, joinedRoom, releaseStreamQuota: null };
       await deps.transportManager.connectTransport(tInfo.id, dtlsParameters);
       const sessionId = tInfo.id;
       const sessionStart = Date.now();
@@ -563,6 +638,7 @@ function makeWhipHandler(deps) {
         streamQuota.released = true;
         return deps.quotaEnforcer.decrementStreams(quotaAccount);
       };
+      whipTransport.releaseStreamQuota = releaseStreamQuota;
       {
         const tEntry = deps.transportManager.transports && typeof deps.transportManager.transports.get === 'function'
           ? deps.transportManager.transports.get(tInfo.id) : null;
@@ -672,7 +748,7 @@ function makeWhipHandler(deps) {
           );
           if (isClientError) {
             req.log.warn({ err: msg, kind: plan.kind }, 'WHIP producer rejected — 406');
-            metrics.observeWhip('fail', (Date.now() - whipStart) / 1000);
+            recordWhip('client_error');
             return res.status(406).type('text/plain').send(`unsupported or malformed offer: ${msg}`);
           }
           throw produceErr;
@@ -734,7 +810,7 @@ function makeWhipHandler(deps) {
             if (r2) {
               const pt = r2.participants.get(participantId);
               if (pt && pt.producers.size === 0) {
-                deps.roomManager.leaveRoom(participantId).catch(() => {});
+                deps.roomManager.leaveRoom(participantId, arn).catch(() => {});
                 // The last producer for the :screen sub-pid participant
                 // closed → the WHIP is fully gone. Decrement the per-pod
                 // active-screen-share gauge to match the inc above.
@@ -860,6 +936,7 @@ function makeWhipHandler(deps) {
         .set('Location', whipHeaders['Location'])
         .set('X-SFU-Node', whipHeaders['X-SFU-Node'])
         .send(answerSdp);
+      whipTransportCommitted = true;
       whipOutcome = 'success';
       // hub#1242 — promote the pending claim to a completed cache entry so
       // any in-flight retry (or one arriving within the TTL window) replays
@@ -875,8 +952,22 @@ function makeWhipHandler(deps) {
         }).catch(() => {});
       }
     } catch (err) {
-      req.log.error({ err: err.message, stack: err.stack }, 'WHIP failed');
-      res.status(500).type('text/plain').send(err.message);
+      if (err && err.code === 'POD_AT_CAPACITY') {
+        // Admission control: the pod is at MAX_TRANSPORTS_PER_POD. Same
+        // answer as WHEP — 503 + Retry-After so the client lands elsewhere.
+        req.log.warn({ err: err.message }, 'WHIP rejected — pod at capacity');
+        whipOutcome = 'rejected_capacity';
+        if (!res.headersSent) {
+          res.status(503)
+            .set('Retry-After', '5')
+            .type('application/json')
+            .send(JSON.stringify({ error: 'pod at capacity', retryAfter: 5 }));
+        }
+      } else {
+        req.log.error({ err: err.message, stack: err.stack }, 'WHIP failed');
+        whipOutcome = 'server_error';
+        if (!res.headersSent) res.status(500).type('text/plain').send(err.message);
+      }
       // hub#1242 — drop the pending marker so a legitimate retry isn't
       // blocked by a 425 for the full TTL after a transient failure.
       if (idempotency) {
@@ -887,7 +978,10 @@ function makeWhipHandler(deps) {
       }
     } finally {
       if (gateAcquired) deps.admissionGate.release();
-      metrics.observeWhip(whipOutcome, (Date.now() - whipStart) / 1000);
+      if (whipTransport && !whipTransportCommitted) {
+        await abandonWhipTransport(deps, whipTransport, req.log);
+      }
+      recordWhip();
       // Wave 8.9 — end the WHIP span with outcome.
       try {
         _whipSpan.setAttribute('sfu.whip.outcome', whipOutcome);
@@ -1149,7 +1243,10 @@ module.exports = (deps) => {
   r.use(async (req, res, next) => {
     try {
       if (!channelOwnership || !deps.redisMesh || !deps.redisMesh.connected) return next();
-      if (req.headers['x-sfu-proxied'] === '1') return next();
+      // A peer's signed proxy hop is already routed (SEC-7: an unsigned or
+      // client-set X-Sfu-Proxied is ignored and the request is routed like
+      // any other; see src/cluster/interPodHop.js).
+      if (interPodHop.verify(req).proxied) return next();
       // Local-dev direct-mode escape hatch (mirrors the WHEP-side bypass in
       // src/api/channels/whep.js). When the operator opens
       // http://localhost:39N1/.../whep with `X-SFU-Direct: 1`, they want
@@ -1163,6 +1260,8 @@ module.exports = (deps) => {
       if (!firstSeg) return next();
       let arn;
       try { arn = decodeURIComponent(firstSeg); } catch (_) { return next(); }
+      // A pickoff relay hop carries its own HMAC (pickoff.js) instead.
+      if (req.headers['x-sfu-proxied'] === '1' && pickoff.hasValidPickoffBypass(req, arn)) return next();
       // Prefer the coordination façade if wired; otherwise fall back to the
       // direct channelOwnership service (return shape is identical today).
       const owner = deps.coordination
@@ -1363,7 +1462,7 @@ module.exports = (deps) => {
         const room = roomManager.getRoom(arn);
         const part = room && room.participants.get(participantId);
         if (part && (!part.producers || part.producers.size === 0)) {
-          await roomManager.leaveRoom(participantId).catch(() => {});
+          await roomManager.leaveRoom(participantId, arn).catch(() => {});
         }
       }
       try { entry.transport.close(); } catch (_) {}
@@ -1474,7 +1573,7 @@ module.exports = (deps) => {
         // leaveRoom() returns null when the participant is unknown; treat as
         // benign (idempotent — another reap or DTLS-timeout cleanup beat us
         // to it). Throws are caught by the outer try/catch → 500.
-        const left = await roomManager.leaveRoom(pid).catch(() => null);
+        const left = await roomManager.leaveRoom(pid, arn).catch(() => null);
         if (left) reaped += 1;
       }
 
@@ -2408,7 +2507,7 @@ module.exports = (deps) => {
           const room = deps.roomManager.getRoom(arn);
           if (room) {
             for (const pid of room.participants.keys()) {
-              try { await deps.roomManager.leaveRoom(pid); } catch (_) {}
+              try { await deps.roomManager.leaveRoom(pid, arn); } catch (_) {}
             }
             try { await deps.roomManager.deleteRoom(arn); } catch (_) {}
           }

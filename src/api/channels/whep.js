@@ -24,6 +24,7 @@ const {
   DEFAULT_TTL_MS: IDEMPOTENCY_TTL_MS,
 } = require('../../middleware/idempotency');
 const pickoff = require('./pickoff');
+const interPodHop = require('../../cluster/interPodHop');
 
 /**
  * Find a producer of `kind` for the channel, optionally restricted to a
@@ -305,6 +306,27 @@ function findProducerOfKind(deps, arn, kind, participantId, opts) {
   return [null, diag];
 }
 
+// Close the consumer transport of a WHEP that did not answer 201. Closing it
+// fires the transport-manager's close observer (map entry + arn index) and,
+// once wired, the handler's own observer (cleanupSession: consumers, viewer
+// count, membership mark). cleanupSession is idempotent, so it is also run
+// directly in case the transport was closed before that observer existed.
+function abandonWhepTransport(deps, tInfo, reqLog) {
+  try {
+    const tm = deps.transportManager;
+    if (tm && typeof tm.closeTransport === 'function' && tm.transports && tm.transports.has && tm.transports.has(tInfo.id)) {
+      Promise.resolve(tm.closeTransport(tInfo.id)).catch(() => {});
+    } else if (tInfo.transport && typeof tInfo.transport.close === 'function' && !tInfo.transport.closed) {
+      tInfo.transport.close();
+    }
+  } catch (err) {
+    (reqLog || log).warn({ err: err && err.message, transportId: tInfo.id }, 'WHEP: closing abandoned transport failed');
+  }
+  if (typeof tInfo._cleanupSession === 'function') {
+    try { tInfo._cleanupSession(); } catch (_) { /* best-effort */ }
+  }
+}
+
 module.exports = (deps) => {
   const requireAuth = flags.WHEP_REQUIRE_AUTH;
   // Any credential for the arn: hangout peers watch each other holding
@@ -314,6 +336,15 @@ module.exports = (deps) => {
     : (req, res, next) => next();
   return [auth, async (req, res) => {
   const whepStart = Date.now();
+  // Exactly one sfu_whep_duration_seconds observation per request. An
+  // explicit outcome wins; otherwise it is derived from the response status
+  // in the finally block (see metrics.outcomeForStatus).
+  let whepRecorded = false;
+  const recordWhep = (outcome) => {
+    if (whepRecorded) return;
+    whepRecorded = true;
+    metrics.observeWhep(outcome || metrics.outcomeForStatus(res.statusCode), (Date.now() - whepStart) / 1000);
+  };
   // hub#1233 — module-log fallback for tests that bypass the app's
   // traceContext mount. Once we have arn / transportId / participantId
   // we re-child req.log so every downstream record carries them.
@@ -323,6 +354,7 @@ module.exports = (deps) => {
   // client to whichever pod replaces this one in the StatefulSet.
   if (lifecycle.isDraining()) {
     req.log.warn('WHEP request rejected — pod draining');
+    recordWhep('unavailable');
     return res.status(503)
       .set('Retry-After', '5')
       .type('application/json')
@@ -378,6 +410,8 @@ module.exports = (deps) => {
   // is bypassed for this admission. Falls through to the regular WHEP
   // flow when proxy setup fails — better than 500.
   {
+    // The raw marker is enough here: it only DISABLES the relay hop (an
+    // inbound proxy hop must never be relayed again), it grants nothing.
     const alreadyProxied = req.headers['x-sfu-proxied'] === '1';
     const { hops } = pickoff.parsePickoffHeaders(req);
     if (!alreadyProxied && hops > 0) {
@@ -385,7 +419,7 @@ module.exports = (deps) => {
         const ok = await pickoff.proxyWithPickoffToken({
           scope: 'whep', arn, req, res, deps,
         });
-        if (ok) return;
+        if (ok) { recordWhep('proxied'); return; }
         req.log.warn({ arn, hops }, 'WHEP pickoff proxy failed — falling through to local');
       } catch (err) {
         req.log.warn({ err: err && err.message }, 'WHEP pickoff proxy threw — falling through');
@@ -414,15 +448,18 @@ module.exports = (deps) => {
         switch (claim.state) {
           case 'replay':
             req.log.info({ idemKey, arn }, 'WHEP idempotent replay — returning cached 201');
+            recordWhep('success');
             return writeReplay(res, claim.record);
           case 'pending':
             req.log.info({ idemKey, arn }, 'WHEP idempotent retry — first attempt in flight');
+            recordWhep('client_error');
             return res.status(425)
               .set('Retry-After', '1')
               .type('text/plain')
               .send('request still in flight; retry shortly');
           case 'conflict':
             req.log.warn({ idemKey, arn }, 'WHEP idempotency-key conflict — body hash differs');
+            recordWhep('client_error');
             return res.status(409).type('text/plain').send('idempotency-key conflicts with prior request');
           case 'claimed':
             idempotency = { key: idemKey, scope: 'whep', arn, bodyHash };
@@ -451,7 +488,8 @@ module.exports = (deps) => {
       } catch (err) {
         req.log.warn({ err: err && err.message }, 'WHEP 307 pickoff threw');
       }
-      if (emitted307) return;
+      if (emitted307) { recordWhep('redirected'); return; }
+      recordWhep('rejected_capacity');
       // Jitter Retry-After so synchronized rejections don't replay as a
       // synchronized thundering herd. Range [1, 3] seconds.
       const retryAfter = 1 + Math.floor(Math.random() * 3);
@@ -462,6 +500,10 @@ module.exports = (deps) => {
     }
     if (!bypass) gateAcquired = true;
   }
+  // The consumer transport this request created, closed in the finally
+  // block on every exit that does not answer 201 (MED-1).
+  let whepTInfo = null;
+  let whepCommitted = false;
   try {
     const clientIp = req.headers['x-forwarded-for'] || req.socket?.remoteAddress;
     req.log = req.log.child({ arn });
@@ -508,8 +550,20 @@ module.exports = (deps) => {
     // Old path (clusterAdapter.roomScope.getEntity + proxySignalingRequest)
     // remains as a fallback for test rigs that don't construct a full
     // ChannelRouter. The new path is preferred.
+    //
+    // SEC-7: X-Sfu-Proxied counts only when a peer signed it (or it rides a
+    // valid pickoff token). An unverified marker is otherwise ignored and
+    // the request is routed like a fresh one — except when this pod cannot
+    // sign the next hop (no LVS_PICKOFF_SECRET): then forwarding again could
+    // bounce between pods, so it is served locally as before. A viewer
+    // served on a non-owner pod holds no ownership state, so that fallback
+    // grants nothing.
     const directMode = req.headers['x-sfu-direct'] === '1' || (req.query && req.query.direct === '1');
-    const alreadyProxied = req.headers['x-sfu-proxied'] === '1';
+    const hopTrust = interPodHop.verify(req);
+    const rawProxied = req.headers['x-sfu-proxied'] === '1';
+    const alreadyProxied = hopTrust.proxied
+      || (rawProxied && pickoff.hasValidPickoffBypass(req, arn))
+      || (hopTrust.marked && !interPodHop.canSign());
     if (!directMode && !alreadyProxied) {
       const channelRouter = deps.channelRouter
         || (deps.app && typeof deps.app.getChannelRouter === 'function'
@@ -535,6 +589,7 @@ module.exports = (deps) => {
             && typeof channelRouter.proxyRequestToOwner === 'function') {
           req.log.info({ ownerNodeId }, 'WHEP non-owner — proxying transparently to owner');
           if (gateAcquired) { deps.admissionGate.release(); gateAcquired = false; }
+          recordWhep('proxied');
           await channelRouter.proxyRequestToOwner(arn, req, res);
           return;
         }
@@ -550,6 +605,7 @@ module.exports = (deps) => {
         if (entity && !deps.clusterAdapter.roomScope.isLocal(arn)) {
           req.log.info({ ownerNodeId: entity.ownerNodeId }, 'WHEP proxying to owner (legacy path)');
           if (gateAcquired) { deps.admissionGate.release(); gateAcquired = false; }
+          recordWhep('proxied');
           return proxySignalingRequest(req, res, {
             coordination: deps.coordination,
             targetNodeId: entity.ownerNodeId,
@@ -668,9 +724,60 @@ module.exports = (deps) => {
       }
     }
 
+    // v3.1 — split 425 (target's PeerConnection not ready yet, retry) from
+    // 409 (channel really has no producers, terminal). The FE's discovery
+    // state machine must NOT cache 425 in `_subscribers`; the next
+    // `producer.added` for the same target should re-issue the WHEP.
+    // Idempotency: don't releaseIdempotency on 425 — the operation isn't a
+    // failure, it's a retry signal. The pending claim TTL covers the retry
+    // window.
+    const sendNoProducers = (notYetReady, diag) => {
+      if (notYetReady) {
+        req.log.info({ targetParticipantId, notReadyDiag: diag },
+                     'WHEP target producer(s) not yet DTLS-ready — returning 425 Too Early');
+        return res.status(425)
+          .set('Retry-After', '1')
+          .type('application/json')
+          .send(JSON.stringify({
+            error: 'target producer not yet ready — retry',
+            retryAfter: 1,
+            targetParticipantId: targetParticipantId || null,
+          }));
+      }
+      req.log.warn('WHEP no producers available — returning 409');
+      return res.status(409).type('text/plain').send('no producers available in channel');
+    };
+
+    // MED-1: look the producers up BEFORE creating the consumer transport,
+    // so a viewer polling a channel that is not live yet never takes a
+    // transport slot (enough of them could fill the per-pod cap and block
+    // the publisher's own WHIP). The consume loop below repeats the lookup
+    // — a producer can close while the transport is set up — and the
+    // finally block closes the transport on any exit that is not a 201.
+    {
+      let anyProducer = false;
+      let anyNotReady = false;
+      const preDiag = [];
+      for (const m of parsed.media) {
+        if (m.type !== 'audio' && m.type !== 'video') continue;
+        if (m.port === 0 || m.direction === 'inactive') continue;
+        const [found, diag] = findProducerOfKind(deps, arn, m.type, targetParticipantId, { exclude: excludeParticipantId });
+        if (found) { anyProducer = true; break; }
+        if (diag.foundButNotReady && targetParticipantId) {
+          anyNotReady = true;
+          preDiag.push({ kind: m.type, dtlsStatesSeen: diag.dtlsStatesSeen });
+        }
+      }
+      if (!anyProducer) {
+        req.log.warn({ targetParticipantId, excludeParticipantId }, 'WHEP producer lookup — none available (no transport created)');
+        return sendNoProducers(anyNotReady, preDiag);
+      }
+    }
+
     const tInfo = await deps.transportManager.createConsumerTransport({
       roomId: arn, participantId
     });
+    whepTInfo = tInfo;
     // Verified token identities on the transport-map entry, so a denylist
     // entry for any of them closes this viewer (src/workers/denyListWatcher.js).
     if (tokenIds.length && deps.transportManager.transports
@@ -933,28 +1040,9 @@ module.exports = (deps) => {
     }
 
     if (consumers.length === 0) {
-      // v3.1 — split 425 (target's PeerConnection not ready yet, retry)
-      // from 409 (channel really has no producers, terminal). The FE's
-      // discovery state machine must NOT cache 425 in `_subscribers`;
-      // the next `producer.added` for the same target should re-issue
-      // the WHEP.
-      if (anyKindNotYetReady) {
-        req.log.info({ targetParticipantId, notReadyDiag },
-                     'WHEP target producer(s) not yet DTLS-ready — returning 425 Too Early');
-        // Idempotency: don't releaseIdempotency here — the operation
-        // isn't a failure, it's a retry signal. The pending claim TTL
-        // covers the retry window.
-        return res.status(425)
-          .set('Retry-After', '1')
-          .type('application/json')
-          .send(JSON.stringify({
-            error: 'target producer not yet ready — retry',
-            retryAfter: 1,
-            targetParticipantId: targetParticipantId || null,
-          }));
-      }
-      req.log.warn('WHEP no producers available — returning 409');
-      return res.status(409).type('text/plain').send('no producers available in channel');
+      // Producers vanished (or none was consumable) while the transport was
+      // being set up; the finally block closes the transport.
+      return sendNoProducers(anyKindNotYetReady, notReadyDiag);
     }
 
     // hub#1236 — refresh per-arn fan-out gauge now that we wired N
@@ -1368,7 +1456,6 @@ module.exports = (deps) => {
     const entry = deps.transportManager.transports.get(tInfo.id);
     if (entry) entry.etag = etag;
 
-    metrics.observeWhep('success', (Date.now() - whepStart) / 1000);
     req.log.info({ consumerCount: consumers.length }, 'WHEP response sent — 201');
     const whepHeaders = {
       'Content-Type': 'application/sdp',
@@ -1382,6 +1469,8 @@ module.exports = (deps) => {
       .set('X-SFU-Node', whepHeaders['X-SFU-Node'])
       .set('ETag', whepHeaders['ETag'])
       .send(answerSdp);
+    whepCommitted = true;
+    recordWhep('success');
 
     // Count the realtime viewer.
     //
@@ -1434,6 +1523,7 @@ module.exports = (deps) => {
     // with 503 + Retry-After so the LB binds them to a less-saturated pod.
     if (err && err.code === 'POD_AT_CAPACITY') {
       req.log.warn({ err: err.message }, 'WHEP rejected — pod at capacity');
+      recordWhep('rejected_capacity');
       if (idempotency) {
         releaseIdempotency({ redis: idemRedis, scope: idempotency.scope, arn: idempotency.arn, key: idempotency.key }).catch(() => {});
       }
@@ -1442,9 +1532,9 @@ module.exports = (deps) => {
         .type('application/json')
         .send(JSON.stringify({ error: 'pod at capacity', retryAfter: 5 }));
     }
-    metrics.observeWhep('fail', (Date.now() - whepStart) / 1000);
+    recordWhep('server_error');
     req.log.error({ err: err.message, stack: err.stack }, 'WHEP failed — 500');
-    res.status(500).type('text/plain').send(err.message);
+    if (!res.headersSent) res.status(500).type('text/plain').send(err.message);
     // hub#1242 — drop the pending marker so a legitimate retry isn't
     // blocked by 425 for the full TTL after a transient failure.
     if (idempotency) {
@@ -1452,6 +1542,8 @@ module.exports = (deps) => {
     }
   } finally {
     if (gateAcquired) deps.admissionGate.release();
+    if (whepTInfo && !whepCommitted) abandonWhepTransport(deps, whepTInfo, req.log);
+    recordWhep();
   }
   }];
 };
