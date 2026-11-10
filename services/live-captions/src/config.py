@@ -48,6 +48,39 @@ class Config:
     # 30 seconds ago is worthless).
     max_queue_windows: int
 
+    # ----- Ingest auth ------------------------------------------------------
+    # Shared secret every POST (/pcm, /dictate/*) must carry in the
+    # X-Live-Captions-Secret header. Without it, anyone who can reach the
+    # port can publish captions for any channel ARN.
+    shared_secret: str
+    # INSECURE_DEV_MODE=true (and NODE_ENV != production) — the same switch
+    # the Node services use. Only then may the server run with no secret.
+    insecure_dev_mode: bool
+
+
+class ConfigError(Exception):
+    pass
+
+
+INSECURE_DEV_FLAG = "INSECURE_DEV_MODE"
+
+
+def _insecure_dev_mode() -> bool:
+    """Mirror of src/config/insecureDev.js: the flag must be (trimmed,
+    case-insensitive) 'true' and NODE_ENV must not be 'production'."""
+    on = os.environ.get(INSECURE_DEV_FLAG, "").strip().lower() == "true"
+    return on and os.environ.get("NODE_ENV") != "production"
+
+
+def require_ingest_auth(cfg: "Config") -> None:
+    """Refuse to serve unauthenticated ingest outside insecure dev mode."""
+    if not cfg.shared_secret and not cfg.insecure_dev_mode:
+        raise ConfigError(
+            "LIVE_CAPTIONS_SHARED_SECRET is unset. Set it (and send it as "
+            "X-Live-Captions-Secret from every caller), or set "
+            f"{INSECURE_DEV_FLAG}=true for local development only."
+        )
+
 
 def _env(key: str, default: str = "") -> str:
     return os.environ.get(key, default)
@@ -75,4 +108,6 @@ def load() -> Config:
         asr_language=_env("LIVE_ASR_LANGUAGE", "en"),
         redis_url=_env("REDIS_URL", "redis://localhost:16379"),
         max_queue_windows=_env_int("LIVE_MAX_QUEUE_WINDOWS", 8),
+        shared_secret=_env("LIVE_CAPTIONS_SHARED_SECRET", "").strip(),
+        insecure_dev_mode=_insecure_dev_mode(),
     )

@@ -61,6 +61,24 @@ def _arn_safe(arn: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", arn)
 
 
+# A recordingId becomes a path component of the transcript's storage key.
+# LVS mints them as `<ISO-ish timestamp>-<8 hex>` (RecordingManager.js), so a
+# conservative charset that cannot spell a separator or a dot-segment covers
+# every legitimate id. The leading alphanumeric rules out '.', '..' and
+# option-like ids.
+RECORDING_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _valid_recording_id(value: str) -> bool:
+    return bool(RECORDING_ID_PATTERN.fullmatch(value))
+
+
+def _valid_arn_component(arn_safe: str) -> bool:
+    """_arn_safe() already strips separators, but '', '.' and '..' survive it
+    and would still move the key out of its directory."""
+    return arn_safe not in ("", ".", "..")
+
+
 def _unwrap_envelope(body: dict[str, Any]) -> dict[str, Any]:
     """platform-api publishes `transcription:job.queued` through
     event-catalog, which wraps every durable message as
@@ -87,13 +105,20 @@ def _process_message(
     call_id = body.get("callId", "")
     channel_arn = body.get("channelArn", "")
     tracks = body.get("tracks", []) or []
-    if not recording_id or not tracks:
+    ids_ok = (
+        isinstance(recording_id, str)
+        and isinstance(channel_arn, str)
+        and _valid_recording_id(recording_id)
+        and _valid_arn_component(_arn_safe(channel_arn))
+    )
+    if not recording_id or not tracks or not ids_ok:
         # Malformed — log + DLQ via the receive-count threshold. No
         # point retrying; the payload won't change between attempts.
         logger.warn(
             "malformed_message",
             message_id=msg.message_id,
             has_recording_id=bool(recording_id),
+            ids_valid=ids_ok,
             track_count=len(tracks),
         )
         # Delete so it doesn't loop forever — operator can grep the log

@@ -13,11 +13,16 @@ The HTTP handler never blocks on ASR — it appends bytes, maybe enqueues a cut
 window, and returns 200 immediately. ThreadingHTTPServer keeps concurrent
 participant streams from serializing behind each other.
 
+Every POST must carry the shared secret (LIVE_CAPTIONS_SHARED_SECRET) in the
+X-Live-Captions-Secret header; GET /healthz is open. The server refuses to
+start without a secret unless INSECURE_DEV_MODE=true.
+
 Run host-mode:  python -m src.server   (from services/live-captions/)
 """
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import re
@@ -42,6 +47,17 @@ MAX_BODY_BYTES = 1 << 20
 # charset platform-api already enforces on capture/utterance ids, so a caller
 # cannot smuggle anything interesting through it.
 DICTATION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+# Header every ingest POST must carry, holding LIVE_CAPTIONS_SHARED_SECRET.
+SECRET_HEADER = "X-Live-Captions-Secret"
+
+
+def secret_matches(provided: str | None, expected: str) -> bool:
+    """Constant-time comparison. An empty expected secret never matches —
+    the no-secret case is decided by the caller, not by comparing ''."""
+    if not expected or provided is None:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
 def _valid_dictation_id(value: str) -> bool:
@@ -165,13 +181,23 @@ def build_server(
 ) -> tuple[ThreadingHTTPServer, CaptionService]:
     """Build (but do not start) the HTTP server + service. Injectable
     transcriber/emitter/dictation keep this testable without faster-whisper or
-    redis."""
+    redis.
+
+    Raises config.ConfigError when there is no shared secret and insecure dev
+    mode is off."""
+    config_mod.require_ingest_auth(cfg)
+    secret = cfg.shared_secret
     service = CaptionService(cfg, transcriber, emitter)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def do_POST(self):  # noqa: N802 — BaseHTTPRequestHandler API
+            if not self._authorized():
+                # The body is left unread, so the connection cannot be reused.
+                self.close_connection = True
+                self._respond(401, b"unauthorized", close=True)
+                return
             path = self.path.split("?", 1)[0]
             if path == "/pcm":
                 self._do_pcm()
@@ -245,6 +271,13 @@ def build_server(
             self._respond(404, b"not found")
 
         # -- plumbing --------------------------------------------------------
+        def _authorized(self) -> bool:
+            if not secret:
+                # Only reachable under INSECURE_DEV_MODE (build_server refused
+                # otherwise).
+                return True
+            return secret_matches(self.headers.get(SECRET_HEADER), secret)
+
         def _read_body(self) -> bytes | None:
             """Read the request body, or None when it was rejected (response
             already sent). An empty body is b'' and is the caller's problem."""
@@ -263,10 +296,12 @@ def build_server(
             else:
                 self._respond(404, b"not found")
 
-        def _respond(self, code: int, body: bytes) -> None:
+        def _respond(self, code: int, body: bytes, close: bool = False) -> None:
             self.send_response(code)
             self.send_header("Content-Type", "text/plain")
             self.send_header("Content-Length", str(len(body)))
+            if close:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
@@ -292,6 +327,18 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
     cfg = config_mod.load()
+    # Fail before the (slow) model load if ingest would be unauthenticated.
+    try:
+        config_mod.require_ingest_auth(cfg)
+    except config_mod.ConfigError as err:
+        log.error("%s", err)
+        raise SystemExit(2) from err
+    if not cfg.shared_secret:
+        log.warning(
+            "[%s] live-captions is accepting UNAUTHENTICATED /pcm and /dictate/* "
+            "requests. Local development only.",
+            config_mod.INSECURE_DEV_FLAG,
+        )
 
     from .asr import LiveTranscriber  # lazy chain — faster_whisper loads below
 

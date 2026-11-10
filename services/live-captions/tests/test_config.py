@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src import config  # noqa: E402
@@ -52,3 +54,42 @@ def test_overrides():
     assert cfg.asr_language == "de"
     assert cfg.redis_url == "redis://redis.svc:6379"
     assert cfg.max_queue_windows == 4
+
+
+def test_ingest_auth_defaults_are_closed():
+    with patch.dict(os.environ, {}, clear=True):
+        cfg = config.load()
+    assert cfg.shared_secret == ""
+    assert cfg.insecure_dev_mode is False
+    with pytest.raises(config.ConfigError):
+        config.require_ingest_auth(cfg)
+
+
+def test_shared_secret_satisfies_ingest_auth():
+    with patch.dict(os.environ, {"LIVE_CAPTIONS_SHARED_SECRET": "abc"}, clear=True):
+        cfg = config.load()
+    assert cfg.shared_secret == "abc"
+    config.require_ingest_auth(cfg)
+
+
+@pytest.mark.parametrize("flag", ["true", "TRUE", " true "])
+def test_insecure_dev_mode_flag(flag):
+    with patch.dict(os.environ, {"INSECURE_DEV_MODE": flag}, clear=True):
+        cfg = config.load()
+    assert cfg.insecure_dev_mode is True
+    config.require_ingest_auth(cfg)
+
+
+@pytest.mark.parametrize("flag", ["1", "yes", "false", ""])
+def test_insecure_dev_mode_only_accepts_true(flag):
+    with patch.dict(os.environ, {"INSECURE_DEV_MODE": flag}, clear=True):
+        assert config.load().insecure_dev_mode is False
+
+
+def test_insecure_dev_mode_ignored_in_production():
+    env = {"INSECURE_DEV_MODE": "true", "NODE_ENV": "production"}
+    with patch.dict(os.environ, env, clear=True):
+        cfg = config.load()
+    assert cfg.insecure_dev_mode is False
+    with pytest.raises(config.ConfigError):
+        config.require_ingest_auth(cfg)

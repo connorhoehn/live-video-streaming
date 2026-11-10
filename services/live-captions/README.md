@@ -99,6 +99,29 @@ window is dropped with a warning — live captions must stay live.
 | `LIVE_ASR_LANGUAGE`        | `en`                       | language hint (empty = auto-detect)        |
 | `REDIS_URL`                | `redis://localhost:16379`  | Redis for caption PUBLISH                  |
 | `LIVE_MAX_QUEUE_WINDOWS`   | `8`                        | ASR queue bound (drop-oldest beyond)       |
+| `LIVE_CAPTIONS_SHARED_SECRET` | empty                  | required; every POST must send it as `X-Live-Captions-Secret` |
+| `INSECURE_DEV_MODE`        | unset                      | `true` (and `NODE_ENV` not `production`) lets the server start with no secret; local dev only |
+
+## Authentication
+
+Every `POST` (`/pcm`, `/dictate/pcm`, `/dictate/end`, `/dictate/cancel`)
+must carry the shared secret:
+
+```
+X-Live-Captions-Secret: <LIVE_CAPTIONS_SHARED_SECRET>
+```
+
+It is compared in constant time; a missing or wrong value gets `401` and the
+connection is closed. `GET /healthz` needs no secret.
+
+The server refuses to start when `LIVE_CAPTIONS_SHARED_SECRET` is unset,
+unless `INSECURE_DEV_MODE=true` (the same switch the Node services use, and
+likewise ignored when `NODE_ENV=production`). In that mode, with no secret
+set, ingest is unauthenticated and a warning is logged at start-up; if a
+secret is set it is still required.
+
+Callers: the LVS `webhook-pcm` tap (POSTs `/pcm`) and platform-api's
+voice-capture route (`/pcm` and `/dictate/*`). Both must send the header.
 
 ## Run it (host-mode)
 
@@ -106,7 +129,9 @@ window is dropped with a warning — live captions must stay live.
 cd services/live-captions
 python3.11 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-.venv/bin/python -m src.server
+LIVE_CAPTIONS_SHARED_SECRET=<secret> .venv/bin/python -m src.server
+# or, for a throwaway local session with no auth:
+INSECURE_DEV_MODE=true .venv/bin/python -m src.server
 ```
 
 First boot downloads the whisper model; the model is loaded once and stays

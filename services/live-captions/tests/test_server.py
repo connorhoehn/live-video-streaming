@@ -100,6 +100,10 @@ def make_cfg(port=0, window_seconds=1.0):
         asr_language=base.asr_language,
         redis_url=base.redis_url,
         max_queue_windows=base.max_queue_windows,
+        # Auth is covered in test_server_auth.py; these tests exercise the
+        # caption path itself, so run them in insecure dev mode.
+        shared_secret="",
+        insecure_dev_mode=True,
     )
 
 

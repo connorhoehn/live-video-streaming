@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src import config  # noqa: E402
@@ -66,3 +68,44 @@ def test_s3_endpoint_empty_string_becomes_none():
     with patch.dict(os.environ, {"S3_ENDPOINT": ""}, clear=True):
         cfg = config.load()
     assert cfg.s3_endpoint is None
+
+
+def test_token_origins_default_to_lvs_base_url_origin():
+    with patch.dict(os.environ, {}, clear=True):
+        cfg = config.load()
+    assert cfg.lvs_token_origins == ("http://host.docker.internal:3901",)
+    with patch.dict(os.environ, {"LVS_BASE_URL": "https://LVS.example/api/"}, clear=True):
+        cfg = config.load()
+    assert cfg.lvs_token_origins == ("https://lvs.example:443",)
+
+
+def test_token_origins_explicit_list_replaces_default():
+    env = {
+        "LVS_BASE_URL": "http://127.0.0.1:3901",
+        "LVS_TOKEN_ORIGINS": "http://lvs-0.lvs:3901, http://lvs-1.lvs:3901",
+    }
+    with patch.dict(os.environ, env, clear=True):
+        cfg = config.load()
+    assert cfg.lvs_token_origins == ("http://lvs-0.lvs:3901", "http://lvs-1.lvs:3901")
+
+
+def test_token_origins_empty_when_lvs_base_url_blank():
+    with patch.dict(os.environ, {"LVS_BASE_URL": ""}, clear=True):
+        cfg = config.load()
+    assert cfg.lvs_token_origins == ()
+
+
+def test_token_origins_reject_non_http_entries():
+    with patch.dict(os.environ, {"LVS_TOKEN_ORIGINS": "file:///etc"}, clear=True):
+        with pytest.raises(ValueError):
+            config.load()
+
+
+def test_s3_allowed_buckets_default_and_override():
+    with patch.dict(os.environ, {"S3_BUCKET": "recs"}, clear=True):
+        assert config.load().s3_allowed_buckets == ("recs",)
+    with patch.dict(os.environ, {}, clear=True):
+        assert config.load().s3_allowed_buckets == ()
+    env = {"S3_BUCKET": "recs", "S3_ALLOWED_BUCKETS": "recs,legacy-recs"}
+    with patch.dict(os.environ, env, clear=True):
+        assert config.load().s3_allowed_buckets == ("recs", "legacy-recs")

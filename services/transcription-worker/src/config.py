@@ -47,6 +47,12 @@ class Config:
     # Admin token for the LVS segments endpoint. Required when LVS auth
     # is enabled.
     lvs_admin_token: str
+    # Origins (scheme://host:port, exact match) the admin token may be sent
+    # to. Track URLs come off the queue, so the token must never follow a
+    # URL to an arbitrary host. Default: the origin of lvs_base_url.
+    lvs_token_origins: tuple[str, ...]
+    # Buckets an s3:// track URL may name. Default: (s3_bucket,).
+    s3_allowed_buckets: tuple[str, ...]
 
     # ----- Engine seam ------------------------------------------------------
     # Which ASR engine to run. 'faster-whisper' (default — the in-cluster
@@ -94,7 +100,40 @@ def _env_int(key: str, default: int) -> int:
     return int(raw) if raw else default
 
 
+def _env_list(key: str) -> tuple[str, ...] | None:
+    """Comma-separated list, or None when the var is unset/blank."""
+    raw = os.environ.get(key, "").strip()
+    if not raw:
+        return None
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
+def _token_origins(lvs_base_url: str) -> tuple[str, ...]:
+    from .storage import origin_of  # storage does not import config
+
+    explicit = _env_list("LVS_TOKEN_ORIGINS")
+    entries = explicit if explicit is not None else ((lvs_base_url,) if lvs_base_url else ())
+    origins = []
+    for entry in entries:
+        origin = origin_of(entry)
+        if origin is None:
+            raise ValueError(
+                f"LVS_TOKEN_ORIGINS / LVS_BASE_URL entry is not an http(s) origin: {entry!r}"
+            )
+        origins.append(origin)
+    return tuple(origins)
+
+
+def _allowed_buckets(s3_bucket: str) -> tuple[str, ...]:
+    explicit = _env_list("S3_ALLOWED_BUCKETS")
+    if explicit is not None:
+        return explicit
+    return (s3_bucket,) if s3_bucket else ()
+
+
 def load() -> Config:
+    lvs_base_url = _env("LVS_BASE_URL", "http://host.docker.internal:3901")
+    s3_bucket = _env("S3_BUCKET", "")
     return Config(
         mq_url=_env("MQ_URL", "http://mq-message-queue:3000"),
         mq_wait_seconds=_env_int("MQ_WAIT_SECONDS", 20),
@@ -109,12 +148,14 @@ def load() -> Config:
         summaries_queue=_env("MQ_SUMMARIES_QUEUE", "transcription-transcript-ready"),
         destination=_env("RECORDING_DESTINATION", "local"),
         recording_dir=_env("RECORDING_DIR", "/recordings"),
-        s3_bucket=_env("S3_BUCKET", ""),
+        s3_bucket=s3_bucket,
         s3_endpoint=_env("S3_ENDPOINT") or None,
         s3_region=_env("S3_REGION", "us-east-1"),
         s3_prefix=_env("S3_PREFIX", ""),
-        lvs_base_url=_env("LVS_BASE_URL", "http://host.docker.internal:3901"),
+        lvs_base_url=lvs_base_url,
         lvs_admin_token=_env("LVS_ADMIN_TOKEN", ""),
+        lvs_token_origins=_token_origins(lvs_base_url),
+        s3_allowed_buckets=_allowed_buckets(s3_bucket),
         engine=_env("TRANSCRIPTION_ENGINE", "faster-whisper"),
         osw_bin=_env(
             "OPENSUPERWHISPER_BIN",

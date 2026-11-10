@@ -52,6 +52,8 @@ explicit estimate rather than per-person timing.
 | `S3_BUCKET`, `S3_ENDPOINT`, `S3_REGION`, `S3_PREFIX` | — | When `s3` |
 | `LVS_BASE_URL` | `http://host.docker.internal:3901` | For fetching mp4s by HTTP URL |
 | `LVS_ADMIN_TOKEN` | empty | Bearer for LVS segments endpoint (when set) |
+| `LVS_TOKEN_ORIGINS` | origin of `LVS_BASE_URL` | Comma-separated `scheme://host:port` list. `LVS_ADMIN_TOKEN` is sent only to these origins (exact scheme+host+port match); any other http(s) track URL is fetched with no Authorization header. Token-bearing requests follow redirects only to origins in this list. Set it when LVS track URLs use a host other than `LVS_BASE_URL` (e.g. per-pod DNS names). |
+| `S3_ALLOWED_BUCKETS` | `S3_BUCKET` | Comma-separated buckets an `s3://` track URL may name; anything else is refused |
 | `WHISPER_MODEL` | `distil-large-v3` | tiny/base/small/medium/large-v3/distil-large-v3 |
 | `WHISPER_COMPUTE_TYPE` | `int8` | int8 for CPU, fp16/fp32 for GPU paths |
 | `WHISPER_BEAM_SIZE` | `5` | Lower = faster, slightly less accurate |
@@ -60,12 +62,26 @@ explicit estimate rather than per-person timing.
 | `MAX_MESSAGES_BEFORE_EXIT` | `0` | 0 = run forever; useful for graceful pod recycle |
 | `LOG_LEVEL` | `INFO` | DEBUG / INFO / WARN / ERROR |
 
+### What a queued job can make the worker read
+
+Track URLs and ids come off the queue, so the worker treats them as untrusted:
+
+- `file://` URLs and bare keys must resolve (symlinks included) inside
+  `RECORDING_DIR`. Host-absolute LVS paths are still remapped onto
+  `RECORDING_DIR` by their last three components, under the same check.
+- `transcript.json` is only ever written inside `RECORDING_DIR` (local) or
+  `S3_BUCKET` (s3).
+- `recordingId` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, and
+  `channelArn` must not sanitise to `''`, `.` or `..`. A job that fails
+  either check is logged as `malformed_message` and deleted.
+
 ## Failure handling
 
 - **Recoverable** (`StorageError`, `AudioError`, network timeouts): message
   NOT deleted — MQ redelivers after visibility timeout. After 3 receives
   the MQ redrive policy moves it to the DLQ.
-- **Malformed payload** (missing `recordingId` or `tracks`): message
+- **Malformed payload** (missing `recordingId` or `tracks`, or an unsafe
+  `recordingId` / `channelArn`): message
   deleted immediately to avoid an infinite loop. Look for
   `malformed_message` log lines.
 - **Unexpected exceptions**: caught at the loop level. Logged with stack;

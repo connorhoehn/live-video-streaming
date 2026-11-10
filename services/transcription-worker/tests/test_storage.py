@@ -102,6 +102,7 @@ def test_build_local_when_destination_local(tmp_path):
         recording_dir=str(tmp_path),
         lvs_base_url="http://lvs:3901",
         lvs_admin_token="t",
+        lvs_token_origins=("http://lvs:3901",),
     )
     backend = build(cfg)
     assert isinstance(backend, LocalBackend)
