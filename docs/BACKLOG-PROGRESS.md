@@ -1,6 +1,21 @@
 # Backlog progress
 
-Tracks work against `docs/BACKLOG.md`. Commits are local on `main` and not pushed.
+Tracks work against `docs/BACKLOG.md`.
+
+## Current state (2026-11-11)
+
+Everything is pushed to `origin/main` in all five repos: live-video-streaming, platform-api (`0340699`), realtime-examples (`c45ffb31`, 0.2.14), realtime-modules (`2ac91c8`, 0.148.0) and ui-components (`0879a6ccd`, 2.522.0). The summary below was written when the overnight loop ended and predates the push; where it says "local" or "not pushed", that is no longer true. The Done table is current up to the publish-control work.
+
+Work after the last Done row, all in the sibling repos:
+- ui-components 2.521.0 and 2.522.0: disabled call controls stay keyboard-reachable and show their reason, the camera-off tile and notice meet contrast, and long names, notices and tabs no longer get cut off.
+- realtime-examples: consumes those releases; the dev server no longer renders blank (the `node:module` stub now applies to dev as well as build).
+
+Still open:
+- distributed-core refuses unsigned cluster messages when a node binds `0.0.0.0` on a host with any public address, and a global IPv6 address counts. The gateway's `src/cluster/cluster-bootstrap.ts` binds `0.0.0.0` without keys, so its cluster will not form on such a host. The two-node test in realtime-examples works around it by simulating pod interfaces; the real fix is in distributed-core and has not been made.
+- `LIVE_CAPTIONS_SHARED_SECRET` must be set wherever platform-api runs.
+- `ui/` here still vendors ui-components 2.520.0.
+- SCALE-* items are deferred.
+- The hangout demo publishes the camera twice, and the app toast truncates the long "host turned off your camera" message.
 
 ## Summary (2026-11-10, loop ended)
 
