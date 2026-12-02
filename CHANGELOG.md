@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.0.0 — 2026-12-01 — the audit backlog sweep; event-catalog 0.10.9, distributed-core 0.52.0
+
+Releases the audit backlog work of 9 to 11 November (`docs/BACKLOG.md`, item by item with commits in `docs/BACKLOG-PROGRESS.md`). Major because API-7 removes the legacy transports API and several routes now refuse what they used to accept.
+
+- Security: chat tokens bound to their channel; stage and chat tokens typed and accepted only where they belong; WHIP identity taken from the token; signed inter-pod hops; signing keys shared across the fleet; capped token TTLs; recording paths guarded; tap destinations checked; live-captions ingest authenticated.
+- API: rate limits on every sensitive route keyed on verified identity; legacy transports API removed (API-7); paginated lists and channel PATCH with tags; shared webhook subscriptions with dead letters and a timestamped signature; chat size, rate, connection limits and slow mode; chat moderation control plane; participants, publish revoke and grant, viewer-session revocation, playback restrictions.
+- Media and recording: encoder reconnect takes over a broadcast; WHIP codec negotiation; timed metadata reaches HLS viewers; clips; server-side active speaker; recordings kept when an upload fails, played back from storage, per-recording retention; stream quota slots.
+- Operations: SIGTERM drains sessions; real health probes; Redis reconnect; transcription worker dead-letters and heartbeats; Kubernetes manifest follow-ups; ESLint with defect-finding rules; boot smoke test.
+- SDK and admin UI: lvs-client and lvs-react follow the server's identity and drain rules and gain a chat client; the admin UI is on the component library (vendored tarballs).
+- Pins move: event-catalog 0.10.7 to 0.10.9 (2b7bcc30), distributed-core 0.51.2 to 0.52.0 (db7d7299).
+
 ## 2.0.4 — 2026-11-08 — event-catalog 0.10.7
 
 event-catalog pin moves from 0.3.59 to 0.10.7 (a045aca3), whose client signs audience-bound service auth. No code change.

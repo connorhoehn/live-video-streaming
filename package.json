@@ -1,6 +1,6 @@
 {
   "name": "mediasoup-streaming-cluster",
-  "version": "2.0.4",
+  "version": "3.0.0",
   "engines": {
     "node": ">=20"
   },
@@ -23,12 +23,12 @@
     "@aws-sdk/client-cloudwatch": "^3.600.0",
     "@aws-sdk/client-s3": "^3.600.0",
     "@aws-sdk/lib-storage": "^3.1064.0",
-    "@connorhoehn/event-catalog": "github:connorhoehn/event-catalog#a045aca3c2960361ba7a1a47659219a382e00724",
+    "@connorhoehn/event-catalog": "github:connorhoehn/event-catalog#2b7bcc3062d2732f76fae8be8082560fd2ab5f39",
     "@opentelemetry/auto-instrumentations-node": "^0.77.0",
     "@opentelemetry/exporter-trace-otlp-http": "^0.219.0",
     "@opentelemetry/sdk-node": "^0.219.0",
     "cors": "^2.8.5",
-    "distributed-core": "github:connorhoehn/distributed-core#5ff83f5c77a9dd4da0d55437b128a847e1c77a79",
+    "distributed-core": "github:connorhoehn/distributed-core#db7d7299cf9442771159ea5412b090de0cb956b4",
     "express": "^4.18.2",
     "jose": "^6.2.3",
     "jsonwebtoken": "^9.0.2",
