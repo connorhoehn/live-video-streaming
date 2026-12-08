@@ -17,6 +17,7 @@ import {
 } from '@connorhoehn/ui-components/shared';
 import { useThemeMode } from '../hooks/useThemeMode';
 import { useErrorBanner } from '../components/UIProvider';
+import { TokenGate } from '../components/TokenGate';
 
 /**
  * Local-dev only: derive which SFU pod this tab is bound to from the
@@ -89,7 +90,9 @@ export function DashboardLayout() {
         />
       }
     >
-      <Outlet />
+      <TokenGate>
+        <Outlet />
+      </TokenGate>
     </AppShell>
   );
 }

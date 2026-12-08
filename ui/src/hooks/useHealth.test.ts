@@ -116,19 +116,15 @@ describe('useHealth', () => {
     );
   });
 
-  it('falls back to "admin" token when admin-bearer is absent from localStorage', async () => {
+  it('sends no bearer at all when admin-bearer is absent (no default token)', async () => {
     const fetchMock = mockFetch({ nodeId: 'n', uptime: 0 });
     vi.stubGlobal('fetch', fetchMock);
     renderHook(() => useHealth());
 
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
 
-    expect(fetchMock).toHaveBeenCalledWith(
-      '/api/health',
-      expect.objectContaining({
-        headers: expect.objectContaining({ Authorization: 'Bearer admin' }),
-      })
-    );
+    const [, init] = fetchMock.mock.calls[0];
+    expect(init.headers).toEqual({});
   });
 
   it('re-polls after the interval elapses', async () => {

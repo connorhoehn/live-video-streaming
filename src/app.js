@@ -139,6 +139,15 @@ class Application {
         throw err;
       }
 
+      // A guessable ADMIN_TOKEN ('admin', anything short) refuses to boot
+      // unless INSECURE_DEV_MODE=true (local development only).
+      try {
+        require('./config/adminToken').assertAdminTokenStrong(process.env, (line) => log.warn(line));
+      } catch (err) {
+        log.fatal({ err: err.message }, 'ADMIN_TOKEN too weak — aborting boot');
+        throw err;
+      }
+
       // Initialize MediaSoup
       await this.initializeMediaSoup();
 

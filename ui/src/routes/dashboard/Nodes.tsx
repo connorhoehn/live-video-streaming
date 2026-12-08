@@ -27,6 +27,7 @@ import {
 import { ApiError, api, proxyFetch, type CleanupReport, type NodeHealth, type NodeInfo } from '../../lib/api';
 import { usePolling } from '../../hooks/usePolling';
 import { useUI } from '../../components/UIProvider';
+import { authHeaders } from '../../lib/storage';
 
 interface NodeCard {
   node: NodeInfo;
@@ -118,9 +119,9 @@ async function fetchNodeData(n: NodeInfo): Promise<NodeCard> {
   if (n.self) {
     // Self node: call local endpoints directly
     const [h, p] = await Promise.all([
-      fetch('/api/health', { headers: { Authorization: `Bearer ${localStorage.getItem('admin-bearer') || 'admin'}` } })
+      fetch('/api/health', { headers: authHeaders() })
         .then(r => r.ok ? r.json() as Promise<NodeHealth> : null).catch(() => null),
-      fetch('/api/mesh/pipe/producers', { headers: { Authorization: `Bearer ${localStorage.getItem('admin-bearer') || 'admin'}` } })
+      fetch('/api/mesh/pipe/producers', { headers: authHeaders() })
         .then(r => r.ok ? r.json() : null).catch(() => null),
     ]);
     health = h;

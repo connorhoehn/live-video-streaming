@@ -6,6 +6,7 @@
 
 import { useCallback, useMemo } from 'react';
 import { usePolling } from './usePolling';
+import { authHeaders } from '../lib/storage';
 
 interface HealthSnapshot {
   healthy: boolean;
@@ -24,13 +25,12 @@ interface RawHealth {
 const POLL_MS = 3000;
 
 async function fetchHealth(): Promise<HealthSnapshot> {
-  const token = localStorage.getItem('admin-bearer') || 'admin';
   const t0 = performance.now();
   let raw: RawHealth = {};
   let healthy = false;
   try {
     const r = await fetch('/api/health', {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: authHeaders(),
     });
     healthy = r.ok;
     if (r.ok) {

@@ -37,7 +37,7 @@ describe('ApiError', () => {
 });
 
 describe('call() — auth header', () => {
-  it('uses "admin" as the default bearer token', async () => {
+  it('sends no bearer when no token is stored (there is no default token)', async () => {
     fetchMock.mockResolvedValue(resp([]));
     await api.listChannels();
     expect(fetchMock).toHaveBeenCalledWith(
@@ -47,7 +47,7 @@ describe('call() — auth header', () => {
       })
     );
     const headers: Headers = fetchMock.mock.calls[0][1].headers;
-    expect(headers.get('Authorization')).toBe('Bearer admin');
+    expect(headers.get('Authorization')).toBeNull();
   });
 
   it('uses the stored admin-bearer token when present', async () => {
@@ -111,21 +111,15 @@ describe('call() — response handling', () => {
   });
 });
 
-describe('call() — 401 retry', () => {
-  it('clears the token and retries once on a 401 response', async () => {
+describe('call() — 401', () => {
+  it('clears a refused token and throws, with no retry on a fallback token', async () => {
     lsStore['admin-bearer'] = 'expired-tok';
-    fetchMock
-      .mockResolvedValueOnce(new Response('Unauthorized', { status: 401 }))
-      .mockResolvedValueOnce(resp([]));
+    fetchMock.mockResolvedValueOnce(new Response('Unauthorized', { status: 401 }));
 
-    await api.listChannels();
+    await expect(api.listChannels()).rejects.toMatchObject({ status: 401 });
 
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    // token should be cleared after the 401
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(lsStore['admin-bearer']).toBeUndefined();
-    // second request uses the fallback 'admin' token
-    const secondHeaders: Headers = fetchMock.mock.calls[1][1].headers;
-    expect(secondHeaders.get('Authorization')).toBe('Bearer admin');
   });
 });
 

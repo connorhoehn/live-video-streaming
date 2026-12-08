@@ -10,6 +10,7 @@ import {
   EmptyState,
   type DashboardPanel,
 } from '@connorhoehn/ui-components/shared';
+import { authHeaders } from '../../lib/storage';
 
 interface MetricLine {
   name: string;
@@ -108,7 +109,7 @@ export function Metrics() {
   async function fetchMetrics() {
     try {
       const r = await fetch('/api/metrics', {
-        headers: { Authorization: `Bearer ${localStorage.getItem('admin-bearer') ?? 'admin'}` },
+        headers: authHeaders(),
       });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const text = await r.text();

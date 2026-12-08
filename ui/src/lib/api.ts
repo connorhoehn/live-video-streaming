@@ -2,6 +2,8 @@
 // public/admin/shared/api.js so we can swap the vanilla Studio for this SPA
 // without server-side changes.
 
+import { getToken, clearToken } from './storage';
+
 export class ApiError extends Error {
   /**
    * Parsed response body when the server returned application/json (e.g.
@@ -16,12 +18,6 @@ export class ApiError extends Error {
   }
 }
 
-function getToken() {
-  return localStorage.getItem('admin-bearer') || 'admin';
-}
-function clearToken() {
-  localStorage.removeItem('admin-bearer');
-}
 
 interface CallOpts extends Omit<RequestInit, 'body'> {
   body?: unknown;
@@ -29,7 +25,10 @@ interface CallOpts extends Omit<RequestInit, 'body'> {
 
 async function call<T = unknown>(path: string, opts: CallOpts = {}, auth?: string): Promise<T> {
   const headers = new Headers(opts.headers);
-  headers.set('Authorization', `Bearer ${auth ?? getToken()}`);
+  // No stored token means no bearer at all (never a default): the server
+  // answers 401 and the dashboard shows its sign-in state.
+  const bearer = auth ?? getToken();
+  if (bearer) headers.set('Authorization', `Bearer ${bearer}`);
   let body: BodyInit | undefined;
   if (opts.body !== undefined) {
     if (typeof opts.body === 'string' || opts.body instanceof FormData || opts.body instanceof Blob) {
@@ -42,11 +41,9 @@ async function call<T = unknown>(path: string, opts: CallOpts = {}, auth?: strin
   let r: Response;
   try { r = await fetch(path, { ...opts, headers, body }); }
   catch (e) { throw new ApiError(`Network error: ${(e as Error).message}`, 0, path); }
-  if (r.status === 401 && !auth) {
-    clearToken();
-    // retry once with the default token (mirrors vanilla api()'s behavior)
-    return call<T>(path, opts, getToken());
-  }
+  // A stored token the server refuses is dropped, which brings the sign-in
+  // state back; there is no fallback token to retry with.
+  if (r.status === 401 && !auth && bearer) clearToken();
   if (!r.ok) {
     const text = await r.text().catch(() => '');
     let parsed: unknown = undefined;
@@ -383,8 +380,10 @@ export const api = {
     streamKeyCall<unknown>(arn, `/api/channels/${encodeURIComponent(arn)}/thumbnail-config`, { method: 'PUT', body }),
   addTap:         (arn: string, destination: { type: string; target?: string; url?: string }) =>
     streamKeyCall<Tap>(arn, `/api/channels/${encodeURIComponent(arn)}/taps`, { method: 'POST', body: { destination } }),
+  // The admin token, never a saved stream key: a stream key may delete only
+  // the taps a stream key made, and this list shows operator taps too.
   deleteTap:      (arn: string, tapId: string) =>
-    streamKeyCall<unknown>(arn, `/api/channels/${encodeURIComponent(arn)}/taps/${encodeURIComponent(tapId)}`, { method: 'DELETE' }),
+    call<unknown>(`/api/channels/${encodeURIComponent(arn)}/taps/${encodeURIComponent(tapId)}`, { method: 'DELETE' }),
 };
 
 // Mesh proxy fetcher — pod IPs are not browser-reachable, so we proxy through

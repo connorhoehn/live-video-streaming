@@ -90,8 +90,15 @@ spec:
               value: redis://redis.partition-test.svc.cluster.local:6377
             - name: SEED_NODES
               value: "sfu-0.sfu.partition-test.svc.cluster.local:4101,sfu-1.sfu.partition-test.svc.cluster.local:4102,sfu-2.sfu.partition-test.svc.cluster.local:4103"
+            # The SFU refuses to boot with a guessable ADMIN_TOKEN (3.0.2).
+            # Copy the live-streaming admin-token Secret (hack/genadmin.sh)
+            # into this namespace; validate-partition.sh reads that one.
             - name: ADMIN_TOKEN
-              value: "admin"
+              valueFrom:
+                secretKeyRef:
+                  name: admin-token
+                  key: token
+                  optional: false
           ports:
             - name: http
               containerPort: 3001

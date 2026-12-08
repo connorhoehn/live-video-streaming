@@ -42,7 +42,7 @@ before(async () => {
   app.use('/api', apiRouter({
     channelStore: {
       get: async (arn) => (arn === ARN ? { arn: ARN, name: 'a', streamKey: 'sk_secret' } : null),
-      resolveByKey: async () => null,
+      resolveByKey: async (key) => (key === 'sk_secret' ? { arn: ARN, name: 'a', streamKey: 'sk_secret' } : null),
       delete: async () => { deleted += 1; return true; },
       rotateKey: async () => ({ arn: ARN, streamKey: 'sk_new' }),
     },
@@ -50,7 +50,13 @@ before(async () => {
     transportManager: { transports: new Map(), getProducer: () => null },
     // Same record shape TapManager.listTaps() / createTap() return: `tapId`.
     tapManager: {
-      listTaps: (arn) => (arn === ARN ? [{ tapId: 'tap_a1', arn: ARN, kinds: ['audio'] }] : []),
+      // tap_a1 an operator made (captions, the assistant's sink), tap_c1 the
+      // channel's stream key made, tap_legacy a record from before createdBy.
+      listTaps: (arn) => (arn === ARN ? [
+        { tapId: 'tap_a1', arn: ARN, kinds: ['audio'], createdBy: 'operator' },
+        { tapId: 'tap_c1', arn: ARN, kinds: ['audio'], createdBy: 'channel' },
+        { tapId: 'tap_legacy', arn: ARN, kinds: ['audio'] },
+      ] : []),
       deleteTap: async (id) => { deletedTaps.push(id); return true; },
     },
     hlsMuxer: { sessions: new Map() },
@@ -163,7 +169,7 @@ describe('credential levels', () => {
     }
     const res = await fetch(`${base}${A}/taps`, { headers: { authorization: `Bearer ${ADMIN}` } });
     assert.equal(res.status, 200);
-    assert.deepEqual((await res.json()).map((t) => t.tapId), ['tap_a1']);
+    assert.deepEqual((await res.json()).map((t) => t.tapId), ['tap_a1', 'tap_c1', 'tap_legacy']);
   });
 
   it('listing taps fails closed when ADMIN_TOKEN is unset', async () => {
@@ -181,6 +187,30 @@ describe('credential levels', () => {
     deletedTaps.length = 0;
     assert.equal(await call('DELETE', `${A}/taps/tap_a1`, { token: ADMIN }), 204);
     assert.deepEqual(deletedTaps, ['tap_a1']);
+  });
+
+  // An operator's tap (live captions, the meeting assistant's sink) must not
+  // be switched off by a stream-key holder or a guest publisher.
+  it("only the admin token may delete an operator's tap; stream key and publisher JWT are 403", async () => {
+    deletedTaps.length = 0;
+    const pub = sign({ arn: ARN, role: 'publisher', participantId: 'guest' });
+    for (const id of ['tap_a1', 'tap_legacy']) {
+      assert.equal(await call('DELETE', `${A}/taps/${id}`, { token: 'sk_secret' }), 403, id);
+      assert.equal(await call('DELETE', `${A}/taps/${id}`, { token: pub }), 403, id);
+    }
+    assert.deepEqual(deletedTaps, []);
+    assert.equal(await call('DELETE', `${A}/taps/tap_legacy`, { token: ADMIN }), 204);
+    assert.deepEqual(deletedTaps, ['tap_legacy']);
+  });
+
+  it('the stream key may delete a tap the stream key created; a publisher JWT may not', async () => {
+    deletedTaps.length = 0;
+    const pub = sign({ arn: ARN, role: 'publisher', participantId: 'guest' });
+    assert.equal(await call('DELETE', `${A}/taps/tap_c1`, { token: pub }), 403);
+    assert.deepEqual(deletedTaps, []);
+    assert.equal(await call('DELETE', `${A}/taps/tap_c1`, { token: 'sk_secret' }), 204);
+    assert.equal(await call('DELETE', `${A}/taps/tap_c1`, { token: ADMIN }), 204);
+    assert.deepEqual(deletedTaps, ['tap_c1', 'tap_c1']);
   });
 
   it("a tap id that is not this channel's is 404 and nothing is deleted", async () => {

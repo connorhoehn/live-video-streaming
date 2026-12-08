@@ -78,6 +78,9 @@ const { TAP_MANAGER_USE_BUCKET } = require('../config/flags');
 const FFMPEG = process.env.FFMPEG_BIN || 'ffmpeg';
 const ANNOUNCED_IP = process.env.MESH_ANNOUNCED_IP || '127.0.0.1';
 
+/** Who made a tap: 'channel' (its stream key) or 'operator' (anything else; fails closed). */
+function tapCreator(v) { return v === 'channel' ? 'channel' : 'operator'; }
+
 function envInt(name, fallback) {
   const n = parseInt(process.env[name], 10);
   return Number.isFinite(n) && n > 0 ? n : fallback;
@@ -554,6 +557,7 @@ class TapManager {
     return {
       tapId: s.tapId, arn: s.arn, kinds: s.kinds, destination: s.destination,
       transcode: s.transcode || null, createdAt: s.createdAt,
+      createdBy: tapCreator(s.createdBy),
     };
   }
 
@@ -802,6 +806,7 @@ class TapManager {
         await this.createTap({
           arn: rec.arn, kinds: rec.kinds,
           destination: rec.destination, transcode: rec.transcode,
+          createdBy: rec.createdBy,
         }, { tapId: rec.tapId, createdAt: rec.createdAt, allowWaiting: Boolean(own) });
         restored += 1;
         if (own && rec.owner && rec.owner !== own.nodeId) {
@@ -900,7 +905,11 @@ class TapManager {
    *   of the persisted record, so a re-armed tap keeps the id the client was
    *   given by POST /taps and can still DELETE it.
    */
-  async createTap({ arn, kinds = ['audio'], destination, transcode }, restore = null) {
+  // `createdBy`: 'channel' when the channel's own stream key made the tap,
+  // otherwise 'operator' (the admin token, or a record from before this field
+  // existed). DELETE lets a stream key remove only 'channel' taps, so a
+  // missing or unknown value fails closed to 'operator'.
+  async createTap({ arn, kinds = ['audio'], destination, transcode, createdBy }, restore = null) {
     if (!arn) throw new Error('arn required');
     if (!destination || !destination.type) throw new Error('destination.type required');
     if (!Array.isArray(kinds) || kinds.length === 0) throw new Error('kinds[] required');
@@ -914,7 +923,10 @@ class TapManager {
       throw new Error(`unsupported destination.type: ${destination.type}`);
     }
 
-    const record = { tapId, arn, kinds, destination, transcode: transcode || null, createdAt };
+    const record = {
+      tapId, arn, kinds, destination, transcode: transcode || null, createdAt,
+      createdBy: tapCreator(createdBy),
+    };
     const s = this._newSession(record);
     try {
       await this._attachMedia(s);
@@ -1456,6 +1468,7 @@ class TapManager {
         tapId: s.tapId, arn: s.arn, kinds: s.kinds,
         destination: s.destination, transcode: s.transcode || null,
         createdAt: s.createdAt,
+        createdBy: tapCreator(s.createdBy),
         state: s.state || 'active',
       });
     }
@@ -1566,6 +1579,7 @@ class TapManager {
       destination: JSON.stringify(rec.destination),
       transcode: JSON.stringify(rec.transcode || null),
       createdAt: rec.createdAt,
+      createdBy: tapCreator(rec.createdBy),
       // The pod running this tap, and when it last said so (ms epoch).
       owner: owner || '',
       ownerSeenAt: String(ownerSeenAt || 0),
@@ -1581,6 +1595,7 @@ class TapManager {
       tapId: data.tapId, arn: data.arn,
       kinds, destination, transcode,
       createdAt: data.createdAt,
+      createdBy: tapCreator(data.createdBy),
       owner: data.owner || '',
       ownerSeenAt: Number(data.ownerSeenAt) || 0,
     };

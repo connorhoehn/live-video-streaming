@@ -45,8 +45,8 @@ describe('getTheme / setTheme', () => {
 });
 
 describe('getToken / setToken / clearToken', () => {
-  it('defaults to "admin" when nothing is stored', () => {
-    expect(getToken()).toBe('admin');
+  it('is empty when nothing is stored (there is no default token)', () => {
+    expect(getToken()).toBe('');
   });
 
   it('returns the stored token after setToken()', () => {
@@ -54,10 +54,10 @@ describe('getToken / setToken / clearToken', () => {
     expect(getToken()).toBe('my-secret');
   });
 
-  it('falls back to "admin" after clearToken()', () => {
+  it('is empty again after clearToken()', () => {
     setToken('tok');
     clearToken();
-    expect(getToken()).toBe('admin');
+    expect(getToken()).toBe('');
   });
 });
 

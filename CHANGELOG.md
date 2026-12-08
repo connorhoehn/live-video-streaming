@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.2 — 2026-12-08 — operator taps need the admin token to delete; no weak admin token
+
+- `DELETE /api/channels/:arn/taps/:id` now checks who made the tap. A tap records `createdBy`: `channel` when the channel's stream key created it, `operator` when the admin token did (also in Redis, so it survives a restore; a record without the field reads as `operator`). The admin token deletes any tap; the stream key deletes only a `channel` tap and gets 403 for an operator's (live captions, the meeting assistant's sink); a publisher JWT, which a guest publisher holds, is 403 as before. With `ADMIN_TOKEN` unset an operator tap's delete answers 500. platform-api live captions and the agent portal's meeting assistant already delete with the admin token; the admin dashboard now does too instead of a saved stream key.
+- The admin dashboard no longer falls back to the bearer `admin` when no token is stored. It sends no bearer and shows an "Admin token needed" sign-in state; a stored token the server refuses (401) is cleared, which brings the sign-in state back.
+- The server refuses to start when `ADMIN_TOKEN` is the literal `admin` or shorter than 24 characters (`src/config/adminToken.js`), unless `INSECURE_DEV_MODE=true` outside production, which logs a warning and goes on. An unset token is unchanged (admin routes answer 500). `k8s/partition-test.yaml` now reads `ADMIN_TOKEN` from an `admin-token` Secret instead of the literal `admin`.
+
 ## 3.0.1 — 2026-12-08 — tap listing is operator only
 
 `GET /api/channels/:arn/taps` now needs the admin token. It used to admit any publisher-level credential for the channel (stream key, or a publisher JWT, which a guest publisher holds), and a tap destination can carry a secret in its path, such as a per-call sink token. Without a bearer it answers 401, with any other bearer 403, and with `ADMIN_TOKEN` unset 500. Creating and deleting taps are unchanged. Every known caller (platform-api live captions, the agent portal's meeting assistant, the admin dashboard) already sends the admin token.

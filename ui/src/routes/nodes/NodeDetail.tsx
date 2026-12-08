@@ -17,6 +17,7 @@ import { usePolling } from '../../hooks/usePolling';
 import { useClusterEvents } from '../../hooks/useClusterEvents';
 import { useRouteBreadcrumbs } from '../../hooks/useRouteBreadcrumbs';
 import { ClusterEventLog } from '../../components/ClusterEventLog';
+import { authHeaders } from '../../lib/storage';
 
 interface NodeState {
   nodeId: string;
@@ -33,8 +34,8 @@ async function fetchNodeState(nodeId: string): Promise<NodeState> {
 
   if (isSelf) {
     [debugState, health] = await Promise.all([
-      fetch('/api/debug/state', { headers: { Authorization: `Bearer ${localStorage.getItem('admin-bearer') || 'admin'}` } }).then(r => r.json()).catch(() => null),
-      fetch('/api/health', { headers: { Authorization: `Bearer ${localStorage.getItem('admin-bearer') || 'admin'}` } }).then(r => r.json()).catch(() => null),
+      fetch('/api/debug/state', { headers: authHeaders() }).then(r => r.json()).catch(() => null),
+      fetch('/api/health', { headers: authHeaders() }).then(r => r.json()).catch(() => null),
     ]);
   } else {
     [debugState, health] = await Promise.all([

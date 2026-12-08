@@ -16,9 +16,27 @@ export function getTheme(): Theme {
 }
 export function setTheme(t: Theme): void { localStorage.setItem(THEME_KEY, t); }
 
-export function getToken(): string  { return localStorage.getItem(TOKEN_KEY) || 'admin'; }
-export function setToken(t: string): void  { localStorage.setItem(TOKEN_KEY, t); }
-export function clearToken(): void { localStorage.removeItem(TOKEN_KEY); }
+// The admin token the operator pasted in. There is no default: with none
+// stored the dashboard sends no bearer and shows the sign-in state
+// (TokenGate). Setting or clearing it fires TOKEN_EVENT so the gate reacts.
+export const TOKEN_EVENT = 'admin-bearer-change';
+export function getToken(): string {
+  try { return localStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; }
+}
+export function hasToken(): boolean { return getToken() !== ''; }
+export function setToken(t: string): void {
+  localStorage.setItem(TOKEN_KEY, t);
+  window.dispatchEvent(new Event(TOKEN_EVENT));
+}
+export function clearToken(): void {
+  try { localStorage.removeItem(TOKEN_KEY); } catch { /* storage blocked */ }
+  window.dispatchEvent(new Event(TOKEN_EVENT));
+}
+/** `{ Authorization: 'Bearer …' }` when a token is stored, otherwise `{}`. */
+export function authHeaders(): Record<string, string> {
+  const t = getToken();
+  return t ? { Authorization: `Bearer ${t}` } : {};
+}
 
 function loadKeys(): Record<string, string> {
   try { return JSON.parse(localStorage.getItem(KEYS_KEY) || '{}'); }

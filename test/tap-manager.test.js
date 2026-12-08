@@ -1522,6 +1522,24 @@ async function testLiveCaptionsOriginMatching() {
   }
 }
 
+// D-11: who made a tap survives Redis and a restore; a missing or unknown
+// value reads as 'operator', so DELETE fails closed for old records.
+async function testCreatedByRoundTrip() {
+  delete require.cache[require.resolve('../src/taps/TapManager')];
+  const TapManager = require('../src/taps/TapManager');
+  const mgr = new TapManager({
+    router: new MockRouter(), transportManager: mockTransportManager(), channelStore: mockChannelStore(),
+    roomManager: mockRoomManager({}), meshPipeManager: mockMeshPipeManager([]), redisMesh: mockRedisMesh(),
+  });
+  const base = { tapId: 'tap_x', arn: 'arn:x', kinds: ['audio'], destination: { type: 'rtp', target: 'h:1' }, transcode: null, createdAt: 't' };
+  const dec = (rec) => mgr._decodeRedis(mgr._encodeRedis(rec)).createdBy;
+  assert.strictEqual(dec({ ...base, createdBy: 'channel' }), 'channel');
+  assert.strictEqual(dec({ ...base, createdBy: 'operator' }), 'operator');
+  assert.strictEqual(dec(base), 'operator', 'no createdBy reads as operator');
+  assert.strictEqual(mgr._decodeRedis({ ...mgr._encodeRedis(base), createdBy: 'bogus' }).createdBy, 'operator');
+  assert.strictEqual(mgr._recordOf({ ...base }).createdBy, 'operator');
+}
+
 async function main() {
   console.log('\n=== TapManager tests (hub#490, self-driven) ===');
   const results = [];
@@ -1534,6 +1552,7 @@ async function main() {
   results.push(await runTest('listTaps filtering by arn', testListTaps));
   results.push(await runTest('NO_PRODUCERS error when channel empty', testNoProducersError));
   results.push(await runTest('Redis persist and restore lifecycle', testRedisPersistAndRestore));
+  results.push(await runTest('createdBy round-trips through Redis; missing fails closed', testCreatedByRoundTrip));
   results.push(await runTest('findProducersForChannel discovers mesh piped producers', testFindProducersForChannelMeshPipe));
   results.push(await runTest('webhook-PCM bytes arrive at stub HTTP sink', testWebhookPcmBytesArriveAtSink));
   results.push(await runTest('tap re-armed after producer churn', testProducerChurnReArm));

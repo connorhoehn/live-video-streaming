@@ -2979,7 +2979,10 @@ module.exports = (deps) => {
       const destError = await tapDestinationError(destination, { operator: isAdminBearer(req.headers.authorization) });
       if (destError) return res.status(400).json({ error: destError });
       try {
-        const tap = await tapManager.createTap({ arn, kinds, destination, transcode });
+        // Record who made it: DELETE lets a stream key remove only the
+        // taps a stream key made, never an operator's (captions, assistant).
+        const createdBy = isAdminBearer(req.headers.authorization) ? 'operator' : 'channel';
+        const tap = await tapManager.createTap({ arn, kinds, destination, transcode, createdBy });
         res.status(201).json(tap);
       } catch (err) {
         if (err && err.code === 'NO_PRODUCERS') return res.status(409).json({ error: err.message });
@@ -3010,7 +3013,13 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  // DELETE /:arn/taps/:id   Bearer streamKey or admin token
+  // DELETE /:arn/taps/:id — the admin token deletes any tap; the channel's
+  // stream key deletes only a tap a stream key created (createdBy
+  // 'channel'). An operator's tap (platform-api live captions, the agent
+  // portal's meeting assistant sink) needs the admin token, so a stream-key
+  // holder cannot switch it off. A publisher JWT (guest publishers hold one)
+  // is not a tap credential at all. Fails closed: no bearer 401, ADMIN_TOKEN
+  // unset 500 for an operator tap, any other credential 403.
   r.delete('/:arn/taps/:id', async (req, res) => {
     try {
       if (!tapManager) return res.status(503).json({ error: 'tap manager not available' });
@@ -3019,8 +3028,12 @@ module.exports = (deps) => {
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       // POST /taps and listTaps() identify a tap by `tapId`.
-      const own = (tapManager.listTaps(arn) || []).some((t) => t && t.tapId === req.params.id);
-      if (!own) return res.status(404).json({ error: 'not found' });
+      const tap = (tapManager.listTaps(arn) || []).find((t) => t && t.tapId === req.params.id);
+      if (!tap) return res.status(404).json({ error: 'not found' });
+      if (tap.createdBy !== 'channel' && !isAdminBearer(req.headers.authorization)) {
+        if (!process.env.ADMIN_TOKEN) return res.status(500).json({ error: 'server misconfigured: ADMIN_TOKEN unset' });
+        return res.status(403).json({ error: 'admin token required to delete an operator tap' });
+      }
       const ok = await tapManager.deleteTap(req.params.id);
       if (!ok) return res.status(404).json({ error: 'not found' });
       res.status(204).end();
