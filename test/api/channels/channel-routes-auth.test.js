@@ -153,6 +153,29 @@ describe('credential levels', () => {
     assert.equal(await call('POST', `${A}/keys/rotate`, { token: ADMIN }), 200);
   });
 
+  // ledger D-11: a tap destination can carry a secret in its path (a
+  // per-call sink token), so only the operator may list taps.
+  it('only the admin token may list taps; every other credential is 403', async () => {
+    const pub = sign({ arn: ARN, role: 'publisher', participantId: 'guest' });
+    const sub = sign({ arn: ARN, role: 'subscriber', participantId: 'v' });
+    for (const token of [pub, sub, 'sk_secret', 'not-a-token']) {
+      assert.equal(await call('GET', `${A}/taps`, { token }), 403);
+    }
+    const res = await fetch(`${base}${A}/taps`, { headers: { authorization: `Bearer ${ADMIN}` } });
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).map((t) => t.tapId), ['tap_a1']);
+  });
+
+  it('listing taps fails closed when ADMIN_TOKEN is unset', async () => {
+    delete process.env.ADMIN_TOKEN;
+    try {
+      assert.equal(await call('GET', `${A}/taps`, { token: ADMIN }), 500);
+      assert.equal(await call('GET', `${A}/taps`, { token: 'anything' }), 500);
+    } finally {
+      process.env.ADMIN_TOKEN = ADMIN;
+    }
+  });
+
   it('a tap is deleted by the tapId the API handed out', async () => {
     // The channel delete above also deleted the channel's taps.
     deletedTaps.length = 0;

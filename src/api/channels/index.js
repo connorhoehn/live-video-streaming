@@ -2988,9 +2988,21 @@ module.exports = (deps) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  // GET /:arn/taps — list taps for this channel (in-process view). Tap
-  // destinations are sink addresses, so publisher-level, not any viewer.
-  r.get('/:arn/taps', publisherAuth, async (req, res) => {
+  // GET /:arn/taps — list taps for this channel (in-process view). Operator
+  // only: a destination is a sink address that can carry a secret in its
+  // path (the agent portal's meeting assistant puts a per-call token there),
+  // and taps are created by operators as well as by the channel's owner, so
+  // a stream key or publisher JWT (which a guest publisher holds) must not
+  // read them. Fails closed: ADMIN_TOKEN unset answers 500, no bearer 401,
+  // any other bearer 403. Every caller in the stack (platform-api captions,
+  // the agent portal, this repo's dashboard) presents the admin token.
+  function tapListAuth(req, res, next) {
+    if (!process.env.ADMIN_TOKEN) return res.status(500).json({ error: 'server misconfigured: ADMIN_TOKEN unset' });
+    if (!/^Bearer\s+\S/i.test(req.headers.authorization || '')) return res.status(401).json({ error: 'missing bearer token' });
+    if (!presentsAdminToken(req)) return res.status(403).json({ error: 'admin token required to list taps' });
+    return next();
+  }
+  r.get('/:arn/taps', tapListAuth, async (req, res) => {
     try {
       if (!tapManager) return res.json([]);
       const arn = decodeURIComponent(req.params.arn);

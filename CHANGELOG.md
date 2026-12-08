@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.0.1 — 2026-12-08 — tap listing is operator only
+
+`GET /api/channels/:arn/taps` now needs the admin token. It used to admit any publisher-level credential for the channel (stream key, or a publisher JWT, which a guest publisher holds), and a tap destination can carry a secret in its path, such as a per-call sink token. Without a bearer it answers 401, with any other bearer 403, and with `ADMIN_TOKEN` unset 500. Creating and deleting taps are unchanged. Every known caller (platform-api live captions, the agent portal's meeting assistant, the admin dashboard) already sends the admin token.
+
 ## 3.0.0 — 2026-12-01 — the audit backlog sweep; event-catalog 0.10.9, distributed-core 0.52.0
 
 Releases the audit backlog work of 9 to 11 November (`docs/BACKLOG.md`, item by item with commits in `docs/BACKLOG-PROGRESS.md`). Major because API-7 removes the legacy transports API and several routes now refuse what they used to accept.
