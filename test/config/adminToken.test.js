@@ -5,7 +5,7 @@ const { describe, it } = require('node:test');
 const assert = require('assert');
 const { MIN_ADMIN_TOKEN_LENGTH, adminTokenWeakness, assertAdminTokenStrong } = require('../../src/config/adminToken');
 
-const STRONG = 'x'.repeat(MIN_ADMIN_TOKEN_LENGTH);
+const STRONG = 'k3Jx9qPz2mWv8RtL5nYb7cHd';
 
 describe('adminTokenWeakness', () => {
   it("flags the literal 'admin' and short tokens", () => {
@@ -42,3 +42,18 @@ describe('assertAdminTokenStrong', () => {
     assert.deepStrictEqual(lines, []);
   });
 });
+
+describe('OPS_TOKEN gets the same check', () => {
+  it("refuses 'ops', a short OPS_TOKEN and a repeated character, even with a strong ADMIN_TOKEN", () => {
+    for (const OPS_TOKEN of ['ops', 'short-ops-token', 'a'.repeat(32)]) {
+      assert.throws(() => assertAdminTokenStrong({ ADMIN_TOKEN: STRONG, OPS_TOKEN }), /OPS_TOKEN .*refusing to start/);
+    }
+  });
+  it('a repeated character is weak for ADMIN_TOKEN too', () => {
+    assert.match(adminTokenWeakness('a'.repeat(MIN_ADMIN_TOKEN_LENGTH)), /distinct characters/);
+  });
+  it('a strong OPS_TOKEN passes; an unset one is not checked', () => {
+    assert.strictEqual(assertAdminTokenStrong({ ADMIN_TOKEN: STRONG, OPS_TOKEN: 'Zq81vNp4LmXc0RtYe6Wb3Kas' }), null);
+  });
+});
+

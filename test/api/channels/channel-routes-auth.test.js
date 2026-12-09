@@ -36,6 +36,7 @@ let server;
 let base;
 let deleted = 0;
 const deletedTaps = [];
+const createdTaps = [];
 
 before(async () => {
   const app = express();
@@ -58,6 +59,7 @@ before(async () => {
         { tapId: 'tap_legacy', arn: ARN, kinds: ['audio'] },
       ] : []),
       deleteTap: async (id) => { deletedTaps.push(id); return true; },
+      createTap: async (args) => { createdTaps.push(args); return { tapId: `tap_n${createdTaps.length}`, ...args }; },
     },
     hlsMuxer: { sessions: new Map() },
     viewerTracker: { getViewerCount: async () => 0 },
@@ -225,3 +227,47 @@ describe('credential levels', () => {
     assert.doesNotMatch(text, /transport_|"status":"active"/);
   });
 });
+
+// G-L1: the DELETE rule rests on createdBy, so pin that the POST handler takes
+// it from the credential and never from the body.
+describe('a tap\'s createdBy comes from the credential, not the body', () => {
+  const rtp = { type: 'rtp', target: '93.184.216.34:5004' };
+  async function postTap(authorization, body) {
+    const res = await fetch(`${base}${A}/taps`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization },
+      body: JSON.stringify(body),
+    });
+    return res.status;
+  }
+
+  it('a stream key\'s tap is "channel" even when the body claims "operator"', async () => {
+    createdTaps.length = 0;
+    assert.equal(await postTap('Bearer sk_secret', { destination: rtp, createdBy: 'operator', arn: OTHER }), 201);
+    assert.equal(createdTaps.length, 1);
+    assert.equal(createdTaps[0].createdBy, 'channel');
+    assert.equal(createdTaps[0].arn, ARN, 'the arn comes from the path');
+    assert.deepEqual(Object.keys(createdTaps[0]).sort(), ['arn', 'createdBy', 'destination', 'kinds', 'transcode']);
+  });
+
+  it('the admin token\'s tap is "operator" even when the body claims "channel"', async () => {
+    createdTaps.length = 0;
+    assert.equal(await postTap(`Bearer ${ADMIN}`, { destination: rtp, createdBy: 'channel' }), 201);
+    assert.equal(createdTaps[0].createdBy, 'operator');
+  });
+
+  // G-L5: one way to read the scheme. It was case-insensitive for listing
+  // taps and case-sensitive for create and delete.
+  it('the bearer scheme is matched case-insensitively on create, list and delete alike', async () => {
+    createdTaps.length = 0;
+    deletedTaps.length = 0;
+    assert.equal(await postTap(`bearer ${ADMIN}`, { destination: rtp }), 201);
+    assert.equal(createdTaps[0].createdBy, 'operator');
+    const list = await fetch(`${base}${A}/taps`, { headers: { authorization: `BEARER ${ADMIN}` } });
+    assert.equal(list.status, 200);
+    const del = await fetch(`${base}${A}/taps/tap_a1`, { method: 'DELETE', headers: { authorization: `bearer ${ADMIN}` } });
+    assert.equal(del.status, 204);
+    assert.deepEqual(deletedTaps, ['tap_a1']);
+  });
+});
+

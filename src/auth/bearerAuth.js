@@ -129,7 +129,7 @@ module.exports = (channelStore) => ({ allowStreamKey, allowJwt, requireRole } = 
   async (req, res, next) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
-      const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
+      const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
       if (!m) return res.status(401).json({ error: 'missing bearer token' });
       const tok = m[1].trim();
 

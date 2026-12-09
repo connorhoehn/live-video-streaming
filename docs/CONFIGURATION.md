@@ -12,15 +12,15 @@ Every environment variable the code reads, with its default, what it does, and w
 
 | Variable | Why |
 |---|---|
-| `ADMIN_TOKEN` | Operator credential for admin, debug, metrics and most channel routes. Unset: those routes answer 500. Any value is accepted as-is: there is no check for placeholders such as `changeme`, so a weak value is a weak admin password. |
-| `OPS_TOKEN` | Credential for mutations (channel create/delete, drain, quotas, key rotation, disconnects). Unset: the admin token is accepted instead. Not set by any manifest. |
+| `ADMIN_TOKEN` | Operator credential for admin, debug, metrics and most channel routes. Unset: those routes answer 500. The server refuses to start with a weak one (`admin`, under 24 characters, or fewer than 6 distinct characters) unless `INSECURE_DEV_MODE=true` outside production. It does not catch every guessable value (`changeme-changeme-changeme` passes): generate it with `hack/genadmin.sh`. |
+| `OPS_TOKEN` | Credential for mutations (channel create/delete, drain, quotas, key rotation, disconnects). Unset: the admin token is accepted instead. When set, the same strength check as `ADMIN_TOKEN` (3.0.3). `k8s/base` reads it from the optional `sfu-secrets` key `ops-token`. |
 | `LVS_SERVICE_TOKEN` | The only credential `/api/sessions` accepts (platform-api's `VIDEO_SERVICE_TOKEN`). Unset: `/api/sessions` answers 401 to everyone. Not set by any manifest. |
 | `LVS_WEBHOOK_SECRET` | Webhook signing. With `NODE_ENV=production` (the image default) and no secret, webhooks are not sent at all. Not set by any manifest. |
 | `LVS_PICKOFF_SECRET` | Signs inter-pod hops. Unset: hop markers are never trusted and load-aware placement redirects are skipped (each pod claims locally). Required if `LVS_ADMISSION_PICKOFF_307=true` (boot fails otherwise). Not set by any manifest. |
 | `LVS_TURN_STATIC_SECRET` | Shared with coturn; TURN credentials are minted from it. |
 | `jwt-keys` Secret (via `JWT_KEY_DIR`) | Without mounted keys each pod signs with an ephemeral key generated at boot. Pods publish their public keys to Redis (`lvs:jwks:*`), so tokens still verify on every pod, but readiness waits about 6 s longer and, without Redis as well, a pod's tokens fail everywhere else. |
 | `JWT_KEYSET_MAC_SECRET` | Authenticates the shared public-key set in Redis; entries without a valid MAC are ignored. With `NODE_ENV=production` the SFU refuses to start without it (or with fewer than 32 characters); elsewhere it warns. Same random value on every pod. `k8s/base/sfu.yaml` reads it from `sfu-secrets` key `keyset-mac-secret` (required). |
-| `REDIS_PASSWORD` | Redis AUTH. Unset: Redis runs without auth. `k8s/base` reads `sfu-secrets` key `redis-password` (optional) into both Redis (`--requirepass`) and the SFU. |
+| `REDIS_PASSWORD` | Redis AUTH. Unset: Redis runs without auth. `k8s/base` reads `sfu-secrets` key `redis-password` (optional) into both Redis (written to a config file on an in-memory volume, not the command line) and the SFU. |
 | `INSECURE_DEV_MODE` | `true` (and `NODE_ENV` not `production`) opens: `LVS_AUTH_BYPASS`, the admin token as a stage token, CORS wildcard, unauthenticated `/api/metrics`, unsigned webhooks, live-captions without a secret. Never set in a deployed environment. |
 | `LVS_AUTH_BYPASS` | Opens `/api/sessions` without the service token. Refuses to start unless `INSECURE_DEV_MODE=true` and not production. |
 | `LVS_CORS_ORIGINS` | Browser origin allowlist. Unset or `*` means same-origin only, unless `INSECURE_DEV_MODE` is on, which makes both mean "any origin". |
@@ -29,7 +29,7 @@ Every environment variable the code reads, with its default, what it does, and w
 | `LVS_LEGACY_QUERY_TOKEN_ENABLED` | `true` accepts tokens in `?token=` on the chat socket and private playback (they end up in logs). |
 | `LVS_TURN_ANONYMOUS` | `true` hands TURN relay credentials to callers with no token. |
 | `LVS_WEBHOOK_ALLOWED_HOSTS` | Hostnames allowed to resolve to private addresses for webhooks and S3 endpoints. Anything listed is reachable from the pod. |
-| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | The pod's credentials (or the SDK default chain) are used for an S3 recording destination with no keys of its own, but only on buckets listed in `RECORDING_BUCKET_ALLOWLIST` (3.0.3). Any other bucket needs the channel's own `accessKey` and `secretKey`: channel create and `PUT /recording-config` answer 403 `BUCKET_NOT_ALLOWED`, and storage refuses to build the backend. |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | The pod's credentials (or the SDK default chain) are used for an S3 recording destination with no keys of its own, but only on buckets listed in `RECORDING_BUCKET_ALLOWLIST` (3.0.3). Any other bucket needs the channel's own `accessKey` and `secretKey`: channel create and `PUT /recording-config` answer 403 `BUCKET_NOT_ALLOWED`, and storage refuses to build the backend. They are also only signed for the server's own endpoint (`S3_ENDPOINT`, or the AWS default): a channel without its own keys cannot set `s3.endpoint` (403 `ENDPOINT_NOT_ALLOWED`), because the endpoint decides which bucket S3 reads the request as. Recording snapshots carry no keys, so stored playback, thumbnails and GC always use the pod's credentials and need the bucket listed even for channels with their own keys. |
 | `LIVE_CAPTIONS_SHARED_SECRET` | live-captions refuses to start without it unless `INSECURE_DEV_MODE=true`. |
 
 ## Variables that are read but do nothing
@@ -193,7 +193,7 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | none | S3 credentials for channels without their own, only on allowlisted buckets. | SFU | |
 | `RECORDING_BUCKET_ALLOWLIST` | none | Comma-separated bucket names the pod's own credentials may be used on. Empty: every S3 channel must bring its own `accessKey` and `secretKey`. | SFU | |
 | `AWS_REGION` | `us-east-1` | S3 region fallback. | SFU | |
-| `S3_ENDPOINT` | none | S3 endpoint override (MinIO etc.). | SFU, transcription-worker | |
+| `S3_ENDPOINT` | none | S3 endpoint override (MinIO etc.). The only endpoint the pod's own credentials are used with; a channel `s3.endpoint` is honoured only with the channel's own keys. | SFU, transcription-worker | |
 | `LVS_S3_UPLOAD_PART_SIZE_BYTES` | `8388608` | Multipart part size (minimum 5 MiB). | SFU | |
 | `LVS_S3_UPLOAD_QUEUE_SIZE` | `4` | Multipart concurrency (1–32). | SFU | |
 | `LVS_TRANSCRIPTION_MQ_URL` | none | Publish transcription jobs to the message-queue service. Unset: they go to a Redis list nothing reads. Do not set where platform-api also publishes (double transcription). | SFU | |

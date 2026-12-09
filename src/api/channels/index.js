@@ -28,7 +28,10 @@ const adminAuth = require('../../auth/adminAuth');
 const recordingAuth = require('../../auth/recordingAuth');
 const { channelAuth, opsOrAdmin } = require('../../auth/channelAuth');
 const { validateWebhookTarget } = require('../../utils/webhookTarget');
-const { podCredentialBucketError } = require('../../storage/bucketPolicy');
+const { podCredentialPolicyError } = require('../../storage/bucketPolicy');
+const {
+  recordingConfigInputError: sharedRecordingConfigInputError,
+} = require('./recordingConfigInput');
 const { timingSafeEqual } = require('crypto');
 
 /** True when the request carries the admin bearer token (the same check adminAuth makes, without answering). */
@@ -49,7 +52,6 @@ function withoutStreamKey(ch) {
 // Credential fields a storage backend config may carry. The recording
 // pipeline reads them from the stored row; no API response returns them.
 // The destinations createBackend() in src/storage can build a backend for.
-const RECORDING_DESTINATIONS = ['local', 's3'];
 
 const STORAGE_SECRET_FIELDS = [
   'accessKey', 'secretKey', 'accessKeyId', 'secretAccessKey', 'sessionToken',
@@ -176,7 +178,7 @@ function makeWhipHandler(deps) {
     // hardcoded default like 'admin' in this path either.
     const adminToken = process.env.ADMIN_TOKEN;
     if (adminToken) {
-      const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
+      const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
       if (m && safeEqual(m[1].trim(), adminToken)) {
         const arn = decodeURIComponent(req.params.arn);
         req.channel = await deps.channelStore.get(arn);
@@ -1160,7 +1162,7 @@ function makeWhipHandler(deps) {
 // admin-token branch is silently skipped when ADMIN_TOKEN is unset — we never
 // accept a hardcoded default like 'admin'.
 async function resolveChannelAuth(channelStore, arn, authHeader) {
-  const m = (authHeader || '').match(/^Bearer\s+(.+)$/);
+  const m = (authHeader || '').match(/^Bearer\s+(.+)$/i);
   if (!m) return null;
   const tok = m[1].trim();
   const adminToken = process.env.ADMIN_TOKEN;
@@ -1174,7 +1176,7 @@ async function resolveChannelAuth(channelStore, arn, authHeader) {
 // True when the Bearer credential is ADMIN_TOKEN (the operator), as opposed
 // to a channel's stream key. Same rule as resolveChannelAuth's admin branch.
 function isAdminBearer(authHeader) {
-  const m = (authHeader || '').match(/^Bearer\s+(.+)$/);
+  const m = (authHeader || '').match(/^Bearer\s+(.+)$/i);
   const adminToken = process.env.ADMIN_TOKEN;
   return Boolean(m && adminToken && safeEqual(m[1].trim(), adminToken));
 }
@@ -1572,25 +1574,10 @@ module.exports = (deps) => {
   // overrides DNS in tests).
   const webhookTargetCheck = (url) => validateWebhookTarget(url,
     deps.webhookTargetLookup ? { lookup: deps.webhookTargetLookup } : {});
-  // Recording-config input checks shared by channel create and PUT
-  // /recording-config. Returns an error message, or null when acceptable.
-  // An s3.endpoint is a URL the recording pipeline uploads to (with the
-  // channel's or the pod's credentials), so it gets the webhook-target rule;
-  // LVS_WEBHOOK_ALLOWED_HOSTS admits an in-cluster object store.
-  async function recordingConfigInputError({ destination, s3 } = {}) {
-    if (destination !== undefined && !RECORDING_DESTINATIONS.includes(destination)) {
-      return `destination must be one of: ${RECORDING_DESTINATIONS.join(', ')}`;
-    }
-    if (s3 !== undefined && s3 !== null && (typeof s3 !== 'object' || Array.isArray(s3))) {
-      return 's3 must be an object';
-    }
-    if (s3 && s3.endpoint !== undefined && s3.endpoint !== null && s3.endpoint !== '') {
-      if (typeof s3.endpoint !== 'string') return 's3.endpoint must be a URL';
-      const target = await webhookTargetCheck(s3.endpoint);
-      if (!target.ok) return `s3.endpoint: ${target.reason}`;
-    }
-    return null;
-  }
+  // Recording-config input checks (./recordingConfigInput.js), shared with
+  // POST /api/sessions.
+  const recordingConfigInputError = (rc) => sharedRecordingConfigInputError(rc,
+    { lookup: deps.webhookTargetLookup });
   // Channel field validators, shared by the piecemeal PUT routes and
   // PATCH /:arn so their rules cannot diverge. Each returns an error
   // message, or null when the value is acceptable.
@@ -1794,7 +1781,7 @@ module.exports = (deps) => {
       const arn = decodeURIComponent(req.params.arn);
       const participantId = decodeURIComponent(req.params.participantId);
       req.log = req.log.child({ arn, participantId });
-      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) {
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/i)) {
         return res.status(401).json({ error: 'missing bearer token' });
       }
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
@@ -2071,8 +2058,8 @@ module.exports = (deps) => {
         const inputError = await recordingConfigInputError(body.recordingConfiguration);
         if (inputError) return res.status(400).json({ error: inputError });
         if (body.recordingConfiguration.destination === 's3') {
-          const bucketError = podCredentialBucketError(body.recordingConfiguration.s3);
-          if (bucketError) return res.status(403).json({ error: bucketError, code: 'BUCKET_NOT_ALLOWED' });
+          const policyError = podCredentialPolicyError(body.recordingConfiguration.s3);
+          if (policyError) return res.status(403).json({ error: policyError.message, code: policyError.code });
         }
         const thumbnailError = thumbnailConfigurationError(body.recordingConfiguration.thumbnailConfiguration);
         if (thumbnailError) return res.status(400).json({ error: thumbnailError });
@@ -2272,7 +2259,7 @@ module.exports = (deps) => {
   r.put('/:arn/thumbnail-config', express.json({ limit: '4kb' }), async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
-      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/i)) return res.status(401).json({ error: 'missing bearer token' });
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       const body = req.body || {};
@@ -2434,7 +2421,7 @@ module.exports = (deps) => {
         const recordingId = req.params.recordingId;
         req.log = req.log.child({ arn, recordingId });
 
-        if (!(req.headers.authorization || '').match(/^Bearer\s+/)) {
+        if (!(req.headers.authorization || '').match(/^Bearer\s+/i)) {
           return res.status(401).json({ error: 'missing bearer token' });
         }
         const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
@@ -2569,7 +2556,7 @@ module.exports = (deps) => {
       const composeJobId = req.params.composeJobId;
       req.log = req.log.child({ arn, recordingId, composeJobId });
 
-      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) {
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/i)) {
         return res.status(401).json({ error: 'missing bearer token' });
       }
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
@@ -2649,7 +2636,7 @@ module.exports = (deps) => {
   r.put('/:arn/recording-config', express.json({ limit: '8kb' }), async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
-      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/i)) return res.status(401).json({ error: 'missing bearer token' });
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       const { enabled, destination, s3 } = req.body || {};
@@ -2666,8 +2653,8 @@ module.exports = (deps) => {
         return res.status(400).json({ error: 's3 destination requires {bucket, region}' });
       }
       if (cfg.destination === 's3') {
-        const bucketError = podCredentialBucketError(cfg.s3);
-        if (bucketError) return res.status(403).json({ error: bucketError, code: 'BUCKET_NOT_ALLOWED' });
+        const policyError = podCredentialPolicyError(cfg.s3);
+        if (policyError) return res.status(403).json({ error: policyError.message, code: policyError.code });
       }
       const updated = await channelStore.setRecordingConfiguration(arn, cfg);
       if (!updated) return res.status(404).json({ error: 'not found' });
@@ -2722,7 +2709,7 @@ module.exports = (deps) => {
   r.put('/:arn/webhook', express.json({ limit: '4kb' }), async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
-      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/i)) return res.status(401).json({ error: 'missing bearer token' });
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       const url = req.body && req.body.url;
@@ -2775,7 +2762,7 @@ module.exports = (deps) => {
   r.patch('/:arn', channelCreateRateLimit, express.json({ limit: '16kb' }), async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
-      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/i)) return res.status(401).json({ error: 'missing bearer token' });
       const operator = presentsAdminToken(req) || opsAuth.isOpsAuthorized(req);
       if (!operator && !(await resolveChannelAuth(channelStore, arn, req.headers.authorization))) {
         return res.status(403).json({ error: 'invalid credentials' });
@@ -2924,7 +2911,7 @@ module.exports = (deps) => {
   r.put('/:arn/authorized', express.json({ limit: '4kb' }), async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
-      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) {
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/i)) {
         return res.status(401).json({ error: 'missing bearer token' });
       }
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
@@ -2944,7 +2931,7 @@ module.exports = (deps) => {
   r.put('/:arn/type', express.json({ limit: '4kb' }), async (req, res) => {
     try {
       const arn = decodeURIComponent(req.params.arn);
-      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) {
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/i)) {
         return res.status(401).json({ error: 'missing bearer token' });
       }
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
@@ -2980,7 +2967,7 @@ module.exports = (deps) => {
     try {
       if (!tapManager) return res.status(503).json({ error: 'tap manager not available' });
       const arn = decodeURIComponent(req.params.arn);
-      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/i)) return res.status(401).json({ error: 'missing bearer token' });
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       const { destination, kinds, transcode } = req.body || {};
@@ -3033,7 +3020,7 @@ module.exports = (deps) => {
     try {
       if (!tapManager) return res.status(503).json({ error: 'tap manager not available' });
       const arn = decodeURIComponent(req.params.arn);
-      if (!(req.headers.authorization || '').match(/^Bearer\s+/)) return res.status(401).json({ error: 'missing bearer token' });
+      if (!(req.headers.authorization || '').match(/^Bearer\s+/i)) return res.status(401).json({ error: 'missing bearer token' });
       const ch = await resolveChannelAuth(channelStore, arn, req.headers.authorization);
       if (!ch) return res.status(403).json({ error: 'invalid credentials' });
       // POST /taps and listTaps() identify a tap by `tapId`.

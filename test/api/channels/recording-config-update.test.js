@@ -280,3 +280,62 @@ describe('a bucket without the channel\'s own keys must be allowlisted', () => {
     assert.notEqual(after.recordingConfiguration.destination, 's3', 'the refused config is not stored');
   });
 });
+
+// SEC-10 follow-up: the endpoint, not the bucket field, decides which bucket S3
+// reads a signed request as. A listed bucket name with another bucket's host
+// would have the pod's credentials sign for that other bucket.
+describe('a channel endpoint is refused unless the channel brings its own keys', () => {
+  const VHOST = 'https://victim-bucket.s3.us-east-1.amazonaws.com';
+  const PATH = 'https://s3.us-east-1.amazonaws.com/victim-bucket';
+  const createWith = async (recordingConfiguration) => {
+    const res = await fetch(`${base}/api/channels`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ADMIN}` },
+      body: JSON.stringify({ name: 'x', recordingConfiguration }),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  const putAs = async (ch, body) => {
+    const res = await fetch(`${base}/api/channels/${enc(ch.arn)}/recording-config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ch.streamKey}` },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  for (const [form, endpoint] of [['virtual-host', VHOST], ['path', PATH]]) {
+    it(`channel create refuses a listed bucket with a ${form} endpoint (403 ENDPOINT_NOT_ALLOWED)`, async () => {
+      process.env.RECORDING_BUCKET_ALLOWLIST = 'pod-recordings';
+      try {
+        const res = await createWith({ enabled: true, destination: 's3', s3: { bucket: 'pod-recordings', region: 'us-east-1', endpoint } });
+        assert.equal(res.status, 403, JSON.stringify(res.body));
+        assert.equal(res.body.code, 'ENDPOINT_NOT_ALLOWED');
+      } finally {
+        delete process.env.RECORDING_BUCKET_ALLOWLIST;
+      }
+    });
+
+    it(`PUT /recording-config with a stream key refuses a listed bucket with a ${form} endpoint and stores nothing`, async () => {
+      process.env.RECORDING_BUCKET_ALLOWLIST = 'pod-recordings';
+      try {
+        const ch = await channelStore.create({ name: 'ep', recordingConfiguration: { enabled: false, destination: 'local' } });
+        const res = await putAs(ch, { enabled: true, destination: 's3', s3: { bucket: 'pod-recordings', region: 'us-east-1', endpoint } });
+        assert.equal(res.status, 403, JSON.stringify(res.body));
+        assert.equal(res.body.code, 'ENDPOINT_NOT_ALLOWED');
+        const after = await channelStore.get(ch.arn);
+        assert.notEqual(after.recordingConfiguration.destination, 's3', 'the refused config is not stored');
+      } finally {
+        delete process.env.RECORDING_BUCKET_ALLOWLIST;
+      }
+    });
+  }
+
+  it('a channel with its own complete key pair may still set its endpoint', async () => {
+    const res = await createWith({
+      enabled: true, destination: 's3',
+      s3: { bucket: 'own', region: 'us-east-1', endpoint: VHOST, accessKey: 'AKIA_OWN', secretKey: 'SECRET_OWN' },
+    });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+  });
+});

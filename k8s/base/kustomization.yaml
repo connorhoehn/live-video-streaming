@@ -8,8 +8,9 @@ namespace: live-streaming
 # Secrets are never in this directory; create them per environment first
 # (k8s/README.md, "Secrets per environment"): `turn-shared-secret` (coturn
 # refuses to start without it), `admin-token` (the SFU does not start
-# without it), optional `jwt-keys` and optional `sfu-secrets` (pickoff,
-# webhook, ops, service and live-captions secrets).
+# without it), optional `jwt-keys`, and `sfu-secrets`, whose key
+# `keyset-mac-secret` is required (3.0.3) and whose other keys (pickoff,
+# redis-password, webhook, ops, service, live-captions) are optional.
 # ingress is intentionally NOT in the base; it is environment-specific and
 # provided by overlays/local (traefik, local-ivs.test) and overlays/ec2
 # (nginx + LetsEncrypt).

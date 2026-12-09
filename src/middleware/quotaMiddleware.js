@@ -30,7 +30,7 @@ async function resolveQuotaAccount(req, channelStore, arn, channel) {
 // only to predict which publisher identity the request will take; see
 // whipPublisherId. null for anything that is not a JWT.
 function unverifiedJwtPayload(req) {
-  const m = /^Bearer\s+(\S+)$/.exec((req.headers && req.headers.authorization) || '');
+  const m = /^Bearer\s+(\S+)$/i.exec((req.headers && req.headers.authorization) || '');
   const parts = m ? m[1].split('.') : [];
   if (parts.length !== 3) return null;
   try {

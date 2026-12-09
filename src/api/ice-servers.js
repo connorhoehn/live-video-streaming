@@ -134,7 +134,7 @@ const RELAY_ROLES = new Set(['publisher', 'subscriber', 'admin']);
  */
 function callerIdentity(req, verifyToken) {
   if (req.user && (req.user.id || req.user.sub)) return String(req.user.id || req.user.sub);
-  const m = ((req.headers && req.headers.authorization) || '').match(/^Bearer\s+(.+)$/);
+  const m = ((req.headers && req.headers.authorization) || '').match(/^Bearer\s+(.+)$/i);
   if (!m) return null;
   let decoded;
   try { decoded = verifyToken(m[1].trim()); } catch (_) { return null; }

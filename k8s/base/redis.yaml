@@ -18,7 +18,27 @@ spec:
           image: redis:7-alpine
           # OPS-10: AUTH is on when the sfu-secrets key redis-password exists
           # (the SFU reads the same key). Without it Redis runs open, as before.
-          command: ["sh", "-c", 'if [ -n "$REDIS_PASSWORD" ]; then exec redis-server --requirepass "$REDIS_PASSWORD"; else exec redis-server; fi']
+          # The password goes into a config file on an in-memory volume, not
+          # onto redis-server's command line, where the container's process
+          # list would show it. printf is a shell builtin, so the value is
+          # never another process's argument either. Backslashes and double
+          # quotes are escaped for Redis's quoted-string syntax.
+          command:
+            - sh
+            - -c
+            - |
+              umask 077
+              conf=/run/redis-auth/redis.conf
+              : > "$conf"
+              if [ -n "$REDIS_PASSWORD" ]; then
+                esc=$(printf '%s' "$REDIS_PASSWORD" | sed 's/[\\"]/\\&/g')
+                printf 'requirepass "%s"\n' "$esc" > "$conf"
+              fi
+              unset REDIS_PASSWORD esc
+              exec redis-server "$conf"
+          volumeMounts:
+            - name: redis-auth
+              mountPath: /run/redis-auth
           env:
             - name: REDIS_PASSWORD
               valueFrom:
@@ -33,6 +53,11 @@ spec:
               port: 6379
             initialDelaySeconds: 1
             periodSeconds: 2
+      volumes:
+        - name: redis-auth
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
 ---
 apiVersion: v1
 kind: Service

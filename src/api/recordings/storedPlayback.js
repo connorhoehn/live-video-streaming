@@ -158,7 +158,9 @@ async function resolveStoredPlayback({ recordingManager, arn, recordingId, filen
   } catch (err) {
     // SEC-10: a bucket the pod's credentials may not reach (a recording
     // stored before RECORDING_BUCKET_ALLOWLIST existed).
-    if (err && err.code === 'BUCKET_NOT_ALLOWED') return { status: 403, reason: 'bucket not allowed' };
+    if (err && (err.code === 'BUCKET_NOT_ALLOWED' || err.code === 'ENDPOINT_NOT_ALLOWED')) {
+      return { status: 403, reason: err.code === 'BUCKET_NOT_ALLOWED' ? 'bucket not allowed' : 'endpoint not allowed' };
+    }
     throw err;
   }
   if (!backend || typeof backend.presignGet !== 'function') {

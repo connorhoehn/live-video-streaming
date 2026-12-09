@@ -142,7 +142,7 @@ function mountRoutingHandlers(parentRouter, deps) {
   const routePermissiveAuth = async (req, res, next) => {
     const adminToken = process.env.ADMIN_TOKEN;
     if (adminToken) {
-      const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/);
+      const m = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
       if (m && safeEqual(m[1].trim(), adminToken)) {
         req.authMode = 'admin';
         return next();

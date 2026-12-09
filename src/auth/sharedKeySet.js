@@ -100,8 +100,14 @@ function createSharedKeySet({ redis, macSecret, opTimeoutMs = 1000 } = {}) {
 
   function macOk(expected, actual) {
     if (!macSecret) return true;
-    if (typeof actual !== 'string' || actual.length !== expected.length) return false;
-    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(actual));
+    if (typeof actual !== 'string') return false;
+    // Compare byte lengths: a string of the right length in characters but
+    // with non-ASCII characters has more bytes, and timingSafeEqual throws a
+    // RangeError on unequal lengths, which would stall the whole load.
+    const a = Buffer.from(actual, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(b, a);
   }
 
   function keyFields(e) {

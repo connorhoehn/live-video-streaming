@@ -23,13 +23,58 @@ function hasOwnCredentials(s3) {
     && typeof s3.secretKey === 'string' && s3.secretKey);
 }
 
-// Returns an error message when this s3 config would use the pod's
-// credentials on a bucket that is not allowlisted, or null when acceptable.
-function podCredentialBucketError(s3, env = process.env) {
-  if (!s3 || !s3.bucket || hasOwnCredentials(s3)) return null;
-  if (bucketAllowlist(env).includes(String(s3.bucket))) return null;
-  return `s3.bucket "${s3.bucket}" is not allowed without the channel's own accessKey and secretKey `
-    + '(the server only uses its own credentials on buckets in RECORDING_BUCKET_ALLOWLIST)';
+// The pod's credentials only ever go to the server's own object store:
+// S3_ENDPOINT from the environment, or the AWS default when that is unset.
+// A channel-supplied s3.endpoint is refused for a config without its own key
+// pair, because the endpoint, not the bucket field, decides which bucket S3
+// reads the signed request as (https://<other>.s3.<region>.amazonaws.com or
+// https://s3.<region>.amazonaws.com/<other>). An endpoint equal to S3_ENDPOINT
+// changes nothing and is accepted so stored configs that repeat it still work.
+function normalizeEndpoint(v) {
+  return String(v).trim().replace(/\/+$/, '').toLowerCase();
 }
 
-module.exports = { bucketAllowlist, hasOwnCredentials, podCredentialBucketError };
+function channelEndpointIsServerEndpoint(endpoint, env = process.env) {
+  if (endpoint === undefined || endpoint === null || endpoint === '') return true;
+  if (typeof endpoint !== 'string' || !env.S3_ENDPOINT) return false;
+  return normalizeEndpoint(endpoint) === normalizeEndpoint(env.S3_ENDPOINT);
+}
+
+// Returns { code, message } when this s3 config would use the pod's
+// credentials somewhere they may not go, or null when acceptable.
+//   BUCKET_NOT_ALLOWED   — the bucket is not in RECORDING_BUCKET_ALLOWLIST
+//   ENDPOINT_NOT_ALLOWED — the config names its own s3.endpoint
+// Region is not checked: the SDK only accepts a host label there, so it
+// cannot move the request to another bucket. forcePathStyle is not a channel
+// field (S3Backend derives it from the endpoint it was allowed to use).
+function podCredentialPolicyError(s3, env = process.env) {
+  if (!s3 || hasOwnCredentials(s3)) return null;
+  if (!channelEndpointIsServerEndpoint(s3.endpoint, env)) {
+    return {
+      code: 'ENDPOINT_NOT_ALLOWED',
+      message: 's3.endpoint is not allowed without the channel\'s own accessKey and secretKey '
+        + '(the server only uses its own credentials on its own configured endpoint)',
+    };
+  }
+  if (!s3.bucket) return null;
+  if (typeof s3.bucket === 'string' && bucketAllowlist(env).includes(s3.bucket)) return null;
+  return {
+    code: 'BUCKET_NOT_ALLOWED',
+    message: `s3.bucket "${String(s3.bucket)}" is not allowed without the channel's own accessKey and secretKey `
+      + '(the server only uses its own credentials on buckets in RECORDING_BUCKET_ALLOWLIST)',
+  };
+}
+
+// Message-only form, kept for callers that only need the text.
+function podCredentialBucketError(s3, env = process.env) {
+  const e = podCredentialPolicyError(s3, env);
+  return e ? e.message : null;
+}
+
+module.exports = {
+  bucketAllowlist,
+  hasOwnCredentials,
+  channelEndpointIsServerEndpoint,
+  podCredentialPolicyError,
+  podCredentialBucketError,
+};

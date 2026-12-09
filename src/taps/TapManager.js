@@ -81,6 +81,13 @@ const ANNOUNCED_IP = process.env.MESH_ANNOUNCED_IP || '127.0.0.1';
 /** Who made a tap: 'channel' (its stream key) or 'operator' (anything else; fails closed). */
 function tapCreator(v) { return v === 'channel' ? 'channel' : 'operator'; }
 
+// A WHIP resource Location can carry a capability (a session token in the
+// path or query), so logs get its origin only, never the path.
+function locationForLog(loc) {
+  if (!loc) return null;
+  try { return new URL(String(loc)).origin; } catch (_) { return '(relative)'; }
+}
+
 function envInt(name, fallback) {
   const n = parseInt(process.env[name], 10);
   return Number.isFinite(n) && n > 0 ? n : fallback;
@@ -676,7 +683,7 @@ class TapManager {
     if (whipLocation && this._whipDelete) {
       try {
         const ok = await this._whipDelete(whipLocation, s.destination && s.destination.bearer);
-        log.info({ tapId: s.tapId, location: whipLocation, ok }, 'WHIP resource DELETE');
+        log.info({ tapId: s.tapId, locationOrigin: locationForLog(whipLocation), ok }, 'WHIP resource DELETE');
       } catch (err) {
         log.warn({ tapId: s.tapId, err: err.message }, 'WHIP resource DELETE failed');
       }
@@ -1431,7 +1438,7 @@ class TapManager {
         }
       }
 
-      log.info({ tapId, arn, kinds: orderedKinds, location: locationUrl }, 'WHIP tap negotiated');
+      log.info({ tapId, arn, kinds: orderedKinds, locationOrigin: locationForLog(locationUrl) }, 'WHIP tap negotiated');
       return { transports, consumers, whipLocation: locationUrl };
     } catch (err) {
       for (const c of consumers) { try { c.close(); } catch (_) {} }
@@ -1683,4 +1690,5 @@ module.exports = TapManager;
 // Pure helpers exported for unit tests (per-participant churn diffing).
 module.exports._desiredAudioProducers = _desiredAudioProducers;
 module.exports._diffChildren = _diffChildren;
+module.exports._locationForLog = locationForLog;
 module.exports._liveCaptionsHeaders = liveCaptionsHeaders;

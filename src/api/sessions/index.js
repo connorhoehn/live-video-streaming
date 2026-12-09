@@ -29,6 +29,7 @@ const { validateAttributes } = require('../../auth/participantAttributes');
 const { deriveMemberId } = require('../../auth/memberId');
 const { isServiceToken } = require('../../middleware/cognito-auth');
 const { validateWebhookTarget } = require('../../utils/webhookTarget');
+const { recordingConfigCreateError } = require('../channels/recordingConfigInput');
 const { createRouteLimiter } = require('../../middleware/rateLimit');
 const { teardownChannel } = require('../channels/teardown');
 const { relayToOwner } = require('../channels/ownerRouting');
@@ -150,6 +151,13 @@ module.exports = (deps) => {
           deps.webhookTargetLookup ? { lookup: deps.webhookTargetLookup } : {});
         if (!target.ok) return res.status(400).json({ error: target.reason });
       }
+
+      // The same create-time checks as POST /api/channels: destination and
+      // endpoint shape, and the pod-credential bucket and endpoint policy
+      // (SEC-10). The run-time check in createBackend still applies.
+      const rcError = await recordingConfigCreateError(req.body && req.body.recordingConfiguration,
+        { lookup: deps.webhookTargetLookup });
+      if (rcError) return res.status(rcError.status).json(rcError.body);
 
       // findOrCreate path: if lobbyName already has a live session, return it.
       if (findOrCreate && lobbyName && sessionStore && sessionStore.connected) {

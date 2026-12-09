@@ -375,6 +375,28 @@ describe('shared signing keyring', () => {
     assert.strictEqual(await b.resolveKid(intruder.activeKey().kid), false);
   });
 
+  it('a 64-character MAC with non-ASCII characters is skipped, not thrown', async () => {
+    const { createSharedKeySet } = require('../../src/auth/sharedKeySet');
+    const redis = new FakeKeyringRedis();
+    const a = pod();
+    await attach(a, redis, { macSecret: 'fleet-secret' });
+    const { publicKey } = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048, publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const kid = randomKid();
+    const now = Date.now();
+    // 64 characters, like a hex SHA-256 MAC, but 128 bytes in UTF-8.
+    await redis.hSet(KEYS_HASH, kid, JSON.stringify({
+      kid, publicKey, createdAt: now, retireAfter: now + DAY_MS, nodeId: '', mac: '\u00e9'.repeat(64),
+    }));
+    const set = createSharedKeySet({ redis, macSecret: 'fleet-secret' });
+    const { entries } = await set.loadAll();
+    assert.ok(!entries.has(kid), 'the bad entry is dropped');
+    assert.ok(entries.has(a.activeKey().kid), 'the good entries still load');
+    assert.strictEqual(await set.getKid(kid), null);
+  });
+
   it('readiness stays false while a generated key is propagating', async () => {
     const redis = new FakeKeyringRedis();
     const a = pod();
