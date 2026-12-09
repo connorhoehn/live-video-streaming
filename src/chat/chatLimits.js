@@ -116,6 +116,19 @@ function checkIdentifier(value, field, { required }) {
   }
 }
 
+/**
+ * Why `userId` cannot be a chat user id, or null when it can. One rule for
+ * every place this server mints or accepts one (token mint, chat socket,
+ * ban, unban, admin disconnect): 1..128 characters, the IVS UserId limit and
+ * the bound DISCONNECT_USER enforces.
+ */
+function chatUserIdError(userId) {
+  if (userId === undefined || userId === null || userId === '') return 'userId required';
+  if (typeof userId !== 'string') return 'userId must be a string';
+  if (userId.length > MAX_IDENTIFIER_LENGTH) return `userId exceeds ${MAX_IDENTIFIER_LENGTH} characters`;
+  return null;
+}
+
 function checkReason(reason, limits) {
   if (reason === undefined || reason === null) return;
   if (typeof reason !== 'string') throw new ChatLimitError('Reason must be a string', { violation: 'invalid_field' });
@@ -377,6 +390,7 @@ class ChatSendLimiter {
 module.exports = {
   DEFAULTS,
   MAX_IDENTIFIER_LENGTH,
+  chatUserIdError,
   MAX_SLOW_MODE_SECONDS,
   VIOLATIONS,
   VERDICT_OK,

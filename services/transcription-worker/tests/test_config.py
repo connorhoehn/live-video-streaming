@@ -121,3 +121,10 @@ def test_s3_allowed_buckets_default_and_override():
     env = {"S3_BUCKET": "recs", "S3_ALLOWED_BUCKETS": "recs,legacy-recs"}
     with patch.dict(os.environ, env, clear=True):
         assert config.load().s3_allowed_buckets == ("recs", "legacy-recs")
+
+
+def test_mq_admin_token_defaults_empty_and_reads_env():
+    with patch.dict(os.environ, {}, clear=True):
+        assert config.load().mq_admin_token == ""
+    with patch.dict(os.environ, {"MQ_ADMIN_TOKEN": "op-token"}, clear=True):
+        assert config.load().mq_admin_token == "op-token"

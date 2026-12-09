@@ -140,7 +140,7 @@ function backendFor(storage, factory = createBackend) {
  * @param {string} args.filename     already validated by the route
  * @param {Function} [args.backendFactory]  test seam; createBackend
  * @returns {Promise<{ location: string, expiresSeconds: number }
- *   | { status: 404 | 503, reason: string }>}
+ *   | { status: 403 | 404 | 503, reason: string }>}
  */
 async function resolveStoredPlayback({ recordingManager, arn, recordingId, filename, backendFactory }) {
   if (!recordingManager || typeof recordingManager.listRecordings !== 'function') {
@@ -152,7 +152,15 @@ async function resolveStoredPlayback({ recordingManager, arn, recordingId, filen
   if (!obj) return { status: 404, reason: 'not found' };
   if (obj.unavailable === 'pending') return { status: 503, reason: 'upload pending' };
   if (obj.unavailable) return { status: 404, reason: 'not in storage' };
-  const backend = backendFor(obj.storage, backendFactory);
+  let backend;
+  try {
+    backend = backendFor(obj.storage, backendFactory);
+  } catch (err) {
+    // SEC-10: a bucket the pod's credentials may not reach (a recording
+    // stored before RECORDING_BUCKET_ALLOWLIST existed).
+    if (err && err.code === 'BUCKET_NOT_ALLOWED') return { status: 403, reason: 'bucket not allowed' };
+    throw err;
+  }
   if (!backend || typeof backend.presignGet !== 'function') {
     throw new Error('storage backend cannot presign');
   }
@@ -176,6 +184,9 @@ async function sendStoredPlayback(res, args, notFoundText) {
     res.setHeader('Retry-After', '30');
     res.setHeader('Cache-Control', 'no-store');
     return res.status(503).type('text/plain').send('recording upload pending');
+  }
+  if (r.status === 403) {
+    return res.status(403).type('text/plain').send('recording storage bucket is not allowed (RECORDING_BUCKET_ALLOWLIST)');
   }
   return res.status(404).type('text/plain').send(notFoundText);
 }

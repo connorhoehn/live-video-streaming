@@ -4,6 +4,7 @@
 const jwt = require('jsonwebtoken');
 const { activeKey, allPublicKeys } = require('./keys');
 const { deriveMemberId } = require('./memberId');
+const { chatUserIdError } = require('../chat/chatLimits');
 
 // Defensive metric require: cluster-metrics is wired into prom-client at
 // process boot; if it isn't loadable yet (test entrypoints with poisoned
@@ -129,7 +130,12 @@ const CHAT_CAPABILITIES = new Set(['SEND_MESSAGE', 'DELETE_MESSAGE', 'DISCONNECT
  */
 function signChat({ arn, userId, capabilities = [], attributes, ttlSeconds = 3600 }) {
   if (!arn) throw new Error('arn required');
-  if (!userId) throw new Error('userId required');
+  const userIdError = chatUserIdError(userId === undefined || userId === null ? userId : String(userId));
+  if (userIdError) {
+    const err = new Error(userIdError);
+    err.code = 'INVALID_CHAT_USER_ID';
+    throw err;
+  }
   const caps = Array.from(new Set(['VIEW_MESSAGES', ...capabilities]))
     .filter((c) => CHAT_CAPABILITIES.has(c));
   const k = activeKey();

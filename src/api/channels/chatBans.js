@@ -1,6 +1,7 @@
 const log = require('../../log').child({ subsystem: 'api-chat-bans' });
 const pagination = require('./pagination');
 const { actorFromRequest } = require('../../chat/moderationLog');
+const { chatUserIdError } = require('../../chat/chatLimits');
 
 /**
  * Append a ban/unban to the channel's moderation log. The log is a record
@@ -28,8 +29,9 @@ const banUser = (deps) => async (req, res) => {
     const arn = decodeURIComponent(req.params.arn);
     const { userId, reason, durationSeconds } = req.body || {};
 
-    if (!userId) {
-      return res.status(400).json({ error: 'userId required' });
+    const userIdError = chatUserIdError(userId);
+    if (userIdError) {
+      return res.status(400).json({ error: userIdError });
     }
 
     const redis = deps.redisMesh?.client;
@@ -103,6 +105,8 @@ const unbanUser = (deps) => async (req, res) => {
   try {
     const arn = decodeURIComponent(req.params.arn);
     const { userId } = req.params;
+    const userIdError = chatUserIdError(userId);
+    if (userIdError) return res.status(400).json({ error: userIdError });
 
     const redis = deps.redisMesh?.client;
     if (!redis) {

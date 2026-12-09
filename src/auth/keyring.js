@@ -427,7 +427,9 @@ function createKeyring(opts = {}) {
     const refreshMs = o.refreshMs || positiveIntEnv(env, 'JWT_KEYSET_REFRESH_MS', 5000);
     const macSecret = o.macSecret !== undefined ? o.macSecret : (env.JWT_KEYSET_MAC_SECRET || undefined);
     if (isProduction() && !macSecret) {
-      log.warn('JWT_KEYSET_MAC_SECRET is unset — anyone with Redis write access can add a verification key');
+      // The boot check (src/config/keysetMacSecret.js) stops a production
+      // server before it gets here; a caller that skipped it is refused too.
+      throw new Error('JWT_KEYSET_MAC_SECRET is unset — refusing to trust an unauthenticated shared key set in production');
     }
     shared = {
       set: createSharedKeySet({ redis: o.redis, macSecret, opTimeoutMs: o.opTimeoutMs || 1000 }),

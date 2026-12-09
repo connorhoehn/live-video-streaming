@@ -19,7 +19,8 @@ Every environment variable the code reads, with its default, what it does, and w
 | `LVS_PICKOFF_SECRET` | Signs inter-pod hops. Unset: hop markers are never trusted and load-aware placement redirects are skipped (each pod claims locally). Required if `LVS_ADMISSION_PICKOFF_307=true` (boot fails otherwise). Not set by any manifest. |
 | `LVS_TURN_STATIC_SECRET` | Shared with coturn; TURN credentials are minted from it. |
 | `jwt-keys` Secret (via `JWT_KEY_DIR`) | Without mounted keys each pod signs with an ephemeral key generated at boot. Pods publish their public keys to Redis (`lvs:jwks:*`), so tokens still verify on every pod, but readiness waits about 6 s longer and, without Redis as well, a pod's tokens fail everywhere else. |
-| `JWT_KEYSET_MAC_SECRET` | Authenticates the shared public-key set in Redis. Unset: anyone who can write to Redis can add a verification key (and so mint accepted tokens); production logs a warning. Same random value on every pod. Not set by any manifest. |
+| `JWT_KEYSET_MAC_SECRET` | Authenticates the shared public-key set in Redis; entries without a valid MAC are ignored. With `NODE_ENV=production` the SFU refuses to start without it (or with fewer than 32 characters); elsewhere it warns. Same random value on every pod. `k8s/base/sfu.yaml` reads it from `sfu-secrets` key `keyset-mac-secret` (required). |
+| `REDIS_PASSWORD` | Redis AUTH. Unset: Redis runs without auth. `k8s/base` reads `sfu-secrets` key `redis-password` (optional) into both Redis (`--requirepass`) and the SFU. |
 | `INSECURE_DEV_MODE` | `true` (and `NODE_ENV` not `production`) opens: `LVS_AUTH_BYPASS`, the admin token as a stage token, CORS wildcard, unauthenticated `/api/metrics`, unsigned webhooks, live-captions without a secret. Never set in a deployed environment. |
 | `LVS_AUTH_BYPASS` | Opens `/api/sessions` without the service token. Refuses to start unless `INSECURE_DEV_MODE=true` and not production. |
 | `LVS_CORS_ORIGINS` | Browser origin allowlist. Unset or `*` means same-origin only, unless `INSECURE_DEV_MODE` is on, which makes both mean "any origin". |
@@ -28,7 +29,7 @@ Every environment variable the code reads, with its default, what it does, and w
 | `LVS_LEGACY_QUERY_TOKEN_ENABLED` | `true` accepts tokens in `?token=` on the chat socket and private playback (they end up in logs). |
 | `LVS_TURN_ANONYMOUS` | `true` hands TURN relay credentials to callers with no token. |
 | `LVS_WEBHOOK_ALLOWED_HOSTS` | Hostnames allowed to resolve to private addresses for webhooks and S3 endpoints. Anything listed is reachable from the pod. |
-| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | Used for any S3 recording destination that has no keys of its own, so a channel owner can point them at any bucket name (BACKLOG SEC-10). |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | The pod's credentials (or the SDK default chain) are used for an S3 recording destination with no keys of its own, but only on buckets listed in `RECORDING_BUCKET_ALLOWLIST` (3.0.3). Any other bucket needs the channel's own `accessKey` and `secretKey`: channel create and `PUT /recording-config` answer 403 `BUCKET_NOT_ALLOWED`, and storage refuses to build the backend. |
 | `LIVE_CAPTIONS_SHARED_SECRET` | live-captions refuses to start without it unless `INSECURE_DEV_MODE=true`. |
 
 ## Variables that are read but do nothing
@@ -50,6 +51,9 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `CLUSTER_ANNOUNCE_ADDRESS` | `POD_IP`, then `HOST` | Gossip address announced to peers. | SFU | |
 | `CLUSTER_PUBSUB` | `memory` | distributed-core pub/sub backend: `memory` (gossip) or `redis`. It no longer selects the coordination lock (recording start/stop, clips): that is a fenced Redis lease whenever the process has Redis, whatever this says (`src/cluster/coordination.js`). | SFU | |
 | `REDIS_URL` | `redis://localhost:6377` | The shared Redis. | SFU | base, env.example |
+| `REDIS_PASSWORD` | none | Redis AUTH password, added to `REDIS_URL` unless the URL already carries one. | SFU | base (`sfu-secrets` key `redis-password`, optional) |
+| `REDIS_USERNAME` | none | Redis ACL user, added the same way. | SFU | |
+| `REDIS_TLS` | `false` | `true` switches `redis://` to `rediss://`. | SFU | |
 | `REDIS_INITIAL_CONNECT_WAIT_MS` | `5000` | How long boot waits for the first Redis connection before continuing and reconnecting in the background. | SFU | |
 | `RMS_USE_INDEXES` | `false` | Read node/channel indexes instead of `KEYS` scans in the legacy mesh-state reader. | SFU | |
 | `PEER_LOAD_USE_BUCKET` | `false` | Read peer load from the bucket index instead of `KEYS peer-load:*`. | SFU | ec2 (`true`) |
@@ -135,7 +139,7 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `LVS_AUTH_BYPASS` | `false` | Opens `/api/sessions` (dev only, see top). | SFU | env.example |
 | `JWT_KEY_DIR` | `/etc/jwt-keys` | Directory of RS256 PEM keys; ephemeral keys if empty. | SFU | base mounts the `jwt-keys` Secret there |
 | `KEY_GRACE_PERIOD` | longest token lifetime (14 d + 5 min skew with the default caps) | Seconds a rotated-out key stays verifiable and in JWKS after `POST /api/admin/keys/rotate`. The default follows the token TTL caps below, so every token issued before a rotation keeps verifying until it expires. | SFU | |
-| `JWT_KEYSET_MAC_SECRET` | none | MAC over the shared public-key set in Redis (see top). | SFU | |
+| `JWT_KEYSET_MAC_SECRET` | none | MAC over the shared public-key set in Redis (see top). Required with `NODE_ENV=production`. | SFU | base (`sfu-secrets` key `keyset-mac-secret`) |
 | `JWT_KEYSET_REFRESH_MS` | `5000` | How often each pod reloads the shared key set when its version moves. | SFU | |
 | `JWT_KEYSET_PROPAGATION_MS` | refresh + 1000 | How long a pod waits after publishing a newly generated key before signing with it, so peers know it first. | SFU | |
 | `JWT_SECRET` | none | HS256 secret, used only with `LVS_JWT_HS256_ALLOWED=true`. | SFU | |
@@ -186,12 +190,14 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `RECORDING_STAGE_DIR` | OS temp dir (`/tmp`) | Where compose, mux-repair and clips put copies of stored recording media they fetch because the local file is gone. Each process uses its own `lvs-stage-<pid>-…` subdirectory; directories of processes that are no longer running are removed at startup. Keep it outside `RECORDING_DIR`. In k8s base `/tmp` is the container's writable layer, not the recordings emptyDir: size ephemeral storage for it or point this at a volume. | SFU | |
 | `RECORDING_STAGE_MAX_BYTES` | `8589934592` (8 GiB) | Most bytes those copies may hold at once, per process. A fetch that would exceed it fails (compose: retryable; clips: 429). | SFU | |
 | `RECORDING_STAGE_TIMEOUT_MS` | `600000` | Time limit for fetching one object into the stage. | SFU | |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | none | S3 credentials for channels without their own. | SFU | |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | none | S3 credentials for channels without their own, only on allowlisted buckets. | SFU | |
+| `RECORDING_BUCKET_ALLOWLIST` | none | Comma-separated bucket names the pod's own credentials may be used on. Empty: every S3 channel must bring its own `accessKey` and `secretKey`. | SFU | |
 | `AWS_REGION` | `us-east-1` | S3 region fallback. | SFU | |
 | `S3_ENDPOINT` | none | S3 endpoint override (MinIO etc.). | SFU, transcription-worker | |
 | `LVS_S3_UPLOAD_PART_SIZE_BYTES` | `8388608` | Multipart part size (minimum 5 MiB). | SFU | |
 | `LVS_S3_UPLOAD_QUEUE_SIZE` | `4` | Multipart concurrency (1–32). | SFU | |
 | `LVS_TRANSCRIPTION_MQ_URL` | none | Publish transcription jobs to the message-queue service. Unset: they go to a Redis list nothing reads. Do not set where platform-api also publishes (double transcription). | SFU | |
+| `LVS_TRANSCRIPTION_MQ_ADMIN_TOKEN` | none | The message-queue service's `MQ_ADMIN_TOKEN`, sent only when the SFU creates the jobs queue. Needed once that service has auth on. | SFU | |
 | `THUMBNAIL_DIR` | `/tmp/thumbnails` | Channel thumbnail directory. | SFU | |
 | `FFMPEG_BIN` | `ffmpeg` | ffmpeg binary for thumbnails (live and recording interval thumbnails) and taps. | SFU | |
 | `RECORDING_THUMBNAIL_MAX_CONCURRENT_ENCODES` | `2` | Recording interval thumbnails with a `resolution` below the source are scaled by a one-shot ffmpeg on the still image; at most this many run at once per pod (a capture over the cap skips its slot). Captures that need no scaling are not limited by it. Each recording has at most one capture in flight regardless. | SFU | |
@@ -348,6 +354,7 @@ So with the current routes, turning on `RECORDING_DELETE_LOCAL_AFTER_UPLOAD` or 
 | Variable | Default | What it does |
 |---|---|---|
 | `MQ_URL` | `http://mq-message-queue:3000` | Message-queue service. |
+| `MQ_ADMIN_TOKEN` | none | The message-queue service's operator token, sent only when the worker creates its queues. |
 | `MQ_JOBS_QUEUE` | `transcription-job-queued` | Job queue. |
 | `MQ_JOBS_DLQ` | `<jobs queue>-dlq` | Dead-letter queue. |
 | `MQ_SUMMARIES_QUEUE` | `transcription-transcript-ready` | Output queue. |

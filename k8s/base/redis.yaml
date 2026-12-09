@@ -16,6 +16,16 @@ spec:
       containers:
         - name: redis
           image: redis:7-alpine
+          # OPS-10: AUTH is on when the sfu-secrets key redis-password exists
+          # (the SFU reads the same key). Without it Redis runs open, as before.
+          command: ["sh", "-c", 'if [ -n "$REDIS_PASSWORD" ]; then exec redis-server --requirepass "$REDIS_PASSWORD"; else exec redis-server; fi']
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: sfu-secrets
+                  key: redis-password
+                  optional: true
           ports:
             - containerPort: 6379
           readinessProbe:

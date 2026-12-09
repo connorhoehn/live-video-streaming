@@ -110,17 +110,18 @@ overlay.
 | `turn-shared-secret` (key `secret`) | coturn (required — it refuses to start without it) + SFU | `hack/genturnsecret.sh` |
 | `admin-token` (key `token`) | SFU `ADMIN_TOKEN` (required — the SFU does not start without it) + Prometheus scrape | `hack/genadmin.sh` |
 | `jwt-keys` | SFU RS256 signing keys (optional; per-pod ephemeral keys otherwise) | `hack/genkeys.sh` |
-| `sfu-secrets` (five keys, below) | SFU; every key is optional to the pod | `kubectl create secret`, below |
+| `sfu-secrets` (keys below) | SFU (`keyset-mac-secret` required; the rest optional) + Redis (`redis-password`) | `kubectl create secret`, below |
 
 Each Secret is referenced the same way: `secretKeyRef` per env var (no
-`envFrom`), `ADMIN_TOKEN` with `optional: false`, everything else
+`envFrom`), `ADMIN_TOKEN` and `JWT_KEYSET_MAC_SECRET` with `optional: false`, everything else
 `optional: true`. `sfu-secrets` keys and what is missing without them
 (`k8s/base/sfu.yaml` wires them; the pod starts with any subset):
 
 | Key | Env var | Without it | Needed for |
 |---|---|---|---|
 | `pickoff-secret` | `LVS_PICKOFF_SECRET` | inter-pod hop markers are never trusted: a proxied WHIP/WHEP that lands on a non-owner pod gets 503, and load-aware placement redirects and 307 pickoff never happen. Boot fails if `LVS_ADMISSION_PICKOFF_307=true` | **any cluster with more than one SFU pod** (ec2) |
-| `keyset-mac-secret` | `JWT_KEYSET_MAC_SECRET` | entries in the shared signing-key set in Redis are not authenticated, so anyone who can write to Redis (it runs without auth) could add a key and mint tokens | **any cluster with more than one SFU pod** (ec2) |
+| `keyset-mac-secret` | `JWT_KEYSET_MAC_SECRET` | **the pod does not start** (3.0.3): the image runs `NODE_ENV=production`, where the SFU refuses to boot without it. It authenticates entries in the shared signing-key set in Redis; without it anyone who can write to Redis could add a key and mint tokens. At least 32 characters | **every cluster**, local included |
+| `redis-password` | `REDIS_PASSWORD` (SFU) and Redis `--requirepass` (`k8s/base/redis.yaml`) | Redis runs without AUTH | any cluster where something other than the SFU can reach Redis (recommended everywhere). Takes effect when Redis and every SFU pod restart; Redis has no volume, so its restart empties it |
 | `webhook-secret` | `LVS_WEBHOOK_SECRET` | the image runs `NODE_ENV=production`, where no webhook is sent at all | any environment that consumes webhooks (gateway, platform-api) — local too |
 | `ops-token` | `OPS_TOKEN` | mutations (channel create/delete, drain, quotas, disconnects) accept `ADMIN_TOKEN` instead; the preStop drain falls back to it too | separating the ops credential from the admin one (recommended, not required) |
 | `service-token` | `LVS_SERVICE_TOKEN` | `/api/sessions` answers 401 to everyone | platform-api (it must send the same value as its `VIDEO_SERVICE_TOKEN`) |
@@ -133,6 +134,7 @@ leaves the variable unset). Every SFU pod must see the same values:
 kubectl -n live-streaming create secret generic sfu-secrets \
   --from-literal=pickoff-secret="$(openssl rand -hex 32)" \
   --from-literal=keyset-mac-secret="$(openssl rand -hex 32)" \
+  --from-literal=redis-password="$(openssl rand -hex 32)" \
   --from-literal=webhook-secret="$(openssl rand -hex 32)" \
   --from-literal=ops-token="$(openssl rand -hex 32)" \
   --from-literal=service-token='<platform-api VIDEO_SERVICE_TOKEN>' \

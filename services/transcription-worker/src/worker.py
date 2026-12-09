@@ -695,7 +695,7 @@ def main() -> int:
     else:
         logger.error("unknown_engine", engine=cfg.engine)
         return 1
-    mq = MQClient(cfg.mq_url)
+    mq = MQClient(cfg.mq_url, admin_token=cfg.mq_admin_token)
 
     # The message-queue service doesn't auto-create on receive, so a fresh
     # cluster would otherwise 404 the worker into a retry loop.

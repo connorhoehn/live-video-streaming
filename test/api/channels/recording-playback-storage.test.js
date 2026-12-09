@@ -28,6 +28,8 @@ delete process.env.JWT_SECRET;
 process.env.AWS_ACCESS_KEY_ID = 'AKIDPLAYBACKTEST';
 process.env.AWS_SECRET_ACCESS_KEY = 'playback-test-secret';
 process.env.AWS_REGION = 'us-east-1';
+// The pod's own credentials reach only allowlisted buckets (SEC-10).
+process.env.RECORDING_BUCKET_ALLOWLIST = 'lvs-rec';
 delete process.env.RECORDING_PRESIGN_EXPIRES_SECONDS;
 
 const { generatePlaybackToken } = require('../../../src/auth/playbackAuth');
@@ -148,6 +150,17 @@ function assertPresigned(location, key, contentType) {
 }
 
 describe('a recording stored in S3 and absent from this pod', () => {
+  it('a bucket outside RECORDING_BUCKET_ALLOWLIST is refused with 403, not presigned with the pod\'s credentials (SEC-10)', async () => {
+    process.env.RECORDING_BUCKET_ALLOWLIST = 'some-other-bucket';
+    try {
+      const out = await get(seg(SINGLE_REC, 'recording_00000.mp4'), { token: ADMIN });
+      assert.equal(out.status, 403);
+      assert.equal(out.headers.get('location'), null);
+    } finally {
+      process.env.RECORDING_BUCKET_ALLOWLIST = 'lvs-rec';
+    }
+  });
+
   it('composed.mp4 redirects to a presigned URL for the record\'s key, never cached', async () => {
     const out = await get(seg(S3_REC, 'composed.mp4'), { token: ADMIN });
     assert.equal(out.status, 302);

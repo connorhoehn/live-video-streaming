@@ -387,7 +387,12 @@ describe('shared signing keyring', () => {
   });
 
   describe('production safety', () => {
-    const prod = { NODE_ENV: 'production' };
+    const prod = { NODE_ENV: 'production', JWT_KEYSET_MAC_SECRET: 'm'.repeat(64) };
+
+    it('refuses an unauthenticated shared key set in production (OPS-10)', async () => {
+      const a = pod({ env: { NODE_ENV: 'production' } });
+      await assert.rejects(attach(a, new FakeKeyringRedis()), /JWT_KEYSET_MAC_SECRET is unset/);
+    });
 
     it('refuses to attach with an ephemeral key and no Redis', async () => {
       const a = pod({ env: prod });

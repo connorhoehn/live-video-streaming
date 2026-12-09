@@ -212,11 +212,24 @@ async function testBanDisconnectsLiveUserWithoutLeakingReason() {
   }
 }
 
+async function testBanAndUnbanRefuseOverlongUserIds() {
+  const mesh = { client: {} };
+  for (const userId of ['u'.repeat(129), 42]) {
+    const res = makeRes();
+    await chatBans.banUser({ redisMesh: mesh })({ params: { arn: 'arn:x' }, body: { userId } }, res);
+    assert.strictEqual(res.statusCode, 400, `ban of ${String(userId).slice(0, 8)} should be 400`);
+  }
+  const res = makeRes();
+  await chatBans.unbanUser({ redisMesh: mesh })({ params: { arn: 'arn:x', userId: 'u'.repeat(129) } }, res);
+  assert.strictEqual(res.statusCode, 400);
+}
+
 async function main() {
   console.log('\n=== chat WS: ban enforcement on live sockets ===');
   const results = [];
   results.push(await runTest('banned user is closed with 4003 on connect, no unhandled rejection', testBannedUserIsClosedOnConnect));
   results.push(await runTest('ban disconnects the live user (4003) without broadcasting the reason', testBanDisconnectsLiveUserWithoutLeakingReason));
+  results.push(await runTest('ban and unban refuse a user id over 128 characters (400)', testBanAndUnbanRefuseOverlongUserIds));
   const passed = results.filter(Boolean).length;
   console.log(`\n${passed}/${results.length} passed`);
   process.exit(passed === results.length ? 0 : 1);

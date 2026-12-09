@@ -28,6 +28,7 @@ const adminAuth = require('../../auth/adminAuth');
 const recordingAuth = require('../../auth/recordingAuth');
 const { channelAuth, opsOrAdmin } = require('../../auth/channelAuth');
 const { validateWebhookTarget } = require('../../utils/webhookTarget');
+const { podCredentialBucketError } = require('../../storage/bucketPolicy');
 const { timingSafeEqual } = require('crypto');
 
 /** True when the request carries the admin bearer token (the same check adminAuth makes, without answering). */
@@ -2069,6 +2070,10 @@ module.exports = (deps) => {
         }
         const inputError = await recordingConfigInputError(body.recordingConfiguration);
         if (inputError) return res.status(400).json({ error: inputError });
+        if (body.recordingConfiguration.destination === 's3') {
+          const bucketError = podCredentialBucketError(body.recordingConfiguration.s3);
+          if (bucketError) return res.status(403).json({ error: bucketError, code: 'BUCKET_NOT_ALLOWED' });
+        }
         const thumbnailError = thumbnailConfigurationError(body.recordingConfiguration.thumbnailConfiguration);
         if (thumbnailError) return res.status(400).json({ error: thumbnailError });
       }
@@ -2659,6 +2664,10 @@ module.exports = (deps) => {
       if (s3) cfg.s3 = { ...(current.s3 && typeof current.s3 === 'object' ? current.s3 : {}), ...s3 };
       if (cfg.destination === 's3' && (!cfg.s3 || !cfg.s3.bucket || !cfg.s3.region)) {
         return res.status(400).json({ error: 's3 destination requires {bucket, region}' });
+      }
+      if (cfg.destination === 's3') {
+        const bucketError = podCredentialBucketError(cfg.s3);
+        if (bucketError) return res.status(403).json({ error: bucketError, code: 'BUCKET_NOT_ALLOWED' });
       }
       const updated = await channelStore.setRecordingConfiguration(arn, cfg);
       if (!updated) return res.status(404).json({ error: 'not found' });

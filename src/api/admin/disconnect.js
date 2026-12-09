@@ -31,6 +31,7 @@ const log = require('../../log').child({ subsystem: 'api-admin' });
 const { isOpsAuthorized } = require('../../auth/opsAuth');
 const { revokeParticipant } = require('./disconnect-session');
 const { relayToOwner } = require('../channels/ownerRouting');
+const { chatUserIdError } = require('../../chat/chatLimits');
 
 function opsAuthOrReject(req, res) {
   // Mirror the shared middleware's split between "misconfigured" (500) and
@@ -103,6 +104,8 @@ const disconnectChatUser = (deps) => async (req, res) => {
     if (!opsAuthOrReject(req, res)) return;
     const arn = decodeURIComponent(req.params.arn);
     const userId = decodeURIComponent(req.params.userId);
+    const userIdError = chatUserIdError(userId);
+    if (userIdError) return res.status(400).json({ error: userIdError });
     const reason = (req.body && req.body.reason) || 'admin disconnect';
 
     const hub = deps.chatHub;

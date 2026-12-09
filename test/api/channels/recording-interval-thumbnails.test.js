@@ -26,6 +26,8 @@ delete process.env.OPS_TOKEN;
 process.env.AWS_ACCESS_KEY_ID = 'AKIDTHUMBTEST';
 process.env.AWS_SECRET_ACCESS_KEY = 'thumb-test-secret';
 process.env.AWS_REGION = 'us-east-1';
+// The pod's own credentials reach only allowlisted buckets (SEC-10).
+process.env.RECORDING_BUCKET_ALLOWLIST = 'lvs-rec';
 delete process.env.RECORDING_PRESIGN_EXPIRES_SECONDS;
 
 const { generatePlaybackToken } = require('../../../src/auth/playbackAuth');

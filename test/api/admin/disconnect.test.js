@@ -344,6 +344,20 @@ describe('src/api/admin/disconnect.js', () => {
       assert.strictEqual(res.getBody(), 'unauthorized');
     });
 
+    it('returns 400 for a user id over 128 characters (the chat user id limit)', async () => {
+      const hub = makeMockChatHub();
+      const handler = disconnect.disconnectChatUser({ chatHub: hub });
+      const req = makeMockRequest(
+        { arn: 'arn:channel:test', userId: 'u'.repeat(129) },
+        {},
+        { authorization: 'Bearer test-secret-token' }
+      );
+      const res = makeMockResponse();
+      await handler(req, res);
+      assert.strictEqual(res.getStatus(), 400);
+      assert.match(res.getBody().error, /128/);
+    });
+
     it('returns 503 when chatHub not wired', async () => {
       const deps = {};
       const handler = disconnect.disconnectChatUser(deps);

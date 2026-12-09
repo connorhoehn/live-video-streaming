@@ -160,12 +160,14 @@ spec:
                   optional: true
             # Authenticates entries in the shared signing-key set in Redis, so
             # write access to Redis is not enough to add a verification key.
+            # Required: the image runs NODE_ENV=production, where the SFU
+            # refuses to start without it (3.0.3, OPS-10).
             - name: JWT_KEYSET_MAC_SECRET
               valueFrom:
                 secretKeyRef:
                   name: sfu-secrets
                   key: keyset-mac-secret
-                  optional: true
+                  optional: false
             # Webhook signing. The image runs NODE_ENV=production, where no
             # webhook is sent at all without it.
             - name: LVS_WEBHOOK_SECRET
@@ -203,6 +205,15 @@ spec:
                   optional: true
             - name: REDIS_URL
               value: redis://redis:6377
+            # Redis AUTH (OPS-10). The same key turns on --requirepass in
+            # k8s/base/redis.yaml; absent, Redis and the SFU run without auth
+            # as before. REDIS_USERNAME / REDIS_TLS=true are also read.
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: sfu-secrets
+                  key: redis-password
+                  optional: true
             # TURN: GET /api/ice-servers mints time-limited credentials from
             # this shared secret (coturn `use-auth-secret`, same Secret as
             # k8s/base/coturn.yaml) once an overlay sets LVS_TURN_URL to the

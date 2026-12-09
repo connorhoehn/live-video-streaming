@@ -393,6 +393,31 @@ async function testMqTransportPublishesTheCatalogEnvelope() {
   assert.ok(envelope.metadata && envelope.metadata.id, 'metadata carries the entry id');
 }
 
+async function testMqQueueCreateCarriesTheAdminTokenOnly() {
+  // Queue creation is operator-only once message-queue has auth on.
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    calls.push({ url, auth: (init && init.headers && init.headers.Authorization) || null });
+    return { ok: true, status: 200 };
+  };
+  const q = new TranscriptionJobEnqueuer({
+    redis: mockRedis(), mqUrl: 'http://localhost:3004', fetch: fakeFetch, mqAdminToken: ' mq-op ',
+  });
+  await q.enqueue(VALID_PAYLOAD);
+  const ensure = calls.find(c => c.url.endsWith('/api/v1/queues'));
+  assert.strictEqual(ensure.auth, 'Bearer mq-op');
+  const publish = calls.find(c => c.url.includes('/messages'));
+  assert.strictEqual(publish.auth, null, 'the operator token is not sent on publish');
+
+  const bare = [];
+  const q2 = new TranscriptionJobEnqueuer({
+    redis: mockRedis(), mqUrl: 'http://localhost:3004', mqAdminToken: '',
+    fetch: async (url, init) => { bare.push((init.headers && init.headers.Authorization) || null); return { ok: true, status: 200 }; },
+  });
+  await q2.enqueue(VALID_PAYLOAD);
+  assert.deepStrictEqual(bare.filter(Boolean), [], 'no token, no Authorization header');
+}
+
 async function testMqPublishFailureIsNotReportedAsARedisProblem() {
   const fakeFetch = async (url) => url.endsWith('/messages')
     ? { ok: false, status: 503 }
@@ -470,6 +495,7 @@ async function testAnUndeclaredReasonStillCollapsesToUnknown() {
 (async () => {
   const results = [];
   results.push(await runTest('happy-path enqueue', testHappyPathEnqueue));
+  results.push(await runTest('MQ queue create carries the admin token only', testMqQueueCreateCarriesTheAdminTokenOnly));
   results.push(await runTest('validation error routes to DLQ', testValidationErrorRoutesToDlq));
   results.push(await runTest('moveToDLQ increments counter', testMoveToDlqIncrementsCounter));
   results.push(await runTest('retry routes to DLQ at maxAttempts', testRetryRoutesToDlqAtMaxAttempts));

@@ -99,6 +99,14 @@ spec:
                   name: admin-token
                   key: token
                   optional: false
+            # And without JWT_KEYSET_MAC_SECRET (3.0.3): copy sfu-secrets
+            # (at least keyset-mac-secret) into this namespace too.
+            - name: JWT_KEYSET_MAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: sfu-secrets
+                  key: keyset-mac-secret
+                  optional: false
           ports:
             - name: http
               containerPort: 3001

@@ -97,9 +97,13 @@ def _receive_count(raw: dict[str, Any]) -> int:
 
 
 class MQClient:
-    def __init__(self, base_url: str, timeout: float = 30.0) -> None:
+    def __init__(self, base_url: str, timeout: float = 30.0, admin_token: str = "") -> None:
         self._base = base_url.rstrip("/")
         self._client = httpx.Client(timeout=timeout)
+        # MQ_ADMIN_TOKEN: queue creation is operator-only once the service
+        # has auth on (PUT /queues/{q} needs the admin token). Sent on that
+        # call only; empty sends nothing (a service without auth).
+        self._admin_token = admin_token.strip()
 
     def close(self) -> None:
         self._client.close()
@@ -115,7 +119,10 @@ class MQClient:
         {status: created|noop|conflict, conflicts?: [...]}. A conflict means
         the queue exists with different settings for a field this call named;
         the queue is still usable and nothing was changed."""
-        r = self._client.put(self._queue_url(queue), json={"configuration": configuration})
+        headers = {"Authorization": f"Bearer {self._admin_token}"} if self._admin_token else {}
+        r = self._client.put(
+            self._queue_url(queue), json={"configuration": configuration}, headers=headers
+        )
         if r.status_code == 409:
             try:
                 body = r.json()

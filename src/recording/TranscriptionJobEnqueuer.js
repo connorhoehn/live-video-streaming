@@ -135,6 +135,12 @@ class TranscriptionJobEnqueuer {
     // Injectable for tests; global fetch on Node >= 20 otherwise.
     this._fetch = opts.fetch || ((...args) => globalThis.fetch(...args));
     this._mqQueueEnsured = false;
+    // Queue creation is operator-only once the message-queue service has
+    // auth on; its MQ_ADMIN_TOKEN goes on the create call only.
+    const adminToken = opts.mqAdminToken !== undefined
+      ? opts.mqAdminToken
+      : (process.env.LVS_TRANSCRIPTION_MQ_ADMIN_TOKEN || '');
+    this._mqAdminToken = String(adminToken || '').trim();
     // event-catalog stamps every durable message with a producer id; the
     // worker's _unwrap_envelope reads `payload` out of {eventName, payload,
     // metadata}, so we must publish the same envelope or every job we send
@@ -238,9 +244,11 @@ class TranscriptionJobEnqueuer {
     // into a retry loop otherwise. Idempotent, and a failure here is not
     // fatal — the publish below reports the real error.
     try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (this._mqAdminToken) headers.Authorization = `Bearer ${this._mqAdminToken}`;
       await this._fetch(`${this.mqUrl}/api/v1/queues`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           queue_name: this.queueKey,
           visibility_timeout_seconds: 3600,

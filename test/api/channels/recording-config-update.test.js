@@ -228,3 +228,55 @@ describe('owner write responses carry no storage credentials', () => {
     }
   });
 });
+
+// SEC-10: the pod's own AWS credentials reach only allowlisted buckets.
+describe('a bucket without the channel\'s own keys must be allowlisted', () => {
+  const createWith = async (recordingConfiguration) => {
+    const res = await fetch(`${base}/api/channels`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ADMIN}` },
+      body: JSON.stringify({ name: 'x', recordingConfiguration }),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  it('channel create refuses an unlisted bucket with 403 BUCKET_NOT_ALLOWED', async () => {
+    delete process.env.RECORDING_BUCKET_ALLOWLIST;
+    const res = await createWith({ enabled: true, destination: 's3', s3: { bucket: 'someone-elses', region: 'us-east-1' } });
+    assert.equal(res.status, 403);
+    assert.equal(res.body.code, 'BUCKET_NOT_ALLOWED');
+    assert.match(res.body.error, /RECORDING_BUCKET_ALLOWLIST/);
+  });
+
+  it('channel create accepts an allowlisted bucket, or any bucket with the channel\'s own keys', async () => {
+    process.env.RECORDING_BUCKET_ALLOWLIST = 'pod-recordings, other';
+    try {
+      assert.equal((await createWith({ enabled: true, destination: 's3', s3: { bucket: 'pod-recordings', region: 'us-east-1' } })).status, 201);
+    } finally {
+      delete process.env.RECORDING_BUCKET_ALLOWLIST;
+    }
+    assert.equal((await createWith({
+      enabled: true, destination: 's3', s3: { bucket: 'own', region: 'us-east-1', accessKey: 'AKIA_OWN', secretKey: 'SECRET_OWN' },
+    })).status, 201);
+  });
+
+  it('one key without the other does not count as the channel\'s own credentials', async () => {
+    const res = await createWith({ enabled: true, destination: 's3', s3: { bucket: 'half', region: 'us-east-1', accessKey: 'AKIA_ONLY' } });
+    assert.equal(res.status, 403);
+  });
+
+  it('PUT /recording-config checks the merged config: stored keys still count, an unlisted bucket without keys does not', async () => {
+    // The stored config carries keys, so moving the bucket keeps them.
+    assert.equal((await put('/recording-config', { enabled: true, s3: { bucket: 'recs3' } })).status, 200);
+    const ch = await channelStore.create({ name: 'nokeys', recordingConfiguration: { enabled: false, destination: 'local' } });
+    const res = await fetch(`${base}/api/channels/${enc(ch.arn)}/recording-config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${ch.streamKey}` },
+      body: JSON.stringify({ enabled: true, destination: 's3', s3: { bucket: 'someone-elses', region: 'us-east-1' } }),
+    });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).code, 'BUCKET_NOT_ALLOWED');
+    const after = await channelStore.get(ch.arn);
+    assert.notEqual(after.recordingConfiguration.destination, 's3', 'the refused config is not stored');
+  });
+});

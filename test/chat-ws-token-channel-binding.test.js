@@ -92,6 +92,31 @@ async function testTokenForSameChannelIsAccepted() {
   }
 }
 
+async function testOverlongUserIdIsRefusedAtMintAndAtTheDoor() {
+  // 128 characters is the chat user id limit everywhere (mint, socket, ban,
+  // disconnect). signChat refuses longer; a token minted some other way with
+  // a longer sub is refused by the socket.
+  assert.throws(() => pt.signChat({ arn: 'arn:chan:long', userId: 'u'.repeat(129) }),
+    (err) => err.code === 'INVALID_CHAT_USER_ID');
+  assert.ok(pt.signChat({ arn: 'arn:chan:long', userId: 'u'.repeat(128) }));
+  const jwt = require('jsonwebtoken');
+  const { activeKey } = require('../src/auth/keys');
+  const k = activeKey();
+  const forged = jwt.sign(
+    { arn: 'arn:chan:long', sub: 'u'.repeat(129), capabilities: ['VIEW_MESSAGES'], aud: 'chat', iss: 'live-video-streaming' },
+    k.privateKey, { algorithm: 'RS256', expiresIn: 60, keyid: k.kid });
+  const chatHub = new ChatHub({ redisMesh: null });
+  const { httpServer, port } = await startServer(chatHub);
+  try {
+    const { outcome, ws } = await attemptConnect(port, 'arn:chan:long', forged);
+    try { ws.terminate(); } catch (_) {}
+    assert.strictEqual(outcome, 'http:403', `an overlong user id must be refused, got ${outcome}`);
+  } finally {
+    chatHub.closeAll();
+    await new Promise((r) => httpServer.close(r));
+  }
+}
+
 async function testStageTokenWithoutCapabilitiesStillRejected() {
   // Regression guard: a stage (participant) token for the right channel has
   // no chat capabilities and must remain 403.
@@ -115,6 +140,7 @@ async function main() {
   results.push(await runTest('chat token for channel A is refused on channel B (403)', testTokenForOtherChannelIsRejected));
   results.push(await runTest('chat token for the URL channel connects', testTokenForSameChannelIsAccepted));
   results.push(await runTest('stage token without chat capabilities is refused (403)', testStageTokenWithoutCapabilitiesStillRejected));
+  results.push(await runTest('a chat user id over 128 characters is refused at mint and at the socket', testOverlongUserIdIsRefusedAtMintAndAtTheDoor));
   const passed = results.filter(Boolean).length;
   console.log(`\n${passed}/${results.length} passed`);
   process.exit(passed === results.length ? 0 : 1);

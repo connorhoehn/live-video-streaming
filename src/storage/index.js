@@ -16,6 +16,7 @@
 const fs = require('fs');
 const path = require('path');
 const { pipeline } = require('stream/promises');
+const { hasOwnCredentials, podCredentialBucketError } = require('./bucketPolicy');
 
 // Bug 2 / ADR-001 cross-cutting #7 — recordings over ~100MB MUST go through
 // @aws-sdk/lib-storage's multipart Upload. Single-call PutObject silently
@@ -170,8 +171,11 @@ class S3Backend {
 
     const endpoint = s3.endpoint || process.env.S3_ENDPOINT || undefined;
     const region = s3.region || process.env.AWS_REGION || 'us-east-1';
-    const accessKeyId = s3.accessKey || process.env.AWS_ACCESS_KEY_ID;
-    const secretAccessKey = s3.secretKey || process.env.AWS_SECRET_ACCESS_KEY;
+    // The channel's own keys are used as a pair; otherwise the pod's (SEC-10:
+    // createBackend only lets the pod's credentials reach allowlisted buckets).
+    const own = hasOwnCredentials(s3);
+    const accessKeyId = own ? s3.accessKey : process.env.AWS_ACCESS_KEY_ID;
+    const secretAccessKey = own ? s3.secretKey : process.env.AWS_SECRET_ACCESS_KEY;
 
     this.bucket = s3.bucket;
     if (!this.bucket) throw new Error('S3Backend requires s3.bucket');
@@ -397,8 +401,15 @@ function createBackend(config = {}) {
   switch (dest) {
     case 'local':
       return new LocalBackend({ outputDir: config.outputDir || '/tmp/recordings' });
-    case 's3':
+    case 's3': {
+      const policyError = podCredentialBucketError(config.s3);
+      if (policyError) {
+        const err = new Error(policyError);
+        err.code = 'BUCKET_NOT_ALLOWED';
+        throw err;
+      }
       return new S3Backend({ s3: config.s3 || {} });
+    }
     default:
       throw new Error(`unsupported storage destination: ${dest} (supported: local, s3)`);
   }

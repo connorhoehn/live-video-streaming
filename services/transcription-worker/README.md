@@ -50,6 +50,7 @@ explicit estimate rather than per-person timing.
 | Var | Default | Notes |
 |---|---|---|
 | `MQ_URL` | `http://mq-message-queue:3000` | In-cluster MQ service URL |
+| `MQ_ADMIN_TOKEN` | empty | The message-queue service's operator token, sent as a bearer only when the worker creates its queues at start-up. Required once that service has auth on (queue creation is operator-only there) |
 | `MQ_JOBS_QUEUE` | `transcription-job-queued` | Inbound queue |
 | `MQ_JOBS_DLQ` | `<MQ_JOBS_QUEUE>-dlq` | Where failed jobs go. The default is the name event-catalog derives, so the worker's dead-lettering and the service's own redrive land in one queue |
 | `MQ_SUMMARIES_QUEUE` | `transcription-transcript-ready` | Outbound queue |

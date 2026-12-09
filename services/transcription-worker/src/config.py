@@ -13,6 +13,9 @@ class Config:
     # Base URL for the message-queue HTTP service. Default matches the
     # in-cluster Service DNS name used by Tilt + helm.
     mq_url: str
+    # Operator token for the message-queue service (its MQ_ADMIN_TOKEN).
+    # Sent only when creating queues; empty for a service without auth.
+    mq_admin_token: str
     # Long-poll wait (seconds). SQS-semantics: server holds the GET open up
     # to this long, returning as soon as a message lands. 20s is the
     # maximum supported by the MQ service.
@@ -174,6 +177,7 @@ def load() -> Config:
     jobs_queue = _env("MQ_JOBS_QUEUE", "transcription-job-queued")
     cfg = Config(
         mq_url=_env("MQ_URL", "http://mq-message-queue:3000"),
+        mq_admin_token=_env("MQ_ADMIN_TOKEN", ""),
         mq_wait_seconds=_env_int("MQ_WAIT_SECONDS", 20),
         mq_visibility_timeout=_env_int("MQ_VISIBILITY_TIMEOUT", 600),
         mq_heartbeat_seconds=_env_int("MQ_HEARTBEAT_SECONDS", 120),

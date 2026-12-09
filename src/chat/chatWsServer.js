@@ -21,6 +21,7 @@ const crypto = require('crypto');
 const url = require('url');
 const { WebSocketServer } = require('ws');
 const { verify, hasCapability } = require('../auth/participantTokens');
+const { chatUserIdError } = require('./chatLimits');
 const { CLOSE_BANNED } = require('./ChatHub');
 const { closeChatSocket } = require('./wsClose');
 const {
@@ -228,6 +229,14 @@ function attach(httpServer, { chatHub, secret, historyLimit = 50, limits, viewer
     // moderate in any channel by changing the URL.
     if (typeof payload.arn !== 'string' || payload.arn !== parsed.arn) {
       log.warn({ arn: parsed.arn, tokenArn: payload.arn }, 'chat token channel mismatch');
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    // A user id over 128 characters could chat but never be disconnected
+    // or banned (those take at most 128); refuse it at the door.
+    if (payload.sub !== undefined && chatUserIdError(String(payload.sub))) {
+      log.warn({ arn: parsed.arn, subLength: String(payload.sub).length }, 'chat token user id refused');
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();
       return;

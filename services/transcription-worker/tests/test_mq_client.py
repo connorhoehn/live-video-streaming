@@ -257,3 +257,38 @@ def test_send_raw_body_with_attributes():
         "message_body": "{not json",
         "message_attributes": {"FailureReason": {"string_value": "malformed_job", "data_type": "String"}},
     }
+
+
+def _client_with_token(handler, token):
+    c = MQClient("http://mq-test:3000", admin_token=token)
+    c._client.close()
+    c._client = httpx.Client(transport=httpx.MockTransport(handler))
+    return c
+
+
+def test_ensure_queue_sends_the_admin_token_and_only_there():
+    seen: list[tuple[str, str | None]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append((req.method, req.headers.get("authorization")))
+        if req.method == "PUT":
+            return httpx.Response(200, json={"status": "created"})
+        return httpx.Response(200, json={"messages": []})
+
+    c = _client_with_token(handler, " mq-admin-token ")
+    assert c.ensure_queue("jobs", {"visibility_timeout_seconds": 600})["status"] == "created"
+    c.receive("jobs", wait_seconds=0, visibility_timeout=600, max_messages=1)
+    assert seen[0] == ("PUT", "Bearer mq-admin-token")
+    # Data calls do not carry the operator token.
+    assert seen[1] == ("POST", None)
+
+
+def test_ensure_queue_without_a_token_sends_no_authorization():
+    seen: list[str | None] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.headers.get("authorization"))
+        return httpx.Response(200, json={"status": "noop"})
+
+    _client_with_token(handler, "").ensure_queue("jobs", {})
+    assert seen == [None]

@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const log = require('./log').child({ subsystem: 'app' });
+const { resolveRedisUrl } = require('./config/redisUrl');
 
 // Core components
 const WebServer = require('./core/WebServer');
@@ -110,7 +111,8 @@ class Application {
       mediasoupAnnouncedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1',
       // distributed-core cluster settings
       clusterPort,
-      redisUrl: process.env.REDIS_URL || clusterConfig.redisUrl || 'redis://localhost:6377',
+      // OPS-10: REDIS_PASSWORD / REDIS_USERNAME / REDIS_TLS fold into the URL.
+      redisUrl: resolveRedisUrl(process.env.REDIS_URL || clusterConfig.redisUrl || 'redis://localhost:6377'),
       // SEED_NODES=''  → empty list (single-node dev mode)
       // SEED_NODES unset → fall back to config.json seedNodes (multi-node)
       seedNodes: process.env.SEED_NODES !== undefined
@@ -145,6 +147,15 @@ class Application {
         require('./config/adminToken').assertAdminTokenStrong(process.env, (line) => log.warn(line));
       } catch (err) {
         log.fatal({ err: err.message }, 'ADMIN_TOKEN too weak — aborting boot');
+        throw err;
+      }
+
+      // OPS-10: in production the shared signing-key set in Redis must be
+      // authenticated (JWT_KEYSET_MAC_SECRET); elsewhere a warning.
+      try {
+        require('./config/keysetMacSecret').assertKeysetMacSecret(process.env, (line) => log.warn(line));
+      } catch (err) {
+        log.fatal({ err: err.message }, 'JWT_KEYSET_MAC_SECRET missing — aborting boot');
         throw err;
       }
 
