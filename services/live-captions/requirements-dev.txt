@@ -2,5 +2,5 @@
 # The unit suite stubs the ASR engine and the Redis publisher, so neither
 # faster-whisper nor redis is required to run it — only pytest + numpy
 # (numpy backs the s16le→float32 conversion under test).
-pytest==8.3.4
+pytest==9.2.0
 numpy>=1.26
