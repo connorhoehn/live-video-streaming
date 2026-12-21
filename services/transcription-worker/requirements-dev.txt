@@ -3,5 +3,5 @@
 # (skip the faster-whisper line in requirements.txt for fast test runs —
 # the unit-test suite lazy-imports it.)
 -r requirements.txt
-pytest==8.3.4
+pytest==9.2.0
 pytest-cov==6.0.0
