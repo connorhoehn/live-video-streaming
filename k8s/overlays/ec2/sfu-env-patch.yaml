@@ -23,7 +23,7 @@ spec:
             # falls back to per-pod EIPs, which the browser can't
             # HTTPS-validate (no cert for the IP).
             - name: LVS_BROWSER_URL
-              value: "https://sfu-dev.connorhoehn.com"
+              value: "https://SFU_HOST_REPLACE_ME"
             # CORS origin allowlist (Wave 9.1, enforcement reworked at
             # dd515f0: disallowed origins get an explicit 403 +
             # sfu_http_cors_denied_total, never a 500; malformed entries
@@ -40,13 +40,13 @@ spec:
             # Add the WSG production frontend origin here when one exists.
             # Rollback: set to "*" (or delete) to restore wildcard.
             - name: LVS_CORS_ORIGINS
-              value: "https://sfu-dev.connorhoehn.com,http://localhost:15174,http://127.0.0.1:15174,http://localhost:5199,http://127.0.0.1:5199"
+              value: "https://SFU_HOST_REPLACE_ME,http://localhost:15174,http://127.0.0.1:15174,http://localhost:5199,http://127.0.0.1:5199"
             # Public TURN: /api/ice-servers hands browsers this address with
             # credentials minted from LVS_TURN_STATIC_SECRET (base sfu.yaml,
             # `turn-shared-secret`). This was TURN_URL, a variable nothing in
             # src/ reads, so browsers never received TURN here.
             - name: LVS_TURN_URL
-              value: "turn:k8s-livestre-coturn-472eb5e1ae-b8e2c26c228246bb.elb.us-east-1.amazonaws.com:3478"
+              value: "turn:TURN_HOST_REPLACE_ME:3478"
             # Multi-pod cluster discovery via headless StatefulSet DNS.
             # Each SFU pod's distributed-core seeds from every replica's
             # stable hostname (sfu-0.sfu / sfu-1.sfu / sfu-2.sfu inside the

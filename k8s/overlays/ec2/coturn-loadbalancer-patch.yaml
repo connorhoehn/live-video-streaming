@@ -45,7 +45,7 @@ spec:
             - name: LB_HOSTNAME
               # NLB hostname allocated by the coturn Service. Stable for the
               # lifetime of the LB; if recreated, update this value.
-              value: "k8s-livestre-coturn-472eb5e1ae-b8e2c26c228246bb.elb.us-east-1.amazonaws.com"
+              value: "TURN_HOST_REPLACE_ME"
           volumeMounts:
             - name: coturn-shared
               mountPath: /shared
@@ -63,7 +63,7 @@ spec:
             # Realm = the hostname browsers dial (must match the host in the
             # SFU's LVS_TURN_URL).
             - name: LVS_TURN_REALM
-              value: "k8s-livestre-coturn-472eb5e1ae-b8e2c26c228246bb.elb.us-east-1.amazonaws.com"
+              value: "TURN_HOST_REPLACE_ME"
             # VPC CIDR relayed media may reach (SFU pods by private IP). The
             # value lives in coturn-peer.env (a generated ConfigMap); coturn
             # refuses to start while it still says VPC_CIDR_REPLACE_ME.

@@ -27,8 +27,9 @@
 #   ROLLOUT_TIMEOUT=300          # seconds to wait for rollout
 #   SKIP_ROLLOUT_WAIT=0          # 1 to skip the rollout wait
 #
-# The ec2 overlay ships with ACME_EMAIL_REPLACE_ME in ingress.yaml. Put your
-# address there first; this script stops before applying while it is unset.
+# The ec2 overlay ships with placeholders: ACME_EMAIL_REPLACE_ME (your address),
+# SFU_HOST_REPLACE_ME (the public host name) and TURN_HOST_REPLACE_ME (the
+# coturn load balancer's name). This script stops before applying while one is left.
 #
 # Exit: 0 all green, 1 apply or rollout failed, 2 bad usage or an unedited overlay.
 
@@ -73,9 +74,17 @@ for tool in kubectl; do
 done
 
 RENDERED=$(kubectl kustomize "$OVERLAY") || { printf "${R}ERROR${N}: %s does not render\n" "$OVERLAY" >&2; exit 2; }
-if grep -qE '^[^#]*ACME_EMAIL_REPLACE_ME' <<<"$RENDERED"; then
-  printf "${R}ERROR${N}: %s still has the placeholder ACME_EMAIL_REPLACE_ME.\n" "$OVERLAY" >&2
-  printf "  Set your own address in its ingress.yaml (Let's Encrypt sends expiry notices there), then run this again.\n" >&2
+LEFT=0
+unset_placeholder() { # <placeholder> <what to put there>
+  grep -qE "^[^#]*$1" <<<"$RENDERED" || return 0
+  LEFT=1
+  printf "${R}ERROR${N}: %s still has the placeholder %s.\n  %s\n" "$OVERLAY" "$1" "$2" >&2
+}
+unset_placeholder ACME_EMAIL_REPLACE_ME "Set your own address in its ingress.yaml (Let's Encrypt sends expiry notices there)."
+unset_placeholder SFU_HOST_REPLACE_ME "Set the public host name of the SFU in its ingress.yaml and sfu-env-patch.yaml."
+unset_placeholder TURN_HOST_REPLACE_ME "Set the coturn load balancer's host name in its coturn-loadbalancer-patch.yaml and sfu-env-patch.yaml."
+if [ "$LEFT" = 1 ]; then
+  printf "  Then run this again. Nothing was applied.\n" >&2
   exit 2
 fi
 

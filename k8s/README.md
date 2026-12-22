@@ -244,8 +244,12 @@ Prerequisites (NOT installed by this overlay):
    `ec2:AssociateAddress`, `ec2:DisassociateAddress`, `ec2:DescribeAddresses`.
 
 6. A DNS record for `streaming.example.com` pointing at the ingress-nginx
-   LoadBalancer hostname. Edit `overlays/ec2/ingress.yaml` with your real
-   hostname.
+   LoadBalancer hostname. Replace `SFU_HOST_REPLACE_ME` in
+   `overlays/ec2/ingress.yaml` and `overlays/ec2/sfu-env-patch.yaml` with
+   your real hostname, and `TURN_HOST_REPLACE_ME` in
+   `overlays/ec2/sfu-env-patch.yaml` and
+   `overlays/ec2/coturn-loadbalancer-patch.yaml` with the coturn load
+   balancer's; `scripts/apply-overlay.sh` refuses to apply until you do.
 
 7. Edit `overlays/ec2/coturn-loadbalancer-patch.yaml` to set `EXTERNAL_IP`
    to the public IPv4 of the coturn Service once AWS allocates the NLB.

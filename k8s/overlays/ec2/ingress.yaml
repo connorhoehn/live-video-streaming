@@ -1,10 +1,10 @@
 # Public ingress for EC2 / EKS. Exposes Admin UI + /api at
-#   https://sfu-dev.connorhoehn.com/
+#   https://SFU_HOST_REPLACE_ME/   (your host name; scripts/apply-overlay.sh refuses
+#   to apply this overlay until you replace it here and in sfu-env-patch.yaml)
 # Prerequisites (install out-of-band in the cluster):
 #   - ingress-nginx controller
 #   - cert-manager + a LetsEncrypt ClusterIssuer named `letsencrypt-prod`
-#   - Route53 CNAME sfu-dev.connorhoehn.com →
-#       k8s-ingressn-ingressn-e18acc1667-be964f808dfd17a2.elb.us-east-1.amazonaws.com
+#   - A DNS CNAME from that host name to the ingress-nginx load balancer
 ---
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
@@ -37,10 +37,10 @@ spec:
   ingressClassName: nginx
   tls:
     - hosts:
-        - sfu-dev.connorhoehn.com
+        - SFU_HOST_REPLACE_ME
       secretName: streaming-tls
   rules:
-    - host: sfu-dev.connorhoehn.com
+    - host: SFU_HOST_REPLACE_ME
       http:
         paths:
           # Admin UI + SFU-served /api/* (channels, transports, WHIP, WHEP,

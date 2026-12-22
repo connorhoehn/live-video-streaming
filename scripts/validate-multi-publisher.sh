@@ -20,13 +20,13 @@
 # Usage:
 #   NS=live-streaming \
 #   ADMIN_TOKEN=<token> \
-#   NLB_URL=https://sfu-dev.connorhoehn.com \
+#   NLB_URL=https://sfu-dev.example.com \
 #     scripts/validate-multi-publisher.sh
 #
 # Env overrides:
 #   NS               — k8s namespace (default: live-streaming)
 #   ADMIN_TOKEN      — Bearer token for /api/* (default: admin)
-#   NLB_URL          — External ingress URL (default: https://sfu-dev.connorhoehn.com)
+#   NLB_URL          — External ingress URL (required)
 #   PUBLISH_SECS     — Length of each IVF clip, seconds (default: 60)
 #   ICE_TIMEOUT_SECS — Max seconds to wait for each publisher's ICE (default: 30)
 #   SUBSCRIBE_SECS   — Subscriber duration, seconds (default: 15)
@@ -38,7 +38,7 @@ NS=${NS:-live-streaming}
 # No default token: use $ADMIN_TOKEN, else the cluster's admin-token Secret.
 ADMIN_TOKEN="${ADMIN_TOKEN:-$(kubectl -n live-streaming get secret admin-token -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null)}"
 : "${ADMIN_TOKEN:?set ADMIN_TOKEN, or create the admin-token Secret with hack/genadmin.sh}"
-NLB_URL=${NLB_URL:-https://sfu-dev.connorhoehn.com}
+: "${NLB_URL:?set NLB_URL to the public URL of the SFU, for example https://sfu-dev.example.com}"
 PUBLISH_SECS=${PUBLISH_SECS:-60}
 ICE_TIMEOUT_SECS=${ICE_TIMEOUT_SECS:-30}
 SUBSCRIBE_SECS=${SUBSCRIBE_SECS:-15}

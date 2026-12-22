@@ -13,13 +13,13 @@
  * Env gates (all must be set to run):
  *   LVS_BROWSER_SMOKE_ENABLED=1   — must be exactly "1" (guards normal `npm test`)
  *   LVS_NLB_URL                   — base URL of the SFU cluster
- *                                   (default: https://sfu-dev.connorhoehn.com)
+ *                                   (required; skipped without it)
  *   LVS_ADMIN_TOKEN               — Bearer token for /api/channels admin endpoint
  *                                   (default: admin)
  *
  * Run manually:
  *   LVS_BROWSER_SMOKE_ENABLED=1 \
- *   LVS_NLB_URL=https://sfu-dev.connorhoehn.com \
+ *   LVS_NLB_URL=https://sfu-dev.example.com \
  *   LVS_ADMIN_TOKEN=<token> \
  *     npm run smoke:browser
  *
@@ -44,7 +44,7 @@ const path = require('path');
 // ── configuration ────────────────────────────────────────────────────────────
 
 const SMOKE_ENABLED = process.env.LVS_BROWSER_SMOKE_ENABLED === '1';
-const BASE_URL      = (process.env.LVS_NLB_URL || 'https://sfu-dev.connorhoehn.com').replace(/\/$/, '');
+const BASE_URL      = (process.env.LVS_NLB_URL || '').replace(/\/$/, '');
 const ADMIN_TOKEN   = process.env.LVS_ADMIN_TOKEN || 'admin';
 
 const HEALTH_TIMEOUT_MS = 5_000;
@@ -55,6 +55,7 @@ const FIXTURE_PAGE      = 'file://' + path.resolve(__dirname, 'fixtures/whip-pag
 // ── health check helper ───────────────────────────────────────────────────────
 
 async function clusterIsReachable() {
+  if (!BASE_URL) return false;
   try {
     const ac  = new AbortController();
     const tid = setTimeout(() => ac.abort(), HEALTH_TIMEOUT_MS);

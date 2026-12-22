@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **The ec2 overlay no longer names one deployment's hosts.** Replace `SFU_HOST_REPLACE_ME` and `TURN_HOST_REPLACE_ME` before applying it; `scripts/apply-overlay.sh` refuses until you do. The `scripts/validate-*.sh` checks need `NLB_URL` set.
 - Recording crash recovery (`RECORDING_CRASH_RECOVERY_ENABLED`, still off by default): a lapsed recording lease stays in Redis until the sweeper has adopted it, so a crash is recorded whenever the sweep runs, also on a single node restarted under the same `NODE_ID`. Only lapsed leases are adopted; before, a live recording on another pod could be.
 - HLS: each session writes to its own directory, so a restarted stream no longer serves the previous playlist. A stopped session's files are deleted after `HLS_RETENTION_MS` (default 60 s), and leftovers of a crashed process at boot. `HLS_TIME_SEC` now sets the segment duration. The cluster event stream gets `hls.started` and `hls.stopped`.
 - Viewer quota: viewers are expiring entries in `quota:viewer-slots:<arn>` renewed by the pod that serves them, so a crashed pod's viewers stop counting within 90 s. The old `quota:viewers:<arn>` counter is still read and expires by itself. The quota reset endpoint clears both, and now also works with node-redis v5's batched scan.

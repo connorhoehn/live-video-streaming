@@ -30,7 +30,7 @@ const SAVED_BROWSER_URL = process.env.LVS_BROWSER_URL;
 // admin-only token and expect a 401.
 process.env.OPS_TOKEN = 'test-ops-secret';
 process.env.ADMIN_TOKEN = 'test-admin-readonly';
-process.env.LVS_BROWSER_URL = 'https://sfu-dev.connorhoehn.com';
+process.env.LVS_BROWSER_URL = 'https://sfu-dev.example.com';
 
 const createStageFactory = require('../../../src/api/stages/create');
 const opsAuth = require('../../../src/auth/opsAuth');
@@ -50,8 +50,8 @@ function makeChannelStore(overrides = {}) {
         name: name || id,
         streamKey: 'sk-test',
         createdAt: new Date().toISOString(),
-        ingestEndpoint: `https://sfu-dev.connorhoehn.com/api/channels/${encodeURIComponent(arn)}/whip`,
-        playbackUrl: `https://sfu-dev.connorhoehn.com/api/channels/${encodeURIComponent(arn)}/whep`,
+        ingestEndpoint: `https://sfu-dev.example.com/api/channels/${encodeURIComponent(arn)}/whip`,
+        playbackUrl: `https://sfu-dev.example.com/api/channels/${encodeURIComponent(arn)}/whep`,
         ...overrides,
       };
     },
@@ -189,7 +189,7 @@ async function main() {
     } catch (e) {
       throw new Error(`endpoints.whip "${whip}" is not a valid URL: ${e.message}`);
     }
-    assert.strictEqual(parsed.hostname, 'sfu-dev.connorhoehn.com', `expected sfu-dev hostname, got ${parsed.hostname}`);
+    assert.strictEqual(parsed.hostname, 'sfu-dev.example.com', `expected sfu-dev hostname, got ${parsed.hostname}`);
     assert.ok(parsed.pathname.includes('/whip'), `expected /whip in path, got ${parsed.pathname}`);
   });
 
