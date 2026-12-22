@@ -30,12 +30,15 @@ import { useLVSHangout, LVSProvider, decodeArn } from '@connorhoehn/lvs-react';
 
 ## Install
 
-Published to GitHub Packages. Point the `@connorhoehn` scope at the registry
-(`.npmrc`: `@connorhoehn:registry=https://npm.pkg.github.com`), then:
+Install it from a clone of this public repository; no registry login is needed:
 
 ```bash
-npm install @connorhoehn/lvs-react @connorhoehn/lvs-client
+git clone https://github.com/connorhoehn/live-video-streaming.git
+npm install ./live-video-streaming/packages/lvs-client ./live-video-streaming/packages/lvs-react
 ```
+
+The package is also on GitHub Packages, which asks for a token even for public
+packages.
 
 `@connorhoehn/lvs-client` (and `react >= 18`) are peer dependencies — the
 consuming app provides them, so only one copy of the client SDK exists in

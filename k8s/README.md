@@ -219,7 +219,8 @@ Prerequisites (NOT installed by this overlay):
 1. An EKS cluster (or any AWS-VPC k8s) with the AWS CLI context selected.
 2. `ingress-nginx` controller installed.
 3. `cert-manager` installed (the `letsencrypt-prod` ClusterIssuer is created
-   by `overlays/ec2/ingress.yaml` — edit the email first).
+   by `overlays/ec2/ingress.yaml` — replace `ACME_EMAIL_REPLACE_ME` with your
+   address first; `scripts/apply-overlay.sh` refuses to apply until you do).
 4. **One pre-allocated Elastic IP per StatefulSet ordinal the HPA can
    reach** — `maxReplicas` in `base/sfu-hpa.yaml` (8), not just the 3 initial
    replicas. A pod whose ordinal has no entry (e.g. `sfu-3` with only three

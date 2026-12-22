@@ -54,15 +54,10 @@ COPY --from=ffmpeg /ffprobe /usr/local/bin/ffprobe
 
 WORKDIR /app
 
-# distributed-core installs from a github: pin in package.json (private repo).
-# SSH agent forwarding (--mount=type=ssh) is required so npm can clone it.
-# `git` + `openssh-client` are runtime requirements for the git+ssh: protocol;
-# ssh-keyscan seeds the host key so cloning doesn't prompt for confirmation.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      git openssh-client \
-    && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p -m 0700 /root/.ssh \
-    && ssh-keyscan github.com >> /root/.ssh/known_hosts
+# distributed-core and event-catalog install from github: pins, which npm
+# clones with git. The repositories are public: no SSH key or token is needed.
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY package*.json ./
 # npm 10.x SIGSEGVs preparing github: pinned deps under qemu (amd64 build on
@@ -70,12 +65,8 @@ COPY package*.json ./
 # — only the install tool changes; the resolved package set is identical.
 RUN --mount=type=secret,id=proxy_ca,required=false \
     with-proxy-ca npm install -g npm@11
-# npm normalizes `github:` deps to `git+ssh://git@github.com/...` in the
-# lockfile. The dcore + event-catalog deps are private repos so the
-# buildkit pod needs HTTPS + a PAT. Rewrite SSH→HTTPS at the git layer
-# and use a build-time secret with a GitHub PAT (pass via
-# --secret id=gh-token,env=GH_TOKEN). Local devs still get SSH because
-# their git config wins there.
+# npm writes `github:` deps as `git+ssh://git@github.com/...` in the lockfile.
+# Fetch them over https instead, which works for anyone.
 RUN git config --global --add url."https://github.com/".insteadOf "ssh://git@github.com/" \
  && git config --global --add url."https://github.com/".insteadOf "git@github.com:"
 # Scripts run intentionally:
@@ -83,11 +74,8 @@ RUN git config --global --add url."https://github.com/".insteadOf "ssh://git@git
 #    installed above).
 #  - distributed-core's `prepare` is guarded by `test -f dist/index.js` and
 #    short-circuits because the tag commits a built dist/, so no tsc needed.
-RUN --mount=type=secret,id=gh-token \
-    --mount=type=secret,id=proxy_ca,required=false \
-    git config --global credential.helper '!f() { echo "username=x-access-token"; echo "password=$(cat /run/secrets/gh-token)"; }; f' \
- && with-proxy-ca npm ci --omit=dev --no-audit --no-fund \
- && git config --global --unset credential.helper
+RUN --mount=type=secret,id=proxy_ca,required=false \
+    with-proxy-ca npm ci --omit=dev --no-audit --no-fund
 
 COPY config.json ./
 COPY src ./src

@@ -27,7 +27,10 @@
 #   ROLLOUT_TIMEOUT=300          # seconds to wait for rollout
 #   SKIP_ROLLOUT_WAIT=0          # 1 to skip the rollout wait
 #
-# Exit: 0 all green, 1 apply or rollout failed, 2 bad usage.
+# The ec2 overlay ships with ACME_EMAIL_REPLACE_ME in ingress.yaml. Put your
+# address there first; this script stops before applying while it is unset.
+#
+# Exit: 0 all green, 1 apply or rollout failed, 2 bad usage or an unedited overlay.
 
 set -uo pipefail
 
@@ -68,6 +71,13 @@ for tool in kubectl; do
     exit 2
   fi
 done
+
+RENDERED=$(kubectl kustomize "$OVERLAY") || { printf "${R}ERROR${N}: %s does not render\n" "$OVERLAY" >&2; exit 2; }
+if grep -qE '^[^#]*ACME_EMAIL_REPLACE_ME' <<<"$RENDERED"; then
+  printf "${R}ERROR${N}: %s still has the placeholder ACME_EMAIL_REPLACE_ME.\n" "$OVERLAY" >&2
+  printf "  Set your own address in its ingress.yaml (Let's Encrypt sends expiry notices there), then run this again.\n" >&2
+  exit 2
+fi
 
 hdr "1. detect current image"
 if [ -n "${IMAGE:-}" ]; then

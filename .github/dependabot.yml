@@ -1,21 +1,8 @@
 version: 2
 
-# The root package-lock.json pins private repos as git+ssh github: URLs.
-# Dependabot needs a token to clone them while it re-resolves the lockfile:
-# add a Dependabot secret (Settings > Secrets and variables > Dependabot)
-# named GH_PACKAGES_TOKEN with read access to those repos.
-registries:
-  github-private:
-    type: git
-    url: https://github.com
-    username: x-access-token
-    password: ${{ secrets.GH_PACKAGES_TOKEN }}
-
 updates:
   - package-ecosystem: npm
     directory: /
-    registries:
-      - github-private
     schedule:
       interval: weekly
     open-pull-requests-limit: 3

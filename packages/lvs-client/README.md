@@ -10,12 +10,15 @@ without emulating IVS Stages.
 
 ## Install
 
-Published to GitHub Packages. Point the `@connorhoehn` scope at the registry
-(`.npmrc`: `@connorhoehn:registry=https://npm.pkg.github.com`), then:
+Install it from a clone of this public repository; no registry login is needed:
 
 ```bash
-npm install @connorhoehn/lvs-client
+git clone https://github.com/connorhoehn/live-video-streaming.git
+npm install ./live-video-streaming/packages/lvs-client
 ```
+
+The package is also on GitHub Packages, which asks for a token even for public
+packages.
 
 Sibling repos in local dev (Tilt) may instead pin via `file:`:
 

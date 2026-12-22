@@ -13,7 +13,9 @@ metadata:
 spec:
   acme:
     server: https://acme-v02.api.letsencrypt.org/directory
-    email: connorhoehn@gmail.com
+    # Your address for certificate expiry notices. scripts/apply-overlay.sh
+    # refuses to apply this overlay until you replace it.
+    email: ACME_EMAIL_REPLACE_ME
     privateKeySecretRef:
       name: letsencrypt-prod-account-key
     solvers:

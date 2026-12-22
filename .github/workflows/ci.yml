@@ -40,37 +40,13 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          # The checkout credential is scoped to this repo and would override the
-          # dependency token in the rewritten github: URLs (npm ci "Repository not found").
           persist-credentials: false
-      - name: "Check the dependency token"
-        env:
-          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
-        run: |
-          if [ -z "$GH_PACKAGES_TOKEN" ]; then
-            echo "::error::GH_PACKAGES_TOKEN secret is not set. npm ci cannot fetch the private github: dependencies without it."
-            exit 1
-          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
-      # package-lock.json resolves the private pins (distributed-core,
-      # event-catalog, and their message-queue / service-runtime deps) to
-      # git+ssh://git@github.com/... URLs, and npm clones them with git. The
-      # GIT_CONFIG_* variables add url.<https+token>.insteadOf rewrites to git's
-      # config for this step's processes only: nothing is written to
-      # ~/.gitconfig, and later steps (lint, tests) never see the token.
-      - name: npm ci
-        env:
-          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN }}
-        run: |
-          base="url.https://x-access-token:${GH_PACKAGES_TOKEN}@github.com/.insteadOf"
-          export GIT_CONFIG_COUNT=3
-          export GIT_CONFIG_KEY_0="$base" GIT_CONFIG_VALUE_0="ssh://git@github.com/"
-          export GIT_CONFIG_KEY_1="$base" GIT_CONFIG_VALUE_1="git@github.com:"
-          export GIT_CONFIG_KEY_2="$base" GIT_CONFIG_VALUE_2="https://github.com/"
-          npm ci --no-audit --no-fund
+      # The github: dependencies are public, so npm ci needs no token.
+      - run: npm ci --no-audit --no-fund
       - name: Lint
         run: npm run lint
       # The runner's exit code is the result: non-zero only for an unexpected

@@ -57,7 +57,7 @@ local('rsync -a --delete --exclude node_modules --exclude .git ../ui-components/
 # NOTE: the sibling distributed-core repo is NOT rsync'd here. It used to be,
 # back when package.json carried a `file:` dep and the Dockerfile copied the
 # subtree out of the build context. Commit 0053314 moved that to the github:
-# pin `npm ci` resolves over SSH (see the `ssh='default'` arg below), which
+# pin that `npm ci` clones from GitHub, which
 # left the rsync producing ~100MB that nothing read — and, because
 # `distributed-core/` was absent from the `ignore` list, shipping all of it
 # into the Docker build context on every build. Removed 2026-08-18.
@@ -72,9 +72,6 @@ docker_build_with_restart(
     '.',
     dockerfile='Dockerfile',
     entrypoint=['node', 'src/server.js'],
-    # Forward the host SSH agent into the build so `npm ci` can clone the
-    # github: pin for distributed-core (see commit 0053314).
-    ssh='default',
     secret=_proxy_ca_secret,
     # NOTE: 'ui' is intentionally NOT ignored — the Dockerfile's ui-build
     # stage needs ui/package*.json + ui/src to produce dist/. We do skip

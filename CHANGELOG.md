@@ -243,7 +243,7 @@ channels, anonymous WHEP or `?token=` on HLS/WHEP stop working.
 
 ## 2026-10-16 — fenced channel ownership on distributed-core 0.49.0 (lane V1)
 
-Upstream refinement goal, phase U5 (`aws-agentcore/docs/upstream-refinement-goal.md`).
+Upstream refinement goal, phase U5 (`agent-portal/docs/upstream-refinement-goal.md`).
 
 - **distributed-core pin** moved from `b6f38f57` (v0.42.1) to
   `f0931a9b5c8fbd41d02c2a02d570c6d064a0da7c` (v0.49.0, contains v0.48.0).
