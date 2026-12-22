@@ -67,7 +67,7 @@ The `scripts/validate-*.sh` files are black-box checks (recording, fan-out, HLS,
 | `http://localhost:3800` | Grafana |
 | `http://localhost:9190` | Prometheus |
 
-Send `Authorization: Bearer admin` to the admin API in local development. See [`k8s/README.md`](k8s/README.md) for the EC2 and EKS overlays.
+The admin API needs `Authorization: Bearer $ADMIN_TOKEN`. `hack/genadmin.sh` generates the token and installs it as the `admin-token` Secret; the server refuses to start with a guessable one such as `admin`. See [`k8s/README.md`](k8s/README.md) for the EC2 and EKS overlays.
 
 ### Admin UI
 
@@ -77,7 +77,7 @@ npm install
 npm run dev
 ```
 
-The UI depends on sibling checkouts of `realtime-modules` and `ui-components` (see its `package.json`). See [`ui/README.md`](ui/README.md).
+`realtime-modules` and `ui-components` install from the tarballs in `ui/vendor/`, so no sibling checkouts are needed. See [`ui/README.md`](ui/README.md).
 
 ## Client libraries
 

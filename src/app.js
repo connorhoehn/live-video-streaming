@@ -78,6 +78,7 @@ const RecordingGc = require('./workers/recording-gc');
 const ChannelReaper = require('./workers/channel-reaper');
 const apiRoutes = require('./handlers/api/index');
 const flags = require('./config/flags');
+const { resolveRtcPortRange, resolveClusterPort } = require('./config/ports');
 
 // Load cluster config from config.json
 const clusterConfig = (() => {
@@ -99,8 +100,12 @@ class Application {
     const sfuPort = parseInt(process.env.PORT) || 3001;
 
     // Derive cluster port from SFU port offset (sfu1=4101, sfu2=4102, sfu3=4103)
-    const portOffset = sfuPort - 3000;
-    const clusterPort = (clusterConfig.baseClusterPort || 4100) + portOffset;
+    const clusterPort = resolveClusterPort(sfuPort, clusterConfig.baseClusterPort || 4100);
+    const rtcPorts = resolveRtcPortRange(sfuPort);
+    if (rtcPorts.source === 'fallback') {
+      log.warn({ port: sfuPort, rtcMinPort: rtcPorts.min, rtcMaxPort: rtcPorts.max },
+        'PORT is outside 3000-3055, using the default RTC port range; set MEDIASOUP_MIN_PORT and MEDIASOUP_MAX_PORT to choose another');
+    }
 
     return {
       nodeId,
@@ -111,6 +116,8 @@ class Application {
       mediasoupAnnouncedIp: process.env.MEDIASOUP_ANNOUNCED_IP || '127.0.0.1',
       // distributed-core cluster settings
       clusterPort,
+      rtcMinPort: rtcPorts.min,
+      rtcMaxPort: rtcPorts.max,
       // OPS-10: REDIS_PASSWORD / REDIS_USERNAME / REDIS_TLS fold into the URL.
       redisUrl: resolveRedisUrl(process.env.REDIS_URL || clusterConfig.redisUrl || 'redis://localhost:6377'),
       // SEED_NODES=''  → empty list (single-node dev mode)
@@ -195,11 +202,10 @@ class Application {
   }
 
   async initializeMediaSoup() {
-    const portOffset = (this.config.sfuPort - 3000) * 1000;
     const mediasoupConfig = {
       worker: {
-        rtcMinPort: Math.max(10000 + portOffset, 10000),
-        rtcMaxPort: Math.min(10000 + portOffset + 999, 65535),
+        rtcMinPort: this.config.rtcMinPort,
+        rtcMaxPort: this.config.rtcMaxPort,
         logLevel: this.config.mediasoupLogLevel,
         logTags: ['info', 'ice', 'dtls', 'rtp', 'srtp', 'rtcp']
       },

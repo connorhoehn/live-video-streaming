@@ -1200,6 +1200,8 @@ module.exports = (deps) => {
     // cleanup work, and the observer may or may not fire depending on
     // close ordering; guard via a flag on the transportManager entry so
     // viewer-count never double-decrements (audit C2).
+    // This session's entry in the channel's viewer set (quotaEnforcer.js).
+    const viewerSlot = { viewer: tInfo.id };
     const cleanupSession = () => {
       if (tInfo._cleanedUp) return;
       tInfo._cleanedUp = true;
@@ -1222,7 +1224,7 @@ module.exports = (deps) => {
       }
       if (deps.quotaEnforcer && tInfo._viewerIncremented) {
         req.log.info('WHEP decrementing viewer count');
-        deps.quotaEnforcer.decrementViewers(arn).catch(() => {});
+        deps.quotaEnforcer.decrementViewers(arn, viewerSlot).catch(() => {});
       }
       // Clear the per-pod viewer-presence mark BEFORE we drop the
       // transport entry, so MeshPipeManager's next lookup correctly
@@ -1312,14 +1314,13 @@ module.exports = (deps) => {
     // current:0 + error:<reason> on Redis disconnect or script error,
     // matching the prior fail-open semantics so transient Redis incidents
     // don't 429-storm legitimate viewers. We still set _viewerIncremented
-    // in that case so a subsequent decrement balances IF the counter ever
-    // recovered — the existing decrement-with-floor Lua guards against
-    // going negative if it didn't.
+    // in that case: the enforcer keeps renewing this viewer's entry, so it is
+    // counted once Redis is back, and the release removes only this viewer.
     if (deps.quotaEnforcer && typeof deps.quotaEnforcer.tryIncrementViewers === 'function') {
       const limit = typeof req.viewerQuotaLimit === 'number' ? req.viewerQuotaLimit : 0;
       if (limit > 0) {
         try {
-          const admission = await deps.quotaEnforcer.tryIncrementViewers(arn, limit);
+          const admission = await deps.quotaEnforcer.tryIncrementViewers(arn, limit, viewerSlot);
           if (!admission.admitted) {
             // Cap-bound rejection. cleanupSession is already wired, but
             // `_viewerIncremented` is still false so it won't issue a
@@ -1351,7 +1352,7 @@ module.exports = (deps) => {
         // bump the counter via the older incrementViewers so the per-channel
         // gauge stays accurate for analytics, matching prior behavior.
         try {
-          await deps.quotaEnforcer.incrementViewers(arn);
+          await deps.quotaEnforcer.incrementViewers(arn, viewerSlot);
           tInfo._viewerIncremented = true;
         } catch (err) {
           req.log.warn({ err: err && err.message }, 'WHEP viewer increment failed (continuing)');
@@ -1360,11 +1361,17 @@ module.exports = (deps) => {
     } else if (deps.quotaEnforcer) {
       // Back-compat for callers wiring an older QuotaEnforcer (test rigs).
       try {
-        await deps.quotaEnforcer.incrementViewers(arn);
+        await deps.quotaEnforcer.incrementViewers(arn, viewerSlot);
         tInfo._viewerIncremented = true;
       } catch (err) {
         req.log.warn({ err: err && err.message }, 'WHEP viewer increment failed (continuing)');
       }
+    }
+
+    // The transport can close while the admission above is in flight; its
+    // cleanup then ran before the flag was set, so release the entry here.
+    if (deps.quotaEnforcer && tInfo._viewerIncremented && tInfo._cleanedUp) {
+      deps.quotaEnforcer.decrementViewers(arn, viewerSlot).catch(() => {});
     }
 
     // The mark itself fired earlier (right after channelStore.get; see
@@ -1420,6 +1427,13 @@ module.exports = (deps) => {
         clearTimeout(watchdogTimer);
         cleanupSession();
       });
+      // Closed before the listener existed (router gone, room torn down while
+      // the admission was in flight): nothing else would release the viewer.
+      if (tInfo.transport.closed) {
+        clearTimeout(watchdogTimer);
+        cleanupSession();
+        return res.status(503).type('text/plain').send('transport closed during setup, please retry');
+      }
     }
 
     // Request keyframes after DTLS completes. mediasoup sends an initial PLI

@@ -191,7 +191,8 @@ async function ffmpegArgsFor({ abr = false, timedMetadataQueue = new TimedMetada
   fs.mkdirSync(bin);
   const argsFile = path.join(tmp, 'ffmpeg-args.txt');
   // A stand-in ffmpeg that records its argv and stays up like the real one.
-  fs.writeFileSync(path.join(bin, 'ffmpeg'), `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\nexec sleep 30\n`, { mode: 0o755 });
+  // The rename means the file is complete as soon as it exists.
+  fs.writeFileSync(path.join(bin, 'ffmpeg'), `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}.part'\nmv '${argsFile}.part' '${argsFile}'\nexec sleep 30\n`, { mode: 0o755 });
 
   const router = {
     id: 'r', rtpCapabilities: { codecs: [] },

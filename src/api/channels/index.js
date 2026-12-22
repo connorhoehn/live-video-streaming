@@ -1915,7 +1915,7 @@ module.exports = (deps) => {
         try { entry.transport.close(); } catch (_) {}
         transportManager.transports.delete(transportId);
         if (deps.quotaEnforcer) {
-          deps.quotaEnforcer.decrementViewers(arn).catch(() => { /* best effort */ });
+          deps.quotaEnforcer.decrementViewers(arn, { viewer: transportId }).catch(() => { /* best effort */ });
         }
       }
       req.log.info({}, 'WHEP DELETE');

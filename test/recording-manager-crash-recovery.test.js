@@ -315,7 +315,7 @@ const tests = [
     const deadRegistry = new RecordingSessionRegistry({
       redis,
       nodeId: 'pod-DEAD',
-      ttlMs: 5000,
+      ttlMs: 1, // lapses at once: nobody renews it
       heartbeatMs: 99999,
     });
     const arn = 'arn:crash-e2e';
@@ -325,6 +325,7 @@ const tests = [
     // Verify the key is in Redis.
     const raw = await redis.client.get(`recording:active:${recordingId}`);
     assert.ok(raw, 'dead pod should have left a key in Redis');
+    await sleep(5);
 
     // 2. Sweeper on the sibling pod discovers the orphan.
     // The alive-set is empty (pod-DEAD is gone); pod-SWEEPER is the adopter.
@@ -419,8 +420,9 @@ const tests = [
     await regA.register('rec-A', { arn: 'arn:A', recordingId: 'rec-A', startedAt: new Date() });
 
     // pod-DEAD: dead, has an orphaned recording.
-    const regDead = new RecordingSessionRegistry({ redis, nodeId: 'pod-DEAD', ttlMs: 5000, heartbeatMs: 99999 });
+    const regDead = new RecordingSessionRegistry({ redis, nodeId: 'pod-DEAD', ttlMs: 1, heartbeatMs: 99999 });
     await regDead.register('rec-dead', { arn: 'arn:dead', recordingId: 'rec-dead', startedAt: new Date() });
+    await sleep(5);
 
     // Sweeper on pod-B with pod-A in alive-set.
     const regB = new RecordingSessionRegistry({ redis, nodeId: 'pod-B', ttlMs: 5000, heartbeatMs: 99999 });

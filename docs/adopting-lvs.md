@@ -100,7 +100,7 @@ override.
 | `RECORDING_GC_ENABLED` | `true` | — | Kill-switch for the leader-elected GC worker; set to `false` to disable |
 | `S3_ENDPOINT` | — | required for S3 destination | S3-compatible endpoint URL |
 | `AWS_REGION` / `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | — | required for S3 destination | Standard AWS credentials |
-| `HLS_DIR` | `./hls` | — | Where the HLS muxer writes segments |
+| `HLS_DIR` | `/tmp/hls` | — | Where the HLS muxer writes segments |
 | `HLS_ABR_ENABLED` | `false` | — | Enable adaptive bitrate ladder (3 renditions) |
 | `HLS_LADDER` | `360p,720p,1080p` | — | Comma-separated rendition list |
 | `HLS_LOW_LATENCY` | `false` | — | Enable LL-HLS (fragmented MP4 `.m4s` segments) |

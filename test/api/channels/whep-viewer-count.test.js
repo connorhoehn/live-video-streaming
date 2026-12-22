@@ -55,6 +55,8 @@ require.cache[require.resolve('../../../src/whip/sdpUtils')] = {
 
 const whepFactory = require('../../../src/api/channels/whep');
 const ViewerTracker = require('../../../src/services/ViewerTracker');
+const QuotaEnforcer = require('../../../src/services/quotaEnforcer');
+const { fakeQuotaRedis } = require('../../helpers/fake-quota-redis');
 
 const ARN = 'arn:test:channel';
 
@@ -338,6 +340,39 @@ async function main() {
     assert.strictEqual(await tracker.getViewerCount(ARN), 2);
     const byKind = await tracker.getViewerCountsByKind(ARN);
     assert.deepStrictEqual(byKind, { total: 2, whep: 1, hls: 1 });
+  });
+
+  // ── per-channel quota entry ───────────────────────────────────────────────
+
+  await test('DELETE releases exactly this viewer from the quota', async () => {
+    const quotaEnforcer = new QuotaEnforcer({ redisMesh: fakeQuotaRedis() });
+    const deps = { ...makeDeps(new ViewerTracker({ redis: mockRedis() })), quotaEnforcer };
+    const { tInfo } = await join(deps);
+    await join(deps);
+    assert.strictEqual(await quotaEnforcer._countViewers(ARN), 2);
+    tInfo.transport.close();
+    await quotaEnforcer.decrementViewers(ARN, { viewer: tInfo.id }); // the DELETE route's own release
+    await settle();
+    assert.strictEqual(await quotaEnforcer._countViewers(ARN), 1);
+    quotaEnforcer.stop();
+  });
+
+  await test('a transport that closes while the admission is in flight is not counted', async () => {
+    const quotaEnforcer = new QuotaEnforcer({ redisMesh: fakeQuotaRedis() });
+    const tracker = new ViewerTracker({ redis: mockRedis() });
+    const deps = { ...makeDeps(tracker), quotaEnforcer };
+    const admit = quotaEnforcer.incrementViewers.bind(quotaEnforcer);
+    quotaEnforcer.incrementViewers = async (...args) => {
+      const n = await admit(...args);
+      deps.created[0].transport.close();
+      return n;
+    };
+    const { res } = await join(deps);
+    await settle();
+    assert.strictEqual(res.statusCode, 503);
+    assert.strictEqual(await quotaEnforcer._countViewers(ARN), 0);
+    assert.strictEqual(quotaEnforcer._heldViewers.size, 0, 'and not renewed');
+    assert.strictEqual(await tracker.getViewerCount(ARN), 0);
   });
 
   await test('a counting failure does not cost the viewer their stream', async () => {

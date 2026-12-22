@@ -139,7 +139,7 @@ const tests = [
     assert.equal(raw, null);
   }],
 
-  ['heartbeat — extends TTL on existing key', async () => {
+  ['heartbeat — extends the lease and the key TTL', async () => {
     const { registry, redis } = makeRegistry({ ttlMs: 5000 });
     await registry.register('s-hb', { arn: 'arn:hb', recordingId: 'r-hb' });
     const entryBefore = redis._store.get('recording:active:s-hb');
@@ -149,6 +149,7 @@ const tests = [
     await registry.heartbeat('s-hb');
     const entryAfter = redis._store.get('recording:active:s-hb');
     assert.ok(entryAfter.expiresAt >= expiresBefore, 'TTL should be extended');
+    assert.ok(JSON.parse(entryAfter.value).leaseUntil > JSON.parse(entryBefore.value).leaseUntil, 'lease renewed');
   }],
 
   ['heartbeat — no-op on missing key', async () => {
@@ -309,7 +310,7 @@ const tests = [
 
     // Step 1: the elected recording pod registers its session.
     const sharedRedis = new FakeRedis();
-    const { registry: recordingRegistry } = makeRegistry({ nodeId: RECORDING_POD, redis: sharedRedis });
+    const { registry: recordingRegistry } = makeRegistry({ nodeId: RECORDING_POD, redis: sharedRedis, ttlMs: 1 });
     await recordingRegistry.register('session-lkp', { arn: 'arn:lkp', recordingId: 'rec-lkp' });
 
     // The stored payload must carry nodeId = RECORDING_POD.
@@ -325,6 +326,7 @@ const tests = [
     // It uses a separate registry instance with its own nodeId (sfu-sweeper),
     // sharing the same Redis store.  The recording pod has died — it is absent
     // from the alive-set — but the producer pod is still alive.
+    await new Promise((r) => setTimeout(r, 5)); // the lease lapses
     const { registry: sweeperRegistry } = makeRegistry({ nodeId: SWEEPER_POD, redis: sharedRedis });
 
     // Producer still alive; recording pod (RECORDING_POD) is dead (not in aliveNodeIds).

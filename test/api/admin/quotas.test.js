@@ -236,6 +236,31 @@ async function main() {
       }
     });
 
+    await t('POST /:accountId/reset drains both kinds of viewer key; live viewers count again', async () => {
+      const QuotaEnforcer = require('../../../src/services/quotaEnforcer');
+      const { fakeQuotaRedis } = require('../../helpers/fake-quota-redis');
+      const redisMesh = fakeQuotaRedis();
+      // node-redis v5 yields batches of keys, not single keys.
+      redisMesh.client.scanIterator = async function* scan({ MATCH }) {
+        yield await redisMesh.client.keys(MATCH);
+      };
+      const enforcer = new QuotaEnforcer({ redisMesh });
+      const perChannel = async () => (await enforcer.getUsage('alpha')).viewers.perChannel['arn:x'];
+      try {
+        await redisMesh.client.set('quota:viewers:arn:x', '7'); // leaked by an older server
+        await enforcer.tryIncrementViewers('arn:x', 50, { viewer: 'transport-1' });
+        assert.strictEqual(await perChannel(), 8);
+        const res = await req(makeApp({ redisMesh }),
+          { method: 'POST', path: '/api/admin/quotas/alpha/reset', token: ADMIN_TOKEN });
+        assert.strictEqual(res.status, 200);
+        assert.strictEqual(await perChannel(), undefined);
+        await enforcer._refreshHeldViewers();
+        assert.strictEqual(await perChannel(), 1, 'the connected viewer, without the leak');
+      } finally {
+        enforcer.stop();
+      }
+    });
+
     await t('DELETE /:accountId requires admin token', async () => {
       const res = await req(makeApp({ accountLimits: makeAccountLimits() }),
         { method: 'DELETE', path: '/api/admin/quotas/alpha' });

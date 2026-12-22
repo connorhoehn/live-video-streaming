@@ -4,9 +4,9 @@
 # Bearer-gated routes under /api/admin/* (see src/api/admin/cleanup.js,
 # src/api/admin/channels.js).
 #
-# The channel-reaper CronJob (k8s/channel-reaper-cron.yaml) reads from this
-# Secret — without it, the Job fires but the SFU returns 401 and no cleanup
-# happens.
+# The SFU pods read it as ADMIN_TOKEN and do not start without the Secret;
+# Prometheus uses it to scrape. The channel reaper runs inside the SFU
+# (src/workers/channel-reaper.js) and needs no token.
 #
 # Companion to hack/genkeys.sh (which provisions the RS256 JWT keypair). Same
 # pattern: hand-managed Secret, no cert-manager — these are short, opaque
@@ -59,11 +59,10 @@ kubectl create secret generic "$SECRET_NAME" \
 
 echo
 echo "Secret '$SECRET_NAME' applied to namespace '$NAMESPACE'."
-echo "The SFU pods read ADMIN_TOKEN from the env var of the same name —"
-echo "set it on the StatefulSet or rely on the channel-reaper CronJob to"
-echo "consume it from this Secret."
+echo "The SFU StatefulSet reads ADMIN_TOKEN from this Secret at pod start:"
+echo "restart running pods to pick up a new token."
 echo
-echo "To verify the reaper can authenticate:"
-echo "  kubectl run reaper-probe --rm -i --tty --image=curlimages/curl:8.10.1 --restart=Never -n $NAMESPACE -- \\"
+echo "To verify the token (prunes up to one channel idle for over an hour):"
+echo "  kubectl run admin-probe --rm -i --tty --image=curlimages/curl:8.10.1 --restart=Never -n $NAMESPACE -- \\"
 echo "    -sS -X POST -H \"Authorization: Bearer $TOKEN\" \\"
 echo "    http://sfu.live-streaming.svc.cluster.local:3001/api/admin/channels/prune?olderThanSec=3600&limit=1"

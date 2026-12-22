@@ -20,6 +20,7 @@ const path = require('path');
 console.log('🚀 Starting live-video-streaming (distributed-core mode)…\n');
 
 const processes = [];
+const running = new Set(); // names of nodes whose process is still up
 
 const colors = {
   sfu1: '\x1b[32m',  // Green
@@ -47,10 +48,14 @@ function startProcess(name, command, args, env = {}) {
   const logger = createLogger(name, colors[name] || colors.reset);
   child.stdout.on('data', logger);
   child.stderr.on('data', logger);
+  // Without a listener a failed spawn would crash this script.
+  child.on('error', (err) => { running.delete(name); logger(`failed to start: ${err.message}`); });
   child.on('close', (code) => {
+    running.delete(name);
     console.log(`${colors[name] || ''}[${name.toUpperCase()}] exited ${code}${colors.reset}`);
   });
   processes.push(child);
+  running.add(name);
   return child;
 }
 
@@ -83,7 +88,10 @@ setTimeout(() => {
 }, 4000);
 
 setTimeout(() => {
-  console.log('\n🎉 All nodes started!');
+  const down = ['sfu1', 'sfu2', 'sfu3'].filter((name) => !running.has(name));
+  console.log(down.length === 0
+    ? '\n🎉 All nodes started!'
+    : `\n❌ Not running: ${down.join(', ')} (see its output above)`);
   console.log('🚀 SFU1: http://localhost:3001/api/health');
   console.log('🚀 SFU2: http://localhost:3002/api/health');
   console.log('🚀 SFU3: http://localhost:3003/api/health');

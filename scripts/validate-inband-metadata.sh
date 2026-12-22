@@ -9,7 +9,7 @@
 # Method:
 #   1. Pick a Tilt-up SFU pod, find the wcli driver pod.
 #   2. Create a channel; start a wcli WHIP publish so HLS begins muxing.
-#   3. Wait for `seg_00000.ts` to land in /tmp/hls/<arn>/.
+#   3. Wait for `seg_00000.ts` to land in /tmp/hls/<arn>/s-*/.
 #   4. POST a known payload to /api/channels/<arn>/timed-metadata.
 #   5. Wait for the NEXT segment (seg_NNNNN.ts where NNNNN > the one we
 #      just observed); ffprobe it for an ID3 / data stream containing
@@ -138,7 +138,8 @@ hdr "5. wait for first HLS segment"
 # itself is a no-op if the publisher's WebRTC transport isn't yet
 # `connected` (HLS skips dead/connecting producers); so we retry on
 # each loop iteration until a segment actually lands. K7 fix 2026-05-13.
-SEG_DIR_REMOTE="/tmp/hls/$(printf '%s' "$ARN" | sed 's|[:/]|_|g')"
+# Each session writes to its own s-* directory under the channel's.
+SEG_DIR_REMOTE="/tmp/hls/$(printf '%s' "$ARN" | sed 's|[:/]|_|g')/s-*"
 FIRST_SEG=""
 for i in $(seq 1 "$SEG_WAIT_SECS"); do
   # Each iteration: re-kick HLS (cheap — ensureChannel is idempotent).

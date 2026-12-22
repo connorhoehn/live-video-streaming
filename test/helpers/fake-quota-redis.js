@@ -26,6 +26,12 @@ function fakeQuotaRedis() {
     }
   }
 
+  // Drops expired viewers; returns the plain counter's part of the count.
+  function viewersNow([zk, plainKey], at) {
+    for (const [m, score] of [...z(zk)]) if (score <= at) z(zk).delete(m);
+    return Math.max(0, parseInt(strings.get(plainKey), 10) || 0);
+  }
+
   function evalScript(script, keys, args) {
     switch (script) {
       case S.INCR_WITH_TTL_LUA: {
@@ -75,6 +81,27 @@ function fakeQuotaRedis() {
         prune(keys[0], keys[1], Number(at));
         return [z(keys[0]).size, member !== '' && z(keys[0]).has(member) ? 1 : 0];
       }
+      case S.VIEWER_ACQUIRE_LUA: {
+        const [at, expiry, viewer, limit] = args;
+        const plain = viewersNow(keys, Number(at));
+        const set = z(keys[0]);
+        if (Number(limit) > 0 && !set.has(viewer) && set.size + plain >= Number(limit)) return -1;
+        set.set(viewer, Number(expiry));
+        return set.size + plain;
+      }
+      case S.VIEWER_RELEASE_LUA: {
+        const plain = viewersNow(keys, Number(args[0]));
+        z(keys[0]).delete(args[1]);
+        return z(keys[0]).size + plain;
+      }
+      case S.VIEWER_COUNT_LUA: {
+        const plain = viewersNow(keys, Number(args[0]));
+        return z(keys[0]).size + plain;
+      }
+      case S.VIEWER_REFRESH_LUA: {
+        for (const v of args.slice(2)) z(keys[0]).set(v, Number(args[0]));
+        return 1;
+      }
       default:
         throw new Error(`fakeQuotaRedis: unknown script ${String(script).slice(0, 60)}`);
     }
@@ -85,7 +112,7 @@ function fakeQuotaRedis() {
     async set(k, v) { strings.set(k, String(v)); return 'OK'; },
     async del(k) {
       let n = 0;
-      for (const m of [strings, zsets, hashes]) if (m.delete(k)) n += 1;
+      for (const key of [].concat(k)) for (const m of [strings, zsets, hashes]) if (m.delete(key)) n += 1;
       return n;
     },
     async keys(pattern) {

@@ -96,9 +96,9 @@ module.exports = (deps) => {
   // POST /api/admin/quotas/:accountId/reset
   //
   // W5 — emergency drain for leaked counters. Wipes `quota:streams:<account>`,
-  // the account's stream slots, and ALL `quota:viewers:*` keys via SCAN +
-  // DEL. Operators reach for this when the auto-decrement (observer.close)
-  // or TTL backstop have both failed and the account is stuck at MAX_CONCURRENT_STREAMS / 429s. SCAN
+  // the account's stream slots, and ALL viewer keys (`quota:viewers:*`,
+  // `quota:viewer-slots:*`) via SCAN + DEL. Operators reach for this when
+  // the auto-decrement (observer.close) or TTL backstop have both failed and the account is stuck at MAX_CONCURRENT_STREAMS / 429s. SCAN
   // is non-blocking — DEL is per-batch so a large key set doesn't stall
   // Redis. Returns { resetCount } for visibility.
   // POST /api/admin/quotas/:accountId/reset (write: flush counters → OPS_TOKEN)
@@ -127,39 +127,43 @@ module.exports = (deps) => {
       // Viewer keys: SCAN cursor-loop, DEL each batch. The node-redis v4 API
       // exposes `scanIterator` for this; fall back to manual SCAN when not
       // available (older clients, ioredis-compat shims).
-      const pattern = 'quota:viewers:*';
-      if (typeof client.scanIterator === 'function') {
-        const iter = client.scanIterator({ MATCH: pattern, COUNT: 100 });
-        const batch = [];
-        for await (const key of iter) {
-          batch.push(key);
-          if (batch.length >= 100) {
+      // Two families: the plain counters and the per-viewer sets. Viewers still
+      // connected re-enter their set at the holding pod's next refresh (30 s).
+      for (const pattern of ['quota:viewers:*', 'quota:viewer-slots:*']) {
+        if (typeof client.scanIterator === 'function') {
+          const iter = client.scanIterator({ MATCH: pattern, COUNT: 100 });
+          const batch = [];
+          for await (const key of iter) {
+            // node-redis v5 yields a batch of keys per step, v4 one key.
+            batch.push(...[].concat(key));
+            if (batch.length >= 100) {
+              try { resetCount += await client.del(batch); } catch (_) {}
+              batch.length = 0;
+            }
+          }
+          if (batch.length) {
             try { resetCount += await client.del(batch); } catch (_) {}
-            batch.length = 0;
           }
+        } else if (typeof client.scan === 'function') {
+          let cursor = '0';
+          do {
+            const reply = await client.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+            // node-redis v4 returns { cursor, keys }; ioredis returns [cursor, keys[]].
+            let keys;
+            if (Array.isArray(reply)) {
+              cursor = String(reply[0]);
+              keys = reply[1] || [];
+            } else {
+              cursor = String(reply.cursor);
+              keys = reply.keys || [];
+            }
+            if (keys.length) {
+              try { resetCount += await client.del(keys); } catch (_) {}
+            }
+          } while (cursor !== '0');
+        } else {
+          return res.status(503).json({ error: 'redis client missing SCAN support' });
         }
-        if (batch.length) {
-          try { resetCount += await client.del(batch); } catch (_) {}
-        }
-      } else if (typeof client.scan === 'function') {
-        let cursor = '0';
-        do {
-          const reply = await client.scan(cursor, 'MATCH', pattern, 'COUNT', 100);
-          // node-redis v4 returns { cursor, keys }; ioredis returns [cursor, keys[]].
-          let keys;
-          if (Array.isArray(reply)) {
-            cursor = String(reply[0]);
-            keys = reply[1] || [];
-          } else {
-            cursor = String(reply.cursor);
-            keys = reply.keys || [];
-          }
-          if (keys.length) {
-            try { resetCount += await client.del(keys); } catch (_) {}
-          }
-        } while (cursor !== '0');
-      } else {
-        return res.status(503).json({ error: 'redis client missing SCAN support' });
       }
       log.warn({ accountId, resetCount }, 'admin quota reset');
       res.status(200).json({ accountId, resetCount });

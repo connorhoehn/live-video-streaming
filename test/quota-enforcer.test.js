@@ -55,6 +55,10 @@ function mockRedis({ connected = true, initialData = {} } = {}) {
       data[key] = String(newVal);
       return newVal;
     }
+    if (script === QuotaEnforcer._scripts.VIEWER_COUNT_LUA) {
+      // No viewer entries in this mock: only the plain counter (keys[1]).
+      return Math.max(0, parseInt(data[keys[1]], 10) || 0);
+    }
     throw new Error(`mockRedis: unknown Lua script: ${s.slice(0, 60)}`);
   }
 

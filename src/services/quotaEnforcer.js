@@ -143,6 +143,60 @@ const SLOT_COUNT_LUA = SLOT_PRUNE_LUA
   + "if ARGV[2] ~= '' and redis.call('ZSCORE', KEYS[1], ARGV[2]) then held = 1 end\n"
   + "return {redis.call('ZCARD', KEYS[1]), held}";
 
+// ── Viewers as expiring entries ─────────────────────────────────────────
+//
+// Same idea as the stream slots: one member per viewer session (its
+// transport id) in a sorted set per channel, scored by expiry (ms). The pod
+// serving the viewer renews it every STREAM_SLOT_REFRESH_MS, so the viewers
+// of a pod that died stop counting within STREAM_SLOT_TTL_MS. Session ids
+// are never shared, so there is no owner to track.
+//
+//   quota:viewer-slots:<arn>  ZSET    viewer -> expiry ms
+//   quota:viewers:<arn>       STRING  plain counter: written by servers that
+//                                     predate the entries, and by callers
+//                                     that pass no viewer
+//
+// Both are counted, so the limit holds while old and new pods run side by
+// side. New pods never re-arm the plain counter's TTL, so what an old pod
+// leaked there is gone at most 6 h after the last old pod's last admission
+// (or at once with the admin reset).
+
+const VIEWER_SLOTS_PREFIX = 'quota:viewer-slots:';
+
+function viewerSlotKeys(arn) {
+  return [`${VIEWER_SLOTS_PREFIX}${arn}`, `quota:viewers:${arn}`];
+}
+
+const VIEWER_PRUNE_LUA = "redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])\n"
+  + "local plain = math.max(0, tonumber(redis.call('GET', KEYS[2]) or '0') or 0)\n";
+
+// ARGV: now, expiry, viewer, limit (0 = none), key TTL (s).
+// Returns the new count, or -1 when the limit refuses the viewer.
+const VIEWER_ACQUIRE_LUA = VIEWER_PRUNE_LUA
+  + "local limit = tonumber(ARGV[4])\n"
+  + "if limit > 0 and not redis.call('ZSCORE', KEYS[1], ARGV[3])\n"
+  + "  and redis.call('ZCARD', KEYS[1]) + plain >= limit then return -1 end\n"
+  + "redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])\n"
+  + "redis.call('EXPIRE', KEYS[1], ARGV[5])\n"
+  + "return redis.call('ZCARD', KEYS[1]) + plain";
+
+// ARGV: now, viewer. Returns the new count.
+const VIEWER_RELEASE_LUA = VIEWER_PRUNE_LUA
+  + "redis.call('ZREM', KEYS[1], ARGV[2])\n"
+  + "return redis.call('ZCARD', KEYS[1]) + plain";
+
+// ARGV: now. Returns the count.
+const VIEWER_COUNT_LUA = VIEWER_PRUNE_LUA
+  + "return redis.call('ZCARD', KEYS[1]) + plain";
+
+// ARGV: expiry, key TTL (s), viewers... Adds back entries that are gone: the
+// caller only names sessions it is serving, so after an admin reset or a
+// Redis restart the count returns to the true one.
+const VIEWER_REFRESH_LUA = "for i = 3, #ARGV do redis.call('ZADD', KEYS[1], ARGV[1], ARGV[i]) end\n"
+  + "redis.call('EXPIRE', KEYS[1], ARGV[2])\n"
+  + "return 1";
+const VIEWER_REFRESH_BATCH = 500;
+
 /** The slot member for one publisher identity on one channel. */
 function streamSlot(arn, participantId) {
   if (!arn || participantId == null || participantId === '') return null;
@@ -177,19 +231,29 @@ class QuotaEnforcer {
     // { account, member, owner }. Refreshed every STREAM_SLOT_REFRESH_MS so
     // they outlive their TTL only while this process is alive.
     this._heldSlots = new Map();
+    // Viewers this process serves: arn -> Set of viewer ids. Renewed on the
+    // same timer.
+    this._heldViewers = new Map();
     this._slotRefreshTimer = null;
     this.streamSlotTtlMs = STREAM_SLOT_TTL_MS;
     this.streamSlotRefreshMs = STREAM_SLOT_REFRESH_MS;
   }
 
-  /** Stop refreshing held stream slots (shutdown; tests). */
+  /** Stop refreshing held stream slots and viewers (shutdown; tests). */
   stop() {
     if (this._slotRefreshTimer) { clearInterval(this._slotRefreshTimer); this._slotRefreshTimer = null; }
   }
 
+  _stopRefreshIfIdle() {
+    if (this._heldSlots.size === 0 && this._heldViewers.size === 0) this.stop();
+  }
+
   _ensureSlotRefresh() {
-    if (this._slotRefreshTimer || this._heldSlots.size === 0) return;
-    this._slotRefreshTimer = setInterval(() => { this._refreshHeldSlots().catch(() => {}); }, this.streamSlotRefreshMs);
+    if (this._slotRefreshTimer || (this._heldSlots.size === 0 && this._heldViewers.size === 0)) return;
+    this._slotRefreshTimer = setInterval(() => {
+      this._refreshHeldSlots().catch(() => {});
+      this._refreshHeldViewers().catch(() => {});
+    }, this.streamSlotRefreshMs);
     if (typeof this._slotRefreshTimer.unref === 'function') this._slotRefreshTimer.unref();
   }
 
@@ -211,7 +275,49 @@ class QuotaEnforcer {
         log.warn({ err: err.message, account: h.account, slot: h.member }, 'stream slot refresh failed');
       }
     }
-    if (this._heldSlots.size === 0) this.stop();
+    this._stopRefreshIfIdle();
+  }
+
+  _holdViewer(arn, viewer) {
+    let held = this._heldViewers.get(arn);
+    if (!held) { held = new Set(); this._heldViewers.set(arn, held); }
+    held.add(viewer);
+    this._ensureSlotRefresh();
+  }
+
+  _dropViewer(arn, viewer) {
+    const held = this._heldViewers.get(arn);
+    if (!held) return;
+    held.delete(viewer);
+    if (held.size === 0) this._heldViewers.delete(arn);
+    this._stopRefreshIfIdle();
+  }
+
+  /** Push out the expiry of every viewer this process serves. */
+  async _refreshHeldViewers() {
+    if (!this.redis || !this.redis.connected) return;
+    const ttlSec = String(Math.ceil(this.streamSlotTtlMs / 1000) * 2);
+    for (const arn of [...this._heldViewers.keys()]) {
+      const viewers = [...(this._heldViewers.get(arn) || [])];
+      for (let i = 0; i < viewers.length; i += VIEWER_REFRESH_BATCH) {
+        // Re-checked right before each send: a viewer released meanwhile must
+        // not be added back after its ZREM.
+        const batch = viewers.slice(i, i + VIEWER_REFRESH_BATCH)
+          .filter((v) => this._heldViewers.get(arn)?.has(v));
+        if (batch.length === 0) continue;
+        try {
+          await this._evalNumber(VIEWER_REFRESH_LUA, [viewerSlotKeys(arn)[0]],
+            [String(Date.now() + this.streamSlotTtlMs), ttlSec, ...batch]);
+        } catch (err) {
+          log.warn({ err: err.message, arn }, 'viewer refresh failed');
+        }
+      }
+    }
+  }
+
+  /** Viewers counted on a channel now (entries plus the plain counter). @private */
+  async _countViewers(arn) {
+    return this._evalNumber(VIEWER_COUNT_LUA, viewerSlotKeys(arn), [String(Date.now())]);
   }
 
   /** Run a Lua script and return its array reply as numbers. @private */
@@ -489,7 +595,7 @@ class QuotaEnforcer {
       if (slot) {
         const local = this._heldSlots.get(`${account}\n${slot}`);
         if (local && (!owner || local.owner === String(owner))) this._heldSlots.delete(`${account}\n${slot}`);
-        if (this._heldSlots.size === 0) this.stop();
+        this._stopRefreshIfIdle();
         const [removed, count] = await this._evalNumbers(SLOT_RELEASE_LUA, streamSlotKeys(account),
           [String(Date.now()), slot, owner ? String(owner) : '']);
         log.debug({ account, slot, removed, count }, 'stream slot released');
@@ -524,9 +630,7 @@ class QuotaEnforcer {
         return { allowed: true, current: 0, limit };
       }
 
-      const key = `quota:viewers:${arn}`;
-      const current = await this.redis.client.get(key);
-      const count = parseInt(current, 10) || 0;
+      const count = await this._countViewers(arn);
 
       if (count >= limit) {
         log.info({ arn, account, current: count, limit }, 'viewer limit exceeded');
@@ -566,11 +670,19 @@ class QuotaEnforcer {
    *     fail-open semantics so we don't reject legitimate sessions during a
    *     transient Redis blip.
    *
+   * With `viewer` (the session's transport id) the viewer is an expiring
+   * entry this process renews until decrementViewers (see the viewer notes at
+   * the top of this file); on a fail-open it is still renewed, so it counts
+   * once Redis is back. Without it, the plain counter is used.
+   *
    * @param {string} arn - Channel ARN
    * @param {number} limit - Resolved viewer cap (must be > 0; caller short-circuits 0=unlimited)
+   * @param {object} [opts]
+   * @param {string} [opts.viewer] - viewer session id
    * @returns {Promise<{admitted: boolean, current: number, limit: number, error?: string}>}
    */
-  async tryIncrementViewers(arn, limit) {
+  async tryIncrementViewers(arn, limit, { viewer = null } = {}) {
+    if (viewer) return this._tryAddViewer(arn, limit, viewer);
     if (!this.redis || !this.redis.connected) {
       // Fail-open: matches incrementViewers behavior so a Redis blip doesn't
       // 429-storm legitimate viewers. The pod-local audit metric will still
@@ -608,12 +720,42 @@ class QuotaEnforcer {
     }
   }
 
+  /** tryIncrementViewers for a named viewer. Same results. @private */
+  async _tryAddViewer(arn, limit, viewer) {
+    const cap = Number.isFinite(limit) && limit > 0 ? limit : 0;
+    let current = 0;
+    let error;
+    if (!this.redis || !this.redis.connected) {
+      error = 'redis-unavailable';
+    } else {
+      try {
+        const now = Date.now();
+        current = await this._evalNumber(VIEWER_ACQUIRE_LUA, viewerSlotKeys(arn), [
+          String(now), String(now + this.streamSlotTtlMs), viewer, String(cap),
+          String(Math.ceil(this.streamSlotTtlMs / 1000) * 2),
+        ]);
+        if (current === -1) {
+          log.info({ arn, limit: cap }, 'viewer admission rejected — at cap');
+          return { admitted: false, current: cap, limit: cap };
+        }
+      } catch (err) {
+        log.error({ err: err.message, arn, limit: cap }, 'viewer admission failed — failing open');
+        error = err.message;
+      }
+    }
+    this._holdViewer(arn, viewer);
+    return { admitted: true, current, limit: cap, ...(error ? { error } : {}) };
+  }
+
   /**
    * Increment viewer counter for a channel
    * @param {string} arn - Channel ARN
+   * @param {object} [opts]
+   * @param {string} [opts.viewer] - viewer session id (see tryIncrementViewers)
    * @returns {Promise<number>} New count
    */
-  async incrementViewers(arn) {
+  async incrementViewers(arn, { viewer = null } = {}) {
+    if (viewer) return (await this._tryAddViewer(arn, 0, viewer)).current;
     try {
       if (!this.redis || !this.redis.connected) return 0;
       const key = `quota:viewers:${arn}`;
@@ -629,13 +771,20 @@ class QuotaEnforcer {
   }
 
   /**
-   * Decrement viewer counter for a channel
+   * Decrement viewer counter for a channel. With `viewer`, removes that
+   * viewer's entry; doing so twice, or for one never added, changes nothing.
    * @param {string} arn - Channel ARN
+   * @param {object} [opts]
+   * @param {string} [opts.viewer] - viewer session id
    * @returns {Promise<number>} New count
    */
-  async decrementViewers(arn) {
+  async decrementViewers(arn, { viewer = null } = {}) {
+    if (viewer) this._dropViewer(arn, viewer);
     try {
       if (!this.redis || !this.redis.connected) return 0;
+      if (viewer) {
+        return await this._evalNumber(VIEWER_RELEASE_LUA, viewerSlotKeys(arn), [String(Date.now()), viewer]);
+      }
       const key = `quota:viewers:${arn}`;
       // Atomic decrement-with-floor — see decrementStreams for the race.
       const count = await this._evalNumber(DECR_WITH_FLOOR_LUA, [key], []);
@@ -662,12 +811,12 @@ class QuotaEnforcer {
       const streamCount = await this.redis.client.get(streamKey);
 
       // Get all viewer counters (expensive, for admin view only)
-      const viewerKeys = await this.redis.client.keys('quota:viewers:*');
       const viewers = {};
-      for (const key of viewerKeys) {
-        const arn = key.replace('quota:viewers:', '');
-        const count = await this.redis.client.get(key);
-        viewers[arn] = parseInt(count, 10) || 0;
+      for (const prefix of ['quota:viewers:', VIEWER_SLOTS_PREFIX]) {
+        for (const key of await this.redis.client.keys(`${prefix}*`)) {
+          const arn = key.slice(prefix.length);
+          if (viewers[arn] === undefined) viewers[arn] = await this._countViewers(arn);
+        }
       }
 
       // Use the async resolveQuota path so per-account overrides set via
@@ -704,4 +853,5 @@ module.exports.STREAM_SLOT_TTL_MS = STREAM_SLOT_TTL_MS;
 module.exports._scripts = {
   INCR_WITH_TTL_LUA, DECR_WITH_FLOOR_LUA, CHECK_INCR_WITH_TTL_LUA,
   SLOT_ACQUIRE_LUA, SLOT_RELEASE_LUA, SLOT_REFRESH_LUA, SLOT_COUNT_LUA,
+  VIEWER_ACQUIRE_LUA, VIEWER_RELEASE_LUA, VIEWER_COUNT_LUA, VIEWER_REFRESH_LUA,
 };

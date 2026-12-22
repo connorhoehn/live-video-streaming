@@ -135,15 +135,15 @@ kubectl exec -n live-streaming deploy/redis -- \
 # Inspect a specific session's lease payload
 kubectl exec -n live-streaming deploy/redis -- \
   redis-cli GET 'recording:active:<sessionId>'
-# Returns: {"nodeId":"sfu-2","arn":"arn:...","startedAt":"...","leaseUntil":<ms>}
+# Returns: {"nodeId":"sfu-2","boot":"...","arn":"arn:...","startedAt":"...","leaseUntil":<ms>}
 
-# TTL remaining on the lease (0 means already expired / being swept)
-kubectl exec -n live-streaming deploy/redis -- \
-  redis-cli PTTL 'recording:active:<sessionId>'
 ```
 
-A key whose TTL is 0 or negative but is still returned by KEYS means
-the sweeper has not run yet (or the election is vacant).
+The lease is the `leaseUntil` field (ms since the epoch), renewed every 10s and
+30s ahead while the recording runs. The key itself stays for 7 days so a lapsed
+lease can still be found; its PTTL says nothing about the lease. A key whose
+`leaseUntil` is more than 90s in the past means the sweeper has not run (or the
+election is vacant).
 
 ### 5. Inspect adopted records in the recordings list
 
@@ -268,10 +268,10 @@ kubectl logs -n live-streaming -l app=sfu --tail=2000 \
   | jq 'select(.subsystem=="recording-sweeper") | {pod:.node_id, msg}' \
   | tail -10
 
-# 3. No stale recording:active:* keys older than TTL (30s)
+# 3. No recording:active:* record with a lapsed lease
 kubectl exec -n live-streaming deploy/redis -- \
   redis-cli KEYS 'recording:active:*'
-# Should be empty (or only keys with PTTL > 0 whose pod is alive).
+# Should be empty (or only records whose leaseUntil is in the future).
 
 # 4. Orphan adoption metric has cleared
 # (PromQL — run in Grafana or via promtool)

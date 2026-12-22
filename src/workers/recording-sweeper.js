@@ -6,7 +6,7 @@
  *
  * What it does:
  *   1. Call registry.listOrphaned(aliveNodeIds) to find recording sessions
- *      whose pod is no longer alive (TTL expired AND pod gone from alive-set).
+ *      whose lease lapsed because the process that held it is gone.
  *   2. For each orphan: write a `state=failed:incomplete` record to the
  *      channelStore recordings list with structured failure metadata.
  *   3. Increment `lvs_recording_orphan_adopted_total` for Prometheus alerting.
@@ -16,11 +16,13 @@
  * What it does NOT do:
  *   - Re-finalize ffmpeg output (partial ffmpeg containers are not re-muxed here;
  *     that is the RecordingRepair worker's job, driven by a separate enqueue).
- *   - Touch sessions belonging to live pods (aliveNodeIds guard).
+ *   - Touch sessions a live process is still renewing.
  *   - Run when RECORDING_CRASH_RECOVERY_ENABLED is false (runtime skip).
  *
  * MTTR math:
- *   pod dies → registry TTL expires (30s) → next sweep tick (≤30s) = ≤60s
+ *   pod dies → lease lapses (30s) → next sweep tick (≤30s) = ≤60s
+ *   One tick more when another pod sweeps after a restart under the same
+ *   NODE_ID, where the pod itself is still alive.
  */
 
 'use strict';
@@ -42,7 +44,7 @@ class RecordingSweeper {
    * @param {object} opts.registry        - RecordingSessionRegistry instance
    * @param {object} opts.channelRedis    - RedisMeshState ({ client, connected })
    * @param {object} [opts.coordination]  - optional coordination façade with
-   *                                         getAliveNodeIds() / currentEpoch()
+   *                                         getMembers() or getAliveNodeIds()
    * @param {number} [opts.tickMs]        - sweep interval (default 30 000)
    * @param {string} [opts.nodeId]        - this pod's id (for logs)
    */
@@ -94,10 +96,8 @@ class RecordingSweeper {
     if (!enabled) return;
     if (!this._registry) return;
 
-    // Resolve the set of alive node IDs so we skip sessions whose pod is
-    // still live. Falls back to an empty set when coordination is unavailable
-    // (in that case ALL unregistered sessions get adopted — acceptable for a
-    // controlled deploy but operators should ensure coordination is wired).
+    // Resolve the set of alive node IDs. Falls back to an empty set when
+    // coordination is unavailable; then every lapsed lease is adopted.
     let aliveNodeIds = new Set();
     if (this._coordination && typeof this._coordination.getAliveNodeIds === 'function') {
       try {
@@ -105,6 +105,14 @@ class RecordingSweeper {
         if (Array.isArray(ids)) aliveNodeIds = new Set(ids);
       } catch (err) {
         log.warn({ err: err.message }, 'getAliveNodeIds failed — defaulting to empty alive-set');
+      }
+    } else if (this._coordination && typeof this._coordination.getMembers === 'function') {
+      // The coordination façade (src/cluster/coordination.js) has this one.
+      try {
+        const members = await this._coordination.getMembers();
+        aliveNodeIds = new Set((members || []).map((m) => m && (m.id || m.nodeId)).filter(Boolean));
+      } catch (err) {
+        log.warn({ err: err.message }, 'getMembers failed — defaulting to empty alive-set');
       }
     }
 
@@ -168,6 +176,15 @@ class RecordingSweeper {
 
     if (client) {
       try {
+        // A finalized recording whose lease was never deleted (Redis away,
+        // process gone right after) already has its record.
+        const known = await client.lRange(`recordings:${arn}`, 0, -1);
+        if (known.some((r) => { try { return JSON.parse(r).recordingId === record.recordingId; } catch (_) { return false; } })) {
+          log.info({ sessionId, arn, recordingId: record.recordingId }, 'lapsed lease of a recording already on record — released');
+          this._sweeperClaims.add(sessionId);
+          await this._registry.unregister(sessionId).catch(() => {});
+          return;
+        }
         await client.rPush(`recordings:${arn}`, JSON.stringify(record));
         const cap = parseInt(process.env.LVS_RECORDING_LIST_MAX_ENTRIES, 10) || 500;
         await client.lTrim(`recordings:${arn}`, -cap, -1);

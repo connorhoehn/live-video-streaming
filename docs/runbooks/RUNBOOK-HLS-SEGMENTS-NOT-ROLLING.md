@@ -19,10 +19,10 @@ If the user has the channel ARN, fastest triage path:
 
 ```bash
 kubectl exec -n live-streaming sfu-0 -- ls -la \
-  /tmp/hls/$(echo "<arn>" | tr ':/' '__')/
+  -R /tmp/hls/$(echo "<arn>" | tr ':/' '__')/
 ```
 
-A 70MB+ `seg_00000.ts` with mtime > 10s old is the smoking gun.
+Each session has its own `s-*` directory; the newest is the live one. A 70MB+ `seg_00000.ts` with mtime > 10s old is the smoking gun.
 
 ## Triage — 3 steps
 

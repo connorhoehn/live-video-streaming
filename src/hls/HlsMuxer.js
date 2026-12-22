@@ -11,6 +11,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const { EventEmitter } = require('events');
 const { spawn } = require('child_process');
 const log = require('../log').child({ subsystem: 'hls' });
 const metrics = require('../observability/metrics');
@@ -36,11 +38,33 @@ function loadLadder() {
   }
 }
 
+// How long a stopped session's files stay on disk, so viewers can finish the
+// last segments (the playlist window is 6 segments, 12 s by default).
+const DEFAULT_RETENTION_MS = 60_000;
+// At boot, session directories nothing has written to for this long are
+// leftovers of a crashed process. A live ffmpeg rewrites its playlist every
+// segment, so this never matches another node sharing the same HLS_DIR.
+const STALE_SESSION_DIR_MS = 10 * 60_000;
+// Every session writes to its own `<outputDir>/<channel>/s-<time>-<random>`.
+// Only directories with this name are ever deleted.
+const SESSION_DIR_RE = /^s-[0-9a-z]+-[0-9a-f]{8}$/;
+
+function retentionMsFromEnv() {
+  const n = parseInt(process.env.HLS_RETENTION_MS, 10);
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_RETENTION_MS;
+}
+
+/** HLS_TIME_SEC (whole seconds, at least 1), or `dflt` when unset or invalid. */
+function segmentSeconds(dflt) {
+  const n = parseInt(process.env.HLS_TIME_SEC, 10);
+  return Number.isFinite(n) && n >= 1 ? n : dflt;
+}
+
 // Build per-rendition output args appended after the shared `-i sdp` input.
 // `programDateTime` (a timed-metadata queue is wired) adds program_date_time
 // to every rendition, as the single-rendition path does: the DATERANGE
 // tags served on rendition playlists need #EXT-X-PROGRAM-DATE-TIME.
-function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio, programDateTime = false }) {
+function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio, programDateTime = false, segmentSec = 2 }) {
   const args = [];
   const hlsFlags = programDateTime
     ? 'delete_segments+independent_segments+program_date_time'
@@ -52,7 +76,7 @@ function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio, programDateTime = fa
         '-map', '0:a',
         '-c:a', 'aac',
         '-b:a', `${Math.round((r.bitrate || 96000) / 1000)}k`,
-        '-hls_time', '2',
+        '-hls_time', String(segmentSec),
         '-hls_list_size', '6',
         '-hls_flags', hlsFlags,
         '-hls_segment_filename', path.join(dir, `${r.name}_%05d.ts`),
@@ -90,8 +114,8 @@ function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio, programDateTime = fa
         '-maxrate', `${maxk}k`,
         '-bufsize', `${bufk}k`,
         '-s', `${r.width}x${r.height}`,
-        '-g', '60',
-        '-keyint_min', '60',
+        '-g', String(30 * segmentSec),
+        '-keyint_min', String(30 * segmentSec),
         '-sc_threshold', '0'
       );
       if (hasAudio) {
@@ -109,7 +133,7 @@ function buildAbrOutputs({ ladder, dir, hasVideo, hasAudio, programDateTime = fa
         );
       }
       args.push(
-        '-hls_time', '2',
+        '-hls_time', String(segmentSec),
         '-hls_list_size', '6',
         '-hls_flags', hlsFlags,
         '-f', 'hls',
@@ -144,10 +168,10 @@ function writeMasterPlaylist({ ladder, dir, hasVideo, hasAudio }) {
   fs.writeFileSync(path.join(dir, 'master.m3u8'), lines.join('\n') + '\n');
 }
 
-// Use actual UDP binding (not TCP probing) to get a free port.
-// Port range 20000-24999 is reserved for HLS; 25000-29999 for thumbnail.
-// This eliminates the race between HLS and thumbnail when both start
-// concurrently for the same channel on a WHIP publish event.
+// Use actual UDP binding (not TCP probing) to get a free port. The kernel
+// picks it from the OS ephemeral range (loopback only); no range is reserved
+// for HLS. The port is released before ffmpeg binds it, so another process
+// could in principle take it in between.
 function pickFreeUdpPortRange(_count) {
   const dgram = require('dgram');
   return new Promise((resolve, reject) => {
@@ -245,8 +269,11 @@ function buildSdp({ videoConsumer, videoPort, audioConsumer, audioPort }) {
   return lines.join('\n') + '\n';
 }
 
-class HlsMuxer {
+// Emits 'hlsStarted' and 'hlsStopped' with { channelArn } (read by
+// services/clusterEventStream.js).
+class HlsMuxer extends EventEmitter {
   constructor({ router, routerFor, transportManager, channelStore, roomManager, meshPipeManager, timedMetadataQueue = null, outputDir = '/tmp/hls' }) {
+    super();
     this.timedMetadataQueue = timedMetadataQueue;
     this.router = router;
     // Optional per-channel router resolver (app.js: transportManager.routerForRoom).
@@ -276,6 +303,12 @@ class HlsMuxer {
     // Cleared when a session for the channel produces its first ffmpeg
     // output.
     this._spawnFailures = new Map();
+    // arn -> directory of the channel's latest session, live or within its
+    // retention window.
+    this._currentDirs = new Map();
+    // session dir -> { arn, timer }: stopped sessions waiting to be deleted.
+    this._retiredDirs = new Map();
+    this.retentionMs = retentionMsFromEnv();
     try { fs.mkdirSync(this.outputDir, { recursive: true }); } catch (_) {}
   }
 
@@ -298,10 +331,90 @@ class HlsMuxer {
 
   isAbrEnabled() { return this.abrEnabled; }
 
+  /** The channel's own directory under outputDir; holds one directory per session. */
+  _channelRoot(arn) {
+    // sanitize arn for filesystem use; '', '.' and '..' would leave outputDir
+    const safe = String(arn).replace(/[^a-zA-Z0-9._-]/g, '_');
+    return path.join(this.outputDir, /^\.{0,2}$/.test(safe) ? `_${safe.length}` : safe);
+  }
+
+  /**
+   * Where the channel's segments are served from: the directory of its latest
+   * session (kept for retentionMs after it stops), else the empty channel root.
+   */
   channelDir(arn) {
-    // sanitize arn for filesystem use
-    const safe = arn.replace(/[^a-zA-Z0-9._-]/g, '_');
-    return path.join(this.outputDir, safe);
+    return this._currentDirs.get(arn) || this._channelRoot(arn);
+  }
+
+  /** True only for `<outputDir>/<channel>/<session>`: the one thing we delete. */
+  _isSessionDir(dir) {
+    const parts = path.relative(path.resolve(this.outputDir), path.resolve(dir)).split(path.sep);
+    return parts.length === 2 && parts[0] !== '..' && SESSION_DIR_RE.test(parts[1]);
+  }
+
+  /**
+   * A directory no earlier session has written to. A previous ffmpeg may
+   * still be flushing its trailer after SIGTERM, so a shared directory could
+   * serve the old playlist (with ENDLIST) to viewers of the new stream.
+   */
+  _createSessionDir(arn) {
+    const name = `s-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+    const dir = path.join(this._channelRoot(arn), name);
+    fs.mkdirSync(dir, { recursive: true });
+    this._currentDirs.set(arn, dir);
+    return dir;
+  }
+
+  /** Delete a stopped session's directory after `delayMs`. */
+  _retireDir(arn, dir, delayMs = this.retentionMs) {
+    if (!dir || !this._isSessionDir(dir) || this._retiredDirs.has(dir)) return;
+    const timer = setTimeout(() => { this._removeSessionDir(arn, dir); }, delayMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    this._retiredDirs.set(dir, { arn, timer });
+  }
+
+  /** Delete one session directory, and the channel's when that leaves it empty. Never throws. */
+  async _removeSessionDir(arn, dir) {
+    const retired = this._retiredDirs.get(dir);
+    if (retired) { clearTimeout(retired.timer); this._retiredDirs.delete(dir); }
+    if (!this._isSessionDir(dir)) return;
+    if (this._currentDirs.get(arn) === dir) this._currentDirs.delete(arn);
+    try {
+      await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3 });
+    } catch (err) {
+      log.warn({ arn, dir, err: err.message }, 'HLS session directory not removed');
+      return;
+    }
+    // rmdir refuses a non-empty directory, so a newer session is safe.
+    await fs.promises.rmdir(path.dirname(dir)).catch(() => {});
+  }
+
+  /** Delete session directories a crashed process left behind. Returns how many. */
+  async sweepStaleDirs(maxAgeMs = STALE_SESSION_DIR_MS) {
+    const list = (d) => fs.promises.readdir(d, { withFileTypes: true }).catch(() => []);
+    const live = new Set([...this.sessions.values()].map((s) => s.dir));
+    let removed = 0;
+    for (const channel of await list(this.outputDir)) {
+      if (!channel.isDirectory()) continue;
+      const root = path.join(this.outputDir, channel.name);
+      for (const entry of await list(root)) {
+        if (!entry.isDirectory() || !SESSION_DIR_RE.test(entry.name)) continue;
+        const dir = path.join(root, entry.name);
+        if (live.has(dir) || this._retiredDirs.has(dir)) continue;
+        const st = await fs.promises.stat(dir).catch(() => null);
+        if (!st || Date.now() - st.mtimeMs < maxAgeMs) continue;
+        await this._removeSessionDir(null, dir);
+        removed += 1;
+      }
+    }
+    if (removed > 0) log.info({ removed }, 'HLS leftover session directories removed');
+    return removed;
+  }
+
+  _emitSafe(event, arn) {
+    try { this.emit(event, { channelArn: arn }); } catch (err) {
+      log.warn({ arn, event, err: err.message }, 'HLS event listener threw');
+    }
   }
 
   isRunning(arn) {
@@ -395,8 +508,7 @@ class HlsMuxer {
         throw err;
       }
 
-      const dir = this.channelDir(arn);
-      fs.mkdirSync(dir, { recursive: true });
+      const dir = this._createSessionDir(arn);
 
       const transports = [];
       const consumers = [];
@@ -410,6 +522,8 @@ class HlsMuxer {
             rtcpMux: true,
             comedia: false
           });
+          // Tracked before the awaits below, so the catch closes it if one throws.
+          transports.push(t);
           log.info({ arn, transportId: t.id, kind: 'video' }, 'HLS PlainTransport created');
           videoPort = await pickFreeUdpPortRange(1);
           await t.connect({ ip: '127.0.0.1', port: videoPort });
@@ -429,7 +543,6 @@ class HlsMuxer {
           this.transportManager.transports.set(t.id, {
             transport: t, type: 'plain-hls', createdAt: new Date(), roomId: arn
           });
-          transports.push(t);
           consumers.push(c);
           videoConsumer = c;
         }
@@ -439,6 +552,7 @@ class HlsMuxer {
             rtcpMux: true,
             comedia: false
           });
+          transports.push(t);
           log.info({ arn, transportId: t.id, kind: 'audio' }, 'HLS PlainTransport created');
           audioPort = await pickFreeUdpPortRange(1);
           await t.connect({ ip: '127.0.0.1', port: audioPort });
@@ -451,7 +565,6 @@ class HlsMuxer {
           this.transportManager.transports.set(t.id, {
             transport: t, type: 'plain-hls', createdAt: new Date(), roomId: arn
           });
-          transports.push(t);
           consumers.push(c);
           audioConsumer = c;
         }
@@ -462,6 +575,7 @@ class HlsMuxer {
 
         const lowLatency = String(process.env.HLS_LOW_LATENCY || '').toLowerCase() === 'true';
         const abr = this.abrEnabled;
+        const segmentSec = segmentSeconds(lowLatency && !abr ? 1 : 2);
         const ffmpegArgs = [
           '-protocol_whitelist', 'file,udp,rtp',
           '-i', sdpPath
@@ -473,7 +587,8 @@ class HlsMuxer {
             dir,
             hasVideo: !!videoConsumer,
             hasAudio: !!audioConsumer,
-            programDateTime: !!this.timedMetadataQueue
+            programDateTime: !!this.timedMetadataQueue,
+            segmentSec
           }));
           writeMasterPlaylist({
             ladder: this.ladder,
@@ -501,10 +616,10 @@ class HlsMuxer {
             ffmpegArgs.push('-pix_fmt', 'yuv420p', '-profile:v', 'baseline');
           }
           ffmpegArgs.push(
-            '-g', '30',
+            '-g', String(30 * segmentSec),
             '-c:a', 'aac', '-b:a', '96k',
             '-f', 'hls',
-            '-hls_time', '1',
+            '-hls_time', String(segmentSec),
             '-hls_list_size', '6',
             '-hls_segment_type', 'fmp4',
             '-hls_fmp4_init_filename', 'init.mp4',
@@ -532,10 +647,10 @@ class HlsMuxer {
             ffmpegArgs.push('-pix_fmt', 'yuv420p', '-profile:v', 'baseline');
           }
           ffmpegArgs.push(
-            '-g', '60',
+            '-g', String(30 * segmentSec),
             '-c:a', 'aac', '-b:a', '96k',
             '-f', 'hls',
-            '-hls_time', '2',
+            '-hls_time', String(segmentSec),
             '-hls_list_size', '6'
           );
           if (useFmp4) {
@@ -683,6 +798,7 @@ class HlsMuxer {
         // Session started successfully — clear any previous failure timestamp.
         this._failedAt.delete(arn);
         log.info({ arn, dir, hasVideo: !!videoConsumer, hasAudio: !!audioConsumer, llhls: lowLatency, abr, id3: id3Injector ? 'on' : 'off' }, 'HLS started');
+        this._emitSafe('hlsStarted', arn);
         return dir;
       } catch (err) {
         // Best-effort cleanup on partial init failure.
@@ -694,6 +810,7 @@ class HlsMuxer {
           try { this.transportManager.transports.delete(t.id); } catch (_) {}
           try { t.close(); } catch (_) {}
         }
+        await this._removeSessionDir(arn, dir);
         // Record failure timestamp so ensureChannel is gated for 3s.
         // Skip cooldown for NO_PRODUCERS — that's expected while waiting for
         // a publisher; the tickLoop already debounces those retries.
@@ -728,6 +845,8 @@ class HlsMuxer {
     // hub#1356 — remove this arn's gauge so the SfuHlsSegmentsNotRolling
     // alert doesn't latch on a closed session.
     metrics.clearHlsSession(arn);
+    this._retireDir(arn, s.dir);
+    this._emitSafe('hlsStopped', arn);
   }
 
   /**
@@ -779,7 +898,7 @@ class HlsMuxer {
 
     // Pass 2: stop running sessions whose producers are all gone, AND
     // observe segment-roll cadence for the rest (hub#1356 SLI).
-    const hlsTimeSec = parseInt(process.env.HLS_TIME_SEC, 10) || 2;
+    const hlsTimeSec = segmentSeconds(2);
     const stallThresholdSec = hlsTimeSec * 3;
     for (const arn of [...this.sessions.keys()]) {
       const s = this.sessions.get(arn);
@@ -817,6 +936,7 @@ class HlsMuxer {
 
   startTickLoop(intervalMs = 3000) {
     if (this._tickTimer) return;
+    this.sweepStaleDirs().catch((err) => log.warn({ err: err.message }, 'HLS leftover sweep failed'));
     this._tickTimer = setInterval(() => this._tick().catch(() => undefined), intervalMs);
     if (typeof this._tickTimer.unref === 'function') this._tickTimer.unref();
   }
@@ -839,9 +959,13 @@ class HlsMuxer {
     return true;
   }
 
+  /** Shutdown: stop every session and delete all their files now. */
   async stopAll() {
     for (const arn of [...this.sessions.keys()]) {
       await this.stop(arn);
+    }
+    for (const [dir, { arn }] of [...this._retiredDirs]) {
+      await this._removeSessionDir(arn, dir);
     }
   }
 }

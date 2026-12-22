@@ -43,7 +43,8 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | Variable | Default | What it does | Read by | Set in |
 |---|---|---|---|---|
 | `NODE_ID` | `sfu1` | Node identity: cluster member id, metrics label, per-node Redis queue keys. The trailing `-N` is used as the pod ordinal for port shifts. | SFU | base (pod name), env.example |
-| `PORT` | `3001` | HTTP port. Also sets the gossip port: `4100 + (PORT - 3000)`. | SFU | base, env.example |
+| `PORT` | `3001` | HTTP port. Also sets the default gossip port (`CLUSTER_PORT`) and RTC range (`MEDIASOUP_MIN_PORT`). | SFU | base, env.example |
+| `CLUSTER_PORT` | `4100 + (PORT - 3000)` | Gossip TCP port. Needed only when the default is not a valid port (`PORT` above 64435); the server then refuses to start without it. | SFU | |
 | `HOST` | `localhost` | Host for the default browser URL and gossip announce fallback. | SFU | base (pod IP), env.example |
 | `POD_IP` | none | Preferred gossip announce address and self address in debug views. | SFU | base |
 | `SEED_NODES` | `config.json` list (`localhost:4110-4112`) | Comma-separated gossip seeds. Empty string = single node. Unset falls back to `config.json`, which counts as clustered. | SFU | ec2, env.example |
@@ -94,6 +95,7 @@ These are read somewhere in `src/`, but the reading module is never loaded, or t
 | `MEDIASOUP_RTC_TCP_PORT` | `40001` | TCP base port; worker N uses base + N. | SFU | base, env.example |
 | `MEDIASOUP_RTC_TCP_PORT_PER_POD` | on | Shift both bases by `ordinal * 10` per pod. `false` disables the shift (pods with their own IPs). | SFU | ec2 (`false`) |
 | `MEDIASOUP_EXTERNAL_ANNOUNCED_IP` | none | Second candidate set announcing an external IP. Needs both external ports too. | SFU | ec2 (entrypoint export) |
+| `MEDIASOUP_MIN_PORT`, `MEDIASOUP_MAX_PORT` | from `PORT` | Port range for transports without a fixed port (pipe and plain transports). Set both or neither. Default for `PORT` 3000-3055: `10000 + (PORT - 3000) * 1000`, 1000 ports; for any other `PORT`: 10000-10999, with a warning at boot. | SFU | |
 | `MEDIASOUP_EXTERNAL_UDP_PORT` | none | UDP base for the external candidate set. | SFU | ec2 (`40030`) |
 | `MEDIASOUP_EXTERNAL_TCP_PORT` | none | TCP base for the external candidate set. | SFU | ec2 (`40040`) |
 | `ENABLE_UDP` | on | `false` disables UDP ICE. | SFU | base |
@@ -228,11 +230,12 @@ So with the current routes, turning on `RECORDING_DELETE_LOCAL_AFTER_UPLOAD` or 
 
 | Variable | Default | What it does | Read by | Set in |
 |---|---|---|---|---|
-| `HLS_DIR` | `/tmp/hls` | HLS output directory (pod-local). | SFU | |
+| `HLS_DIR` | `/tmp/hls` | HLS output directory (pod-local). Each session writes to its own `<channel>/s-*` directory. | SFU | |
+| `HLS_RETENTION_MS` | `60000` | How long a stopped session's files stay on disk, so viewers can finish the last segments. | SFU | |
 | `HLS_ABR_ENABLED` | `false` | Transcode an x264 ladder and write `master.m3u8`. | SFU | base (`false`) |
 | `HLS_LADDER` | 1080p/720p/480p/audio | JSON override of the ABR ladder. | SFU | |
 | `HLS_CODEC` | `h264` | `hevc` for HEVC output. | SFU | |
-| `HLS_TIME_SEC` | `2` | Segment duration. | SFU | |
+| `HLS_TIME_SEC` | `2` (`1` with `HLS_LOW_LATENCY`) | Segment duration in whole seconds; also sets the output keyframe interval and the stall alarm threshold. | SFU | |
 | `HLS_LOW_LATENCY` | `false` | Advertise LL-HLS; no partial segments are actually produced. | SFU | |
 | `HLS_PLI_INTERVAL_MS` | `2000` | Keyframe requests to the publisher while HLS runs. | SFU | |
 | `HLS_SPAWN_FAILURE_MAX_COOLDOWN_MS` | `300000` | Maximum back-off after ffmpeg fails to start (missing binary, spawn error); the cooldown is 3 s doubled per consecutive failure, up to this. | SFU | |

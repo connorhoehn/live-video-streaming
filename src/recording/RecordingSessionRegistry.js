@@ -1,28 +1,33 @@
 /**
  * RecordingSessionRegistry — Wave 8 Stream 8.7
  *
- * Persists a Redis HASH per active recording session under the key
- * `recording:active:<sessionId>` with a 30s TTL. The pod refreshes the
- * lease every 10s. When a pod dies mid-recording, the TTL expires and the
- * sibling-pod sweeper (src/workers/recording-sweeper.js) finds the orphaned
+ * Persists one JSON record per active recording session under the key
+ * `recording:active:<sessionId>`. Its `leaseUntil` field is the lease: 30s
+ * ahead, renewed every 10s. The key itself lives for days (RECORD_TTL_MS), so
+ * a lapsed lease stays there to be found. When a pod dies mid-recording the
+ * lease lapses and the sweeper (src/workers/recording-sweeper.js) finds the
  * session via SCAN, writes a `state=failed:incomplete` record to channelStore,
  * and increments `lvs_recording_orphan_adopted_total`.
  *
  * Design intent (ADR-003 Wave 8 Pick 4):
- *   - 60s MTTR: pod death → TTL expires (30s) → next sweeper tick (≤30s) = ≤60s
- *   - heartbeatMs (10s) gives three missed heartbeats before TTL expiry
- *   - Sweeper guards via a `sweeperClaims` Set so a local pod never sweeps
- *     its own sessions; also filters out sessions whose pod is still alive
+ *   - 60s MTTR: pod death → lease lapses (30s) → next sweeper tick (≤30s) = ≤60s
+ *   - heartbeatMs (10s) gives three missed heartbeats before the lease lapses
+ *   - `boot` identifies the process. A pod restarted under the same NODE_ID
+ *     has a new one, so it can adopt what its previous process left behind.
  *   - Feature-gated by RECORDING_CRASH_RECOVERY_ENABLED (default false) for
  *     one deploy cycle, then flip to true when validated in prod
  */
 
 'use strict';
 
+const crypto = require('crypto');
 const log = require('../log').child({ subsystem: 'recording-session-registry' });
 
 const DEFAULT_TTL_MS = 30_000;
 const DEFAULT_HEARTBEAT_MS = 10_000;
+// How long a record outlives its last heartbeat: long enough for a cluster
+// that is down (or runs no sweeper) over a long weekend.
+const RECORD_TTL_MS = 7 * 24 * 3600_000;
 
 class RecordingSessionRegistry {
   /**
@@ -44,6 +49,15 @@ class RecordingSessionRegistry {
     // can skip them (they're not orphaned — the pod is still alive and the
     // session will expire or be explicitly released).
     this._localSessions = new Set();
+    this._boot = crypto.randomUUID();
+    // sessionId → the record as last written, so a heartbeat can rewrite it.
+    this._records = new Map();
+    // Sessions finalized while Redis was away: their record must still go, or
+    // it would be adopted as a crash. Retried by the heartbeat ticker.
+    this._pendingRelease = new Set();
+    // sessionId → { leaseUntil, at }: lapsed leases of pods that are still
+    // alive, when first seen (see listOrphaned).
+    this._lapsedSeen = new Map();
   }
 
   // ── key helpers ──────────────────────────────────────────────────────────
@@ -59,7 +73,7 @@ class RecordingSessionRegistry {
   // ── public API ───────────────────────────────────────────────────────────
 
   /**
-   * Register a new active recording session. Sets a Redis HASH with a TTL.
+   * Register a new active recording session.
    * Call BEFORE spawning ffmpeg so there is never a window where ffmpeg is
    * alive but no lease exists.
    *
@@ -79,18 +93,20 @@ class RecordingSessionRegistry {
     // differ in a multi-pod cluster.  The sweeper uses nodeId to (a) skip
     // sessions whose pod is still alive and (b) set lastKnownPodId in the
     // failed:incomplete record so operators know which pod held the lease.
-    const payload = JSON.stringify({
+    const record = {
       nodeId: this._nodeId,
+      boot: this._boot,
       arn: arn || null,
       recordingId: recordingId || null,
       startedAt: startedAt instanceof Date ? startedAt.toISOString() : (startedAt || new Date(now).toISOString()),
       leaseUntil,
-    });
+    };
 
     try {
       const key = RecordingSessionRegistry._key(sessionId);
-      await client.set(key, payload, { PX: this._ttlMs });
+      await client.set(key, JSON.stringify(record), { PX: RECORD_TTL_MS });
       this._localSessions.add(sessionId);
+      this._records.set(sessionId, record);
       this._log.debug({ sessionId, nodeId: this._nodeId, leaseUntil }, 'recording session registered');
     } catch (err) {
       // Registration failure is non-fatal — recording proceeds, but crash
@@ -100,21 +116,23 @@ class RecordingSessionRegistry {
   }
 
   /**
-   * Refresh the TTL for a session. Called on a timer every heartbeatMs.
-   * A Redis failure here is silent (best-effort) — the recording continues,
-   * and the sweeper will adopt the session after TTL expiry if the heartbeat
-   * failures were due to a transient blip.
+   * Renew the lease of a session. Called on a timer every heartbeatMs.
+   * A Redis failure here is silent (best-effort) — the recording continues
+   * and the next heartbeat renews the lease.
    *
    * @param {string} sessionId
    */
   async heartbeat(sessionId) {
     if (!sessionId) return;
+    const record = this._records.get(sessionId);
     const client = this._client();
-    if (!client) return;
+    if (!client || !record) return;
 
     try {
       const key = RecordingSessionRegistry._key(sessionId);
-      await client.pExpire(key, this._ttlMs);
+      record.leaseUntil = Date.now() + this._ttlMs;
+      // XX: never bring back a record that was released or adopted.
+      await client.set(key, JSON.stringify(record), { XX: true, PX: RECORD_TTL_MS });
     } catch (err) {
       this._log.debug({ sessionId, err: err.message }, 'recording session heartbeat failed (transient)');
     }
@@ -128,15 +146,32 @@ class RecordingSessionRegistry {
    */
   async unregister(sessionId) {
     if (!sessionId) return;
-    this._localSessions.delete(sessionId);
+    // Only a session registered here can need a retry; a missed DEL of an
+    // adopted orphan is found again by the next sweep.
+    const mine = this._localSessions.delete(sessionId);
+    this._records.delete(sessionId);
     const client = this._client();
-    if (!client) return;
+    if (!client) {
+      if (mine) this._pendingRelease.add(sessionId);
+      return;
+    }
 
     try {
       await client.del(RecordingSessionRegistry._key(sessionId));
       this._log.debug({ sessionId }, 'recording session unregistered');
     } catch (err) {
+      if (mine) this._pendingRelease.add(sessionId);
       this._log.warn({ sessionId, err: err.message }, 'recording session unregister failed');
+    }
+  }
+
+  /** Delete the records unregister() could not. */
+  async _retryReleases() {
+    const client = this._client();
+    if (!client) return;
+    for (const id of [...this._pendingRelease]) {
+      await client.del(RecordingSessionRegistry._key(id));
+      this._pendingRelease.delete(id);
     }
   }
 
@@ -148,6 +183,7 @@ class RecordingSessionRegistry {
   startHeartbeat(getSessionIds) {
     if (this._heartbeatTimer) return;
     this._heartbeatTimer = setInterval(async () => {
+      await this._retryReleases().catch(() => {});
       const ids = typeof getSessionIds === 'function'
         ? getSessionIds()
         : [...this._localSessions];
@@ -166,15 +202,21 @@ class RecordingSessionRegistry {
   }
 
   /**
-   * Scan Redis for orphaned sessions — sessions whose key has expired
-   * (meaning the pod died and the TTL ran out).
+   * Scan Redis for orphaned sessions — sessions whose lease lapsed because
+   * the process that held it is gone.
    *
-   * Strategy: SCAN over `recording:active:*`. Any key whose value is
-   * parseable and whose `nodeId` is NOT in `aliveNodeIds` is an orphan.
-   * Keys belonging to THIS pod's `_localSessions` are never orphans.
+   * Strategy: SCAN over `recording:active:*` and keep lapsed leases of other
+   * processes. When the pod is still in `aliveNodeIds` its process either
+   * restarted (orphan) or could not reach Redis for a while (still
+   * recording, and about to renew), so the lease must still be the same one
+   * two heartbeats after it was first seen lapsed. This pod's own NODE_ID
+   * needs no such wait: a different `boot` is a previous process.
+   *
+   * Records without `boot` were written by servers that renewed the key's TTL
+   * and never `leaseUntil`; for those only the pod being gone counts.
    *
    * @param {Set<string>} aliveNodeIds   - set of currently-alive pod IDs
-   *                                       (pass empty Set to recover all expired)
+   *                                       (pass empty Set to recover all lapsed)
    * @returns {Promise<Array<{sessionId, nodeId, arn, recordingId, startedAt, leaseExpiredAt}>>}
    */
   async listOrphaned(aliveNodeIds = new Set()) {
@@ -182,6 +224,8 @@ class RecordingSessionRegistry {
     if (!client) return [];
 
     const orphans = [];
+    const now = Date.now();
+    const lapsed = new Set();
     // node-redis v4 requires cursor as STRING for SCAN ('arguments[1]" must be
     // of type "string | Buffer"' error otherwise). Match the convention used in
     // src/services/webhookDispatcher.js — start at '0' and compare string-wise.
@@ -196,18 +240,15 @@ class RecordingSessionRegistry {
 
         for (const key of keys) {
           const sessionId = key.slice('recording:active:'.length);
-          // Never sweep a session this pod is actively managing.
-          if (this._localSessions.has(sessionId)) continue;
+          // Never sweep a session this pod is actively managing, or one it
+          // finalized and has yet to delete.
+          if (this._localSessions.has(sessionId) || this._pendingRelease.has(sessionId)) continue;
 
           let raw;
           try { raw = await client.get(key); } catch (_) { continue; }
 
           if (!raw) {
-            // Key expired between SCAN and GET — it was an orphan that already
-            // evaporated; skip it. The sweeper will not see partially-expired
-            // sessions in this path (they still have a value until the exact
-            // moment of expiry). This branch means the SCAN hit a key that
-            // expired in the milliseconds between SCAN and GET — harmless skip.
+            // Released between SCAN and GET.
             continue;
           }
 
@@ -215,10 +256,21 @@ class RecordingSessionRegistry {
           try { meta = JSON.parse(raw); } catch (_) { continue; }
           if (!meta || !meta.nodeId) continue;
 
-          // If the pod that owned this session is still alive, skip.
-          if (aliveNodeIds.has(meta.nodeId)) continue;
-          // Also skip if this is our own node (belt-and-suspenders).
-          if (meta.nodeId === this._nodeId) continue;
+          const ownNode = meta.nodeId === this._nodeId;
+          if (!meta.boot) {
+            if (ownNode || aliveNodeIds.has(meta.nodeId)) continue;
+          } else {
+            if (meta.boot === this._boot || meta.leaseUntil > now) continue;
+            if (!ownNode && aliveNodeIds.has(meta.nodeId)) {
+              lapsed.add(sessionId);
+              const seen = this._lapsedSeen.get(sessionId);
+              if (!seen || seen.leaseUntil !== meta.leaseUntil) {
+                this._lapsedSeen.set(sessionId, { leaseUntil: meta.leaseUntil, at: now });
+                continue;
+              }
+              if (now - seen.at < 2 * this._heartbeatMs) continue;
+            }
+          }
 
           orphans.push({
             sessionId,
@@ -230,6 +282,7 @@ class RecordingSessionRegistry {
           });
         }
       } while (cursor !== '0');
+      for (const id of this._lapsedSeen.keys()) if (!lapsed.has(id)) this._lapsedSeen.delete(id);
     } catch (err) {
       this._log.warn({ err: err.message }, 'listOrphaned scan failed');
     }

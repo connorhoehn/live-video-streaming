@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Recording crash recovery (`RECORDING_CRASH_RECOVERY_ENABLED`, still off by default): a lapsed recording lease stays in Redis until the sweeper has adopted it, so a crash is recorded whenever the sweep runs, also on a single node restarted under the same `NODE_ID`. Only lapsed leases are adopted; before, a live recording on another pod could be.
+- HLS: each session writes to its own directory, so a restarted stream no longer serves the previous playlist. A stopped session's files are deleted after `HLS_RETENTION_MS` (default 60 s), and leftovers of a crashed process at boot. `HLS_TIME_SEC` now sets the segment duration. The cluster event stream gets `hls.started` and `hls.stopped`.
+- Viewer quota: viewers are expiring entries in `quota:viewer-slots:<arn>` renewed by the pod that serves them, so a crashed pod's viewers stop counting within 90 s. The old `quota:viewers:<arn>` counter is still read and expires by itself. The quota reset endpoint clears both, and now also works with node-redis v5's batched scan.
+- A WHEP request whose transport closes during setup answers 503 instead of 201.
+- `PORT` outside 3000-3055 gets RTC ports 10000-10999 (before: an out-of-range value); `MEDIASOUP_MIN_PORT` and `MEDIASOUP_MAX_PORT` override the range, `CLUSTER_PORT` the gossip port.
+
 ## 3.0.3 — 2026-12-08 — pod credentials only on allowlisted buckets and the server's own endpoint; Redis AUTH; keyset MAC required in production; chat user ids capped
 
 **Breaking for existing deployments.** Set these before upgrading:
